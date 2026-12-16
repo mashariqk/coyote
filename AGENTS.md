@@ -44,6 +44,8 @@ coyote/
 ├── Cargo.toml                  # Workspace manifest & release hardening profile
 ├── LICENSE                     # Verbatim Apache License 2.0
 ├── NOTICE                      # Plain-text Section 4(d) attribution notice
+├── deny.toml                   # cargo-deny license/advisory/source policy
+├── .github/workflows/ci.yml    # Verified-commit and cross-platform CI gates
 └── crates/
     ├── vault-core/             # Pure-Rust zero-knowledge, PQC & SQLite engine
     └── vault-cli/              # Headless `coyote` CLI, TTY I/O & hardware transports
@@ -61,6 +63,7 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
 1. **100% Safe, Panic-Free Core (`vault-core`):**
    - `#![forbid(unsafe_code)]` at the top of `crates/vault-core/src/lib.rs` is permanent. The only permitted `unsafe` block in the workspace is `libc::setrlimit(libc::RLIMIT_CORE, ...)` in `crates/vault-cli` on Unix targets.
    - Never use `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or unchecked slice indexing (`buf[i]`) in `crates/vault-core` library code. Return typed `Result<T, VaultError>` values.
+   - `lib.rs` enforces non-overridable `forbid(...)` rules for unsafe code, unwrap/expect, panics, unfinished code, indexing/slicing, debug macros, and stdout/stderr pollution. Do not add `#[allow(...)]` bypasses.
 
 2. **Page-Isolated Physical RAM Pinning & Zeroization:**
    - Long-lived secrets (`DEK`, `LockedHybridSeed`, derived factor keys) must reside in `LockedBuffer<N>` backed by 16 KiB page-aligned heap allocations (`#[repr(C, align(16384))]`) pinned via `region::lock` so dropping a short-lived buffer (such as `KEK`) never `munlock`s an adjacent active key sharing an OS page.
@@ -72,7 +75,7 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
    - **Key Derivation:** `Argon2id` (`Version::V0x13`, 48-byte MUK) binding possession-factor secrets into Argon2's RFC 9106 secret slot, expanded via `HKDF-SHA384`. Always validate `KdfParams` floor and ceiling bounds (`MIN_TEST_M_COST_KIB..=MAX_M_COST_KIB`, `t_cost`, `p_cost`) **before** running Argon2id to prevent pre-auth OOM/CPU DoS attacks.
    - **Symmetric AEAD:** `AES-256-GCM` strictly via `aead_seal_with_subkey` / `aead_open_with_subkey`. Every encryption MUST sample a fresh 32-byte `salt` and 12-byte `nonce` from `getrandom::fill`, derive a single-use 256-bit AES subkey via `HKDF-SHA384`, and bind `caller_aad || salt || nonce` into AES-GCM Associated Data. Never encrypt two messages under the same AES-256-GCM key.
    - **Post-Quantum Hybrid KEM:** `X25519` (`x25519-dalek`) + `ML-KEM-1024` (`libcrux-ml-kem`), rejecting all-zero RFC 7748 low-order shared secrets in constant time (`subtle::ConstantTimeEq`), validating ML-KEM public keys before encapsulation, and binding full transcripts into `HKDF-SHA384`.
-   - **Domain Separation:** Every HKDF `info` string and AEAD `AAD` prefix must carry an explicit versioned `coyote:v<N>:cnsa2:<purpose>` tag, with variable-length AAD components length-prefixed to prevent canonicalization collisions.
+   - **Domain Separation:** `FORMAT_VERSION = 1` is permanent for the clean greenfield format. Every HKDF `info` string and AEAD `AAD` prefix must carry an explicit `coyote:v1:cnsa2:<purpose>` tag, with variable-length AAD components length-prefixed to prevent canonicalization collisions.
 
 4. **Opaque Cryptographic Error Boundary:**
    - Collapse all wrong-password, wrong-keyfile, wrong-YubiKey, malformed-header, bad-AEAD-tag, AAD-mismatch, public-key-mismatch, and invalid-padding failures into `VaultError::AuthenticationFailed`.
@@ -112,7 +115,7 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
 
 ## 5. Adversarial Testing Expectations
 
-Every security-relevant feature or bugfix must ship with regression tests in `crates/vault-core/tests/security_invariants.rs` (using `KdfParams::new_for_testing()` for fast execution, while keeping at least one assertion verifying `KdfParams::new_default()` production costs):
+Every security-relevant feature or bugfix must ship with regression tests in `crates/vault-core/tests/security_invariants.rs` (using `KdfParams::new_for_testing()` for fast execution, while keeping at least one assertion verifying `KdfParams::new_default()` production costs). `architecture_guardrails.rs` must reject legacy domains, unsafe/panic exceptions, manifest patches, forbidden files, and schema drift. CI in `.github/workflows/ci.yml` enforces verified commits, cargo-deny, cargo-audit, packaging, and cross-platform default/all-feature builds:
 
 - Test **both** the happy path and adversarial failure modes: 1-bit flips across every new SQLite column or envelope field, cross-row swaps, downgrade/rollback attempts, malformed lengths/encodings, and raw on-disk byte scans confirming zero plaintext sentinel leakage in `.vault` and `.vault-wal`.
 

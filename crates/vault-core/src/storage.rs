@@ -20,21 +20,19 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     VaultError,
     crypto::{
-        DerivedAeadEnvelope, FACTOR_KEYFILE, FACTOR_YUBIKEY, KdfParams, bytes_to_array,
-        derive_composite_pepper, derive_slot_kek, unwrap_hybrid_seed, unwrap_slot_dek,
-        unwrap_slots_manifest, wrap_hybrid_seed, wrap_slot_dek, wrap_slots_manifest,
+        DerivedAeadEnvelope, FACTOR_KEYFILE, FACTOR_YUBIKEY, KdfParams, SlotBinding,
+        bytes_to_array, derive_composite_pepper, derive_slot_kek, unwrap_hybrid_seed,
+        unwrap_slot_dek, unwrap_slots_manifest, wrap_hybrid_seed, wrap_slot_dek,
+        wrap_slots_manifest,
     },
     envelope::{VaultRecord, decrypt_record, encrypt_record},
     hardware::{HardwareKeyProvider, YubiKeyConfig, derive_hardware_factor},
-    keyfile::{derive_keyfile_slices_factor, derive_keyfiles_factor, generate_keyfile_bytes},
+    keyfile::derive_keyfiles_factor,
     memory::{LockedHybridSeed, LockedKey},
-    pqc::{
-        HybridPublicKey, SealedShareEnvelope, decode_base64_flexible, derive_public_key_from_seed,
-        locked_key_from_base64, open_share_payload,
-    },
+    pqc::{HybridPublicKey, SealedShareEnvelope, derive_public_key_from_seed, open_share_payload},
 };
 
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 1;
 pub const MAX_UNLOCK_SLOTS: usize = 16;
 
 const HARDENING_PRAGMAS: &str = "
@@ -48,7 +46,7 @@ PRAGMA temp_store = MEMORY;
 const SCHEMA: &str = "
 CREATE TABLE vault_header (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    version INTEGER NOT NULL CHECK (version = 3),
+    version INTEGER NOT NULL CHECK (version = 1),
     identity_salt BLOB NOT NULL,
     identity_nonce BLOB NOT NULL,
     wrapped_identity_seed BLOB NOT NULL,
@@ -145,27 +143,6 @@ pub struct Vault {
 }
 
 impl Vault {
-    pub fn init(
-        path: &Path,
-        master_password: &SecretString,
-    ) -> Result<(Self, Zeroizing<String>), VaultError> {
-        Self::init_with_params(path, master_password, KdfParams::new_default()?)
-    }
-
-    pub fn init_with_params(
-        path: &Path,
-        master_password: &SecretString,
-        params: KdfParams,
-    ) -> Result<(Self, Zeroizing<String>), VaultError> {
-        params.validate()?;
-        create_vault_file(path)?;
-        let result = initialize_with_generated_keyfile(path, master_password, params);
-        if result.is_err() {
-            let _ = std::fs::remove_file(path);
-        }
-        result
-    }
-
     pub fn init_with_enrollment(
         path: &Path,
         enrollment: NewSlotEnrollment<'_>,
@@ -178,40 +155,6 @@ impl Vault {
             let _ = std::fs::remove_file(path);
         }
         result
-    }
-
-    pub fn open(
-        path: &Path,
-        master_password: &SecretString,
-        keyfile_bytes_or_path: &str,
-    ) -> Result<Self, VaultError> {
-        let possible_path = Path::new(keyfile_bytes_or_path);
-        if possible_path.exists() {
-            return Self::open_with_keyfiles(path, master_password, &[possible_path]);
-        }
-        if let Ok(legacy_key) = locked_key_from_base64(keyfile_bytes_or_path) {
-            return Self::open_with_factors(
-                path,
-                UnlockFactors {
-                    master_password,
-                    keyfile_factor: Some(&legacy_key),
-                    hardware_provider: None,
-                    target_slot_id: None,
-                },
-            );
-        }
-        let keyfile_input =
-            normalized_base64_input(keyfile_bytes_or_path).unwrap_or(keyfile_bytes_or_path);
-        let keyfile = derive_keyfile_slices_factor(&[keyfile_input.as_bytes()])?;
-        Self::open_with_factors(
-            path,
-            UnlockFactors {
-                master_password,
-                keyfile_factor: Some(&keyfile),
-                hardware_provider: None,
-                target_slot_id: None,
-            },
-        )
     }
 
     pub fn open_with_keyfiles(
@@ -581,9 +524,9 @@ fn try_unlock_slots(
                 slot.factor_mask & FACTOR_YUBIKEY != 0
                     && (slot.factor_mask & FACTOR_KEYFILE != 0) == factors.keyfile_factor.is_some()
             });
-        if missing_hardware && factors.keyfile_factor.is_none() {
+        if missing_hardware {
             return Err(VaultError::HardwareKey(
-                "unlock requires a YubiKey hardware provider".into(),
+                "unlock requires a YubiKey hardware provider (pass --yubikey)".into(),
             ));
         }
         return Err(VaultError::AuthenticationFailed);
@@ -633,18 +576,17 @@ fn attempt_slot_unlock(
         .yubikey_config
         .as_ref()
         .zip(slot.yubikey_challenge.as_ref());
-    let dek = unwrap_slot_dek(
-        &kek,
-        &slot.wrapped_dek,
-        FORMAT_VERSION,
-        &slot.slot_id,
-        &slot.label,
-        slot.factor_mask,
-        &slot.params,
+    let binding = SlotBinding {
+        version: FORMAT_VERSION,
+        slot_id: &slot.slot_id,
+        label: &slot.label,
+        factor_mask: slot.factor_mask,
+        params: &slot.params,
         yubikey,
-        &public_key.x25519_pk,
-        &public_key.mlkem1024_pk,
-    )?;
+        x25519_pk: &public_key.x25519_pk,
+        mlkem_pk: &public_key.mlkem1024_pk,
+    };
+    let dek = unwrap_slot_dek(&kek, &slot.wrapped_dek, &binding)?;
     drop(kek);
     Ok(dek)
 }
@@ -665,6 +607,12 @@ fn prepare_slot(
         config.validate()?;
         let mut challenge = [0u8; 32];
         getrandom::fill(&mut challenge).map_err(|_| VaultError::Rng)?;
+        if matches!(config, YubiKeyConfig::OtpHmacSha1 { .. })
+            && let Some(last) = challenge.get_mut(31)
+            && *last == 0
+        {
+            *last = 1;
+        }
         let response = provider.challenge_response(config, &challenge)?;
         yubikey_factor = Some(derive_hardware_factor(config, &challenge, response)?);
         yubikey_challenge = Some(challenge);
@@ -677,18 +625,17 @@ fn prepare_slot(
     )?;
     let kek = derive_slot_kek(enrollment.master_password, &pepper, &enrollment.kdf_params)?;
     let yubikey = yubikey_config.as_ref().zip(yubikey_challenge.as_ref());
-    let wrapped_dek = wrap_slot_dek(
-        &kek,
-        dek,
-        FORMAT_VERSION,
+    let binding = SlotBinding {
+        version: FORMAT_VERSION,
         slot_id,
-        &enrollment.label,
+        label: &enrollment.label,
         factor_mask,
-        &enrollment.kdf_params,
+        params: &enrollment.kdf_params,
         yubikey,
-        &public_key.x25519_pk,
-        &public_key.mlkem1024_pk,
-    )?;
+        x25519_pk: &public_key.x25519_pk,
+        mlkem_pk: &public_key.mlkem1024_pk,
+    };
+    let wrapped_dek = wrap_slot_dek(&kek, dek, &binding)?;
     drop(kek);
     let kdf_params_json =
         serde_json::to_string(&enrollment.kdf_params).map_err(|_| VaultError::Serialization)?;
@@ -801,20 +748,6 @@ fn hash_field(hasher: &mut Sha384, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn normalized_base64_input(encoded: &str) -> Option<&str> {
-    decode_base64_flexible(encoded).ok()?;
-    let trimmed = encoded.trim_ascii();
-    let padding = trimmed
-        .bytes()
-        .rev()
-        .take_while(|byte| *byte == b'=')
-        .count();
-    if padding == 0 {
-        return Some(encoded);
-    }
-    trimmed.get(..trimmed.len().checked_sub(padding)?)
-}
-
 fn create_vault_file(path: &Path) -> Result<(), VaultError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -825,24 +758,6 @@ fn create_vault_file(path: &Path) -> Result<(), VaultError> {
     }
     drop(options.open(path)?);
     Ok(())
-}
-
-fn initialize_with_generated_keyfile(
-    path: &Path,
-    master_password: &SecretString,
-    params: KdfParams,
-) -> Result<(Vault, Zeroizing<String>), VaultError> {
-    let keyfile_bytes = generate_keyfile_bytes()?;
-    let keyfile = derive_keyfile_slices_factor(&[keyfile_bytes.as_bytes()])?;
-    let enrollment = NewSlotEnrollment {
-        label: "primary".into(),
-        master_password,
-        keyfile_factor: Some(&keyfile),
-        yubikey: None,
-        kdf_params: params,
-    };
-    let vault = initialize_with_enrollment(path, &enrollment)?;
-    Ok((vault, keyfile_bytes))
 }
 
 fn initialize_with_enrollment(
@@ -939,7 +854,7 @@ fn insert_header(
             id, version, identity_salt, identity_nonce, wrapped_identity_seed,
             slots_manifest_salt, slots_manifest_nonce, wrapped_slots_manifest,
             x25519_public_key, mlkem1024_public_key
-         ) VALUES (1, 3, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         ) VALUES (1, 1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             wrapped_identity.salt.as_slice(),
             wrapped_identity.nonce.as_slice(),

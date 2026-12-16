@@ -31,7 +31,7 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 
 | Layer | Primitive / Construction | What It Protects Against |
 | :--- | :--- | :--- |
-| **Dual-Secret Unlock** | Master Password + 256-bit local `Secret Key` | Renders leaked vault files immune to offline brute-force cracking, even if a user's memorized password is weak. |
+| **Multi-Factor Unlock** | Master Password + 512-bit generated keyfile (or arbitrary binary keyfiles / YubiKey) | Renders leaked vault files immune to offline brute-force cracking, even if a user's memorized password is weak. |
 | **Key Derivation** | `Argon2id` (`256 MiB` RAM, `t=3`, `p=4`, RFC 9106 secret slot) → `HKDF-SHA384` | Memory-hard defense against GPU/ASIC cracking rigs paired with CNSA 2.0 hash strength. |
 | **Per-Write Subkey AEAD** | `AES-256-GCM` keyed via fresh 256-bit salt + `HKDF-SHA384` on every write | No AES key ever encrypts twice—eliminating 96-bit GCM nonce-collision risks across offline edits. |
 | **Post-Quantum Identity** | Hybrid `X25519` + `ML-KEM-1024` (FIPS 203 via formally verified `libcrux-ml-kem`) | Secures shared credentials against both classical cryptanalysis and quantum Shor's algorithm attacks. |
@@ -53,11 +53,14 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 
 ```text
 coyote/
-├── LICENSE           # Apache License 2.0 full text
-├── NOTICE            # Mandatory Section 4(d) attribution notice
+├── AGENTS.md                 # Verified-commit and security contribution policy
+├── deny.toml                 # cargo-deny license, advisory, and source policy
+├── .github/workflows/ci.yml  # Cross-platform anti-tamper CI guardrails
+├── LICENSE                   # Apache License 2.0 full text
+├── NOTICE                    # Mandatory Section 4(d) attribution notice
 └── crates/
-    ├── vault-core/   # Headless zero-knowledge & PQC engine (UI- and transport-agnostic)
-    └── vault-cli/    # Phase 1 `coyote` command-line interface
+    ├── vault-core/           # Headless zero-knowledge & PQC engine
+    └── vault-cli/            # Phase 1 `coyote` command-line interface
 ```
 
 Isolating all cryptography and storage inside `vault-core` lets upcoming desktop daemons, Tauri apps, browser bridges, and mobile clients link directly to a single audited library.
@@ -83,7 +86,7 @@ cargo build --release
 Coyote never accepts passwords via CLI flags or environment variables—all secrets are prompted interactively over TTY:
 
 ```bash
-# 1. Create a new Coyote vault (coyote.vault) and 256-bit Secret Key (coyote.key, mode 0600)
+# 1. Create a new Coyote vault and 512-bit generated keyfile (coyote.key, mode 0600)
 ./target/release/coyote init
 
 # 2. Store a new credential
@@ -120,7 +123,8 @@ Coyote never accepts passwords via CLI flags or environment variables—all secr
 
 # List active and backup unlock slots, then add or revoke recovery factors
 ./target/release/coyote slot list
-./target/release/coyote slot add --label "Backup YubiKey" --yubikey-slot 2 --same-password
+./target/release/coyote slot add --label "Backup YubiKey" --yubikey --yubikey-slot 2 --new-yubikey-serial <SERIAL> --same-password
+./target/release/coyote slot add --label "Emergency Key" --generate-key-file emergency.key
 ./target/release/coyote slot revoke <SLOT_UUID>
 
 # Optional direct FIDO2 hmac-secret enrollment and unlock
@@ -128,14 +132,14 @@ cargo build --release --features fido2-hid
 ./target/release/coyote init --no-key-file --yubikey-fido2
 ```
 
-YubiKey OTP uses pure-Rust USB through `nusb` on Linux and macOS, with a cross-platform `ykman otp calculate` PC/SC fallback when USB access is unavailable. FIDO2 `hmac-secret` support is enabled with `--features fido2-hid`. Up to 16 independent slots can protect the same DEK, allowing backup YubiKeys and offline emergency keyfiles without changing the vault's hybrid public key.
+YubiKey OTP challenge-response uses `ykman` from `yubikey-manager` across Linux, macOS, and Windows. FIDO2 `hmac-secret` uses native HID when built with `--features fido2-hid`. Up to 16 independent slots can protect the same DEK, allowing backup YubiKeys and offline emergency keyfiles without changing the vault's hybrid public key.
 
 ---
 
 ## Roadmap
 
-- [x] **Phase 1: Core Engine & Headless CLI (v3)** — Dual-secret `Argon2id`, single-use `HKDF-SHA384` + `AES-256-GCM` subkeys, hybrid `X25519` + `ML-KEM-1024` vault identity, arbitrary/multi-keyfile and YubiKey factors, 16 authenticated unlock slots with recovery management, 512-byte padded zero-metadata SQLite storage, and adversarial tamper suite.
-- [ ] **Phase 2: Conflict-Free Sync & Post-Quantum Sharing** — Encrypted item-level CRDTs / Hybrid Logical Clocks so offline edits across devices merge cleanly without corrupting vaults, plus shared folders wrapped under the v3 hybrid KEM identity while preserving independently enrolled backup slots.
+- [x] **Phase 1: Core Engine & Headless CLI (FORMAT_VERSION 1)** — Dual-secret `Argon2id`, single-use `HKDF-SHA384` + `AES-256-GCM` subkeys, hybrid `X25519` + `ML-KEM-1024` vault identity, arbitrary/multi-keyfile and YubiKey factors, 16 authenticated unlock slots with recovery management, 512-byte padded zero-metadata SQLite storage, and adversarial tamper suite.
+- [ ] **Phase 2: Conflict-Free Sync & Post-Quantum Sharing** — Encrypted item-level CRDTs / Hybrid Logical Clocks so offline edits across devices merge cleanly without corrupting vaults, plus shared folders wrapped under the v1 hybrid KEM identity while preserving independently enrolled backup slots.
 - [ ] **Phase 3: System Daemon, Biometrics & Native UI** — Background daemon with FIDO2 hardware key support, OS biometric unlock (Touch ID, Windows Hello, Linux Secret Service), and a lean Tauri desktop app.
 - [ ] **Phase 4: Clickjacking-Proof Browser Bridge & Passkeys** — Native Messaging extension engineered against invisible DOM autofill attacks, paired with full WebAuthn / Passkey and TOTP support.
 

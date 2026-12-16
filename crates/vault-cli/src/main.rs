@@ -4,6 +4,7 @@
 mod yubikey;
 
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -23,7 +24,7 @@ use vault_core::{
     pqc::RecipientKeyBundle,
     storage::{KeySlotSummary, NewSlotEnrollment, UnlockFactors, Vault},
 };
-use yubikey::{CliHardwareProvider, enroll_fido2_credential};
+use yubikey::{CliHardwareProvider, detect_single_yubikey_serial};
 
 const NOTICE_TEXT: &str = include_str!("../NOTICE");
 const DEFAULT_KEYFILE: &str = "coyote.key";
@@ -44,8 +45,6 @@ struct Cli {
     key_file: Vec<PathBuf>,
     #[arg(long, global = true, conflicts_with = "key_file")]
     no_key_file: bool,
-    #[arg(long, global = true)]
-    current_key_file: Vec<PathBuf>,
     #[arg(long, global = true)]
     yubikey: bool,
     #[arg(long, global = true)]
@@ -127,11 +126,17 @@ enum SlotCommand {
     Add {
         #[arg(long, default_value = "backup")]
         label: String,
+        #[arg(long = "new-key-file")]
+        new_key_files: Vec<PathBuf>,
         #[arg(long)]
         generate_key_file: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["new_key_files", "generate_key_file"])]
+        reuse_current_keyfiles: bool,
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
         yubikey_slot: Option<u8>,
-        #[arg(long, conflicts_with = "yubikey_slot")]
+        #[arg(long)]
+        new_yubikey_serial: Option<u32>,
+        #[arg(long, conflicts_with_all = ["yubikey_slot", "new_yubikey_serial"])]
         yubikey_fido2: bool,
         #[arg(long)]
         same_password: bool,
@@ -139,6 +144,17 @@ enum SlotCommand {
     Revoke {
         slot_id: Uuid,
     },
+}
+
+struct NewSlotOptions<'a> {
+    label: &'a str,
+    new_key_files: &'a [PathBuf],
+    generate_key_file: Option<&'a Path>,
+    reuse_current_keyfiles: bool,
+    yubikey_slot: Option<u8>,
+    new_yubikey_serial: Option<u32>,
+    yubikey_fido2: bool,
+    same_password: bool,
 }
 
 struct Session {
@@ -181,7 +197,7 @@ fn main() -> anyhow::Result<()> {
             url,
             notes,
         } => {
-            let mut session = unlock_session(&cli, false)?;
+            let mut session = unlock_session(&cli)?;
             let password = read_password("Entry Password: ")?;
             let record = make_record(
                 title.clone(),
@@ -201,7 +217,7 @@ fn main() -> anyhow::Result<()> {
             url,
             notes,
         } => {
-            let mut session = unlock_session(&cli, false)?;
+            let mut session = unlock_session(&cli)?;
             let password = read_password("Entry Password: ")?;
             let record = make_record(
                 title.clone(),
@@ -215,7 +231,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::List => {
-            let session = unlock_session(&cli, false)?;
+            let session = unlock_session(&cli)?;
             for summary in session.vault.list_summaries()? {
                 println!(
                     "{} | rev {} | {} ({})",
@@ -229,7 +245,7 @@ fn main() -> anyhow::Result<()> {
             reveal,
             password_only,
         } => {
-            let session = unlock_session(&cli, false)?;
+            let session = unlock_session(&cli)?;
             let record = session.vault.get_item(id)?;
             if *password_only {
                 let mut stdout = std::io::stdout();
@@ -250,14 +266,21 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Delete { id } => {
-            let mut session = unlock_session(&cli, false)?;
+            let mut session = unlock_session(&cli)?;
             session.vault.delete_item(id)?;
             println!("Deleted {id}");
             Ok(())
         }
         Command::RotatePassword => rotate_password(&cli),
         Command::ExportPubkey { out } => {
-            let session = unlock_session(&cli, false)?;
+            if let Some(path) = out
+                && (path == &cli.vault
+                    || path.as_path() == Path::new(DEFAULT_KEYFILE)
+                    || cli.key_file.contains(path))
+            {
+                bail!("public key export path overlaps vault or keyfile material");
+            }
+            let session = unlock_session(&cli)?;
             let bundle = RecipientKeyBundle::from_public_key(session.vault.public_key());
             let json = serde_json::to_string_pretty(&bundle)?;
             if let Some(path) = out {
@@ -272,7 +295,7 @@ fn main() -> anyhow::Result<()> {
         Command::Slot {
             command: SlotCommand::List,
         } => {
-            let session = unlock_session(&cli, false)?;
+            let session = unlock_session(&cli)?;
             let active = session.vault.unlocked_via_slot_id();
             for slot in session.vault.list_slots()? {
                 print_slot(&slot, active);
@@ -283,23 +306,31 @@ fn main() -> anyhow::Result<()> {
             command:
                 SlotCommand::Add {
                     label,
+                    new_key_files,
                     generate_key_file,
+                    reuse_current_keyfiles,
                     yubikey_slot,
+                    new_yubikey_serial,
                     yubikey_fido2,
                     same_password,
                 },
         } => slot_add(
             &cli,
-            label,
-            generate_key_file.as_deref(),
-            *yubikey_slot,
-            *yubikey_fido2,
-            *same_password,
+            NewSlotOptions {
+                label,
+                new_key_files,
+                generate_key_file: generate_key_file.as_deref(),
+                reuse_current_keyfiles: *reuse_current_keyfiles,
+                yubikey_slot: *yubikey_slot,
+                new_yubikey_serial: *new_yubikey_serial,
+                yubikey_fido2: *yubikey_fido2,
+                same_password: *same_password,
+            },
         ),
         Command::Slot {
             command: SlotCommand::Revoke { slot_id },
         } => {
-            let mut session = unlock_session(&cli, false)?;
+            let mut session = unlock_session(&cli)?;
             let active = session.vault.unlocked_via_slot_id();
             let factors = UnlockFactors {
                 master_password: &session.master_password,
@@ -333,6 +364,16 @@ fn init(
     if cli.key_file.iter().any(|path| path == &cli.vault) {
         bail!("vault and keyfile paths must be different");
     }
+    let mut unique_paths = BTreeSet::new();
+    if cli.key_file.iter().any(|path| !unique_paths.insert(path)) {
+        bail!("duplicate keyfile paths supplied");
+    }
+    if generate_key_file && cli.key_file.iter().any(|path| path.exists()) {
+        bail!("--generate-key-file requires all explicit keyfile paths to be new");
+    }
+    if cli.no_key_file && yubikey_slot.is_none() && !yubikey_fido2 {
+        bail!("initialization requires at least one keyfile or YubiKey");
+    }
 
     let default_keyfile = PathBuf::from(DEFAULT_KEYFILE);
     if cli.key_file.is_empty()
@@ -341,15 +382,10 @@ fn init(
     {
         bail!("default keyfile path already exists or overlaps the vault");
     }
-    let provider = CliHardwareProvider {
-        serial_override: cli.yubikey_serial,
-    };
-    let yubikey_config = hardware_config(&provider, yubikey_slot, yubikey_fido2)?;
-    if cli.no_key_file && yubikey_config.is_none() {
-        bail!("initialization requires at least one keyfile or YubiKey");
-    }
     let master_password =
         confirm_master_password("Master Password: ", "Confirm Master Password: ")?;
+    let provider = CliHardwareProvider::new(cli.yubikey_serial);
+    let yubikey_config = hardware_config(&provider, yubikey_slot, yubikey_fido2)?;
 
     let mut generated_paths = Vec::new();
     let keyfile_paths = if cli.no_key_file {
@@ -361,10 +397,7 @@ fn init(
     } else {
         let mut paths = Vec::new();
         for path in &cli.key_file {
-            if !path.exists() || (generate_key_file && path.exists()) {
-                if generate_key_file && path.exists() {
-                    bail!("refusing to overwrite keyfile: {}", path.display());
-                }
+            if !path.exists() {
                 generate_keyfile(path)?;
                 generated_paths.push(path.clone());
             }
@@ -413,17 +446,13 @@ fn init(
     Ok(())
 }
 
-fn unlock_session(cli: &Cli, slot_add: bool) -> anyhow::Result<Session> {
+fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
     let master_password = read_password("Master Password: ")?;
-    let explicit_paths = if slot_add {
-        &cli.current_key_file
-    } else {
-        &cli.key_file
-    };
-    let mut paths = explicit_paths.clone();
-    if paths.is_empty()
+    let mut paths = cli.key_file.clone();
+    if cli.key_file.is_empty()
         && !cli.no_key_file
-        && (!cli.yubikey || slot_add)
+        && !cli.yubikey
+        && cli.yubikey_serial.is_none()
         && Path::new(DEFAULT_KEYFILE).exists()
     {
         paths.push(PathBuf::from(DEFAULT_KEYFILE));
@@ -438,9 +467,7 @@ fn unlock_session(cli: &Cli, slot_add: bool) -> anyhow::Result<Session> {
         Some(derive_keyfiles_factor(&path_refs)?)
     };
     let hardware_provider = if cli.yubikey || cli.yubikey_serial.is_some() {
-        Some(CliHardwareProvider {
-            serial_override: cli.yubikey_serial,
-        })
+        Some(CliHardwareProvider::new(cli.yubikey_serial))
     } else {
         None
     };
@@ -463,26 +490,31 @@ fn unlock_session(cli: &Cli, slot_add: bool) -> anyhow::Result<Session> {
     })
 }
 
-fn slot_add(
-    cli: &Cli,
-    label: &str,
-    generate_key_file: Option<&Path>,
-    yubikey_slot: Option<u8>,
-    yubikey_fido2: bool,
-    same_password: bool,
-) -> anyhow::Result<()> {
-    let mut session = unlock_session(cli, true)?;
-    let provider = CliHardwareProvider {
-        serial_override: cli.yubikey_serial,
-    };
-    let yubikey_config = hardware_config(&provider, yubikey_slot, yubikey_fido2)?;
-    let mut generated = false;
-    if let Some(path) = generate_key_file {
-        generate_keyfile(path)?;
-        generated = true;
+fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
+    let has_explicit_factor = !options.new_key_files.is_empty()
+        || options.generate_key_file.is_some()
+        || options.reuse_current_keyfiles
+        || options.yubikey_slot.is_some()
+        || options.yubikey_fido2;
+    if !has_explicit_factor {
+        bail!("slot add requires an explicit new-slot possession factor");
     }
-    let mut paths = cli.key_file.clone();
-    if let Some(path) = generate_key_file {
+    if let Some(path) = options.generate_key_file
+        && (path.exists()
+            || path == cli.vault
+            || options.new_key_files.contains(&path.to_path_buf()))
+    {
+        bail!("generated keyfile path exists or overlaps another protected path");
+    }
+
+    let mut session = unlock_session(cli)?;
+    let provider = CliHardwareProvider::new(options.new_yubikey_serial);
+    let yubikey_config = hardware_config(&provider, options.yubikey_slot, options.yubikey_fido2)?;
+    if let Some(path) = options.generate_key_file {
+        generate_keyfile(path)?;
+    }
+    let mut paths = options.new_key_files.to_vec();
+    if let Some(path) = options.generate_key_file {
         paths.push(path.to_path_buf());
     }
     let path_refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
@@ -492,24 +524,22 @@ fn slot_add(
         match derive_keyfiles_factor(&path_refs) {
             Ok(factor) => Some(factor),
             Err(error) => {
-                if generated && let Some(path) = generate_key_file {
+                if let Some(path) = options.generate_key_file {
                     let _ = fs::remove_file(path);
                 }
                 return Err(error.into());
             }
         }
     };
-    let keyfile_factor = if derived_keyfile.is_some() {
-        derived_keyfile.as_ref()
-    } else if yubikey_config.is_none() {
+    let keyfile_factor = if options.reuse_current_keyfiles {
+        if session.keyfile_factor.is_none() {
+            bail!("the current slot has no keyfile to reuse");
+        }
         session.keyfile_factor.as_ref()
     } else {
-        None
+        derived_keyfile.as_ref()
     };
-    if keyfile_factor.is_none() && yubikey_config.is_none() {
-        bail!("a new slot requires a keyfile or YubiKey");
-    }
-    let new_password = if same_password {
+    let new_password = if options.same_password {
         None
     } else {
         Some(confirm_master_password(
@@ -519,7 +549,7 @@ fn slot_add(
     };
     let new_password = new_password.as_ref().unwrap_or(&session.master_password);
     let enrollment = NewSlotEnrollment {
-        label: label.to_owned(),
+        label: options.label.to_owned(),
         master_password: new_password,
         keyfile_factor,
         yubikey: yubikey_config
@@ -538,8 +568,7 @@ fn slot_add(
         target_slot_id: Some(active),
     };
     let result = session.vault.add_slot(factors, enrollment);
-    if generated
-        && let Some(path) = generate_key_file
+    if let Some(path) = options.generate_key_file
         && result.is_err()
     {
         let _ = fs::remove_file(path);
@@ -550,7 +579,7 @@ fn slot_add(
 }
 
 fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
-    let mut session = unlock_session(cli, false)?;
+    let mut session = unlock_session(cli)?;
     let active = session.vault.unlocked_via_slot_id();
     let slots = session.vault.list_slots()?;
     let current = slots
@@ -607,11 +636,13 @@ fn hardware_config(
         };
         return Ok(Some(YubiKeyConfig::OtpHmacSha1 {
             slot,
-            serial: provider.serial_override,
+            serial: provider
+                .serial_override
+                .or_else(detect_single_yubikey_serial),
         }));
     }
     if yubikey_fido2 {
-        let credential_id = enroll_fido2_credential(FIDO2_RP_ID)?;
+        let credential_id = provider.enroll_fido2_credential(FIDO2_RP_ID)?;
         let config = YubiKeyConfig::Fido2HmacSecret {
             rp_id: FIDO2_RP_ID.into(),
             credential_id,

@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Verify signed commits with GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          commits="$RUNNER_TEMP/commits-to-verify"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '.[].sha' > "$commits"
+          else
+            printf '%s\n' "$HEAD_SHA" > "$commits"
+          fi
+          while IFS= read -r sha; do
+            [[ -n "$sha" ]] || continue
+            verified="$(gh api "repos/$REPO/commits/$sha" --jq '.commit.verification.verified')"
+            if [[ "$verified" != "true" ]]; then
+              printf 'Commit %s is not GitHub-verified; signed commits are mandatory.\n' "$sha" >&2
+              exit 1
+            fi
+          done < "$commits"
+      - name: Reject secrets, vaults, and vendored patches
+        run: |
+          set -euo pipefail
+          git ls-files > "$RUNNER_TEMP/tracked-files"
+          while IFS= read -r file; do
+            case "$file" in
+              *.example) continue ;;
+              *.vault*|*.key|vendor/*|.env|.env.*)
+                printf 'Forbidden tracked file: %s\n' "$file" >&2
+                exit 1
+                ;;
+            esac
+          done < "$RUNNER_TEMP/tracked-files"
+          while IFS= read -r manifest; do
+            if grep -F '[patch.' "$manifest"; then
+              printf 'Patch sections are forbidden in %s\n' "$manifest" >&2
+              exit 1
+            fi
+          done < <(git ls-files '*Cargo.toml')
+      - run: cargo fmt --all -- --check
+      - run: cargo package --workspace --list
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+      - name: cargo-audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ github.token }}
+
+  test-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Default build without system development packages
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked --release
+      - name: Install Linux HID development packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+      - name: Full hardware feature build
+        run: |
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo test --workspace --all-features --locked --release

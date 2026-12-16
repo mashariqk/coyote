@@ -1,0 +1,81 @@
+// Copyright 2026 Mashariq Khan and Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{fs, path::Path, process::Command};
+
+use tempfile::TempDir;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_coyote")
+}
+
+#[test]
+fn notice_outputs_clean_plain_text_attribution() {
+    let output = Command::new(binary()).arg("notice").output().unwrap();
+    assert!(output.status.success());
+    let expected = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../NOTICE")).unwrap();
+    assert_eq!(output.stdout, expected);
+    assert!(!output.stdout.windows(2).any(|window| window == b"]("));
+}
+
+#[test]
+fn keyfile_generate_creates_0600_file_and_refuses_overwrite() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("generated.key");
+    let output = Command::new(binary())
+        .args(["keyfile", "generate"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(fs::metadata(&path).unwrap().len() > 0);
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let before = fs::read(&path).unwrap();
+    let second = Command::new(binary())
+        .args(["keyfile", "generate"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn init_rejects_no_possession_factor_before_prompting() {
+    let directory = TempDir::new().unwrap();
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("init")
+        .arg("--no-key-file")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("requires at least one keyfile or YubiKey")
+    );
+    assert!(!directory.path().join("coyote.vault").exists());
+}
+
+#[test]
+fn slot_add_rejects_missing_explicit_new_factor_before_unlock() {
+    let directory = TempDir::new().unwrap();
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["slot", "add"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("requires an explicit new-slot possession factor")
+    );
+}

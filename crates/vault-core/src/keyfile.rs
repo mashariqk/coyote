@@ -19,15 +19,17 @@ pub const MAX_KEYFILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_KEYFILES_PER_SLOT: usize = 8;
 pub const GENERATED_KEYFILE_RANDOM_BYTES: usize = 64;
 
-const STREAM_DOMAIN: &[u8] = b"coyote:v3:cnsa2:keyfile-stream-v1:";
-const COMBINER_SALT: &[u8] = b"coyote:v3:cnsa2:keyfile-combiner-salt";
-const COMBINER_INFO: &[u8] = b"coyote:v3:cnsa2:keyfile-factor-v1";
+const STREAM_DOMAIN: &[u8] = b"coyote:v1:cnsa2:keyfile-stream-v1:";
+const COMBINER_SALT: &[u8] = b"coyote:v1:cnsa2:keyfile-combiner-salt";
+const COMBINER_INFO: &[u8] = b"coyote:v1:cnsa2:keyfile-factor-v1";
 const READ_BUFFER_BYTES: usize = 65_536;
 
 pub fn generate_keyfile_bytes() -> Result<Zeroizing<String>, VaultError> {
     let mut random = Zeroizing::new([0u8; GENERATED_KEYFILE_RANDOM_BYTES]);
     getrandom::fill(random.as_mut_slice()).map_err(|_| VaultError::Rng)?;
-    let mut encoded = Zeroizing::new(STANDARD_NO_PAD.encode(random.as_slice()));
+    let capacity = GENERATED_KEYFILE_RANDOM_BYTES.div_ceil(3) * 4 + 1;
+    let mut encoded = Zeroizing::new(String::with_capacity(capacity));
+    STANDARD_NO_PAD.encode_string(random.as_slice(), &mut encoded);
     encoded.push('\n');
     Ok(encoded)
 }
@@ -48,15 +50,10 @@ pub fn check_keyfile_permissions(path: &Path) -> Result<bool, VaultError> {
 
 pub fn derive_keyfiles_factor(paths: &[&Path]) -> Result<LockedKey, VaultError> {
     validate_keyfile_count(paths.len())?;
+    #[cfg(unix)]
+    let mut file_identities = BTreeSet::new();
+    #[cfg(not(unix))]
     let mut canonical_paths = BTreeSet::new();
-    for path in paths {
-        let canonical = std::fs::canonicalize(path)?;
-        if !canonical_paths.insert(canonical) {
-            return Err(VaultError::InvalidKeyfile(
-                "duplicate keyfile paths supplied".into(),
-            ));
-        }
-    }
 
     let mut digests = Vec::with_capacity(paths.len());
     for path in paths {
@@ -73,6 +70,21 @@ pub fn derive_keyfiles_factor(paths: &[&Path]) -> Result<LockedKey, VaultError> 
         if metadata.len() > MAX_KEYFILE_BYTES {
             return Err(VaultError::InvalidKeyfile(
                 "keyfile exceeds 64 MiB limit".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !file_identities.insert((metadata.dev(), metadata.ino())) {
+                return Err(VaultError::InvalidKeyfile(
+                    "duplicate keyfile paths supplied".into(),
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        if !canonical_paths.insert(std::fs::canonicalize(path)?) {
+            return Err(VaultError::InvalidKeyfile(
+                "duplicate keyfile paths supplied".into(),
             ));
         }
         digests.push(digest_reader(file)?);

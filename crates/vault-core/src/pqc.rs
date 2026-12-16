@@ -12,10 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     VaultError,
-    crypto::{
-        DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey, bytes_to_array,
-        zeroizing_array,
-    },
+    crypto::{DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey, bytes_to_array},
     memory::{LockedHybridSeed, LockedKey},
 };
 
@@ -24,9 +21,9 @@ pub const MLKEM1024_PK_LEN: usize = 1568;
 pub const MLKEM1024_CT_LEN: usize = 1568;
 const MLKEM1024_SK_LEN: usize = 3168;
 const HYBRID_SUITE: &str = "X25519-ML-KEM-1024-HKDF-SHA384-AES-256-GCM";
-const KEM_INFO_PREFIX: &[u8] = b"coyote:v3:cnsa2:hybrid-kem:x25519-mlkem1024:";
-const SHARE_SUBKEY_INFO: &[u8] = b"coyote:v3:cnsa2:share-payload-subkey";
-const SHARE_AAD_PREFIX: &[u8] = b"coyote:v3:cnsa2:share-payload-aad:";
+const KEM_INFO_PREFIX: &[u8] = b"coyote:v1:cnsa2:hybrid-kem:x25519-mlkem1024:";
+const SHARE_SUBKEY_INFO: &[u8] = b"coyote:v1:cnsa2:share-payload-subkey";
+const SHARE_AAD_PREFIX: &[u8] = b"coyote:v1:cnsa2:share-payload-aad:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridPublicKey {
@@ -99,7 +96,7 @@ pub struct RecipientKeyBundle {
 impl RecipientKeyBundle {
     pub fn from_public_key(public_key: &HybridPublicKey) -> Self {
         Self {
-            version: 2,
+            version: 1,
             suite: HYBRID_SUITE.to_owned(),
             x25519_public_key: STANDARD_NO_PAD.encode(public_key.x25519_pk),
             mlkem1024_public_key: STANDARD_NO_PAD.encode(public_key.mlkem1024_pk.as_slice()),
@@ -107,7 +104,7 @@ impl RecipientKeyBundle {
     }
 
     pub fn to_public_key(&self) -> Result<HybridPublicKey, VaultError> {
-        if self.version != 2 || self.suite != HYBRID_SUITE {
+        if self.version != 1 || self.suite != HYBRID_SUITE {
             return Err(VaultError::InvalidPublicKey);
         }
         let x25519_bytes = decode_base64_flexible(&self.x25519_public_key)
@@ -361,10 +358,4 @@ pub mod vec_base64_flexible {
         }
         Ok(decoded.to_vec())
     }
-}
-
-pub(crate) fn locked_key_from_base64(encoded: &str) -> Result<LockedKey, VaultError> {
-    let decoded = decode_base64_flexible(encoded).map_err(|_| VaultError::AuthenticationFailed)?;
-    let mut bytes = zeroizing_array::<32>(&decoded)?;
-    LockedKey::from_mut_array(&mut bytes)
 }

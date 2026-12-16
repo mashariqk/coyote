@@ -1,0 +1,195 @@
+// Copyright 2026 Mashariq Khan and Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{fs, path::Path, path::PathBuf};
+
+use rusqlite::Connection;
+use tempfile::TempDir;
+use vault_core::{
+    crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, KdfParams},
+    envelope::PAD_BLOCK_SIZE,
+    keyfile::derive_keyfile_slices_factor,
+    memory::ISOLATED_PAGE_ALIGN,
+    storage::{FORMAT_VERSION, NewSlotEnrollment, Vault},
+};
+
+const COPYRIGHT: &str = "// Copyright 2026 Mashariq Khan and Coyote Contributors";
+const SPDX: &str = "// SPDX-License-Identifier: Apache-2.0";
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn rust_files(directory: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_rust_files(directory, &mut files);
+    files
+}
+
+fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_rust_files(&path, files);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+fn assert_spdx(path: &Path) {
+    let source = fs::read_to_string(path).unwrap();
+    assert!(source.starts_with(COPYRIGHT), "missing copyright: {path:?}");
+    assert!(
+        source.lines().nth(1) == Some(SPDX),
+        "missing SPDX header: {path:?}"
+    );
+}
+
+#[test]
+fn test_vault_core_forbids_unsafe_panics_indexing_and_io_pollution() {
+    let root = workspace();
+    let lib = fs::read_to_string(root.join("crates/vault-core/src/lib.rs")).unwrap();
+    assert!(lib.contains("#![forbid(unsafe_code)]"));
+    for lint in [
+        "clippy::unwrap_used",
+        "clippy::expect_used",
+        "clippy::panic",
+        "clippy::todo",
+        "clippy::unimplemented",
+        "clippy::indexing_slicing",
+        "clippy::dbg_macro",
+        "clippy::print_stdout",
+        "clippy::print_stderr",
+    ] {
+        assert!(lib.contains(lint), "missing forbidden lint {lint}");
+        assert!(lib.contains("forbid("));
+    }
+
+    for path in rust_files(&root.join("crates/vault-core/src")) {
+        assert_spdx(&path);
+        let source = fs::read_to_string(&path).unwrap();
+        for forbidden in [
+            "std::process::Command",
+            "std::env::var",
+            "std::net",
+            "println!(",
+            "eprintln!(",
+            "dbg!(",
+            "#[allow(clippy::",
+            "unsafe ",
+            "coyote:v2:",
+            "coyote:v3:",
+        ] {
+            assert!(!source.contains(forbidden), "{forbidden} found in {path:?}");
+        }
+    }
+}
+
+#[test]
+fn test_workspace_manifest_release_profile_and_no_patches() {
+    let root = workspace();
+    for path in [
+        root.join("Cargo.toml"),
+        root.join("crates/vault-core/Cargo.toml"),
+        root.join("crates/vault-cli/Cargo.toml"),
+    ] {
+        let manifest = fs::read_to_string(path).unwrap();
+        assert!(
+            manifest.contains("license = \"Apache-2.0\"")
+                || manifest.contains("license.workspace = true")
+        );
+        assert!(!manifest.contains("MIT"));
+        assert!(!manifest.contains("[patch."));
+        assert!(!manifest.contains("vendor/"));
+        assert!(!manifest.contains("git ="));
+    }
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    for setting in [
+        "[profile.release]",
+        "lto = true",
+        "codegen-units = 1",
+        "panic = \"abort\"",
+        "strip = true",
+    ] {
+        assert!(root_manifest.contains(setting));
+    }
+}
+
+#[test]
+fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
+    assert_eq!(FORMAT_VERSION, 1);
+    const {
+        assert!(DEFAULT_M_COST_KIB >= 262_144);
+        assert!(DEFAULT_T_COST >= 3);
+        assert!(DEFAULT_P_COST >= 4);
+        assert!(PAD_BLOCK_SIZE >= 512);
+        assert!(ISOLATED_PAGE_ALIGN >= 16_384);
+    }
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("schema.vault");
+    let keyfile = derive_keyfile_slices_factor(&[b"schema-test-keyfile"]).unwrap();
+    Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &secrecy::SecretString::from("test password"),
+            keyfile_factor: Some(&keyfile),
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing().unwrap(),
+        },
+    )
+    .unwrap();
+
+    let conn = Connection::open(path).unwrap();
+    let item_columns = table_columns(&conn, "vault_items");
+    assert_eq!(
+        item_columns,
+        ["id", "revision", "record_salt", "nonce", "ciphertext"]
+    );
+    let header_columns = table_columns(&conn, "vault_header");
+    assert_eq!(
+        header_columns,
+        [
+            "id",
+            "version",
+            "identity_salt",
+            "identity_nonce",
+            "wrapped_identity_seed",
+            "slots_manifest_salt",
+            "slots_manifest_nonce",
+            "wrapped_slots_manifest",
+            "x25519_public_key",
+            "mlkem1024_public_key",
+        ]
+    );
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap();
+    rows.map(|row| row.unwrap()).collect()
+}
+
+#[test]
+fn test_cli_contains_at_most_one_unix_rlimit_unsafe_block_and_spdx_headers() {
+    let root = workspace();
+    let files = rust_files(&root.join("crates/vault-cli/src"));
+    assert!(!files.is_empty());
+    let mut unsafe_count = 0usize;
+    for path in files {
+        assert_spdx(&path);
+        let source = fs::read_to_string(&path).unwrap();
+        unsafe_count += source.matches("unsafe").count();
+        if source.contains("unsafe") {
+            assert!(path.ends_with("main.rs"));
+            assert!(source.contains("RLIMIT_CORE"));
+        }
+    }
+    assert!(unsafe_count <= 1);
+}

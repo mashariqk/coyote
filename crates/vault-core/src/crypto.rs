@@ -30,11 +30,8 @@ pub const MAX_P_COST: u32 = 16;
 pub const FACTOR_KEYFILE: u8 = 0b0000_0001;
 pub const FACTOR_YUBIKEY: u8 = 0b0000_0010;
 
-const KEK_INFO: &[u8] = b"coyote:v3:cnsa2:kek";
-const DEK_WRAP_INFO: &[u8] = b"coyote:v3:cnsa2:dek-wrap-subkey";
-const IDENTITY_WRAP_INFO: &[u8] = b"coyote:v3:cnsa2:identity-wrap-subkey";
-const HEADER_DEK_AAD_PREFIX: &[u8] = b"coyote:v3:cnsa2:header-dek-aad:";
-const IDENTITY_SEED_AAD_PREFIX: &[u8] = b"coyote:v3:cnsa2:identity-seed-aad:";
+const IDENTITY_WRAP_INFO: &[u8] = b"coyote:v1:cnsa2:identity-wrap-subkey";
+const IDENTITY_SEED_AAD_PREFIX: &[u8] = b"coyote:v1:cnsa2:identity-seed-aad:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,38 +90,6 @@ pub struct DerivedAeadEnvelope {
     pub salt: [u8; 32],
     pub nonce: [u8; 12],
     pub ciphertext: Vec<u8>,
-}
-
-pub fn derive_kek(
-    master_password: &SecretString,
-    secret_key: &LockedKey,
-    params: &KdfParams,
-) -> Result<LockedKey, VaultError> {
-    params.validate()?;
-    let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(48))
-        .map_err(|_| VaultError::Crypto("invalid Argon2id parameters"))?;
-    let argon2 = Argon2::new_with_secret(
-        secret_key.expose(),
-        Algorithm::Argon2id,
-        Version::V0x13,
-        argon_params,
-    )
-    .map_err(|_| VaultError::Crypto("invalid Argon2id secret configuration"))?;
-
-    let mut muk = Zeroizing::new([0u8; 48]);
-    argon2
-        .hash_password_into(
-            master_password.expose_secret().as_bytes(),
-            &params.salt,
-            muk.as_mut_slice(),
-        )
-        .map_err(|_| VaultError::Crypto("Argon2id derivation failed"))?;
-
-    let hkdf = Hkdf::<Sha384>::new(Some(&params.salt), muk.as_slice());
-    let mut kek = Zeroizing::new([0u8; 32]);
-    hkdf.expand(KEK_INFO, kek.as_mut_slice())
-        .map_err(|_| VaultError::Crypto("HKDF-SHA384 expansion failed"))?;
-    LockedKey::from_mut_array(&mut kek)
 }
 
 fn derive_aead_subkey(
@@ -202,54 +167,6 @@ pub fn aead_open_with_subkey(
     Ok(Zeroizing::new(plaintext))
 }
 
-pub fn header_dek_aad(
-    version: u32,
-    params: &KdfParams,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
-) -> Vec<u8> {
-    let canonical = params.canonical_bytes();
-    let mut aad = Vec::with_capacity(
-        HEADER_DEK_AAD_PREFIX.len() + 4 + canonical.len() + X25519_PK_LEN + MLKEM1024_PK_LEN,
-    );
-    aad.extend_from_slice(HEADER_DEK_AAD_PREFIX);
-    aad.extend_from_slice(&version.to_le_bytes());
-    aad.extend_from_slice(&canonical);
-    aad.extend_from_slice(x25519_pk);
-    aad.extend_from_slice(mlkem_pk);
-    aad
-}
-
-pub fn wrap_dek(
-    kek: &LockedKey,
-    dek: &LockedKey,
-    version: u32,
-    params: &KdfParams,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
-) -> Result<DerivedAeadEnvelope, VaultError> {
-    let aad = header_dek_aad(version, params, x25519_pk, mlkem_pk);
-    aead_seal_with_subkey(kek.expose(), DEK_WRAP_INFO, dek.expose(), &aad)
-}
-
-pub fn unwrap_dek(
-    kek: &LockedKey,
-    envelope: &DerivedAeadEnvelope,
-    version: u32,
-    params: &KdfParams,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
-) -> Result<LockedKey, VaultError> {
-    let aad = header_dek_aad(version, params, x25519_pk, mlkem_pk);
-    let plaintext = aead_open_with_subkey(kek.expose(), DEK_WRAP_INFO, envelope, &aad)?;
-    if plaintext.len() != 32 {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let mut dek = Zeroizing::new([0u8; 32]);
-    dek.as_mut_slice().copy_from_slice(&plaintext);
-    LockedKey::from_mut_array(&mut dek)
-}
-
 pub fn identity_seed_aad(
     version: u32,
     x25519_pk: &[u8; X25519_PK_LEN],
@@ -296,17 +213,6 @@ pub(crate) fn bytes_to_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Va
     <[u8; N]>::try_from(bytes).map_err(|_| VaultError::AuthenticationFailed)
 }
 
-pub(crate) fn zeroizing_array<const N: usize>(
-    bytes: &[u8],
-) -> Result<Zeroizing<[u8; N]>, VaultError> {
-    if bytes.len() != N {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let mut output = Zeroizing::new([0u8; N]);
-    output.copy_from_slice(bytes);
-    Ok(output)
-}
-
 pub fn derive_composite_pepper(
     salt: &[u8; 16],
     keyfile_factor: Option<&LockedKey>,
@@ -335,7 +241,7 @@ pub fn derive_composite_pepper(
     }
     let hkdf = Hkdf::<Sha384>::new(Some(salt), &ikm);
     let mut pepper = Zeroizing::new([0u8; 32]);
-    hkdf.expand(b"coyote:v3:cnsa2:composite-pepper", pepper.as_mut_slice())
+    hkdf.expand(b"coyote:v1:cnsa2:composite-pepper", pepper.as_mut_slice())
         .map_err(|_| VaultError::Crypto("HKDF-SHA384 expansion failed"))?;
     Ok((factor_mask, LockedKey::from_mut_array(&mut pepper)?))
 }
@@ -365,34 +271,35 @@ pub fn derive_slot_kek(
         .map_err(|_| VaultError::Crypto("Argon2id derivation failed"))?;
     let hkdf = Hkdf::<Sha384>::new(Some(&params.salt), muk.as_slice());
     let mut kek = Zeroizing::new([0u8; 32]);
-    hkdf.expand(b"coyote:v3:cnsa2:slot-kek", kek.as_mut_slice())
+    hkdf.expand(b"coyote:v1:cnsa2:slot-kek", kek.as_mut_slice())
         .map_err(|_| VaultError::Crypto("HKDF-SHA384 expansion failed"))?;
     LockedKey::from_mut_array(&mut kek)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn slot_dek_aad(
-    version: u32,
-    slot_id: &Uuid,
-    label: &str,
-    factor_mask: u8,
-    params: &KdfParams,
-    yubikey: Option<(&YubiKeyConfig, &[u8; 32])>,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
-) -> Result<Vec<u8>, VaultError> {
-    if factor_mask == 0 || factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0 {
+pub struct SlotBinding<'a> {
+    pub version: u32,
+    pub slot_id: &'a Uuid,
+    pub label: &'a str,
+    pub factor_mask: u8,
+    pub params: &'a KdfParams,
+    pub yubikey: Option<(&'a YubiKeyConfig, &'a [u8; 32])>,
+    pub x25519_pk: &'a [u8; X25519_PK_LEN],
+    pub mlkem_pk: &'a [u8; MLKEM1024_PK_LEN],
+}
+
+pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
+    if binding.factor_mask == 0 || binding.factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0 {
         return Err(VaultError::Crypto("invalid slot factor mask"));
     }
     let mut aad = Vec::new();
-    aad.extend_from_slice(b"coyote:v3:cnsa2:slot-dek-aad:");
-    aad.extend_from_slice(&version.to_le_bytes());
-    aad.extend_from_slice(slot_id.as_bytes());
-    aad.extend_from_slice(&(label.len() as u32).to_le_bytes());
-    aad.extend_from_slice(label.as_bytes());
-    aad.push(factor_mask);
-    aad.extend_from_slice(&params.canonical_bytes());
-    if let Some((config, challenge)) = yubikey {
+    aad.extend_from_slice(b"coyote:v1:cnsa2:slot-dek-aad:");
+    aad.extend_from_slice(&binding.version.to_le_bytes());
+    aad.extend_from_slice(binding.slot_id.as_bytes());
+    aad.extend_from_slice(&(binding.label.len() as u32).to_le_bytes());
+    aad.extend_from_slice(binding.label.as_bytes());
+    aad.push(binding.factor_mask);
+    aad.extend_from_slice(&binding.params.canonical_bytes());
+    if let Some((config, challenge)) = binding.yubikey {
         config.validate()?;
         aad.push(1);
         aad.extend_from_slice(challenge);
@@ -402,69 +309,34 @@ pub fn slot_dek_aad(
     } else {
         aad.push(0);
     }
-    aad.extend_from_slice(x25519_pk);
-    aad.extend_from_slice(mlkem_pk);
+    aad.extend_from_slice(binding.x25519_pk);
+    aad.extend_from_slice(binding.mlkem_pk);
     Ok(aad)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn wrap_slot_dek(
     kek: &LockedKey,
     dek: &LockedKey,
-    version: u32,
-    slot_id: &Uuid,
-    label: &str,
-    factor_mask: u8,
-    params: &KdfParams,
-    yubikey: Option<(&YubiKeyConfig, &[u8; 32])>,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+    binding: &SlotBinding<'_>,
 ) -> Result<DerivedAeadEnvelope, VaultError> {
-    let aad = slot_dek_aad(
-        version,
-        slot_id,
-        label,
-        factor_mask,
-        params,
-        yubikey,
-        x25519_pk,
-        mlkem_pk,
-    )?;
+    let aad = slot_dek_aad(binding)?;
     aead_seal_with_subkey(
         kek.expose(),
-        b"coyote:v3:cnsa2:slot-dek-wrap-subkey",
+        b"coyote:v1:cnsa2:slot-dek-wrap-subkey",
         dek.expose(),
         &aad,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn unwrap_slot_dek(
     kek: &LockedKey,
     envelope: &DerivedAeadEnvelope,
-    version: u32,
-    slot_id: &Uuid,
-    label: &str,
-    factor_mask: u8,
-    params: &KdfParams,
-    yubikey: Option<(&YubiKeyConfig, &[u8; 32])>,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+    binding: &SlotBinding<'_>,
 ) -> Result<LockedKey, VaultError> {
-    let aad = slot_dek_aad(
-        version,
-        slot_id,
-        label,
-        factor_mask,
-        params,
-        yubikey,
-        x25519_pk,
-        mlkem_pk,
-    )
-    .map_err(|_| VaultError::AuthenticationFailed)?;
+    let aad = slot_dek_aad(binding).map_err(|_| VaultError::AuthenticationFailed)?;
     let plaintext = aead_open_with_subkey(
         kek.expose(),
-        b"coyote:v3:cnsa2:slot-dek-wrap-subkey",
+        b"coyote:v1:cnsa2:slot-dek-wrap-subkey",
         envelope,
         &aad,
     )?;
@@ -483,7 +355,7 @@ pub fn slots_manifest_aad(
     all_slots_sha384: &[u8; 48],
 ) -> Vec<u8> {
     let mut aad = Vec::new();
-    aad.extend_from_slice(b"coyote:v3:cnsa2:slots-manifest-aad:");
+    aad.extend_from_slice(b"coyote:v1:cnsa2:slots-manifest-aad:");
     aad.extend_from_slice(&version.to_le_bytes());
     aad.extend_from_slice(x25519_pk);
     aad.extend_from_slice(mlkem_pk);
@@ -502,7 +374,7 @@ pub fn wrap_slots_manifest(
     let aad = slots_manifest_aad(version, x25519_pk, mlkem_pk, all_slots_sha384);
     aead_seal_with_subkey(
         dek.expose(),
-        b"coyote:v3:cnsa2:slots-manifest-subkey",
+        b"coyote:v1:cnsa2:slots-manifest-subkey",
         &slot_count.to_le_bytes(),
         &aad,
     )
@@ -519,7 +391,7 @@ pub fn unwrap_slots_manifest(
     let aad = slots_manifest_aad(version, x25519_pk, mlkem_pk, all_slots_sha384);
     let plaintext = aead_open_with_subkey(
         dek.expose(),
-        b"coyote:v3:cnsa2:slots-manifest-subkey",
+        b"coyote:v1:cnsa2:slots-manifest-subkey",
         envelope,
         &aad,
     )?;

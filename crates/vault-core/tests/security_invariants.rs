@@ -1,6 +1,8 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+mod common;
+
 use std::{
     fs,
     path::Path,
@@ -10,7 +12,7 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use common::SimulatedYubiKey;
 use rusqlite::{Connection, params, types::Value};
 use secrecy::SecretString;
 use tempfile::TempDir;
@@ -19,7 +21,7 @@ use vault_core::{
     VaultError,
     crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, KdfParams},
     envelope::VaultRecord,
-    hardware::{NoHardwareProvider, SimulatedYubiKey, YubiKeyConfig, YubiKeyOtpSlot},
+    hardware::{NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot},
     keyfile::{derive_keyfile_slices_factor, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::{ISOLATED_PAGE_ALIGN, LockedHybridSeed, LockedKey},
     pqc::{HybridPublicKey, RecipientKeyBundle, seal_share_payload},
@@ -51,11 +53,33 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
 }
 
 fn init_vault(path: &Path, master_password: &str) -> (Vault, Zeroizing<String>) {
-    Vault::init_with_params(path, &password(master_password), fast_params()).unwrap()
+    let keyfile_bytes = generate_keyfile_bytes().unwrap();
+    let keyfile = derive_keyfile_slices_factor(&[keyfile_bytes.as_bytes()]).unwrap();
+    let vault = Vault::init_with_enrollment(
+        path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(master_password),
+            keyfile_factor: Some(&keyfile),
+            yubikey: None,
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    (vault, keyfile_bytes)
 }
 
 fn open_vault(path: &Path, master_password: &str, key: &str) -> Result<Vault, VaultError> {
-    Vault::open(path, &password(master_password), key)
+    let keyfile = derive_keyfile_slices_factor(&[key.as_bytes()])?;
+    Vault::open_with_factors(
+        path,
+        UnlockFactors {
+            master_password: &password(master_password),
+            keyfile_factor: Some(&keyfile),
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )
 }
 
 fn assert_authentication_failed<T>(result: Result<T, VaultError>) {
@@ -193,9 +217,38 @@ fn test_per_write_subkey_uniqueness_and_512b_padding_quantization() {
 fn test_every_header_and_item_column_tamper_fails_closed() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("tamper.vault");
-    let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
+    let key = generate_keyfile_bytes().unwrap();
+    let keyfile = derive_keyfile_slices_factor(&[key.as_bytes()]).unwrap();
+    let hardware = SimulatedYubiKey::new([9; 20], [8; 32], Some(99), vec![7; 32]).unwrap();
+    let config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot1,
+        serial: Some(99),
+    };
+    let mut vault = Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&keyfile),
+            yubikey: Some((&config, &hardware)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    let slot_id = vault.unlocked_via_slot_id();
     let item_id = vault.add_item(&record("target", "user", "pass")).unwrap();
     drop(vault);
+    let open = || {
+        Vault::open_with_factors(
+            &path,
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&keyfile),
+                hardware_provider: Some(&hardware),
+                target_slot_id: Some(slot_id),
+            },
+        )
+    };
 
     let header_columns = [
         "identity_salt",
@@ -216,7 +269,7 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
         conn.execute(&update, params![tampered]).unwrap();
         drop(conn);
 
-        assert_authentication_failed(open_vault(&path, OLD_PASSWORD, &key));
+        assert_authentication_failed(open());
 
         let conn = Connection::open(&path).unwrap();
         conn.execute(&update, params![original]).unwrap();
@@ -235,12 +288,42 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
             .unwrap();
         drop(conn);
 
-        let vault = open_vault(&path, OLD_PASSWORD, &key).unwrap();
+        let vault = open().unwrap();
         assert_authentication_failed(vault.get_item(&item_id));
         drop(vault);
 
         let conn = Connection::open(&path).unwrap();
         conn.execute(&update, params![original, item_id.to_string()])
+            .unwrap();
+    }
+
+    let slot_columns = [
+        "label",
+        "factor_mask",
+        "kdf_params_json",
+        "yubikey_challenge",
+        "yubikey_config_json",
+        "dek_salt",
+        "dek_nonce",
+        "wrapped_dek",
+        "created_at_unix",
+    ];
+    for column in slot_columns {
+        let conn = Connection::open(&path).unwrap();
+        let select = format!("SELECT {column} FROM vault_key_slots WHERE slot_id = ?1");
+        let original: Value = conn
+            .query_row(&select, params![slot_id.to_string()], |row| row.get(0))
+            .unwrap();
+        let tampered = flip_one_bit(&original);
+        let update = format!("UPDATE vault_key_slots SET {column} = ?1 WHERE slot_id = ?2");
+        conn.execute(&update, params![tampered, slot_id.to_string()])
+            .unwrap();
+        drop(conn);
+
+        assert_authentication_failed(open());
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(&update, params![original, slot_id.to_string()])
             .unwrap();
     }
 }
@@ -514,7 +597,17 @@ fn test_open_missing_vault_does_not_create_file_and_init_sets_0600() {
     );
 
     let original = fs::read(&vault_path).unwrap();
-    let result = Vault::init_with_params(&vault_path, &password(NEW_PASSWORD), fast_params());
+    let new_keyfile = derive_keyfile_slices_factor(&[b"new-keyfile"]).unwrap();
+    let result = Vault::init_with_enrollment(
+        &vault_path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(NEW_PASSWORD),
+            keyfile_factor: Some(&new_keyfile),
+            yubikey: None,
+            kdf_params: fast_params(),
+        },
+    );
     assert!(matches!(
         result,
         Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
@@ -526,37 +619,14 @@ fn test_open_missing_vault_does_not_create_file_and_init_sets_0600() {
 fn test_flexible_base64_padding_accepted_for_secret_key_and_public_key_bundle() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("base64.vault");
-    let mut raw_key = [0x24; 32];
-    let keyfile = LockedKey::from_mut_array(&mut raw_key).unwrap();
-    let key = STANDARD_NO_PAD.encode([0x24; 32]);
-    let vault = Vault::init_with_enrollment(
-        &path,
-        NewSlotEnrollment {
-            label: "primary".into(),
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&keyfile),
-            yubikey: None,
-            kdf_params: fast_params(),
-        },
-    )
-    .unwrap();
+    let (vault, _key) = init_vault(&path, OLD_PASSWORD);
     let expected_public_key = vault.public_key().clone();
     drop(vault);
-
-    let padded_key = format!("{key}=\n");
-    let reopened = open_vault(&path, OLD_PASSWORD, &padded_key).unwrap();
-    assert_eq!(reopened.public_key(), &expected_public_key);
-    drop(reopened);
 
     let mut bundle = RecipientKeyBundle::from_public_key(&expected_public_key);
     bundle.x25519_public_key.push('=');
     bundle.mlkem1024_public_key.push_str("=\n");
     assert_eq!(bundle.to_public_key().unwrap(), expected_public_key);
-
-    let excessive_padding = format!("{}====", key.as_str());
-    assert_authentication_failed(open_vault(&path, OLD_PASSWORD, &excessive_padding));
-    let truncated_key = key.get(..key.len() - 1).unwrap();
-    assert_authentication_failed(open_vault(&path, OLD_PASSWORD, truncated_key));
 
     let mut bad_bundle = RecipientKeyBundle::from_public_key(&expected_public_key);
     bad_bundle.x25519_public_key.push_str("====");
@@ -611,7 +681,7 @@ fn test_arbitrary_binary_and_multi_keyfile_order_sensitivity_and_limits() {
             master_password: &password(OLD_PASSWORD),
             keyfile_factor: Some(&factor),
             yubikey: None,
-            kdf_params: KdfParams::new_default().unwrap(),
+            kdf_params: fast_params(),
         },
     )
     .unwrap();
@@ -701,7 +771,7 @@ fn test_arbitrary_binary_and_multi_keyfile_order_sensitivity_and_limits() {
                 master_password: &password(OLD_PASSWORD),
                 keyfile_factor: Some(&backup_key),
                 yubikey: None,
-                kdf_params: KdfParams::new_default().unwrap(),
+                kdf_params: fast_params(),
             },
         )
         .unwrap();
@@ -834,6 +904,18 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
             hardware_provider: Some(&fido),
             target_slot_id: None,
         },
+    ));
+    assert!(matches!(
+        Vault::open_with_factors(
+            &fido_path,
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&keyfile),
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        ),
+        Err(VaultError::HardwareKey(_))
     ));
 
     let sealed = seal_share_payload(&public_key, b"shared-secret", b"smoke").unwrap();
@@ -1069,32 +1151,27 @@ fn test_rogue_slot_injection_deletion_and_inactive_slot_tamper_detected_by_manif
 fn test_strict_rfc4648_base64_padding_rejects_malformed_lengths() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("strict-base64.vault");
-    let mut raw_key = [0x42; 32];
-    let keyfile = LockedKey::from_mut_array(&mut raw_key).unwrap();
-    let encoded = STANDARD_NO_PAD.encode([0x42; 32]);
-    assert_eq!(encoded.len(), 43);
-    Vault::init_with_enrollment(
-        &path,
-        NewSlotEnrollment {
-            label: "primary".into(),
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&keyfile),
-            yubikey: None,
-            kdf_params: fast_params(),
-        },
-    )
-    .unwrap();
+    let (vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let bundle = RecipientKeyBundle::from_public_key(vault.public_key());
+    assert_eq!(bundle.x25519_public_key.len(), 43);
 
-    Vault::open(&path, &password(OLD_PASSWORD), &format!("{encoded}=")).unwrap();
-    assert_authentication_failed(Vault::open(
-        &path,
-        &password(OLD_PASSWORD),
-        &format!("{encoded}=="),
+    let mut valid = bundle.clone();
+    valid.x25519_public_key.push('=');
+    assert!(valid.to_public_key().is_ok());
+
+    let mut excessive = bundle.clone();
+    excessive.x25519_public_key.push_str("==");
+    assert!(matches!(
+        excessive.to_public_key(),
+        Err(VaultError::InvalidPublicKey)
     ));
-    assert_authentication_failed(Vault::open(
-        &path,
-        &password(OLD_PASSWORD),
-        &format!("{encoded}A="),
+
+    let mut malformed = bundle;
+    malformed.x25519_public_key.push('A');
+    malformed.x25519_public_key.push('=');
+    assert!(matches!(
+        malformed.to_public_key(),
+        Err(VaultError::InvalidPublicKey)
     ));
 }
 
@@ -1129,6 +1206,7 @@ fn flip_one_bit(value: &Value) -> Value {
             }
             Value::Text(String::from_utf8(tampered).unwrap())
         }
-        _ => panic!("test only mutates TEXT and BLOB columns"),
+        Value::Integer(value) => Value::Integer(value ^ 1),
+        _ => panic!("test only mutates populated TEXT, BLOB, and INTEGER columns"),
     }
 }
