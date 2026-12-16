@@ -57,7 +57,15 @@ pub fn derive_keyfiles_factor(paths: &[&Path]) -> Result<LockedKey, VaultError> 
 
     let mut digests = Vec::with_capacity(paths.len());
     for path in paths {
-        let file = File::open(path)?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(_) if path.is_dir() => {
+                return Err(VaultError::InvalidKeyfile(
+                    "keyfile must be a regular file".into(),
+                ));
+            }
+            Err(error) => return Err(VaultError::Io(error)),
+        };
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(VaultError::InvalidKeyfile(
