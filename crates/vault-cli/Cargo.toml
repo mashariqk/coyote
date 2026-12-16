@@ -14,7 +14,7 @@ name = "coyote"
 path = "src/main.rs"
 
 [dependencies]
-vault-core = { path = "../vault-core" }
+vault-core = { path = "../vault-core", version = "0.3.0" }
 anyhow.workspace = true
 base64.workspace = true
 clap.workspace = true
