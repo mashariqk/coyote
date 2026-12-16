@@ -66,6 +66,44 @@ fn init_rejects_no_possession_factor_before_prompting() {
 }
 
 #[test]
+fn import_kdbx_rejects_missing_file_and_directory_before_prompting() {
+    let directory = TempDir::new().unwrap();
+    let missing = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("import-kdbx")
+        .arg("nonexistent.kdbx")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot access input file"));
+
+    let directory_input = Command::new(binary())
+        .arg("import-kdbx")
+        .arg(directory.path())
+        .output()
+        .unwrap();
+    assert!(!directory_input.status.success());
+    assert!(String::from_utf8_lossy(&directory_input.stderr).contains("not a regular file"));
+}
+
+#[test]
+fn export_pubkey_rejects_existing_output_before_prompting() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("existing.json");
+    fs::write(&path, b"preserve-this").unwrap();
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("export-pubkey")
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("refusing to overwrite"));
+    assert_eq!(fs::read(path).unwrap(), b"preserve-this");
+}
+
+#[test]
 fn slot_add_rejects_missing_explicit_new_factor_before_unlock() {
     let directory = TempDir::new().unwrap();
     let output = Command::new(binary())

@@ -10,6 +10,7 @@ permissions:
 jobs:
   guardrails:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout SHA-256 repository
         shell: bash
@@ -25,6 +26,7 @@ jobs:
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
           git -c protocol.version=2 fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*:refs/remotes/origin/pull/*'
           git checkout --force "$CHECKOUT_SHA"
+          git config --local --unset-all http.https://github.com/.extraheader || true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -34,6 +36,7 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.sha }}
+          EVENT_PATH: ${{ github.event_path }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -41,8 +44,12 @@ jobs:
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '.[].sha' > "$commits"
           else
-            printf '%s\n' "$HEAD_SHA" > "$commits"
+            {
+              jq -r '.commits[]?.id // empty' "$EVENT_PATH"
+              printf '%s\n' "$HEAD_SHA"
+            } | awk 'NF' | sort -u > "$commits"
           fi
+          [[ -s "$commits" ]] || { printf 'No commits found for verification.\n' >&2; exit 1; }
           while IFS= read -r sha; do
             [[ -n "$sha" ]] || continue
             verified="$(gh api "repos/$REPO/commits/$sha" --jq '.commit.verification.verified')"
@@ -58,7 +65,7 @@ jobs:
           while IFS= read -r file; do
             case "$file" in
               *.example) continue ;;
-              *.vault*|*.key|vendor/*|.env|.env.*)
+              *.vault*|*.kdbx*|*.key|vendor/*|.env|.env.*)
                 printf 'Forbidden tracked file: %s\n' "$file" >&2
                 exit 1
                 ;;
@@ -71,10 +78,11 @@ jobs:
             fi
           done < <(git ls-files '*Cargo.toml')
       - run: cargo fmt --all -- --check
-      - run: cargo package --workspace --list
+      - run: cargo package --workspace --list --locked
 
   supply-chain:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout SHA-256 repository
         shell: bash
@@ -90,6 +98,7 @@ jobs:
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
           git -c protocol.version=2 fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*:refs/remotes/origin/pull/*'
           git checkout --force "$CHECKOUT_SHA"
+          git config --local --unset-all http.https://github.com/.extraheader || true
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-deny
       - name: cargo-deny
@@ -104,6 +113,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - name: Checkout SHA-256 repository
         shell: bash
@@ -119,6 +129,7 @@ jobs:
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
           git -c protocol.version=2 fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*:refs/remotes/origin/pull/*'
           git checkout --force "$CHECKOUT_SHA"
+          git config --local --unset-all http.https://github.com/.extraheader || true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -129,6 +140,8 @@ jobs:
       - name: Install Linux HID development packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+      - name: Minimal vault-cli feature boundary
+        run: cargo clippy -p vault-cli --all-targets --no-default-features --locked -- -D warnings
       - name: Full hardware feature build
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

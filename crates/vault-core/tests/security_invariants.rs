@@ -4,6 +4,7 @@
 mod common;
 
 use std::{
+    collections::HashMap,
     fs,
     path::Path,
     time::{Duration, Instant},
@@ -20,7 +21,7 @@ use uuid::Uuid;
 use vault_core::{
     VaultError,
     crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, KdfParams},
-    envelope::VaultRecord,
+    envelope::{RecordKind, VaultRecord},
     hardware::{NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot},
     keyfile::{derive_keyfile_slices_factor, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::{ISOLATED_PAGE_ALIGN, LockedHybridSeed, LockedKey},
@@ -43,6 +44,7 @@ fn fast_params() -> KdfParams {
 
 fn record(title: &str, username: &str, password: &str) -> VaultRecord {
     VaultRecord {
+        kind: RecordKind::Real,
         title: title.to_owned(),
         username: username.to_owned(),
         password: password.to_owned(),
@@ -1188,6 +1190,176 @@ fn test_notice_files_contain_clean_plain_text_urls_without_markdown() {
     assert!(!notice.contains('['));
     assert!(!notice.contains("]("));
     assert!(!notice.contains("Pursuant to Section 4(d)"));
+}
+
+#[test]
+fn test_chaff_quantization_hides_counts_and_rejects_chaff_uuid_probes() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("chaff.vault");
+    let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let conn = Connection::open(&path).unwrap();
+    let (count, multi_block): (i64, Option<i64>) = conn
+        .query_row(
+            "SELECT COUNT(*), SUM(CASE WHEN length(ciphertext) = 1040 THEN 1 ELSE 0 END) FROM vault_items",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 64);
+    assert!(multi_block.unwrap_or(0) <= 64);
+    assert!(vault.list_summaries().unwrap().is_empty());
+
+    let chaff_id: Uuid = conn
+        .query_row(
+            "SELECT id FROM vault_items ORDER BY id LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .map(|id| Uuid::parse_str(&id).unwrap())
+        .unwrap();
+    assert!(matches!(
+        vault.get_item(&chaff_id),
+        Err(VaultError::ItemNotFound(_))
+    ));
+    assert!(matches!(
+        vault.delete_item(&chaff_id),
+        Err(VaultError::ItemNotFound(_))
+    ));
+    assert!(matches!(
+        vault.update_item(&chaff_id, &record("probe", "probe", "probe")),
+        Err(VaultError::ItemNotFound(_))
+    ));
+    drop(conn);
+
+    for index in 1..=50 {
+        let title = format!("real-{index}");
+        vault.add_item(&record(&title, "user", "password")).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vault_items", [], |row| row.get(0))
+            .unwrap();
+        drop(conn);
+        assert_eq!(count, if index <= 48 { 64 } else { 128 });
+        assert_eq!(vault.list_summaries().unwrap().len(), index);
+    }
+}
+
+#[test]
+fn test_add_update_and_delete_produce_identical_on_disk_row_deltas() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("churn.vault");
+    let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let _first = vault.add_item(&record("first", "one", "pass1")).unwrap();
+    let second = vault.add_item(&record("second", "two", "pass2")).unwrap();
+
+    let initial = snapshot_rows(&path);
+    let added = vault.add_item(&record("third", "three", "pass3")).unwrap();
+    let after_add = snapshot_rows(&path);
+    assert_eq!(row_delta(&initial, &after_add), (2, 2, 2, 60));
+    assert_wal_truncated(&path);
+
+    vault
+        .update_item(&second, &record("second", "updated", "new-pass"))
+        .unwrap();
+    let after_update = snapshot_rows(&path);
+    assert_eq!(row_delta(&after_add, &after_update), (2, 2, 2, 60));
+    assert_wal_truncated(&path);
+
+    vault.delete_item(&added).unwrap();
+    let after_delete = snapshot_rows(&path);
+    assert_eq!(row_delta(&after_update, &after_delete), (2, 2, 2, 60));
+    assert_wal_truncated(&path);
+}
+
+#[test]
+fn test_chaff_deletion_or_bitflip_detected_and_batch_import_quantizes_buckets() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("batch.vault");
+    let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
+    let conn = Connection::open(&path).unwrap();
+    let chaff_id: String = conn
+        .query_row(
+            "SELECT id FROM vault_items ORDER BY id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(conn);
+
+    let batch: Vec<VaultRecord> = (0..55)
+        .map(|index| record(&format!("batch-{index}"), "user", "pass"))
+        .collect();
+    assert_eq!(vault.import_items(&batch).unwrap().len(), 55);
+    let conn = Connection::open(&path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM vault_items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 128);
+    conn.execute("DELETE FROM vault_items WHERE id = ?1", params![chaff_id])
+        .unwrap();
+    drop(conn);
+    assert_authentication_failed(vault.list_summaries());
+    drop(vault);
+
+    let mut reopened = open_vault(&path, OLD_PASSWORD, &key).unwrap();
+    assert_authentication_failed(reopened.list_summaries());
+    assert_authentication_failed(reopened.add_item(&record("blocked", "blocked", "blocked")));
+}
+
+type RowSnapshot = HashMap<Uuid, (u64, Vec<u8>, Vec<u8>, Vec<u8>)>;
+
+fn snapshot_rows(path: &Path) -> RowSnapshot {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT id, revision, record_salt, nonce, ciphertext FROM vault_items")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+            ))
+        })
+        .unwrap();
+    rows.map(|row| {
+        let (id, revision, salt, nonce, ciphertext) = row.unwrap();
+        (
+            Uuid::parse_str(&id).unwrap(),
+            (u64::try_from(revision).unwrap(), salt, nonce, ciphertext),
+        )
+    })
+    .collect()
+}
+
+fn row_delta(before: &RowSnapshot, after: &RowSnapshot) -> (usize, usize, usize, usize) {
+    let deleted = before.keys().filter(|id| !after.contains_key(*id)).count();
+    let inserted = after
+        .iter()
+        .filter(|(id, row)| !before.contains_key(*id) && row.0 == 1)
+        .count();
+    let incremented = before
+        .iter()
+        .filter(|(id, old)| {
+            after
+                .get(*id)
+                .is_some_and(|new| new.0 == old.0.checked_add(1).unwrap())
+        })
+        .count();
+    let unchanged = before
+        .iter()
+        .filter(|(id, old)| after.get(*id) == Some(old))
+        .count();
+    (deleted, inserted, incremented, unchanged)
+}
+
+fn assert_wal_truncated(path: &Path) {
+    let wal = Path::new(&format!("{}-wal", path.display())).to_path_buf();
+    if wal.exists() {
+        assert_eq!(fs::metadata(wal).unwrap().len(), 0);
+    }
 }
 
 fn flip_one_bit(value: &Value) -> Value {

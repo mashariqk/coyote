@@ -1,6 +1,8 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "kdbx-import")]
+mod import_kdbx;
 mod yubikey;
 
 use std::{
@@ -17,7 +19,7 @@ use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 use vault_core::{
     VaultError,
-    envelope::VaultRecord,
+    envelope::{RecordKind, VaultRecord},
     hardware::{HardwareKeyProvider, YubiKeyConfig, YubiKeyOtpSlot},
     keyfile::{check_keyfile_permissions, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::LockedKey,
@@ -71,6 +73,15 @@ enum Command {
     Keyfile {
         #[command(subcommand)]
         command: KeyfileCommand,
+    },
+    ImportKdbx {
+        kdbx_path: PathBuf,
+        #[arg(long)]
+        kdbx_key_file: Option<PathBuf>,
+        #[arg(long)]
+        include_recycle_bin: bool,
+        #[arg(long)]
+        dry_run: bool,
     },
     Slot {
         #[command(subcommand)]
@@ -179,6 +190,46 @@ fn main() -> anyhow::Result<()> {
             println!("Generated keyfile: {}", path.display());
             Ok(())
         }
+        Command::ImportKdbx {
+            kdbx_path,
+            kdbx_key_file,
+            include_recycle_bin,
+            dry_run,
+        } => {
+            #[cfg(not(feature = "kdbx-import"))]
+            {
+                let _ = (kdbx_path, kdbx_key_file, include_recycle_bin, dry_run);
+                bail!(
+                    "KDBX import requires building with --features kdbx-import (enabled by default)"
+                );
+            }
+            #[cfg(feature = "kdbx-import")]
+            {
+                import_kdbx::validate_kdbx_paths(kdbx_path, kdbx_key_file.as_deref(), &cli.vault)?;
+                let mut session = unlock_session(&cli)?;
+                let report = import_kdbx::run_interactive_kdbx_import(
+                    &mut session.vault,
+                    kdbx_path,
+                    kdbx_key_file.as_deref(),
+                    import_kdbx::KdbxImportOptions {
+                        include_recycle_bin: *include_recycle_bin,
+                        dry_run: *dry_run,
+                    },
+                )?;
+                if *dry_run {
+                    println!(
+                        "Dry run: found {} importable entries (skipped {} recycle-bin entries); vault unchanged",
+                        report.imported_count, report.skipped_recycle_bin
+                    );
+                } else {
+                    println!(
+                        "Imported {} entries (skipped {} recycle-bin entries)",
+                        report.imported_count, report.skipped_recycle_bin
+                    );
+                }
+                Ok(())
+            }
+        }
         Command::Init {
             label,
             generate_key_file,
@@ -273,19 +324,31 @@ fn main() -> anyhow::Result<()> {
         }
         Command::RotatePassword => rotate_password(&cli),
         Command::ExportPubkey { out } => {
-            if let Some(path) = out
-                && (path == &cli.vault
+            if let Some(path) = out {
+                if path.exists() {
+                    bail!("refusing to overwrite existing file: {}", path.display());
+                }
+                if path == &cli.vault
                     || path.as_path() == Path::new(DEFAULT_KEYFILE)
-                    || cli.key_file.contains(path))
-            {
-                bail!("public key export path overlaps vault or keyfile material");
+                    || cli.key_file.contains(path)
+                    || path
+                        .extension()
+                        .is_some_and(|extension| extension == "vault" || extension == "key")
+                {
+                    bail!("public key export path overlaps vault or keyfile material");
+                }
             }
             let session = unlock_session(&cli)?;
             let bundle = RecipientKeyBundle::from_public_key(session.vault.public_key());
             let json = serde_json::to_string_pretty(&bundle)?;
             if let Some(path) = out {
-                fs::write(path, format!("{json}\n"))
-                    .with_context(|| format!("failed to write {}", path.display()))?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .with_context(|| format!("failed to create {}", path.display()))?;
+                file.write_all(format!("{json}\n").as_bytes())?;
+                file.sync_all()?;
                 println!("Exported authenticated public key to {}", path.display());
             } else {
                 println!("{json}");
@@ -746,6 +809,7 @@ fn make_record(
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?;
     Ok(VaultRecord {
+        kind: RecordKind::Real,
         title,
         username,
         password: password.expose_secret().to_owned(),

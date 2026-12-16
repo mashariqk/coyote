@@ -1,6 +1,7 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -15,14 +16,49 @@ pub const PAD_BLOCK_SIZE: usize = 512;
 pub const MAX_RECORD_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_RECORD_CIPHERTEXT_BYTES: usize = MAX_RECORD_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + 16;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    #[default]
+    Real,
+    Chaff,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultRecord {
+    #[serde(default)]
+    pub kind: RecordKind,
     pub title: String,
     pub username: String,
     pub password: String,
     pub url: Option<String>,
     pub notes: Option<String>,
     pub updated_at_unix: i64,
+}
+
+pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
+    let mut selector = Zeroizing::new([0u8; 1]);
+    getrandom::fill(selector.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+    let long_notes = selector.first().is_some_and(|byte| *byte < 32);
+    Ok(VaultRecord {
+        kind: RecordKind::Chaff,
+        title: random_base64::<24>()?,
+        username: random_base64::<18>()?,
+        password: random_base64::<36>()?,
+        url: None,
+        notes: if long_notes {
+            Some(random_base64::<336>()?)
+        } else {
+            None
+        },
+        updated_at_unix: 0,
+    })
+}
+
+fn random_base64<const N: usize>() -> Result<String, VaultError> {
+    let mut bytes = Zeroizing::new([0u8; N]);
+    getrandom::fill(bytes.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+    Ok(STANDARD_NO_PAD.encode(bytes.as_slice()))
 }
 
 pub fn pad_payload(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {

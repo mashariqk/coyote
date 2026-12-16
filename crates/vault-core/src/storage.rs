@@ -25,7 +25,7 @@ use crate::{
         unwrap_slot_dek, unwrap_slots_manifest, wrap_hybrid_seed, wrap_slot_dek,
         wrap_slots_manifest,
     },
-    envelope::{VaultRecord, decrypt_record, encrypt_record},
+    envelope::{RecordKind, VaultRecord, decrypt_record, encrypt_record, generate_chaff_record},
     hardware::{HardwareKeyProvider, YubiKeyConfig, derive_hardware_factor},
     keyfile::derive_keyfiles_factor,
     memory::{LockedHybridSeed, LockedKey},
@@ -34,6 +34,8 @@ use crate::{
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const MAX_UNLOCK_SLOTS: usize = 16;
+pub const CHAFF_BUCKET_QUANTUM: usize = 64;
+pub const MIN_CHAFF_RESERVE: usize = 16;
 
 const HARDENING_PRAGMAS: &str = "
 PRAGMA journal_mode = WAL;
@@ -140,6 +142,7 @@ pub struct Vault {
     hybrid_seed: LockedHybridSeed,
     public_key: HybridPublicKey,
     unlocked_via_slot_id: Uuid,
+    chaff_entries: Option<Vec<(Uuid, u64)>>,
 }
 
 impl Vault {
@@ -204,150 +207,156 @@ impl Vault {
             hybrid_seed,
             public_key: header.public_key,
             unlocked_via_slot_id: slot_id,
+            chaff_entries: None,
         })
     }
 
     pub fn add_item(&mut self, record: &VaultRecord) -> Result<Uuid, VaultError> {
+        if record.kind != RecordKind::Real {
+            return Err(VaultError::Serialization);
+        }
+        self.ensure_chaff_loaded()?;
+        let mut next_chaff = self
+            .chaff_entries
+            .clone()
+            .ok_or(VaultError::AuthenticationFailed)?;
         let id = generate_uuid()?;
-        let envelope = encrypt_record(&self.dek, &id, 1, record)?;
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "INSERT INTO vault_items (id, revision, record_salt, nonce, ciphertext)
-             VALUES (?1, 1, ?2, ?3, ?4)",
-            params![
-                id.to_string(),
-                envelope.salt.as_slice(),
-                envelope.nonce.as_slice(),
-                envelope.ciphertext
-            ],
-        )?;
+        if next_chaff.len() <= MIN_CHAFF_RESERVE {
+            insert_fresh_chaff(
+                &transaction,
+                &self.dek,
+                &mut next_chaff,
+                CHAFF_BUCKET_QUANTUM,
+            )?;
+        }
+        remove_random_chaff(&transaction, &mut next_chaff, 2)?;
+        insert_record_row(&transaction, &self.dek, &id, 1, record)?;
+        insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 1)?;
+        churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
         transaction.commit()?;
+        self.chaff_entries = Some(next_chaff);
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(id)
     }
 
     pub fn update_item(&mut self, id: &Uuid, record: &VaultRecord) -> Result<u64, VaultError> {
+        if record.kind != RecordKind::Real {
+            return Err(VaultError::Serialization);
+        }
+        self.ensure_chaff_loaded()?;
+        let mut next_chaff = self
+            .chaff_entries
+            .clone()
+            .ok_or(VaultError::AuthenticationFailed)?;
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_revision = transaction
-            .query_row(
-                "SELECT revision FROM vault_items WHERE id = ?1",
-                params![id.to_string()],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .ok_or(VaultError::ItemNotFound(*id))?;
-        let current_revision =
-            u64::try_from(current_revision).map_err(|_| VaultError::AuthenticationFailed)?;
+        let (existing, current_revision) = read_record_row(&transaction, &self.dek, id)?;
+        if existing.kind == RecordKind::Chaff {
+            return Err(VaultError::ItemNotFound(*id));
+        }
         let next_revision = current_revision
             .checked_add(1)
             .ok_or(VaultError::Crypto("item revision overflow"))?;
-        let next_revision_sql = i64::try_from(next_revision)
-            .map_err(|_| VaultError::Crypto("item revision exceeds SQLite limits"))?;
-        let envelope = encrypt_record(&self.dek, id, next_revision, record)?;
-        let updated = transaction.execute(
-            "UPDATE vault_items
-             SET revision = ?2, record_salt = ?3, nonce = ?4, ciphertext = ?5
-             WHERE id = ?1",
-            params![
-                id.to_string(),
-                next_revision_sql,
-                envelope.salt.as_slice(),
-                envelope.nonce.as_slice(),
-                envelope.ciphertext
-            ],
-        )?;
-        if updated != 1 {
-            return Err(VaultError::ItemNotFound(*id));
-        }
+        remove_random_chaff(&transaction, &mut next_chaff, 2)?;
+        insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        insert_or_update_real_row(&transaction, &self.dek, id, next_revision, record, true)?;
+        churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, 1)?;
         transaction.commit()?;
+        self.chaff_entries = Some(next_chaff);
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(next_revision)
     }
 
     pub fn get_item(&self, id: &Uuid) -> Result<VaultRecord, VaultError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT revision, record_salt, nonce, ciphertext
-                 FROM vault_items WHERE id = ?1",
-                params![id.to_string()],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or(VaultError::ItemNotFound(*id))?;
-        let (revision, record_salt, nonce, ciphertext) = row;
-        let revision = u64::try_from(revision).map_err(|_| VaultError::AuthenticationFailed)?;
-        let envelope = DerivedAeadEnvelope {
-            salt: bytes_to_array(&record_salt)?,
-            nonce: bytes_to_array(&nonce)?,
-            ciphertext,
-        };
-        decrypt_record(&self.dek, id, revision, &envelope)
+        let (record, _) = read_record_row(&self.conn, &self.dek, id)?;
+        if record.kind == RecordKind::Chaff {
+            return Err(VaultError::ItemNotFound(*id));
+        }
+        Ok(record)
     }
 
     pub fn list_summaries(&self) -> Result<Vec<ItemSummary>, VaultError> {
-        let mut statement = self.conn.prepare(
-            "SELECT id, revision, record_salt, nonce, ciphertext FROM vault_items ORDER BY id",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
-            ))
-        })?;
-        let mut summaries = Vec::new();
-        for row in rows {
-            let (raw_id, raw_revision, record_salt, nonce, ciphertext) = row?;
-            let id = Uuid::parse_str(&raw_id).map_err(|_| VaultError::AuthenticationFailed)?;
-            let revision =
-                u64::try_from(raw_revision).map_err(|_| VaultError::AuthenticationFailed)?;
-            let envelope = DerivedAeadEnvelope {
-                salt: bytes_to_array(&record_salt)?,
-                nonce: bytes_to_array(&nonce)?,
-                ciphertext,
-            };
-            let mut record = decrypt_record(&self.dek, &id, revision, &envelope)?;
-            summaries.push(ItemSummary {
-                id,
-                revision,
-                title: mem::take(&mut record.title),
-                username: mem::take(&mut record.username),
-                url: mem::take(&mut record.url),
-                updated_at_unix: record.updated_at_unix,
-            });
-        }
-        Ok(summaries)
+        Ok(scan_items(&self.conn, &self.dek)?.real)
     }
 
     pub fn delete_item(&mut self, id: &Uuid) -> Result<(), VaultError> {
+        self.ensure_chaff_loaded()?;
+        let mut next_chaff = self
+            .chaff_entries
+            .clone()
+            .ok_or(VaultError::AuthenticationFailed)?;
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deleted = transaction.execute(
-            "DELETE FROM vault_items WHERE id = ?1",
-            params![id.to_string()],
-        )?;
-        if deleted != 1 {
+        let (existing, _) = read_record_row(&transaction, &self.dek, id)?;
+        if existing.kind == RecordKind::Chaff {
             return Err(VaultError::ItemNotFound(*id));
         }
+        delete_row(&transaction, id)?;
+        remove_random_chaff(&transaction, &mut next_chaff, 1)?;
+        insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
         transaction.commit()?;
+        self.chaff_entries = Some(next_chaff);
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
+    }
+
+    pub fn import_items(&mut self, records: &[VaultRecord]) -> Result<Vec<Uuid>, VaultError> {
+        if records.iter().any(|record| record.kind != RecordKind::Real) {
+            return Err(VaultError::Serialization);
+        }
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scanned = scan_items(&self.conn, &self.dek)?;
+        let mut next_chaff = scanned.chaff;
+        let current_real = scanned
+            .total_rows
+            .checked_sub(next_chaff.len())
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let new_real_count = current_real
+            .checked_add(records.len())
+            .ok_or(VaultError::Crypto("item count overflow"))?;
+        let target_total = new_real_count
+            .checked_add(MIN_CHAFF_RESERVE)
+            .ok_or(VaultError::Crypto("item count overflow"))?
+            .div_ceil(CHAFF_BUCKET_QUANTUM)
+            .checked_mul(CHAFF_BUCKET_QUANTUM)
+            .ok_or(VaultError::Crypto("item count overflow"))?;
+        let target_chaff = target_total
+            .checked_sub(new_real_count)
+            .ok_or(VaultError::Crypto("item count overflow"))?;
+
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut ids = Vec::with_capacity(records.len());
+        for record in records {
+            let id = generate_uuid()?;
+            insert_record_row(&transaction, &self.dek, &id, 1, record)?;
+            ids.push(id);
+        }
+        if next_chaff.len() > target_chaff {
+            let remove_count = next_chaff.len() - target_chaff;
+            remove_random_chaff(&transaction, &mut next_chaff, remove_count)?;
+        } else if next_chaff.len() < target_chaff {
+            let insert_count = target_chaff - next_chaff.len();
+            insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, insert_count)?;
+        }
+        churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        transaction.commit()?;
+        self.chaff_entries = Some(next_chaff);
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(ids)
     }
 
     pub fn list_slots(&self) -> Result<Vec<KeySlotSummary>, VaultError> {
@@ -477,6 +486,14 @@ impl Vault {
         open_share_payload(&self.hybrid_seed, &self.public_key, envelope, context_aad)
     }
 
+    fn ensure_chaff_loaded(&mut self) -> Result<(), VaultError> {
+        if self.chaff_entries.is_none() {
+            let scanned = scan_items(&self.conn, &self.dek)?;
+            self.chaff_entries = Some(scanned.chaff);
+        }
+        Ok(())
+    }
+
     fn reverify_current_slot(&self, factors: UnlockFactors<'_>) -> Result<Uuid, VaultError> {
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
@@ -487,6 +504,239 @@ impl Vault {
         }
         Ok(slot_id)
     }
+}
+
+struct ScannedItems {
+    chaff: Vec<(Uuid, u64)>,
+    real: Vec<ItemSummary>,
+    total_rows: usize,
+}
+
+fn scan_items(conn: &Connection, dek: &LockedKey) -> Result<ScannedItems, VaultError> {
+    let mut statement = conn.prepare(
+        "SELECT id, revision, record_salt, nonce, ciphertext FROM vault_items ORDER BY id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+            row.get::<_, Vec<u8>>(4)?,
+        ))
+    })?;
+    let mut chaff = Vec::new();
+    let mut real = Vec::new();
+    let mut total_rows = 0usize;
+    for row in rows {
+        let (raw_id, raw_revision, record_salt, nonce, ciphertext) = row?;
+        let id = Uuid::parse_str(&raw_id).map_err(|_| VaultError::AuthenticationFailed)?;
+        let revision = u64::try_from(raw_revision).map_err(|_| VaultError::AuthenticationFailed)?;
+        let envelope = DerivedAeadEnvelope {
+            salt: bytes_to_array(&record_salt)?,
+            nonce: bytes_to_array(&nonce)?,
+            ciphertext,
+        };
+        let mut record = decrypt_record(dek, &id, revision, &envelope)?;
+        total_rows = total_rows
+            .checked_add(1)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        if record.kind == RecordKind::Chaff {
+            chaff.push((id, revision));
+            continue;
+        }
+        real.push(ItemSummary {
+            id,
+            revision,
+            title: mem::take(&mut record.title),
+            username: mem::take(&mut record.username),
+            url: mem::take(&mut record.url),
+            updated_at_unix: record.updated_at_unix,
+        });
+    }
+    if total_rows == 0
+        || !total_rows.is_multiple_of(CHAFF_BUCKET_QUANTUM)
+        || chaff.len() < MIN_CHAFF_RESERVE
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(ScannedItems {
+        chaff,
+        real,
+        total_rows,
+    })
+}
+
+fn read_record_row(
+    conn: &Connection,
+    dek: &LockedKey,
+    id: &Uuid,
+) -> Result<(VaultRecord, u64), VaultError> {
+    let row = conn
+        .query_row(
+            "SELECT revision, record_salt, nonce, ciphertext FROM vault_items WHERE id = ?1",
+            params![id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(VaultError::ItemNotFound(*id))?;
+    let (revision, salt, nonce, ciphertext) = row;
+    let revision = u64::try_from(revision).map_err(|_| VaultError::AuthenticationFailed)?;
+    let envelope = DerivedAeadEnvelope {
+        salt: bytes_to_array(&salt)?,
+        nonce: bytes_to_array(&nonce)?,
+        ciphertext,
+    };
+    let record = decrypt_record(dek, id, revision, &envelope)?;
+    Ok((record, revision))
+}
+
+fn insert_record_row(
+    conn: &Connection,
+    dek: &LockedKey,
+    id: &Uuid,
+    revision: u64,
+    record: &VaultRecord,
+) -> Result<(), VaultError> {
+    insert_or_update_real_row(conn, dek, id, revision, record, false)
+}
+
+fn insert_or_update_real_row(
+    conn: &Connection,
+    dek: &LockedKey,
+    id: &Uuid,
+    revision: u64,
+    record: &VaultRecord,
+    update: bool,
+) -> Result<(), VaultError> {
+    let envelope = encrypt_record(dek, id, revision, record)?;
+    let revision_sql = i64::try_from(revision)
+        .map_err(|_| VaultError::Crypto("item revision exceeds SQLite limits"))?;
+    let changed = if update {
+        conn.execute(
+            "UPDATE vault_items SET revision = ?2, record_salt = ?3, nonce = ?4, ciphertext = ?5 WHERE id = ?1",
+            params![
+                id.to_string(),
+                revision_sql,
+                envelope.salt.as_slice(),
+                envelope.nonce.as_slice(),
+                envelope.ciphertext
+            ],
+        )?
+    } else {
+        conn.execute(
+            "INSERT INTO vault_items (id, revision, record_salt, nonce, ciphertext) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                id.to_string(),
+                revision_sql,
+                envelope.salt.as_slice(),
+                envelope.nonce.as_slice(),
+                envelope.ciphertext
+            ],
+        )?
+    };
+    if changed != 1 {
+        return Err(VaultError::ItemNotFound(*id));
+    }
+    Ok(())
+}
+
+fn delete_row(conn: &Connection, id: &Uuid) -> Result<(), VaultError> {
+    let deleted = conn.execute(
+        "DELETE FROM vault_items WHERE id = ?1",
+        params![id.to_string()],
+    )?;
+    if deleted != 1 {
+        return Err(VaultError::ItemNotFound(*id));
+    }
+    Ok(())
+}
+
+fn pick_random_index(len: usize) -> Result<usize, VaultError> {
+    if len == 0 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let len_u64 = u64::try_from(len).map_err(|_| VaultError::AuthenticationFailed)?;
+    let acceptance_limit = u64::MAX - (u64::MAX % len_u64);
+    loop {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|_| VaultError::Rng)?;
+        let candidate = u64::from_le_bytes(random);
+        if candidate < acceptance_limit {
+            return usize::try_from(candidate % len_u64)
+                .map_err(|_| VaultError::AuthenticationFailed);
+        }
+    }
+}
+
+fn remove_random_chaff(
+    conn: &Connection,
+    entries: &mut Vec<(Uuid, u64)>,
+    count: usize,
+) -> Result<(), VaultError> {
+    if entries.len() < count {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    for _ in 0..count {
+        let index = pick_random_index(entries.len())?;
+        let (id, _) = entries.swap_remove(index);
+        delete_row(conn, &id)?;
+    }
+    Ok(())
+}
+
+fn insert_fresh_chaff(
+    conn: &Connection,
+    dek: &LockedKey,
+    entries: &mut Vec<(Uuid, u64)>,
+    count: usize,
+) -> Result<(), VaultError> {
+    for _ in 0..count {
+        let id = generate_uuid()?;
+        let record = generate_chaff_record()?;
+        insert_record_row(conn, dek, &id, 1, &record)?;
+        entries.push((id, 1));
+    }
+    Ok(())
+}
+
+fn churn_existing_chaff(
+    conn: &Connection,
+    dek: &LockedKey,
+    entries: &mut [(Uuid, u64)],
+    count: usize,
+) -> Result<(), VaultError> {
+    if entries.len() < count {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut selected = Vec::with_capacity(count);
+    while selected.len() < count {
+        let index = pick_random_index(entries.len())?;
+        if selected.contains(&index) {
+            continue;
+        }
+        selected.push(index);
+        let (id, revision) = entries
+            .get(index)
+            .copied()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let next_revision = revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("chaff revision overflow"))?;
+        let record = generate_chaff_record()?;
+        insert_or_update_real_row(conn, dek, &id, next_revision, &record, true)?;
+        if let Some(entry) = entries.get_mut(index) {
+            entry.1 = next_revision;
+        }
+    }
+    Ok(())
 }
 
 fn try_unlock_slots(
@@ -800,13 +1050,17 @@ fn initialize_with_enrollment(
     for slot in &slots {
         insert_slot(&transaction, slot)?;
     }
+    let mut chaff_entries = Vec::with_capacity(CHAFF_BUCKET_QUANTUM);
+    insert_fresh_chaff(&transaction, &dek, &mut chaff_entries, CHAFF_BUCKET_QUANTUM)?;
     transaction.commit()?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     Ok(Vault {
         conn,
         dek,
         hybrid_seed,
         public_key,
         unlocked_via_slot_id: slot_id,
+        chaff_entries: Some(chaff_entries),
     })
 }
 

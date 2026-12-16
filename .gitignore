@@ -6,3 +6,4 @@
 *.vault-wal
 *.vault-journal
 *.key
+*.kdbx

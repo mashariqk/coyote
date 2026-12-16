@@ -51,7 +51,7 @@ coyote/
     └── vault-cli/              # Headless `coyote` CLI, TTY I/O & hardware transports
 ```
 
-- **`crates/vault-core` MUST stay headless and transport-agnostic:** Do not add terminal/TTY readers, CLI parsers, network clients, subprocess calls, or OS USB/HID/PC-SC hardware crates to `vault-core`. Hardware tokens (e.g., YubiKey) must integrate through traits in `vault-core` and concrete providers in `vault-cli` (or future daemon crates).
+- **`crates/vault-core` MUST stay headless and transport-agnostic:** Do not add terminal/TTY readers, CLI parsers, network clients, subprocess calls, OS USB/HID/PC-SC hardware crates, or KDBX migration dependencies to `vault-core`. Hardware tokens (e.g., YubiKey) must integrate through traits in `vault-core` and concrete providers in `vault-cli` (or future daemon crates). KeePassXC import stays feature-gated in `vault-cli`.
 - **Release Profile Integrity:** Never weaken `[profile.release]` (`lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
 
 ---
@@ -85,6 +85,7 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
    - Never store plaintext titles, usernames, URLs, notes, or item timestamps in SQLite columns.
    - Pad serialized records using 512-byte ISO/IEC 7816-4 block padding (`0x80` followed by `0x00`s) before encryption.
    - List operations (`ItemSummary`) must stream and scrub each entry's `password` and `notes` per row—never hold all decrypted passwords in unlocked heap memory simultaneously.
+   - Preserve encrypted chaff invariants: 64-row bucket quantization, at least 16 decoy rows, random multi-block records, full-table AEAD verification, and symmetric structural deltas for add/update/delete. Never add metadata columns or reveal chaff UUIDs through the public API.
 
 6. **SQLite & Filesystem Hardening:**
    - Pre-create new vault and generated keyfiles atomically (`create_new(true)`) with `0600` permissions on Unix, and clean up partial files if initialization fails.
