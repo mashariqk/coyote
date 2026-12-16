@@ -1,0 +1,290 @@
+// Copyright 2026 Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use aes_gcm::{
+    Aes256Gcm, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
+use argon2::{Algorithm, Argon2, Params, Version};
+use hkdf::Hkdf;
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use sha2::Sha384;
+use zeroize::Zeroizing;
+
+use crate::{
+    VaultError,
+    memory::{LockedHybridSeed, LockedKey},
+    pqc::{MLKEM1024_PK_LEN, X25519_PK_LEN},
+};
+
+pub const DEFAULT_M_COST_KIB: u32 = 262_144;
+pub const DEFAULT_T_COST: u32 = 3;
+pub const DEFAULT_P_COST: u32 = 4;
+pub const MIN_TEST_M_COST_KIB: u32 = 19_456;
+
+const KEK_INFO: &[u8] = b"coyote:v2:cnsa2:kek";
+const DEK_WRAP_INFO: &[u8] = b"coyote:v2:cnsa2:dek-wrap-subkey";
+const IDENTITY_WRAP_INFO: &[u8] = b"coyote:v2:cnsa2:identity-wrap-subkey";
+const HEADER_DEK_AAD_PREFIX: &[u8] = b"coyote:v2:cnsa2:header-dek-aad:";
+const IDENTITY_SEED_AAD_PREFIX: &[u8] = b"coyote:v2:cnsa2:identity-seed-aad:";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KdfParams {
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+    pub salt: [u8; 16],
+}
+
+impl KdfParams {
+    pub fn new_default() -> Result<Self, VaultError> {
+        Self::with_costs(DEFAULT_M_COST_KIB, DEFAULT_T_COST, DEFAULT_P_COST)
+    }
+
+    pub fn new_for_testing() -> Result<Self, VaultError> {
+        Self::with_costs(MIN_TEST_M_COST_KIB, 1, 1)
+    }
+
+    pub fn with_costs(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Result<Self, VaultError> {
+        if m_cost_kib < MIN_TEST_M_COST_KIB || t_cost == 0 || p_cost == 0 {
+            return Err(VaultError::Crypto("invalid Argon2id cost parameters"));
+        }
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
+        Ok(Self {
+            m_cost_kib,
+            t_cost,
+            p_cost,
+            salt,
+        })
+    }
+
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(28);
+        bytes.extend_from_slice(&self.m_cost_kib.to_le_bytes());
+        bytes.extend_from_slice(&self.t_cost.to_le_bytes());
+        bytes.extend_from_slice(&self.p_cost.to_le_bytes());
+        bytes.extend_from_slice(&self.salt);
+        bytes
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivedAeadEnvelope {
+    pub salt: [u8; 32],
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+}
+
+pub fn derive_kek(
+    master_password: &SecretString,
+    secret_key: &LockedKey,
+    params: &KdfParams,
+) -> Result<LockedKey, VaultError> {
+    let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(48))
+        .map_err(|_| VaultError::Crypto("invalid Argon2id parameters"))?;
+    let argon2 = Argon2::new_with_secret(
+        secret_key.expose(),
+        Algorithm::Argon2id,
+        Version::V0x13,
+        argon_params,
+    )
+    .map_err(|_| VaultError::Crypto("invalid Argon2id secret configuration"))?;
+
+    let mut muk = Zeroizing::new([0u8; 48]);
+    argon2
+        .hash_password_into(
+            master_password.expose_secret().as_bytes(),
+            &params.salt,
+            muk.as_mut_slice(),
+        )
+        .map_err(|_| VaultError::Crypto("Argon2id derivation failed"))?;
+
+    let hkdf = Hkdf::<Sha384>::new(Some(&params.salt), muk.as_slice());
+    let mut kek = Zeroizing::new([0u8; 32]);
+    hkdf.expand(KEK_INFO, kek.as_mut_slice())
+        .map_err(|_| VaultError::Crypto("HKDF-SHA384 expansion failed"))?;
+    LockedKey::from_mut_array(&mut kek)
+}
+
+fn derive_aead_subkey(
+    parent_key: &[u8; 32],
+    salt: &[u8; 32],
+    domain_info: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    let hkdf = Hkdf::<Sha384>::new(Some(salt), parent_key);
+    let mut subkey = Zeroizing::new([0u8; 32]);
+    hkdf.expand(domain_info, subkey.as_mut_slice())
+        .map_err(|_| VaultError::Crypto("HKDF-SHA384 expansion failed"))?;
+    Ok(subkey)
+}
+
+fn authenticated_data(caller_aad: &[u8], salt: &[u8; 32], nonce: &[u8; 12]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(caller_aad.len().saturating_add(44));
+    aad.extend_from_slice(caller_aad);
+    aad.extend_from_slice(salt);
+    aad.extend_from_slice(nonce);
+    aad
+}
+
+pub fn aead_seal_with_subkey(
+    parent_key: &[u8; 32],
+    domain_info: &[u8],
+    plaintext: &[u8],
+    caller_aad: &[u8],
+) -> Result<DerivedAeadEnvelope, VaultError> {
+    let mut salt = [0u8; 32];
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
+    getrandom::fill(&mut nonce).map_err(|_| VaultError::Rng)?;
+
+    let subkey = derive_aead_subkey(parent_key, &salt, domain_info)?;
+    let cipher = Aes256Gcm::new_from_slice(subkey.as_slice())
+        .map_err(|_| VaultError::Crypto("invalid AES-256-GCM key length"))?;
+    let aad = authenticated_data(caller_aad, &salt, &nonce);
+    let ciphertext = cipher
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| VaultError::Crypto("AES-256-GCM encryption failed"))?;
+
+    Ok(DerivedAeadEnvelope {
+        salt,
+        nonce,
+        ciphertext,
+    })
+}
+
+pub fn aead_open_with_subkey(
+    parent_key: &[u8; 32],
+    domain_info: &[u8],
+    envelope: &DerivedAeadEnvelope,
+    caller_aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let subkey = derive_aead_subkey(parent_key, &envelope.salt, domain_info)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let cipher = Aes256Gcm::new_from_slice(subkey.as_slice())
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let aad = authenticated_data(caller_aad, &envelope.salt, &envelope.nonce);
+    let plaintext = cipher
+        .decrypt(
+            &Nonce::from(envelope.nonce),
+            Payload {
+                msg: &envelope.ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+pub fn header_dek_aad(
+    version: u32,
+    params: &KdfParams,
+    x25519_pk: &[u8; X25519_PK_LEN],
+    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+) -> Vec<u8> {
+    let canonical = params.canonical_bytes();
+    let mut aad = Vec::with_capacity(
+        HEADER_DEK_AAD_PREFIX.len() + 4 + canonical.len() + X25519_PK_LEN + MLKEM1024_PK_LEN,
+    );
+    aad.extend_from_slice(HEADER_DEK_AAD_PREFIX);
+    aad.extend_from_slice(&version.to_le_bytes());
+    aad.extend_from_slice(&canonical);
+    aad.extend_from_slice(x25519_pk);
+    aad.extend_from_slice(mlkem_pk);
+    aad
+}
+
+pub fn wrap_dek(
+    kek: &LockedKey,
+    dek: &LockedKey,
+    version: u32,
+    params: &KdfParams,
+    x25519_pk: &[u8; X25519_PK_LEN],
+    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+) -> Result<DerivedAeadEnvelope, VaultError> {
+    let aad = header_dek_aad(version, params, x25519_pk, mlkem_pk);
+    aead_seal_with_subkey(kek.expose(), DEK_WRAP_INFO, dek.expose(), &aad)
+}
+
+pub fn unwrap_dek(
+    kek: &LockedKey,
+    envelope: &DerivedAeadEnvelope,
+    version: u32,
+    params: &KdfParams,
+    x25519_pk: &[u8; X25519_PK_LEN],
+    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+) -> Result<LockedKey, VaultError> {
+    let aad = header_dek_aad(version, params, x25519_pk, mlkem_pk);
+    let plaintext = aead_open_with_subkey(kek.expose(), DEK_WRAP_INFO, envelope, &aad)?;
+    if plaintext.len() != 32 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut dek = Zeroizing::new([0u8; 32]);
+    dek.as_mut_slice().copy_from_slice(&plaintext);
+    LockedKey::from_mut_array(&mut dek)
+}
+
+pub fn identity_seed_aad(
+    version: u32,
+    x25519_pk: &[u8; X25519_PK_LEN],
+    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+) -> Vec<u8> {
+    let mut aad =
+        Vec::with_capacity(IDENTITY_SEED_AAD_PREFIX.len() + 4 + X25519_PK_LEN + MLKEM1024_PK_LEN);
+    aad.extend_from_slice(IDENTITY_SEED_AAD_PREFIX);
+    aad.extend_from_slice(&version.to_le_bytes());
+    aad.extend_from_slice(x25519_pk);
+    aad.extend_from_slice(mlkem_pk);
+    aad
+}
+
+pub fn wrap_hybrid_seed(
+    dek: &LockedKey,
+    hybrid_seed: &LockedHybridSeed,
+    version: u32,
+    x25519_pk: &[u8; X25519_PK_LEN],
+    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+) -> Result<DerivedAeadEnvelope, VaultError> {
+    let aad = identity_seed_aad(version, x25519_pk, mlkem_pk);
+    aead_seal_with_subkey(dek.expose(), IDENTITY_WRAP_INFO, hybrid_seed.expose(), &aad)
+}
+
+pub fn unwrap_hybrid_seed(
+    dek: &LockedKey,
+    envelope: &DerivedAeadEnvelope,
+    version: u32,
+    x25519_pk: &[u8; X25519_PK_LEN],
+    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+) -> Result<LockedHybridSeed, VaultError> {
+    let aad = identity_seed_aad(version, x25519_pk, mlkem_pk);
+    let plaintext = aead_open_with_subkey(dek.expose(), IDENTITY_WRAP_INFO, envelope, &aad)?;
+    if plaintext.len() != 96 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut seed = Zeroizing::new([0u8; 96]);
+    seed.as_mut_slice().copy_from_slice(&plaintext);
+    LockedHybridSeed::from_mut_array(&mut seed)
+}
+
+pub(crate) fn bytes_to_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], VaultError> {
+    <[u8; N]>::try_from(bytes).map_err(|_| VaultError::AuthenticationFailed)
+}
+
+pub(crate) fn zeroizing_array<const N: usize>(
+    bytes: &[u8],
+) -> Result<Zeroizing<[u8; N]>, VaultError> {
+    if bytes.len() != N {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut output = Zeroizing::new([0u8; N]);
+    output.copy_from_slice(bytes);
+    Ok(output)
+}

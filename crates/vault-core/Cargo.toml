@@ -1,0 +1,28 @@
+[package]
+name = "vault-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Coyote zero-knowledge & hybrid post-quantum cryptographic vault engine"
+
+[dependencies]
+argon2.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+libcrux-ml-kem.workspace = true
+x25519-dalek.workspace = true
+subtle.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+secrecy.workspace = true
+region.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3.19"

@@ -1,0 +1,25 @@
+// Copyright 2026 Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum VaultError {
+    #[error("authentication failed or vault data tampered")]
+    AuthenticationFailed,
+    #[error("invalid or unreduced hybrid recipient public key")]
+    InvalidPublicKey,
+    #[error("failed to pin secret memory in physical RAM: {0}")]
+    MemoryLock(String),
+    #[error("OS CSPRNG failure")]
+    Rng,
+    #[error("cryptographic configuration error: {0}")]
+    Crypto(&'static str),
+    #[error("data serialization error")]
+    Serialization,
+    #[error("vault entry not found: {0}")]
+    ItemNotFound(Uuid),
+    #[error("storage engine error: {0}")]
+    Storage(#[from] rusqlite::Error),
+}
