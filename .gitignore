@@ -1,7 +1,8 @@
 .DS_Store
 .idea/
 /target/
-/coyote.vault
-/coyote.vault-shm
-/coyote.vault-wal
-/coyote.key
+*.vault
+*.vault-shm
+*.vault-wal
+*.vault-journal
+*.key

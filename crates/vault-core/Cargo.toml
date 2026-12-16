@@ -3,6 +3,8 @@ name = "vault-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/vault-core"
 description = "Coyote zero-knowledge & hybrid post-quantum cryptographic vault engine"
 
 [dependencies]

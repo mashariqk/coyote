@@ -1,4 +1,4 @@
-// Copyright 2026 Coyote Contributors
+// Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 use aes_gcm::{
@@ -22,6 +22,9 @@ pub const DEFAULT_M_COST_KIB: u32 = 262_144;
 pub const DEFAULT_T_COST: u32 = 3;
 pub const DEFAULT_P_COST: u32 = 4;
 pub const MIN_TEST_M_COST_KIB: u32 = 19_456;
+pub const MAX_M_COST_KIB: u32 = 1_048_576;
+pub const MAX_T_COST: u32 = 16;
+pub const MAX_P_COST: u32 = 16;
 
 const KEK_INFO: &[u8] = b"coyote:v2:cnsa2:kek";
 const DEK_WRAP_INFO: &[u8] = b"coyote:v2:cnsa2:dek-wrap-subkey";
@@ -48,17 +51,27 @@ impl KdfParams {
     }
 
     pub fn with_costs(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Result<Self, VaultError> {
-        if m_cost_kib < MIN_TEST_M_COST_KIB || t_cost == 0 || p_cost == 0 {
-            return Err(VaultError::Crypto("invalid Argon2id cost parameters"));
-        }
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
-        Ok(Self {
+        let params = Self {
             m_cost_kib,
             t_cost,
             p_cost,
             salt,
-        })
+        };
+        params.validate()?;
+        Ok(params)
+    }
+
+    pub fn validate(&self) -> Result<(), VaultError> {
+        if !(MIN_TEST_M_COST_KIB..=MAX_M_COST_KIB).contains(&self.m_cost_kib)
+            || !(1..=MAX_T_COST).contains(&self.t_cost)
+            || !(1..=MAX_P_COST).contains(&self.p_cost)
+            || Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(48)).is_err()
+        {
+            return Err(VaultError::Crypto("invalid Argon2id cost parameters"));
+        }
+        Ok(())
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
@@ -83,6 +96,7 @@ pub fn derive_kek(
     secret_key: &LockedKey,
     params: &KdfParams,
 ) -> Result<LockedKey, VaultError> {
+    params.validate()?;
     let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(48))
         .map_err(|_| VaultError::Crypto("invalid Argon2id parameters"))?;
     let argon2 = Argon2::new_with_secret(

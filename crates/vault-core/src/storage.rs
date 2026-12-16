@@ -1,14 +1,16 @@
-// Copyright 2026 Coyote Contributors
+// Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::path::Path;
+use std::{fs::OpenOptions, mem, path::Path, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use secrecy::SecretString;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
@@ -58,11 +60,15 @@ CREATE TABLE vault_items (
 );
 ";
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct ItemSummary {
+    #[zeroize(skip)]
     pub id: Uuid,
     pub revision: u64,
-    pub record: VaultRecord,
+    pub title: String,
+    pub username: String,
+    pub url: Option<String>,
+    pub updated_at_unix: i64,
 }
 
 struct Header {
@@ -93,52 +99,13 @@ impl Vault {
         master_password: &SecretString,
         params: KdfParams,
     ) -> Result<(Self, Zeroizing<String>), VaultError> {
-        let secret_key = LockedKey::generate()?;
-        let secret_key_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(secret_key.expose()));
-        let dek = LockedKey::generate()?;
-        let hybrid_seed = LockedHybridSeed::generate()?;
-        let public_key = derive_public_key_from_seed(&hybrid_seed);
-        let kek = derive_kek(master_password, &secret_key, &params)?;
-        let wrapped_identity = wrap_hybrid_seed(
-            &dek,
-            &hybrid_seed,
-            FORMAT_VERSION,
-            &public_key.x25519_pk,
-            &public_key.mlkem1024_pk,
-        )?;
-        let wrapped_dek = wrap_dek(
-            &kek,
-            &dek,
-            FORMAT_VERSION,
-            &params,
-            &public_key.x25519_pk,
-            &public_key.mlkem1024_pk,
-        )?;
-        let kdf_params_json =
-            serde_json::to_string(&params).map_err(|_| VaultError::Serialization)?;
-
-        let mut conn = open_connection(path)?;
-        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(SCHEMA)?;
-        insert_header(
-            &transaction,
-            &kdf_params_json,
-            &wrapped_dek,
-            &wrapped_identity,
-            &public_key,
-        )?;
-        transaction.commit()?;
-
-        Ok((
-            Self {
-                conn,
-                dek,
-                hybrid_seed,
-                public_key,
-                secret_key,
-            },
-            secret_key_b64,
-        ))
+        params.validate()?;
+        create_vault_file(path)?;
+        let result = initialize_created_vault(path, master_password, &params);
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
     }
 
     pub fn open(
@@ -146,7 +113,7 @@ impl Vault {
         master_password: &SecretString,
         secret_key_b64: &str,
     ) -> Result<Self, VaultError> {
-        let conn = open_connection(path)?;
+        let conn = open_connection(path, false)?;
         let header = read_header(&conn)?;
         let secret_key = locked_key_from_base64(secret_key_b64)?;
         let kek = derive_kek(master_password, &secret_key, &header.params)
@@ -159,6 +126,7 @@ impl Vault {
             &header.public_key.x25519_pk,
             &header.public_key.mlkem1024_pk,
         )?;
+        drop(kek);
         let hybrid_seed = unwrap_hybrid_seed(
             &dek,
             &header.wrapped_identity,
@@ -190,7 +158,10 @@ impl Vault {
     pub fn add_item(&mut self, record: &VaultRecord) -> Result<Uuid, VaultError> {
         let id = generate_uuid()?;
         let envelope = encrypt_record(&self.dek, &id, 1, record)?;
-        self.conn.execute(
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
             "INSERT INTO vault_items (id, revision, record_salt, nonce, ciphertext)
              VALUES (?1, 1, ?2, ?3, ?4)",
             params![
@@ -200,6 +171,7 @@ impl Vault {
                 envelope.ciphertext
             ],
         )?;
+        transaction.commit()?;
         Ok(id)
     }
 
@@ -239,6 +211,8 @@ impl Vault {
             return Err(VaultError::ItemNotFound(*id));
         }
         transaction.commit()?;
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(next_revision)
     }
 
@@ -271,28 +245,37 @@ impl Vault {
     }
 
     pub fn list_summaries(&self) -> Result<Vec<ItemSummary>, VaultError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, revision FROM vault_items ORDER BY id")?;
+        let mut statement = self.conn.prepare(
+            "SELECT id, revision, record_salt, nonce, ciphertext FROM vault_items ORDER BY id",
+        )?;
         let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+            ))
         })?;
-        let mut raw_summaries = Vec::new();
+        let mut summaries = Vec::new();
         for row in rows {
-            raw_summaries.push(row?);
-        }
-        drop(statement);
-
-        let mut summaries = Vec::with_capacity(raw_summaries.len());
-        for (raw_id, raw_revision) in raw_summaries {
+            let (raw_id, raw_revision, record_salt, nonce, ciphertext) = row?;
             let id = Uuid::parse_str(&raw_id).map_err(|_| VaultError::AuthenticationFailed)?;
             let revision =
                 u64::try_from(raw_revision).map_err(|_| VaultError::AuthenticationFailed)?;
-            let record = self.get_item(&id)?;
+            let envelope = DerivedAeadEnvelope {
+                salt: bytes_to_array(&record_salt)?,
+                nonce: bytes_to_array(&nonce)?,
+                ciphertext,
+            };
+            let mut record = decrypt_record(&self.dek, &id, revision, &envelope)?;
             summaries.push(ItemSummary {
                 id,
                 revision,
-                record,
+                title: mem::take(&mut record.title),
+                username: mem::take(&mut record.username),
+                url: mem::take(&mut record.url),
+                updated_at_unix: record.updated_at_unix,
             });
         }
         Ok(summaries)
@@ -346,6 +329,7 @@ impl Vault {
             &self.public_key.x25519_pk,
             &self.public_key.mlkem1024_pk,
         )?;
+        drop(new_kek);
         let kdf_params_json =
             serde_json::to_string(&params).map_err(|_| VaultError::Serialization)?;
 
@@ -382,8 +366,78 @@ impl Vault {
     }
 }
 
-fn open_connection(path: &Path) -> Result<Connection, VaultError> {
-    let conn = Connection::open(path)?;
+fn create_vault_file(path: &Path) -> Result<(), VaultError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    drop(options.open(path)?);
+    Ok(())
+}
+
+fn initialize_created_vault(
+    path: &Path,
+    master_password: &SecretString,
+    params: &KdfParams,
+) -> Result<(Vault, Zeroizing<String>), VaultError> {
+    let secret_key = LockedKey::generate()?;
+    let secret_key_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(secret_key.expose()));
+    let dek = LockedKey::generate()?;
+    let hybrid_seed = LockedHybridSeed::generate()?;
+    let public_key = derive_public_key_from_seed(&hybrid_seed);
+    let kek = derive_kek(master_password, &secret_key, params)?;
+    let wrapped_identity = wrap_hybrid_seed(
+        &dek,
+        &hybrid_seed,
+        FORMAT_VERSION,
+        &public_key.x25519_pk,
+        &public_key.mlkem1024_pk,
+    )?;
+    let wrapped_dek = wrap_dek(
+        &kek,
+        &dek,
+        FORMAT_VERSION,
+        params,
+        &public_key.x25519_pk,
+        &public_key.mlkem1024_pk,
+    )?;
+    drop(kek);
+    let kdf_params_json = serde_json::to_string(params).map_err(|_| VaultError::Serialization)?;
+
+    let mut conn = open_connection(path, true)?;
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute_batch(SCHEMA)?;
+    insert_header(
+        &transaction,
+        &kdf_params_json,
+        &wrapped_dek,
+        &wrapped_identity,
+        &public_key,
+    )?;
+    transaction.commit()?;
+
+    Ok((
+        Vault {
+            conn,
+            dek,
+            hybrid_seed,
+            public_key,
+            secret_key,
+        },
+        secret_key_b64,
+    ))
+}
+
+fn open_connection(path: &Path, allow_create: bool) -> Result<Connection, VaultError> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if allow_create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch(HARDENING_PRAGMAS)?;
     Ok(conn)
 }
@@ -461,11 +515,18 @@ fn read_header(conn: &Connection) -> Result<Header, VaultError> {
         x25519_public_key,
         mlkem1024_public_key,
     ) = row;
-    if version != i64::from(FORMAT_VERSION) {
+    if version != i64::from(FORMAT_VERSION)
+        || kdf_params_json.len() > 1024
+        || wrapped_dek.len() != 32 + 16
+        || wrapped_identity_seed.len() != 96 + 16
+    {
         return Err(VaultError::AuthenticationFailed);
     }
     let params: KdfParams =
         serde_json::from_str(&kdf_params_json).map_err(|_| VaultError::AuthenticationFailed)?;
+    params
+        .validate()
+        .map_err(|_| VaultError::AuthenticationFailed)?;
     let public_key = HybridPublicKey {
         x25519_pk: bytes_to_array::<X25519_PK_LEN>(&x25519_public_key)?,
         mlkem1024_pk: Box::new(bytes_to_array::<MLKEM1024_PK_LEN>(&mlkem1024_public_key)?),

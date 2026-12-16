@@ -1,8 +1,8 @@
-// Copyright 2026 Coyote Contributors
+// Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -15,7 +15,7 @@ use uuid::Uuid;
 use vault_core::{envelope::VaultRecord, pqc::RecipientKeyBundle, storage::Vault};
 use zeroize::Zeroizing;
 
-const NOTICE_TEXT: &str = include_str!("../../../NOTICE");
+const NOTICE_TEXT: &str = include_str!("../NOTICE");
 
 #[derive(Debug, Parser)]
 #[command(
@@ -62,6 +62,10 @@ enum Command {
     List,
     Get {
         id: Uuid,
+        #[arg(long)]
+        reveal: bool,
+        #[arg(long, conflicts_with = "reveal")]
+        password_only: bool,
     },
     Delete {
         id: Uuid,
@@ -114,17 +118,31 @@ fn main() -> anyhow::Result<()> {
             for summary in vault.list_summaries()? {
                 println!(
                     "{} | rev {} | {} ({})",
-                    summary.id, summary.revision, summary.record.title, summary.record.username
+                    summary.id, summary.revision, summary.title, summary.username
                 );
             }
             Ok(())
         }
-        Command::Get { id } => {
+        Command::Get {
+            id,
+            reveal,
+            password_only,
+        } => {
             let vault = unlock(&cli.vault, &cli.key_file)?;
             let record = vault.get_item(&id)?;
+            if password_only {
+                let mut stdout = std::io::stdout();
+                stdout.write_all(record.password.as_bytes())?;
+                stdout.flush()?;
+                return Ok(());
+            }
             println!("Title: {}", record.title);
             println!("Username: {}", record.username);
-            println!("Password: {}", record.password);
+            if reveal {
+                println!("Password: {}", record.password);
+            } else {
+                println!("Password: [REDACTED — pass --reveal or --password-only]");
+            }
             println!("URL: {}", record.url.as_deref().unwrap_or(""));
             println!("Notes: {}", record.notes.as_deref().unwrap_or(""));
             println!("Updated at: {}", record.updated_at_unix);
@@ -139,7 +157,8 @@ fn main() -> anyhow::Result<()> {
         Command::RotatePassword => {
             let mut vault = unlock(&cli.vault, &cli.key_file)?;
             let fingerprint_before = vault.public_key().short_fingerprint();
-            let new_password = confirm_new_master_password()?;
+            let new_password =
+                confirm_master_password("New Master Password: ", "Confirm New Master Password: ")?;
             let key_material = read_key_file(&cli.key_file)?;
             vault.rotate_master_password(key_material.trim(), &new_password)?;
             let fingerprint_after = vault.public_key().short_fingerprint();
@@ -166,9 +185,35 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn init(vault_path: &Path, key_path: &Path) -> anyhow::Result<()> {
-    let master_password = confirm_new_master_password()?;
-    let (vault, secret_key) = Vault::init(vault_path, &master_password)?;
-    write_new_key_file(key_path, &secret_key)?;
+    if vault_path == key_path {
+        bail!("vault and key file paths must be different");
+    }
+    if vault_path.exists() {
+        bail!("vault path already exists: {}", vault_path.display());
+    }
+    if key_path.exists() {
+        bail!("key file path already exists: {}", key_path.display());
+    }
+
+    let master_password =
+        confirm_master_password("Master Password: ", "Confirm Master Password: ")?;
+    let mut key_file = reserve_key_file(key_path)?;
+    let (vault, secret_key) = match Vault::init(vault_path, &master_password) {
+        Ok(initialized) => initialized,
+        Err(error) => {
+            drop(key_file);
+            let _ = fs::remove_file(key_path);
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = write_reserved_key_file(&mut key_file, key_path, &secret_key) {
+        drop(vault);
+        drop(key_file);
+        let _ = fs::remove_file(vault_path);
+        let _ = fs::remove_file(key_path);
+        return Err(error);
+    }
+
     println!("Vault: {}", vault_path.display());
     println!("Key file: {}", key_path.display());
     println!(
@@ -190,9 +235,12 @@ fn read_password(prompt: &str) -> anyhow::Result<SecretString> {
     Ok(SecretString::from(password))
 }
 
-fn confirm_new_master_password() -> anyhow::Result<SecretString> {
-    let first = read_password("New Master Password: ")?;
-    let second = read_password("Confirm New Master Password: ")?;
+fn confirm_master_password(
+    first_prompt: &str,
+    confirmation_prompt: &str,
+) -> anyhow::Result<SecretString> {
+    let first = read_password(first_prompt)?;
+    let second = read_password(confirmation_prompt)?;
     if first.expose_secret() != second.expose_secret() {
         bail!("master passwords do not match");
     }
@@ -208,7 +256,7 @@ fn read_key_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
         .with_context(|| format!("failed to read key file {}", path.display()))
 }
 
-fn write_new_key_file(path: &Path, secret_key: &str) -> anyhow::Result<()> {
+fn reserve_key_file(path: &Path) -> anyhow::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -216,9 +264,12 @@ fn write_new_key_file(path: &Path, secret_key: &str) -> anyhow::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
+    options
         .open(path)
-        .with_context(|| format!("failed to create key file {}", path.display()))?;
+        .with_context(|| format!("failed to create key file {}", path.display()))
+}
+
+fn write_reserved_key_file(file: &mut File, path: &Path, secret_key: &str) -> anyhow::Result<()> {
     file.write_all(secret_key.as_bytes())
         .with_context(|| format!("failed to write key file {}", path.display()))?;
     file.sync_all()

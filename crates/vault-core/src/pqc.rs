@@ -1,4 +1,4 @@
-// Copyright 2026 Coyote Contributors
+// Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
@@ -73,9 +73,8 @@ mod mlkem_ciphertext_base64 {
         D: Deserializer<'de>,
     {
         let encoded = String::deserialize(deserializer)?;
-        let decoded = STANDARD_NO_PAD
-            .decode(encoded)
-            .map_err(serde::de::Error::custom)?;
+        let decoded = super::decode_base64_flexible(&encoded)
+            .map_err(|_| serde::de::Error::custom("invalid Base64 ciphertext"))?;
         let bytes = <[u8; MLKEM1024_CT_LEN]>::try_from(decoded.as_slice())
             .map_err(serde::de::Error::custom)?;
         Ok(Box::new(bytes))
@@ -111,11 +110,9 @@ impl RecipientKeyBundle {
         if self.version != 2 || self.suite != HYBRID_SUITE {
             return Err(VaultError::InvalidPublicKey);
         }
-        let x25519_bytes = STANDARD_NO_PAD
-            .decode(&self.x25519_public_key)
+        let x25519_bytes = decode_base64_flexible(&self.x25519_public_key)
             .map_err(|_| VaultError::InvalidPublicKey)?;
-        let mlkem_bytes = STANDARD_NO_PAD
-            .decode(&self.mlkem1024_public_key)
+        let mlkem_bytes = decode_base64_flexible(&self.mlkem1024_public_key)
             .map_err(|_| VaultError::InvalidPublicKey)?;
         let public_key = HybridPublicKey {
             x25519_pk: bytes_to_array(&x25519_bytes).map_err(|_| VaultError::InvalidPublicKey)?,
@@ -147,6 +144,7 @@ fn mlkem_key_pair(seed: &LockedHybridSeed) -> MlKem1024KeyPair {
     mlkem1024::generate_key_pair(*pq_seed)
 }
 
+#[inline(always)]
 fn wipe_mlkem_private_key(key_pair: MlKem1024KeyPair) {
     let (private_key, _) = key_pair.into_parts();
     let private_bytes = <[u8; MLKEM1024_SK_LEN]>::from(private_key);
@@ -163,16 +161,6 @@ pub fn derive_public_key_from_seed(seed: &LockedHybridSeed) -> HybridPublicKey {
         x25519_pk,
         mlkem1024_pk,
     }
-}
-
-fn public_keys_equal(left: &HybridPublicKey, right: &HybridPublicKey) -> bool {
-    let x25519_equal = bool::from(left.x25519_pk.ct_eq(&right.x25519_pk));
-    let mlkem_equal = bool::from(
-        left.mlkem1024_pk
-            .as_slice()
-            .ct_eq(right.mlkem1024_pk.as_slice()),
-    );
-    x25519_equal & mlkem_equal
 }
 
 fn combine_shared_secrets(
@@ -244,19 +232,28 @@ pub fn decapsulate_hybrid_shared_key(
     recipient_pk: &HybridPublicKey,
     encapsulation: &HybridEncapsulation,
 ) -> Result<LockedKey, VaultError> {
-    let expected_pk = derive_public_key_from_seed(recipient_seed);
-    if !public_keys_equal(&expected_pk, recipient_pk) {
+    let static_secret = x25519_static_secret(recipient_seed);
+    let key_pair = mlkem_key_pair(recipient_seed);
+    let expected_x25519 = PublicKey::from(&static_secret).to_bytes();
+    let x25519_equal = bool::from(expected_x25519.ct_eq(&recipient_pk.x25519_pk));
+    let mlkem_equal = bool::from(
+        key_pair
+            .public_key()
+            .as_slice()
+            .ct_eq(recipient_pk.mlkem1024_pk.as_slice()),
+    );
+    if !(x25519_equal & mlkem_equal) {
+        wipe_mlkem_private_key(key_pair);
         return Err(VaultError::AuthenticationFailed);
     }
 
-    let static_secret = x25519_static_secret(recipient_seed);
     let ephemeral_pk = PublicKey::from(encapsulation.ephemeral_x25519_pk);
     let x25519_shared = static_secret.diffie_hellman(&ephemeral_pk);
     if bool::from(x25519_shared.as_bytes().ct_eq(&[0u8; 32])) {
+        wipe_mlkem_private_key(key_pair);
         return Err(VaultError::AuthenticationFailed);
     }
 
-    let key_pair = mlkem_key_pair(recipient_seed);
     let mlkem_ciphertext = libcrux_ml_kem::mlkem1024::MlKem1024Ciphertext::from(
         encapsulation.mlkem1024_ciphertext.as_ref(),
     );
@@ -276,9 +273,10 @@ pub fn decapsulate_hybrid_shared_key(
 
 fn share_aad(context_aad: &[u8], encapsulation: &HybridEncapsulation) -> Vec<u8> {
     let mut aad = Vec::with_capacity(
-        SHARE_AAD_PREFIX.len() + context_aad.len() + X25519_PK_LEN + MLKEM1024_CT_LEN,
+        SHARE_AAD_PREFIX.len() + 8 + context_aad.len() + X25519_PK_LEN + MLKEM1024_CT_LEN,
     );
     aad.extend_from_slice(SHARE_AAD_PREFIX);
+    aad.extend_from_slice(&(context_aad.len() as u64).to_le_bytes());
     aad.extend_from_slice(context_aad);
     aad.extend_from_slice(&encapsulation.ephemeral_x25519_pk);
     aad.extend_from_slice(encapsulation.mlkem1024_ciphertext.as_slice());
@@ -316,12 +314,26 @@ pub fn open_share_payload(
     )
 }
 
+fn decode_base64_flexible(encoded: &str) -> Result<Zeroizing<Vec<u8>>, ()> {
+    let trimmed = encoded.trim_ascii();
+    let trailing_padding = trimmed
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count();
+    if trailing_padding > 2 {
+        return Err(());
+    }
+    let unpadded_len = trimmed.len().checked_sub(trailing_padding).ok_or(())?;
+    let unpadded = trimmed.get(..unpadded_len).ok_or(())?;
+    STANDARD_NO_PAD
+        .decode(unpadded)
+        .map(Zeroizing::new)
+        .map_err(|_| ())
+}
+
 pub(crate) fn locked_key_from_base64(encoded: &str) -> Result<LockedKey, VaultError> {
-    let decoded = Zeroizing::new(
-        STANDARD_NO_PAD
-            .decode(encoded)
-            .map_err(|_| VaultError::AuthenticationFailed)?,
-    );
+    let decoded = decode_base64_flexible(encoded).map_err(|_| VaultError::AuthenticationFailed)?;
     let mut bytes = zeroizing_array::<32>(&decoded)?;
     LockedKey::from_mut_array(&mut bytes)
 }

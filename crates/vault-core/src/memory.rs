@@ -1,4 +1,4 @@
-// Copyright 2026 Coyote Contributors
+// Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt;
@@ -7,9 +7,16 @@ use zeroize::Zeroize;
 
 use crate::VaultError;
 
+pub const ISOLATED_PAGE_ALIGN: usize = 16_384;
+
+#[repr(C, align(16384))]
+struct IsolatedPage<const N: usize> {
+    data: [u8; N],
+}
+
 pub struct LockedBuffer<const N: usize> {
-    bytes: Box<[u8; N]>,
-    _guard: region::LockGuard,
+    page: Box<IsolatedPage<N>>,
+    _guard: Option<region::LockGuard>,
 }
 
 pub type LockedKey = LockedBuffer<32>;
@@ -17,45 +24,58 @@ pub type LockedHybridSeed = LockedBuffer<96>;
 
 impl<const N: usize> LockedBuffer<N> {
     pub fn generate() -> Result<Self, VaultError> {
-        let mut bytes = Box::new([0u8; N]);
-        let guard = region::lock(bytes.as_ptr(), N)
-            .map_err(|error| VaultError::MemoryLock(error.to_string()))?;
-        if getrandom::fill(bytes.as_mut_slice()).is_err() {
-            bytes.zeroize();
+        const {
+            assert!(N > 0 && N <= ISOLATED_PAGE_ALIGN);
+        }
+        let mut page = Box::new(IsolatedPage { data: [0u8; N] });
+        let guard = match region::lock(page.data.as_ptr(), N) {
+            Ok(guard) => guard,
+            Err(error) => {
+                page.data.zeroize();
+                return Err(VaultError::MemoryLock(error.to_string()));
+            }
+        };
+        if getrandom::fill(page.data.as_mut_slice()).is_err() {
+            page.data.zeroize();
+            drop(guard);
             return Err(VaultError::Rng);
         }
         Ok(Self {
-            bytes,
-            _guard: guard,
+            page,
+            _guard: Some(guard),
         })
     }
 
     pub fn from_mut_array(source: &mut [u8; N]) -> Result<Self, VaultError> {
-        let mut bytes = Box::new([0u8; N]);
-        let guard = match region::lock(bytes.as_ptr(), N) {
+        const {
+            assert!(N > 0 && N <= ISOLATED_PAGE_ALIGN);
+        }
+        let mut page = Box::new(IsolatedPage { data: [0u8; N] });
+        let guard = match region::lock(page.data.as_ptr(), N) {
             Ok(guard) => guard,
             Err(error) => {
-                bytes.zeroize();
+                page.data.zeroize();
                 source.zeroize();
                 return Err(VaultError::MemoryLock(error.to_string()));
             }
         };
-        bytes.as_mut_slice().copy_from_slice(source);
+        page.data.copy_from_slice(source);
         source.zeroize();
         Ok(Self {
-            bytes,
-            _guard: guard,
+            page,
+            _guard: Some(guard),
         })
     }
 
     pub fn expose(&self) -> &[u8; N] {
-        &self.bytes
+        &self.page.data
     }
 }
 
 impl<const N: usize> Drop for LockedBuffer<N> {
     fn drop(&mut self) {
-        self.bytes.zeroize();
+        self.page.data.zeroize();
+        let _ = self._guard.take();
     }
 }
 

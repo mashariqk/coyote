@@ -1,7 +1,14 @@
-// Copyright 2026 Coyote Contributors
+// Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use rusqlite::{Connection, params, types::Value};
 use secrecy::SecretString;
@@ -11,7 +18,8 @@ use vault_core::{
     VaultError,
     crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, KdfParams},
     envelope::VaultRecord,
-    pqc::{HybridPublicKey, seal_share_payload},
+    memory::{ISOLATED_PAGE_ALIGN, LockedHybridSeed, LockedKey},
+    pqc::{HybridPublicKey, RecipientKeyBundle, seal_share_payload},
     storage::Vault,
 };
 use zeroize::Zeroizing;
@@ -104,8 +112,17 @@ fn test_crud_and_password_rotation_preserves_items_and_pqc_identity() {
         .unwrap();
     assert_eq!(first_summary.revision, 2);
     assert_eq!(second_summary.revision, 1);
-    assert_record_eq(&first_summary.record, &first_updated);
-    assert_record_eq(&second_summary.record, &second_original);
+    assert_eq!(first_summary.title, first_updated.title);
+    assert_eq!(first_summary.username, first_updated.username);
+    assert_eq!(first_summary.url, first_updated.url);
+    assert_eq!(first_summary.updated_at_unix, first_updated.updated_at_unix);
+    assert_eq!(second_summary.title, second_original.title);
+    assert_eq!(second_summary.username, second_original.username);
+    assert_eq!(second_summary.url, second_original.url);
+    assert_eq!(
+        second_summary.updated_at_unix,
+        second_original.updated_at_unix
+    );
 }
 
 #[test]
@@ -379,6 +396,169 @@ fn test_zero_plaintext_leakage_on_disk_after_crud_and_delete() {
             );
         }
     }
+}
+
+#[test]
+fn test_locked_buffers_use_isolated_16k_pages_and_survive_sibling_drop() {
+    let k1 = LockedKey::generate().unwrap();
+    let kek = LockedKey::generate().unwrap();
+    let dek = LockedKey::generate().unwrap();
+    let seed = LockedHybridSeed::generate().unwrap();
+
+    let addresses = [
+        k1.expose().as_ptr().addr(),
+        kek.expose().as_ptr().addr(),
+        dek.expose().as_ptr().addr(),
+        seed.expose().as_ptr().addr(),
+    ];
+    for address in addresses {
+        assert_eq!(address % ISOLATED_PAGE_ALIGN, 0);
+    }
+    for (index, left) in addresses.iter().enumerate() {
+        for right in addresses.iter().skip(index + 1) {
+            assert!(left.abs_diff(*right) >= ISOLATED_PAGE_ALIGN);
+        }
+    }
+
+    let expected_k1 = *k1.expose();
+    let expected_dek = *dek.expose();
+    let expected_seed = *seed.expose();
+    drop(kek);
+    assert_eq!(k1.expose(), &expected_k1);
+    assert_eq!(dek.expose(), &expected_dek);
+    assert_eq!(seed.expose(), &expected_seed);
+}
+
+#[test]
+fn test_malicious_kdf_params_dos_and_downgrade_bounds_rejected_pre_auth() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("kdf-bounds.vault");
+    let (vault, key) = init_vault(&path, OLD_PASSWORD);
+    drop(vault);
+
+    let conn = Connection::open(&path).unwrap();
+    let original_json: String = conn
+        .query_row(
+            "SELECT kdf_params_json FROM vault_header WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(conn);
+
+    let attacks = [
+        ("m_cost_kib", u64::from(u32::MAX)),
+        ("m_cost_kib", 2_097_152),
+        ("m_cost_kib", 1024),
+        ("t_cost", 0),
+        ("t_cost", 100),
+        ("p_cost", 0),
+        ("p_cost", 64),
+    ];
+    for (field, value) in attacks {
+        let mut json: serde_json::Value = serde_json::from_str(&original_json).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .insert(field.to_owned(), serde_json::Value::from(value));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE vault_header SET kdf_params_json = ?1 WHERE id = 1",
+            params![json.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let started = Instant::now();
+        let result = open_vault(&path, OLD_PASSWORD, &key);
+        let elapsed = started.elapsed();
+        assert_authentication_failed(result);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "rejected {field}={value} took {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn test_open_missing_vault_does_not_create_file_and_init_sets_0600() {
+    let directory = TempDir::new().unwrap();
+    let missing_path = directory.path().join("missing.vault");
+    assert!(open_vault(&missing_path, OLD_PASSWORD, "invalid").is_err());
+    assert!(!missing_path.exists());
+
+    let vault_path = directory.path().join("permissions.vault");
+    let (vault, _key) = init_vault(&vault_path, OLD_PASSWORD);
+    drop(vault);
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let original = fs::read(&vault_path).unwrap();
+    let result = Vault::init_with_params(&vault_path, &password(NEW_PASSWORD), fast_params());
+    assert!(matches!(
+        result,
+        Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(fs::read(&vault_path).unwrap(), original);
+}
+
+#[test]
+fn test_flexible_base64_padding_accepted_for_secret_key_and_public_key_bundle() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("base64.vault");
+    let (vault, key) = init_vault(&path, OLD_PASSWORD);
+    let expected_public_key = vault.public_key().clone();
+    drop(vault);
+
+    let padded_key = format!("{}=\n", key.as_str());
+    let reopened = open_vault(&path, OLD_PASSWORD, &padded_key).unwrap();
+    assert_eq!(reopened.public_key(), &expected_public_key);
+    drop(reopened);
+
+    let mut bundle = RecipientKeyBundle::from_public_key(&expected_public_key);
+    bundle.x25519_public_key.push('=');
+    bundle.mlkem1024_public_key.push_str("=\n");
+    assert_eq!(bundle.to_public_key().unwrap(), expected_public_key);
+
+    let excessive_padding = format!("{}====", key.as_str());
+    assert_authentication_failed(open_vault(&path, OLD_PASSWORD, &excessive_padding));
+    let truncated_key = key.get(..key.len() - 1).unwrap();
+    assert_authentication_failed(open_vault(&path, OLD_PASSWORD, truncated_key));
+
+    let mut bad_bundle = RecipientKeyBundle::from_public_key(&expected_public_key);
+    bad_bundle.x25519_public_key.push_str("====");
+    bad_bundle.mlkem1024_public_key.truncate(
+        bad_bundle
+            .mlkem1024_public_key
+            .len()
+            .checked_sub(1)
+            .unwrap(),
+    );
+    assert!(matches!(
+        bad_bundle.to_public_key(),
+        Err(VaultError::InvalidPublicKey)
+    ));
+}
+
+#[test]
+fn test_workspace_license_and_notice_files_are_synced_and_directive_free() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root_notice = fs::read(workspace.join("NOTICE")).unwrap();
+    let core_notice = fs::read(workspace.join("crates/vault-core/NOTICE")).unwrap();
+    let cli_notice = fs::read(workspace.join("crates/vault-cli/NOTICE")).unwrap();
+    assert_eq!(root_notice, core_notice);
+    assert_eq!(root_notice, cli_notice);
+
+    let root_license = fs::read(workspace.join("LICENSE")).unwrap();
+    let core_license = fs::read(workspace.join("crates/vault-core/LICENSE")).unwrap();
+    let cli_license = fs::read(workspace.join("crates/vault-cli/LICENSE")).unwrap();
+    assert_eq!(root_license, core_license);
+    assert_eq!(root_license, cli_license);
+
+    let notice = String::from_utf8(root_notice).unwrap();
+    assert!(!notice.contains("Pursuant to Section 4(d)"));
 }
 
 fn flip_one_bit(value: &Value) -> Value {

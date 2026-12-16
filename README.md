@@ -88,19 +88,24 @@ Coyote never accepts passwords via CLI flags or environment variables—all secr
 ./target/release/coyote add \
   --title "GitHub" \
   --username "alice" \
-  --url "[https://github.com](https://github.com)"
+  --url "https://github.com"
 
 # 3. List decrypted entry summaries (UUID, revision, title, username)
 ./target/release/coyote list
 
-# 4. Inspect a specific credential by UUID
+# 4. Inspect a credential with its password redacted by default
 ./target/release/coyote get <ITEM_UUID>
+./target/release/coyote get <ITEM_UUID> --reveal
+./target/release/coyote get <ITEM_UUID> --password-only
 
 # 5. Rotate your Master Password instantly (re-wraps DEK without changing your PQC public key)
 ./target/release/coyote rotate-password
 
 # 6. Export your authenticated Hybrid X25519 + ML-KEM-1024 public key bundle
 ./target/release/coyote export-pubkey --out alice.pub.json
+
+# 7. Display the embedded Apache-2.0 attribution notice
+./target/release/coyote notice
 ```
 
 ---

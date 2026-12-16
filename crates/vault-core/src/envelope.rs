@@ -1,4 +1,4 @@
-// Copyright 2026 Coyote Contributors
+// Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,8 @@ use crate::{
 };
 
 pub const PAD_BLOCK_SIZE: usize = 512;
+pub const MAX_RECORD_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RECORD_CIPHERTEXT_BYTES: usize = MAX_RECORD_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultRecord {
@@ -23,13 +25,17 @@ pub struct VaultRecord {
     pub updated_at_unix: i64,
 }
 
-pub fn pad_payload(plaintext: &[u8]) -> Zeroizing<Vec<u8>> {
+pub fn pad_payload(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    if plaintext.len() > MAX_RECORD_PLAINTEXT_BYTES {
+        return Err(VaultError::Serialization);
+    }
     let padded_len = plaintext
         .len()
-        .saturating_add(1)
-        .saturating_add(PAD_BLOCK_SIZE - 1)
-        / PAD_BLOCK_SIZE
-        * PAD_BLOCK_SIZE;
+        .checked_add(1)
+        .ok_or(VaultError::Serialization)?
+        .div_ceil(PAD_BLOCK_SIZE)
+        .checked_mul(PAD_BLOCK_SIZE)
+        .ok_or(VaultError::Serialization)?;
     let mut padded = Zeroizing::new(vec![0u8; padded_len]);
     if let Some(destination) = padded.get_mut(..plaintext.len()) {
         destination.copy_from_slice(plaintext);
@@ -37,7 +43,7 @@ pub fn pad_payload(plaintext: &[u8]) -> Zeroizing<Vec<u8>> {
     if let Some(marker) = padded.get_mut(plaintext.len()) {
         *marker = 0x80;
     }
-    padded
+    Ok(padded)
 }
 
 pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], VaultError> {
@@ -72,7 +78,7 @@ pub fn encrypt_record(
 ) -> Result<DerivedAeadEnvelope, VaultError> {
     let serialized =
         Zeroizing::new(serde_json::to_vec(record).map_err(|_| VaultError::Serialization)?);
-    let padded = pad_payload(&serialized);
+    let padded = pad_payload(&serialized)?;
     aead_seal_with_subkey(
         dek.expose(),
         &item_domain_info(id, revision),
@@ -87,6 +93,11 @@ pub fn decrypt_record(
     revision: u64,
     envelope: &DerivedAeadEnvelope,
 ) -> Result<VaultRecord, VaultError> {
+    if envelope.ciphertext.len() < PAD_BLOCK_SIZE + 16
+        || envelope.ciphertext.len() > MAX_RECORD_CIPHERTEXT_BYTES
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let padded = aead_open_with_subkey(
         dek.expose(),
         &item_domain_info(id, revision),

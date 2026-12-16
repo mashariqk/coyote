@@ -1,4 +1,4 @@
-// Copyright 2026 Coyote Contributors
+// Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 use thiserror::Error;
@@ -22,4 +22,6 @@ pub enum VaultError {
     ItemNotFound(Uuid),
     #[error("storage engine error: {0}")]
     Storage(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
