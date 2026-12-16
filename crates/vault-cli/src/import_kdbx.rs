@@ -1,29 +1,40 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, anyhow, bail};
 use secrecy::{ExposeSecret, SecretString};
 use vault_core::{
     envelope::{RecordKind, VaultRecord},
+    keyfile::check_keyfile_permissions,
     storage::Vault,
 };
 use zeroize::Zeroizing;
 
-#[cfg(feature = "kdbx-import")]
 use keepass::{Database, DatabaseKey};
 
 pub const MAX_KDBX_BYTES: u64 = 128 * 1024 * 1024;
 
+#[allow(dead_code)]
 pub struct KdbxImportOptions {
     pub include_recycle_bin: bool,
     pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct KdbxImportReport {
     pub imported_count: usize,
+    pub skipped_recycle_bin: usize,
+}
+
+pub struct ExtractedKdbxBatch {
+    pub records: Zeroizing<Vec<VaultRecord>>,
     pub skipped_recycle_bin: usize,
 }
 
@@ -31,21 +42,109 @@ pub fn validate_kdbx_paths(
     kdbx_path: &Path,
     kdbx_keyfile: Option<&Path>,
     vault_path: &Path,
+    cli_keyfiles: &[PathBuf],
 ) -> anyhow::Result<()> {
     validate_input_file(kdbx_path)?;
     if paths_overlap(kdbx_path, vault_path) {
         bail!("KDBX input must not overlap the Coyote vault");
+    }
+    let mut protected = cli_keyfiles.to_vec();
+    let default_keyfile = PathBuf::from(crate::DEFAULT_KEYFILE);
+    if default_keyfile.exists() && !protected.contains(&default_keyfile) {
+        protected.push(default_keyfile);
+    }
+    for coyote_keyfile in &protected {
+        if paths_overlap(kdbx_path, coyote_keyfile) {
+            bail!("KDBX input must not overlap a Coyote keyfile");
+        }
     }
     if let Some(keyfile) = kdbx_keyfile {
         validate_input_file(keyfile)?;
         if paths_overlap(keyfile, vault_path) || paths_overlap(keyfile, kdbx_path) {
             bail!("KDBX keyfile overlaps another protected input");
         }
+        for coyote_keyfile in &protected {
+            if paths_overlap(keyfile, coyote_keyfile) {
+                bail!("KDBX keyfile must not overlap a Coyote keyfile");
+            }
+        }
     }
     Ok(())
 }
 
-#[cfg(feature = "kdbx-import")]
+pub fn extract_kdbx_with_credentials(
+    kdbx_path: &Path,
+    kdbx_password: Option<&SecretString>,
+    kdbx_keyfile: Option<&Path>,
+    include_recycle_bin: bool,
+) -> anyhow::Result<ExtractedKdbxBatch> {
+    let keyfile_bytes = kdbx_keyfile.map(read_bounded_file).transpose()?;
+    let source_bytes = read_bounded_file(kdbx_path)?;
+    let mut key = DatabaseKey::new();
+    if let Some(password) = kdbx_password
+        && !password.expose_secret().is_empty()
+    {
+        key = key.with_password(password.expose_secret());
+    }
+    if let Some(bytes) = &keyfile_bytes {
+        let mut cursor = Cursor::new(bytes.as_slice());
+        key = key.with_keyfile(&mut cursor)?;
+    }
+    let mut source = Cursor::new(source_bytes.as_slice());
+    let db = Database::open(&mut source, key)
+        .map_err(|_| anyhow!("KDBX authentication or parsing failed"))?;
+
+    let recycle_bin = if include_recycle_bin || db.meta.recyclebin_enabled == Some(false) {
+        None
+    } else {
+        db.meta.recyclebin_uuid
+    };
+    let mut skipped_recycle_bin = 0usize;
+    let mut records = Zeroizing::new(Vec::new());
+    let updated_at_unix = current_unix_time()?;
+    visit_group(
+        &db.root(),
+        "",
+        true,
+        recycle_bin,
+        updated_at_unix,
+        &mut records,
+        &mut skipped_recycle_bin,
+    )?;
+    drop(db);
+    Ok(ExtractedKdbxBatch {
+        records,
+        skipped_recycle_bin,
+    })
+}
+
+pub fn extract_kdbx_interactive(
+    kdbx_path: &Path,
+    kdbx_keyfile: Option<&Path>,
+    include_recycle_bin: bool,
+) -> anyhow::Result<ExtractedKdbxBatch> {
+    validate_input_file(kdbx_path)?;
+    if let Some(keyfile) = kdbx_keyfile {
+        validate_input_file(keyfile)?;
+        if !check_keyfile_permissions(keyfile)? {
+            eprintln!(
+                "Warning: KDBX keyfile {} is accessible by group or other users; chmod 600 is recommended",
+                keyfile.display()
+            );
+        }
+    }
+    let password = SecretString::from(rpassword::prompt_password(
+        "KeePassXC (.kdbx) Password (leave empty if none): ",
+    )?);
+    extract_kdbx_with_credentials(
+        kdbx_path,
+        Some(&password),
+        kdbx_keyfile,
+        include_recycle_bin,
+    )
+}
+
+#[allow(dead_code)]
 pub fn import_kdbx_with_credentials(
     vault: &mut Vault,
     kdbx_path: &Path,
@@ -53,81 +152,41 @@ pub fn import_kdbx_with_credentials(
     kdbx_keyfile: Option<&Path>,
     options: KdbxImportOptions,
 ) -> anyhow::Result<KdbxImportReport> {
-    validate_input_file(kdbx_path)?;
-    if let Some(keyfile) = kdbx_keyfile {
-        validate_input_file(keyfile)?;
-    }
-
-    let mut key = DatabaseKey::new();
-    if let Some(password) = kdbx_password
-        && !password.expose_secret().is_empty()
-    {
-        key = key.with_password(password.expose_secret());
-    }
-    if let Some(path) = kdbx_keyfile {
-        let mut file = File::open(path)?;
-        key = key.with_keyfile(&mut file)?;
-    }
-    let mut source = File::open(kdbx_path)?;
-    let db = Database::open(&mut source, key)
-        .map_err(|_| anyhow!("KDBX authentication or parsing failed"))?;
-
-    let recycle_bin = if options.include_recycle_bin || db.meta.recyclebin_enabled == Some(false) {
-        None
-    } else {
-        db.meta.recyclebin_uuid
-    };
-    let mut skipped_recycle_bin = 0usize;
-    let mut records = Zeroizing::new(Vec::new());
-    visit_group(
-        &db.root(),
-        "",
-        recycle_bin,
-        &mut records,
-        &mut skipped_recycle_bin,
+    let batch = extract_kdbx_with_credentials(
+        kdbx_path,
+        kdbx_password,
+        kdbx_keyfile,
+        options.include_recycle_bin,
     )?;
-    drop(db);
-
     let report = KdbxImportReport {
-        imported_count: records.len(),
-        skipped_recycle_bin,
+        imported_count: batch.records.len(),
+        skipped_recycle_bin: batch.skipped_recycle_bin,
     };
     if !options.dry_run {
-        vault.import_items(&records)?;
+        vault.import_items(&batch.records)?;
     }
     Ok(report)
 }
 
-#[cfg(not(feature = "kdbx-import"))]
-pub fn import_kdbx_with_credentials(
-    _vault: &mut Vault,
-    _kdbx_path: &Path,
-    _kdbx_password: Option<&SecretString>,
-    _kdbx_keyfile: Option<&Path>,
-    _options: KdbxImportOptions,
-) -> anyhow::Result<KdbxImportReport> {
-    bail!("KDBX import requires building with --features kdbx-import (enabled by default)")
-}
-
-pub fn run_interactive_kdbx_import(
-    vault: &mut Vault,
-    kdbx_path: &Path,
-    kdbx_keyfile: Option<&Path>,
-    options: KdbxImportOptions,
-) -> anyhow::Result<KdbxImportReport> {
-    validate_input_file(kdbx_path)?;
-    if let Some(keyfile) = kdbx_keyfile {
-        validate_input_file(keyfile)?;
+fn read_bounded_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let file =
+        File::open(path).with_context(|| format!("cannot access input file {}", path.display()))?;
+    validate_file_metadata(&file.metadata()?, path)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_KDBX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_KDBX_BYTES {
+        bail!("input file exceeds 128 MiB: {}", path.display());
     }
-    let password = SecretString::from(rpassword::prompt_password(
-        "KeePassXC (.kdbx) Password (leave empty if none): ",
-    )?);
-    import_kdbx_with_credentials(vault, kdbx_path, Some(&password), kdbx_keyfile, options)
+    Ok(bytes)
 }
 
 fn validate_input_file(path: &Path) -> anyhow::Result<()> {
     let metadata = std::fs::metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
+    validate_file_metadata(&metadata, path)
+}
+
+fn validate_file_metadata(metadata: &std::fs::Metadata, path: &Path) -> anyhow::Result<()> {
     if !metadata.is_file() {
         bail!("input is not a regular file: {}", path.display());
     }
@@ -147,11 +206,20 @@ fn paths_overlap(left: &Path, right: &Path) -> bool {
     }
 }
 
-#[cfg(feature = "kdbx-import")]
+fn current_unix_time() -> anyhow::Result<i64> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_secs();
+    i64::try_from(seconds).context("system timestamp overflow")
+}
+
 fn visit_group(
     group: &keepass::db::GroupRef<'_>,
     parent_path: &str,
+    is_root: bool,
     recycle_bin: Option<uuid::Uuid>,
+    updated_at_unix: i64,
     records: &mut Vec<VaultRecord>,
     skipped_recycle_bin: &mut usize,
 ) -> anyhow::Result<()> {
@@ -159,7 +227,9 @@ fn visit_group(
         *skipped_recycle_bin += count_entries(group);
         return Ok(());
     }
-    let path = if parent_path.is_empty() {
+    let path = if is_root {
+        String::new()
+    } else if parent_path.is_empty() {
         group.name.trim().to_owned()
     } else if group.name.trim().is_empty() {
         parent_path.to_owned()
@@ -167,15 +237,22 @@ fn visit_group(
         format!("{parent_path} / {}", group.name.trim())
     };
     for entry in group.entries() {
-        records.push(map_entry(&entry, &path)?);
+        records.push(map_entry(&entry, &path, updated_at_unix));
     }
     for child in group.groups() {
-        visit_group(&child, &path, recycle_bin, records, skipped_recycle_bin)?;
+        visit_group(
+            &child,
+            &path,
+            false,
+            recycle_bin,
+            updated_at_unix,
+            records,
+            skipped_recycle_bin,
+        )?;
     }
     Ok(())
 }
 
-#[cfg(feature = "kdbx-import")]
 fn count_entries(group: &keepass::db::GroupRef<'_>) -> usize {
     group.entries().count()
         + group
@@ -184,8 +261,7 @@ fn count_entries(group: &keepass::db::GroupRef<'_>) -> usize {
             .sum::<usize>()
 }
 
-#[cfg(feature = "kdbx-import")]
-fn map_entry(entry: &keepass::db::Entry, group_path: &str) -> anyhow::Result<VaultRecord> {
+fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64) -> VaultRecord {
     let title = entry.get_title().unwrap_or("").trim();
     let title = if title.is_empty() { "Untitled" } else { title };
     let title = if group_path.is_empty() {
@@ -220,6 +296,7 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str) -> anyhow::Result<Vau
             .contains(&key)
         })
         .filter_map(|key| entry.get(key).map(|value| (key, value)))
+        .filter(|(_, value)| !value.trim().is_empty())
         .collect();
     custom.sort_by(|left, right| left.0.cmp(right.0));
     for (key, value) in custom {
@@ -231,11 +308,7 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str) -> anyhow::Result<Vau
         notes.push_str(value);
     }
 
-    let updated_at_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
-        .as_secs();
-    Ok(VaultRecord {
+    VaultRecord {
         kind: RecordKind::Real,
         title,
         username: entry.get_username().unwrap_or("").to_owned(),
@@ -244,10 +317,10 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str) -> anyhow::Result<Vau
         notes: if notes.is_empty() {
             None
         } else {
-            Some(notes.to_string())
+            Some(std::mem::take(&mut *notes))
         },
-        updated_at_unix: i64::try_from(updated_at_unix).context("system timestamp overflow")?,
-    })
+        updated_at_unix,
+    }
 }
 
 #[cfg(all(test, feature = "kdbx-import"))]
@@ -322,6 +395,7 @@ mod tests {
         let notes = record.notes.as_deref().unwrap();
         assert!(notes.contains(OTP));
         assert!(notes.contains("recovery_pin: 9941"));
+        assert!(!notes.contains("empty_custom"));
         assert!(notes.find("otp:").unwrap() < notes.find("recovery_pin:").unwrap());
 
         let wrong_password = import_kdbx_with_credentials(
@@ -367,6 +441,7 @@ mod tests {
         let mut db = Database::new();
         {
             let mut root = db.root_mut();
+            root.edit(|group| group.name = "PasswordsRoot".into());
             let mut engineering = root.add_group();
             engineering.edit(|group| group.name = "Engineering".into());
             let mut aws = engineering.add_group();
@@ -379,6 +454,7 @@ mod tests {
                 entry.set_unprotected(fields::NOTES, "Production credential");
                 entry.set_protected("otp", OTP);
                 entry.set_protected("recovery_pin", "9941");
+                entry.set_unprotected("empty_custom", "   ");
             });
         }
 

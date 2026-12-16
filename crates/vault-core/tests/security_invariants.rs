@@ -1232,8 +1232,13 @@ fn test_chaff_quantization_hides_counts_and_rejects_chaff_uuid_probes() {
     drop(conn);
 
     for index in 1..=50 {
+        let before_49 = (index == 49).then(|| snapshot_rows(&path));
         let title = format!("real-{index}");
         vault.add_item(&record(&title, "user", "password")).unwrap();
+        if let Some(before) = before_49 {
+            let after = snapshot_rows(&path);
+            assert_eq!(row_delta(&before, &after), (2, 66, 2, 60));
+        }
         let conn = Connection::open(&path).unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM vault_items", [], |row| row.get(0))
@@ -1242,6 +1247,19 @@ fn test_chaff_quantization_hides_counts_and_rejects_chaff_uuid_probes() {
         assert_eq!(count, if index <= 48 { 64 } else { 128 });
         assert_eq!(vault.list_summaries().unwrap().len(), index);
     }
+
+    let summaries = vault.list_summaries().unwrap();
+    for summary in summaries.into_iter().take(30) {
+        vault.delete_item(&summary.id).unwrap();
+    }
+    vault
+        .import_items(&[record("monotonic", "u", "p")])
+        .unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM vault_items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 128);
 }
 
 #[test]

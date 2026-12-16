@@ -10,7 +10,7 @@ use vault_core::{
     envelope::PAD_BLOCK_SIZE,
     keyfile::derive_keyfile_slices_factor,
     memory::ISOLATED_PAGE_ALIGN,
-    storage::{FORMAT_VERSION, NewSlotEnrollment, Vault},
+    storage::{CHAFF_BUCKET_QUANTUM, FORMAT_VERSION, MIN_CHAFF_RESERVE, NewSlotEnrollment, Vault},
 };
 
 const COPYRIGHT: &str = "// Copyright 2026 Mashariq Khan and Coyote Contributors";
@@ -125,6 +125,8 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         assert!(DEFAULT_P_COST >= 4);
         assert!(PAD_BLOCK_SIZE >= 512);
         assert!(ISOLATED_PAGE_ALIGN >= 16_384);
+        assert!(CHAFF_BUCKET_QUANTUM >= 64);
+        assert!(MIN_CHAFF_RESERVE >= 16);
     }
 
     let directory = TempDir::new().unwrap();
@@ -147,6 +149,27 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     assert_eq!(
         item_columns,
         ["id", "revision", "record_salt", "nonce", "ciphertext"]
+    );
+    let root = workspace();
+    assert!(
+        !fs::read_to_string(root.join("crates/vault-core/Cargo.toml"))
+            .unwrap()
+            .contains("keepass")
+    );
+    assert_eq!(
+        table_columns(&conn, "vault_key_slots"),
+        [
+            "slot_id",
+            "label",
+            "factor_mask",
+            "kdf_params_json",
+            "yubikey_challenge",
+            "yubikey_config_json",
+            "dek_salt",
+            "dek_nonce",
+            "wrapped_dek",
+            "created_at_unix",
+        ]
     );
     let header_columns = table_columns(&conn, "vault_header");
     assert_eq!(

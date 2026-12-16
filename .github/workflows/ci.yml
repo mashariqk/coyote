@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   guardrails:
     runs-on: ubuntu-latest
@@ -44,8 +48,12 @@ jobs:
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '.[].sha' > "$commits"
           else
+            before="$(jq -r '.before // empty' "$EVENT_PATH")"
             {
               jq -r '.commits[]?.id // empty' "$EVENT_PATH"
+              if [[ -n "$before" && ! "$before" =~ ^0+$ ]] && git cat-file -e "$before^{commit}" 2>/dev/null; then
+                git rev-list "$before..$HEAD_SHA"
+              fi
               printf '%s\n' "$HEAD_SHA"
             } | awk 'NF' | sort -u > "$commits"
           fi
@@ -141,7 +149,9 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
       - name: Minimal vault-cli feature boundary
-        run: cargo clippy -p vault-cli --all-targets --no-default-features --locked -- -D warnings
+        run: |
+          cargo clippy -p vault-cli --all-targets --no-default-features --locked -- -D warnings
+          cargo test -p vault-cli --no-default-features --locked --release
       - name: Full hardware feature build
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

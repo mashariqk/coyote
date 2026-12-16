@@ -25,8 +25,8 @@ pub enum RecordKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct VaultRecord {
-    #[serde(default)]
     pub kind: RecordKind,
     pub title: String,
     pub username: String,
@@ -37,28 +37,25 @@ pub struct VaultRecord {
 }
 
 pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
-    let mut selector = Zeroizing::new([0u8; 1]);
-    getrandom::fill(selector.as_mut_slice()).map_err(|_| VaultError::Rng)?;
-    let long_notes = selector.first().is_some_and(|byte| *byte < 32);
+    let mut random = Zeroizing::new([0u8; 79]);
+    getrandom::fill(random.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+    let long_notes = random.first().is_some_and(|byte| *byte < 32);
+    let notes = if long_notes {
+        let mut noise = Zeroizing::new([0u8; 336]);
+        getrandom::fill(noise.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+        Some(STANDARD_NO_PAD.encode(noise.as_slice()))
+    } else {
+        None
+    };
     Ok(VaultRecord {
         kind: RecordKind::Chaff,
-        title: random_base64::<24>()?,
-        username: random_base64::<18>()?,
-        password: random_base64::<36>()?,
+        title: STANDARD_NO_PAD.encode(random.get(1..25).ok_or(VaultError::Rng)?),
+        username: STANDARD_NO_PAD.encode(random.get(25..43).ok_or(VaultError::Rng)?),
+        password: STANDARD_NO_PAD.encode(random.get(43..79).ok_or(VaultError::Rng)?),
         url: None,
-        notes: if long_notes {
-            Some(random_base64::<336>()?)
-        } else {
-            None
-        },
+        notes,
         updated_at_unix: 0,
     })
-}
-
-fn random_base64<const N: usize>() -> Result<String, VaultError> {
-    let mut bytes = Zeroizing::new([0u8; N]);
-    getrandom::fill(bytes.as_mut_slice()).map_err(|_| VaultError::Rng)?;
-    Ok(STANDARD_NO_PAD.encode(bytes.as_slice()))
 }
 
 pub fn pad_payload(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {

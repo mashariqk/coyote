@@ -120,15 +120,23 @@ impl CliHardwareProvider {
         };
         let extensions = vec![AssertionExtension::HmacSecret(Some(*challenge))];
         eprintln!("Touch your YubiKey (FIDO2 hmac-secret)...");
-        let assertion = device
-            .get_assertion_with_extensions(
-                rp_id,
-                challenge,
-                &[credential_id.to_vec()],
-                pin,
-                Some(&extensions),
-            )
-            .map_err(|_| VaultError::HardwareKey("FIDO2 hmac-secret challenge failed".into()))?;
+        let assertion = match device.get_assertion_with_extensions(
+            rp_id,
+            challenge,
+            &[credential_id.to_vec()],
+            pin,
+            Some(&extensions),
+        ) {
+            Ok(assertion) => assertion,
+            Err(_) => {
+                if let Ok(mut cached) = self.cached_fido2_pin.lock() {
+                    *cached = None;
+                }
+                return Err(VaultError::HardwareKey(
+                    "FIDO2 hmac-secret challenge failed".into(),
+                ));
+            }
+        };
         for extension in assertion.extensions {
             if let AssertionExtension::HmacSecret(Some(secret)) = extension {
                 return Ok(HardwareResponse::Fido2HmacSecret(Zeroizing::new(secret)));

@@ -205,28 +205,36 @@ fn main() -> anyhow::Result<()> {
             }
             #[cfg(feature = "kdbx-import")]
             {
-                import_kdbx::validate_kdbx_paths(kdbx_path, kdbx_key_file.as_deref(), &cli.vault)?;
-                let mut session = unlock_session(&cli)?;
-                let report = import_kdbx::run_interactive_kdbx_import(
-                    &mut session.vault,
+                import_kdbx::validate_kdbx_paths(
                     kdbx_path,
                     kdbx_key_file.as_deref(),
-                    import_kdbx::KdbxImportOptions {
-                        include_recycle_bin: *include_recycle_bin,
-                        dry_run: *dry_run,
-                    },
+                    &cli.vault,
+                    &cli.key_file,
+                )?;
+                if !*dry_run && !cli.vault.exists() {
+                    bail!("vault does not exist: {}", cli.vault.display());
+                }
+                let batch = import_kdbx::extract_kdbx_interactive(
+                    kdbx_path,
+                    kdbx_key_file.as_deref(),
+                    *include_recycle_bin,
                 )?;
                 if *dry_run {
                     println!(
                         "Dry run: found {} importable entries (skipped {} recycle-bin entries); vault unchanged",
-                        report.imported_count, report.skipped_recycle_bin
+                        batch.records.len(),
+                        batch.skipped_recycle_bin
                     );
-                } else {
-                    println!(
-                        "Imported {} entries (skipped {} recycle-bin entries)",
-                        report.imported_count, report.skipped_recycle_bin
-                    );
+                    return Ok(());
                 }
+                let mut session = unlock_session(&cli)?;
+                let imported_count = batch.records.len();
+                let skipped_recycle_bin = batch.skipped_recycle_bin;
+                session.vault.import_items(&batch.records)?;
+                println!(
+                    "Imported {} entries (skipped {} recycle-bin entries)",
+                    imported_count, skipped_recycle_bin
+                );
                 Ok(())
             }
         }
@@ -286,7 +294,10 @@ fn main() -> anyhow::Result<()> {
             for summary in session.vault.list_summaries()? {
                 println!(
                     "{} | rev {} | {} ({})",
-                    summary.id, summary.revision, summary.title, summary.username
+                    summary.id,
+                    summary.revision,
+                    sanitize_terminal_line(&summary.title),
+                    sanitize_terminal_line(&summary.username)
                 );
             }
             Ok(())
@@ -304,15 +315,21 @@ fn main() -> anyhow::Result<()> {
                 stdout.flush()?;
                 return Ok(());
             }
-            println!("Title: {}", record.title);
-            println!("Username: {}", record.username);
+            println!("Title: {}", sanitize_terminal_line(&record.title));
+            println!("Username: {}", sanitize_terminal_line(&record.username));
             if *reveal {
-                println!("Password: {}", record.password);
+                println!("Password: {}", sanitize_terminal_line(&record.password));
             } else {
                 println!("Password: [REDACTED — pass --reveal or --password-only]");
             }
-            println!("URL: {}", record.url.as_deref().unwrap_or(""));
-            println!("Notes: {}", record.notes.as_deref().unwrap_or(""));
+            println!(
+                "URL: {}",
+                sanitize_terminal_line(record.url.as_deref().unwrap_or(""))
+            );
+            println!(
+                "Notes: {}",
+                sanitize_terminal_multiline(record.notes.as_deref().unwrap_or(""))
+            );
             println!("Updated at: {}", record.updated_at_unix);
             Ok(())
         }
@@ -716,6 +733,26 @@ fn hardware_config(
     Ok(None)
 }
 
+fn sanitize_terminal_line(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
+        .collect()
+}
+
+fn sanitize_terminal_multiline(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\n' && ch != '\t' {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 fn print_slot(slot: &KeySlotSummary, active: Uuid) {
     let mut factors = vec!["password".to_owned()];
     if slot.requires_keyfile {
@@ -737,7 +774,7 @@ fn print_slot(slot: &KeySlotSummary, active: Uuid) {
     println!(
         "{} | {} | factors: {} | created {}{}",
         slot.slot_id,
-        slot.label,
+        sanitize_terminal_line(&slot.label),
         factors.join(" + "),
         slot.created_at_unix,
         active_marker
@@ -836,4 +873,29 @@ fn disable_core_dumps() -> anyhow::Result<()> {
 #[cfg(not(unix))]
 fn disable_core_dumps() -> anyhow::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sanitize_terminal_line, sanitize_terminal_multiline};
+
+    #[test]
+    fn terminal_lines_replace_ansi_and_osc52_control_bytes() {
+        assert_eq!(
+            sanitize_terminal_line("\x1b[31mRed\x1b[0m"),
+            "\u{FFFD}[31mRed\u{FFFD}[0m"
+        );
+        assert_eq!(
+            sanitize_terminal_line("\x1b]52;c;YWJj\x07"),
+            "\u{FFFD}]52;c;YWJj\u{FFFD}"
+        );
+    }
+
+    #[test]
+    fn terminal_multiline_preserves_newlines_and_tabs() {
+        assert_eq!(
+            sanitize_terminal_multiline("\x1b[31mFirst\nSecond\tThird\x07"),
+            "\u{FFFD}[31mFirst\nSecond\tThird\u{FFFD}"
+        );
+    }
 }

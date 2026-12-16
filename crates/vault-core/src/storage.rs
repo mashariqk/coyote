@@ -224,7 +224,10 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if next_chaff.len() <= MIN_CHAFF_RESERVE {
+        let need_expand = next_chaff.len() <= MIN_CHAFF_RESERVE;
+        remove_random_chaff(&transaction, &mut next_chaff, 2)?;
+        let existing_chaff_count = next_chaff.len();
+        if need_expand {
             insert_fresh_chaff(
                 &transaction,
                 &self.dek,
@@ -232,8 +235,6 @@ impl Vault {
                 CHAFF_BUCKET_QUANTUM,
             )?;
         }
-        remove_random_chaff(&transaction, &mut next_chaff, 2)?;
-        let existing_chaff_count = next_chaff.len();
         insert_record_row(&transaction, &self.dek, &id, 1, record)?;
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 1)?;
         churn_existing_chaff(
@@ -346,12 +347,13 @@ impl Vault {
         let new_real_count = current_real
             .checked_add(records.len())
             .ok_or(VaultError::Crypto("item count overflow"))?;
-        let target_total = new_real_count
+        let computed_total = new_real_count
             .checked_add(MIN_CHAFF_RESERVE)
             .ok_or(VaultError::Crypto("item count overflow"))?
             .div_ceil(CHAFF_BUCKET_QUANTUM)
             .checked_mul(CHAFF_BUCKET_QUANTUM)
             .ok_or(VaultError::Crypto("item count overflow"))?;
+        let target_total = computed_total.max(scanned.total_rows);
         let target_chaff = target_total
             .checked_sub(new_real_count)
             .ok_or(VaultError::Crypto("item count overflow"))?;

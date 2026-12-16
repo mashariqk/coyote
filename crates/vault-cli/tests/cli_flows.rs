@@ -65,6 +65,7 @@ fn init_rejects_no_possession_factor_before_prompting() {
     assert!(!directory.path().join("coyote.vault").exists());
 }
 
+#[cfg(feature = "kdbx-import")]
 #[test]
 fn import_kdbx_rejects_missing_file_and_directory_before_prompting() {
     let directory = TempDir::new().unwrap();
@@ -84,6 +85,20 @@ fn import_kdbx_rejects_missing_file_and_directory_before_prompting() {
         .unwrap();
     assert!(!directory_input.status.success());
     assert!(String::from_utf8_lossy(&directory_input.stderr).contains("not a regular file"));
+}
+
+#[cfg(not(feature = "kdbx-import"))]
+#[test]
+fn import_kdbx_reports_feature_disabled_without_default_features() {
+    let output = Command::new(binary())
+        .args(["import-kdbx", "any.kdbx"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("requires building with --features kdbx-import")
+    );
 }
 
 #[test]
