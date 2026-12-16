@@ -233,9 +233,16 @@ impl Vault {
             )?;
         }
         remove_random_chaff(&transaction, &mut next_chaff, 2)?;
+        let existing_chaff_count = next_chaff.len();
         insert_record_row(&transaction, &self.dek, &id, 1, record)?;
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 1)?;
-        churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        churn_existing_chaff(
+            &transaction,
+            &self.dek,
+            &mut next_chaff,
+            existing_chaff_count,
+            2,
+        )?;
         transaction.commit()?;
         self.chaff_entries = Some(next_chaff);
         self.conn
@@ -263,9 +270,16 @@ impl Vault {
             .checked_add(1)
             .ok_or(VaultError::Crypto("item revision overflow"))?;
         remove_random_chaff(&transaction, &mut next_chaff, 2)?;
+        let existing_chaff_count = next_chaff.len();
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
         insert_or_update_real_row(&transaction, &self.dek, id, next_revision, record, true)?;
-        churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, 1)?;
+        churn_existing_chaff(
+            &transaction,
+            &self.dek,
+            &mut next_chaff,
+            existing_chaff_count,
+            1,
+        )?;
         transaction.commit()?;
         self.chaff_entries = Some(next_chaff);
         self.conn
@@ -300,8 +314,15 @@ impl Vault {
         }
         delete_row(&transaction, id)?;
         remove_random_chaff(&transaction, &mut next_chaff, 1)?;
+        let existing_chaff_count = next_chaff.len();
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
-        churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        churn_existing_chaff(
+            &transaction,
+            &self.dek,
+            &mut next_chaff,
+            existing_chaff_count,
+            2,
+        )?;
         transaction.commit()?;
         self.chaff_entries = Some(next_chaff);
         self.conn
@@ -347,11 +368,19 @@ impl Vault {
         if next_chaff.len() > target_chaff {
             let remove_count = next_chaff.len() - target_chaff;
             remove_random_chaff(&transaction, &mut next_chaff, remove_count)?;
-        } else if next_chaff.len() < target_chaff {
+        }
+        let existing_chaff_count = next_chaff.len();
+        if next_chaff.len() < target_chaff {
             let insert_count = target_chaff - next_chaff.len();
             insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, insert_count)?;
         }
-        churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        churn_existing_chaff(
+            &transaction,
+            &self.dek,
+            &mut next_chaff,
+            existing_chaff_count,
+            2,
+        )?;
         transaction.commit()?;
         self.chaff_entries = Some(next_chaff);
         self.conn
@@ -711,14 +740,15 @@ fn churn_existing_chaff(
     conn: &Connection,
     dek: &LockedKey,
     entries: &mut [(Uuid, u64)],
+    eligible_len: usize,
     count: usize,
 ) -> Result<(), VaultError> {
-    if entries.len() < count {
+    if eligible_len < count || entries.len() < eligible_len {
         return Err(VaultError::AuthenticationFailed);
     }
     let mut selected = Vec::with_capacity(count);
     while selected.len() < count {
-        let index = pick_random_index(entries.len())?;
+        let index = pick_random_index(eligible_len)?;
         if selected.contains(&index) {
             continue;
         }

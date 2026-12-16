@@ -1255,7 +1255,13 @@ fn test_add_update_and_delete_produce_identical_on_disk_row_deltas() {
     let initial = snapshot_rows(&path);
     let added = vault.add_item(&record("third", "three", "pass3")).unwrap();
     let after_add = snapshot_rows(&path);
-    assert_eq!(row_delta(&initial, &after_add), (2, 2, 2, 60));
+    assert_eq!(
+        row_delta(&initial, &after_add),
+        (2, 2, 2, 60),
+        "before: {:?}\nafter: {:?}",
+        revisions(&initial),
+        revisions(&after_add)
+    );
     assert_wal_truncated(&path);
 
     vault
@@ -1332,6 +1338,10 @@ fn snapshot_rows(path: &Path) -> RowSnapshot {
         )
     })
     .collect()
+}
+
+fn revisions(rows: &RowSnapshot) -> HashMap<Uuid, u64> {
+    rows.iter().map(|(id, row)| (*id, row.0)).collect()
 }
 
 fn row_delta(before: &RowSnapshot, after: &RowSnapshot) -> (usize, usize, usize, usize) {
