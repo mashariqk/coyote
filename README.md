@@ -1,67 +1,135 @@
 # Coyote
 
-Coyote is a zero-knowledge password manager core and headless CLI written in Rust. Phase 1 uses Argon2id, HKDF-SHA384, single-use AES-256-GCM subkeys, and a hybrid X25519 + ML-KEM-1024 (FIPS 203) identity.
+**Zero-knowledge by design. Post-quantum by default. Built to ship at modern speed.**
 
-## Build
+[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
+[![Unsafe Forbidden](https://img.shields.io/badge/vault--core-forbid(unsafe__code)-brightgreen.svg)](#memory--process-hardening)
+[![PQC](https://img.shields.io/badge/PQC-X25519%20%2B%20ML--KEM--1024%20(FIPS%20203)-blue.svg)](#cryptographic-foundation)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-lightgrey.svg)](#license)
 
-```sh
-cargo build --release -p vault-cli
+---
+
+## Why Coyote?
+
+In today's era of agentic coding, there is zero excuse not to have an open-source password manager that can genuinely do it all.
+
+For too long, picking a password manager has meant choosing which trade-off you hate least: clunky local tools frozen in time, or bloated commercial vaults where simple, obvious features sit trapped in backlog purgatory for months—or years. At the exact same time, most of the industry still treats **post-quantum cryptography (PQC)** like a problem for next decade, ignoring the reality that *"harvest now, decrypt later"* traffic capture is already underway.
+
+**Coyote** starts from three convictions:
+
+1. **Simple features shouldn't wait months or years to exist.** With a clean, headless Rust engine and modern agentic development workflows, quality-of-life improvements can go from idea to merged code in days—without turning the codebase into spaghetti.
+2. **Post-quantum cryptography should be the baseline, not an enterprise upsell.** Every Coyote vault initializes with hybrid classical + NIST FIPS 203 (`X25519` + `ML-KEM-1024`) identity keys and CNSA 2.0-grade symmetric encryption from day one.
+3. **Speed only counts if the security is ironclad.** Moving fast on features requires non-negotiable guardrails in the core: zero `unsafe` Rust, zero plaintext metadata on disk, RAM-pinned secret keys, and automated tamper tests gating every change.
+
+Right now, this is just a start—a drop in the ocean. Let's see where it goes.
+
+---
+
+## Cryptographic Foundation
+
+Coyote assumes the underlying disk, network transport, and neighboring user-space processes will eventually be compromised.
+
+| Layer | Primitive / Construction | What It Protects Against |
+| :--- | :--- | :--- |
+| **Dual-Secret Unlock** | Master Password + 256-bit local `Secret Key` | Renders leaked vault files immune to offline brute-force cracking, even if a user's memorized password is weak. |
+| **Key Derivation** | `Argon2id` (`256 MiB` RAM, `t=3`, `p=4`, RFC 9106 secret slot) → `HKDF-SHA384` | Memory-hard defense against GPU/ASIC cracking rigs paired with CNSA 2.0 hash strength. |
+| **Per-Write Subkey AEAD** | `AES-256-GCM` keyed via fresh 256-bit salt + `HKDF-SHA384` on every write | No AES key ever encrypts twice—eliminating 96-bit GCM nonce-collision risks across offline edits. |
+| **Post-Quantum Identity** | Hybrid `X25519` + `ML-KEM-1024` (FIPS 203 via formally verified `libcrux-ml-kem`) | Secures shared credentials against both classical cryptanalysis and quantum Shor's algorithm attacks. |
+| **Opaque Disk Footprint** | Full-record encryption + `512-byte` ISO/IEC 7816-4 block padding | Conceals titles, URLs, usernames, timestamps, and entry sizes so a 4-digit PIN and an SSH key look identical on disk. |
+| **Context-Bound AAD** | AEAD Associated Data binding UUIDs, revision counters, KDF params, and public keys | Detects cross-row ciphertext swaps, revision rollbacks, KDF downgrades, and public-key substitution immediately. |
+
+### Memory & Process Hardening
+
+* **`#![forbid(unsafe_code)]` in `vault-core`:** Every line of cryptographic, padding, and database logic runs in safe Rust with zero `.unwrap()` or `.expect()` panic paths.
+* **Physical RAM Pinning (`mlock` / `VirtualLock`):** Active 256-bit keys and the 96-byte hybrid post-quantum seed stay locked in heap-allocated physical RAM pages so the OS never flushes secrets to swap space.
+* **Deterministic Zeroization:** Secret buffers are scrubbed via compiler-fence-protected volatile writes (`zeroize`) *before* memory pages unlock on drop.
+* **Disk & Crash Hygiene:** SQLite runs with `PRAGMA secure_delete = ON` and truncating WAL checkpoints on item deletion and password rotation; Unix CLI invocations disable core dumps (`RLIMIT_CORE = 0`) at startup and read secrets strictly through echo-disabled TTY prompts.
+
+---
+
+## Repository Layout
+
+```text
+coyote/
+└── crates/
+    ├── vault-core/   # Headless zero-knowledge & PQC engine (UI- and transport-agnostic)
+    └── vault-cli/    # Phase 1 `coyote` command-line interface
 ```
 
-The executable is `target/release/coyote`.
+Isolating all cryptography and storage inside `vault-core` lets upcoming desktop daemons, Tauri apps, browser bridges, and mobile clients link directly to a single audited library.
 
-## Quick start
+---
 
-Create a vault and its secret key file:
+## Quickstart (Phase 1 CLI)
 
-```sh
-./target/release/coyote init
-```
+### Requirements
+* **Rust `1.89+`** (Edition 2024). SQLite compiles statically via `rusqlite` (`bundled`), requiring zero external system packages.
 
-The default paths are `coyote.vault` and `coyote.key`. The master password and key file are both required to unlock the vault; keep independent backups.
+### Build & Run the Security Test Suite
 
-Add, list, inspect, update, and delete records:
+Always compile and test with `--release` (`Argon2id` at 256 MiB is intentionally slow in unoptimized debug builds):
 
-```sh
-./target/release/coyote add --title "Example" --username "alice"
-./target/release/coyote list
-./target/release/coyote get <UUID>
-./target/release/coyote update <UUID> --title "Example" --username "alice-new"
-./target/release/coyote delete <UUID>
-```
-
-All passwords are read interactively from the TTY. Coyote never accepts passwords or secret keys through command-line arguments or environment variables.
-
-Rotate the master password without changing the hybrid identity:
-
-```sh
-./target/release/coyote rotate-password
-```
-
-Export an authenticated recipient public-key bundle:
-
-```sh
-./target/release/coyote export-pubkey --out recipient.json
-```
-
-Display the embedded Apache-2.0 attribution notice:
-
-```sh
-./target/release/coyote notice
-```
-
-Use `--vault <PATH>` and `--key-file <PATH>` to select non-default storage locations.
-
-## Verification
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+```bash
 cargo test --workspace --release
+cargo build --release
 ```
 
-## License and attribution
+### Everyday Commands
 
-Coyote is licensed solely under [Apache License 2.0](LICENSE). The [NOTICE](NOTICE) contains mandatory attribution information and is embedded in the CLI binary. Redistribution must comply with Apache-2.0, including Sections 4(d) and 6.
+Coyote never accepts passwords via CLI flags or environment variables—all secrets are prompted interactively over TTY:
 
-Copyright 2026 Mashariq Khan and Coyote Contributors.
+```bash
+# 1. Create a new Coyote vault (coyote.vault) and 256-bit Secret Key (coyote.key, mode 0600)
+./target/release/coyote init
+
+# 2. Store a new credential
+./target/release/coyote add \
+  --title "GitHub" \
+  --username "alice" \
+  --url "[https://github.com](https://github.com)"
+
+# 3. List decrypted entry summaries (UUID, revision, title, username)
+./target/release/coyote list
+
+# 4. Inspect a specific credential by UUID
+./target/release/coyote get <ITEM_UUID>
+
+# 5. Rotate your Master Password instantly (re-wraps DEK without changing your PQC public key)
+./target/release/coyote rotate-password
+
+# 6. Export your authenticated Hybrid X25519 + ML-KEM-1024 public key bundle
+./target/release/coyote export-pubkey --out alice.pub.json
+```
+
+---
+
+## Roadmap
+
+- [x] **Phase 1: Core Engine & Headless CLI** — Dual-secret `Argon2id`, single-use `HKDF-SHA384` + `AES-256-GCM` subkeys, hybrid `X25519` + `ML-KEM-1024` vault identity, 512-byte padded zero-metadata SQLite storage, and adversarial tamper suite.
+- [ ] **Phase 2: Conflict-Free Sync & Post-Quantum Sharing** — Encrypted item-level CRDTs / Hybrid Logical Clocks so offline edits across devices merge cleanly without corrupting vaults, plus shared folders wrapped under Phase 1 hybrid KEM keys.
+- [ ] **Phase 3: System Daemon, Biometrics & Native UI** — Background daemon with FIDO2 hardware key support, OS biometric unlock (Touch ID, Windows Hello, Linux Secret Service), and a lean Tauri desktop app.
+- [ ] **Phase 4: Clickjacking-Proof Browser Bridge & Passkeys** — Native Messaging extension engineered against invisible DOM autofill attacks, paired with full WebAuthn / Passkey and TOTP support.
+
+---
+
+## Contributing (Humans & Agents Welcome)
+
+Agentic speed is an unfair advantage—**as long as** the security invariants stay locked down. Whether a pull request is hand-crafted or built with a coding agent, every contribution must satisfy four rules:
+
+1. No `unsafe` blocks, `.unwrap()`, or `.expect()` inside `crates/vault-core`.
+2. No plaintext metadata columns or unpadded ciphertexts in SQLite.
+3. No custom or unvetted cryptographic primitives.
+4. Clean runs on `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace --release`.
+
+Tired of waiting years for another password manager to build something obvious? Open an issue or ship a PR.
+
+---
+
+## License
+
+Licensed under either of:
+
+* Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+* MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
