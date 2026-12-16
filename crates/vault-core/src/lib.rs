@@ -6,6 +6,8 @@
 pub mod crypto;
 pub mod envelope;
 pub mod error;
+pub mod hardware;
+pub mod keyfile;
 pub mod memory;
 pub mod pqc;
 pub mod storage;

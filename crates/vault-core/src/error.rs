@@ -24,4 +24,12 @@ pub enum VaultError {
     Storage(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("invalid keyfile: {0}")]
+    InvalidKeyfile(String),
+    #[error("hardware security key error: {0}")]
+    HardwareKey(String),
+    #[error("unlock slot not found: {0}")]
+    SlotNotFound(Uuid),
+    #[error("cannot revoke the last remaining unlock slot")]
+    LastUnlockSlot,
 }

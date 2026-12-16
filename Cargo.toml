@@ -2,11 +2,14 @@
 resolver = "2"
 members = ["crates/vault-core", "crates/vault-cli"]
 
+[patch.crates-io]
+challenge_response = { path = "vendor/challenge_response" }
+
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/mashariqk/coyote"
+homepage = "https://github.com/mashariqk/coyote"
 
 [workspace.dependencies]
 argon2 = "0.6"
@@ -29,6 +32,10 @@ thiserror = "2.0"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 rpassword = "7.5"
+hmac = "0.13"
+hmac012 = { package = "hmac", version = "0.12" }
+sha1 = "0.10"
+hex = "0.4"
 
 [profile.release]
 lto = true

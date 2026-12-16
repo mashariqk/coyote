@@ -10,6 +10,7 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use rusqlite::{Connection, params, types::Value};
 use secrecy::SecretString;
 use tempfile::TempDir;
@@ -18,9 +19,11 @@ use vault_core::{
     VaultError,
     crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, KdfParams},
     envelope::VaultRecord,
+    hardware::{NoHardwareProvider, SimulatedYubiKey, YubiKeyConfig, YubiKeyOtpSlot},
+    keyfile::{derive_keyfile_slices_factor, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::{ISOLATED_PAGE_ALIGN, LockedHybridSeed, LockedKey},
     pqc::{HybridPublicKey, RecipientKeyBundle, seal_share_payload},
-    storage::Vault,
+    storage::{NewSlotEnrollment, UnlockFactors, Vault},
 };
 use zeroize::Zeroizing;
 
@@ -89,8 +92,24 @@ fn test_crud_and_password_rotation_preserves_items_and_pqc_identity() {
     assert_eq!(vault.update_item(&first_id, &first_updated).unwrap(), 2);
     let public_key_before = vault.public_key().clone();
 
+    let keyfile = derive_keyfile_slices_factor(&[key.as_bytes()]).unwrap();
+    let active_slot = vault.unlocked_via_slot_id();
     vault
-        .rotate_master_password_with_params(&key, &password(NEW_PASSWORD), fast_params())
+        .rotate_slot_credentials(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&keyfile),
+                hardware_provider: None,
+                target_slot_id: Some(active_slot),
+            },
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &password(NEW_PASSWORD),
+                keyfile_factor: Some(&keyfile),
+                yubikey: None,
+                kdf_params: fast_params(),
+            },
+        )
         .unwrap();
     drop(vault);
 
@@ -179,13 +198,12 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
     drop(vault);
 
     let header_columns = [
-        "kdf_params_json",
-        "dek_salt",
-        "dek_nonce",
-        "wrapped_dek",
         "identity_salt",
         "identity_nonce",
         "wrapped_identity_seed",
+        "slots_manifest_salt",
+        "slots_manifest_nonce",
+        "wrapped_slots_manifest",
         "x25519_public_key",
         "mlkem1024_public_key",
     ];
@@ -439,7 +457,7 @@ fn test_malicious_kdf_params_dos_and_downgrade_bounds_rejected_pre_auth() {
     let conn = Connection::open(&path).unwrap();
     let original_json: String = conn
         .query_row(
-            "SELECT kdf_params_json FROM vault_header WHERE id = 1",
+            "SELECT kdf_params_json FROM vault_key_slots ORDER BY slot_id LIMIT 1",
             [],
             |row| row.get(0),
         )
@@ -462,7 +480,7 @@ fn test_malicious_kdf_params_dos_and_downgrade_bounds_rejected_pre_auth() {
             .insert(field.to_owned(), serde_json::Value::from(value));
         let conn = Connection::open(&path).unwrap();
         conn.execute(
-            "UPDATE vault_header SET kdf_params_json = ?1 WHERE id = 1",
+            "UPDATE vault_key_slots SET kdf_params_json = ?1",
             params![json.to_string()],
         )
         .unwrap();
@@ -508,11 +526,24 @@ fn test_open_missing_vault_does_not_create_file_and_init_sets_0600() {
 fn test_flexible_base64_padding_accepted_for_secret_key_and_public_key_bundle() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("base64.vault");
-    let (vault, key) = init_vault(&path, OLD_PASSWORD);
+    let mut raw_key = [0x24; 32];
+    let keyfile = LockedKey::from_mut_array(&mut raw_key).unwrap();
+    let key = STANDARD_NO_PAD.encode([0x24; 32]);
+    let vault = Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&keyfile),
+            yubikey: None,
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
     let expected_public_key = vault.public_key().clone();
     drop(vault);
 
-    let padded_key = format!("{}=\n", key.as_str());
+    let padded_key = format!("{key}=\n");
     let reopened = open_vault(&path, OLD_PASSWORD, &padded_key).unwrap();
     assert_eq!(reopened.public_key(), &expected_public_key);
     drop(reopened);
@@ -558,6 +589,527 @@ fn test_workspace_license_and_notice_files_are_synced_and_directive_free() {
     assert_eq!(root_license, cli_license);
 
     let notice = String::from_utf8(root_notice).unwrap();
+    assert!(!notice.contains("Pursuant to Section 4(d)"));
+    assert!(!notice.contains("]("));
+}
+
+#[test]
+fn test_arbitrary_binary_and_multi_keyfile_order_sensitivity_and_limits() {
+    let directory = TempDir::new().unwrap();
+    let first_path = directory.path().join("first.bin");
+    let second_path = directory.path().join("second.bin");
+    let first_bytes = [0x00, 0xff, 0x13, 0x37, 0x80, 0x01];
+    let second_bytes = [0xfe, 0x00, 0x42, 0x99, 0x00, 0x77];
+    fs::write(&first_path, first_bytes).unwrap();
+    fs::write(&second_path, second_bytes).unwrap();
+    let factor = derive_keyfiles_factor(&[&first_path, &second_path]).unwrap();
+    let path = directory.path().join("multi-keyfile.vault");
+    Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&factor),
+            yubikey: None,
+            kdf_params: KdfParams::new_default().unwrap(),
+        },
+    )
+    .unwrap();
+
+    Vault::open_with_keyfiles(&path, &password(OLD_PASSWORD), &[&first_path, &second_path])
+        .unwrap();
+    assert_authentication_failed(Vault::open_with_keyfiles(
+        &path,
+        &password(OLD_PASSWORD),
+        &[&second_path, &first_path],
+    ));
+    assert_authentication_failed(Vault::open_with_keyfiles(
+        &path,
+        &password(OLD_PASSWORD),
+        &[&first_path],
+    ));
+
+    let mut flipped = second_bytes;
+    if let Some(byte) = flipped.first_mut() {
+        *byte ^= 1;
+    }
+    fs::write(&second_path, flipped).unwrap();
+    assert_authentication_failed(Vault::open_with_keyfiles(
+        &path,
+        &password(OLD_PASSWORD),
+        &[&first_path, &second_path],
+    ));
+
+    let empty_path = directory.path().join("empty.bin");
+    fs::write(&empty_path, []).unwrap();
+    assert!(matches!(
+        derive_keyfiles_factor(&[&empty_path]),
+        Err(VaultError::InvalidKeyfile(_))
+    ));
+    assert!(matches!(
+        derive_keyfiles_factor(&[directory.path()]),
+        Err(VaultError::InvalidKeyfile(_))
+    ));
+    assert!(matches!(
+        derive_keyfiles_factor(&[&first_path, &first_path]),
+        Err(VaultError::InvalidKeyfile(_))
+    ));
+
+    let generated_first = directory.path().join("generated-one.key");
+    let generated_second = directory.path().join("generated-two.key");
+    let generated_backup = directory.path().join("generated-backup.key");
+    fs::write(
+        &generated_first,
+        generate_keyfile_bytes().unwrap().as_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        &generated_second,
+        generate_keyfile_bytes().unwrap().as_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        &generated_backup,
+        generate_keyfile_bytes().unwrap().as_bytes(),
+    )
+    .unwrap();
+    let generated_factor = derive_keyfiles_factor(&[&generated_first, &generated_second]).unwrap();
+    let generated_path = directory.path().join("generated-text.vault");
+    let mut vault = Vault::init_with_enrollment(
+        &generated_path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&generated_factor),
+            yubikey: None,
+            kdf_params: KdfParams::new_default().unwrap(),
+        },
+    )
+    .unwrap();
+    let active = vault.unlocked_via_slot_id();
+    let backup_key = derive_keyfiles_factor(&[&generated_backup]).unwrap();
+    let backup_slot = vault
+        .add_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&generated_factor),
+                hardware_provider: None,
+                target_slot_id: Some(active),
+            },
+            NewSlotEnrollment {
+                label: "backup".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&backup_key),
+                yubikey: None,
+                kdf_params: KdfParams::new_default().unwrap(),
+            },
+        )
+        .unwrap();
+    drop(vault);
+    let mut reopened = Vault::open_with_keyfiles(
+        &generated_path,
+        &password(OLD_PASSWORD),
+        &[&generated_first, &generated_second],
+    )
+    .unwrap();
+    reopened
+        .revoke_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&generated_factor),
+                hardware_provider: None,
+                target_slot_id: Some(active),
+            },
+            &backup_slot,
+        )
+        .unwrap();
+}
+
+#[test]
+fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
+    let directory = TempDir::new().unwrap();
+    let primary = SimulatedYubiKey::new([0x11; 20], [0x21; 32], Some(1), vec![0x31; 32]).unwrap();
+    let wrong = SimulatedYubiKey::new([0x12; 20], [0x22; 32], Some(2), vec![0x32; 32]).unwrap();
+    let otp_config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot2,
+        serial: Some(1),
+    };
+
+    let otp_path = directory.path().join("otp.vault");
+    let mut otp_vault = Vault::init_with_enrollment(
+        &otp_path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            yubikey: Some((&otp_config, &primary)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    let item_id = otp_vault
+        .add_item(&record("hardware", "otp-user", "hardware-pass"))
+        .unwrap();
+    drop(otp_vault);
+
+    let otp_vault = Vault::open_with_factors(
+        &otp_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&primary),
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(otp_vault.get_item(&item_id).unwrap().title, "hardware");
+    assert_authentication_failed(Vault::open_with_factors(
+        &otp_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&wrong),
+            target_slot_id: None,
+        },
+    ));
+    assert_authentication_failed(Vault::open_with_factors(
+        &otp_path,
+        UnlockFactors {
+            master_password: &password("wrong"),
+            keyfile_factor: None,
+            hardware_provider: Some(&primary),
+            target_slot_id: None,
+        },
+    ));
+    assert!(matches!(
+        Vault::open_with_factors(
+            &otp_path,
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: None,
+                hardware_provider: Some(&NoHardwareProvider),
+                target_slot_id: None,
+            },
+        ),
+        Err(VaultError::HardwareKey(_))
+    ));
+
+    let fido = SimulatedYubiKey::new([0x41; 20], [0x51; 32], Some(3), vec![0x61; 32]).unwrap();
+    let fido_config = YubiKeyConfig::Fido2HmacSecret {
+        rp_id: "coyote.local".into(),
+        credential_id: vec![0x61; 32],
+    };
+    let keyfile = derive_keyfile_slices_factor(&[b"binary\x00keyfile"]).unwrap();
+    let fido_path = directory.path().join("fido.vault");
+    let fido_vault = Vault::init_with_enrollment(
+        &fido_path,
+        NewSlotEnrollment {
+            label: "three-factor".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&keyfile),
+            yubikey: Some((&fido_config, &fido)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    let public_key = fido_vault.public_key().clone();
+    drop(fido_vault);
+
+    let fido_vault = Vault::open_with_factors(
+        &fido_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&keyfile),
+            hardware_provider: Some(&fido),
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(fido_vault.public_key(), &public_key);
+    assert_authentication_failed(Vault::open_with_factors(
+        &fido_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&fido),
+            target_slot_id: None,
+        },
+    ));
+
+    let sealed = seal_share_payload(&public_key, b"shared-secret", b"smoke").unwrap();
+    assert_eq!(
+        fido_vault
+            .open_shared_payload(&sealed, b"smoke")
+            .unwrap()
+            .as_slice(),
+        b"shared-secret"
+    );
+}
+
+#[test]
+fn test_multi_slot_backup_yubikey_and_emergency_keyfile_lifecycle_and_revocation() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("slots.vault");
+    let first_yk = SimulatedYubiKey::new([1; 20], [2; 32], Some(10), vec![3; 32]).unwrap();
+    let second_yk = SimulatedYubiKey::new([4; 20], [5; 32], Some(11), vec![6; 32]).unwrap();
+    let first_config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot1,
+        serial: Some(10),
+    };
+    let second_config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot2,
+        serial: Some(11),
+    };
+    let mut vault = Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            yubikey: Some((&first_config, &first_yk)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    let first_slot = vault.unlocked_via_slot_id();
+    let item_id = vault
+        .add_item(&record("shared", "all-slots", "same-pass"))
+        .unwrap();
+    let public_key = vault.public_key().clone();
+
+    let second_slot = vault
+        .add_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: None,
+                hardware_provider: Some(&first_yk),
+                target_slot_id: Some(first_slot),
+            },
+            NewSlotEnrollment {
+                label: "backup".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: None,
+                yubikey: Some((&second_config, &second_yk)),
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+    let emergency_keyfile = derive_keyfile_slices_factor(&[b"offline-emergency-key"]).unwrap();
+    let third_slot = vault
+        .add_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: None,
+                hardware_provider: Some(&first_yk),
+                target_slot_id: Some(first_slot),
+            },
+            NewSlotEnrollment {
+                label: "emergency".into(),
+                master_password: &password(NEW_PASSWORD),
+                keyfile_factor: Some(&emergency_keyfile),
+                yubikey: None,
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+
+    for (slot, provider, keyfile, master) in [
+        (first_slot, Some(&first_yk), None, OLD_PASSWORD),
+        (second_slot, Some(&second_yk), None, OLD_PASSWORD),
+        (third_slot, None, Some(&emergency_keyfile), NEW_PASSWORD),
+    ] {
+        let unlocked = Vault::open_with_factors(
+            &path,
+            UnlockFactors {
+                master_password: &password(master),
+                keyfile_factor: keyfile,
+                hardware_provider: provider.map(|value| value as &_),
+                target_slot_id: Some(slot),
+            },
+        )
+        .unwrap();
+        assert_eq!(unlocked.get_item(&item_id).unwrap().username, "all-slots");
+        assert_eq!(unlocked.public_key(), &public_key);
+    }
+
+    vault
+        .revoke_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: None,
+                hardware_provider: Some(&first_yk),
+                target_slot_id: Some(first_slot),
+            },
+            &first_slot,
+        )
+        .unwrap();
+    assert_authentication_failed(Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&first_yk),
+            target_slot_id: Some(first_slot),
+        },
+    ));
+
+    vault
+        .revoke_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: None,
+                hardware_provider: Some(&second_yk),
+                target_slot_id: Some(second_slot),
+            },
+            &second_slot,
+        )
+        .unwrap();
+    let final_revocation = vault.revoke_slot(
+        UnlockFactors {
+            master_password: &password(NEW_PASSWORD),
+            keyfile_factor: Some(&emergency_keyfile),
+            hardware_provider: None,
+            target_slot_id: Some(third_slot),
+        },
+        &third_slot,
+    );
+    assert!(matches!(final_revocation, Err(VaultError::LastUnlockSlot)));
+}
+
+#[test]
+fn test_rogue_slot_injection_deletion_and_inactive_slot_tamper_detected_by_manifest() {
+    for attack in 0..3 {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("manifest.vault");
+        let first_key = derive_keyfile_slices_factor(&[b"first-slot-key"]).unwrap();
+        let second_key = derive_keyfile_slices_factor(&[b"second-slot-key"]).unwrap();
+        let mut vault = Vault::init_with_enrollment(
+            &path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&first_key),
+                yubikey: None,
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+        let first_slot = vault.unlocked_via_slot_id();
+        let second_slot = vault
+            .add_slot(
+                UnlockFactors {
+                    master_password: &password(OLD_PASSWORD),
+                    keyfile_factor: Some(&first_key),
+                    hardware_provider: None,
+                    target_slot_id: Some(first_slot),
+                },
+                NewSlotEnrollment {
+                    label: "backup".into(),
+                    master_password: &password(OLD_PASSWORD),
+                    keyfile_factor: Some(&second_key),
+                    yubikey: None,
+                    kdf_params: fast_params(),
+                },
+            )
+            .unwrap();
+        drop(vault);
+
+        let conn = Connection::open(&path).unwrap();
+        match attack {
+            0 => {
+                let mut wrapped: Vec<u8> = conn
+                    .query_row(
+                        "SELECT wrapped_dek FROM vault_key_slots WHERE slot_id = ?1",
+                        params![second_slot.to_string()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if let Some(byte) = wrapped.first_mut() {
+                    *byte ^= 1;
+                }
+                conn.execute(
+                    "UPDATE vault_key_slots SET wrapped_dek = ?1 WHERE slot_id = ?2",
+                    params![wrapped, second_slot.to_string()],
+                )
+                .unwrap();
+            }
+            1 => {
+                conn.execute(
+                    "DELETE FROM vault_key_slots WHERE slot_id = ?1",
+                    params![second_slot.to_string()],
+                )
+                .unwrap();
+            }
+            _ => {
+                conn.execute(
+                    "INSERT INTO vault_key_slots
+                     SELECT ?1, label, factor_mask, kdf_params_json, yubikey_challenge,
+                            yubikey_config_json, dek_salt, dek_nonce, wrapped_dek, created_at_unix
+                     FROM vault_key_slots WHERE slot_id = ?2",
+                    params![Uuid::new_v4().to_string(), second_slot.to_string()],
+                )
+                .unwrap();
+            }
+        }
+        drop(conn);
+
+        assert_authentication_failed(Vault::open_with_factors(
+            &path,
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&first_key),
+                hardware_provider: None,
+                target_slot_id: Some(first_slot),
+            },
+        ));
+    }
+}
+
+#[test]
+fn test_strict_rfc4648_base64_padding_rejects_malformed_lengths() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("strict-base64.vault");
+    let mut raw_key = [0x42; 32];
+    let keyfile = LockedKey::from_mut_array(&mut raw_key).unwrap();
+    let encoded = STANDARD_NO_PAD.encode([0x42; 32]);
+    assert_eq!(encoded.len(), 43);
+    Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&keyfile),
+            yubikey: None,
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+
+    Vault::open(&path, &password(OLD_PASSWORD), &format!("{encoded}=")).unwrap();
+    assert_authentication_failed(Vault::open(
+        &path,
+        &password(OLD_PASSWORD),
+        &format!("{encoded}=="),
+    ));
+    assert_authentication_failed(Vault::open(
+        &path,
+        &password(OLD_PASSWORD),
+        &format!("{encoded}A="),
+    ));
+}
+
+#[test]
+fn test_notice_files_contain_clean_plain_text_urls_without_markdown() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = fs::read(workspace.join("NOTICE")).unwrap();
+    let core = fs::read(workspace.join("crates/vault-core/NOTICE")).unwrap();
+    let cli = fs::read(workspace.join("crates/vault-cli/NOTICE")).unwrap();
+    assert_eq!(root, core);
+    assert_eq!(root, cli);
+    let notice = String::from_utf8(root).unwrap();
+    assert!(notice.contains("(https://github.com/mashariqk/coyote)."));
+    assert!(!notice.contains('['));
+    assert!(!notice.contains("]("));
     assert!(!notice.contains("Pursuant to Section 4(d)"));
 }
 

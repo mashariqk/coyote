@@ -3,9 +3,11 @@ name = "vault-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
-documentation = "https://docs.rs/vault-cli"
+homepage.workspace = true
 description = "Coyote zero-knowledge, post-quantum command-line password manager"
+
+[features]
+fido2-hid = ["dep:ctap-hid-fido2"]
 
 [[bin]]
 name = "coyote"
@@ -21,6 +23,13 @@ secrecy.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+hex.workspace = true
+getrandom.workspace = true
+ctap-hid-fido2 = { version = "3.6", optional = true }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+challenge_response = { version = "0.5", default-features = false, features = ["nusb"] }
+nusb = "=0.2.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

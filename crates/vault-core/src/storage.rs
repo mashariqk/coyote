@@ -1,13 +1,18 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fs::OpenOptions, mem, path::Path, time::Duration};
+use std::{
+    fs::OpenOptions,
+    mem,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use secrecy::SecretString;
+use sha2::{Digest, Sha384};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -15,18 +20,22 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     VaultError,
     crypto::{
-        DerivedAeadEnvelope, KdfParams, bytes_to_array, derive_kek, unwrap_dek, unwrap_hybrid_seed,
-        wrap_dek, wrap_hybrid_seed,
+        DerivedAeadEnvelope, FACTOR_KEYFILE, FACTOR_YUBIKEY, KdfParams, bytes_to_array,
+        derive_composite_pepper, derive_slot_kek, unwrap_hybrid_seed, unwrap_slot_dek,
+        unwrap_slots_manifest, wrap_hybrid_seed, wrap_slot_dek, wrap_slots_manifest,
     },
     envelope::{VaultRecord, decrypt_record, encrypt_record},
+    hardware::{HardwareKeyProvider, YubiKeyConfig, derive_hardware_factor},
+    keyfile::{derive_keyfile_slices_factor, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::{LockedHybridSeed, LockedKey},
     pqc::{
-        HybridPublicKey, MLKEM1024_PK_LEN, SealedShareEnvelope, X25519_PK_LEN,
-        derive_public_key_from_seed, locked_key_from_base64, open_share_payload,
+        HybridPublicKey, SealedShareEnvelope, decode_base64_flexible, derive_public_key_from_seed,
+        locked_key_from_base64, open_share_payload,
     },
 };
 
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
+pub const MAX_UNLOCK_SLOTS: usize = 16;
 
 const HARDENING_PRAGMAS: &str = "
 PRAGMA journal_mode = WAL;
@@ -39,16 +48,28 @@ PRAGMA temp_store = MEMORY;
 const SCHEMA: &str = "
 CREATE TABLE vault_header (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    version INTEGER NOT NULL CHECK (version = 2),
-    kdf_params_json TEXT NOT NULL,
-    dek_salt BLOB NOT NULL,
-    dek_nonce BLOB NOT NULL,
-    wrapped_dek BLOB NOT NULL,
+    version INTEGER NOT NULL CHECK (version = 3),
     identity_salt BLOB NOT NULL,
     identity_nonce BLOB NOT NULL,
     wrapped_identity_seed BLOB NOT NULL,
+    slots_manifest_salt BLOB NOT NULL,
+    slots_manifest_nonce BLOB NOT NULL,
+    wrapped_slots_manifest BLOB NOT NULL,
     x25519_public_key BLOB NOT NULL,
     mlkem1024_public_key BLOB NOT NULL
+);
+
+CREATE TABLE vault_key_slots (
+    slot_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    factor_mask INTEGER NOT NULL CHECK (factor_mask BETWEEN 1 AND 3),
+    kdf_params_json TEXT NOT NULL,
+    yubikey_challenge BLOB,
+    yubikey_config_json TEXT,
+    dek_salt BLOB NOT NULL,
+    dek_nonce BLOB NOT NULL,
+    wrapped_dek BLOB NOT NULL,
+    created_at_unix INTEGER NOT NULL
 );
 
 CREATE TABLE vault_items (
@@ -71,11 +92,48 @@ pub struct ItemSummary {
     pub updated_at_unix: i64,
 }
 
+pub struct UnlockFactors<'a> {
+    pub master_password: &'a SecretString,
+    pub keyfile_factor: Option<&'a LockedKey>,
+    pub hardware_provider: Option<&'a dyn HardwareKeyProvider>,
+    pub target_slot_id: Option<Uuid>,
+}
+
+pub struct NewSlotEnrollment<'a> {
+    pub label: String,
+    pub master_password: &'a SecretString,
+    pub keyfile_factor: Option<&'a LockedKey>,
+    pub yubikey: Option<(&'a YubiKeyConfig, &'a dyn HardwareKeyProvider)>,
+    pub kdf_params: KdfParams,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySlotSummary {
+    pub slot_id: Uuid,
+    pub label: String,
+    pub requires_keyfile: bool,
+    pub yubikey_config: Option<YubiKeyConfig>,
+    pub created_at_unix: i64,
+}
+
 struct Header {
-    params: KdfParams,
-    wrapped_dek: DerivedAeadEnvelope,
     wrapped_identity: DerivedAeadEnvelope,
+    slots_manifest: DerivedAeadEnvelope,
     public_key: HybridPublicKey,
+}
+
+struct KeySlot {
+    slot_id_text: String,
+    slot_id: Uuid,
+    label: String,
+    factor_mask: u8,
+    kdf_params_json: String,
+    params: KdfParams,
+    yubikey_challenge: Option<[u8; 32]>,
+    yubikey_config_json: Option<String>,
+    yubikey_config: Option<YubiKeyConfig>,
+    wrapped_dek: DerivedAeadEnvelope,
+    created_at_unix: i64,
 }
 
 pub struct Vault {
@@ -83,7 +141,7 @@ pub struct Vault {
     dek: LockedKey,
     hybrid_seed: LockedHybridSeed,
     public_key: HybridPublicKey,
-    secret_key: LockedKey,
+    unlocked_via_slot_id: Uuid,
 }
 
 impl Vault {
@@ -101,7 +159,21 @@ impl Vault {
     ) -> Result<(Self, Zeroizing<String>), VaultError> {
         params.validate()?;
         create_vault_file(path)?;
-        let result = initialize_created_vault(path, master_password, &params);
+        let result = initialize_with_generated_keyfile(path, master_password, params);
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    pub fn init_with_enrollment(
+        path: &Path,
+        enrollment: NewSlotEnrollment<'_>,
+    ) -> Result<Self, VaultError> {
+        enrollment.kdf_params.validate()?;
+        validate_label(&enrollment.label)?;
+        create_vault_file(path)?;
+        let result = initialize_with_enrollment(path, &enrollment);
         if result.is_err() {
             let _ = std::fs::remove_file(path);
         }
@@ -111,22 +183,60 @@ impl Vault {
     pub fn open(
         path: &Path,
         master_password: &SecretString,
-        secret_key_b64: &str,
+        keyfile_bytes_or_path: &str,
     ) -> Result<Self, VaultError> {
+        let possible_path = Path::new(keyfile_bytes_or_path);
+        if possible_path.exists() {
+            return Self::open_with_keyfiles(path, master_password, &[possible_path]);
+        }
+        if let Ok(legacy_key) = locked_key_from_base64(keyfile_bytes_or_path) {
+            return Self::open_with_factors(
+                path,
+                UnlockFactors {
+                    master_password,
+                    keyfile_factor: Some(&legacy_key),
+                    hardware_provider: None,
+                    target_slot_id: None,
+                },
+            );
+        }
+        let keyfile_input =
+            normalized_base64_input(keyfile_bytes_or_path).unwrap_or(keyfile_bytes_or_path);
+        let keyfile = derive_keyfile_slices_factor(&[keyfile_input.as_bytes()])?;
+        Self::open_with_factors(
+            path,
+            UnlockFactors {
+                master_password,
+                keyfile_factor: Some(&keyfile),
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+    }
+
+    pub fn open_with_keyfiles(
+        path: &Path,
+        master_password: &SecretString,
+        keyfile_paths: &[&Path],
+    ) -> Result<Self, VaultError> {
+        let keyfile = derive_keyfiles_factor(keyfile_paths)?;
+        Self::open_with_factors(
+            path,
+            UnlockFactors {
+                master_password,
+                keyfile_factor: Some(&keyfile),
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+    }
+
+    pub fn open_with_factors(path: &Path, factors: UnlockFactors<'_>) -> Result<Self, VaultError> {
         let conn = open_connection(path, false)?;
         let header = read_header(&conn)?;
-        let secret_key = locked_key_from_base64(secret_key_b64)?;
-        let kek = derive_kek(master_password, &secret_key, &header.params)
-            .map_err(|_| VaultError::AuthenticationFailed)?;
-        let dek = unwrap_dek(
-            &kek,
-            &header.wrapped_dek,
-            FORMAT_VERSION,
-            &header.params,
-            &header.public_key.x25519_pk,
-            &header.public_key.mlkem1024_pk,
-        )?;
-        drop(kek);
+        let slots = read_slots(&conn)?;
+        let (slot_id, dek) = try_unlock_slots(&slots, &header.public_key, &factors)?;
+        verify_slots_manifest(&dek, &header, &slots)?;
         let hybrid_seed = unwrap_hybrid_seed(
             &dek,
             &header.wrapped_identity,
@@ -145,13 +255,12 @@ impl Vault {
         if !(x25519_equal & mlkem_equal) {
             return Err(VaultError::AuthenticationFailed);
         }
-
         Ok(Self {
             conn,
             dek,
             hybrid_seed,
             public_key: header.public_key,
-            secret_key,
+            unlocked_via_slot_id: slot_id,
         })
     }
 
@@ -298,63 +407,123 @@ impl Vault {
         Ok(())
     }
 
-    pub fn rotate_master_password(
-        &mut self,
-        current_secret_key_b64: &str,
-        new_master_password: &SecretString,
-    ) -> Result<(), VaultError> {
-        self.rotate_master_password_with_params(
-            current_secret_key_b64,
-            new_master_password,
-            KdfParams::new_default()?,
-        )
+    pub fn list_slots(&self) -> Result<Vec<KeySlotSummary>, VaultError> {
+        let header = read_header(&self.conn)?;
+        let slots = read_slots(&self.conn)?;
+        verify_slots_manifest(&self.dek, &header, &slots)?;
+        Ok(slots
+            .iter()
+            .map(|slot| KeySlotSummary {
+                slot_id: slot.slot_id,
+                label: slot.label.clone(),
+                requires_keyfile: slot.factor_mask & FACTOR_KEYFILE != 0,
+                yubikey_config: slot.yubikey_config.clone(),
+                created_at_unix: slot.created_at_unix,
+            })
+            .collect())
     }
 
-    pub fn rotate_master_password_with_params(
+    pub fn add_slot(
         &mut self,
-        current_secret_key_b64: &str,
-        new_master_password: &SecretString,
-        params: KdfParams,
-    ) -> Result<(), VaultError> {
-        let provided_secret_key = locked_key_from_base64(current_secret_key_b64)?;
-        if !bool::from(provided_secret_key.expose().ct_eq(self.secret_key.expose())) {
-            return Err(VaultError::AuthenticationFailed);
+        current_slot_verification: UnlockFactors<'_>,
+        new_slot: NewSlotEnrollment<'_>,
+    ) -> Result<Uuid, VaultError> {
+        self.reverify_current_slot(current_slot_verification)?;
+        let slots = read_slots(&self.conn)?;
+        if slots.len() >= MAX_UNLOCK_SLOTS {
+            return Err(VaultError::Crypto("maximum unlock slot count reached"));
         }
-        let new_kek = derive_kek(new_master_password, &self.secret_key, &params)?;
-        let wrapped_dek = wrap_dek(
-            &new_kek,
+        let slot_id = generate_uuid()?;
+        let created_at_unix = current_unix_time()?;
+        let prepared = prepare_slot(
+            &slot_id,
+            created_at_unix,
+            &new_slot,
             &self.dek,
-            FORMAT_VERSION,
-            &params,
-            &self.public_key.x25519_pk,
-            &self.public_key.mlkem1024_pk,
+            &self.public_key,
         )?;
-        drop(new_kek);
-        let kdf_params_json =
-            serde_json::to_string(&params).map_err(|_| VaultError::Serialization)?;
-
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE vault_header
-             SET kdf_params_json = ?1, dek_salt = ?2, dek_nonce = ?3, wrapped_dek = ?4
-             WHERE id = 1",
-            params![
-                kdf_params_json,
-                wrapped_dek.salt.as_slice(),
-                wrapped_dek.nonce.as_slice(),
-                wrapped_dek.ciphertext
-            ],
-        )?;
+        insert_slot(&transaction, &prepared)?;
+        refresh_slots_manifest(&transaction, &self.dek, &self.public_key)?;
         transaction.commit()?;
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(slot_id)
+    }
+
+    pub fn revoke_slot(
+        &mut self,
+        current_slot_verification: UnlockFactors<'_>,
+        slot_id_to_revoke: &Uuid,
+    ) -> Result<(), VaultError> {
+        self.reverify_current_slot(current_slot_verification)?;
+        let slots = read_slots(&self.conn)?;
+        if slots.len() == 1 {
+            return Err(VaultError::LastUnlockSlot);
+        }
+        if !slots.iter().any(|slot| &slot.slot_id == slot_id_to_revoke) {
+            return Err(VaultError::SlotNotFound(*slot_id_to_revoke));
+        }
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = transaction.execute(
+            "DELETE FROM vault_key_slots WHERE slot_id = ?1",
+            params![slot_id_to_revoke.to_string()],
+        )?;
+        if deleted != 1 {
+            return Err(VaultError::SlotNotFound(*slot_id_to_revoke));
+        }
+        refresh_slots_manifest(&transaction, &self.dek, &self.public_key)?;
+        transaction.commit()?;
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        if &self.unlocked_via_slot_id == slot_id_to_revoke {
+            let remaining = read_slots(&self.conn)?;
+            if let Some(slot) = remaining.first() {
+                self.unlocked_via_slot_id = slot.slot_id;
+            }
+        }
         Ok(())
+    }
+
+    pub fn rotate_slot_credentials(
+        &mut self,
+        current_factors: UnlockFactors<'_>,
+        updated_enrollment: NewSlotEnrollment<'_>,
+    ) -> Result<Uuid, VaultError> {
+        let slot_id = self.reverify_current_slot(current_factors)?;
+        let slots = read_slots(&self.conn)?;
+        let existing = slots
+            .iter()
+            .find(|slot| slot.slot_id == slot_id)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let prepared = prepare_slot(
+            &slot_id,
+            existing.created_at_unix,
+            &updated_enrollment,
+            &self.dek,
+            &self.public_key,
+        )?;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        update_slot(&transaction, &prepared)?;
+        refresh_slots_manifest(&transaction, &self.dek, &self.public_key)?;
+        transaction.commit()?;
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(slot_id)
     }
 
     pub fn public_key(&self) -> &HybridPublicKey {
         &self.public_key
+    }
+
+    pub fn unlocked_via_slot_id(&self) -> Uuid {
+        self.unlocked_via_slot_id
     }
 
     pub fn open_shared_payload(
@@ -364,6 +533,286 @@ impl Vault {
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         open_share_payload(&self.hybrid_seed, &self.public_key, envelope, context_aad)
     }
+
+    fn reverify_current_slot(&self, factors: UnlockFactors<'_>) -> Result<Uuid, VaultError> {
+        let header = read_header(&self.conn)?;
+        let slots = read_slots(&self.conn)?;
+        verify_slots_manifest(&self.dek, &header, &slots)?;
+        let (slot_id, dek) = try_unlock_slots(&slots, &self.public_key, &factors)?;
+        if !bool::from(dek.expose().ct_eq(self.dek.expose())) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(slot_id)
+    }
+}
+
+fn try_unlock_slots(
+    slots: &[KeySlot],
+    public_key: &HybridPublicKey,
+    factors: &UnlockFactors<'_>,
+) -> Result<(Uuid, LockedKey), VaultError> {
+    let mut candidates: Vec<&KeySlot> = Vec::new();
+    if let Some(target) = factors.target_slot_id {
+        let slot = slots
+            .iter()
+            .find(|slot| slot.slot_id == target)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        if (slot.factor_mask & FACTOR_KEYFILE != 0) != factors.keyfile_factor.is_some()
+            || (slot.factor_mask & FACTOR_YUBIKEY != 0 && factors.hardware_provider.is_none())
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        candidates.push(slot);
+    } else {
+        for slot in slots {
+            let keyfile_matches =
+                (slot.factor_mask & FACTOR_KEYFILE != 0) == factors.keyfile_factor.is_some();
+            let hardware_available =
+                slot.factor_mask & FACTOR_YUBIKEY == 0 || factors.hardware_provider.is_some();
+            if keyfile_matches && hardware_available {
+                candidates.push(slot);
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        let missing_hardware = factors.hardware_provider.is_none()
+            && slots.iter().any(|slot| {
+                slot.factor_mask & FACTOR_YUBIKEY != 0
+                    && (slot.factor_mask & FACTOR_KEYFILE != 0) == factors.keyfile_factor.is_some()
+            });
+        if missing_hardware && factors.keyfile_factor.is_none() {
+            return Err(VaultError::HardwareKey(
+                "unlock requires a YubiKey hardware provider".into(),
+            ));
+        }
+        return Err(VaultError::AuthenticationFailed);
+    }
+
+    let mut hardware_error = None;
+    for slot in candidates {
+        match attempt_slot_unlock(slot, public_key, factors) {
+            Ok(dek) => return Ok((slot.slot_id, dek)),
+            Err(VaultError::HardwareKey(message)) => hardware_error = Some(message),
+            Err(_) => {}
+        }
+    }
+    if let Some(message) = hardware_error {
+        return Err(VaultError::HardwareKey(message));
+    }
+    Err(VaultError::AuthenticationFailed)
+}
+
+fn attempt_slot_unlock(
+    slot: &KeySlot,
+    public_key: &HybridPublicKey,
+    factors: &UnlockFactors<'_>,
+) -> Result<LockedKey, VaultError> {
+    if (slot.factor_mask & FACTOR_KEYFILE != 0) != factors.keyfile_factor.is_some() {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut yubikey_factor = None;
+    if let (Some(config), Some(challenge)) = (&slot.yubikey_config, &slot.yubikey_challenge) {
+        let provider = factors
+            .hardware_provider
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let response = provider.challenge_response(config, challenge)?;
+        yubikey_factor = Some(derive_hardware_factor(config, challenge, response)?);
+    }
+    let (factor_mask, pepper) = derive_composite_pepper(
+        &slot.params.salt,
+        factors.keyfile_factor,
+        yubikey_factor.as_ref(),
+    )?;
+    if factor_mask != slot.factor_mask {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let kek = derive_slot_kek(factors.master_password, &pepper, &slot.params)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let yubikey = slot
+        .yubikey_config
+        .as_ref()
+        .zip(slot.yubikey_challenge.as_ref());
+    let dek = unwrap_slot_dek(
+        &kek,
+        &slot.wrapped_dek,
+        FORMAT_VERSION,
+        &slot.slot_id,
+        &slot.label,
+        slot.factor_mask,
+        &slot.params,
+        yubikey,
+        &public_key.x25519_pk,
+        &public_key.mlkem1024_pk,
+    )?;
+    drop(kek);
+    Ok(dek)
+}
+
+fn prepare_slot(
+    slot_id: &Uuid,
+    created_at_unix: i64,
+    enrollment: &NewSlotEnrollment<'_>,
+    dek: &LockedKey,
+    public_key: &HybridPublicKey,
+) -> Result<KeySlot, VaultError> {
+    validate_label(&enrollment.label)?;
+    enrollment.kdf_params.validate()?;
+    let mut yubikey_challenge = None;
+    let mut yubikey_config = None;
+    let mut yubikey_factor = None;
+    if let Some((config, provider)) = enrollment.yubikey {
+        config.validate()?;
+        let mut challenge = [0u8; 32];
+        getrandom::fill(&mut challenge).map_err(|_| VaultError::Rng)?;
+        let response = provider.challenge_response(config, &challenge)?;
+        yubikey_factor = Some(derive_hardware_factor(config, &challenge, response)?);
+        yubikey_challenge = Some(challenge);
+        yubikey_config = Some(config.clone());
+    }
+    let (factor_mask, pepper) = derive_composite_pepper(
+        &enrollment.kdf_params.salt,
+        enrollment.keyfile_factor,
+        yubikey_factor.as_ref(),
+    )?;
+    let kek = derive_slot_kek(enrollment.master_password, &pepper, &enrollment.kdf_params)?;
+    let yubikey = yubikey_config.as_ref().zip(yubikey_challenge.as_ref());
+    let wrapped_dek = wrap_slot_dek(
+        &kek,
+        dek,
+        FORMAT_VERSION,
+        slot_id,
+        &enrollment.label,
+        factor_mask,
+        &enrollment.kdf_params,
+        yubikey,
+        &public_key.x25519_pk,
+        &public_key.mlkem1024_pk,
+    )?;
+    drop(kek);
+    let kdf_params_json =
+        serde_json::to_string(&enrollment.kdf_params).map_err(|_| VaultError::Serialization)?;
+    let yubikey_config_json = yubikey_config
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| VaultError::Serialization)?;
+    Ok(KeySlot {
+        slot_id_text: slot_id.to_string(),
+        slot_id: *slot_id,
+        label: enrollment.label.clone(),
+        factor_mask,
+        kdf_params_json,
+        params: enrollment.kdf_params.clone(),
+        yubikey_challenge,
+        yubikey_config_json,
+        yubikey_config,
+        wrapped_dek,
+        created_at_unix,
+    })
+}
+
+fn verify_slots_manifest(
+    dek: &LockedKey,
+    header: &Header,
+    slots: &[KeySlot],
+) -> Result<(), VaultError> {
+    let hash = slots_sha384(slots);
+    let count = unwrap_slots_manifest(
+        dek,
+        &header.slots_manifest,
+        FORMAT_VERSION,
+        &header.public_key.x25519_pk,
+        &header.public_key.mlkem1024_pk,
+        &hash,
+    )?;
+    if count as usize != slots.len() {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(())
+}
+
+fn refresh_slots_manifest(
+    transaction: &Transaction<'_>,
+    dek: &LockedKey,
+    public_key: &HybridPublicKey,
+) -> Result<(), VaultError> {
+    let slots = read_slots(transaction)?;
+    let hash = slots_sha384(&slots);
+    let manifest = wrap_slots_manifest(
+        dek,
+        FORMAT_VERSION,
+        slots.len() as u32,
+        &public_key.x25519_pk,
+        &public_key.mlkem1024_pk,
+        &hash,
+    )?;
+    let updated = transaction.execute(
+        "UPDATE vault_header
+         SET slots_manifest_salt = ?1, slots_manifest_nonce = ?2, wrapped_slots_manifest = ?3
+         WHERE id = 1",
+        params![
+            manifest.salt.as_slice(),
+            manifest.nonce.as_slice(),
+            manifest.ciphertext
+        ],
+    )?;
+    if updated != 1 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(())
+}
+
+fn slots_sha384(slots: &[KeySlot]) -> [u8; 48] {
+    let mut ordered: Vec<&KeySlot> = slots.iter().collect();
+    ordered.sort_by(|left, right| left.slot_id_text.cmp(&right.slot_id_text));
+    let mut hasher = Sha384::new();
+    for slot in ordered {
+        hash_field(&mut hasher, slot.slot_id_text.as_bytes());
+        hash_field(&mut hasher, slot.label.as_bytes());
+        hash_field(&mut hasher, &i64::from(slot.factor_mask).to_le_bytes());
+        hash_field(&mut hasher, slot.kdf_params_json.as_bytes());
+        match &slot.yubikey_challenge {
+            Some(challenge) => {
+                hasher.update([1]);
+                hash_field(&mut hasher, challenge);
+            }
+            None => hasher.update([0]),
+        }
+        match &slot.yubikey_config_json {
+            Some(config) => {
+                hasher.update([1]);
+                hash_field(&mut hasher, config.as_bytes());
+            }
+            None => hasher.update([0]),
+        }
+        hash_field(&mut hasher, &slot.wrapped_dek.salt);
+        hash_field(&mut hasher, &slot.wrapped_dek.nonce);
+        hash_field(&mut hasher, &slot.wrapped_dek.ciphertext);
+        hash_field(&mut hasher, &slot.created_at_unix.to_le_bytes());
+    }
+    let mut output = [0u8; 48];
+    output.copy_from_slice(&hasher.finalize());
+    output
+}
+
+fn hash_field(hasher: &mut Sha384, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn normalized_base64_input(encoded: &str) -> Option<&str> {
+    decode_base64_flexible(encoded).ok()?;
+    let trimmed = encoded.trim_ascii();
+    let padding = trimmed
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count();
+    if padding == 0 {
+        return Some(encoded);
+    }
+    trimmed.get(..trimmed.len().checked_sub(padding)?)
 }
 
 fn create_vault_file(path: &Path) -> Result<(), VaultError> {
@@ -378,17 +827,34 @@ fn create_vault_file(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn initialize_created_vault(
+fn initialize_with_generated_keyfile(
     path: &Path,
     master_password: &SecretString,
-    params: &KdfParams,
+    params: KdfParams,
 ) -> Result<(Vault, Zeroizing<String>), VaultError> {
-    let secret_key = LockedKey::generate()?;
-    let secret_key_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(secret_key.expose()));
+    let keyfile_bytes = generate_keyfile_bytes()?;
+    let keyfile = derive_keyfile_slices_factor(&[keyfile_bytes.as_bytes()])?;
+    let enrollment = NewSlotEnrollment {
+        label: "primary".into(),
+        master_password,
+        keyfile_factor: Some(&keyfile),
+        yubikey: None,
+        kdf_params: params,
+    };
+    let vault = initialize_with_enrollment(path, &enrollment)?;
+    Ok((vault, keyfile_bytes))
+}
+
+fn initialize_with_enrollment(
+    path: &Path,
+    enrollment: &NewSlotEnrollment<'_>,
+) -> Result<Vault, VaultError> {
     let dek = LockedKey::generate()?;
     let hybrid_seed = LockedHybridSeed::generate()?;
     let public_key = derive_public_key_from_seed(&hybrid_seed);
-    let kek = derive_kek(master_password, &secret_key, params)?;
+    let slot_id = generate_uuid()?;
+    let created_at_unix = current_unix_time()?;
+    let slot = prepare_slot(&slot_id, created_at_unix, enrollment, &dek, &public_key)?;
     let wrapped_identity = wrap_hybrid_seed(
         &dek,
         &hybrid_seed,
@@ -396,39 +862,37 @@ fn initialize_created_vault(
         &public_key.x25519_pk,
         &public_key.mlkem1024_pk,
     )?;
-    let wrapped_dek = wrap_dek(
-        &kek,
+    let slots = vec![slot];
+    let hash = slots_sha384(&slots);
+    let slots_manifest = wrap_slots_manifest(
         &dek,
         FORMAT_VERSION,
-        params,
+        1,
         &public_key.x25519_pk,
         &public_key.mlkem1024_pk,
+        &hash,
     )?;
-    drop(kek);
-    let kdf_params_json = serde_json::to_string(params).map_err(|_| VaultError::Serialization)?;
 
     let mut conn = open_connection(path, true)?;
     let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute_batch(SCHEMA)?;
     insert_header(
         &transaction,
-        &kdf_params_json,
-        &wrapped_dek,
         &wrapped_identity,
+        &slots_manifest,
         &public_key,
     )?;
+    for slot in &slots {
+        insert_slot(&transaction, slot)?;
+    }
     transaction.commit()?;
-
-    Ok((
-        Vault {
-            conn,
-            dek,
-            hybrid_seed,
-            public_key,
-            secret_key,
-        },
-        secret_key_b64,
-    ))
+    Ok(Vault {
+        conn,
+        dek,
+        hybrid_seed,
+        public_key,
+        unlocked_via_slot_id: slot_id,
+    })
 }
 
 fn open_connection(path: &Path, allow_create: bool) -> Result<Connection, VaultError> {
@@ -442,34 +906,47 @@ fn open_connection(path: &Path, allow_create: bool) -> Result<Connection, VaultE
     Ok(conn)
 }
 
+fn current_unix_time() -> Result<i64, VaultError> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| VaultError::Crypto("system clock is before the Unix epoch"))?
+        .as_secs();
+    i64::try_from(seconds).map_err(|_| VaultError::Crypto("system timestamp overflow"))
+}
+
 fn generate_uuid() -> Result<Uuid, VaultError> {
     let mut random_bytes = [0u8; 16];
     getrandom::fill(&mut random_bytes).map_err(|_| VaultError::Rng)?;
     Ok(uuid::Builder::from_random_bytes(random_bytes).into_uuid())
 }
 
+fn validate_label(label: &str) -> Result<(), VaultError> {
+    let length = label.chars().count();
+    if !(1..=64).contains(&length) || label.chars().any(char::is_control) {
+        return Err(VaultError::Crypto("invalid unlock slot label"));
+    }
+    Ok(())
+}
+
 fn insert_header(
     transaction: &Transaction<'_>,
-    kdf_params_json: &str,
-    wrapped_dek: &DerivedAeadEnvelope,
     wrapped_identity: &DerivedAeadEnvelope,
+    slots_manifest: &DerivedAeadEnvelope,
     public_key: &HybridPublicKey,
 ) -> Result<(), VaultError> {
     transaction.execute(
         "INSERT INTO vault_header (
-            id, version, kdf_params_json,
-            dek_salt, dek_nonce, wrapped_dek,
-            identity_salt, identity_nonce, wrapped_identity_seed,
+            id, version, identity_salt, identity_nonce, wrapped_identity_seed,
+            slots_manifest_salt, slots_manifest_nonce, wrapped_slots_manifest,
             x25519_public_key, mlkem1024_public_key
-         ) VALUES (1, 2, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         ) VALUES (1, 3, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            kdf_params_json,
-            wrapped_dek.salt.as_slice(),
-            wrapped_dek.nonce.as_slice(),
-            wrapped_dek.ciphertext,
             wrapped_identity.salt.as_slice(),
             wrapped_identity.nonce.as_slice(),
             wrapped_identity.ciphertext,
+            slots_manifest.salt.as_slice(),
+            slots_manifest.nonce.as_slice(),
+            slots_manifest.ciphertext,
             public_key.x25519_pk.as_slice(),
             public_key.mlkem1024_pk.as_slice()
         ],
@@ -477,19 +954,74 @@ fn insert_header(
     Ok(())
 }
 
+fn insert_slot(transaction: &Transaction<'_>, slot: &KeySlot) -> Result<(), VaultError> {
+    let challenge = slot
+        .yubikey_challenge
+        .as_ref()
+        .map(|value| value.as_slice());
+    transaction.execute(
+        "INSERT INTO vault_key_slots (
+            slot_id, label, factor_mask, kdf_params_json,
+            yubikey_challenge, yubikey_config_json,
+            dek_salt, dek_nonce, wrapped_dek, created_at_unix
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            slot.slot_id_text,
+            slot.label,
+            slot.factor_mask,
+            slot.kdf_params_json,
+            challenge,
+            slot.yubikey_config_json,
+            slot.wrapped_dek.salt.as_slice(),
+            slot.wrapped_dek.nonce.as_slice(),
+            slot.wrapped_dek.ciphertext,
+            slot.created_at_unix
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_slot(transaction: &Transaction<'_>, slot: &KeySlot) -> Result<(), VaultError> {
+    let challenge = slot
+        .yubikey_challenge
+        .as_ref()
+        .map(|value| value.as_slice());
+    let updated = transaction.execute(
+        "UPDATE vault_key_slots SET
+            label = ?2, factor_mask = ?3, kdf_params_json = ?4,
+            yubikey_challenge = ?5, yubikey_config_json = ?6,
+            dek_salt = ?7, dek_nonce = ?8, wrapped_dek = ?9
+         WHERE slot_id = ?1",
+        params![
+            slot.slot_id_text,
+            slot.label,
+            slot.factor_mask,
+            slot.kdf_params_json,
+            challenge,
+            slot.yubikey_config_json,
+            slot.wrapped_dek.salt.as_slice(),
+            slot.wrapped_dek.nonce.as_slice(),
+            slot.wrapped_dek.ciphertext
+        ],
+    )?;
+    if updated != 1 {
+        return Err(VaultError::SlotNotFound(slot.slot_id));
+    }
+    Ok(())
+}
+
 fn read_header(conn: &Connection) -> Result<Header, VaultError> {
     let row = conn
         .query_row(
-            "SELECT version, kdf_params_json,
-                    dek_salt, dek_nonce, wrapped_dek,
-                    identity_salt, identity_nonce, wrapped_identity_seed,
+            "SELECT version, identity_salt, identity_nonce, wrapped_identity_seed,
+                    slots_manifest_salt, slots_manifest_nonce, wrapped_slots_manifest,
                     x25519_public_key, mlkem1024_public_key
              FROM vault_header WHERE id = 1",
             [],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(1)?,
                     row.get::<_, Vec<u8>>(2)?,
                     row.get::<_, Vec<u8>>(3)?,
                     row.get::<_, Vec<u8>>(4)?,
@@ -497,7 +1029,6 @@ fn read_header(conn: &Connection) -> Result<Header, VaultError> {
                     row.get::<_, Vec<u8>>(6)?,
                     row.get::<_, Vec<u8>>(7)?,
                     row.get::<_, Vec<u8>>(8)?,
-                    row.get::<_, Vec<u8>>(9)?,
                 ))
             },
         )
@@ -505,44 +1036,128 @@ fn read_header(conn: &Connection) -> Result<Header, VaultError> {
         .ok_or(VaultError::AuthenticationFailed)?;
     let (
         version,
-        kdf_params_json,
-        dek_salt,
-        dek_nonce,
-        wrapped_dek,
         identity_salt,
         identity_nonce,
-        wrapped_identity_seed,
+        wrapped_identity,
+        manifest_salt,
+        manifest_nonce,
+        wrapped_manifest,
         x25519_public_key,
         mlkem1024_public_key,
     ) = row;
     if version != i64::from(FORMAT_VERSION)
-        || kdf_params_json.len() > 1024
-        || wrapped_dek.len() != 32 + 16
-        || wrapped_identity_seed.len() != 96 + 16
+        || wrapped_identity.len() != 96 + 16
+        || wrapped_manifest.len() != 4 + 16
     {
         return Err(VaultError::AuthenticationFailed);
     }
-    let params: KdfParams =
-        serde_json::from_str(&kdf_params_json).map_err(|_| VaultError::AuthenticationFailed)?;
-    params
-        .validate()
-        .map_err(|_| VaultError::AuthenticationFailed)?;
-    let public_key = HybridPublicKey {
-        x25519_pk: bytes_to_array::<X25519_PK_LEN>(&x25519_public_key)?,
-        mlkem1024_pk: Box::new(bytes_to_array::<MLKEM1024_PK_LEN>(&mlkem1024_public_key)?),
-    };
     Ok(Header {
-        wrapped_dek: DerivedAeadEnvelope {
-            salt: bytes_to_array(&dek_salt)?,
-            nonce: bytes_to_array(&dek_nonce)?,
-            ciphertext: wrapped_dek,
-        },
         wrapped_identity: DerivedAeadEnvelope {
             salt: bytes_to_array(&identity_salt)?,
             nonce: bytes_to_array(&identity_nonce)?,
-            ciphertext: wrapped_identity_seed,
+            ciphertext: wrapped_identity,
         },
-        params,
-        public_key,
+        slots_manifest: DerivedAeadEnvelope {
+            salt: bytes_to_array(&manifest_salt)?,
+            nonce: bytes_to_array(&manifest_nonce)?,
+            ciphertext: wrapped_manifest,
+        },
+        public_key: HybridPublicKey {
+            x25519_pk: bytes_to_array(&x25519_public_key)?,
+            mlkem1024_pk: Box::new(bytes_to_array(&mlkem1024_public_key)?),
+        },
     })
+}
+
+fn read_slots(conn: &Connection) -> Result<Vec<KeySlot>, VaultError> {
+    let mut statement = conn.prepare(
+        "SELECT slot_id, label, factor_mask, kdf_params_json,
+                yubikey_challenge, yubikey_config_json,
+                dek_salt, dek_nonce, wrapped_dek, created_at_unix
+         FROM vault_key_slots ORDER BY slot_id ASC LIMIT 17",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<Vec<u8>>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Vec<u8>>(6)?,
+            row.get::<_, Vec<u8>>(7)?,
+            row.get::<_, Vec<u8>>(8)?,
+            row.get::<_, i64>(9)?,
+        ))
+    })?;
+    let mut slots = Vec::new();
+    for row in rows {
+        let (
+            slot_id_text,
+            label,
+            factor_mask,
+            kdf_params_json,
+            challenge,
+            config_json,
+            dek_salt,
+            dek_nonce,
+            wrapped_dek,
+            created_at_unix,
+        ) = row?;
+        let slot_id =
+            Uuid::parse_str(&slot_id_text).map_err(|_| VaultError::AuthenticationFailed)?;
+        validate_label(&label).map_err(|_| VaultError::AuthenticationFailed)?;
+        let factor_mask =
+            u8::try_from(factor_mask).map_err(|_| VaultError::AuthenticationFailed)?;
+        if factor_mask == 0 || factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0 {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        if kdf_params_json.len() > 1024 || wrapped_dek.len() != 32 + 16 {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let params: KdfParams =
+            serde_json::from_str(&kdf_params_json).map_err(|_| VaultError::AuthenticationFailed)?;
+        params
+            .validate()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let yubikey_challenge = challenge.as_deref().map(bytes_to_array::<32>).transpose()?;
+        let yubikey_config = config_json
+            .as_deref()
+            .map(serde_json::from_str::<YubiKeyConfig>)
+            .transpose()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if let Some(config) = &yubikey_config {
+            config
+                .validate()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+        }
+        let requires_yubikey = factor_mask & FACTOR_YUBIKEY != 0;
+        if requires_yubikey != (yubikey_challenge.is_some() && yubikey_config.is_some())
+            || (!requires_yubikey && (yubikey_challenge.is_some() || yubikey_config.is_some()))
+            || config_json.as_ref().is_some_and(|json| json.len() > 4096)
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        slots.push(KeySlot {
+            slot_id_text,
+            slot_id,
+            label,
+            factor_mask,
+            kdf_params_json,
+            params,
+            yubikey_challenge,
+            yubikey_config_json: config_json,
+            yubikey_config,
+            wrapped_dek: DerivedAeadEnvelope {
+                salt: bytes_to_array(&dek_salt)?,
+                nonce: bytes_to_array(&dek_nonce)?,
+                ciphertext: wrapped_dek,
+            },
+            created_at_unix,
+        });
+    }
+    if slots.is_empty() || slots.len() > MAX_UNLOCK_SLOTS {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(slots)
 }

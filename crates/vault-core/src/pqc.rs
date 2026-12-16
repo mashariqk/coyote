@@ -24,9 +24,9 @@ pub const MLKEM1024_PK_LEN: usize = 1568;
 pub const MLKEM1024_CT_LEN: usize = 1568;
 const MLKEM1024_SK_LEN: usize = 3168;
 const HYBRID_SUITE: &str = "X25519-ML-KEM-1024-HKDF-SHA384-AES-256-GCM";
-const KEM_INFO_PREFIX: &[u8] = b"coyote:v2:cnsa2:hybrid-kem:x25519-mlkem1024:";
-const SHARE_SUBKEY_INFO: &[u8] = b"coyote:v2:cnsa2:share-payload-subkey";
-const SHARE_AAD_PREFIX: &[u8] = b"coyote:v2:cnsa2:share-payload-aad:";
+const KEM_INFO_PREFIX: &[u8] = b"coyote:v3:cnsa2:hybrid-kem:x25519-mlkem1024:";
+const SHARE_SUBKEY_INFO: &[u8] = b"coyote:v3:cnsa2:share-payload-subkey";
+const SHARE_AAD_PREFIX: &[u8] = b"coyote:v3:cnsa2:share-payload-aad:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridPublicKey {
@@ -314,22 +314,53 @@ pub fn open_share_payload(
     )
 }
 
-fn decode_base64_flexible(encoded: &str) -> Result<Zeroizing<Vec<u8>>, ()> {
+pub(crate) fn decode_base64_flexible(encoded: &str) -> Result<Zeroizing<Vec<u8>>, ()> {
     let trimmed = encoded.trim_ascii();
+    if trimmed.is_empty() {
+        return Err(());
+    }
     let trailing_padding = trimmed
         .bytes()
         .rev()
         .take_while(|byte| *byte == b'=')
         .count();
-    if trailing_padding > 2 {
+    if trailing_padding > 2 || (trailing_padding > 0 && !trimmed.len().is_multiple_of(4)) {
         return Err(());
     }
     let unpadded_len = trimmed.len().checked_sub(trailing_padding).ok_or(())?;
     let unpadded = trimmed.get(..unpadded_len).ok_or(())?;
+    if unpadded.is_empty() || unpadded.len() % 4 == 1 {
+        return Err(());
+    }
     STANDARD_NO_PAD
         .decode(unpadded)
         .map(Zeroizing::new)
         .map_err(|_| ())
+}
+
+pub mod vec_base64_flexible {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        let decoded = super::decode_base64_flexible(&encoded)
+            .map_err(|_| serde::de::Error::custom("invalid Base64 value"))?;
+        if decoded.len() > 1024 {
+            return Err(serde::de::Error::custom("decoded value exceeds 1024 bytes"));
+        }
+        Ok(decoded.to_vec())
+    }
 }
 
 pub(crate) fn locked_key_from_base64(encoded: &str) -> Result<LockedKey, VaultError> {

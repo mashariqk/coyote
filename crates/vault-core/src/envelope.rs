@@ -63,11 +63,11 @@ pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], VaultError> {
 }
 
 fn item_domain_info(id: &Uuid, revision: u64) -> Vec<u8> {
-    format!("coyote:v2:cnsa2:item-subkey:{id}:rev:{revision}").into_bytes()
+    format!("coyote:v3:cnsa2:item-subkey:{id}:rev:{revision}").into_bytes()
 }
 
 fn item_aad(id: &Uuid, revision: u64) -> Vec<u8> {
-    format!("coyote:v2:cnsa2:item-aad:{id}:rev:{revision}").into_bytes()
+    format!("coyote:v3:cnsa2:item-aad:{id}:rev:{revision}").into_bytes()
 }
 
 pub fn encrypt_record(

@@ -37,6 +37,8 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 | **Post-Quantum Identity** | Hybrid `X25519` + `ML-KEM-1024` (FIPS 203 via formally verified `libcrux-ml-kem`) | Secures shared credentials against both classical cryptanalysis and quantum Shor's algorithm attacks. |
 | **Opaque Disk Footprint** | Full-record encryption + `512-byte` ISO/IEC 7816-4 block padding | Conceals titles, URLs, usernames, timestamps, and entry sizes so a 4-digit PIN and an SSH key look identical on disk. |
 | **Context-Bound AAD** | AEAD Associated Data binding UUIDs, revision counters, KDF params, and public keys | Detects cross-row ciphertext swaps, revision rollbacks, KDF downgrades, and public-key substitution immediately. |
+| **Multi-Factor Unlock Slots** | Master Password plus arbitrary binary keyfiles, ordered multi-keyfile factors, or YubiKey OTP/FIDO2 challenge-response | Supports independent backup hardware keys and emergency recovery files without sharing one unlock secret. |
+| **Slot-Registry Integrity** | Every slot column is hashed in canonical order and the manifest is encrypted under the vault DEK | Detects rogue slot injection, deleted backup slots, and tampering with inactive slots before accepting an unlock. |
 
 ### Memory & Process Hardening
 
@@ -106,14 +108,34 @@ Coyote never accepts passwords via CLI flags or environment variables—all secr
 
 # 7. Display the embedded Apache-2.0 attribution notice
 ./target/release/coyote notice
+
+# Generate a high-entropy 512-bit keyfile atomically with mode 0600
+./target/release/coyote keyfile generate emergency.key
+
+# Bind multiple arbitrary binary keyfiles in an order-sensitive factor
+./target/release/coyote -k primary.key -k emergency.key init
+
+# Enroll a YubiKey OTP HMAC-SHA1 slot without a keyfile
+./target/release/coyote init --no-key-file --yubikey-slot 2
+
+# List active and backup unlock slots, then add or revoke recovery factors
+./target/release/coyote slot list
+./target/release/coyote slot add --label "Backup YubiKey" --yubikey-slot 2 --same-password
+./target/release/coyote slot revoke <SLOT_UUID>
+
+# Optional direct FIDO2 hmac-secret enrollment and unlock
+cargo build --release --features fido2-hid
+./target/release/coyote init --no-key-file --yubikey-fido2
 ```
+
+YubiKey OTP uses pure-Rust USB through `nusb` on Linux and macOS, with a cross-platform `ykman otp calculate` PC/SC fallback when USB access is unavailable. FIDO2 `hmac-secret` support is enabled with `--features fido2-hid`. Up to 16 independent slots can protect the same DEK, allowing backup YubiKeys and offline emergency keyfiles without changing the vault's hybrid public key.
 
 ---
 
 ## Roadmap
 
-- [x] **Phase 1: Core Engine & Headless CLI** — Dual-secret `Argon2id`, single-use `HKDF-SHA384` + `AES-256-GCM` subkeys, hybrid `X25519` + `ML-KEM-1024` vault identity, 512-byte padded zero-metadata SQLite storage, and adversarial tamper suite.
-- [ ] **Phase 2: Conflict-Free Sync & Post-Quantum Sharing** — Encrypted item-level CRDTs / Hybrid Logical Clocks so offline edits across devices merge cleanly without corrupting vaults, plus shared folders wrapped under Phase 1 hybrid KEM keys.
+- [x] **Phase 1: Core Engine & Headless CLI (v3)** — Dual-secret `Argon2id`, single-use `HKDF-SHA384` + `AES-256-GCM` subkeys, hybrid `X25519` + `ML-KEM-1024` vault identity, arbitrary/multi-keyfile and YubiKey factors, 16 authenticated unlock slots with recovery management, 512-byte padded zero-metadata SQLite storage, and adversarial tamper suite.
+- [ ] **Phase 2: Conflict-Free Sync & Post-Quantum Sharing** — Encrypted item-level CRDTs / Hybrid Logical Clocks so offline edits across devices merge cleanly without corrupting vaults, plus shared folders wrapped under the v3 hybrid KEM identity while preserving independently enrolled backup slots.
 - [ ] **Phase 3: System Daemon, Biometrics & Native UI** — Background daemon with FIDO2 hardware key support, OS biometric unlock (Touch ID, Windows Hello, Linux Secret Service), and a lean Tauri desktop app.
 - [ ] **Phase 4: Clickjacking-Proof Browser Bridge & Passkeys** — Native Messaging extension engineered against invisible DOM autofill attacks, paired with full WebAuthn / Passkey and TOTP support.
 

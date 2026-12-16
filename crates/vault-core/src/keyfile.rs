@@ -1,0 +1,153 @@
+// Copyright 2026 Mashariq Khan and Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{Cursor, Read},
+    path::Path,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use hkdf::Hkdf;
+use sha2::{Digest, Sha384};
+use zeroize::Zeroizing;
+
+use crate::{VaultError, memory::LockedKey};
+
+pub const MAX_KEYFILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_KEYFILES_PER_SLOT: usize = 8;
+pub const GENERATED_KEYFILE_RANDOM_BYTES: usize = 64;
+
+const STREAM_DOMAIN: &[u8] = b"coyote:v3:cnsa2:keyfile-stream-v1:";
+const COMBINER_SALT: &[u8] = b"coyote:v3:cnsa2:keyfile-combiner-salt";
+const COMBINER_INFO: &[u8] = b"coyote:v3:cnsa2:keyfile-factor-v1";
+const READ_BUFFER_BYTES: usize = 65_536;
+
+pub fn generate_keyfile_bytes() -> Result<Zeroizing<String>, VaultError> {
+    let mut random = Zeroizing::new([0u8; GENERATED_KEYFILE_RANDOM_BYTES]);
+    getrandom::fill(random.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+    let mut encoded = Zeroizing::new(STANDARD_NO_PAD.encode(random.as_slice()));
+    encoded.push('\n');
+    Ok(encoded)
+}
+
+pub fn check_keyfile_permissions(path: &Path) -> Result<bool, VaultError> {
+    let metadata = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(metadata.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Ok(true)
+    }
+}
+
+pub fn derive_keyfiles_factor(paths: &[&Path]) -> Result<LockedKey, VaultError> {
+    validate_keyfile_count(paths.len())?;
+    let mut canonical_paths = BTreeSet::new();
+    for path in paths {
+        let canonical = std::fs::canonicalize(path)?;
+        if !canonical_paths.insert(canonical) {
+            return Err(VaultError::InvalidKeyfile(
+                "duplicate keyfile paths supplied".into(),
+            ));
+        }
+    }
+
+    let mut digests = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(VaultError::InvalidKeyfile(
+                "keyfile must be a regular file".into(),
+            ));
+        }
+        if metadata.len() == 0 {
+            return Err(VaultError::InvalidKeyfile("keyfile cannot be empty".into()));
+        }
+        if metadata.len() > MAX_KEYFILE_BYTES {
+            return Err(VaultError::InvalidKeyfile(
+                "keyfile exceeds 64 MiB limit".into(),
+            ));
+        }
+        digests.push(digest_reader(file)?);
+    }
+    combine_digests(&digests)
+}
+
+pub fn derive_keyfile_slices_factor(blobs: &[&[u8]]) -> Result<LockedKey, VaultError> {
+    validate_keyfile_count(blobs.len())?;
+    let mut digests = Vec::with_capacity(blobs.len());
+    for blob in blobs {
+        if blob.is_empty() {
+            return Err(VaultError::InvalidKeyfile("keyfile cannot be empty".into()));
+        }
+        if blob.len() as u64 > MAX_KEYFILE_BYTES {
+            return Err(VaultError::InvalidKeyfile(
+                "keyfile exceeds 64 MiB limit".into(),
+            ));
+        }
+        digests.push(digest_reader(Cursor::new(*blob))?);
+    }
+    combine_digests(&digests)
+}
+
+fn validate_keyfile_count(count: usize) -> Result<(), VaultError> {
+    if count == 0 || count > MAX_KEYFILES_PER_SLOT {
+        return Err(VaultError::InvalidKeyfile(
+            "a slot requires between 1 and 8 keyfiles".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn digest_reader(reader: impl Read) -> Result<Zeroizing<[u8; 48]>, VaultError> {
+    let mut reader = reader.take(MAX_KEYFILE_BYTES + 1);
+    let mut hasher = Sha384::new();
+    hasher.update(STREAM_DOMAIN);
+    let mut buffer = Zeroizing::new([0u8; READ_BUFFER_BYTES]);
+    let mut total_read = 0u64;
+    loop {
+        let count = reader.read(buffer.as_mut_slice())?;
+        if count == 0 {
+            break;
+        }
+        total_read = total_read
+            .checked_add(count as u64)
+            .ok_or_else(|| VaultError::InvalidKeyfile("keyfile length overflow".into()))?;
+        let chunk = buffer
+            .get(..count)
+            .ok_or_else(|| VaultError::InvalidKeyfile("invalid keyfile read length".into()))?;
+        hasher.update(chunk);
+    }
+    if total_read == 0 {
+        return Err(VaultError::InvalidKeyfile("keyfile cannot be empty".into()));
+    }
+    if total_read > MAX_KEYFILE_BYTES {
+        return Err(VaultError::InvalidKeyfile(
+            "keyfile exceeds 64 MiB limit".into(),
+        ));
+    }
+    hasher.update(total_read.to_le_bytes());
+    let mut digest = Zeroizing::new([0u8; 48]);
+    digest.copy_from_slice(&hasher.finalize());
+    Ok(digest)
+}
+
+fn combine_digests(digests: &[Zeroizing<[u8; 48]>]) -> Result<LockedKey, VaultError> {
+    let mut ikm = Zeroizing::new(Vec::with_capacity(4 + 48 * digests.len()));
+    ikm.extend_from_slice(&(digests.len() as u32).to_le_bytes());
+    for digest in digests {
+        ikm.extend_from_slice(digest.as_slice());
+    }
+    let hkdf = Hkdf::<Sha384>::new(Some(COMBINER_SALT), &ikm);
+    let mut output = Zeroizing::new([0u8; 32]);
+    hkdf.expand(COMBINER_INFO, output.as_mut_slice())
+        .map_err(|_| VaultError::Crypto("HKDF-SHA384 expansion failed"))?;
+    LockedKey::from_mut_array(&mut output)
+}
