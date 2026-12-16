@@ -5,7 +5,7 @@
 [![Rust 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![Unsafe Forbidden](https://img.shields.io/badge/vault--core-forbid(unsafe__code)-brightgreen.svg)](#memory--process-hardening)
 [![PQC](https://img.shields.io/badge/PQC-X25519%20%2B%20ML--KEM--1024%20(FIPS%20203)-blue.svg)](#cryptographic-foundation)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-lightgrey.svg)](#license)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license--attribution)
 
 ---
 
@@ -40,10 +40,10 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 
 ### Memory & Process Hardening
 
-* **`#![forbid(unsafe_code)]` in `vault-core`:** Every line of cryptographic, padding, and database logic runs in safe Rust with zero `.unwrap()` or `.expect()` panic paths.
-* **Physical RAM Pinning (`mlock` / `VirtualLock`):** Active 256-bit keys and the 96-byte hybrid post-quantum seed stay locked in heap-allocated physical RAM pages so the OS never flushes secrets to swap space.
-* **Deterministic Zeroization:** Secret buffers are scrubbed via compiler-fence-protected volatile writes (`zeroize`) *before* memory pages unlock on drop.
-* **Disk & Crash Hygiene:** SQLite runs with `PRAGMA secure_delete = ON` and truncating WAL checkpoints on item deletion and password rotation; Unix CLI invocations disable core dumps (`RLIMIT_CORE = 0`) at startup and read secrets strictly through echo-disabled TTY prompts.
+- **`#![forbid(unsafe_code)]` in `vault-core`:** Every line of cryptographic, padding, and database logic runs in safe Rust with zero `.unwrap()` or `.expect()` panic paths.
+- **Physical RAM Pinning (`mlock` / `VirtualLock`):** Active 256-bit keys and the 96-byte hybrid post-quantum seed stay locked in heap-allocated physical RAM pages so the OS never flushes secrets to swap space.
+- **Deterministic Zeroization:** Secret buffers are scrubbed via compiler-fence-protected volatile writes (`zeroize`) *before* memory pages unlock on drop.
+- **Disk & Crash Hygiene:** SQLite runs with `PRAGMA secure_delete = ON` and truncating WAL checkpoints on item deletion and password rotation; Unix CLI invocations disable core dumps (`RLIMIT_CORE = 0`) at startup and read secrets strictly through echo-disabled TTY prompts.
 
 ---
 
@@ -51,6 +51,8 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 
 ```text
 coyote/
+├── LICENSE           # Apache License 2.0 full text
+├── NOTICE            # Mandatory Section 4(d) attribution notice
 └── crates/
     ├── vault-core/   # Headless zero-knowledge & PQC engine (UI- and transport-agnostic)
     └── vault-cli/    # Phase 1 `coyote` command-line interface
@@ -63,7 +65,7 @@ Isolating all cryptography and storage inside `vault-core` lets upcoming desktop
 ## Quickstart (Phase 1 CLI)
 
 ### Requirements
-* **Rust `1.89+`** (Edition 2024). SQLite compiles statically via `rusqlite` (`bundled`), requiring zero external system packages.
+- **Rust `1.89+`** (Edition 2024). SQLite compiles statically via `rusqlite` (`bundled`), requiring zero external system packages.
 
 ### Build & Run the Security Test Suite
 
@@ -125,11 +127,10 @@ Tired of waiting years for another password manager to build something obvious? 
 
 ---
 
-## License
+## License & Attribution
 
-Licensed under either of:
+Coyote is open-source software licensed strictly under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) or <https://www.apache.org/licenses/LICENSE-2.0>).
 
-* Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-* MIT License ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+- **Attribution Required (`Section 4(d)`):** Any redistribution of Coyote or derivative works—whether in **source code or compiled binary form**—must include a copy of [`LICENSE`](LICENSE), retain all copyright and attribution headers, mark modified files (`Section 4(b)`), and reproduce the attribution notices in [`NOTICE`](NOTICE) within the distribution, documentation, or third-party legal notices display.
+- **Name & Trademarks (`Section 6`):** This license does not grant permission to use the "Coyote" name, logos, or marks to endorse or promote derivative products, except as required for reasonable and customary use in describing the origin of the work and reproducing [`NOTICE`](NOTICE).
+- **Contributions (`Section 5`):** Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Coyote shall be licensed under the Apache License, Version 2.0, without any additional terms or conditions.
