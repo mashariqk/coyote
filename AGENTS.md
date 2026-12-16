@@ -1,0 +1,141 @@
+# AGENTS.md — Coyote Contributor & Coding Agent Guide
+
+Coyote is a zero-knowledge, post-quantum open-source password manager written in Rust (Edition 2024) under the **Apache License, Version 2.0**.
+
+Agentic speed is a feature here—**as long as security, attribution, and commit verification guardrails never bend**. Read and follow every rule in this file before modifying code, adding dependencies, or creating commits.
+
+---
+
+## 1. Mandatory Verified-Commit Policy (Hard Gate)
+
+**Every commit in this repository MUST be both locally tested and cryptographically signed (`Verified`). Unsigned or unverified commits are strictly rejected.**
+
+### 1.1 Cryptographic Commit Signing (`git commit -S`)
+1. **Preflight Check Before Committing:** Verify that Git commit signing is active in the current environment:
+   ```bash
+   git config --get user.signingkey
+   git config --get gpg.format   # "ssh" or "openpgp" (default)
+   ```
+2. **Always Sign Commits:** Create every commit explicitly with `-S` (`git commit -S -m "..."`), even if `commit.gpgsign = true` is set globally.
+3. **Verify the Signature Immediately After Committing:** Run:
+   ```bash
+   git verify-commit HEAD
+   git log -1 --show-signature
+   ```
+   Confirm a valid GPG or SSH signature is attached before pushing or reporting completion.
+4. **Never Bypass Signing:**
+   - **NEVER** pass `--no-gpg-sign` or `-c commit.gpgsign=false`.
+   - **NEVER** generate throwaway/ephemeral signing keys on behalf of the user to fake a signature.
+   - **NEVER** rebase, amend, or squash commits authored by the user without re-signing with their configured key.
+   - **Stop on Signing Failure:** If no signing key is configured, `ssh-agent`/`gpg-agent` is locked, or a hardware YubiKey touch times out, **stop immediately** with changes staged and ask the user to unlock/touch their signing key. Never fall back to an unsigned commit.
+
+### 1.2 Pre-Commit Verification & Staging Hygiene
+- Do not create a commit while any required check in **Section 6** is failing.
+- Stage only intentional files (`git add <explicit-paths>`—never `git add -A` or `git add .`).
+- Never stage `.vault`, `.vault-wal`, `.vault-shm`, `.key`, `.env*`, test artifacts, or unrelated user changes.
+- Use concise Conventional Commit subjects (`feat:`, `fix:`, `security:`, `test:`, `docs:`, `refactor:`, `chore:`).
+
+---
+
+## 2. Workspace Architecture & Crate Boundaries
+
+```text
+coyote/
+├── Cargo.toml                  # Workspace manifest & release hardening profile
+├── LICENSE                     # Verbatim Apache License 2.0
+├── NOTICE                      # Plain-text Section 4(d) attribution notice
+└── crates/
+    ├── vault-core/             # Pure-Rust zero-knowledge, PQC & SQLite engine
+    └── vault-cli/              # Headless `coyote` CLI, TTY I/O & hardware transports
+```
+
+- **`crates/vault-core` MUST stay headless and transport-agnostic:** Do not add terminal/TTY readers, CLI parsers, network clients, subprocess calls, or OS USB/HID/PC-SC hardware crates to `vault-core`. Hardware tokens (e.g., YubiKey) must integrate through traits in `vault-core` and concrete providers in `vault-cli` (or future daemon crates).
+- **Release Profile Integrity:** Never weaken `[profile.release]` (`lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
+
+---
+
+## 3. Non-Negotiable Security & Cryptographic Invariants
+
+Any change touching cryptography, memory handling, serialization, or SQLite storage must preserve all seven invariants:
+
+1. **100% Safe, Panic-Free Core (`vault-core`):**
+   - `#![forbid(unsafe_code)]` at the top of `crates/vault-core/src/lib.rs` is permanent. The only permitted `unsafe` block in the workspace is `libc::setrlimit(libc::RLIMIT_CORE, ...)` in `crates/vault-cli` on Unix targets.
+   - Never use `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or unchecked slice indexing (`buf[i]`) in `crates/vault-core` library code. Return typed `Result<T, VaultError>` values.
+
+2. **Page-Isolated Physical RAM Pinning & Zeroization:**
+   - Long-lived secrets (`DEK`, `LockedHybridSeed`, derived factor keys) must reside in `LockedBuffer<N>` backed by 16 KiB page-aligned heap allocations (`#[repr(C, align(16384))]`) pinned via `region::lock` so dropping a short-lived buffer (such as `KEK`) never `munlock`s an adjacent active key sharing an OS page.
+   - In `Drop`, zeroize secret bytes **before** dropping `region::LockGuard`, and unlock the page **before** `Box` deallocation.
+   - Wrap all transient intermediate buffers (Argon2id outputs, HKDF outputs, JSON plaintexts, padded buffers, KEM shared secrets, expanded ML-KEM private keys, TTY reads) in `zeroize::Zeroizing<T>`. Drop `KEK` immediately after wrapping/unwrapping `DEK`.
+
+3. **Approved CNSA 2.0 & Hybrid FIPS 203 Primitives Only:**
+   - Never roll custom cryptographic primitives or use unvetted crates.
+   - **Key Derivation:** `Argon2id` (`Version::V0x13`, 48-byte MUK) binding possession-factor secrets into Argon2's RFC 9106 secret slot, expanded via `HKDF-SHA384`. Always validate `KdfParams` floor and ceiling bounds (`MIN_TEST_M_COST_KIB..=MAX_M_COST_KIB`, `t_cost`, `p_cost`) **before** running Argon2id to prevent pre-auth OOM/CPU DoS attacks.
+   - **Symmetric AEAD:** `AES-256-GCM` strictly via `aead_seal_with_subkey` / `aead_open_with_subkey`. Every encryption MUST sample a fresh 32-byte `salt` and 12-byte `nonce` from `getrandom::fill`, derive a single-use 256-bit AES subkey via `HKDF-SHA384`, and bind `caller_aad || salt || nonce` into AES-GCM Associated Data. Never encrypt two messages under the same AES-256-GCM key.
+   - **Post-Quantum Hybrid KEM:** `X25519` (`x25519-dalek`) + `ML-KEM-1024` (`libcrux-ml-kem`), rejecting all-zero RFC 7748 low-order shared secrets in constant time (`subtle::ConstantTimeEq`), validating ML-KEM public keys before encapsulation, and binding full transcripts into `HKDF-SHA384`.
+   - **Domain Separation:** Every HKDF `info` string and AEAD `AAD` prefix must carry an explicit versioned `coyote:v<N>:cnsa2:<purpose>` tag, with variable-length AAD components length-prefixed to prevent canonicalization collisions.
+
+4. **Opaque Cryptographic Error Boundary:**
+   - Collapse all wrong-password, wrong-keyfile, wrong-YubiKey, malformed-header, bad-AEAD-tag, AAD-mismatch, public-key-mismatch, and invalid-padding failures into `VaultError::AuthenticationFailed`.
+   - Never include plaintext, key bytes, salts, nonces, or ciphertexts in error messages, `Debug` implementations, or stderr output.
+
+5. **Zero Plaintext Metadata & Length Hiding on Disk:**
+   - Never store plaintext titles, usernames, URLs, notes, or item timestamps in SQLite columns.
+   - Pad serialized records using 512-byte ISO/IEC 7816-4 block padding (`0x80` followed by `0x00`s) before encryption.
+   - List operations (`ItemSummary`) must stream and scrub each entry's `password` and `notes` per row—never hold all decrypted passwords in unlocked heap memory simultaneously.
+
+6. **SQLite & Filesystem Hardening:**
+   - Pre-create new vault and generated keyfiles atomically (`create_new(true)`) with `0600` permissions on Unix, and clean up partial files if initialization fails.
+   - Open existing vaults without `SQLITE_OPEN_CREATE` so typos never create phantom files.
+   - Enforce `HARDENING_PRAGMAS` (`journal_mode = WAL`, `synchronous = FULL`, `secure_delete = ON`, `foreign_keys = ON`, `temp_store = MEMORY`) plus `busy_timeout` on every connection.
+   - Execute `PRAGMA wal_checkpoint(TRUNCATE);` after `update_item`, `delete_item`, password/credential rotation, and slot mutations so superseded ciphertexts do not linger in `-wal` files.
+
+7. **CLI & Terminal Hygiene:**
+   - Never accept passwords, PINs, or raw secret keys as CLI arguments or environment variables (which leak via `/proc`, `ps`, and shell history). Always prompt via `rpassword`.
+   - Redact passwords on stdout by default (`coyote get`), revealing plaintext only on explicit `--reveal` or `--password-only`.
+
+---
+
+## 4. License & Attribution Rules (`Apache-2.0`)
+
+1. **SPDX File Headers:** Every `.rs` file in the workspace must begin with:
+   ```rust
+   // Copyright 2026 Mashariq Khan and Coyote Contributors
+   // SPDX-License-Identifier: Apache-2.0
+   ```
+2. **Mirrored `LICENSE` and `NOTICE` Files:** Because `cargo package` bundles each crate directory independently, these three file pairs MUST remain byte-for-byte identical at all times:
+   - `LICENSE`, `crates/vault-core/LICENSE`, and `crates/vault-cli/LICENSE`
+   - `NOTICE`, `crates/vault-core/NOTICE`, and `crates/vault-cli/NOTICE`
+3. **Clean Plain-Text `NOTICE`:** Keep `NOTICE` strictly informational plain text (no `[url](url)` Markdown links and no legal directives modifying Apache-2.0).
+4. **Dependency License Policy:** Any new dependency added to `Cargo.toml` must be actively maintained, audited/well-vetted for its role, and licensed under a permissive Apache-2.0-compatible license (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, or `CC0-1.0`). Never add `GPL`, `AGPL`, `LGPL`, `MPL`, or noncommercial/source-available crates.
+
+---
+
+## 5. Adversarial Testing Expectations
+
+Every security-relevant feature or bugfix must ship with regression tests in `crates/vault-core/tests/security_invariants.rs` (using `KdfParams::new_for_testing()` for fast execution, while keeping at least one assertion verifying `KdfParams::new_default()` production costs):
+
+- Test **both** the happy path and adversarial failure modes: 1-bit flips across every new SQLite column or envelope field, cross-row swaps, downgrade/rollback attempts, malformed lengths/encodings, and raw on-disk byte scans confirming zero plaintext sentinel leakage in `.vault` and `.vault-wal`.
+
+---
+
+## 6. Required Verification Pipeline (Run Before Every Commit)
+
+Run all four checks locally and require zero warnings or failures before creating a signed commit:
+
+```bash
+# 1. Formatting check
+cargo fmt --all -- --check
+
+# 2. Strict lints across library, binary, and test targets
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. Full adversarial & unit test suite in release mode
+cargo test --workspace --release
+
+# 4. Crate packaging & mirrored LICENSE/NOTICE verification
+cargo package --workspace --list --allow-dirty
+
+# 5. Create a cryptographically signed commit & verify its signature
+git commit -S -m "<type>: <concise summary>"
+git verify-commit HEAD
+```
