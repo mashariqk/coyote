@@ -294,6 +294,13 @@ impl Vault {
         if existing.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
         }
+        if let Some(existing_folder) = existing.folder_id
+            && record.folder_id != Some(existing_folder)
+        {
+            return Err(VaultError::Crypto(
+                "cannot reassign a shared-folder item in place; delete and re-add in destination",
+            ));
+        }
         let next_revision = existing
             .revision
             .checked_add(1)
@@ -343,21 +350,17 @@ impl Vault {
             Vec::new()
         };
         for (_, attachment) in &mut attachments {
+            let mut clocks = attachment
+                .clocks
+                .unwrap_or_else(|| FieldClocks::uniform(attachment.hlc));
+            clocks.folder = tick;
             attachment.folder_id = updated.folder_id;
+            attachment.updated_at_unix = attachment.updated_at_unix.max(updated.updated_at_unix);
             attachment.revision = attachment
                 .revision
                 .checked_add(1)
                 .ok_or(VaultError::Crypto("file revision overflow"))?;
             attachment.hlc = attachment.max_hlc().max(tick);
-            let mut clocks = attachment.clocks.unwrap_or(FieldClocks {
-                title: attachment.hlc,
-                username: attachment.hlc,
-                password: attachment.hlc,
-                url: attachment.hlc,
-                notes: attachment.hlc,
-                folder: attachment.hlc,
-            });
-            clocks.folder = tick;
             attachment.clocks = clocks.into_normalized_option(attachment.hlc);
         }
         remove_random_chaff(&transaction, &mut next_chaff, 2)?;
@@ -737,11 +740,11 @@ impl Vault {
     }
 
     fn ensure_chaff_loaded(&mut self) -> Result<(), VaultError> {
-        if self.chaff_entries.is_none() {
+        if self.chaff_entries.is_none() || !self.hlc_seeded {
             let scanned = scan_metadata(&self.conn, &self.dek, Some(&mut self.clock), None)?;
             self.chaff_entries = Some(scanned.chaff);
+            self.hlc_seeded = true;
         }
-        self.hlc_seeded = true;
         Ok(())
     }
 
@@ -930,7 +933,7 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scanned = scan_metadata(&transaction, &self.dek, None, None)?;
+        let scanned = scan_metadata(&transaction, &self.dek, Some(&mut self.clock), None)?;
         let may_mutate_blocks = incoming.records.iter().any(|(id, record)| {
             record.kind == RecordKind::File
                 || (record.kind == RecordKind::Tombstone
@@ -983,6 +986,7 @@ impl Vault {
         }
         transaction.commit()?;
         self.chaff_entries = Some(next_chaff);
+        self.hlc_seeded = true;
         checkpoint(&self.conn)?;
         Ok(report)
     }
@@ -993,7 +997,7 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scanned = scan_metadata(&transaction, &self.dek, None, None)?;
+        let scanned = scan_metadata(&transaction, &self.dek, Some(&mut self.clock), None)?;
         let mut next_chaff = scanned.chaff;
         for (id, updated_at_unix, record_hlc_wall_ms) in &scanned.tombstones {
             if *updated_at_unix < 0 {
@@ -1014,6 +1018,7 @@ impl Vault {
         }
         transaction.commit()?;
         self.chaff_entries = Some(next_chaff);
+        self.hlc_seeded = true;
         checkpoint(&self.conn)?;
         Ok(compacted)
     }
@@ -1025,7 +1030,7 @@ impl Vault {
             return Err(VaultError::Serialization);
         }
         self.validate_folder_id(input.folder_id)?;
-        self.validate_attachment(input.parent_id, input.folder_id, None)?;
+        self.validate_attachment(input.parent_id, input.folder_id, None, true)?;
         let file_id = generate_uuid()?;
         let sealed = seal_file_chunks(&file_id, input.bytes)?;
         let tick = self.next_hlc_tick()?;
@@ -1121,9 +1126,23 @@ impl Vault {
     ) -> Result<u64, VaultError> {
         validate_filename(&patch.filename)?;
         validate_mime_type(&patch.mime_type)?;
-        self.validate_folder_id(patch.folder_id)?;
-        self.validate_attachment(patch.parent_id, patch.folder_id, Some(*file_id))?;
         let mut record = self.file_record(file_id)?;
+        if let Some(existing_folder) = record.folder_id
+            && patch.folder_id != Some(existing_folder)
+        {
+            return Err(VaultError::Crypto(
+                "cannot reassign a shared-folder file in place; delete and re-add in destination",
+            ));
+        }
+        let existing_parent = record.file.as_ref().and_then(|meta| meta.parent_id);
+        let changing_parent = existing_parent != patch.parent_id;
+        self.validate_folder_id(patch.folder_id)?;
+        self.validate_attachment(
+            patch.parent_id,
+            patch.folder_id,
+            Some(*file_id),
+            changing_parent,
+        )?;
         let tick = self.next_hlc_tick()?;
         let mut clocks = record.clocks.unwrap_or(FieldClocks {
             title: record.hlc,
@@ -1464,6 +1483,7 @@ impl Vault {
         parent_id: Option<Uuid>,
         folder_id: Option<Uuid>,
         excluding_file_id: Option<Uuid>,
+        enforce_count_limit: bool,
     ) -> Result<(), VaultError> {
         let Some(parent_id) = parent_id else {
             return Ok(());
@@ -1473,8 +1493,9 @@ impl Vault {
         if parent.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(parent_id));
         }
-        let attachment_count = self.attachment_count_for(&parent_id, excluding_file_id)?;
-        if attachment_count >= MAX_ATTACHMENTS_PER_ITEM {
+        if enforce_count_limit
+            && self.attachment_count_for(&parent_id, excluding_file_id)? >= MAX_ATTACHMENTS_PER_ITEM
+        {
             return Err(VaultError::Crypto("maximum attachment count reached"));
         }
         if folder_id != parent.folder_id {
@@ -1610,15 +1631,15 @@ impl Vault {
         let folder_id = grant.folder_id;
         let meta = SharedFolderMeta {
             key_epoch: grant.key_epoch,
-            owner_fingerprint: grant.owner_fingerprint,
-            fek_base64: grant.fek_base64,
+            owner_fingerprint: grant.owner_fingerprint.clone(),
+            fek_base64: grant.fek_base64.clone(),
             epoch_anchor: grant.epoch_token,
-            members: grant.members,
+            members: grant.members.clone(),
         };
         let record = VaultRecord {
             kind: RecordKind::SharedFolder,
             revision: 1,
-            title: grant.name,
+            title: grant.name.clone(),
             username: String::new(),
             password: String::new(),
             url: None,
@@ -1856,7 +1877,7 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scanned = scan_metadata(&transaction, &self.dek, None, None)?;
+        let scanned = scan_metadata(&transaction, &self.dek, Some(&mut self.clock), None)?;
         let may_mutate_blocks = wire.records.iter().any(|(id, record)| {
             record.kind == RecordKind::File
                 || (record.kind == RecordKind::Tombstone
@@ -1892,7 +1913,7 @@ impl Vault {
         if let (Some(grant), Some(hlc)) = (accepted_grant, folder_hlc) {
             let mut folder_record = local_folder_record;
             folder_record.shared_folder = Some(meta);
-            folder_record.title = grant.name;
+            folder_record.title = grant.name.clone();
             folder_record.hlc = hlc;
             folder_record.revision = folder_record
                 .revision
@@ -1926,6 +1947,7 @@ impl Vault {
         }
         transaction.commit()?;
         self.chaff_entries = Some(next_chaff);
+        self.hlc_seeded = true;
         checkpoint(&self.conn)?;
         Ok(report)
     }

@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
@@ -27,7 +27,7 @@ pub struct FolderMember {
     pub bundle: RecipientKeyBundle,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SharedFolderMeta {
     pub key_epoch: u64,
@@ -45,12 +45,13 @@ impl fmt::Debug for SharedFolderMeta {
             .field("key_epoch", &self.key_epoch)
             .field("owner_fingerprint", &self.owner_fingerprint)
             .field("fek_base64", &"[REDACTED]")
+            .field("epoch_anchor", &"[REDACTED]")
             .field("members", &self.members)
             .finish()
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct FolderKeyGrant {
     #[zeroize(skip)]

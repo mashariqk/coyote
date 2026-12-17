@@ -34,7 +34,7 @@ fn default_revision() -> u64 {
     1
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct VaultRecord {
     pub kind: RecordKind,
@@ -57,6 +57,27 @@ pub struct VaultRecord {
     pub shared_folder: Option<SharedFolderMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FileMeta>,
+}
+
+impl std::fmt::Debug for VaultRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VaultRecord")
+            .field("kind", &self.kind)
+            .field("revision", &self.revision)
+            .field("title", &self.title)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("url", &self.url)
+            .field("notes", &"[REDACTED]")
+            .field("updated_at_unix", &self.updated_at_unix)
+            .field("folder_id", &self.folder_id)
+            .field("hlc", &self.hlc)
+            .field("clocks", &self.clocks)
+            .field("shared_folder", &self.shared_folder)
+            .field("file", &self.file)
+            .finish()
+    }
 }
 
 impl VaultRecord {

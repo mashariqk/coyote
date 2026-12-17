@@ -27,14 +27,24 @@ pub const MAX_ATTACHMENTS_PER_ITEM: usize = 8;
 pub const MAX_FILENAME_CHARS: usize = 255;
 pub const DEFAULT_MIME_TYPE: &str = "application/octet-stream";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct LocalFileStorage {
     pub file_key_base64: String,
     pub block_ids_base64: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+impl std::fmt::Debug for LocalFileStorage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalFileStorage")
+            .field("file_key_base64", &"[REDACTED]")
+            .field("block_ids_base64", &self.block_ids_base64)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct FileMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]

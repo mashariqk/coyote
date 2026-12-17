@@ -32,7 +32,10 @@ use vault_core::{
         MAX_RECORD_CIPHERTEXT_BYTES, MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, RecordKind,
         VaultRecord, decrypt_record, encrypt_record, generate_chaff_record, unpad_payload,
     },
-    files::{DEFAULT_MIME_TYPE, FileMeta, FileMetadataPatch, MAX_FILE_BYTES, NewFileInput},
+    files::{
+        DEFAULT_MIME_TYPE, FileMeta, FileMetadataPatch, LocalFileStorage, MAX_FILE_BYTES,
+        NewFileInput,
+    },
     hardware::{
         HardwareKeyProvider, HardwareResponse, NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot,
     },
@@ -3056,4 +3059,159 @@ fn test_attachment_limit_enforced_when_attaching_existing_standalone_file_and_se
             .filename,
         "renamed-attached.bin"
     );
+}
+
+fn metadata_patch(vault: &Vault, file_id: &Uuid, folder_id: Option<Uuid>) -> FileMetadataPatch {
+    let file = vault.get_file(file_id).unwrap();
+    FileMetadataPatch {
+        filename: file.summary.filename.clone(),
+        mime_type: file.summary.mime_type.clone(),
+        notes: file.summary.notes.clone(),
+        updated_at_unix: file.summary.updated_at_unix,
+        folder_id,
+        parent_id: file.summary.parent_id,
+    }
+}
+
+#[test]
+fn test_moving_login_into_shared_folder_preserves_attachment_filename_clocks_and_blocks_inplace_removal()
+ {
+    let directory = TempDir::new().unwrap();
+    let a_path = directory.path().join("move-a.vault");
+    let b_path = directory.path().join("move-b.vault");
+    let (mut a, key) = init_vault(&a_path, OLD_PASSWORD);
+    fs::copy(&a_path, &b_path).unwrap();
+    let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
+    let login = a
+        .add_item(&record("movable-login", "user", "password"))
+        .unwrap();
+    let attachment = a
+        .add_file(file_input("orig.bin", b"contents", Some(login), None))
+        .unwrap();
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+
+    let mut rename = metadata_patch(&b, &attachment, None);
+    rename.filename = "renamed-on-b.bin".into();
+    rename.updated_at_unix += 1;
+    b.update_file_metadata(&attachment, rename).unwrap();
+    std::thread::sleep(Duration::from_millis(3));
+
+    let folder = a.create_shared_folder("Destination").unwrap();
+    let mut promoted = a.get_item(&login).unwrap();
+    promoted.folder_id = Some(folder);
+    a.update_item(&login, &promoted).unwrap();
+    assert_eq!(
+        metadata_patch(&a, &attachment, Some(folder)).folder_id,
+        Some(folder)
+    );
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
+        .unwrap();
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    for vault in [&a, &b] {
+        let file = vault.get_file(&attachment).unwrap();
+        assert_eq!(file.summary.filename, "renamed-on-b.bin");
+        assert_eq!(file.summary.folder_id, Some(folder));
+    }
+
+    let other_folder = a.create_shared_folder("Other destination").unwrap();
+    for destination in [None, Some(other_folder)] {
+        let mut reassigned = a.get_item(&login).unwrap();
+        reassigned.folder_id = destination;
+        assert!(matches!(
+            a.update_item(&login, &reassigned),
+            Err(VaultError::Crypto(_))
+        ));
+        assert!(matches!(
+            a.update_file_metadata(&attachment, metadata_patch(&a, &attachment, destination)),
+            Err(VaultError::Crypto(_))
+        ));
+    }
+}
+
+#[test]
+fn test_session_hlc_stays_monotonic_when_write_follows_merge_or_compact_on_same_handle() {
+    let directory = TempDir::new().unwrap();
+    let a_path = directory.path().join("session-a.vault");
+    let b_path = directory.path().join("session-b.vault");
+    let (mut a, key) = init_vault(&a_path, OLD_PASSWORD);
+    fs::copy(&a_path, &b_path).unwrap();
+    let first = a.add_item(&record("first", "user", "password")).unwrap();
+    let second = a.add_item(&record("second", "user", "password")).unwrap();
+    let initial = a.export_sync_bundle().unwrap();
+
+    let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
+    b.merge_sync_bundle(&initial).unwrap();
+    let previous_hlc = a.get_item(&first).unwrap().hlc;
+    let mut edited = b.get_item(&first).unwrap();
+    edited.title = "first-updated-on-fresh-handle".into();
+    b.update_item(&first, &edited).unwrap();
+    assert!(b.get_item(&first).unwrap().hlc > previous_hlc);
+    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(
+        a.get_item(&first).unwrap().title,
+        "first-updated-on-fresh-handle"
+    );
+    b.delete_item(&first).unwrap();
+    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
+        .unwrap();
+    assert!(matches!(
+        a.get_item(&first),
+        Err(VaultError::ItemNotFound(_))
+    ));
+
+    let with_tombstone = a.export_sync_bundle().unwrap();
+    drop(b);
+    let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
+    b.merge_sync_bundle(&with_tombstone).unwrap();
+    assert_eq!(b.compact_tombstones(0).unwrap(), 1);
+    let previous_hlc = a.get_item(&second).unwrap().hlc;
+    let mut edited = b.get_item(&second).unwrap();
+    edited.title = "second-updated-after-compact".into();
+    b.update_item(&second, &edited).unwrap();
+    assert!(b.get_item(&second).unwrap().hlc > previous_hlc);
+    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(
+        a.get_item(&second).unwrap().title,
+        "second-updated-after-compact"
+    );
+    b.delete_item(&second).unwrap();
+    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
+        .unwrap();
+    assert!(matches!(
+        a.get_item(&second),
+        Err(VaultError::ItemNotFound(_))
+    ));
+}
+
+#[test]
+fn test_debug_redacts_vault_record_passwords_notes_and_local_file_keys() {
+    let mut record = record("debug-record", "debug-user", "TOP_SECRET_PASS_1199");
+    record.notes = Some("TOP_SECRET_NOTE_2288".into());
+    record.file = Some(FileMeta {
+        parent_id: None,
+        parent_hlc: HlcTimestamp::default(),
+        byte_len: 12,
+        sha384: [7u8; 48],
+        content_hlc: HlcTimestamp::default(),
+        local_storage: Some(LocalFileStorage {
+            file_key_base64: "TOP_SECRET_FILE_KEY_3377".into(),
+            block_ids_base64: "public-block-ids".into(),
+        }),
+    });
+    let formatted = format!("{record:?}");
+    for sentinel in [
+        "TOP_SECRET_PASS_1199",
+        "TOP_SECRET_NOTE_2288",
+        "TOP_SECRET_FILE_KEY_3377",
+    ] {
+        assert!(!formatted.contains(sentinel));
+    }
+    assert!(formatted.contains("[REDACTED]"));
+    assert!(formatted.contains("public-block-ids"));
 }
