@@ -11,7 +11,7 @@ Agentic speed is a feature here—**as long as security, attribution, and commit
 **Every commit in this repository MUST be both locally tested and cryptographically signed (`Verified`). Unsigned or unverified commits are strictly rejected.**
 
 ### 1.1 Cryptographic Commit Signing (`git commit -S`)
-1. **Release Tag Authorization:** Agents MUST NOT create or push `v*` release tags without explicit user authorization in the current prompt. When authorized, tags MUST be signed annotated tags (`git tag -s vX.Y.Z -m "Coyote vX.Y.Z"`), verified via `git verify-tag vX.Y.Z`, and match `[workspace.package].version` in `Cargo.toml`.
+1. **Release Tag Authorization:** Agents MUST NOT create or push `v*` release tags without explicit user authorization in the current prompt. When authorized to cut a release (starting with `v0.1.0`), tags MUST be signed annotated tags (`git tag -s vX.Y.Z -m "Coyote vX.Y.Z"`), verified via `git verify-tag vX.Y.Z`, and match `[workspace.package].version` in `Cargo.toml`.
 2. **Preflight Check Before Committing:** Verify that Git commit signing is active in the current environment:
    ```bash
    git config --get user.signingkey

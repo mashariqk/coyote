@@ -220,6 +220,19 @@ fn test_cli_contains_at_most_one_unix_rlimit_unsafe_block_and_spdx_headers() {
 #[test]
 fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let root = workspace();
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let workspace_version = root_manifest
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("version = \"")
+                .and_then(|line| line.strip_suffix('"'))
+        })
+        .unwrap();
+    assert_eq!(workspace_version, "0.1.0");
+    let cli_manifest = fs::read_to_string(root.join("crates/vault-cli/Cargo.toml")).unwrap();
+    assert!(cli_manifest.contains(&format!(
+        "vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
+    )));
     for workflow in ["ci.yml", "release.yml"] {
         let path = root.join(".github/workflows").join(workflow);
         assert!(path.exists());

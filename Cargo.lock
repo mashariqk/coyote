@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "vault-cli"
-version = "0.3.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1928,7 +1928,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "0.3.0"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "argon2",
