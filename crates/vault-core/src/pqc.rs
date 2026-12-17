@@ -289,6 +289,11 @@ pub fn seal_share_payload(
     plaintext: &[u8],
     context_aad: &[u8],
 ) -> Result<SealedShareEnvelope, VaultError> {
+    if plaintext.len()
+        > crate::envelope::MAX_RECORD_PLAINTEXT_BYTES + crate::envelope::PAD_BLOCK_SIZE
+    {
+        return Err(VaultError::Serialization);
+    }
     let (encapsulation, shared_key) = encapsulate_hybrid_shared_key(recipient)?;
     let aad = share_aad(context_aad, &encapsulation);
     let payload = aead_seal_with_subkey(shared_key.expose(), SHARE_SUBKEY_INFO, plaintext, &aad)?;

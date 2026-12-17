@@ -23,9 +23,12 @@ use vault_core::{
     VaultError,
     crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, DerivedAeadEnvelope, KdfParams},
     envelope::{
-        MAX_RECORD_CIPHERTEXT_BYTES, RecordKind, VaultRecord, encrypt_record, generate_chaff_record,
+        MAX_RECORD_CIPHERTEXT_BYTES, MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, RecordKind,
+        VaultRecord, encrypt_record, generate_chaff_record,
     },
-    hardware::{NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot},
+    hardware::{
+        HardwareKeyProvider, HardwareResponse, NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot,
+    },
     keyfile::{derive_keyfile_slices_factor, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::{ISOLATED_PAGE_ALIGN, LockedHybridSeed, LockedKey},
     pqc::{
@@ -109,6 +112,41 @@ fn json_with_unknown_field<T: serde::Serialize>(value: &T) -> String {
         .unwrap()
         .insert("unknown".into(), serde_json::Value::Null);
     serde_json::to_string(&json).unwrap()
+}
+
+struct BackupOnlyProvider<'a> {
+    backup: &'a SimulatedYubiKey,
+}
+
+impl HardwareKeyProvider for BackupOnlyProvider<'_> {
+    fn challenge_response(
+        &self,
+        config: &YubiKeyConfig,
+        challenge: &[u8; 32],
+    ) -> Result<HardwareResponse, VaultError> {
+        if matches!(
+            config,
+            YubiKeyConfig::OtpHmacSha1 {
+                serial: Some(1),
+                ..
+            }
+        ) {
+            return Err(VaultError::HardwareKey("slot 1 key unplugged".into()));
+        }
+        self.backup.challenge_response(config, challenge)
+    }
+}
+
+struct MemoryLockProvider;
+
+impl HardwareKeyProvider for MemoryLockProvider {
+    fn challenge_response(
+        &self,
+        _config: &YubiKeyConfig,
+        _challenge: &[u8; 32],
+    ) -> Result<HardwareResponse, VaultError> {
+        Err(VaultError::MemoryLock("rlimit".into()))
+    }
 }
 
 #[test]
@@ -1070,6 +1108,216 @@ fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
     )
     .unwrap();
     assert_eq!(reopened.unlocked_via_slot_id(), slot_id);
+}
+
+#[test]
+fn test_default_keyfile_fallback_unlocks_3_factor_and_ignores_unrelated_keyfile_on_2_factor_yubikey()
+ {
+    let directory = TempDir::new().unwrap();
+    let yk = SimulatedYubiKey::new([0x71; 20], [0x72; 32], Some(1), vec![0x73; 32]).unwrap();
+    let config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot1,
+        serial: Some(1),
+    };
+    let keyfile = derive_keyfile_slices_factor(&[b"three-factor-default-keyfile"]).unwrap();
+    let three_factor_path = directory.path().join("three-factor.vault");
+    Vault::init_with_enrollment(
+        &three_factor_path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&keyfile),
+            yubikey: Some((&config, &yk)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+
+    let missing_hardware = Vault::open_with_default_keyfile_fallback(
+        &three_factor_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+        Some(&keyfile),
+    );
+    assert!(matches!(missing_hardware, Err(VaultError::HardwareKey(_))));
+    let three_factor = Vault::open_with_default_keyfile_fallback(
+        &three_factor_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&yk),
+            target_slot_id: None,
+        },
+        Some(&keyfile),
+    )
+    .unwrap();
+    assert!(three_factor.unlocked_slot_requires_keyfile());
+
+    let two_factor_path = directory.path().join("two-factor.vault");
+    Vault::init_with_enrollment(
+        &two_factor_path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            yubikey: Some((&config, &yk)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    let unrelated = derive_keyfile_slices_factor(&[b"unrelated-default-keyfile"]).unwrap();
+    let missing_hardware = Vault::open_with_default_keyfile_fallback(
+        &two_factor_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+        Some(&unrelated),
+    );
+    assert!(matches!(missing_hardware, Err(VaultError::HardwareKey(_))));
+    let two_factor = Vault::open_with_default_keyfile_fallback(
+        &two_factor_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&yk),
+            target_slot_id: None,
+        },
+        Some(&unrelated),
+    )
+    .unwrap();
+    assert!(!two_factor.unlocked_slot_requires_keyfile());
+}
+
+#[test]
+fn test_multi_slot_yubikey_prefers_auth_failure_over_earlier_unplugged_slot_error_and_propagates_rng_or_memlock()
+ {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("backup-provider.vault");
+    let first = SimulatedYubiKey::new([0x11; 20], [0x12; 32], Some(1), vec![0x13; 32]).unwrap();
+    let second = SimulatedYubiKey::new([0x21; 20], [0x22; 32], Some(2), vec![0x23; 32]).unwrap();
+    let first_config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot1,
+        serial: Some(1),
+    };
+    let second_config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot2,
+        serial: Some(2),
+    };
+    let mut vault = Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            yubikey: Some((&first_config, &first)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    let first_slot = vault.unlocked_via_slot_id();
+    let second_slot = vault
+        .add_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: None,
+                hardware_provider: Some(&first),
+                target_slot_id: Some(first_slot),
+            },
+            NewSlotEnrollment {
+                label: "backup".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: None,
+                yubikey: Some((&second_config, &second)),
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+    drop(vault);
+
+    let provider = BackupOnlyProvider { backup: &second };
+    let unlocked = Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&provider),
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(unlocked.unlocked_via_slot_id(), second_slot);
+    assert_authentication_failed(Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password("wrong password"),
+            keyfile_factor: None,
+            hardware_provider: Some(&provider),
+            target_slot_id: None,
+        },
+    ));
+
+    let fatal = Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&MemoryLockProvider),
+            target_slot_id: None,
+        },
+    );
+    assert!(matches!(fatal, Err(VaultError::MemoryLock(_))));
+}
+
+#[test]
+fn test_seal_share_payload_rejects_oversized_plaintext_and_revoke_keeps_original_slot_id() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("share-limit.vault");
+    let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
+    let oversized = vec![0u8; MAX_RECORD_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + 1];
+    assert!(matches!(
+        seal_share_payload(vault.public_key(), &oversized, b"ctx"),
+        Err(VaultError::Serialization)
+    ));
+
+    let current_keyfile = derive_keyfile_slices_factor(&[key.as_bytes()]).unwrap();
+    let backup_keyfile = derive_keyfile_slices_factor(&[b"share-limit-backup-keyfile"]).unwrap();
+    let first_slot = vault.unlocked_via_slot_id();
+    vault
+        .add_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&current_keyfile),
+                hardware_provider: None,
+                target_slot_id: Some(first_slot),
+            },
+            NewSlotEnrollment {
+                label: "backup".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&backup_keyfile),
+                yubikey: None,
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+    vault
+        .revoke_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&current_keyfile),
+                hardware_provider: None,
+                target_slot_id: Some(first_slot),
+            },
+            &first_slot,
+        )
+        .unwrap();
+    assert_eq!(vault.unlocked_via_slot_id(), first_slot);
 }
 
 #[test]

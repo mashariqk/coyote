@@ -52,10 +52,13 @@ jobs:
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '.[].sha' > "$commits"
           else
             before="$(jq -r '.before // empty' "$EVENT_PATH")"
+            default_branch="$(jq -r '.repository.default_branch // "main"' "$EVENT_PATH")"
             {
               jq -r '.commits[]?.id // empty' "$EVENT_PATH"
               if [[ -n "$before" && ! "$before" =~ ^0+$ ]] && git cat-file -e "$before^{commit}" 2>/dev/null; then
                 git rev-list "$before..$HEAD_SHA"
+              elif git rev-parse --verify "refs/remotes/origin/$default_branch" >/dev/null 2>&1; then
+                git rev-list "refs/remotes/origin/$default_branch..$HEAD_SHA"
               fi
               printf '%s\n' "$HEAD_SHA"
             } | awk 'NF' | sort -u > "$commits"
@@ -74,9 +77,10 @@ jobs:
           set -euo pipefail
           git ls-files > "$RUNNER_TEMP/tracked-files"
           while IFS= read -r file; do
-            case "$file" in
+            lower="${file,,}"
+            case "$lower" in
               *.example) continue ;;
-              *.vault*|*.kdbx*|*.key|vendor/*|.env|.env.*)
+              *.vault*|*.kdbx*|*.key|*.pem|*.p12|*.pfx|vendor/*|*/vendor/*|.env|.env.*|*/.env|*/.env.*)
                 printf 'Forbidden tracked file: %s\n' "$file" >&2
                 exit 1
                 ;;

@@ -458,7 +458,7 @@ fn init(
     yubikey_fido2: bool,
 ) -> anyhow::Result<()> {
     validate_slot_label(label)?;
-    if cli.vault.exists() {
+    if cli.vault.symlink_metadata().is_ok() {
         bail!("vault path already exists: {}", cli.vault.display());
     }
     if cli.no_key_file && !cli.key_file.is_empty() {
@@ -503,15 +503,15 @@ fn init(
         let keyfile_paths = if cli.no_key_file {
             Vec::new()
         } else if cli.key_file.is_empty() {
-            generated_paths.push(default_keyfile.clone());
             generate_keyfile(&default_keyfile)?;
+            generated_paths.push(default_keyfile.clone());
             vec![default_keyfile]
         } else {
             let mut paths = Vec::new();
             for path in &cli.key_file {
                 if path.symlink_metadata().is_err() {
-                    generated_paths.push(path.clone());
                     generate_keyfile(path)?;
+                    generated_paths.push(path.clone());
                 }
                 warn_if_insecure(path)?;
                 paths.push(path.clone());
@@ -559,44 +559,59 @@ fn init(
 
 fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
     let master_password = read_password("Master Password: ")?;
-    let mut paths = cli.key_file.clone();
-    if cli.key_file.is_empty()
-        && !cli.no_key_file
-        && !cli.yubikey
-        && cli.yubikey_serial.is_none()
-        && Path::new(DEFAULT_KEYFILE).exists()
-    {
-        paths.push(PathBuf::from(DEFAULT_KEYFILE));
-    }
-    let path_refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    for path in &path_refs {
-        warn_if_insecure(path)?;
-    }
-    let keyfile_factor = if path_refs.is_empty() {
+    let explicit_keyfile = if cli.key_file.is_empty() {
         None
     } else {
+        let path_refs: Vec<&Path> = cli.key_file.iter().map(PathBuf::as_path).collect();
+        for path in &path_refs {
+            warn_if_insecure(path)?;
+        }
         Some(derive_keyfiles_factor(&path_refs)?)
+    };
+    let default_path = Path::new(DEFAULT_KEYFILE);
+    let auto_keyfile = if cli.key_file.is_empty()
+        && !cli.no_key_file
+        && default_path.symlink_metadata().is_ok()
+        && fs::metadata(default_path).is_ok_and(|metadata| {
+            metadata.is_file() && (1..=MAX_KEYFILE_BYTES).contains(&metadata.len())
+        }) {
+        derive_keyfiles_factor(&[default_path]).ok()
+    } else {
+        None
     };
     let hardware_provider = if cli.yubikey || cli.yubikey_serial.is_some() {
         Some(CliHardwareProvider::new(cli.yubikey_serial))
     } else {
         None
     };
-    let vault = Vault::open_with_factors(
+    let vault = Vault::open_with_default_keyfile_fallback(
         &cli.vault,
         UnlockFactors {
             master_password: &master_password,
-            keyfile_factor: keyfile_factor.as_ref(),
+            keyfile_factor: explicit_keyfile.as_ref(),
             hardware_provider: hardware_provider
                 .as_ref()
                 .map(|provider| provider as &dyn HardwareKeyProvider),
             target_slot_id: cli.target_slot_id,
         },
+        if explicit_keyfile.is_some() {
+            None
+        } else {
+            auto_keyfile.as_ref()
+        },
     )?;
+    if vault.unlocked_slot_requires_keyfile() && cli.key_file.is_empty() {
+        warn_if_insecure(default_path)?;
+    }
+    let session_keyfile = if vault.unlocked_slot_requires_keyfile() {
+        explicit_keyfile.or(auto_keyfile)
+    } else {
+        None
+    };
     Ok(Session {
         vault,
         master_password,
-        keyfile_factor,
+        keyfile_factor: session_keyfile,
         hardware_provider,
     })
 }
@@ -653,6 +668,7 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
             .map(|provider| provider as &dyn HardwareKeyProvider),
         target_slot_id: Some(active),
     };
+    let mut created_generated_keyfile = false;
     let result = session
         .vault
         .add_slot_with::<anyhow::Error, _>(current_factors, || {
@@ -669,6 +685,7 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
             }
             if let Some(path) = options.generate_key_file {
                 generate_keyfile(path)?;
+                created_generated_keyfile = true;
             }
             let keyfile_factor = if options.reuse_current_keyfiles {
                 let current = session
@@ -704,6 +721,7 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
             })
         });
     if result.is_err()
+        && created_generated_keyfile
         && let Some(path) = options.generate_key_file
     {
         let _ = fs::remove_file(path);
