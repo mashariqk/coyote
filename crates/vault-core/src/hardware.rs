@@ -81,6 +81,48 @@ impl YubiKeyConfig {
         }
         output
     }
+
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        let tag = bytes.first().ok_or(VaultError::AuthenticationFailed)?;
+        let config = match *tag {
+            1 => {
+                let slot = match bytes.get(1).ok_or(VaultError::AuthenticationFailed)? {
+                    1 => YubiKeyOtpSlot::Slot1,
+                    2 => YubiKeyOtpSlot::Slot2,
+                    _ => return Err(VaultError::AuthenticationFailed),
+                };
+                match bytes.get(2).ok_or(VaultError::AuthenticationFailed)? {
+                    0 if bytes.len() == 3 => Self::OtpHmacSha1 { slot, serial: None },
+                    1 if bytes.len() == 7 => Self::OtpHmacSha1 {
+                        slot,
+                        serial: Some(u32::from_le_bytes(crate::crypto::bytes_to_array(
+                            bytes.get(3..7).ok_or(VaultError::AuthenticationFailed)?,
+                        )?)),
+                    },
+                    _ => return Err(VaultError::AuthenticationFailed),
+                }
+            }
+            2 => {
+                let mut offset = 1usize;
+                let rp_bytes = take_length_prefixed(bytes, &mut offset)?;
+                let credential_id = take_length_prefixed(bytes, &mut offset)?.to_vec();
+                if offset != bytes.len() {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                Self::Fido2HmacSecret {
+                    rp_id: std::str::from_utf8(rp_bytes)
+                        .map_err(|_| VaultError::AuthenticationFailed)?
+                        .to_owned(),
+                    credential_id,
+                }
+            }
+            _ => return Err(VaultError::AuthenticationFailed),
+        };
+        config
+            .validate()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        Ok(config)
+    }
 }
 
 pub enum HardwareResponse {
@@ -136,4 +178,25 @@ pub fn derive_hardware_factor(
 fn push_length_prefixed(output: &mut Vec<u8>, bytes: &[u8]) {
     output.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     output.extend_from_slice(bytes);
+}
+
+fn take_length_prefixed<'a>(bytes: &'a [u8], offset: &mut usize) -> Result<&'a [u8], VaultError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let length = u32::from_le_bytes(crate::crypto::bytes_to_array(
+        bytes
+            .get(*offset..end)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?);
+    *offset = end;
+    let length = usize::try_from(length).map_err(|_| VaultError::AuthenticationFailed)?;
+    let end = offset
+        .checked_add(length)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let value = bytes
+        .get(*offset..end)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    *offset = end;
+    Ok(value)
 }

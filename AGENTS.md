@@ -89,7 +89,9 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
    - Never store plaintext titles, usernames, URLs, notes, or item timestamps in SQLite columns.
    - Pad serialized records using 512-byte ISO/IEC 7816-4 block padding (`0x80` followed by `0x00`s) before encryption.
    - List operations (`ItemSummary`) must stream and scrub each entry's `password` and `notes` per row—never hold all decrypted passwords in unlocked heap memory simultaneously.
-   - Preserve encrypted chaff invariants: 64-row bucket quantization, at least 16 decoy rows, random multi-block records, full-table AEAD verification, and symmetric structural deltas for add/update/delete. Never add metadata columns or reveal chaff UUIDs through the public API.
+   - Preserve encrypted chaff invariants: 64-row bucket quantization, at least 16 decoy rows, random one-/two-/six-block records, full-table AEAD verification, and symmetric structural deltas for add/update/delete. Never add metadata columns or reveal chaff UUIDs through the public API.
+   - `vault_header` contains only encrypted identity and manifest envelopes. Derive the hybrid public key from the authenticated seed after unlock; never store public keys in SQLite. `vault_key_slots` uses binary KDF/YubiKey configuration, while labels and timestamps live only inside the 512-byte-padded encrypted `SlotsManifest`. `vault_items` stores revisions only inside encrypted records.
+   - Phase 2 personal sync uses field-level HLC/CRDT records and encrypted tombstones without modifying unlock slots. Shared folders use page-locked FEKs, epoch rotation, hybrid PQC grants, grant-hash-bound AEAD, and strict folder-scope collision checks. All bundle plaintexts use minimal 4096-byte padding and bounded Base64 JSON envelopes.
 
 6. **SQLite & Filesystem Hardening:**
    - Pre-create new vault and generated keyfiles atomically (`create_new(true)`) with `0600` permissions on Unix, and clean up partial files if initialization fails.

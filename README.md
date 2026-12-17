@@ -35,11 +35,13 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 | **Key Derivation** | `Argon2id` (`256 MiB` RAM, `t=3`, `p=4`, RFC 9106 secret slot) → `HKDF-SHA384` | Memory-hard defense against GPU/ASIC cracking rigs paired with CNSA 2.0 hash strength. |
 | **Per-Write Subkey AEAD** | `AES-256-GCM` keyed via fresh 256-bit salt + `HKDF-SHA384` on every write | No AES key ever encrypts twice—eliminating 96-bit GCM nonce-collision risks across offline edits. |
 | **Post-Quantum Identity** | Hybrid `X25519` + `ML-KEM-1024` (FIPS 203 via formally verified `libcrux-ml-kem`) | Secures shared credentials against both classical cryptanalysis and quantum Shor's algorithm attacks. |
-| **Opaque Disk Footprint** | Full-record encryption + `512-byte` ISO/IEC 7816-4 block padding | Conceals titles, URLs, usernames, timestamps, and entry sizes so a 4-digit PIN and an SSH key look identical on disk. |
-| **Context-Bound AAD** | AEAD Associated Data binding UUIDs, revision counters, KDF params, and public keys | Detects cross-row ciphertext swaps, revision rollbacks, KDF downgrades, and public-key substitution immediately. |
+| **Opaque Disk Footprint** | Full-record encryption + `512-byte` ISO/IEC 7816-4 block padding | Conceals titles, URLs, usernames, timestamps, item revisions, and entry sizes so a 4-digit PIN and an SSH key look identical on disk. |
+| **Context-Bound AAD** | AEAD Associated Data binding UUIDs, binary KDF params, and encrypted-identity commitments | Detects cross-row ciphertext swaps, KDF downgrades, and identity-envelope substitution immediately. |
 | **Multi-Factor Unlock Slots** | Master Password plus arbitrary binary keyfiles, ordered multi-keyfile factors, or YubiKey OTP/FIDO2 challenge-response | Supports independent backup hardware keys and emergency recovery files without sharing one unlock secret. |
-| **Slot-Registry Integrity** | Every slot column is hashed in canonical order and the manifest is encrypted under the vault DEK | Detects rogue slot injection, deleted backup slots, and tampering with inactive slots before accepting an unlock. |
-| **Quantized Chaff Rows** | 64-row encrypted buckets with random multi-block decoys and symmetric write churn | Hides real credential counts and makes add, update, and delete produce identical structural row deltas. |
+| **Slot-Registry Integrity** | Canonical binary slot hashing plus a 512-byte-padded `SlotsManifest` encrypted under the vault DEK | Keeps slot labels, timestamps, KDF parameters, and hardware configuration off the pre-auth disk; detects slot injection, deletion, and tampering. |
+| **Quantized Chaff Rows** | 64-row encrypted buckets with one-, two-, and six-block decoys and symmetric write churn | Hides real credential counts and shared-folder row sizes while making add, update, and delete structurally identical. |
+| **Conflict-Free Sync** | Hybrid Logical Clocks + field-level CRDTs + encrypted tombstones | Converges concurrent edits without changing either device's unlock slots. |
+| **Anonymous PQC Folders** | Per-folder FEKs, epoch rotation, and hybrid X25519 + ML-KEM-1024 grants | Shares folders without exposing folder names, member fingerprints, or recipient identity on outer envelopes. |
 
 ### Memory & Process Hardening
 
@@ -163,6 +165,18 @@ cargo build --release --features fido2-hid
 ./target/release/coyote init --no-key-file --yubikey-fido2
 ./target/release/coyote --yubikey list
 
+# Merge offline edits without changing either device's unlock slots
+./target/release/coyote sync export --out device-a.sync.json
+./target/release/coyote sync merge device-a.sync.json
+./target/release/coyote sync compact --older-than-days 30
+
+# Create a shared folder, invite a hybrid-PQC recipient, and synchronize encrypted items
+./target/release/coyote folder create --name "Engineering"
+./target/release/coyote folder invite <FOLDER_UUID> --pubkey bob.pub.json --label "Bob" --out bob.invite.json
+./target/release/coyote folder accept bob.invite.json
+./target/release/coyote folder sync-out <FOLDER_UUID> --out engineering.folder.json
+./target/release/coyote folder sync-in engineering.folder.json
+
 # Import KeePassXC entries without exposing KDBX credentials as arguments
 ./target/release/coyote import-kdbx Passwords.kdbx
 ./target/release/coyote import-kdbx Passwords.kdbx --kdbx-key-file kdbx-keyfile.bin
@@ -177,7 +191,7 @@ YubiKey OTP challenge-response uses `ykman` from `yubikey-manager` across Linux,
 ## Roadmap
 
 - [x] **Phase 1: Core Engine & Headless CLI (FORMAT_VERSION 1)** — Dual-secret `Argon2id`, single-use `HKDF-SHA384` + `AES-256-GCM` subkeys, hybrid `X25519` + `ML-KEM-1024` vault identity, arbitrary/multi-keyfile and YubiKey factors, 16 authenticated unlock slots with recovery management, quantized encrypted chaff with symmetric write churn, KeePassXC KDBX migration, 512-byte padded zero-metadata SQLite storage, and adversarial tamper suite.
-- [ ] **Phase 2: Conflict-Free Sync & Post-Quantum Sharing** — Encrypted item-level CRDTs / Hybrid Logical Clocks so offline edits across devices merge cleanly without corrupting vaults, plus shared folders wrapped under the v1 hybrid KEM identity while preserving independently enrolled backup slots.
+- [x] **Phase 2: Conflict-Free Sync & Post-Quantum Sharing** — Encrypted item-level CRDTs / Hybrid Logical Clocks so offline edits across devices merge cleanly without corrupting vaults, plus shared folders wrapped under the v1 hybrid KEM identity while preserving independently enrolled backup slots.
 - [ ] **Phase 3: System Daemon, Biometrics & Native UI** — Background daemon with FIDO2 hardware key support, OS biometric unlock (Touch ID, Windows Hello, Linux Secret Service), and a lean Tauri desktop app.
 - [ ] **Phase 4: Clickjacking-Proof Browser Bridge & Passkeys** — Native Messaging extension engineered against invisible DOM autofill attacks, paired with full WebAuthn / Passkey and TOTP support.
 

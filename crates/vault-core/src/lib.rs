@@ -24,6 +24,8 @@ pub mod hardware;
 pub mod keyfile;
 pub mod memory;
 pub mod pqc;
+pub mod sharing;
 pub mod storage;
+pub mod sync;
 
 pub use error::VaultError;

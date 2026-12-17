@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     VaultError,
@@ -50,9 +50,32 @@ impl HybridPublicKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HybridEncapsulation {
+    #[serde(with = "ephemeral_x25519_base64")]
     pub ephemeral_x25519_pk: [u8; X25519_PK_LEN],
     #[serde(with = "mlkem_ciphertext_base64")]
     pub mlkem1024_ciphertext: Box<[u8; MLKEM1024_CT_LEN]>,
+}
+
+mod ephemeral_x25519_base64 {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        let decoded = super::decode_base64_flexible(&encoded)
+            .map_err(|_| serde::de::Error::custom("invalid Base64 public key"))?;
+        <[u8; 32]>::try_from(decoded.as_slice()).map_err(serde::de::Error::custom)
+    }
 }
 
 mod mlkem_ciphertext_base64 {
@@ -88,7 +111,7 @@ pub struct SealedShareEnvelope {
     pub payload: DerivedAeadEnvelope,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipientKeyBundle {
     pub version: u32,

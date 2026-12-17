@@ -12,7 +12,9 @@ Include reproduction steps, affected version and build edition, operating system
 
 ## Scope and Build-Edition Security Boundaries
 
-`vault-core` forbids unsafe Rust and uses 64 KiB page-isolated RAM pinning, deterministic zeroization, single-use HKDF-SHA384 + AES-256-GCM subkeys, hybrid X25519 + ML-KEM-1024 identities, and 64-row quantized encrypted chaff. Its SQLite schema and adversarial tests enforce these boundaries.
+`vault-core` forbids unsafe Rust and uses 64 KiB page-isolated RAM pinning, deterministic zeroization, single-use HKDF-SHA384 + AES-256-GCM subkeys, hybrid X25519 + ML-KEM-1024 identities, and 64-row quantized encrypted chaff. SQLite stores no public keys, slot labels, JSON KDF/hardware configuration, or plaintext item revisions: public keys are derived after authentication, slot metadata uses an encrypted 512-byte-padded manifest, and revisions are encrypted with their records. One-, two-, and six-block chaff covers shared-folder traffic.
+
+Phase 2 personal sync uses field-level Hybrid Logical Clocks and CRDT tombstones without changing unlock slots. Shared folders use anonymous hybrid-PQC grants, page-locked folder encryption keys, epoch rotation, grant-hash-bound encryption, and folder-scope isolation. Its SQLite schema and adversarial tests enforce these boundaries.
 
 Optional `vault-cli` build tiers have different parser and hardware dependencies:
 

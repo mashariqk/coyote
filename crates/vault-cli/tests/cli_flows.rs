@@ -208,6 +208,49 @@ fn export_pubkey_rejects_dangling_symlink_before_prompting() {
 }
 
 #[test]
+fn sync_and_folder_paths_fail_before_password_prompts() {
+    let directory = TempDir::new().unwrap();
+    let missing_output = directory.path().join("missing/sync.json");
+    let sync_export = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["sync", "export", "--out"])
+        .arg(&missing_output)
+        .output()
+        .unwrap();
+    assert!(!sync_export.status.success());
+    assert!(String::from_utf8_lossy(&sync_export.stderr).contains("parent directory"));
+    assert!(!String::from_utf8_lossy(&sync_export.stderr).contains("Master Password"));
+
+    let sync_merge = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["sync", "merge", "missing.json"])
+        .output()
+        .unwrap();
+    assert!(!sync_merge.status.success());
+    assert!(String::from_utf8_lossy(&sync_merge.stderr).contains("cannot access input file"));
+    assert!(!String::from_utf8_lossy(&sync_merge.stderr).contains("Master Password"));
+
+    let folder_invite = Command::new(binary())
+        .current_dir(directory.path())
+        .args([
+            "folder",
+            "invite",
+            "00000000-0000-0000-0000-000000000000",
+            "--pubkey",
+            "missing.json",
+            "--label",
+            "Bob",
+            "--out",
+            "invite.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!folder_invite.status.success());
+    assert!(String::from_utf8_lossy(&folder_invite.stderr).contains("cannot access input file"));
+    assert!(!String::from_utf8_lossy(&folder_invite.stderr).contains("Master Password"));
+}
+
+#[test]
 fn slot_add_rejects_missing_explicit_new_factor_before_unlock() {
     let directory = TempDir::new().unwrap();
     let output = Command::new(binary())

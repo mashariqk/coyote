@@ -20,6 +20,8 @@ pub enum VaultError {
     Serialization,
     #[error("vault entry not found: {0}")]
     ItemNotFound(Uuid),
+    #[error("shared folder not found: {0}")]
+    FolderNotFound(Uuid),
     #[error("storage engine error: {0}")]
     Storage(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]

@@ -8,7 +8,7 @@ mod yubikey;
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -27,12 +27,15 @@ use vault_core::{
     },
     memory::LockedKey,
     pqc::RecipientKeyBundle,
+    sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
         KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
         validate_slot_label,
     },
+    sync::EncryptedSyncBundle,
 };
-use yubikey::{CliHardwareProvider, detect_single_yubikey_serial};
+use yubikey::CliHardwareProvider;
+use zeroize::Zeroizing;
 
 const NOTICE_TEXT: &str = include_str!("../NOTICE");
 const DEFAULT_KEYFILE: &str = "coyote.key";
@@ -93,6 +96,14 @@ enum Command {
         #[command(subcommand)]
         command: SlotCommand,
     },
+    Sync {
+        #[command(subcommand)]
+        command: SyncCommand,
+    },
+    Folder {
+        #[command(subcommand)]
+        command: FolderCommand,
+    },
     Add {
         #[arg(long)]
         title: String,
@@ -102,6 +113,8 @@ enum Command {
         url: Option<String>,
         #[arg(long)]
         notes: Option<String>,
+        #[arg(long)]
+        folder: Option<Uuid>,
     },
     Update {
         id: Uuid,
@@ -113,8 +126,15 @@ enum Command {
         url: Option<String>,
         #[arg(long)]
         notes: Option<String>,
+        #[arg(long, conflicts_with = "clear_folder")]
+        folder: Option<Uuid>,
+        #[arg(long)]
+        clear_folder: bool,
     },
-    List,
+    List {
+        #[arg(long)]
+        folder: Option<Uuid>,
+    },
     Get {
         id: Uuid,
         #[arg(long)]
@@ -162,6 +182,57 @@ enum SlotCommand {
         slot_id: Uuid,
         #[arg(long)]
         allow_active: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SyncCommand {
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Merge {
+        path: PathBuf,
+    },
+    Compact {
+        #[arg(long, default_value_t = 30)]
+        older_than_days: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FolderCommand {
+    Create {
+        #[arg(long)]
+        name: String,
+    },
+    List,
+    Invite {
+        folder_id: Uuid,
+        #[arg(long)]
+        pubkey: PathBuf,
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Accept {
+        path: PathBuf,
+    },
+    RevokeMember {
+        folder_id: Uuid,
+        #[arg(long)]
+        fingerprint: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    SyncOut {
+        folder_id: Uuid,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    SyncIn {
+        path: PathBuf,
     },
 }
 
@@ -258,6 +329,8 @@ fn main() -> anyhow::Result<()> {
                 Ok(())
             }
         }
+        Command::Sync { command } => sync_command(&cli, command),
+        Command::Folder { command } => folder_command(&cli, command),
         Command::Init {
             label,
             generate_key_file,
@@ -275,16 +348,18 @@ fn main() -> anyhow::Result<()> {
             username,
             url,
             notes,
+            folder,
         } => {
             let mut session = unlock_session(&cli)?;
             let password = read_password("Entry Password: ")?;
-            let record = make_record(
+            let mut record = make_record(
                 title.clone(),
                 username.clone(),
                 password,
                 url.clone(),
                 notes.clone(),
             )?;
+            record.folder_id = *folder;
             let id = session.vault.add_item(&record)?;
             println!("{id}");
             Ok(())
@@ -295,23 +370,36 @@ fn main() -> anyhow::Result<()> {
             username,
             url,
             notes,
+            folder,
+            clear_folder,
         } => {
             let mut session = unlock_session(&cli)?;
             let password = read_password("Entry Password: ")?;
-            let record = make_record(
+            let existing_folder = session.vault.get_item(id)?.folder_id;
+            let mut record = make_record(
                 title.clone(),
                 username.clone(),
                 password,
                 url.clone(),
                 notes.clone(),
             )?;
+            record.folder_id = if *clear_folder {
+                None
+            } else {
+                folder.or(existing_folder)
+            };
             let revision = session.vault.update_item(id, &record)?;
             println!("Updated {id} to revision {revision}");
             Ok(())
         }
-        Command::List => {
+        Command::List { folder } => {
             let session = unlock_session(&cli)?;
-            for summary in session.vault.list_summaries()? {
+            for summary in session
+                .vault
+                .list_summaries()?
+                .into_iter()
+                .filter(|summary| folder.is_none_or(|folder| summary.folder_id == Some(folder)))
+            {
                 println!(
                     "{} | rev {} | {} ({})",
                     summary.id,
@@ -350,6 +438,9 @@ fn main() -> anyhow::Result<()> {
                 "Notes: {}",
                 sanitize_terminal_multiline(record.notes.as_deref().unwrap_or(""))
             );
+            if let Some(folder_id) = record.folder_id {
+                println!("Folder: {folder_id}");
+            }
             println!("Updated at: {}", record.updated_at_unix);
             Ok(())
         }
@@ -458,6 +549,124 @@ fn main() -> anyhow::Result<()> {
             };
             session.vault.revoke_slot(factors, slot_id)?;
             println!("Revoked unlock slot {slot_id}");
+            Ok(())
+        }
+    }
+}
+
+fn sync_command(cli: &Cli, command: &SyncCommand) -> anyhow::Result<()> {
+    match command {
+        SyncCommand::Export { out } => {
+            validate_json_output(cli, out)?;
+            let session = unlock_session(cli)?;
+            let bundle = session.vault.export_sync_bundle()?;
+            write_json_output(out, &serde_json::to_string_pretty(&bundle)?)?;
+            println!("Exported encrypted sync bundle: {}", out.display());
+            Ok(())
+        }
+        SyncCommand::Merge { path } => {
+            let bytes = read_json_input(path)?;
+            let bundle: EncryptedSyncBundle = serde_json::from_slice(&bytes)?;
+            let mut session = unlock_session(cli)?;
+            let report = session.vault.merge_sync_bundle(&bundle)?;
+            println!(
+                "Merged sync bundle: {} inserted, {} updated, {} unchanged",
+                report.inserted, report.merged, report.unchanged
+            );
+            Ok(())
+        }
+        SyncCommand::Compact { older_than_days } => {
+            let max_age_ms = older_than_days
+                .checked_mul(86_400_000)
+                .context("tombstone age exceeds supported range")?;
+            let mut session = unlock_session(cli)?;
+            let compacted = session.vault.compact_tombstones(max_age_ms)?;
+            println!("Compacted {compacted} tombstone(s)");
+            Ok(())
+        }
+    }
+}
+
+fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
+    match command {
+        FolderCommand::Create { name } => {
+            let mut session = unlock_session(cli)?;
+            let folder_id = session.vault.create_shared_folder(name)?;
+            println!("{folder_id}");
+            Ok(())
+        }
+        FolderCommand::List => {
+            let session = unlock_session(cli)?;
+            for folder in session.vault.list_shared_folders()? {
+                println!(
+                    "{} | {} | epoch {} | {} member(s){}",
+                    folder.folder_id,
+                    sanitize_terminal_line(&folder.name),
+                    folder.key_epoch,
+                    folder.member_count,
+                    if folder.is_owner { " | OWNER" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        FolderCommand::Invite {
+            folder_id,
+            pubkey,
+            label,
+            out,
+        } => {
+            validate_slot_label(label)?;
+            let bytes = read_json_input(pubkey)?;
+            let recipient: RecipientKeyBundle = serde_json::from_slice(&bytes)?;
+            validate_json_output(cli, out)?;
+            let mut session = unlock_session(cli)?;
+            let invite = session
+                .vault
+                .invite_folder_member(folder_id, label, &recipient)?;
+            write_json_output(out, &serde_json::to_string_pretty(&invite)?)?;
+            println!("Wrote encrypted folder invite: {}", out.display());
+            Ok(())
+        }
+        FolderCommand::Accept { path } => {
+            let bytes = read_json_input(path)?;
+            let invite: FolderInviteEnvelope = serde_json::from_slice(&bytes)?;
+            let mut session = unlock_session(cli)?;
+            let folder_id = session.vault.accept_folder_invite(&invite)?;
+            println!("Accepted folder invite: {folder_id}");
+            Ok(())
+        }
+        FolderCommand::RevokeMember {
+            folder_id,
+            fingerprint,
+            out,
+        } => {
+            validate_json_output(cli, out)?;
+            let mut session = unlock_session(cli)?;
+            let bundle = session.vault.revoke_folder_member(folder_id, fingerprint)?;
+            write_json_output(out, &serde_json::to_string_pretty(&bundle)?)?;
+            println!(
+                "Rotated folder key and wrote sync bundle: {}",
+                out.display()
+            );
+            Ok(())
+        }
+        FolderCommand::SyncOut { folder_id, out } => {
+            validate_json_output(cli, out)?;
+            let session = unlock_session(cli)?;
+            let bundle = session.vault.export_shared_folder_bundle(folder_id)?;
+            write_json_output(out, &serde_json::to_string_pretty(&bundle)?)?;
+            println!("Exported shared folder bundle: {}", out.display());
+            Ok(())
+        }
+        FolderCommand::SyncIn { path } => {
+            let bytes = read_json_input(path)?;
+            let bundle: SharedFolderSyncBundle = serde_json::from_slice(&bytes)?;
+            let mut session = unlock_session(cli)?;
+            let report = session.vault.merge_shared_folder_bundle(&bundle)?;
+            println!(
+                "Merged shared folder: {} inserted, {} updated, {} unchanged",
+                report.inserted, report.merged, report.unchanged
+            );
             Ok(())
         }
     }
@@ -813,9 +1022,7 @@ fn hardware_config(
         };
         return Ok(Some(YubiKeyConfig::OtpHmacSha1 {
             slot,
-            serial: provider
-                .serial_override
-                .or_else(detect_single_yubikey_serial),
+            serial: provider.serial_override,
         }));
     }
     if yubikey_fido2 {
@@ -916,6 +1123,59 @@ fn generate_keyfile(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
+    validate_parent_dir(path)?;
+    if path.symlink_metadata().is_ok() {
+        bail!("refusing to overwrite existing file: {}", path.display());
+    }
+    if path == cli.vault
+        || path == Path::new(DEFAULT_KEYFILE)
+        || cli.key_file.iter().any(|key| key == path)
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("vault")
+                    || ext.eq_ignore_ascii_case("key")
+                    || ext.eq_ignore_ascii_case("kdbx")
+            })
+    {
+        bail!("output path overlaps vault or keyfile material");
+    }
+    Ok(())
+}
+
+fn read_json_input(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("cannot access input file {}", path.display()))?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 64 * 1024 * 1024 {
+        bail!("input must be a non-empty regular file no larger than 64 MiB");
+    }
+    let capacity = usize::try_from(metadata.len()).context("input exceeds address space")?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+    fs::File::open(path)?
+        .take(64 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_json_output(path: &Path, json: &str) -> anyhow::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    file.write_all(json.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn validate_parent_dir(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -969,6 +1229,7 @@ fn make_record(
         .context("system clock is before the Unix epoch")?;
     Ok(VaultRecord {
         kind: RecordKind::Real,
+        revision: 1,
         title,
         username,
         password: password.expose_secret().to_owned(),
@@ -976,6 +1237,10 @@ fn make_record(
         notes,
         updated_at_unix: i64::try_from(updated_at_unix.as_secs())
             .context("system timestamp exceeds supported range")?,
+        folder_id: None,
+        hlc: vault_core::sync::HlcTimestamp::default(),
+        clocks: None,
+        shared_folder: None,
     })
 }
 

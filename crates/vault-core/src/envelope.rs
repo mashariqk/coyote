@@ -10,6 +10,8 @@ use crate::{
     VaultError,
     crypto::{DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey},
     memory::LockedKey,
+    sharing::SharedFolderMeta,
+    sync::{FieldClocks, HlcTimestamp},
 };
 
 pub const PAD_BLOCK_SIZE: usize = 512;
@@ -22,39 +24,99 @@ pub enum RecordKind {
     #[default]
     Real,
     Chaff,
+    Tombstone,
+    SharedFolder,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+fn default_revision() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct VaultRecord {
     pub kind: RecordKind,
+    #[serde(default = "default_revision")]
+    pub revision: u64,
     pub title: String,
     pub username: String,
     pub password: String,
     pub url: Option<String>,
     pub notes: Option<String>,
     pub updated_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub folder_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub hlc: HlcTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clocks: Option<FieldClocks>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_folder: Option<SharedFolderMeta>,
+}
+
+impl VaultRecord {
+    pub fn max_hlc(&self) -> HlcTimestamp {
+        self.clocks.as_ref().map_or(self.hlc, |clocks| {
+            self.hlc
+                .max(clocks.title)
+                .max(clocks.username)
+                .max(clocks.password)
+                .max(clocks.url)
+                .max(clocks.notes)
+                .max(clocks.folder)
+        })
+    }
+
+    pub fn scrubbed_tombstone(&self, hlc: HlcTimestamp) -> Self {
+        Self {
+            kind: RecordKind::Tombstone,
+            revision: self.revision,
+            title: String::new(),
+            username: String::new(),
+            password: String::new(),
+            url: None,
+            notes: None,
+            updated_at_unix: self.updated_at_unix,
+            folder_id: self.folder_id,
+            hlc,
+            clocks: None,
+            shared_folder: None,
+        }
+    }
 }
 
 pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
     let mut random = Zeroizing::new([0u8; 79]);
     getrandom::fill(random.as_mut_slice()).map_err(|_| VaultError::Rng)?;
-    let long_notes = random.first().is_some_and(|byte| *byte < 32);
-    let notes = if long_notes {
-        let mut noise = Zeroizing::new([0u8; 336]);
-        getrandom::fill(noise.as_mut_slice()).map_err(|_| VaultError::Rng)?;
-        Some(STANDARD_NO_PAD.encode(noise.as_slice()))
+    let tier = random.first().copied().ok_or(VaultError::Rng)?;
+    let noise_len = if tier < 32 {
+        Some(336)
+    } else if tier < 48 {
+        Some(1_800)
     } else {
         None
     };
+    let notes = noise_len
+        .map(|length| {
+            let mut noise = Zeroizing::new(vec![0u8; length]);
+            getrandom::fill(noise.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+            Ok::<String, VaultError>(STANDARD_NO_PAD.encode(noise.as_slice()))
+        })
+        .transpose()?;
     Ok(VaultRecord {
         kind: RecordKind::Chaff,
+        revision: 1,
         title: STANDARD_NO_PAD.encode(random.get(1..25).ok_or(VaultError::Rng)?),
         username: STANDARD_NO_PAD.encode(random.get(25..43).ok_or(VaultError::Rng)?),
         password: STANDARD_NO_PAD.encode(random.get(43..79).ok_or(VaultError::Rng)?),
         url: None,
         notes,
         updated_at_unix: 0,
+        folder_id: None,
+        hlc: HlcTimestamp::default(),
+        clocks: None,
+        shared_folder: None,
     })
 }
 
@@ -97,35 +159,31 @@ pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], VaultError> {
         .ok_or(VaultError::AuthenticationFailed)
 }
 
-fn item_domain_info(id: &Uuid, revision: u64) -> Vec<u8> {
-    format!("coyote:v1:cnsa2:item-subkey:{id}:rev:{revision}").into_bytes()
+fn item_domain_info(id: &Uuid) -> Vec<u8> {
+    format!("coyote:v1:cnsa2:item-subkey:{id}").into_bytes()
 }
 
-fn item_aad(id: &Uuid, revision: u64) -> Vec<u8> {
-    format!("coyote:v1:cnsa2:item-aad:{id}:rev:{revision}").into_bytes()
+fn item_aad(id: &Uuid) -> Vec<u8> {
+    format!("coyote:v1:cnsa2:item-aad:{id}").into_bytes()
 }
 
 pub fn encrypt_record(
     dek: &LockedKey,
     id: &Uuid,
-    revision: u64,
     record: &VaultRecord,
 ) -> Result<DerivedAeadEnvelope, VaultError> {
+    if record.revision == 0 {
+        return Err(VaultError::Serialization);
+    }
     let serialized =
         Zeroizing::new(serde_json::to_vec(record).map_err(|_| VaultError::Serialization)?);
     let padded = pad_payload(&serialized)?;
-    aead_seal_with_subkey(
-        dek.expose(),
-        &item_domain_info(id, revision),
-        &padded,
-        &item_aad(id, revision),
-    )
+    aead_seal_with_subkey(dek.expose(), &item_domain_info(id), &padded, &item_aad(id))
 }
 
 pub fn decrypt_record(
     dek: &LockedKey,
     id: &Uuid,
-    revision: u64,
     envelope: &DerivedAeadEnvelope,
 ) -> Result<VaultRecord, VaultError> {
     let valid_len = envelope.ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES
@@ -137,12 +195,13 @@ pub fn decrypt_record(
     if !valid_len {
         return Err(VaultError::AuthenticationFailed);
     }
-    let padded = aead_open_with_subkey(
-        dek.expose(),
-        &item_domain_info(id, revision),
-        envelope,
-        &item_aad(id, revision),
-    )?;
+    let padded =
+        aead_open_with_subkey(dek.expose(), &item_domain_info(id), envelope, &item_aad(id))?;
     let plaintext = unpad_payload(&padded)?;
-    serde_json::from_slice(plaintext).map_err(|_| VaultError::Serialization)
+    let record: VaultRecord =
+        serde_json::from_slice(plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
+    if record.revision == 0 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(record)
 }

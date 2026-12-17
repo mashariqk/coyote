@@ -63,6 +63,12 @@ impl CliHardwareProvider {
         }
         let effective_serial = configured_serial.or(self.serial_override);
         if let Some(serials) = self.connected_otp_serials() {
+            if effective_serial.is_none() && serials.len() > 1 {
+                return Err(VaultError::HardwareKey(
+                    "multiple YubiKeys detected; unplug extra keys or pass --yubikey-serial <SERIAL>"
+                        .into(),
+                ));
+            }
             if serials.is_empty() {
                 return Err(VaultError::HardwareKey(
                     "no YubiKey detected by ykman".into(),
@@ -270,25 +276,6 @@ impl HardwareKeyProvider for CliHardwareProvider {
             }
         }
     }
-}
-
-pub fn detect_single_yubikey_serial() -> Option<u32> {
-    let output = Command::new("ykman")
-        .args(["list", "--serials"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let mut serials = text
-        .lines()
-        .filter_map(|line| line.trim_ascii().parse().ok());
-    let first = serials.next()?;
-    if serials.next().is_some() {
-        return None;
-    }
-    Some(first)
 }
 
 #[cfg(feature = "fido2-hid")]

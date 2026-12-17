@@ -354,6 +354,7 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
 
     VaultRecord {
         kind: RecordKind::Real,
+        revision: 1,
         title,
         username: entry.get_username().unwrap_or("").to_owned(),
         password: entry.get_password().unwrap_or("").to_owned(),
@@ -364,6 +365,10 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
             Some(std::mem::take(&mut *notes))
         },
         updated_at_unix,
+        folder_id: None,
+        hlc: vault_core::sync::HlcTimestamp::default(),
+        clocks: None,
+        shared_folder: None,
     }
 }
 

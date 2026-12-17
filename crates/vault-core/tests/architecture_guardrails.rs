@@ -133,7 +133,7 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("schema.vault");
     let keyfile = derive_keyfile_slices_factor(&[b"schema-test-keyfile"]).unwrap();
-    Vault::init_with_enrollment(
+    let vault = Vault::init_with_enrollment(
         &path,
         NewSlotEnrollment {
             label: "primary".into(),
@@ -145,12 +145,9 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     )
     .unwrap();
 
-    let conn = Connection::open(path).unwrap();
+    let conn = Connection::open(&path).unwrap();
     let item_columns = table_columns(&conn, "vault_items");
-    assert_eq!(
-        item_columns,
-        ["id", "revision", "record_salt", "nonce", "ciphertext"]
-    );
+    assert_eq!(item_columns, ["id", "record_salt", "nonce", "ciphertext"]);
     let root = workspace();
     assert!(
         !fs::read_to_string(root.join("crates/vault-core/Cargo.toml"))
@@ -161,15 +158,13 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         table_columns(&conn, "vault_key_slots"),
         [
             "slot_id",
-            "label",
             "factor_mask",
-            "kdf_params_json",
+            "kdf_params",
             "yubikey_challenge",
-            "yubikey_config_json",
+            "yubikey_config",
             "dek_salt",
             "dek_nonce",
             "wrapped_dek",
-            "created_at_unix",
         ]
     );
     let header_columns = table_columns(&conn, "vault_header");
@@ -184,10 +179,20 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
             "slots_manifest_salt",
             "slots_manifest_nonce",
             "wrapped_slots_manifest",
-            "x25519_public_key",
-            "mlkem1024_public_key",
         ]
     );
+    let raw = fs::read(&path).unwrap();
+    for needle in [
+        b"primary".as_slice(),
+        b"m_cost_kib".as_slice(),
+        b"\"salt\"".as_slice(),
+        b"otp_hmac_sha1".as_slice(),
+        b"fido2_hmac_secret".as_slice(),
+        vault.public_key().x25519_pk.as_slice(),
+        vault.public_key().mlkem1024_pk.as_slice(),
+    ] {
+        assert!(!raw.windows(needle.len()).any(|window| window == needle));
+    }
 }
 
 fn table_columns(conn: &Connection, table: &str) -> Vec<String> {

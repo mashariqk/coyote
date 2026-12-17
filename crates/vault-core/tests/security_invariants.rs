@@ -39,6 +39,7 @@ use vault_core::{
         seal_share_payload,
     },
     storage::{NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault},
+    sync::{HlcClock, HlcTimestamp, MAX_HLC_DRIFT_MS},
 };
 use zeroize::Zeroizing;
 
@@ -57,12 +58,17 @@ fn fast_params() -> KdfParams {
 fn record(title: &str, username: &str, password: &str) -> VaultRecord {
     VaultRecord {
         kind: RecordKind::Real,
+        revision: 1,
         title: title.to_owned(),
         username: username.to_owned(),
         password: password.to_owned(),
         url: Some("https://example.test".to_owned()),
         notes: Some("test note".to_owned()),
         updated_at_unix: 1_700_000_000,
+        folder_id: None,
+        hlc: vault_core::sync::HlcTimestamp::default(),
+        clocks: None,
+        shared_folder: None,
     }
 }
 
@@ -107,6 +113,23 @@ fn assert_record_eq(actual: &VaultRecord, expected: &VaultRecord) {
     assert_eq!(actual.url, expected.url);
     assert_eq!(actual.notes, expected.notes);
     assert_eq!(actual.updated_at_unix, expected.updated_at_unix);
+}
+
+fn assert_no_numeric_json_arrays(value: &serde_json::Value) {
+    if let Some(array) = value.as_array() {
+        assert!(
+            array.is_empty() || array.iter().any(|entry| !entry.is_number()),
+            "numeric byte array leaked into JSON"
+        );
+        for entry in array {
+            assert_no_numeric_json_arrays(entry);
+        }
+    }
+    if let Some(object) = value.as_object() {
+        for entry in object.values() {
+            assert_no_numeric_json_arrays(entry);
+        }
+    }
 }
 
 fn json_with_unknown_field<T: serde::Serialize>(value: &T) -> String {
@@ -291,21 +314,24 @@ fn test_per_write_subkey_uniqueness_and_512b_padding_quantization() {
 }
 
 #[test]
-fn test_chaff_generator_produces_both_1_block_and_2_block_ciphertexts() {
+fn test_chaff_generator_produces_1_block_2_block_and_6_block_ciphertexts() {
     let dek = LockedKey::generate().unwrap();
     let mut saw_one_block = false;
     let mut saw_two_blocks = false;
-    for index in 0..256u128 {
+    let mut saw_six_blocks = false;
+    for index in 0..512u128 {
         let record = generate_chaff_record().unwrap();
-        let envelope = encrypt_record(&dek, &Uuid::from_u128(index), 1, &record).unwrap();
+        let envelope = encrypt_record(&dek, &Uuid::from_u128(index), &record).unwrap();
         saw_one_block |= envelope.ciphertext.len() == 528;
         saw_two_blocks |= envelope.ciphertext.len() == 1040;
-        if saw_one_block && saw_two_blocks {
+        saw_six_blocks |= envelope.ciphertext.len() == 3088;
+        if saw_one_block && saw_two_blocks && saw_six_blocks {
             break;
         }
     }
     assert!(saw_one_block, "no one-block chaff record was generated");
     assert!(saw_two_blocks, "no two-block chaff record was generated");
+    assert!(saw_six_blocks, "no six-block chaff record was generated");
 }
 
 #[test]
@@ -352,8 +378,6 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
         "slots_manifest_salt",
         "slots_manifest_nonce",
         "wrapped_slots_manifest",
-        "x25519_public_key",
-        "mlkem1024_public_key",
     ];
     for column in header_columns {
         let conn = Connection::open(&path).unwrap();
@@ -393,15 +417,13 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
     }
 
     let slot_columns = [
-        "label",
         "factor_mask",
-        "kdf_params_json",
+        "kdf_params",
         "yubikey_challenge",
-        "yubikey_config_json",
+        "yubikey_config",
         "dek_salt",
         "dek_nonce",
         "wrapped_dek",
-        "created_at_unix",
     ];
     for column in slot_columns {
         let conn = Connection::open(&path).unwrap();
@@ -424,12 +446,27 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
 }
 
 #[test]
-fn test_cross_row_swap_and_revision_rollback_rejected() {
+fn test_cross_row_swap_rejected_and_authenticated_revision_rollback_is_mergeable() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("binding.vault");
     let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
     let first_id = vault.add_item(&record("first", "alice", "one")).unwrap();
     let second_id = vault.add_item(&record("second", "bob", "two")).unwrap();
+    let original_first = {
+        let conn = Connection::open(&path).unwrap();
+        conn.query_row(
+            "SELECT record_salt, nonce, ciphertext FROM vault_items WHERE id = ?1",
+            params![first_id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
     assert_eq!(
         vault
             .update_item(&first_id, &record("first-v2", "alice", "three"))
@@ -488,14 +525,22 @@ fn test_cross_row_swap_and_revision_rollback_rejected() {
     )
     .unwrap();
     conn.execute(
-        "UPDATE vault_items SET revision = 1 WHERE id = ?1",
-        params![first_id.to_string()],
+        "UPDATE vault_items SET record_salt = ?1, nonce = ?2, ciphertext = ?3 WHERE id = ?4",
+        params![
+            &original_first.0,
+            &original_first.1,
+            &original_first.2,
+            first_id.to_string()
+        ],
     )
     .unwrap();
     drop(conn);
 
     let vault = open_vault(&path, OLD_PASSWORD, &key).unwrap();
-    assert_authentication_failed(vault.get_item(&first_id));
+    assert_record_eq(
+        &vault.get_item(&first_id).unwrap(),
+        &record("first", "alice", "one"),
+    );
     assert_record_eq(
         &vault.get_item(&second_id).unwrap(),
         &record("second", "bob", "two"),
@@ -676,9 +721,9 @@ fn test_malicious_kdf_params_dos_and_downgrade_bounds_rejected_pre_auth() {
     drop(vault);
 
     let conn = Connection::open(&path).unwrap();
-    let original_json: String = conn
+    let original: Vec<u8> = conn
         .query_row(
-            "SELECT kdf_params_json FROM vault_key_slots ORDER BY slot_id LIMIT 1",
+            "SELECT kdf_params FROM vault_key_slots ORDER BY slot_id LIMIT 1",
             [],
             |row| row.get(0),
         )
@@ -686,23 +731,23 @@ fn test_malicious_kdf_params_dos_and_downgrade_bounds_rejected_pre_auth() {
     drop(conn);
 
     let attacks = [
-        ("m_cost_kib", u64::from(u32::MAX)),
-        ("m_cost_kib", 2_097_152),
-        ("m_cost_kib", 1024),
-        ("t_cost", 0),
-        ("t_cost", 100),
-        ("p_cost", 0),
-        ("p_cost", 64),
+        ("m_cost_kib", 0usize, u32::MAX),
+        ("m_cost_kib", 0, 2_097_152),
+        ("m_cost_kib", 0, 1024),
+        ("t_cost", 4, 0),
+        ("t_cost", 4, 100),
+        ("p_cost", 8, 0),
+        ("p_cost", 8, 64),
     ];
-    for (field, value) in attacks {
-        let mut json: serde_json::Value = serde_json::from_str(&original_json).unwrap();
-        json.as_object_mut()
-            .unwrap()
-            .insert(field.to_owned(), serde_json::Value::from(value));
+    for (field, offset, value) in attacks {
+        let mut tampered = original.clone();
+        if let Some(target) = tampered.get_mut(offset..offset + 4) {
+            target.copy_from_slice(&value.to_le_bytes());
+        }
         let conn = Connection::open(&path).unwrap();
         conn.execute(
-            "UPDATE vault_key_slots SET kdf_params_json = ?1",
-            params![json.to_string()],
+            "UPDATE vault_key_slots SET kdf_params = ?1",
+            params![tampered],
         )
         .unwrap();
         drop(conn);
@@ -1137,8 +1182,7 @@ fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
 fn test_slot_dek_aad_rejects_factor_mask_yubikey_mismatch() {
     let params = fast_params();
     let slot_id = Uuid::from_u128(1);
-    let x25519_pk = [0x42u8; 32];
-    let mlkem_pk = [0x24u8; 1568];
+    let identity_commitment = [0x24u8; 48];
     let config = YubiKeyConfig::OtpHmacSha1 {
         slot: YubiKeyOtpSlot::Slot1,
         serial: Some(1),
@@ -1154,12 +1198,10 @@ fn test_slot_dek_aad_rejects_factor_mask_yubikey_mismatch() {
         let binding = SlotBinding {
             version: 1,
             slot_id: &slot_id,
-            label: "primary",
             factor_mask,
             params: &params,
             yubikey,
-            x25519_pk: &x25519_pk,
-            mlkem_pk: &mlkem_pk,
+            identity_commitment: &identity_commitment,
         };
         assert!(matches!(slot_dek_aad(&binding), Err(VaultError::Crypto(_))));
         assert_authentication_failed(unwrap_slot_dek(&kek, &envelope, &binding));
@@ -1195,7 +1237,7 @@ fn test_nonminimal_padding_and_unaligned_ciphertext_fail_closed() {
         nonce: [0u8; 12],
         ciphertext: vec![0u8; 529],
     };
-    assert_authentication_failed(decrypt_record(&dek, &Uuid::from_u128(1), 1, &envelope));
+    assert_authentication_failed(decrypt_record(&dek, &Uuid::from_u128(1), &envelope));
 
     let mut padded = vec![0u8; 1024];
     padded[0] = b'a';
@@ -1621,8 +1663,8 @@ fn test_rogue_slot_injection_deletion_and_inactive_slot_tamper_detected_by_manif
             _ => {
                 conn.execute(
                     "INSERT INTO vault_key_slots
-                     SELECT ?1, label, factor_mask, kdf_params_json, yubikey_challenge,
-                            yubikey_config_json, dek_salt, dek_nonce, wrapped_dek, created_at_unix
+                     SELECT ?1, factor_mask, kdf_params, yubikey_challenge,
+                            yubikey_config, dek_salt, dek_nonce, wrapped_dek
                      FROM vault_key_slots WHERE slot_id = ?2",
                     params![Uuid::new_v4().to_string(), second_slot.to_string()],
                 )
@@ -1824,57 +1866,389 @@ fn test_chaff_deletion_or_bitflip_detected_and_batch_import_quantizes_buckets() 
     assert_authentication_failed(reopened.add_item(&record("blocked", "blocked", "blocked")));
 }
 
-type RowSnapshot = HashMap<Uuid, (u64, Vec<u8>, Vec<u8>, Vec<u8>)>;
+#[test]
+fn test_zero_preauth_metadata_json_or_pubkey_leakage_on_disk_and_json_exports() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("metadata-alice.vault");
+    let bob_path = directory.path().join("metadata-bob.vault");
+    let (mut alice, _alice_key) = init_vault(&alice_path, OLD_PASSWORD);
+    let (bob, _bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+    alice
+        .add_item(&record(
+            "metadata-secret-title",
+            "metadata-user",
+            "metadata-password",
+        ))
+        .unwrap();
+    let folder_id = alice.create_shared_folder("Secret folder").unwrap();
+    let invite = alice
+        .invite_folder_member(
+            &folder_id,
+            "Bob offline backup",
+            &RecipientKeyBundle::from_public_key(bob.public_key()),
+        )
+        .unwrap();
+    let sync = alice.export_sync_bundle().unwrap();
+    let folder = alice.export_shared_folder_bundle(&folder_id).unwrap();
+    let fingerprint = alice.public_key().short_fingerprint();
+    let bob_fingerprint = bob.public_key().short_fingerprint();
+
+    let raw = fs::read(&alice_path).unwrap();
+    for needle in [
+        b"primary".as_slice(),
+        b"m_cost_kib".as_slice(),
+        b"\"salt\"".as_slice(),
+        b"otp_hmac_sha1".as_slice(),
+        b"fido2_hmac_secret".as_slice(),
+        alice.public_key().x25519_pk.as_slice(),
+        alice.public_key().mlkem1024_pk.as_slice(),
+    ] {
+        assert!(!raw.windows(needle.len()).any(|window| window == needle));
+    }
+    for json in [
+        serde_json::to_string(&sync).unwrap(),
+        serde_json::to_string(&invite).unwrap(),
+        serde_json::to_string(&folder).unwrap(),
+    ] {
+        assert_no_numeric_json_arrays(&serde_json::from_str(&json).unwrap());
+        assert!(!json.contains(&fingerprint));
+        assert!(!json.contains(&bob_fingerprint));
+        assert!(!json.contains("Secret folder"));
+        assert!(!json.contains("Bob offline backup"));
+    }
+}
+
+#[test]
+fn test_crdt_concurrent_field_edits_and_tombstones_converge_preserving_disjoint_backup_slots() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("alice-sync.vault");
+    let bob_path = directory.path().join("bob-sync.vault");
+    let (mut alice, original_key) = init_vault(&alice_path, OLD_PASSWORD);
+    fs::copy(&alice_path, &bob_path).unwrap();
+    let mut bob = open_vault(&bob_path, OLD_PASSWORD, &original_key).unwrap();
+    let original_keyfile = derive_keyfile_slices_factor(&[original_key.as_bytes()]).unwrap();
+    let alice_backup = derive_keyfile_slices_factor(&[b"alice-offline-backup"]).unwrap();
+    let alice_primary_slot = alice.unlocked_via_slot_id();
+    alice
+        .add_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&original_keyfile),
+                hardware_provider: None,
+                target_slot_id: Some(alice_primary_slot),
+            },
+            NewSlotEnrollment {
+                label: "alice-backup".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&alice_backup),
+                yubikey: None,
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+    let bob_yk = SimulatedYubiKey::new([0x81; 20], [0x82; 32], Some(82), vec![0x83; 32]).unwrap();
+    let bob_config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot2,
+        serial: Some(82),
+    };
+    let bob_primary_slot = bob.unlocked_via_slot_id();
+    bob.add_slot(
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&original_keyfile),
+            hardware_provider: None,
+            target_slot_id: Some(bob_primary_slot),
+        },
+        NewSlotEnrollment {
+            label: "bob-yubikey".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            yubikey: Some((&bob_config, &bob_yk)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+
+    let item_id = alice
+        .add_item(&record("original-title", "original-user", "password"))
+        .unwrap();
+    let bundle = alice.export_sync_bundle().unwrap();
+    bob.merge_sync_bundle(&bundle).unwrap();
+    let mut alice_edit = alice.get_item(&item_id).unwrap();
+    alice_edit.title = "alice-title".into();
+    alice.update_item(&item_id, &alice_edit).unwrap();
+    let mut bob_edit = bob.get_item(&item_id).unwrap();
+    bob_edit.username = "bob-user".into();
+    bob.update_item(&item_id, &bob_edit).unwrap();
+
+    let alice_bundle = alice.export_sync_bundle().unwrap();
+    let bob_bundle = bob.export_sync_bundle().unwrap();
+    alice.merge_sync_bundle(&bob_bundle).unwrap();
+    bob.merge_sync_bundle(&alice_bundle).unwrap();
+    let alice_item = alice.get_item(&item_id).unwrap();
+    let bob_item = bob.get_item(&item_id).unwrap();
+    assert_eq!(alice_item, bob_item);
+    assert_eq!(alice_item.title, "alice-title");
+    assert_eq!(alice_item.username, "bob-user");
+    assert_eq!(alice_item.revision, 3);
+    let ciphertext_len: usize = Connection::open(&alice_path)
+        .unwrap()
+        .query_row(
+            "SELECT length(ciphertext) FROM vault_items WHERE id = ?1",
+            params![item_id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap() as usize;
+    assert_eq!(ciphertext_len, 528);
+
+    let again = bob.export_sync_bundle().unwrap();
+    let report = alice.merge_sync_bundle(&again).unwrap();
+    assert!(report.merged == 0);
+    assert_eq!(alice.get_item(&item_id).unwrap(), alice_item);
+    let added_id = bob
+        .add_item(&record("bob-addition", "bob", "new-secret"))
+        .unwrap();
+    alice
+        .merge_sync_bundle(&bob.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(alice.get_item(&added_id).unwrap().title, "bob-addition");
+
+    bob.delete_item(&item_id).unwrap();
+    alice
+        .merge_sync_bundle(&bob.export_sync_bundle().unwrap())
+        .unwrap();
+    assert!(matches!(
+        alice.get_item(&item_id),
+        Err(VaultError::ItemNotFound(_))
+    ));
+    assert!(matches!(
+        bob.get_item(&item_id),
+        Err(VaultError::ItemNotFound(_))
+    ));
+    assert_eq!(alice.compact_tombstones(0).unwrap(), 1);
+    assert_eq!(bob.compact_tombstones(0).unwrap(), 1);
+    drop(alice);
+    drop(bob);
+
+    let alice = Vault::open_with_factors(
+        &alice_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&alice_backup),
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+    let bob = Vault::open_with_factors(
+        &bob_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&bob_yk),
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(alice.list_slots().unwrap().len(), 2);
+    assert_eq!(bob.list_slots().unwrap().len(), 2);
+    assert_eq!(alice.get_item(&added_id).unwrap().title, "bob-addition");
+    assert_eq!(bob.get_item(&added_id).unwrap().title, "bob-addition");
+}
+
+#[test]
+fn test_sync_bundle_rejects_wrong_vault_tampering_and_24h_hlc_drift() {
+    let directory = TempDir::new().unwrap();
+    let source_path = directory.path().join("sync-source.vault");
+    let wrong_path = directory.path().join("sync-wrong.vault");
+    let (mut source, _source_key) = init_vault(&source_path, OLD_PASSWORD);
+    let (wrong, _wrong_key) = init_vault(&wrong_path, OLD_PASSWORD);
+    source
+        .add_item(&record("sync-secret", "user", "password"))
+        .unwrap();
+    let bundle = source.export_sync_bundle().unwrap();
+    let mut wrong = wrong;
+    assert_authentication_failed(wrong.merge_sync_bundle(&bundle));
+    let mut tampered = bundle.clone();
+    if let Some(byte) = tampered.envelope.ciphertext.first_mut() {
+        *byte ^= 1;
+    }
+    assert_authentication_failed(source.merge_sync_bundle(&tampered));
+
+    let mut clock = HlcClock::new().unwrap();
+    let now = 1_700_000_000_000u64;
+    let future = HlcTimestamp {
+        wall_ms: now + MAX_HLC_DRIFT_MS + 1,
+        logical: 0,
+        node_id: 1,
+    };
+    assert_authentication_failed(clock.validate_and_observe_remote(&future, now));
+    let valid = HlcTimestamp {
+        wall_ms: now + MAX_HLC_DRIFT_MS,
+        logical: 0,
+        node_id: 1,
+    };
+    clock.validate_and_observe_remote(&valid, now).unwrap();
+}
+
+#[test]
+fn test_pqc_shared_folder_invite_backup_slot_unlock_sync_and_epoch_revocation() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("folder-alice.vault");
+    let bob_path = directory.path().join("folder-bob.vault");
+    let carol_path = directory.path().join("folder-carol.vault");
+    let (mut alice, _alice_key) = init_vault(&alice_path, OLD_PASSWORD);
+    let (bob, bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+    let (mut carol, _carol_key) = init_vault(&carol_path, OLD_PASSWORD);
+    let bob_original = derive_keyfile_slices_factor(&[bob_key.as_bytes()]).unwrap();
+    let bob_backup = derive_keyfile_slices_factor(&[b"bob-offline-folder-backup"]).unwrap();
+    let bob_slot = bob.unlocked_via_slot_id();
+    let mut bob = bob;
+    bob.add_slot(
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&bob_original),
+            hardware_provider: None,
+            target_slot_id: Some(bob_slot),
+        },
+        NewSlotEnrollment {
+            label: "bob-offline-backup".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&bob_backup),
+            yubikey: None,
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    drop(bob);
+    let mut bob = Vault::open_with_factors(
+        &bob_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&bob_backup),
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+
+    let folder_id = alice.create_shared_folder("Engineering").unwrap();
+    let bob_invite = alice
+        .invite_folder_member(
+            &folder_id,
+            "Bob",
+            &RecipientKeyBundle::from_public_key(bob.public_key()),
+        )
+        .unwrap();
+    assert_eq!(bob.accept_folder_invite(&bob_invite).unwrap(), folder_id);
+    let mut item = record("shared-login", "shared-user", "shared-password");
+    item.folder_id = Some(folder_id);
+    let item_id = alice.add_item(&item).unwrap();
+    let epoch_one = alice.export_shared_folder_bundle(&folder_id).unwrap();
+    bob.merge_shared_folder_bundle(&epoch_one).unwrap();
+    assert_eq!(bob.get_item(&item_id).unwrap().password, "shared-password");
+    assert_authentication_failed(carol.merge_shared_folder_bundle(&epoch_one));
+
+    let carol_invite = alice
+        .invite_folder_member(
+            &folder_id,
+            "Carol",
+            &RecipientKeyBundle::from_public_key(carol.public_key()),
+        )
+        .unwrap();
+    carol.accept_folder_invite(&carol_invite).unwrap();
+    assert!(carol.revoke_folder_member(&folder_id, "not-owner").is_err());
+    let epoch_two = alice
+        .revoke_folder_member(&folder_id, &carol.public_key().short_fingerprint())
+        .unwrap();
+    assert_eq!(epoch_two.key_epoch, 2);
+    assert_ne!(epoch_one.encrypted_items, epoch_two.encrypted_items);
+    assert_authentication_failed(carol.merge_shared_folder_bundle(&epoch_two));
+    bob.merge_shared_folder_bundle(&epoch_two).unwrap();
+    assert_eq!(bob.get_item(&item_id).unwrap().title, "shared-login");
+    assert_authentication_failed(bob.merge_shared_folder_bundle(&epoch_one));
+    assert_eq!(
+        bob.list_shared_folders()
+            .unwrap()
+            .iter()
+            .find(|folder| folder.folder_id == folder_id)
+            .unwrap()
+            .key_epoch,
+        2
+    );
+}
+
+#[test]
+fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folder_items() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("scope-alice.vault");
+    let bob_path = directory.path().join("scope-bob.vault");
+    let (mut alice, _alice_key) = init_vault(&alice_path, OLD_PASSWORD);
+    let (mut bob, _bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+    let personal = bob
+        .add_item(&record("bob-personal", "bob", "personal-password"))
+        .unwrap();
+    let other_folder = bob.create_shared_folder("Bob personal folder").unwrap();
+    let folder_id = alice.create_shared_folder("Shared").unwrap();
+    let invite = alice
+        .invite_folder_member(
+            &folder_id,
+            "Bob",
+            &RecipientKeyBundle::from_public_key(bob.public_key()),
+        )
+        .unwrap();
+    bob.accept_folder_invite(&invite).unwrap();
+    let mut shared = record("shared", "user", "password");
+    shared.folder_id = Some(folder_id);
+    alice.add_item(&shared).unwrap();
+    bob.merge_shared_folder_bundle(&alice.export_shared_folder_bundle(&folder_id).unwrap())
+        .unwrap();
+    assert_eq!(bob.get_item(&personal).unwrap().title, "bob-personal");
+    assert!(bob.list_shared_folders().unwrap().iter().any(|folder| {
+        folder.folder_id == other_folder && folder.name == "Bob personal folder"
+    }));
+}
+
+type RowSnapshot = HashMap<Uuid, (Vec<u8>, Vec<u8>, Vec<u8>)>;
 
 fn snapshot_rows(path: &Path) -> RowSnapshot {
     let conn = Connection::open(path).unwrap();
     let mut statement = conn
-        .prepare("SELECT id, revision, record_salt, nonce, ciphertext FROM vault_items")
+        .prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items")
         .unwrap();
     let rows = statement
         .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
                 row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
             ))
         })
         .unwrap();
     rows.map(|row| {
-        let (id, revision, salt, nonce, ciphertext) = row.unwrap();
-        (
-            Uuid::parse_str(&id).unwrap(),
-            (u64::try_from(revision).unwrap(), salt, nonce, ciphertext),
-        )
+        let (id, salt, nonce, ciphertext) = row.unwrap();
+        (Uuid::parse_str(&id).unwrap(), (salt, nonce, ciphertext))
     })
     .collect()
 }
 
-fn revisions(rows: &RowSnapshot) -> HashMap<Uuid, u64> {
-    rows.iter().map(|(id, row)| (*id, row.0)).collect()
+fn revisions(rows: &RowSnapshot) -> HashMap<Uuid, usize> {
+    rows.iter().map(|(id, row)| (*id, row.2.len())).collect()
 }
 
 fn row_delta(before: &RowSnapshot, after: &RowSnapshot) -> (usize, usize, usize, usize) {
     let deleted = before.keys().filter(|id| !after.contains_key(*id)).count();
-    let inserted = after
+    let inserted = after.keys().filter(|id| !before.contains_key(*id)).count();
+    let reencrypted = before
         .iter()
-        .filter(|(id, row)| !before.contains_key(*id) && row.0 == 1)
-        .count();
-    let incremented = before
-        .iter()
-        .filter(|(id, old)| {
-            after
-                .get(*id)
-                .is_some_and(|new| new.0 == old.0.checked_add(1).unwrap())
-        })
+        .filter(|(id, old)| after.get(*id).is_some_and(|new| new != *old))
         .count();
     let unchanged = before
         .iter()
         .filter(|(id, old)| after.get(*id) == Some(old))
         .count();
-    (deleted, inserted, incremented, unchanged)
+    (deleted, inserted, reencrypted, unchanged)
 }
 
 fn assert_wal_truncated(path: &Path) {

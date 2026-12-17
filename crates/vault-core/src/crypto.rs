@@ -9,15 +9,15 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use sha2::Sha384;
+use sha2::{Digest, Sha384};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     VaultError,
+    envelope::{pad_payload, unpad_payload},
     hardware::YubiKeyConfig,
     memory::{LockedHybridSeed, LockedKey},
-    pqc::{MLKEM1024_PK_LEN, X25519_PK_LEN},
 };
 
 pub const DEFAULT_M_COST_KIB: u32 = 262_144;
@@ -83,14 +83,86 @@ impl KdfParams {
         bytes.extend_from_slice(&self.salt);
         bytes
     }
+
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        if bytes.len() != 28 {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let params = Self {
+            m_cost_kib: u32::from_le_bytes(bytes_to_array(
+                bytes.get(0..4).ok_or(VaultError::AuthenticationFailed)?,
+            )?),
+            t_cost: u32::from_le_bytes(bytes_to_array(
+                bytes.get(4..8).ok_or(VaultError::AuthenticationFailed)?,
+            )?),
+            p_cost: u32::from_le_bytes(bytes_to_array(
+                bytes.get(8..12).ok_or(VaultError::AuthenticationFailed)?,
+            )?),
+            salt: bytes_to_array(bytes.get(12..28).ok_or(VaultError::AuthenticationFailed)?)?,
+        };
+        params
+            .validate()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        Ok(params)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DerivedAeadEnvelope {
+    #[serde(with = "array_base64")]
     pub salt: [u8; 32],
+    #[serde(with = "array_base64")]
     pub nonce: [u8; 12],
+    #[serde(with = "bounded_vec_base64")]
     pub ciphertext: Vec<u8>,
+}
+
+mod array_base64 {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S, const N: usize>(bytes: &[u8; N], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D, const N: usize>(deserializer: D) -> Result<[u8; N], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        let decoded = crate::pqc::decode_base64_flexible(&encoded)
+            .map_err(|_| serde::de::Error::custom("invalid Base64 value"))?;
+        <[u8; N]>::try_from(decoded.as_slice()).map_err(serde::de::Error::custom)
+    }
+}
+
+mod bounded_vec_base64 {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        let decoded = crate::pqc::decode_base64_flexible(&encoded)
+            .map_err(|_| serde::de::Error::custom("invalid Base64 value"))?;
+        if decoded.len() > crate::sync::MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES {
+            return Err(serde::de::Error::custom("ciphertext exceeds size bound"));
+        }
+        Ok(decoded.to_vec())
+    }
 }
 
 fn derive_aead_subkey(
@@ -168,40 +240,53 @@ pub fn aead_open_with_subkey(
     Ok(Zeroizing::new(plaintext))
 }
 
-pub fn identity_seed_aad(
-    version: u32,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
-) -> Vec<u8> {
-    let mut aad =
-        Vec::with_capacity(IDENTITY_SEED_AAD_PREFIX.len() + 4 + X25519_PK_LEN + MLKEM1024_PK_LEN);
+pub fn identity_seed_aad(version: u32) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(IDENTITY_SEED_AAD_PREFIX.len() + 4);
     aad.extend_from_slice(IDENTITY_SEED_AAD_PREFIX);
     aad.extend_from_slice(&version.to_le_bytes());
-    aad.extend_from_slice(x25519_pk);
-    aad.extend_from_slice(mlkem_pk);
     aad
+}
+
+pub fn identity_envelope_commitment(
+    version: u32,
+    wrapped_identity: &DerivedAeadEnvelope,
+) -> [u8; 48] {
+    let mut hasher = Sha384::new();
+    hasher.update(b"coyote:v1:cnsa2:identity-envelope:");
+    hasher.update(version.to_le_bytes());
+    hasher.update(wrapped_identity.salt);
+    hasher.update(wrapped_identity.nonce);
+    hasher.update((wrapped_identity.ciphertext.len() as u64).to_le_bytes());
+    hasher.update(&wrapped_identity.ciphertext);
+    let mut output = [0u8; 48];
+    output.copy_from_slice(&hasher.finalize());
+    output
 }
 
 pub fn wrap_hybrid_seed(
     dek: &LockedKey,
     hybrid_seed: &LockedHybridSeed,
     version: u32,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
 ) -> Result<DerivedAeadEnvelope, VaultError> {
-    let aad = identity_seed_aad(version, x25519_pk, mlkem_pk);
-    aead_seal_with_subkey(dek.expose(), IDENTITY_WRAP_INFO, hybrid_seed.expose(), &aad)
+    aead_seal_with_subkey(
+        dek.expose(),
+        IDENTITY_WRAP_INFO,
+        hybrid_seed.expose(),
+        &identity_seed_aad(version),
+    )
 }
 
 pub fn unwrap_hybrid_seed(
     dek: &LockedKey,
     envelope: &DerivedAeadEnvelope,
     version: u32,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
 ) -> Result<LockedHybridSeed, VaultError> {
-    let aad = identity_seed_aad(version, x25519_pk, mlkem_pk);
-    let plaintext = aead_open_with_subkey(dek.expose(), IDENTITY_WRAP_INFO, envelope, &aad)?;
+    let plaintext = aead_open_with_subkey(
+        dek.expose(),
+        IDENTITY_WRAP_INFO,
+        envelope,
+        &identity_seed_aad(version),
+    )?;
     if plaintext.len() != 96 {
         return Err(VaultError::AuthenticationFailed);
     }
@@ -280,16 +365,13 @@ pub fn derive_slot_kek(
 pub struct SlotBinding<'a> {
     pub version: u32,
     pub slot_id: &'a Uuid,
-    pub label: &'a str,
     pub factor_mask: u8,
     pub params: &'a KdfParams,
     pub yubikey: Option<(&'a YubiKeyConfig, &'a [u8; 32])>,
-    pub x25519_pk: &'a [u8; X25519_PK_LEN],
-    pub mlkem_pk: &'a [u8; MLKEM1024_PK_LEN],
+    pub identity_commitment: &'a [u8; 48],
 }
 
 pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
-    crate::storage::validate_slot_label(binding.label)?;
     if binding.factor_mask == 0 || binding.factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0 {
         return Err(VaultError::Crypto("invalid slot factor mask"));
     }
@@ -302,8 +384,6 @@ pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
     aad.extend_from_slice(b"coyote:v1:cnsa2:slot-dek-aad:");
     aad.extend_from_slice(&binding.version.to_le_bytes());
     aad.extend_from_slice(binding.slot_id.as_bytes());
-    aad.extend_from_slice(&(binding.label.len() as u32).to_le_bytes());
-    aad.extend_from_slice(binding.label.as_bytes());
     aad.push(binding.factor_mask);
     aad.extend_from_slice(&binding.params.canonical_bytes());
     if let Some((config, challenge)) = binding.yubikey {
@@ -316,8 +396,7 @@ pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
     } else {
         aad.push(0);
     }
-    aad.extend_from_slice(binding.x25519_pk);
-    aad.extend_from_slice(binding.mlkem_pk);
+    aad.extend_from_slice(binding.identity_commitment);
     Ok(aad)
 }
 
@@ -355,17 +434,31 @@ pub fn unwrap_slot_dek(
     LockedKey::from_mut_array(&mut dek)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotMetadata {
+    #[zeroize(skip)]
+    pub slot_id: Uuid,
+    pub label: String,
+    pub created_at_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotsManifest {
+    pub version: u32,
+    pub slots: Vec<SlotMetadata>,
+}
+
 pub fn slots_manifest_aad(
     version: u32,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+    identity_commitment: &[u8; 48],
     all_slots_sha384: &[u8; 48],
 ) -> Vec<u8> {
     let mut aad = Vec::new();
     aad.extend_from_slice(b"coyote:v1:cnsa2:slots-manifest-aad:");
     aad.extend_from_slice(&version.to_le_bytes());
-    aad.extend_from_slice(x25519_pk);
-    aad.extend_from_slice(mlkem_pk);
+    aad.extend_from_slice(identity_commitment);
     aad.extend_from_slice(all_slots_sha384);
     aad
 }
@@ -373,17 +466,18 @@ pub fn slots_manifest_aad(
 pub fn wrap_slots_manifest(
     dek: &LockedKey,
     version: u32,
-    slot_count: u32,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+    manifest: &SlotsManifest,
+    identity_commitment: &[u8; 48],
     all_slots_sha384: &[u8; 48],
 ) -> Result<DerivedAeadEnvelope, VaultError> {
-    let aad = slots_manifest_aad(version, x25519_pk, mlkem_pk, all_slots_sha384);
+    let serialized =
+        Zeroizing::new(serde_json::to_vec(manifest).map_err(|_| VaultError::Serialization)?);
+    let padded = pad_payload(&serialized)?;
     aead_seal_with_subkey(
         dek.expose(),
         b"coyote:v1:cnsa2:slots-manifest-subkey",
-        &slot_count.to_le_bytes(),
-        &aad,
+        &padded,
+        &slots_manifest_aad(version, identity_commitment, all_slots_sha384),
     )
 }
 
@@ -391,17 +485,15 @@ pub fn unwrap_slots_manifest(
     dek: &LockedKey,
     envelope: &DerivedAeadEnvelope,
     version: u32,
-    x25519_pk: &[u8; X25519_PK_LEN],
-    mlkem_pk: &[u8; MLKEM1024_PK_LEN],
+    identity_commitment: &[u8; 48],
     all_slots_sha384: &[u8; 48],
-) -> Result<u32, VaultError> {
-    let aad = slots_manifest_aad(version, x25519_pk, mlkem_pk, all_slots_sha384);
+) -> Result<SlotsManifest, VaultError> {
     let plaintext = aead_open_with_subkey(
         dek.expose(),
         b"coyote:v1:cnsa2:slots-manifest-subkey",
         envelope,
-        &aad,
+        &slots_manifest_aad(version, identity_commitment, all_slots_sha384),
     )?;
-    let count = bytes_to_array::<4>(&plaintext)?;
-    Ok(u32::from_le_bytes(count))
+    let serialized = unpad_payload(&plaintext)?;
+    serde_json::from_slice(serialized).map_err(|_| VaultError::AuthenticationFailed)
 }
