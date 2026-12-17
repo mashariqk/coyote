@@ -415,6 +415,7 @@ mod tests {
     const KDBX_PASSWORD: &str = "kdbx-test-password";
     const ENTRY_PASSWORD: &str = "AWS-SECRET-9941";
     const OTP: &str = "otpauth://totp/AWS?secret=JBSWY3DPEHPK3PXP";
+    const RECOVERY_PIN: &str = "RECOVERY-PIN-SECRET-7F3A9C2E-9941";
 
     #[test]
     fn encrypted_kdbx4_import_maps_nested_entries_and_preserves_custom_secrets() {
@@ -473,7 +474,7 @@ mod tests {
         assert_eq!(record.url.as_deref(), Some("https://aws.example"));
         let notes = record.notes.as_deref().unwrap();
         assert!(notes.contains(OTP));
-        assert!(notes.contains("recovery_pin: 9941"));
+        assert!(notes.contains(&format!("recovery_pin: {RECOVERY_PIN}")));
         assert!(!notes.contains("empty_custom"));
         assert!(notes.find("otp:").unwrap() < notes.find("recovery_pin:").unwrap());
 
@@ -501,11 +502,14 @@ mod tests {
         for sentinel in [
             ENTRY_PASSWORD,
             OTP,
-            "9941",
+            RECOVERY_PIN,
             "Production",
             "DELETED-ENTRY-SECRET",
         ] {
-            assert!(!contains_bytes(&raw, sentinel.as_bytes()));
+            assert!(
+                !contains_bytes(&raw, sentinel.as_bytes()),
+                "plaintext sentinel leaked: {sentinel}"
+            );
         }
         let wal_path = directory.path().join("coyote.vault-wal");
         if wal_path.exists() {
@@ -659,7 +663,7 @@ mod tests {
                 entry.set_unprotected(fields::URL, "https://aws.example");
                 entry.set_unprotected(fields::NOTES, "Production credential");
                 entry.set_protected("otp", OTP);
-                entry.set_protected("recovery_pin", "9941");
+                entry.set_protected("recovery_pin", RECOVERY_PIN);
                 entry.set_unprotected("empty_custom", "   ");
             });
         }
