@@ -31,6 +31,36 @@ pub struct FieldClocks {
     pub folder: HlcTimestamp,
 }
 
+impl FieldClocks {
+    pub fn uniform(ts: HlcTimestamp) -> Self {
+        Self {
+            title: ts,
+            username: ts,
+            password: ts,
+            url: ts,
+            notes: ts,
+            folder: ts,
+        }
+    }
+
+    pub fn max_clock(&self) -> HlcTimestamp {
+        self.title
+            .max(self.username)
+            .max(self.password)
+            .max(self.url)
+            .max(self.notes)
+            .max(self.folder)
+    }
+
+    pub fn into_normalized_option(self, record_hlc: HlcTimestamp) -> Option<Self> {
+        if self == Self::uniform(record_hlc) {
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Zeroize)]
 pub struct HlcTimestamp {
     pub wall_ms: u64,
@@ -172,6 +202,14 @@ pub struct SyncWirePayload {
     pub files: Vec<SyncedFilePayload>,
 }
 
+impl Drop for SyncWirePayload {
+    fn drop(&mut self) {
+        for (_, record) in &mut self.records {
+            record.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncryptedSyncBundle {
@@ -226,6 +264,17 @@ fn same_semantic_state(left: &VaultRecord, right: &VaultRecord) -> bool {
     let mut right = right.clone();
     left.revision = 0;
     right.revision = 0;
+    left.updated_at_unix = 0;
+    right.updated_at_unix = 0;
+    left.clocks = Some(
+        left.clocks
+            .unwrap_or_else(|| FieldClocks::uniform(left.hlc)),
+    );
+    right.clocks = Some(
+        right
+            .clocks
+            .unwrap_or_else(|| FieldClocks::uniform(right.hlc)),
+    );
     if let Some(file) = &mut left.file {
         file.local_storage = None;
     }
@@ -335,22 +384,12 @@ fn merge_real_records(
     local: &VaultRecord,
     remote: &VaultRecord,
 ) -> Result<VaultRecord, VaultError> {
-    let local_clocks = local.clocks.unwrap_or(FieldClocks {
-        title: local.hlc,
-        username: local.hlc,
-        password: local.hlc,
-        url: local.hlc,
-        notes: local.hlc,
-        folder: local.hlc,
-    });
-    let remote_clocks = remote.clocks.unwrap_or(FieldClocks {
-        title: remote.hlc,
-        username: remote.hlc,
-        password: remote.hlc,
-        url: remote.hlc,
-        notes: remote.hlc,
-        folder: remote.hlc,
-    });
+    let local_clocks = local
+        .clocks
+        .unwrap_or_else(|| FieldClocks::uniform(local.hlc));
+    let remote_clocks = remote
+        .clocks
+        .unwrap_or_else(|| FieldClocks::uniform(remote.hlc));
     let (_, title, title_clock) = choose_field(
         &local.title,
         &remote.title,
@@ -406,19 +445,7 @@ fn merge_real_records(
     merged.folder_id = folder_id;
     merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
     merged.hlc = hlc;
-    merged.clocks = if winning
-        == (FieldClocks {
-            title: hlc,
-            username: hlc,
-            password: hlc,
-            url: hlc,
-            notes: hlc,
-            folder: hlc,
-        }) {
-        None
-    } else {
-        Some(winning)
-    };
+    merged.clocks = winning.into_normalized_option(hlc);
     merged.revision = if same_semantic_state(&merged, local) || same_semantic_state(&merged, remote)
     {
         local.revision.max(remote.revision)
@@ -444,45 +471,101 @@ fn merge_file_records(
         .file
         .as_ref()
         .ok_or(VaultError::AuthenticationFailed)?;
-    let mut merged = merge_real_records(local, remote)?;
+    let local_clocks = local
+        .clocks
+        .unwrap_or_else(|| FieldClocks::uniform(local.hlc));
+    let remote_clocks = remote
+        .clocks
+        .unwrap_or_else(|| FieldClocks::uniform(remote.hlc));
+    let (_, title, title_clock) = choose_field(
+        &local.title,
+        &remote.title,
+        local_clocks.title,
+        remote_clocks.title,
+    )?;
+    let (_, username, username_clock) = choose_field(
+        &local.username,
+        &remote.username,
+        local_clocks.username,
+        remote_clocks.username,
+    )?;
+    let (_, notes, notes_clock) = choose_field(
+        &local.notes,
+        &remote.notes,
+        local_clocks.notes,
+        remote_clocks.notes,
+    )?;
+    let (_, folder_id, folder_clock) = choose_field(
+        &local.folder_id,
+        &remote.folder_id,
+        local_clocks.folder,
+        remote_clocks.folder,
+    )?;
+    let winning_clocks = FieldClocks {
+        title: title_clock,
+        username: username_clock,
+        password: choose_field(
+            &local.password,
+            &remote.password,
+            local_clocks.password,
+            remote_clocks.password,
+        )?
+        .2,
+        url: choose_field(&local.url, &remote.url, local_clocks.url, remote_clocks.url)?.2,
+        notes: notes_clock,
+        folder: folder_clock,
+    };
     let (_, parent_id, parent_hlc) = choose_field(
         &local_file.parent_id,
         &remote_file.parent_id,
         local_file.parent_hlc,
         remote_file.parent_hlc,
     )?;
-    let (_, byte_len, sha384, content_hlc) =
-        match local_file.content_hlc.cmp(&remote_file.content_hlc) {
-            std::cmp::Ordering::Greater => (
-                true,
-                local_file.byte_len,
-                local_file.sha384,
-                local_file.content_hlc,
-            ),
-            std::cmp::Ordering::Less => (
-                false,
-                remote_file.byte_len,
-                remote_file.sha384,
-                remote_file.content_hlc,
-            ),
-            std::cmp::Ordering::Equal => {
-                if local_file.sha384.as_slice() >= remote_file.sha384.as_slice() {
-                    (
-                        true,
-                        local_file.byte_len,
-                        local_file.sha384,
-                        local_file.content_hlc,
-                    )
-                } else {
-                    (
-                        false,
-                        remote_file.byte_len,
-                        remote_file.sha384,
-                        remote_file.content_hlc,
-                    )
-                }
+    let (byte_len, sha384, content_hlc) = match local_file.content_hlc.cmp(&remote_file.content_hlc)
+    {
+        std::cmp::Ordering::Greater => (
+            local_file.byte_len,
+            local_file.sha384,
+            local_file.content_hlc,
+        ),
+        std::cmp::Ordering::Less => (
+            remote_file.byte_len,
+            remote_file.sha384,
+            remote_file.content_hlc,
+        ),
+        std::cmp::Ordering::Equal => {
+            if local_file.sha384.as_slice() >= remote_file.sha384.as_slice() {
+                (
+                    local_file.byte_len,
+                    local_file.sha384,
+                    local_file.content_hlc,
+                )
+            } else {
+                (
+                    remote_file.byte_len,
+                    remote_file.sha384,
+                    remote_file.content_hlc,
+                )
             }
-        };
+        }
+    };
+    let final_hlc = winning_clocks.max_clock().max(parent_hlc).max(content_hlc);
+    let mut merged = local.clone();
+    merged.title = title;
+    merged.username = username;
+    merged.notes = notes;
+    merged.folder_id = folder_id;
+    merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
+    merged.hlc = final_hlc;
+    merged.clocks = winning_clocks.into_normalized_option(final_hlc);
+    merged.file = Some(crate::files::FileMeta {
+        parent_id,
+        parent_hlc,
+        byte_len,
+        sha384,
+        content_hlc,
+        local_storage: None,
+    });
     merged.revision = if same_semantic_state(&merged, local) || same_semantic_state(&merged, remote)
     {
         local.revision.max(remote.revision)
@@ -493,14 +576,5 @@ fn merge_file_records(
             .checked_add(1)
             .ok_or(VaultError::Crypto("file revision overflow"))?
     };
-    merged.hlc = merged.hlc.max(parent_hlc).max(content_hlc);
-    merged.file = Some(crate::files::FileMeta {
-        parent_id,
-        parent_hlc,
-        byte_len,
-        sha384,
-        content_hlc,
-        local_storage: None,
-    });
     Ok(merged)
 }

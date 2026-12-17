@@ -461,8 +461,8 @@ fn main() -> anyhow::Result<()> {
             clear_folder,
         } => {
             let mut session = unlock_session(&cli)?;
-            let password = read_password("Entry Password: ")?;
             let existing_folder = session.vault.get_item(id)?.folder_id;
+            let password = read_password("Entry Password: ")?;
             let mut record = make_record(
                 title.clone(),
                 username.clone(),

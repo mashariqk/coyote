@@ -14,22 +14,25 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use common::SimulatedYubiKey;
 use rusqlite::{Connection, params, types::Value};
 use secrecy::SecretString;
+use sha2::{Digest, Sha384};
 use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
     VaultError,
     crypto::{
         DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, DerivedAeadEnvelope, FACTOR_KEYFILE,
-        FACTOR_YUBIKEY, KdfParams, SlotBinding, slot_dek_aad, unwrap_slot_dek,
+        FACTOR_YUBIKEY, KdfParams, SlotBinding, aead_seal_with_subkey, slot_dek_aad,
+        unwrap_slot_dek,
     },
     envelope::{
         MAX_RECORD_CIPHERTEXT_BYTES, MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, RecordKind,
         VaultRecord, decrypt_record, encrypt_record, generate_chaff_record, unpad_payload,
     },
-    files::{DEFAULT_MIME_TYPE, FileMetadataPatch, MAX_FILE_BYTES, NewFileInput},
+    files::{DEFAULT_MIME_TYPE, FileMeta, FileMetadataPatch, MAX_FILE_BYTES, NewFileInput},
     hardware::{
         HardwareKeyProvider, HardwareResponse, NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot,
     },
@@ -39,8 +42,14 @@ use vault_core::{
         HybridEncapsulation, HybridPublicKey, RecipientKeyBundle, SealedShareEnvelope,
         seal_share_payload,
     },
-    storage::{NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault},
-    sync::{HlcClock, HlcTimestamp, MAX_HLC_DRIFT_MS, MAX_REMOTE_HLC_LOGICAL},
+    sharing::{
+        FolderKeyGrant, SharedFolderSyncBundle, grants_sha384, locked_fek_base64, shared_sync_aad,
+    },
+    storage::{FORMAT_VERSION, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault},
+    sync::{
+        FieldClocks, HlcClock, HlcTimestamp, MAX_HLC_DRIFT_MS, MAX_REMOTE_HLC_LOGICAL,
+        SyncWirePayload, SyncedFilePayload, merge_crdt_records, pad_sync_bytes,
+    },
 };
 use zeroize::Zeroizing;
 
@@ -71,6 +80,54 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         clocks: None,
         shared_folder: None,
         file: None,
+    }
+}
+
+fn folder_grant_aad(folder_id: Uuid, key_epoch: u64) -> Vec<u8> {
+    let mut aad = b"coyote:v1:cnsa2:folder-grant-aad:".to_vec();
+    aad.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    aad.extend_from_slice(folder_id.as_bytes());
+    aad.extend_from_slice(&key_epoch.to_le_bytes());
+    aad
+}
+
+fn open_folder_grant(
+    vault: &Vault,
+    envelope: &SealedShareEnvelope,
+    folder_id: Uuid,
+    key_epoch: u64,
+) -> Result<(FolderKeyGrant, LockedKey), VaultError> {
+    let padded = vault.open_shared_payload(envelope, &folder_grant_aad(folder_id, key_epoch))?;
+    let serialized = unpad_payload(&padded)?;
+    let grant: FolderKeyGrant =
+        serde_json::from_slice(serialized).map_err(|_| VaultError::AuthenticationFailed)?;
+    let fek = locked_fek_base64(&grant.fek_base64)?;
+    Ok((grant, fek))
+}
+
+fn forge_shared_bundle(
+    folder_id: Uuid,
+    key_epoch: u64,
+    recipient_grants: Vec<SealedShareEnvelope>,
+    wire: SyncWirePayload,
+    fek: &LockedKey,
+) -> SharedFolderSyncBundle {
+    let serialized = serde_json::to_vec(&wire).unwrap();
+    let padded = pad_sync_bytes(&serialized).unwrap();
+    let grant_hash = grants_sha384(&recipient_grants).unwrap();
+    let encrypted_items = aead_seal_with_subkey(
+        fek.expose(),
+        b"coyote:v1:cnsa2:shared-folder-sync-subkey",
+        &padded,
+        &shared_sync_aad(FORMAT_VERSION, &folder_id, key_epoch, &grant_hash),
+    )
+    .unwrap();
+    SharedFolderSyncBundle {
+        version: FORMAT_VERSION,
+        folder_id,
+        key_epoch,
+        recipient_grants,
+        encrypted_items,
     }
 }
 
@@ -2228,12 +2285,104 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
     let mut shared = record("shared", "user", "password");
     shared.folder_id = Some(folder_id);
     alice.add_item(&shared).unwrap();
-    bob.merge_shared_folder_bundle(&alice.export_shared_folder_bundle(&folder_id).unwrap())
-        .unwrap();
+    let epoch_one = alice.export_shared_folder_bundle(&folder_id).unwrap();
+    bob.merge_shared_folder_bundle(&epoch_one).unwrap();
+    let (_, fek) = open_folder_grant(
+        &alice,
+        epoch_one.recipient_grants.first().unwrap(),
+        folder_id,
+        1,
+    )
+    .unwrap();
+    let attack_hlc = HlcTimestamp {
+        wall_ms: 1_700_000_100_000,
+        logical: 0,
+        node_id: 99,
+    };
+    let mut forged_personal = record("forged-personal", "attacker", "forged-password");
+    forged_personal.folder_id = Some(folder_id);
+    forged_personal.revision = 2;
+    forged_personal.hlc = attack_hlc;
+    let forged_tombstone = forged_personal.scrubbed_tombstone(attack_hlc);
+    for attack in [forged_personal, forged_tombstone] {
+        let forged = forge_shared_bundle(
+            folder_id,
+            1,
+            Vec::new(),
+            SyncWirePayload {
+                records: vec![(personal, attack)],
+                files: Vec::new(),
+            },
+            &fek,
+        );
+        assert_authentication_failed(bob.merge_shared_folder_bundle(&forged));
+    }
+
+    let mut forged_other_folder = record("forged-folder", "attacker", "forged-password");
+    forged_other_folder.folder_id = Some(folder_id);
+    forged_other_folder.revision = 2;
+    forged_other_folder.hlc = attack_hlc;
+    let forged = forge_shared_bundle(
+        folder_id,
+        1,
+        Vec::new(),
+        SyncWirePayload {
+            records: vec![(other_folder, forged_other_folder)],
+            files: Vec::new(),
+        },
+        &fek,
+    );
+    assert_authentication_failed(bob.merge_shared_folder_bundle(&forged));
+
+    let payload = b"forged attachment";
+    let file_id = Uuid::new_v4();
+    let forged_file = VaultRecord {
+        kind: RecordKind::File,
+        revision: 1,
+        title: "forged.bin".into(),
+        username: DEFAULT_MIME_TYPE.into(),
+        password: String::new(),
+        url: None,
+        notes: None,
+        updated_at_unix: 1_700_000_100,
+        folder_id: Some(folder_id),
+        hlc: attack_hlc,
+        clocks: None,
+        shared_folder: None,
+        file: Some(FileMeta {
+            parent_id: Some(personal),
+            parent_hlc: attack_hlc,
+            byte_len: payload.len() as u32,
+            sha384: Sha384::digest(payload).into(),
+            content_hlc: attack_hlc,
+            local_storage: None,
+        }),
+    };
+    let forged = forge_shared_bundle(
+        folder_id,
+        1,
+        Vec::new(),
+        SyncWirePayload {
+            records: vec![(file_id, forged_file)],
+            files: vec![SyncedFilePayload {
+                file_id,
+                sha384: Sha384::digest(payload).into(),
+                data_base64: STANDARD_NO_PAD.encode(payload),
+            }],
+        },
+        &fek,
+    );
+    assert_authentication_failed(bob.merge_shared_folder_bundle(&forged));
     assert_eq!(bob.get_item(&personal).unwrap().title, "bob-personal");
     assert!(bob.list_shared_folders().unwrap().iter().any(|folder| {
         folder.folder_id == other_folder && folder.name == "Bob personal folder"
     }));
+    assert!(
+        bob.list_files()
+            .unwrap()
+            .iter()
+            .all(|file| file.id != file_id)
+    );
 }
 
 fn file_input<'a>(
@@ -2707,6 +2856,23 @@ fn test_non_owner_and_revoked_member_cannot_forge_epoch_rotation_or_unaccepted_f
     let bundle = alice.export_shared_folder_bundle(&folder).unwrap();
     bob.merge_shared_folder_bundle(&bundle).unwrap();
     carol.merge_shared_folder_bundle(&bundle).unwrap();
+    let (_, carol_epoch_one_fek) = bundle
+        .recipient_grants
+        .iter()
+        .find_map(|grant| open_folder_grant(&carol, grant, folder, 1).ok())
+        .unwrap();
+    let dummy_grants = vec![seal_share_payload(carol.public_key(), &[0u8; 512], b"dummy").unwrap()];
+    let carol_forged_epoch_two = forge_shared_bundle(
+        folder,
+        2,
+        dummy_grants,
+        SyncWirePayload {
+            records: Vec::new(),
+            files: Vec::new(),
+        },
+        &carol_epoch_one_fek,
+    );
+    assert_authentication_failed(bob.merge_shared_folder_bundle(&carol_forged_epoch_two));
 
     let mut forged = bundle.clone();
     forged.key_epoch = 2;
@@ -2726,4 +2892,168 @@ fn test_non_owner_and_revoked_member_cannot_forge_epoch_rotation_or_unaccepted_f
     let unaccepted = init_vault(&directory.path().join("unaccepted.vault"), OLD_PASSWORD).0;
     let mut unaccepted = unaccepted;
     assert_authentication_failed(unaccepted.merge_shared_folder_bundle(&bundle));
+}
+
+#[test]
+fn test_file_crdt_concurrent_rename_and_content_replace_is_commutative_and_preserves_metadata_clocks()
+ {
+    let t1 = HlcTimestamp {
+        wall_ms: 1_700_000_000_000,
+        logical: 0,
+        node_id: 1,
+    };
+    let t2 = HlcTimestamp {
+        wall_ms: 1_700_000_001_000,
+        logical: 0,
+        node_id: 2,
+    };
+    let t3 = HlcTimestamp {
+        wall_ms: 1_700_000_002_000,
+        logical: 0,
+        node_id: 3,
+    };
+    let mut original = record("original.bin", DEFAULT_MIME_TYPE, "");
+    original.kind = RecordKind::File;
+    original.url = None;
+    original.notes = None;
+    original.hlc = t1;
+    original.file = Some(FileMeta {
+        parent_id: None,
+        parent_hlc: t1,
+        byte_len: 4,
+        sha384: [1u8; 48],
+        content_hlc: t1,
+        local_storage: None,
+    });
+
+    let mut renamed = original.clone();
+    renamed.title = "from-a.bin".into();
+    renamed.revision = 2;
+    renamed.hlc = t2;
+    renamed.clocks = Some(FieldClocks {
+        title: t2,
+        ..FieldClocks::uniform(t1)
+    });
+    let mut replaced = original.clone();
+    replaced.revision = 2;
+    replaced.hlc = t3;
+    replaced.clocks = Some(FieldClocks::uniform(t1));
+    if let Some(meta) = replaced.file.as_mut() {
+        meta.byte_len = 8;
+        meta.sha384 = [2u8; 48];
+        meta.content_hlc = t3;
+    }
+
+    let rename_then_replace = merge_crdt_records(&renamed, &replaced).unwrap();
+    let replace_then_rename = merge_crdt_records(&replaced, &renamed).unwrap();
+    assert_eq!(rename_then_replace, replace_then_rename);
+    assert_eq!(rename_then_replace.revision, 3);
+    assert_eq!(rename_then_replace.title, "from-a.bin");
+    assert_eq!(
+        rename_then_replace.clocks.unwrap().title,
+        t2,
+        "content replacement must not inflate the filename clock"
+    );
+
+    let mut rename_c = original.clone();
+    rename_c.title = "from-c.bin".into();
+    rename_c.revision = 2;
+    rename_c.hlc = t2;
+    rename_c.clocks = Some(FieldClocks {
+        title: t2,
+        ..FieldClocks::uniform(t1)
+    });
+    let replacement_first = merge_crdt_records(&original, &replaced).unwrap();
+    let rename_first = merge_crdt_records(&original, &rename_c).unwrap();
+    let order_one = merge_crdt_records(&replacement_first, &rename_c).unwrap();
+    let order_two = merge_crdt_records(&rename_c, &replacement_first).unwrap();
+    let order_three = merge_crdt_records(&rename_first, &replaced).unwrap();
+    let order_four = merge_crdt_records(&replaced, &rename_first).unwrap();
+    assert_eq!(order_one, order_two);
+    assert_eq!(order_one, order_three);
+    assert_eq!(order_one, order_four);
+    assert_eq!(order_one.revision, 3);
+    assert_eq!(order_one.title, "from-c.bin");
+    assert_eq!(order_one.clocks.unwrap().title, t2);
+    assert_eq!(order_one.file.as_ref().unwrap().content_hlc, t3);
+}
+
+#[test]
+fn test_attachment_limit_enforced_when_attaching_existing_standalone_file_and_self_update_allowed()
+{
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("attachment-limit.vault");
+    let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let login = vault
+        .add_item(&record("attachment-parent", "user", "password"))
+        .unwrap();
+    let mut attached = Vec::new();
+    for index in 0..8 {
+        attached.push(
+            vault
+                .add_file(file_input(
+                    &format!("attached-{index}.bin"),
+                    b"attachment",
+                    Some(login),
+                    None,
+                ))
+                .unwrap(),
+        );
+    }
+    let standalone = vault
+        .add_file(file_input("standalone.bin", b"standalone", None, None))
+        .unwrap();
+    let standalone_summary = vault
+        .list_files()
+        .unwrap()
+        .into_iter()
+        .find(|file| file.id == standalone)
+        .unwrap();
+    let result = vault.update_file_metadata(
+        &standalone,
+        FileMetadataPatch {
+            filename: standalone_summary.filename.clone(),
+            mime_type: standalone_summary.mime_type.clone(),
+            notes: standalone_summary.notes.clone(),
+            updated_at_unix: standalone_summary.updated_at_unix,
+            folder_id: standalone_summary.folder_id,
+            parent_id: Some(login),
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(VaultError::Crypto("maximum attachment count reached"))
+    ));
+
+    let attached_id = *attached.first().unwrap();
+    let attached_summary = vault
+        .list_files()
+        .unwrap()
+        .into_iter()
+        .find(|file| file.id == attached_id)
+        .unwrap();
+    let revision = vault
+        .update_file_metadata(
+            &attached_id,
+            FileMetadataPatch {
+                filename: "renamed-attached.bin".into(),
+                mime_type: attached_summary.mime_type.clone(),
+                notes: attached_summary.notes.clone(),
+                updated_at_unix: attached_summary.updated_at_unix + 1,
+                folder_id: attached_summary.folder_id,
+                parent_id: Some(login),
+            },
+        )
+        .unwrap();
+    assert_eq!(revision, 2);
+    assert_eq!(
+        vault
+            .list_files()
+            .unwrap()
+            .iter()
+            .find(|file| file.id == attached_id)
+            .unwrap()
+            .filename,
+        "renamed-attached.bin"
+    );
 }
