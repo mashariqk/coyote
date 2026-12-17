@@ -6,7 +6,8 @@ members = ["crates/vault-core", "crates/vault-cli"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-homepage = "https://github.com/mashariqk/coyote"
+repository = "https://github.com/mashariqk/coyote"
+rust-version = "1.89"
 
 [workspace.dependencies]
 argon2 = "0.6"

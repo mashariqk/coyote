@@ -105,6 +105,7 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         assert!(!manifest.contains("git ="));
     }
     let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(root_manifest.contains("rust-version = \"1.89\""));
     for setting in [
         "[profile.release]",
         "lto = true",
@@ -265,9 +266,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(ci.contains("  pull_request:"));
     assert!(ci.contains("guardrails:"));
     assert!(ci.contains("supply-chain:"));
-    assert!(ci.contains(
-        "github.event_name == 'pull_request' && fromJSON('[\"ubuntu-latest\"]') || fromJSON('[\"ubuntu-latest\", \"macos-latest\", \"windows-latest\"]')"
-    ));
+    assert!(ci.contains("os: [ubuntu-latest, macos-latest, windows-latest]"));
 
     let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     assert!(release.contains("--verify-tag"));

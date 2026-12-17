@@ -32,11 +32,19 @@ pub struct KdbxImportOptions {
 pub struct KdbxImportReport {
     pub imported_count: usize,
     pub skipped_recycle_bin: usize,
+    pub skipped_attachments: usize,
 }
 
 pub struct ExtractedKdbxBatch {
     pub records: Zeroizing<Vec<VaultRecord>>,
     pub skipped_recycle_bin: usize,
+    pub skipped_attachments: usize,
+}
+
+#[derive(Default)]
+struct ImportStats {
+    skipped_recycle_bin: usize,
+    skipped_attachments: usize,
 }
 
 pub fn validate_kdbx_paths(
@@ -122,7 +130,7 @@ pub fn extract_kdbx_with_credentials(
     } else {
         db.meta.recyclebin_uuid
     };
-    let mut skipped_recycle_bin = 0usize;
+    let mut stats = ImportStats::default();
     let mut records = Zeroizing::new(Vec::new());
     let updated_at_unix = current_unix_time()?;
     visit_group(
@@ -132,12 +140,13 @@ pub fn extract_kdbx_with_credentials(
         recycle_bin,
         updated_at_unix,
         &mut records,
-        &mut skipped_recycle_bin,
+        &mut stats,
     )?;
     drop(db);
     Ok(ExtractedKdbxBatch {
         records,
-        skipped_recycle_bin,
+        skipped_recycle_bin: stats.skipped_recycle_bin,
+        skipped_attachments: stats.skipped_attachments,
     })
 }
 
@@ -184,6 +193,7 @@ pub fn import_kdbx_with_credentials(
     let report = KdbxImportReport {
         imported_count: batch.records.len(),
         skipped_recycle_bin: batch.skipped_recycle_bin,
+        skipped_attachments: batch.skipped_attachments,
     };
     if !options.dry_run {
         vault.import_items(&batch.records)?;
@@ -248,10 +258,10 @@ fn visit_group(
     recycle_bin: Option<uuid::Uuid>,
     updated_at_unix: i64,
     records: &mut Vec<VaultRecord>,
-    skipped_recycle_bin: &mut usize,
+    stats: &mut ImportStats,
 ) -> anyhow::Result<()> {
     if recycle_bin == Some(group.id().uuid()) {
-        *skipped_recycle_bin += count_entries(group);
+        stats.skipped_recycle_bin += count_entries(group);
         return Ok(());
     }
     let path = if is_root {
@@ -264,6 +274,7 @@ fn visit_group(
         format!("{parent_path} / {}", group.name.trim())
     };
     for entry in group.entries() {
+        stats.skipped_attachments += entry.attachments().count();
         records.push(map_entry(&entry, &path, updated_at_unix));
     }
     for child in group.groups() {
@@ -274,7 +285,7 @@ fn visit_group(
             recycle_bin,
             updated_at_unix,
             records,
-            skipped_recycle_bin,
+            stats,
         )?;
     }
     Ok(())
@@ -468,6 +479,42 @@ mod tests {
                 assert!(!contains_bytes(&wal, sentinel.as_bytes()));
             }
         }
+    }
+
+    #[test]
+    fn kdbx4_binary_attachment_is_counted_while_text_fields_import() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("attachment.kdbx");
+        let mut db = Database::new();
+        db.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Attachment entry");
+            entry.set_unprotected(fields::USERNAME, "attachment-user");
+            entry.set_protected(fields::PASSWORD, ENTRY_PASSWORD);
+            entry.add_attachment(
+                "recovery.bin",
+                keepass::db::Value::protected(vec![0x00, 0x42, 0xff]),
+            );
+        });
+        let mut encoded = Vec::new();
+        db.save(
+            &mut encoded,
+            DatabaseKey::new().with_password(KDBX_PASSWORD),
+        )
+        .unwrap();
+        fs_write(&path, &encoded);
+
+        let batch = extract_kdbx_with_credentials(
+            &path,
+            Some(&SecretString::from(KDBX_PASSWORD)),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(batch.skipped_attachments, 1);
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.records[0].title, "Attachment entry");
+        assert_eq!(batch.records[0].username, "attachment-user");
+        assert_eq!(batch.records[0].password, ENTRY_PASSWORD);
     }
 
     #[test]

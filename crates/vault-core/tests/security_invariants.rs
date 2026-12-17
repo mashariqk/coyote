@@ -24,7 +24,7 @@ use vault_core::{
     crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, DerivedAeadEnvelope, KdfParams},
     envelope::{
         MAX_RECORD_CIPHERTEXT_BYTES, MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, RecordKind,
-        VaultRecord, encrypt_record, generate_chaff_record,
+        VaultRecord, decrypt_record, encrypt_record, generate_chaff_record, unpad_payload,
     },
     hardware::{
         HardwareKeyProvider, HardwareResponse, NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot,
@@ -134,6 +134,26 @@ impl HardwareKeyProvider for BackupOnlyProvider<'_> {
             return Err(VaultError::HardwareKey("slot 1 key unplugged".into()));
         }
         self.backup.challenge_response(config, challenge)
+    }
+}
+
+struct SerialSkipAndTimeoutProvider;
+
+impl HardwareKeyProvider for SerialSkipAndTimeoutProvider {
+    fn challenge_response(
+        &self,
+        config: &YubiKeyConfig,
+        _challenge: &[u8; 32],
+    ) -> Result<HardwareResponse, VaultError> {
+        match config {
+            YubiKeyConfig::OtpHmacSha1 {
+                serial: Some(1), ..
+            } => Err(VaultError::AuthenticationFailed),
+            YubiKeyConfig::OtpHmacSha1 {
+                serial: Some(2), ..
+            } => Err(VaultError::HardwareKey("timed out".into())),
+            _ => Err(VaultError::AuthenticationFailed),
+        }
     }
 }
 
@@ -1111,6 +1131,41 @@ fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
 }
 
 #[test]
+fn test_hardware_provider_cannot_unlock_keyfile_only_slot() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("keyfile-only.vault");
+    let (vault, key) = init_vault(&path, OLD_PASSWORD);
+    drop(vault);
+    let keyfile = derive_keyfile_slices_factor(&[key.as_bytes()]).unwrap();
+    let yk = SimulatedYubiKey::new([0x31; 20], [0x32; 32], Some(1), vec![0x33; 32]).unwrap();
+    assert_authentication_failed(Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&keyfile),
+            hardware_provider: Some(&yk),
+            target_slot_id: None,
+        },
+    ));
+}
+
+#[test]
+fn test_nonminimal_padding_and_unaligned_ciphertext_fail_closed() {
+    let dek = LockedKey::generate().unwrap();
+    let envelope = DerivedAeadEnvelope {
+        salt: [0u8; 32],
+        nonce: [0u8; 12],
+        ciphertext: vec![0u8; 529],
+    };
+    assert_authentication_failed(decrypt_record(&dek, &Uuid::from_u128(1), 1, &envelope));
+
+    let mut padded = vec![0u8; 1024];
+    padded[0] = b'a';
+    padded[1] = 0x80;
+    assert_authentication_failed(unpad_payload(&padded));
+}
+
+#[test]
 fn test_default_keyfile_fallback_unlocks_3_factor_and_ignores_unrelated_keyfile_on_2_factor_yubikey()
  {
     let directory = TempDir::new().unwrap();
@@ -1273,6 +1328,17 @@ fn test_multi_slot_yubikey_prefers_auth_failure_over_earlier_unplugged_slot_erro
         },
     );
     assert!(matches!(fatal, Err(VaultError::MemoryLock(_))));
+
+    let timed_out = Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            hardware_provider: Some(&SerialSkipAndTimeoutProvider),
+            target_slot_id: None,
+        },
+    );
+    assert!(matches!(timed_out, Err(VaultError::HardwareKey(_))));
 }
 
 #[test]

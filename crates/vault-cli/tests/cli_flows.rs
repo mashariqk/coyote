@@ -80,6 +80,23 @@ fn init_rejects_empty_label_before_prompting_or_creating_files() {
     assert!(!directory.path().join("coyote.key").exists());
 }
 
+#[test]
+fn init_rejects_missing_parent_directory_before_prompting() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("missing_subdir/coyote.vault");
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("init")
+        .arg("--vault")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("parent directory"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Master Password"));
+    assert!(!path.exists());
+}
+
 #[cfg(feature = "kdbx-import")]
 #[test]
 fn import_kdbx_rejects_missing_file_and_directory_before_prompting() {

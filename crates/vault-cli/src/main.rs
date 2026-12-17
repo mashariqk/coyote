@@ -194,6 +194,7 @@ fn main() -> anyhow::Result<()> {
         Command::Keyfile {
             command: KeyfileCommand::Generate { path },
         } => {
+            validate_parent_dir(path)?;
             generate_keyfile(path)?;
             println!("Generated keyfile: {}", path.display());
             Ok(())
@@ -227,6 +228,12 @@ fn main() -> anyhow::Result<()> {
                     kdbx_key_file.as_deref(),
                     *include_recycle_bin,
                 )?;
+                if batch.skipped_attachments > 0 {
+                    eprintln!(
+                        "Warning: skipped {} binary attachment(s); Coyote stores text credentials and notes only — retain your .kdbx backup for attached files",
+                        batch.skipped_attachments
+                    );
+                }
                 if *dry_run {
                     println!(
                         "Dry run: found {} importable entries (skipped {} recycle-bin entries); vault unchanged",
@@ -350,6 +357,7 @@ fn main() -> anyhow::Result<()> {
         Command::RotatePassword => rotate_password(&cli),
         Command::ExportPubkey { out } => {
             if let Some(path) = out {
+                validate_parent_dir(path)?;
                 if path.symlink_metadata().is_ok() {
                     bail!("refusing to overwrite existing file: {}", path.display());
                 }
@@ -458,6 +466,15 @@ fn init(
     yubikey_fido2: bool,
 ) -> anyhow::Result<()> {
     validate_slot_label(label)?;
+    validate_parent_dir(&cli.vault)?;
+    if cli.key_file.is_empty() && !cli.no_key_file {
+        validate_parent_dir(Path::new(DEFAULT_KEYFILE))?;
+    }
+    for path in &cli.key_file {
+        if path.symlink_metadata().is_err() {
+            validate_parent_dir(path)?;
+        }
+    }
     if cli.vault.symlink_metadata().is_ok() {
         bail!("vault path already exists: {}", cli.vault.display());
     }
@@ -626,12 +643,14 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
     if !has_explicit_factor {
         bail!("slot add requires an explicit new-slot possession factor");
     }
-    if let Some(path) = options.generate_key_file
-        && (path.symlink_metadata().is_ok()
+    if let Some(path) = options.generate_key_file {
+        validate_parent_dir(path)?;
+        if path.symlink_metadata().is_ok()
             || path == cli.vault
-            || options.new_key_files.contains(&path.to_path_buf()))
-    {
-        bail!("generated keyfile path exists or overlaps another protected path");
+            || options.new_key_files.contains(&path.to_path_buf())
+        {
+            bail!("generated keyfile path exists or overlaps another protected path");
+        }
     }
     let pre_derived_keyfile = if options.generate_key_file.is_none()
         && !options.new_key_files.is_empty()
@@ -889,6 +908,19 @@ fn generate_keyfile(path: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("failed to create keyfile {}", path.display()))?;
     file.write_all(material.as_bytes())?;
     file.sync_all()?;
+    Ok(())
+}
+
+fn validate_parent_dir(path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let metadata = fs::metadata(parent)
+            .with_context(|| format!("parent directory is unavailable: {}", parent.display()))?;
+        if !metadata.is_dir() {
+            bail!("parent path is not a directory: {}", parent.display());
+        }
+    }
     Ok(())
 }
 

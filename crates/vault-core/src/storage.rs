@@ -863,6 +863,17 @@ fn slot_keyfile_matches(
     }
 }
 
+enum SlotUnlockError {
+    PreChallengeAuthenticationFailed,
+    Other(VaultError),
+}
+
+impl From<VaultError> for SlotUnlockError {
+    fn from(error: VaultError) -> Self {
+        Self::Other(error)
+    }
+}
+
 fn try_unlock_slots(
     slots: &[KeySlot],
     public_key: &HybridPublicKey,
@@ -875,31 +886,31 @@ fn try_unlock_slots(
             .iter()
             .find(|slot| slot.slot_id == target)
             .ok_or(VaultError::AuthenticationFailed)?;
-        let hardware_available =
-            slot.factor_mask & FACTOR_YUBIKEY == 0 || factors.hardware_provider.is_some();
-        if slot_keyfile_matches(slot, factors, default_keyfile) && hardware_available {
+        let hardware_matches =
+            (slot.factor_mask & FACTOR_YUBIKEY != 0) == factors.hardware_provider.is_some();
+        if slot_keyfile_matches(slot, factors, default_keyfile) && hardware_matches {
             candidates.push(slot);
         }
     } else {
         for slot in slots {
-            let hardware_available =
-                slot.factor_mask & FACTOR_YUBIKEY == 0 || factors.hardware_provider.is_some();
-            if slot_keyfile_matches(slot, factors, default_keyfile) && hardware_available {
+            let hardware_matches =
+                (slot.factor_mask & FACTOR_YUBIKEY != 0) == factors.hardware_provider.is_some();
+            if slot_keyfile_matches(slot, factors, default_keyfile) && hardware_matches {
                 candidates.push(slot);
             }
-        }
-        if factors.hardware_provider.is_some() {
-            candidates.sort_by_key(|slot| slot.factor_mask & FACTOR_YUBIKEY == 0);
         }
     }
 
     if candidates.is_empty() {
+        let mut inspected = slots.iter().filter(|slot| {
+            factors
+                .target_slot_id
+                .is_none_or(|target| slot.slot_id == target)
+        });
         let missing_hardware = factors.hardware_provider.is_none()
-            && slots.iter().any(|slot| {
+            && inspected.any(|slot| {
                 slot.factor_mask & FACTOR_YUBIKEY != 0
-                    && ((slot.factor_mask & FACTOR_KEYFILE != 0)
-                        == factors.keyfile_factor.is_some()
-                        || (factors.keyfile_factor.is_none() && default_keyfile.is_some()))
+                    && slot_keyfile_matches(slot, factors, default_keyfile)
             });
         if missing_hardware {
             return Err(VaultError::HardwareKey(
@@ -910,16 +921,22 @@ fn try_unlock_slots(
     }
 
     let mut hardware_error = None;
-    let mut saw_auth_failure = false;
+    let mut saw_crypto_auth_failure = false;
     for slot in candidates {
         match attempt_slot_unlock(slot, public_key, factors, default_keyfile) {
             Ok(dek) => return Ok((slot.slot_id, dek)),
-            Err(err @ (VaultError::MemoryLock(_) | VaultError::Rng)) => return Err(err),
-            Err(VaultError::HardwareKey(message)) => hardware_error = Some(message),
-            Err(_) => saw_auth_failure = true,
+            Err(SlotUnlockError::PreChallengeAuthenticationFailed) => {}
+            Err(SlotUnlockError::Other(VaultError::MemoryLock(message))) => {
+                return Err(VaultError::MemoryLock(message));
+            }
+            Err(SlotUnlockError::Other(VaultError::Rng)) => return Err(VaultError::Rng),
+            Err(SlotUnlockError::Other(VaultError::HardwareKey(message))) => {
+                hardware_error = Some(message);
+            }
+            Err(SlotUnlockError::Other(_)) => saw_crypto_auth_failure = true,
         }
     }
-    if !saw_auth_failure && let Some(message) = hardware_error {
+    if !saw_crypto_auth_failure && let Some(message) = hardware_error {
         return Err(VaultError::HardwareKey(message));
     }
     Err(VaultError::AuthenticationFailed)
@@ -930,11 +947,11 @@ fn attempt_slot_unlock(
     public_key: &HybridPublicKey,
     factors: &UnlockFactors<'_>,
     default_keyfile: Option<&LockedKey>,
-) -> Result<LockedKey, VaultError> {
+) -> Result<LockedKey, SlotUnlockError> {
     let requires_keyfile = slot.factor_mask & FACTOR_KEYFILE != 0;
     let keyfile_factor = if let Some(explicit) = factors.keyfile_factor {
         if !requires_keyfile {
-            return Err(VaultError::AuthenticationFailed);
+            return Err(VaultError::AuthenticationFailed.into());
         }
         Some(explicit)
     } else if let Some(default) = default_keyfile {
@@ -945,7 +962,7 @@ fn attempt_slot_unlock(
         }
     } else {
         if requires_keyfile {
-            return Err(VaultError::AuthenticationFailed);
+            return Err(VaultError::AuthenticationFailed.into());
         }
         None
     };
@@ -954,14 +971,22 @@ fn attempt_slot_unlock(
         let provider = factors
             .hardware_provider
             .ok_or(VaultError::AuthenticationFailed)?;
-        let response = provider.challenge_response(config, challenge)?;
+        let response = provider
+            .challenge_response(config, challenge)
+            .map_err(|error| {
+                if matches!(error, VaultError::AuthenticationFailed) {
+                    SlotUnlockError::PreChallengeAuthenticationFailed
+                } else {
+                    SlotUnlockError::Other(error)
+                }
+            })?;
         yubikey_factor = Some(derive_hardware_factor(config, challenge, response)?);
     }
     let (factor_mask, pepper) =
         derive_composite_pepper(&slot.params.salt, keyfile_factor, yubikey_factor.as_ref())?;
     drop(yubikey_factor);
     if factor_mask != slot.factor_mask {
-        return Err(VaultError::AuthenticationFailed);
+        return Err(VaultError::AuthenticationFailed.into());
     }
     let kek =
         derive_slot_kek(factors.master_password, &pepper, &slot.params).map_err(

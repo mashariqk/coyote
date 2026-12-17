@@ -3,7 +3,8 @@ name = "vault-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Coyote zero-knowledge, post-quantum command-line password manager"
 
 [features]

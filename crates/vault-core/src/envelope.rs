@@ -87,7 +87,9 @@ pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], VaultError> {
         .iter()
         .rposition(|byte| *byte != 0)
         .ok_or(VaultError::AuthenticationFailed)?;
-    if padded.get(marker_index) != Some(&0x80) {
+    if padded.get(marker_index) != Some(&0x80)
+        || padded.len().saturating_sub(marker_index) > PAD_BLOCK_SIZE
+    {
         return Err(VaultError::AuthenticationFailed);
     }
     padded
@@ -126,9 +128,13 @@ pub fn decrypt_record(
     revision: u64,
     envelope: &DerivedAeadEnvelope,
 ) -> Result<VaultRecord, VaultError> {
-    if envelope.ciphertext.len() < PAD_BLOCK_SIZE + 16
-        || envelope.ciphertext.len() > MAX_RECORD_CIPHERTEXT_BYTES
-    {
+    let valid_len = envelope.ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES
+        && envelope
+            .ciphertext
+            .len()
+            .checked_sub(16)
+            .is_some_and(|len| len >= PAD_BLOCK_SIZE && len.is_multiple_of(PAD_BLOCK_SIZE));
+    if !valid_len {
         return Err(VaultError::AuthenticationFailed);
     }
     let padded = aead_open_with_subkey(
