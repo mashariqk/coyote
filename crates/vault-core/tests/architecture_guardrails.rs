@@ -236,7 +236,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     for workflow in ["ci.yml", "release.yml"] {
         let path = root.join(".github/workflows").join(workflow);
         assert!(path.exists());
-        let source = fs::read_to_string(path).unwrap();
+        let source = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         assert!(source.contains("permissions:\n  contents: read"));
         assert!(!source.contains("actions/checkout"));
         assert!(
