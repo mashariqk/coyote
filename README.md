@@ -145,20 +145,23 @@ Coyote never accepts passwords via CLI flags or environment variables—all secr
 # Bind multiple arbitrary binary keyfiles in an order-sensitive factor
 ./target/release/coyote -k primary.key -k emergency.key init
 
-# Enroll a YubiKey OTP HMAC-SHA1 slot without a keyfile
-./target/release/coyote init --no-key-file --yubikey-slot 2
-
-# List active and backup unlock slots, then add or revoke recovery factors
+# Manage unlock slots on a keyfile-unlocked vault (omit --yubikey when unlocking without hardware)
 ./target/release/coyote slot list
-./target/release/coyote slot add --label "Backup YubiKey" --yubikey --yubikey-slot 2 --new-yubikey-serial <SERIAL> --same-password
+./target/release/coyote slot add --label "Primary YubiKey" --yubikey-slot 2 --new-yubikey-serial <SERIAL> --same-password
 ./target/release/coyote slot add --label "Emergency Key" --generate-key-file emergency.key
 ./target/release/coyote slot revoke <SLOT_UUID>
 # Revoking the active slot requires an explicit override to prevent accidental self-lockout
 ./target/release/coyote slot revoke <ACTIVE_SLOT_UUID> --allow-active
 
+# Enroll a YubiKey-only OTP HMAC-SHA1 vault, then pass --yubikey when unlocking it
+./target/release/coyote init --no-key-file --yubikey-slot 2
+./target/release/coyote --yubikey list
+./target/release/coyote --yubikey slot add --label "Backup YubiKey" --yubikey-slot 2 --new-yubikey-serial <SERIAL> --same-password
+
 # Optional direct FIDO2 hmac-secret enrollment and unlock
 cargo build --release --features fido2-hid
 ./target/release/coyote init --no-key-file --yubikey-fido2
+./target/release/coyote --yubikey list
 
 # Import KeePassXC entries without exposing KDBX credentials as arguments
 ./target/release/coyote import-kdbx Passwords.kdbx
@@ -167,7 +170,7 @@ cargo build --release --features fido2-hid
 ./target/release/coyote import-kdbx Passwords.kdbx --include-recycle-bin
 ```
 
-YubiKey OTP challenge-response uses `ykman` from `yubikey-manager` across Linux, macOS, and Windows. FIDO2 `hmac-secret` uses native HID when built with `--features fido2-hid`. Up to 16 independent slots can protect the same DEK, allowing backup YubiKeys and offline emergency keyfiles without changing the vault's hybrid public key.
+YubiKey OTP challenge-response uses `ykman` from `yubikey-manager` across Linux, macOS, and Windows. FIDO2 `hmac-secret` uses native HID when built with `--features fido2-hid`. Pass global `--yubikey` (or `--yubikey-serial <SERIAL>`) whenever unlocking via an existing hardware-backed slot, and omit `--yubikey` when unlocking via a keyfile-only slot (including when running `slot add` to enroll your first YubiKey). Up to 16 independent slots can protect the same DEK, allowing backup YubiKeys and offline emergency keyfiles without changing the vault's hybrid public key.
 
 ---
 
