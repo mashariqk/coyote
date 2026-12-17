@@ -218,6 +218,11 @@ jobs:
               exit 1
             fi
           fi
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            "target/${{ matrix.target }}/release/coyote.exe" notice >/dev/null
+          else
+            "target/${{ matrix.target }}/release/coyote" notice >/dev/null
+          fi
 
       - name: Package binary with Apache-2.0 LICENSE and NOTICE
         shell: bash

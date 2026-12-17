@@ -1,9 +1,7 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(feature = "fido2-hid")]
-use std::sync::Mutex;
-use std::{io::ErrorKind, process::Command};
+use std::{io::ErrorKind, process::Command, sync::Mutex};
 
 use vault_core::{
     VaultError,
@@ -13,6 +11,7 @@ use zeroize::Zeroizing;
 
 pub struct CliHardwareProvider {
     pub serial_override: Option<u32>,
+    cached_otp_serials: Mutex<Option<Option<Vec<u32>>>>,
     #[cfg(feature = "fido2-hid")]
     cached_fido2_pin: Mutex<Option<Zeroizing<String>>>,
 }
@@ -21,9 +20,34 @@ impl CliHardwareProvider {
     pub fn new(serial_override: Option<u32>) -> Self {
         Self {
             serial_override,
+            cached_otp_serials: Mutex::new(None),
             #[cfg(feature = "fido2-hid")]
             cached_fido2_pin: Mutex::new(None),
         }
+    }
+
+    fn connected_otp_serials(&self) -> Option<Vec<u32>> {
+        let mut cached = self.cached_otp_serials.lock().ok()?;
+        if let Some(serials) = cached.as_ref() {
+            return serials.clone();
+        }
+        let serials = Command::new("ykman")
+            .args(["list", "--serials"])
+            .output()
+            .ok()
+            .and_then(|output| {
+                if !output.status.success() {
+                    return None;
+                }
+                let text = String::from_utf8(output.stdout).ok()?;
+                Some(
+                    text.lines()
+                        .filter_map(|line| line.trim_ascii().parse().ok())
+                        .collect(),
+                )
+            });
+        *cached = Some(serials.clone());
+        serials
     }
 
     fn otp_challenge(
@@ -38,6 +62,20 @@ impl CliHardwareProvider {
             return Err(VaultError::AuthenticationFailed);
         }
         let effective_serial = configured_serial.or(self.serial_override);
+        if let Some(serials) = self.connected_otp_serials() {
+            if serials.is_empty() {
+                return Err(VaultError::HardwareKey(
+                    "no YubiKey detected by ykman".into(),
+                ));
+            }
+            if let Some(serial) = effective_serial
+                && !serials.contains(&serial)
+            {
+                return Err(VaultError::HardwareKey(format!(
+                    "YubiKey [serial {serial}] is not connected"
+                )));
+            }
+        }
         let mut command = Command::new("ykman");
         if let Some(serial) = effective_serial {
             command.arg("--device").arg(serial.to_string());

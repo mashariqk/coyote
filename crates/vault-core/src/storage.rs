@@ -150,6 +150,7 @@ pub struct Vault {
     hybrid_seed: LockedHybridSeed,
     public_key: HybridPublicKey,
     unlocked_via_slot_id: Uuid,
+    unlocked_slot_requires_keyfile: bool,
     chaff_entries: Option<Vec<(Uuid, u64)>>,
 }
 
@@ -186,10 +187,24 @@ impl Vault {
     }
 
     pub fn open_with_factors(path: &Path, factors: UnlockFactors<'_>) -> Result<Self, VaultError> {
+        Self::open_with_default_keyfile_fallback(path, factors, None)
+    }
+
+    pub fn open_with_default_keyfile_fallback(
+        path: &Path,
+        factors: UnlockFactors<'_>,
+        default_keyfile: Option<&LockedKey>,
+    ) -> Result<Self, VaultError> {
         let conn = open_connection(path, false)?;
         let header = read_header(&conn)?;
         let slots = read_slots(&conn)?;
-        let (slot_id, dek) = try_unlock_slots(&slots, &header.public_key, &factors)?;
+        let (slot_id, dek) =
+            try_unlock_slots(&slots, &header.public_key, &factors, default_keyfile)?;
+        let unlocked_slot_requires_keyfile = slots
+            .iter()
+            .find(|slot| slot.slot_id == slot_id)
+            .map(|slot| slot.factor_mask & FACTOR_KEYFILE != 0)
+            .ok_or(VaultError::AuthenticationFailed)?;
         verify_slots_manifest(&dek, &header, &slots)?;
         let hybrid_seed = unwrap_hybrid_seed(
             &dek,
@@ -215,6 +230,7 @@ impl Vault {
             hybrid_seed,
             public_key: header.public_key,
             unlocked_via_slot_id: slot_id,
+            unlocked_slot_requires_keyfile,
             chaff_entries: None,
         })
     }
@@ -525,12 +541,6 @@ impl Vault {
         transaction.commit()?;
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        if &self.unlocked_via_slot_id == slot_id_to_revoke {
-            let remaining = read_slots(&self.conn)?;
-            if let Some(slot) = remaining.first() {
-                self.unlocked_via_slot_id = slot.slot_id;
-            }
-        }
         Ok(())
     }
 
@@ -574,6 +584,10 @@ impl Vault {
         self.unlocked_via_slot_id
     }
 
+    pub fn unlocked_slot_requires_keyfile(&self) -> bool {
+        self.unlocked_slot_requires_keyfile
+    }
+
     pub fn open_shared_payload(
         &self,
         envelope: &SealedShareEnvelope,
@@ -594,7 +608,7 @@ impl Vault {
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
         verify_slots_manifest(&self.dek, &header, &slots)?;
-        let (slot_id, dek) = try_unlock_slots(&slots, &self.public_key, &factors)?;
+        let (slot_id, dek) = try_unlock_slots(&slots, &self.public_key, &factors, None)?;
         if !bool::from(dek.expose().ct_eq(self.dek.expose())) {
             return Err(VaultError::AuthenticationFailed);
         }
@@ -836,10 +850,24 @@ fn churn_existing_chaff(
     Ok(())
 }
 
+fn slot_keyfile_matches(
+    slot: &KeySlot,
+    factors: &UnlockFactors<'_>,
+    default_keyfile: Option<&LockedKey>,
+) -> bool {
+    let requires_keyfile = slot.factor_mask & FACTOR_KEYFILE != 0;
+    if factors.keyfile_factor.is_some() {
+        requires_keyfile
+    } else {
+        default_keyfile.is_some() || !requires_keyfile
+    }
+}
+
 fn try_unlock_slots(
     slots: &[KeySlot],
     public_key: &HybridPublicKey,
     factors: &UnlockFactors<'_>,
+    default_keyfile: Option<&LockedKey>,
 ) -> Result<(Uuid, LockedKey), VaultError> {
     let mut candidates: Vec<&KeySlot> = Vec::new();
     if let Some(target) = factors.target_slot_id {
@@ -847,21 +875,21 @@ fn try_unlock_slots(
             .iter()
             .find(|slot| slot.slot_id == target)
             .ok_or(VaultError::AuthenticationFailed)?;
-        if (slot.factor_mask & FACTOR_KEYFILE != 0) != factors.keyfile_factor.is_some()
-            || (slot.factor_mask & FACTOR_YUBIKEY != 0 && factors.hardware_provider.is_none())
-        {
-            return Err(VaultError::AuthenticationFailed);
+        let hardware_available =
+            slot.factor_mask & FACTOR_YUBIKEY == 0 || factors.hardware_provider.is_some();
+        if slot_keyfile_matches(slot, factors, default_keyfile) && hardware_available {
+            candidates.push(slot);
         }
-        candidates.push(slot);
     } else {
         for slot in slots {
-            let keyfile_matches =
-                (slot.factor_mask & FACTOR_KEYFILE != 0) == factors.keyfile_factor.is_some();
             let hardware_available =
                 slot.factor_mask & FACTOR_YUBIKEY == 0 || factors.hardware_provider.is_some();
-            if keyfile_matches && hardware_available {
+            if slot_keyfile_matches(slot, factors, default_keyfile) && hardware_available {
                 candidates.push(slot);
             }
+        }
+        if factors.hardware_provider.is_some() {
+            candidates.sort_by_key(|slot| slot.factor_mask & FACTOR_YUBIKEY == 0);
         }
     }
 
@@ -869,7 +897,9 @@ fn try_unlock_slots(
         let missing_hardware = factors.hardware_provider.is_none()
             && slots.iter().any(|slot| {
                 slot.factor_mask & FACTOR_YUBIKEY != 0
-                    && (slot.factor_mask & FACTOR_KEYFILE != 0) == factors.keyfile_factor.is_some()
+                    && ((slot.factor_mask & FACTOR_KEYFILE != 0)
+                        == factors.keyfile_factor.is_some()
+                        || (factors.keyfile_factor.is_none() && default_keyfile.is_some()))
             });
         if missing_hardware {
             return Err(VaultError::HardwareKey(
@@ -880,14 +910,16 @@ fn try_unlock_slots(
     }
 
     let mut hardware_error = None;
+    let mut saw_auth_failure = false;
     for slot in candidates {
-        match attempt_slot_unlock(slot, public_key, factors) {
+        match attempt_slot_unlock(slot, public_key, factors, default_keyfile) {
             Ok(dek) => return Ok((slot.slot_id, dek)),
+            Err(err @ (VaultError::MemoryLock(_) | VaultError::Rng)) => return Err(err),
             Err(VaultError::HardwareKey(message)) => hardware_error = Some(message),
-            Err(_) => {}
+            Err(_) => saw_auth_failure = true,
         }
     }
-    if let Some(message) = hardware_error {
+    if !saw_auth_failure && let Some(message) = hardware_error {
         return Err(VaultError::HardwareKey(message));
     }
     Err(VaultError::AuthenticationFailed)
@@ -897,10 +929,26 @@ fn attempt_slot_unlock(
     slot: &KeySlot,
     public_key: &HybridPublicKey,
     factors: &UnlockFactors<'_>,
+    default_keyfile: Option<&LockedKey>,
 ) -> Result<LockedKey, VaultError> {
-    if (slot.factor_mask & FACTOR_KEYFILE != 0) != factors.keyfile_factor.is_some() {
-        return Err(VaultError::AuthenticationFailed);
-    }
+    let requires_keyfile = slot.factor_mask & FACTOR_KEYFILE != 0;
+    let keyfile_factor = if let Some(explicit) = factors.keyfile_factor {
+        if !requires_keyfile {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Some(explicit)
+    } else if let Some(default) = default_keyfile {
+        if requires_keyfile {
+            Some(default)
+        } else {
+            None
+        }
+    } else {
+        if requires_keyfile {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        None
+    };
     let mut yubikey_factor = None;
     if let (Some(config), Some(challenge)) = (&slot.yubikey_config, &slot.yubikey_challenge) {
         let provider = factors
@@ -909,16 +957,20 @@ fn attempt_slot_unlock(
         let response = provider.challenge_response(config, challenge)?;
         yubikey_factor = Some(derive_hardware_factor(config, challenge, response)?);
     }
-    let (factor_mask, pepper) = derive_composite_pepper(
-        &slot.params.salt,
-        factors.keyfile_factor,
-        yubikey_factor.as_ref(),
-    )?;
+    let (factor_mask, pepper) =
+        derive_composite_pepper(&slot.params.salt, keyfile_factor, yubikey_factor.as_ref())?;
+    drop(yubikey_factor);
     if factor_mask != slot.factor_mask {
         return Err(VaultError::AuthenticationFailed);
     }
-    let kek = derive_slot_kek(factors.master_password, &pepper, &slot.params)
-        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let kek =
+        derive_slot_kek(factors.master_password, &pepper, &slot.params).map_err(
+            |error| match error {
+                VaultError::MemoryLock(_) | VaultError::Rng => error,
+                _ => VaultError::AuthenticationFailed,
+            },
+        )?;
+    drop(pepper);
     let yubikey = slot
         .yubikey_config
         .as_ref()
@@ -970,7 +1022,9 @@ fn prepare_slot(
         enrollment.keyfile_factor,
         yubikey_factor.as_ref(),
     )?;
+    drop(yubikey_factor);
     let kek = derive_slot_kek(enrollment.master_password, &pepper, &enrollment.kdf_params)?;
+    drop(pepper);
     let yubikey = yubikey_config.as_ref().zip(yubikey_challenge.as_ref());
     let binding = SlotBinding {
         version: FORMAT_VERSION,
@@ -1117,6 +1171,7 @@ fn initialize_with_enrollment(
     let slot_id = generate_uuid()?;
     let created_at_unix = current_unix_time()?;
     let slot = prepare_slot(&slot_id, created_at_unix, enrollment, &dek, &public_key)?;
+    let unlocked_slot_requires_keyfile = slot.factor_mask & FACTOR_KEYFILE != 0;
     let wrapped_identity = wrap_hybrid_seed(
         &dek,
         &hybrid_seed,
@@ -1157,6 +1212,7 @@ fn initialize_with_enrollment(
         hybrid_seed,
         public_key,
         unlocked_via_slot_id: slot_id,
+        unlocked_slot_requires_keyfile,
         chaff_entries: Some(chaff_entries),
     })
 }

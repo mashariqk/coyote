@@ -289,6 +289,7 @@ pub struct SlotBinding<'a> {
 }
 
 pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
+    crate::storage::validate_slot_label(binding.label)?;
     if binding.factor_mask == 0 || binding.factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0 {
         return Err(VaultError::Crypto("invalid slot factor mask"));
     }

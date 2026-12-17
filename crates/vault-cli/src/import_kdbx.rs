@@ -81,19 +81,41 @@ pub fn extract_kdbx_with_credentials(
 ) -> anyhow::Result<ExtractedKdbxBatch> {
     let keyfile_bytes = kdbx_keyfile.map(read_bounded_file).transpose()?;
     let source_bytes = read_bounded_file(kdbx_path)?;
-    let mut key = DatabaseKey::new();
-    if let Some(password) = kdbx_password
-        && !password.expose_secret().is_empty()
-    {
-        key = key.with_password(password.expose_secret());
+    let supplied_password = kdbx_password.map(ExposeSecret::expose_secret).unwrap_or("");
+    let db = if !supplied_password.is_empty() {
+        let mut key = DatabaseKey::new().with_password(supplied_password);
+        if let Some(bytes) = &keyfile_bytes {
+            key = key.with_keyfile(&mut Cursor::new(bytes.as_slice()))?;
+        }
+        Database::open(&mut Cursor::new(source_bytes.as_slice()), key)
+    } else if keyfile_bytes.is_none() {
+        Database::open(
+            &mut Cursor::new(source_bytes.as_slice()),
+            DatabaseKey::new().with_password(""),
+        )
+    } else {
+        let keyfile_only = DatabaseKey::new().with_keyfile(&mut Cursor::new(
+            keyfile_bytes
+                .as_ref()
+                .map(|bytes| bytes.as_slice())
+                .unwrap_or_default(),
+        ))?;
+        match Database::open(&mut Cursor::new(source_bytes.as_slice()), keyfile_only) {
+            Ok(db) => Ok(db),
+            Err(_) => {
+                let key = DatabaseKey::new()
+                    .with_password("")
+                    .with_keyfile(&mut Cursor::new(
+                        keyfile_bytes
+                            .as_ref()
+                            .map(|bytes| bytes.as_slice())
+                            .unwrap_or_default(),
+                    ))?;
+                Database::open(&mut Cursor::new(source_bytes.as_slice()), key)
+            }
+        }
     }
-    if let Some(bytes) = &keyfile_bytes {
-        let mut cursor = Cursor::new(bytes.as_slice());
-        key = key.with_keyfile(&mut cursor)?;
-    }
-    let mut source = Cursor::new(source_bytes.as_slice());
-    let db = Database::open(&mut source, key)
-        .map_err(|_| anyhow!("KDBX authentication or parsing failed"))?;
+    .map_err(|_| anyhow!("KDBX authentication or parsing failed"))?;
 
     let recycle_bin = if include_recycle_bin || db.meta.recyclebin_enabled == Some(false) {
         None
@@ -446,6 +468,55 @@ mod tests {
                 assert!(!contains_bytes(&wal, sentinel.as_bytes()));
             }
         }
+    }
+
+    #[test]
+    fn blank_password_and_keyfile_only_kdbx4_databases_import_cleanly() {
+        let directory = TempDir::new().unwrap();
+        let blank_path = directory.path().join("blank-password.kdbx");
+        let mut blank = Database::new();
+        blank.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Blank password");
+            entry.set_protected(fields::PASSWORD, ENTRY_PASSWORD);
+        });
+        let mut encoded = Vec::new();
+        blank
+            .save(&mut encoded, DatabaseKey::new().with_password(""))
+            .unwrap();
+        fs_write(&blank_path, &encoded);
+        let batch =
+            extract_kdbx_with_credentials(&blank_path, Some(&SecretString::from("")), None, false)
+                .unwrap();
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.records[0].password, ENTRY_PASSWORD);
+
+        let keyfile_path = directory.path().join("keyfile-only.key");
+        fs_write(&keyfile_path, &[0x24; 32]);
+        let keyfile_only_path = directory.path().join("keyfile-only.kdbx");
+        let mut keyfile_only = Database::new();
+        keyfile_only.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Keyfile only");
+            entry.set_protected(fields::PASSWORD, ENTRY_PASSWORD);
+        });
+        let mut encoded = Vec::new();
+        keyfile_only
+            .save(
+                &mut encoded,
+                DatabaseKey::new()
+                    .with_keyfile(&mut File::open(&keyfile_path).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+        fs_write(&keyfile_only_path, &encoded);
+        let batch = extract_kdbx_with_credentials(
+            &keyfile_only_path,
+            Some(&SecretString::from("")),
+            Some(&keyfile_path),
+            false,
+        )
+        .unwrap();
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.records[0].password, ENTRY_PASSWORD);
     }
 
     fn create_kdbx_fixture(kdbx_path: &Path, keyfile_path: &Path) {

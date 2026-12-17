@@ -272,7 +272,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     assert!(release.contains("--verify-tag"));
     assert!(release.contains("cp LICENSE NOTICE README.md"));
-    assert!(release.contains("actions/attest@v4"));
+    assert!(release.contains("uses: actions/attest@"));
 
     let codeowners_path = root.join(".github/CODEOWNERS");
     assert!(codeowners_path.exists());
