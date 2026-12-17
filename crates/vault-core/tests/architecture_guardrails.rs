@@ -258,6 +258,17 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         }
     }
 
+    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(ci.contains("on:\n  push:"));
+    assert!(ci.contains("  pull_request:"));
+    assert!(ci.contains("guardrails:"));
+    assert!(ci.contains("supply-chain:"));
+    assert!(ci.contains(
+        "github.event_name == 'pull_request' && fromJSON('[\"ubuntu-latest\"]') || fromJSON('[\"ubuntu-latest\", \"macos-latest\", \"windows-latest\"]')"
+    ));
+
     let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     assert!(release.contains("--verify-tag"));
     assert!(release.contains("cp LICENSE NOTICE README.md"));
