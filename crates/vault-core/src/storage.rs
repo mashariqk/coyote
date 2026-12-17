@@ -107,6 +107,14 @@ pub struct NewSlotEnrollment<'a> {
     pub kdf_params: KdfParams,
 }
 
+pub struct OwnedSlotEnrollment<'a> {
+    pub label: String,
+    pub master_password: SecretString,
+    pub keyfile_factor: Option<LockedKey>,
+    pub yubikey: Option<(YubiKeyConfig, &'a dyn HardwareKeyProvider)>,
+    pub kdf_params: KdfParams,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySlotSummary {
     pub slot_id: Uuid,
@@ -151,7 +159,7 @@ impl Vault {
         enrollment: NewSlotEnrollment<'_>,
     ) -> Result<Self, VaultError> {
         enrollment.kdf_params.validate()?;
-        validate_label(&enrollment.label)?;
+        validate_slot_label(&enrollment.label)?;
         create_vault_file(path)?;
         let result = initialize_with_enrollment(path, &enrollment);
         if result.is_err() {
@@ -411,11 +419,10 @@ impl Vault {
         current_slot_verification: UnlockFactors<'_>,
         new_slot: NewSlotEnrollment<'_>,
     ) -> Result<Uuid, VaultError> {
-        self.reverify_current_slot(current_slot_verification)?;
-        let slots = read_slots(&self.conn)?;
-        if slots.len() >= MAX_UNLOCK_SLOTS {
+        if read_slots(&self.conn)?.len() >= MAX_UNLOCK_SLOTS {
             return Err(VaultError::Crypto("maximum unlock slot count reached"));
         }
+        self.reverify_current_slot(current_slot_verification)?;
         let slot_id = generate_uuid()?;
         let created_at_unix = current_unix_time()?;
         let prepared = prepare_slot(
@@ -425,9 +432,62 @@ impl Vault {
             &self.dek,
             &self.public_key,
         )?;
+        self.insert_prepared_slot(prepared, slot_id)
+    }
+
+    pub fn add_slot_with<'a, E, F>(
+        &mut self,
+        current_slot_verification: UnlockFactors<'_>,
+        build_enrollment: F,
+    ) -> Result<Uuid, E>
+    where
+        E: From<VaultError>,
+        F: FnOnce() -> Result<OwnedSlotEnrollment<'a>, E>,
+    {
+        if read_slots(&self.conn).map_err(E::from)?.len() >= MAX_UNLOCK_SLOTS {
+            return Err(VaultError::Crypto("maximum unlock slot count reached").into());
+        }
+        self.reverify_current_slot(current_slot_verification)
+            .map_err(E::from)?;
+        let owned = build_enrollment()?;
+        let new_slot = NewSlotEnrollment {
+            label: owned.label.clone(),
+            master_password: &owned.master_password,
+            keyfile_factor: owned.keyfile_factor.as_ref(),
+            yubikey: owned
+                .yubikey
+                .as_ref()
+                .map(|(config, provider)| (config, *provider)),
+            kdf_params: owned.kdf_params.clone(),
+        };
+        let slot_id = generate_uuid().map_err(E::from)?;
+        let created_at_unix = current_unix_time().map_err(E::from)?;
+        let prepared = prepare_slot(
+            &slot_id,
+            created_at_unix,
+            &new_slot,
+            &self.dek,
+            &self.public_key,
+        )
+        .map_err(E::from)?;
+        self.insert_prepared_slot(prepared, slot_id)
+            .map_err(E::from)
+    }
+
+    fn insert_prepared_slot(
+        &mut self,
+        prepared: KeySlot,
+        slot_id: Uuid,
+    ) -> Result<Uuid, VaultError> {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let header = read_header(&transaction)?;
+        let slots = read_slots(&transaction)?;
+        verify_slots_manifest(&self.dek, &header, &slots)?;
+        if slots.len() >= MAX_UNLOCK_SLOTS {
+            return Err(VaultError::Crypto("maximum unlock slot count reached"));
+        }
         insert_slot(&transaction, &prepared)?;
         refresh_slots_manifest(&transaction, &self.dek, &self.public_key)?;
         transaction.commit()?;
@@ -442,16 +502,18 @@ impl Vault {
         slot_id_to_revoke: &Uuid,
     ) -> Result<(), VaultError> {
         self.reverify_current_slot(current_slot_verification)?;
-        let slots = read_slots(&self.conn)?;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let header = read_header(&transaction)?;
+        let slots = read_slots(&transaction)?;
+        verify_slots_manifest(&self.dek, &header, &slots)?;
         if slots.len() == 1 {
             return Err(VaultError::LastUnlockSlot);
         }
         if !slots.iter().any(|slot| &slot.slot_id == slot_id_to_revoke) {
             return Err(VaultError::SlotNotFound(*slot_id_to_revoke));
         }
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let deleted = transaction.execute(
             "DELETE FROM vault_key_slots WHERE slot_id = ?1",
             params![slot_id_to_revoke.to_string()],
@@ -493,6 +555,9 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let header = read_header(&transaction)?;
+        let slots = read_slots(&transaction)?;
+        verify_slots_manifest(&self.dek, &header, &slots)?;
         update_slot(&transaction, &prepared)?;
         refresh_slots_manifest(&transaction, &self.dek, &self.public_key)?;
         transaction.commit()?;
@@ -880,7 +945,7 @@ fn prepare_slot(
     dek: &LockedKey,
     public_key: &HybridPublicKey,
 ) -> Result<KeySlot, VaultError> {
-    validate_label(&enrollment.label)?;
+    validate_slot_label(&enrollment.label)?;
     enrollment.kdf_params.validate()?;
     let mut yubikey_challenge = None;
     let mut yubikey_config = None;
@@ -1121,7 +1186,7 @@ fn generate_uuid() -> Result<Uuid, VaultError> {
     Ok(uuid::Builder::from_random_bytes(random_bytes).into_uuid())
 }
 
-fn validate_label(label: &str) -> Result<(), VaultError> {
+pub fn validate_slot_label(label: &str) -> Result<(), VaultError> {
     let length = label.chars().count();
     if !(1..=64).contains(&length) || label.chars().any(char::is_control) {
         return Err(VaultError::Crypto("invalid unlock slot label"));
@@ -1307,7 +1372,7 @@ fn read_slots(conn: &Connection) -> Result<Vec<KeySlot>, VaultError> {
         ) = row?;
         let slot_id =
             Uuid::parse_str(&slot_id_text).map_err(|_| VaultError::AuthenticationFailed)?;
-        validate_label(&label).map_err(|_| VaultError::AuthenticationFailed)?;
+        validate_slot_label(&label).map_err(|_| VaultError::AuthenticationFailed)?;
         let factor_mask =
             u8::try_from(factor_mask).map_err(|_| VaultError::AuthenticationFailed)?;
         if factor_mask == 0 || factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0 {

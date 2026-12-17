@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    tags-ignore:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
   pull_request:
 
 permissions:
@@ -31,8 +33,9 @@ jobs:
           git -c protocol.version=2 fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*:refs/remotes/origin/pull/*'
           git checkout --force "$CHECKOUT_SHA"
           git config --local --unset-all http.https://github.com/.extraheader || true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
         with:
+          toolchain: stable
           components: rustfmt
       - name: Verify signed commits with GitHub
         env:
@@ -107,11 +110,17 @@ jobs:
           git -c protocol.version=2 fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*:refs/remotes/origin/pull/*'
           git checkout --force "$CHECKOUT_SHA"
           git config --local --unset-all http.https://github.com/.extraheader || true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@cargo-deny
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
       - name: cargo-deny
         run: cargo deny check
-      - uses: taiki-e/install-action@cargo-audit
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - name: cargo-audit
         run: cargo audit
 
@@ -119,7 +128,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -138,8 +147,9 @@ jobs:
           git -c protocol.version=2 fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*:refs/remotes/origin/pull/*'
           git checkout --force "$CHECKOUT_SHA"
           git config --local --unset-all http.https://github.com/.extraheader || true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: Default build without system development packages
         run: |

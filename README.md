@@ -44,9 +44,9 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 ### Memory & Process Hardening
 
 - **`#![forbid(unsafe_code)]` in `vault-core`:** Every line of cryptographic, padding, and database logic runs in safe Rust with zero `.unwrap()` or `.expect()` panic paths.
-- **Physical RAM Pinning (`mlock` / `VirtualLock`):** Active 256-bit keys and the 96-byte hybrid post-quantum seed stay locked in heap-allocated physical RAM pages so the OS never flushes secrets to swap space.
+- **Physical RAM Pinning (`mlock` / `VirtualLock`):** Active 256-bit keys and the 96-byte hybrid post-quantum seed stay locked in 64 KiB-aligned, page-isolated heap allocations so the OS never flushes secrets to swap space or unlocks a neighboring key's page.
 - **Deterministic Zeroization:** Secret buffers are scrubbed via compiler-fence-protected volatile writes (`zeroize`) *before* memory pages unlock on drop.
-- **Disk & Crash Hygiene:** SQLite runs with `PRAGMA secure_delete = ON` and truncating WAL checkpoints on item deletion and password rotation; Unix CLI invocations disable core dumps (`RLIMIT_CORE = 0`) at startup and read secrets strictly through echo-disabled TTY prompts.
+- **Disk & Crash Hygiene:** SQLite runs with `PRAGMA secure_delete = ON` and `PRAGMA wal_checkpoint(TRUNCATE);` across vault initialization, item additions/imports/updates/deletes, password rotations, and slot mutations; Unix CLI invocations disable core dumps (`RLIMIT_CORE = 0`) at startup and read secrets strictly through echo-disabled TTY prompts.
 
 ---
 
@@ -153,6 +153,8 @@ Coyote never accepts passwords via CLI flags or environment variables—all secr
 ./target/release/coyote slot add --label "Backup YubiKey" --yubikey --yubikey-slot 2 --new-yubikey-serial <SERIAL> --same-password
 ./target/release/coyote slot add --label "Emergency Key" --generate-key-file emergency.key
 ./target/release/coyote slot revoke <SLOT_UUID>
+# Revoking the active slot requires an explicit override to prevent accidental self-lockout
+./target/release/coyote slot revoke <ACTIVE_SLOT_UUID> --allow-active
 
 # Optional direct FIDO2 hmac-secret enrollment and unlock
 cargo build --release --features fido2-hid

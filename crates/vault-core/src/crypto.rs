@@ -86,6 +86,7 @@ impl KdfParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DerivedAeadEnvelope {
     pub salt: [u8; 32],
     pub nonce: [u8; 12],

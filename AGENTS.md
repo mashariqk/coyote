@@ -70,7 +70,7 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
    - `lib.rs` enforces non-overridable `forbid(...)` rules for unsafe code, unwrap/expect, panics, unfinished code, indexing/slicing, debug macros, and stdout/stderr pollution. Do not add `#[allow(...)]` bypasses.
 
 2. **Page-Isolated Physical RAM Pinning & Zeroization:**
-   - Long-lived secrets (`DEK`, `LockedHybridSeed`, derived factor keys) must reside in `LockedBuffer<N>` backed by 16 KiB page-aligned heap allocations (`#[repr(C, align(16384))]`) pinned via `region::lock` so dropping a short-lived buffer (such as `KEK`) never `munlock`s an adjacent active key sharing an OS page.
+   - Long-lived secrets (`DEK`, `LockedHybridSeed`, derived factor keys) must reside in `LockedBuffer<N>` backed by 64 KiB page-aligned heap allocations (`#[repr(C, align(65536))]`) pinned via `region::lock` so dropping a short-lived buffer (such as `KEK`) never `munlock`s an adjacent active key sharing an OS page.
    - In `Drop`, zeroize secret bytes **before** dropping `region::LockGuard`, and unlock the page **before** `Box` deallocation.
    - Wrap all transient intermediate buffers (Argon2id outputs, HKDF outputs, JSON plaintexts, padded buffers, KEM shared secrets, expanded ML-KEM private keys, TTY reads) in `zeroize::Zeroizing<T>`. Drop `KEK` immediately after wrapping/unwrapping `DEK`.
 
@@ -95,7 +95,7 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
    - Pre-create new vault and generated keyfiles atomically (`create_new(true)`) with `0600` permissions on Unix, and clean up partial files if initialization fails.
    - Open existing vaults without `SQLITE_OPEN_CREATE` so typos never create phantom files.
    - Enforce `HARDENING_PRAGMAS` (`journal_mode = WAL`, `synchronous = FULL`, `secure_delete = ON`, `foreign_keys = ON`, `temp_store = MEMORY`) plus `busy_timeout` on every connection.
-   - Execute `PRAGMA wal_checkpoint(TRUNCATE);` after `update_item`, `delete_item`, password/credential rotation, and slot mutations so superseded ciphertexts do not linger in `-wal` files.
+   - Execute `PRAGMA wal_checkpoint(TRUNCATE);` across vault initialization, item additions/imports/updates/deletes, password/credential rotations, and slot mutations so superseded ciphertexts do not linger in `-wal` files.
 
 7. **CLI & Terminal Hygiene:**
    - Never accept passwords, PINs, or raw secret keys as CLI arguments or environment variables (which leak via `/proc`, `ps`, and shell history). Always prompt via `rpassword`.
@@ -114,7 +114,7 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
    - `LICENSE`, `crates/vault-core/LICENSE`, and `crates/vault-cli/LICENSE`
    - `NOTICE`, `crates/vault-core/NOTICE`, and `crates/vault-cli/NOTICE`
 3. **Clean Plain-Text `NOTICE`:** Keep `NOTICE` strictly informational plain text (no `[url](url)` Markdown links and no legal directives modifying Apache-2.0).
-4. **Dependency License Policy:** Any new dependency added to `Cargo.toml` must be actively maintained, audited/well-vetted for its role, and licensed under a permissive Apache-2.0-compatible license (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, or `CC0-1.0`). Never add `GPL`, `AGPL`, `LGPL`, `MPL`, or noncommercial/source-available crates.
+4. **Dependency License Policy:** Any new dependency added to `Cargo.toml` must be actively maintained, audited/well-vetted for its role, and use a license allowed by `deny.toml` (`Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Unicode-DFS-2016`, `Zlib`, or `CC0-1.0`). Never add `GPL`, `AGPL`, `LGPL`, `MPL`, or noncommercial/source-available crates.
 
 ---
 

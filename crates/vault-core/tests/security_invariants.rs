@@ -4,6 +4,7 @@
 mod common;
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs,
     path::Path,
@@ -20,13 +21,18 @@ use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
     VaultError,
-    crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, KdfParams},
-    envelope::{RecordKind, VaultRecord},
+    crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, DerivedAeadEnvelope, KdfParams},
+    envelope::{
+        MAX_RECORD_CIPHERTEXT_BYTES, RecordKind, VaultRecord, encrypt_record, generate_chaff_record,
+    },
     hardware::{NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot},
     keyfile::{derive_keyfile_slices_factor, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::{ISOLATED_PAGE_ALIGN, LockedHybridSeed, LockedKey},
-    pqc::{HybridPublicKey, RecipientKeyBundle, seal_share_payload},
-    storage::{NewSlotEnrollment, UnlockFactors, Vault},
+    pqc::{
+        HybridEncapsulation, HybridPublicKey, RecipientKeyBundle, SealedShareEnvelope,
+        seal_share_payload,
+    },
+    storage::{NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault},
 };
 use zeroize::Zeroizing;
 
@@ -95,6 +101,14 @@ fn assert_record_eq(actual: &VaultRecord, expected: &VaultRecord) {
     assert_eq!(actual.url, expected.url);
     assert_eq!(actual.notes, expected.notes);
     assert_eq!(actual.updated_at_unix, expected.updated_at_unix);
+}
+
+fn json_with_unknown_field<T: serde::Serialize>(value: &T) -> String {
+    let mut json = serde_json::to_value(value).unwrap();
+    json.as_object_mut()
+        .unwrap()
+        .insert("unknown".into(), serde_json::Value::Null);
+    serde_json::to_string(&json).unwrap()
 }
 
 #[test]
@@ -213,6 +227,24 @@ fn test_per_write_subkey_uniqueness_and_512b_padding_quantization() {
     assert_eq!(first.2.len(), 528);
     assert_eq!(second.2.len(), 528);
     assert_eq!(long.2.len(), 1040);
+}
+
+#[test]
+fn test_chaff_generator_produces_both_1_block_and_2_block_ciphertexts() {
+    let dek = LockedKey::generate().unwrap();
+    let mut saw_one_block = false;
+    let mut saw_two_blocks = false;
+    for index in 0..256u128 {
+        let record = generate_chaff_record().unwrap();
+        let envelope = encrypt_record(&dek, &Uuid::from_u128(index), 1, &record).unwrap();
+        saw_one_block |= envelope.ciphertext.len() == 528;
+        saw_two_blocks |= envelope.ciphertext.len() == 1040;
+        if saw_one_block && saw_two_blocks {
+            break;
+        }
+    }
+    assert!(saw_one_block, "no one-block chaff record was generated");
+    assert!(saw_two_blocks, "no two-block chaff record was generated");
 }
 
 #[test]
@@ -416,6 +448,13 @@ fn test_hybrid_x25519_mlkem1024_share_roundtrip_and_tamper_rejection() {
     let bob_path = directory.path().join("bob.vault");
     let (alice, _alice_key) = init_vault(&alice_path, OLD_PASSWORD);
     let (bob, _bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+    let fingerprint = bob.public_key().short_fingerprint();
+    assert_eq!(fingerprint.len(), 32);
+    assert!(
+        fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
     let plaintext = [0x5au8; 32];
 
     let envelope = seal_share_payload(bob.public_key(), &plaintext, SHARE_CONTEXT).unwrap();
@@ -453,6 +492,42 @@ fn test_hybrid_x25519_mlkem1024_share_roundtrip_and_tamper_rejection() {
         seal_share_payload(&malformed, &plaintext, SHARE_CONTEXT),
         Err(VaultError::InvalidPublicKey)
     ));
+}
+
+#[test]
+fn test_share_envelope_pre_decapsulation_bounds_and_deny_unknown_fields() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("share-bounds.vault");
+    let (vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let envelope = seal_share_payload(vault.public_key(), b"shared-secret", SHARE_CONTEXT).unwrap();
+
+    let mut too_short = envelope.clone();
+    too_short.payload.ciphertext = vec![0u8; 15];
+    assert_authentication_failed(vault.open_shared_payload(&too_short, SHARE_CONTEXT));
+
+    let mut oversized = envelope.clone();
+    oversized.payload.ciphertext = vec![0u8; MAX_RECORD_CIPHERTEXT_BYTES + 1];
+    assert_authentication_failed(vault.open_shared_payload(&oversized, SHARE_CONTEXT));
+
+    assert!(
+        serde_json::from_str::<DerivedAeadEnvelope>(&json_with_unknown_field(&envelope.payload))
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<HybridEncapsulation>(&json_with_unknown_field(
+            &envelope.encapsulation
+        ))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<SealedShareEnvelope>(&json_with_unknown_field(&envelope)).is_err()
+    );
+    assert!(
+        serde_json::from_str::<VaultRecord>(&json_with_unknown_field(&record(
+            "title", "user", "password"
+        )))
+        .is_err()
+    );
 }
 
 #[test]
@@ -502,7 +577,7 @@ fn test_zero_plaintext_leakage_on_disk_after_crud_and_delete() {
 }
 
 #[test]
-fn test_locked_buffers_use_isolated_16k_pages_and_survive_sibling_drop() {
+fn test_locked_buffers_use_isolated_64k_pages_and_survive_sibling_drop() {
     let k1 = LockedKey::generate().unwrap();
     let kek = LockedKey::generate().unwrap();
     let dek = LockedKey::generate().unwrap();
@@ -928,6 +1003,73 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
             .as_slice(),
         b"shared-secret"
     );
+}
+
+#[test]
+fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("ordered-enrollment.vault");
+    let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
+    let current_keyfile = derive_keyfile_slices_factor(&[key.as_bytes()]).unwrap();
+    let active = vault.unlocked_via_slot_id();
+    let called = Cell::new(false);
+
+    let rejected = vault.add_slot_with::<VaultError, _>(
+        UnlockFactors {
+            master_password: &password("wrong password"),
+            keyfile_factor: Some(&current_keyfile),
+            hardware_provider: None,
+            target_slot_id: Some(active),
+        },
+        || {
+            called.set(true);
+            Ok(OwnedSlotEnrollment {
+                label: "backup".into(),
+                master_password: password(NEW_PASSWORD),
+                keyfile_factor: Some(derive_keyfile_slices_factor(&[b"new-backup-key"])?),
+                yubikey: None,
+                kdf_params: fast_params(),
+            })
+        },
+    );
+    assert_authentication_failed(rejected);
+    assert!(!called.get());
+
+    let slot_id = vault
+        .add_slot_with::<VaultError, _>(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: Some(&current_keyfile),
+                hardware_provider: None,
+                target_slot_id: Some(active),
+            },
+            || {
+                called.set(true);
+                Ok(OwnedSlotEnrollment {
+                    label: "backup".into(),
+                    master_password: password(NEW_PASSWORD),
+                    keyfile_factor: Some(derive_keyfile_slices_factor(&[b"new-backup-key"])?),
+                    yubikey: None,
+                    kdf_params: fast_params(),
+                })
+            },
+        )
+        .unwrap();
+    assert!(called.get());
+    drop(vault);
+
+    let backup_keyfile = derive_keyfile_slices_factor(&[b"new-backup-key"]).unwrap();
+    let reopened = Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password(NEW_PASSWORD),
+            keyfile_factor: Some(&backup_keyfile),
+            hardware_provider: None,
+            target_slot_id: Some(slot_id),
+        },
+    )
+    .unwrap();
+    assert_eq!(reopened.unlocked_via_slot_id(), slot_id);
 }
 
 #[test]
