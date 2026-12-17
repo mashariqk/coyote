@@ -17,9 +17,15 @@ use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand};
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
+#[cfg(feature = "kdbx-import")]
+use vault_core::storage::EntryWithAttachments;
 use vault_core::{
     VaultError,
     envelope::{RecordKind, VaultRecord},
+    files::{
+        DEFAULT_MIME_TYPE, FileMetadataPatch, MAX_FILE_BYTES, NewFileInput, validate_filename,
+        validate_mime_type,
+    },
     hardware::{HardwareKeyProvider, YubiKeyConfig, YubiKeyOtpSlot},
     keyfile::{
         MAX_KEYFILE_BYTES, check_keyfile_permissions, derive_keyfiles_factor,
@@ -103,6 +109,10 @@ enum Command {
     Folder {
         #[command(subcommand)]
         command: FolderCommand,
+    },
+    File {
+        #[command(subcommand)]
+        command: FileCommand,
     },
     Add {
         #[arg(long)]
@@ -236,6 +246,67 @@ enum FolderCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum FileCommand {
+    Add {
+        input: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        mime: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        folder: Option<Uuid>,
+        #[arg(long)]
+        attach: Option<Uuid>,
+    },
+    List {
+        #[arg(long)]
+        folder: Option<Uuid>,
+        #[arg(long)]
+        attached_to: Option<Uuid>,
+    },
+    Info {
+        file_id: Uuid,
+    },
+    Save {
+        file_id: Uuid,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Update {
+        file_id: Uuid,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        mime: Option<String>,
+        #[arg(long, conflicts_with = "clear_notes")]
+        notes: Option<String>,
+        #[arg(long)]
+        clear_notes: bool,
+        #[arg(long, conflicts_with = "detach")]
+        attach: Option<Uuid>,
+        #[arg(long)]
+        detach: bool,
+        #[arg(long, conflicts_with = "clear_folder")]
+        folder: Option<Uuid>,
+        #[arg(long)]
+        clear_folder: bool,
+    },
+    Replace {
+        file_id: Uuid,
+        input: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        mime: Option<String>,
+    },
+    Delete {
+        file_id: Uuid,
+    },
+}
+
 struct NewSlotOptions<'a> {
     label: &'a str,
     new_key_files: &'a [PathBuf],
@@ -304,33 +375,43 @@ fn main() -> anyhow::Result<()> {
                     kdbx_key_file.as_deref(),
                     *include_recycle_bin,
                 )?;
-                if batch.skipped_attachments > 0 {
+                if batch.skipped_oversized_attachments > 0 {
                     eprintln!(
-                        "Warning: skipped {} binary attachment(s); Coyote stores text credentials and notes only — retain your .kdbx backup for attached files",
-                        batch.skipped_attachments
+                        "Warning: skipped {} attachment(s) over 4 MiB; retain your .kdbx backup for those files",
+                        batch.skipped_oversized_attachments
                     );
                 }
                 if *dry_run {
                     println!(
-                        "Dry run: found {} importable entries (skipped {} recycle-bin entries); vault unchanged",
+                        "Dry run: found {} importable entries and {} attachments (skipped {} recycle-bin entries, {} oversized attachments); vault unchanged",
                         batch.records.len(),
-                        batch.skipped_recycle_bin
+                        batch.imported_attachments,
+                        batch.skipped_recycle_bin,
+                        batch.skipped_oversized_attachments
                     );
                     return Ok(());
                 }
                 let mut session = unlock_session(&cli)?;
                 let imported_count = batch.records.len();
+                let imported_attachments = batch.imported_attachments;
                 let skipped_recycle_bin = batch.skipped_recycle_bin;
-                session.vault.import_items(&batch.records)?;
+                let entries: Vec<EntryWithAttachments> = batch
+                    .records
+                    .iter()
+                    .cloned()
+                    .zip(batch.attachments)
+                    .collect();
+                session.vault.import_entries_with_attachments(&entries)?;
                 println!(
-                    "Imported {} entries (skipped {} recycle-bin entries)",
-                    imported_count, skipped_recycle_bin
+                    "Imported {} entries and {} attachments (skipped {} recycle-bin entries)",
+                    imported_count, imported_attachments, skipped_recycle_bin
                 );
                 Ok(())
             }
         }
         Command::Sync { command } => sync_command(&cli, command),
         Command::Folder { command } => folder_command(&cli, command),
+        Command::File { command } => file_command(&cli, command),
         Command::Init {
             label,
             generate_key_file,
@@ -401,11 +482,16 @@ fn main() -> anyhow::Result<()> {
                 .filter(|summary| folder.is_none_or(|folder| summary.folder_id == Some(folder)))
             {
                 println!(
-                    "{} | rev {} | {} ({})",
+                    "{} | rev {} | {} ({}){}",
                     summary.id,
                     summary.revision,
                     sanitize_terminal_line(&summary.title),
-                    sanitize_terminal_line(&summary.username)
+                    sanitize_terminal_line(&summary.username),
+                    if summary.attachment_count > 0 {
+                        format!(" [files: {}]", summary.attachment_count)
+                    } else {
+                        String::new()
+                    }
                 );
             }
             Ok(())
@@ -440,6 +526,19 @@ fn main() -> anyhow::Result<()> {
             );
             if let Some(folder_id) = record.folder_id {
                 println!("Folder: {folder_id}");
+            }
+            for file in session
+                .vault
+                .list_files()?
+                .into_iter()
+                .filter(|file| file.parent_id == Some(*id))
+            {
+                println!(
+                    "Attachments:  {} | {} ({} bytes)",
+                    file.id,
+                    sanitize_terminal_line(&file.filename),
+                    file.byte_len
+                );
             }
             println!("Updated at: {}", record.updated_at_unix);
             Ok(())
@@ -549,6 +648,185 @@ fn main() -> anyhow::Result<()> {
             };
             session.vault.revoke_slot(factors, slot_id)?;
             println!("Revoked unlock slot {slot_id}");
+            Ok(())
+        }
+    }
+}
+
+fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
+    match command {
+        FileCommand::Add {
+            input,
+            name,
+            mime,
+            notes,
+            folder,
+            attach,
+        } => {
+            let bytes = read_file_input(cli, input)?;
+            let filename = name.clone().map_or_else(
+                || {
+                    input
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                        .context("input filename is not valid UTF-8")
+                },
+                Ok,
+            )?;
+            let mime = mime.clone().unwrap_or_else(|| DEFAULT_MIME_TYPE.into());
+            validate_filename(&filename)?;
+            validate_mime_type(&mime)?;
+            let mut session = unlock_session(cli)?;
+            let folder_id = if folder.is_none() && attach.is_some() {
+                session
+                    .vault
+                    .get_item(&attach.unwrap_or_default())?
+                    .folder_id
+            } else {
+                *folder
+            };
+            let file_id = session.vault.add_file(NewFileInput {
+                filename,
+                mime_type: mime,
+                notes: notes.clone(),
+                updated_at_unix: current_unix_seconds()?,
+                folder_id,
+                parent_id: *attach,
+                bytes: &bytes,
+            })?;
+            println!("{file_id}");
+            Ok(())
+        }
+        FileCommand::List {
+            folder,
+            attached_to,
+        } => {
+            let session = unlock_session(cli)?;
+            for file in session.vault.list_files()?.into_iter().filter(|file| {
+                folder.is_none_or(|folder| file.folder_id == Some(folder))
+                    && attached_to.is_none_or(|parent| file.parent_id == Some(parent))
+            }) {
+                println!(
+                    "{} | {} | {} | {} bytes{}",
+                    file.id,
+                    sanitize_terminal_line(&file.filename),
+                    sanitize_terminal_line(&file.mime_type),
+                    file.byte_len,
+                    file.parent_id
+                        .map(|parent| format!(" | attached to {parent}"))
+                        .unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        FileCommand::Info { file_id } => {
+            let session = unlock_session(cli)?;
+            let file = session.vault.get_file(file_id)?;
+            println!("File: {}", file.summary.id);
+            println!(
+                "Filename: {}",
+                sanitize_terminal_line(&file.summary.filename)
+            );
+            println!("MIME: {}", sanitize_terminal_line(&file.summary.mime_type));
+            println!("Bytes: {}", file.summary.byte_len);
+            println!("Revision: {}", file.summary.revision);
+            if let Some(parent) = file.summary.parent_id {
+                println!("Attached to: {parent}");
+            }
+            if let Some(folder) = file.summary.folder_id {
+                println!("Folder: {folder}");
+            }
+            Ok(())
+        }
+        FileCommand::Save { file_id, out } => {
+            validate_json_output(cli, out)?;
+            let session = unlock_session(cli)?;
+            let file = session.vault.get_file(file_id)?;
+            write_bytes_new(out, &file.bytes)?;
+            println!("Saved verified file: {}", out.display());
+            Ok(())
+        }
+        FileCommand::Update {
+            file_id,
+            name,
+            mime,
+            notes,
+            clear_notes,
+            attach,
+            detach,
+            folder,
+            clear_folder,
+        } => {
+            let mut session = unlock_session(cli)?;
+            let existing = session
+                .vault
+                .list_files()?
+                .into_iter()
+                .find(|file| &file.id == file_id)
+                .context("file not found")?;
+            let parent_id = if *detach {
+                None
+            } else {
+                attach.or(existing.parent_id)
+            };
+            let mut folder_id = if *clear_folder {
+                None
+            } else {
+                folder.or(existing.folder_id)
+            };
+            if attach.is_some() && folder.is_none() && !clear_folder {
+                folder_id = session
+                    .vault
+                    .get_item(&attach.unwrap_or_default())?
+                    .folder_id;
+            }
+            let revision = session.vault.update_file_metadata(
+                file_id,
+                FileMetadataPatch {
+                    filename: name.clone().unwrap_or(existing.filename.clone()),
+                    mime_type: mime.clone().unwrap_or(existing.mime_type.clone()),
+                    notes: if *clear_notes {
+                        None
+                    } else {
+                        notes.clone().or(existing.notes.clone())
+                    },
+                    updated_at_unix: current_unix_seconds()?,
+                    folder_id,
+                    parent_id,
+                },
+            )?;
+            println!("Updated {file_id} to revision {revision}");
+            Ok(())
+        }
+        FileCommand::Replace {
+            file_id,
+            input,
+            name,
+            mime,
+        } => {
+            let bytes = read_file_input(cli, input)?;
+            if let Some(name) = name {
+                validate_filename(name)?;
+            }
+            if let Some(mime) = mime {
+                validate_mime_type(mime)?;
+            }
+            let mut session = unlock_session(cli)?;
+            let revision = session.vault.replace_file(
+                file_id,
+                &bytes,
+                name.clone(),
+                mime.clone(),
+                current_unix_seconds()?,
+            )?;
+            println!("Replaced {file_id} at revision {revision}");
+            Ok(())
+        }
+        FileCommand::Delete { file_id } => {
+            let mut session = unlock_session(cli)?;
+            session.vault.delete_file(file_id)?;
+            println!("Deleted file {file_id}");
             Ok(())
         }
     }
@@ -1145,16 +1423,67 @@ fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("cannot access input file {}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
+        bail!("input must be a regular file no larger than 4 MiB");
+    }
+    let overlaps = cli.key_file.iter().any(|key| key == path)
+        || path == cli.vault
+        || path == Path::new(DEFAULT_KEYFILE);
+    let canonical_overlap = fs::canonicalize(path).is_ok_and(|input| {
+        fs::canonicalize(&cli.vault).is_ok_and(|vault| vault == input)
+            || cli
+                .key_file
+                .iter()
+                .any(|key| fs::canonicalize(key).is_ok_and(|key| key == input))
+    });
+    if overlaps || canonical_overlap {
+        bail!("input file overlaps vault or keyfile material");
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
+    fs::File::open(path)?
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_bytes_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    validate_parent_dir(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn current_unix_seconds() -> anyhow::Result<i64> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_secs();
+    i64::try_from(seconds).context("system timestamp exceeds supported range")
+}
+
 fn read_json_input(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 64 * 1024 * 1024 {
-        bail!("input must be a non-empty regular file no larger than 64 MiB");
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 128 * 1024 * 1024 {
+        bail!("input must be a non-empty regular file no larger than 128 MiB");
     }
     let capacity = usize::try_from(metadata.len()).context("input exceeds address space")?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     fs::File::open(path)?
-        .take(64 * 1024 * 1024 + 1)
+        .take(128 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -1241,6 +1570,7 @@ fn make_record(
         hlc: vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
+        file: None,
     })
 }
 

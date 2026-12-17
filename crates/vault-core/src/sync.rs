@@ -3,7 +3,7 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
@@ -13,7 +13,7 @@ use crate::{
 
 pub const MAX_HLC_DRIFT_MS: u64 = 86_400_000;
 pub const SYNC_PAD_BLOCK_SIZE: usize = 4096;
-pub const MAX_SYNC_BUNDLE_PLAINTEXT_BYTES: usize = 60 * 1024 * 1024;
+pub const MAX_SYNC_BUNDLE_PLAINTEXT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES: usize =
     MAX_SYNC_BUNDLE_PLAINTEXT_BYTES + SYNC_PAD_BLOCK_SIZE + 16;
 
@@ -152,6 +152,23 @@ pub struct SyncMergeReport {
     pub unchanged: usize,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SyncedFilePayload {
+    #[zeroize(skip)]
+    pub file_id: uuid::Uuid,
+    #[serde(with = "crate::files::sha384_base64")]
+    pub sha384: [u8; 48],
+    pub data_base64: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncWirePayload {
+    pub records: Vec<(uuid::Uuid, VaultRecord)>,
+    pub files: Vec<SyncedFilePayload>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncryptedSyncBundle {
@@ -230,10 +247,15 @@ pub fn merge_crdt_records(
     remote: &VaultRecord,
 ) -> Result<VaultRecord, VaultError> {
     if local == remote {
-        return Ok(local.clone());
+        let mut identical = local.clone();
+        if let Some(file) = &mut identical.file {
+            file.local_storage = None;
+        }
+        return Ok(identical);
     }
     match (local.kind, remote.kind) {
         (RecordKind::Real, RecordKind::Real) => merge_real_records(local, remote),
+        (RecordKind::File, RecordKind::File) => merge_file_records(local, remote),
         (RecordKind::Tombstone, RecordKind::Tombstone) => {
             let mut merged = local.scrubbed_tombstone(local.hlc.max(remote.hlc));
             merged.revision = local.revision.max(remote.revision);
@@ -241,8 +263,12 @@ pub fn merge_crdt_records(
             merged.folder_id = local.folder_id.or(remote.folder_id);
             Ok(merged)
         }
-        (RecordKind::Real, RecordKind::Tombstone) => merge_real_tombstone(local, remote),
-        (RecordKind::Tombstone, RecordKind::Real) => merge_real_tombstone(remote, local),
+        (RecordKind::Real, RecordKind::Tombstone) | (RecordKind::File, RecordKind::Tombstone) => {
+            merge_real_tombstone(local, remote)
+        }
+        (RecordKind::Tombstone, RecordKind::Real) | (RecordKind::Tombstone, RecordKind::File) => {
+            merge_real_tombstone(remote, local)
+        }
         (RecordKind::SharedFolder, RecordKind::SharedFolder) => {
             match local
                 .shared_folder
@@ -395,5 +421,89 @@ fn merge_real_records(
             .checked_add(1)
             .ok_or(VaultError::Crypto("item revision overflow"))?
     };
+    Ok(merged)
+}
+
+fn merge_file_records(
+    local: &VaultRecord,
+    remote: &VaultRecord,
+) -> Result<VaultRecord, VaultError> {
+    let local_file = local
+        .file
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let remote_file = remote
+        .file
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let mut merged = merge_real_records(local, remote)?;
+    let (parent_local, parent_id, parent_hlc) = choose_field(
+        &local_file.parent_id,
+        &remote_file.parent_id,
+        local_file.parent_hlc,
+        remote_file.parent_hlc,
+    )?;
+    let (content_local, byte_len, sha384, content_hlc) =
+        match local_file.content_hlc.cmp(&remote_file.content_hlc) {
+            std::cmp::Ordering::Greater => (
+                true,
+                local_file.byte_len,
+                local_file.sha384,
+                local_file.content_hlc,
+            ),
+            std::cmp::Ordering::Less => (
+                false,
+                remote_file.byte_len,
+                remote_file.sha384,
+                remote_file.content_hlc,
+            ),
+            std::cmp::Ordering::Equal => {
+                if local_file.sha384.as_slice() >= remote_file.sha384.as_slice() {
+                    (
+                        true,
+                        local_file.byte_len,
+                        local_file.sha384,
+                        local_file.content_hlc,
+                    )
+                } else {
+                    (
+                        false,
+                        remote_file.byte_len,
+                        remote_file.sha384,
+                        remote_file.content_hlc,
+                    )
+                }
+            }
+        };
+    let real_local = merged.title == local.title
+        && merged.username == local.username
+        && merged.notes == local.notes
+        && merged.folder_id == local.folder_id;
+    let real_remote = merged.title == remote.title
+        && merged.username == remote.username
+        && merged.notes == remote.notes
+        && merged.folder_id == remote.folder_id;
+    let all_local = real_local && parent_local && content_local;
+    let all_remote = real_remote && !parent_local && !content_local;
+    merged.revision = if all_local {
+        local.revision
+    } else if all_remote {
+        remote.revision
+    } else {
+        local
+            .revision
+            .max(remote.revision)
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("file revision overflow"))?
+    };
+    merged.hlc = merged.hlc.max(parent_hlc).max(content_hlc);
+    merged.file = Some(crate::files::FileMeta {
+        parent_id,
+        parent_hlc,
+        byte_len,
+        sha384,
+        content_hlc,
+        local_storage: None,
+    });
     Ok(merged)
 }

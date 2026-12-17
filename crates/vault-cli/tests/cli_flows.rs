@@ -208,6 +208,43 @@ fn export_pubkey_rejects_dangling_symlink_before_prompting() {
 }
 
 #[test]
+fn file_inputs_and_outputs_fail_before_password_prompts() {
+    let directory = TempDir::new().unwrap();
+    let missing = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["file", "add", "nonexistent.bin"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot access input file"));
+    assert!(!String::from_utf8_lossy(&missing.stderr).contains("Master Password"));
+
+    let file_id = "00000000-0000-0000-0000-000000000000";
+    let forbidden = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["file", "save", file_id, "--out", "bad.vault"])
+        .output()
+        .unwrap();
+    assert!(!forbidden.status.success());
+    assert!(String::from_utf8_lossy(&forbidden.stderr).contains("overlaps vault or keyfile"));
+    assert!(!String::from_utf8_lossy(&forbidden.stderr).contains("Master Password"));
+
+    fs::write(directory.path().join("existing.bin"), b"preserve").unwrap();
+    let existing = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["file", "save", file_id, "--out", "existing.bin"])
+        .output()
+        .unwrap();
+    assert!(!existing.status.success());
+    assert!(String::from_utf8_lossy(&existing.stderr).contains("refusing to overwrite"));
+    assert!(!String::from_utf8_lossy(&existing.stderr).contains("Master Password"));
+    assert_eq!(
+        fs::read(directory.path().join("existing.bin")).unwrap(),
+        b"preserve"
+    );
+}
+
+#[test]
 fn sync_and_folder_paths_fail_before_password_prompts() {
     let directory = TempDir::new().unwrap();
     let missing_output = directory.path().join("missing/sync.json");

@@ -10,9 +10,12 @@ use std::{
 use anyhow::{Context, anyhow, bail};
 use secrecy::{ExposeSecret, SecretString};
 #[cfg(test)]
+use vault_core::storage::EntryWithAttachments;
+#[cfg(test)]
 use vault_core::storage::Vault;
 use vault_core::{
     envelope::{RecordKind, VaultRecord},
+    files::{MAX_FILE_BYTES, sanitize_imported_filename},
     keyfile::check_keyfile_permissions,
 };
 use zeroize::Zeroizing;
@@ -31,20 +34,27 @@ pub struct KdbxImportOptions {
 #[cfg(test)]
 pub struct KdbxImportReport {
     pub imported_count: usize,
+    pub imported_attachments: usize,
     pub skipped_recycle_bin: usize,
-    pub skipped_attachments: usize,
+    pub skipped_oversized_attachments: usize,
 }
 
 pub struct ExtractedKdbxBatch {
     pub records: Zeroizing<Vec<VaultRecord>>,
+    pub attachments: Vec<ImportedAttachments>,
+    pub imported_attachments: usize,
     pub skipped_recycle_bin: usize,
-    pub skipped_attachments: usize,
+    pub skipped_oversized_attachments: usize,
 }
+
+pub type ImportedAttachments = Vec<(String, Zeroizing<Vec<u8>>)>;
 
 #[derive(Default)]
 struct ImportStats {
+    records: Vec<VaultRecord>,
+    attachments: Vec<ImportedAttachments>,
     skipped_recycle_bin: usize,
-    skipped_attachments: usize,
+    skipped_oversized_attachments: usize,
 }
 
 pub fn validate_kdbx_paths(
@@ -131,7 +141,6 @@ pub fn extract_kdbx_with_credentials(
         db.meta.recyclebin_uuid
     };
     let mut stats = ImportStats::default();
-    let mut records = Zeroizing::new(Vec::new());
     let updated_at_unix = current_unix_time()?;
     visit_group(
         &db.root(),
@@ -139,14 +148,15 @@ pub fn extract_kdbx_with_credentials(
         true,
         recycle_bin,
         updated_at_unix,
-        &mut records,
         &mut stats,
     )?;
     drop(db);
     Ok(ExtractedKdbxBatch {
-        records,
+        imported_attachments: stats.attachments.iter().map(Vec::len).sum(),
+        records: Zeroizing::new(stats.records),
+        attachments: stats.attachments,
         skipped_recycle_bin: stats.skipped_recycle_bin,
-        skipped_attachments: stats.skipped_attachments,
+        skipped_oversized_attachments: stats.skipped_oversized_attachments,
     })
 }
 
@@ -192,11 +202,18 @@ pub fn import_kdbx_with_credentials(
     )?;
     let report = KdbxImportReport {
         imported_count: batch.records.len(),
+        imported_attachments: batch.imported_attachments,
         skipped_recycle_bin: batch.skipped_recycle_bin,
-        skipped_attachments: batch.skipped_attachments,
+        skipped_oversized_attachments: batch.skipped_oversized_attachments,
     };
     if !options.dry_run {
-        vault.import_items(&batch.records)?;
+        let entries: Vec<EntryWithAttachments> = batch
+            .records
+            .iter()
+            .cloned()
+            .zip(batch.attachments)
+            .collect();
+        vault.import_entries_with_attachments(&entries)?;
     }
     Ok(report)
 }
@@ -257,7 +274,6 @@ fn visit_group(
     is_root: bool,
     recycle_bin: Option<uuid::Uuid>,
     updated_at_unix: i64,
-    records: &mut Vec<VaultRecord>,
     stats: &mut ImportStats,
 ) -> anyhow::Result<()> {
     if recycle_bin == Some(group.id().uuid()) {
@@ -274,19 +290,25 @@ fn visit_group(
         format!("{parent_path} / {}", group.name.trim())
     };
     for entry in group.entries() {
-        stats.skipped_attachments += entry.attachments().count();
-        records.push(map_entry(&entry, &path, updated_at_unix));
+        stats
+            .records
+            .push(map_entry(&entry, &path, updated_at_unix));
+        let mut entry_attachments = Vec::new();
+        for (name, attachment) in entry.attachments_named() {
+            let bytes = attachment.data.get().as_slice();
+            if bytes.len() > MAX_FILE_BYTES {
+                stats.skipped_oversized_attachments += 1;
+            } else {
+                entry_attachments.push((
+                    sanitize_imported_filename(name),
+                    Zeroizing::new(bytes.to_vec()),
+                ));
+            }
+        }
+        stats.attachments.push(entry_attachments);
     }
     for child in group.groups() {
-        visit_group(
-            &child,
-            &path,
-            false,
-            recycle_bin,
-            updated_at_unix,
-            records,
-            stats,
-        )?;
+        visit_group(&child, &path, false, recycle_bin, updated_at_unix, stats)?;
     }
     Ok(())
 }
@@ -369,6 +391,7 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
         hlc: vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
+        file: None,
     }
 }
 
@@ -499,6 +522,10 @@ mod tests {
                 "recovery.bin",
                 keepass::db::Value::protected(vec![0x00, 0x42, 0xff]),
             );
+            entry.add_attachment(
+                "too-big.bin",
+                keepass::db::Value::protected(vec![0x24; MAX_FILE_BYTES + 1]),
+            );
         });
         let mut encoded = Vec::new();
         db.save(
@@ -515,11 +542,49 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(batch.skipped_attachments, 1);
+        assert_eq!(batch.imported_attachments, 1);
+        assert_eq!(batch.skipped_oversized_attachments, 1);
         assert_eq!(batch.records.len(), 1);
         assert_eq!(batch.records[0].title, "Attachment entry");
         assert_eq!(batch.records[0].username, "attachment-user");
         assert_eq!(batch.records[0].password, ENTRY_PASSWORD);
+
+        let vault_path = directory.path().join("attachment-import.vault");
+        let factor = derive_keyfile_slices_factor(&[b"attachment-import-keyfile"]).unwrap();
+        let mut vault = Vault::init_with_enrollment(
+            &vault_path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &SecretString::from("vault-password"),
+                keyfile_factor: Some(&factor),
+                yubikey: None,
+                kdf_params: KdfParams::new_for_testing().unwrap(),
+            },
+        )
+        .unwrap();
+        let report = import_kdbx_with_credentials(
+            &mut vault,
+            &path,
+            Some(&SecretString::from(KDBX_PASSWORD)),
+            None,
+            KdbxImportOptions {
+                include_recycle_bin: false,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.imported_count, 1);
+        assert_eq!(report.imported_attachments, 1);
+        assert_eq!(report.skipped_oversized_attachments, 1);
+        let entry_id = vault.list_summaries().unwrap()[0].id;
+        let files = vault.list_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].parent_id, Some(entry_id));
+        assert_eq!(files[0].filename, "recovery.bin");
+        assert_eq!(
+            vault.get_file(&files[0].id).unwrap().bytes.as_slice(),
+            [0x00, 0x42, 0xff]
+        );
     }
 
     #[test]

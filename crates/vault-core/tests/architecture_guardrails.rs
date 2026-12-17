@@ -8,6 +8,7 @@ use tempfile::TempDir;
 use vault_core::{
     crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, KdfParams},
     envelope::PAD_BLOCK_SIZE,
+    files::{BLOCK_BUCKET_QUANTUM, FILE_BLOCK_SIZE, MAX_FILE_BYTES, MIN_BLOCK_CHAFF_RESERVE},
     keyfile::derive_keyfile_slices_factor,
     memory::ISOLATED_PAGE_ALIGN,
     storage::{CHAFF_BUCKET_QUANTUM, FORMAT_VERSION, MIN_CHAFF_RESERVE, NewSlotEnrollment, Vault},
@@ -128,6 +129,10 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         assert!(ISOLATED_PAGE_ALIGN >= 65_536);
         assert!(CHAFF_BUCKET_QUANTUM >= 64);
         assert!(MIN_CHAFF_RESERVE >= 16);
+        assert!(MAX_FILE_BYTES == 4 * 1024 * 1024);
+        assert!(FILE_BLOCK_SIZE == 65_536);
+        assert!(BLOCK_BUCKET_QUANTUM >= 16);
+        assert!(MIN_BLOCK_CHAFF_RESERVE >= 4);
     }
 
     let directory = TempDir::new().unwrap();
@@ -179,8 +184,24 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
             "slots_manifest_salt",
             "slots_manifest_nonce",
             "wrapped_slots_manifest",
+            "blocks_manifest_salt",
+            "blocks_manifest_nonce",
+            "wrapped_blocks_manifest",
         ]
     );
+    assert_eq!(
+        table_columns(&conn, "vault_blocks"),
+        ["block_id", "block_salt", "nonce", "ciphertext"]
+    );
+    let (block_count, valid_blocks): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), SUM(length(ciphertext) == 65552) FROM vault_blocks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(block_count, 16);
+    assert_eq!(valid_blocks, 16);
     let raw = fs::read(&path).unwrap();
     for needle in [
         b"primary".as_slice(),

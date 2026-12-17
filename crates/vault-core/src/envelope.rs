@@ -9,6 +9,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     VaultError,
     crypto::{DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey},
+    files::FileMeta,
     memory::LockedKey,
     sharing::SharedFolderMeta,
     sync::{FieldClocks, HlcTimestamp},
@@ -26,6 +27,7 @@ pub enum RecordKind {
     Chaff,
     Tombstone,
     SharedFolder,
+    File,
 }
 
 fn default_revision() -> u64 {
@@ -53,11 +55,13 @@ pub struct VaultRecord {
     pub clocks: Option<FieldClocks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_folder: Option<SharedFolderMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileMeta>,
 }
 
 impl VaultRecord {
     pub fn max_hlc(&self) -> HlcTimestamp {
-        self.clocks.as_ref().map_or(self.hlc, |clocks| {
+        let mut latest = self.clocks.as_ref().map_or(self.hlc, |clocks| {
             self.hlc
                 .max(clocks.title)
                 .max(clocks.username)
@@ -65,7 +69,11 @@ impl VaultRecord {
                 .max(clocks.url)
                 .max(clocks.notes)
                 .max(clocks.folder)
-        })
+        });
+        if let Some(file) = &self.file {
+            latest = latest.max(file.parent_hlc).max(file.content_hlc);
+        }
+        latest
     }
 
     pub fn scrubbed_tombstone(&self, hlc: HlcTimestamp) -> Self {
@@ -82,6 +90,7 @@ impl VaultRecord {
             hlc,
             clocks: None,
             shared_folder: None,
+            file: None,
         }
     }
 }
@@ -117,6 +126,7 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
         hlc: HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
+        file: None,
     })
 }
 

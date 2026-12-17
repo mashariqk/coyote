@@ -29,6 +29,7 @@ use vault_core::{
         MAX_RECORD_CIPHERTEXT_BYTES, MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, RecordKind,
         VaultRecord, decrypt_record, encrypt_record, generate_chaff_record, unpad_payload,
     },
+    files::{DEFAULT_MIME_TYPE, FileMetadataPatch, MAX_FILE_BYTES, NewFileInput},
     hardware::{
         HardwareKeyProvider, HardwareResponse, NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot,
     },
@@ -69,6 +70,7 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         hlc: vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
+        file: None,
     }
 }
 
@@ -378,6 +380,9 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
         "slots_manifest_salt",
         "slots_manifest_nonce",
         "wrapped_slots_manifest",
+        "blocks_manifest_salt",
+        "blocks_manifest_nonce",
+        "wrapped_blocks_manifest",
     ];
     for column in header_columns {
         let conn = Connection::open(&path).unwrap();
@@ -414,6 +419,28 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
         let conn = Connection::open(&path).unwrap();
         conn.execute(&update, params![original, item_id.to_string()])
             .unwrap();
+    }
+
+    for column in ["block_salt", "nonce", "ciphertext"] {
+        let conn = Connection::open(&path).unwrap();
+        let block_id: String = conn
+            .query_row(
+                "SELECT block_id FROM vault_blocks ORDER BY block_id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let select = format!("SELECT {column} FROM vault_blocks WHERE block_id = ?1");
+        let original: Value = conn
+            .query_row(&select, params![block_id], |row| row.get(0))
+            .unwrap();
+        let tampered = flip_one_bit(&original);
+        let update = format!("UPDATE vault_blocks SET {column} = ?1 WHERE block_id = ?2");
+        conn.execute(&update, params![tampered, block_id]).unwrap();
+        drop(conn);
+        assert_authentication_failed(open());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(&update, params![original, block_id]).unwrap();
     }
 
     let slot_columns = [
@@ -2207,6 +2234,279 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
     assert!(bob.list_shared_folders().unwrap().iter().any(|folder| {
         folder.folder_id == other_folder && folder.name == "Bob personal folder"
     }));
+}
+
+fn file_input<'a>(
+    filename: &str,
+    bytes: &'a [u8],
+    parent_id: Option<Uuid>,
+    folder_id: Option<Uuid>,
+) -> NewFileInput<'a> {
+    NewFileInput {
+        filename: filename.into(),
+        mime_type: DEFAULT_MIME_TYPE.into(),
+        notes: None,
+        updated_at_unix: 1_700_000_000,
+        folder_id,
+        parent_id,
+        bytes,
+    }
+}
+
+fn block_snapshot(path: &Path) -> Vec<vault_core::files::BlockRow> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT block_id, block_salt, nonce, ciphertext FROM vault_blocks ORDER BY block_id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+#[test]
+fn test_encrypted_files_quantize_64k_blocks_hide_lengths_and_scrub_deleted_ciphertexts_from_disk() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("files.vault");
+    let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let login = vault
+        .add_item(&record("Login with key", "user", "password"))
+        .unwrap();
+    let empty = vault
+        .add_file(file_input("empty.bin", b"", None, None))
+        .unwrap();
+    let ssh_bytes = *b"SENTINEL_SSH_PRIVATE_KEY_9912";
+    let mut ssh = vec![0x42u8; 412];
+    if let Some(prefix) = ssh.get_mut(..ssh_bytes.len()) {
+        prefix.copy_from_slice(&ssh_bytes);
+    }
+    let ssh_id = vault
+        .add_file(file_input("secret-key.pem", &ssh, Some(login), None))
+        .unwrap();
+    let pdf_bytes = *b"SENTINEL_PDF_PAYLOAD_8841";
+    let mut pdf = vec![0x24u8; 150_000];
+    if let Some(prefix) = pdf.get_mut(..pdf_bytes.len()) {
+        prefix.copy_from_slice(&pdf_bytes);
+    }
+    let pdf_id = vault
+        .add_file(file_input("payload.pdf", &pdf, None, None))
+        .unwrap();
+    assert_eq!(vault.get_file(&empty).unwrap().bytes.len(), 0);
+    assert_eq!(vault.get_file(&ssh_id).unwrap().bytes.as_slice(), ssh);
+    assert_eq!(vault.get_file(&pdf_id).unwrap().bytes.as_slice(), pdf);
+    assert_eq!(
+        vault
+            .list_summaries()
+            .unwrap()
+            .iter()
+            .find(|summary| summary.id == login)
+            .unwrap()
+            .attachment_count,
+        1
+    );
+    let snapshot = block_snapshot(&path);
+    assert_eq!(snapshot.len(), 16);
+    assert!(snapshot.iter().all(|row| row.3.len() == 65_552));
+
+    let big = vec![0x81u8; 8 * 65_536];
+    let big_id = vault
+        .add_file(file_input("eight-blocks.bin", &big, None, None))
+        .unwrap();
+    assert_eq!(block_snapshot(&path).len(), 32);
+    assert_eq!(vault.get_file(&big_id).unwrap().bytes.as_slice(), big);
+    assert!(matches!(
+        vault.add_file(file_input(
+            "oversized.bin",
+            &vec![0u8; MAX_FILE_BYTES + 1],
+            None,
+            None
+        )),
+        Err(VaultError::Serialization)
+    ));
+
+    let conn = Connection::open(&path).unwrap();
+    let first: String = conn
+        .query_row(
+            "SELECT block_id FROM vault_blocks ORDER BY block_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut ciphertext: Vec<u8> = conn
+        .query_row(
+            "SELECT ciphertext FROM vault_blocks WHERE block_id = ?1",
+            params![first],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let original_ciphertext = ciphertext.clone();
+    if let Some(byte) = ciphertext.first_mut() {
+        *byte ^= 1;
+    }
+    conn.execute(
+        "UPDATE vault_blocks SET ciphertext = ?1 WHERE block_id = ?2",
+        params![ciphertext, first],
+    )
+    .unwrap();
+    drop(conn);
+    drop(vault);
+    assert_authentication_failed(open_vault(&path, OLD_PASSWORD, &_key));
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE vault_blocks SET ciphertext = ?1 WHERE block_id = ?2",
+        params![original_ciphertext, first],
+    )
+    .unwrap();
+    drop(conn);
+    let mut vault = open_vault(&path, OLD_PASSWORD, &_key).unwrap();
+    for id in [empty, ssh_id, pdf_id, big_id] {
+        vault.delete_file(&id).unwrap();
+    }
+    drop(vault);
+    for artifact in [path.clone(), directory.path().join("files.vault-wal")] {
+        if !artifact.exists() {
+            continue;
+        }
+        let raw = fs::read(artifact).unwrap();
+        for sentinel in [
+            "SENTINEL_SSH_PRIVATE_KEY_9912",
+            "SENTINEL_PDF_PAYLOAD_8841",
+            "secret-key.pem",
+            "payload.pdf",
+        ] {
+            assert!(
+                !raw.windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes())
+            );
+        }
+    }
+}
+
+#[test]
+fn test_crdt_file_sync_deduplicates_unchanged_blocks_merges_concurrent_attachments_and_resolves_replace_conflicts()
+ {
+    let directory = TempDir::new().unwrap();
+    let a_path = directory.path().join("file-a.vault");
+    let b_path = directory.path().join("file-b.vault");
+    let (mut a, key) = init_vault(&a_path, OLD_PASSWORD);
+    fs::copy(&a_path, &b_path).unwrap();
+    let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
+    let login = a
+        .add_item(&record("shared-login", "user", "password"))
+        .unwrap();
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    let f1 = a
+        .add_file(file_input("f1.bin", b"first-content", Some(login), None))
+        .unwrap();
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    let f2 = b
+        .add_file(file_input("f2.bin", b"second-content", Some(login), None))
+        .unwrap();
+    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(a.get_file(&f1).unwrap().bytes.as_slice(), b"first-content");
+    assert_eq!(a.get_file(&f2).unwrap().bytes.as_slice(), b"second-content");
+
+    a.update_file_metadata(
+        &f1,
+        FileMetadataPatch {
+            filename: "renamed.bin".into(),
+            mime_type: DEFAULT_MIME_TYPE.into(),
+            notes: Some("renamed without block rewrite".into()),
+            updated_at_unix: 1_700_000_001,
+            folder_id: None,
+            parent_id: Some(login),
+        },
+    )
+    .unwrap();
+    let before = block_snapshot(&b_path);
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(block_snapshot(&b_path), before);
+    assert_eq!(b.get_file(&f1).unwrap().summary.filename, "renamed.bin");
+
+    a.replace_file(&f1, b"from-a", None, None, 1_700_000_002)
+        .unwrap();
+    b.replace_file(&f1, b"from-b", None, None, 1_700_000_003)
+        .unwrap();
+    let a_bundle = a.export_sync_bundle().unwrap();
+    let b_bundle = b.export_sync_bundle().unwrap();
+    a.merge_sync_bundle(&b_bundle).unwrap();
+    b.merge_sync_bundle(&a_bundle).unwrap();
+    assert_eq!(
+        a.get_file(&f1).unwrap().bytes,
+        b.get_file(&f1).unwrap().bytes
+    );
+    b.delete_file(&f2).unwrap();
+    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
+        .unwrap();
+    assert!(matches!(a.get_file(&f2), Err(VaultError::FileNotFound(_))));
+}
+
+#[test]
+fn test_pqc_shared_folder_file_sharing_epoch_revocation_and_cross_folder_attachment_isolation() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("files-alice.vault");
+    let bob_path = directory.path().join("files-bob.vault");
+    let carol_path = directory.path().join("files-carol.vault");
+    let (mut alice, _alice_key) = init_vault(&alice_path, OLD_PASSWORD);
+    let (mut bob, _bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+    let (mut carol, _carol_key) = init_vault(&carol_path, OLD_PASSWORD);
+    let folder = alice.create_shared_folder("Files").unwrap();
+    for (vault, label) in [(&mut bob, "Bob"), (&mut carol, "Carol")] {
+        let invite = alice
+            .invite_folder_member(
+                &folder,
+                label,
+                &RecipientKeyBundle::from_public_key(vault.public_key()),
+            )
+            .unwrap();
+        vault.accept_folder_invite(&invite).unwrap();
+    }
+    let login = alice
+        .add_item(&record("folder-login", "user", "password"))
+        .unwrap();
+    let mut login_record = alice.get_item(&login).unwrap();
+    login_record.folder_id = Some(folder);
+    alice.update_item(&login, &login_record).unwrap();
+    let bytes = vec![0x5au8; 100 * 1024];
+    let file = alice
+        .add_file(file_input("shared.bin", &bytes, Some(login), Some(folder)))
+        .unwrap();
+    let bundle = alice.export_shared_folder_bundle(&folder).unwrap();
+    bob.merge_shared_folder_bundle(&bundle).unwrap();
+    carol.merge_shared_folder_bundle(&bundle).unwrap();
+    assert_eq!(bob.get_file(&file).unwrap().bytes.as_slice(), bytes);
+    assert_eq!(carol.get_file(&file).unwrap().bytes.as_slice(), bytes);
+
+    let rotated = alice
+        .revoke_folder_member(&folder, &carol.public_key().short_fingerprint())
+        .unwrap();
+    assert_eq!(rotated.key_epoch, 2);
+    alice
+        .replace_file(&file, b"post-revocation", None, None, 1_700_000_010)
+        .unwrap();
+    let rotated = alice.export_shared_folder_bundle(&folder).unwrap();
+    bob.merge_shared_folder_bundle(&rotated).unwrap();
+    assert_eq!(
+        bob.get_file(&file).unwrap().bytes.as_slice(),
+        b"post-revocation"
+    );
+    assert_authentication_failed(carol.merge_shared_folder_bundle(&rotated));
+    let personal = bob.add_item(&record("personal", "bob", "secret")).unwrap();
+    assert_eq!(bob.get_item(&personal).unwrap().title, "personal");
 }
 
 type RowSnapshot = HashMap<Uuid, (Vec<u8>, Vec<u8>, Vec<u8>)>;

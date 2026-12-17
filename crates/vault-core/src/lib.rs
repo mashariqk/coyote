@@ -20,6 +20,7 @@
 pub mod crypto;
 pub mod envelope;
 pub mod error;
+pub mod files;
 pub mod hardware;
 pub mod keyfile;
 pub mod memory;

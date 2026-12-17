@@ -42,6 +42,7 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 | **Quantized Chaff Rows** | 64-row encrypted buckets with one-, two-, and six-block decoys and symmetric write churn | Hides real credential counts and shared-folder row sizes while making add, update, and delete structurally identical. |
 | **Conflict-Free Sync** | Hybrid Logical Clocks + field-level CRDTs + encrypted tombstones | Converges concurrent edits without changing either device's unlock slots. |
 | **Anonymous PQC Folders** | Per-folder FEKs, epoch rotation, and hybrid X25519 + ML-KEM-1024 grants | Shares folders without exposing folder names, member fingerprints, or recipient identity on outer envelopes. |
+| **Encrypted Files & Attachments** | 64 KiB fixed chunks, per-file locked keys, whole-file SHA-384, and 16-row block buckets | Stores standalone documents and login attachments without exposing byte lengths, local block IDs, or file keys; deleted content becomes fresh chaff. |
 
 ### Memory & Process Hardening
 
@@ -177,6 +178,16 @@ cargo build --release --features fido2-hid
 ./target/release/coyote folder sync-out <FOLDER_UUID> --out engineering.folder.json
 ./target/release/coyote folder sync-in engineering.folder.json
 
+# Store standalone documents or attach small files to a login (up to 4 MiB each)
+./target/release/coyote file add ./document.pdf --name "Runbook.pdf"
+./target/release/coyote file add ./recovery.bin --attach <ITEM_UUID>
+./target/release/coyote file list --attached-to <ITEM_UUID>
+./target/release/coyote file save <FILE_UUID> --out ./verified-document.pdf
+./target/release/coyote file update <FILE_UUID> --name "Renamed.pdf"
+./target/release/coyote file replace <FILE_UUID> ./new-document.pdf
+./target/release/coyote file delete <FILE_UUID>
+
+# KDBX binary attachments up to 4 MiB are imported automatically and linked to their entries
 # Import KeePassXC entries without exposing KDBX credentials as arguments
 ./target/release/coyote import-kdbx Passwords.kdbx
 ./target/release/coyote import-kdbx Passwords.kdbx --kdbx-key-file kdbx-keyfile.bin
@@ -192,6 +203,7 @@ YubiKey OTP challenge-response uses `ykman` from `yubikey-manager` across Linux,
 
 - [x] **Phase 1: Core Engine & Headless CLI (FORMAT_VERSION 1)** — Dual-secret `Argon2id`, single-use `HKDF-SHA384` + `AES-256-GCM` subkeys, hybrid `X25519` + `ML-KEM-1024` vault identity, arbitrary/multi-keyfile and YubiKey factors, 16 authenticated unlock slots with recovery management, quantized encrypted chaff with symmetric write churn, KeePassXC KDBX migration, 512-byte padded zero-metadata SQLite storage, and adversarial tamper suite.
 - [x] **Phase 2: Conflict-Free Sync & Post-Quantum Sharing** — Encrypted item-level CRDTs / Hybrid Logical Clocks so offline edits across devices merge cleanly without corrupting vaults, plus shared folders wrapped under the v1 hybrid KEM identity while preserving independently enrolled backup slots.
+- [x] **Phase 2.5: Encrypted Files & Attachment Migration** — Fixed 64 KiB encrypted blocks, quantized chaff pools, standalone documents, login attachments, CRDT/PQC file sync, and automatic KDBX binary attachment import.
 - [ ] **Phase 3: System Daemon, Biometrics & Native UI** — Background daemon with FIDO2 hardware key support, OS biometric unlock (Touch ID, Windows Hello, Linux Secret Service), and a lean Tauri desktop app.
 - [ ] **Phase 4: Clickjacking-Proof Browser Bridge & Passkeys** — Native Messaging extension engineered against invisible DOM autofill attacks, paired with full WebAuthn / Passkey and TOTP support.
 
