@@ -303,11 +303,18 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+          github-token: ${{ github.token }}
 
       - name: Generate SHA256SUMS.txt
         run: |
           set -euo pipefail
           cd release-assets
+          archive_count="$(find . -maxdepth 1 -type f -name 'coyote-*' | wc -l | tr -d ' ')"
+          if [[ "$archive_count" -ne 10 ]]; then
+            printf 'Expected 10 release archives, found %s.\n' "$archive_count" >&2
+            ls -la >&2
+            exit 1
+          fi
           sha256sum coyote-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 

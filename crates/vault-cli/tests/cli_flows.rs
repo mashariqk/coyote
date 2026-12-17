@@ -117,6 +117,27 @@ fn import_kdbx_rejects_missing_file_and_directory_before_prompting() {
         .unwrap();
     assert!(!directory_input.status.success());
     assert!(String::from_utf8_lossy(&directory_input.stderr).contains("not a regular file"));
+
+    let dummy_kdbx = directory.path().join("dummy.kdbx");
+    fs::write(&dummy_kdbx, b"not an empty database").unwrap();
+    let vault_directory = directory.path().join("vault-directory");
+    fs::create_dir(&vault_directory).unwrap();
+    let directory_vault = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("--vault")
+        .arg(&vault_directory)
+        .arg("import-kdbx")
+        .arg(&dummy_kdbx)
+        .output()
+        .unwrap();
+    assert!(!directory_vault.status.success());
+    assert!(
+        String::from_utf8_lossy(&directory_vault.stderr)
+            .contains("vault path is not a regular file")
+    );
+    assert!(
+        !String::from_utf8_lossy(&directory_vault.stderr).contains("KeePassXC (.kdbx) Password")
+    );
 }
 
 #[cfg(not(feature = "kdbx-import"))]

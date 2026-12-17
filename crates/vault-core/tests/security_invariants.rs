@@ -21,7 +21,10 @@ use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
     VaultError,
-    crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, DerivedAeadEnvelope, KdfParams},
+    crypto::{
+        DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, DerivedAeadEnvelope, FACTOR_KEYFILE,
+        FACTOR_YUBIKEY, KdfParams, SlotBinding, slot_dek_aad, unwrap_slot_dek,
+    },
     envelope::{
         MAX_RECORD_CIPHERTEXT_BYTES, MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, RecordKind,
         VaultRecord, decrypt_record, encrypt_record, generate_chaff_record, unpad_payload,
@@ -1128,6 +1131,41 @@ fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
     )
     .unwrap();
     assert_eq!(reopened.unlocked_via_slot_id(), slot_id);
+}
+
+#[test]
+fn test_slot_dek_aad_rejects_factor_mask_yubikey_mismatch() {
+    let params = fast_params();
+    let slot_id = Uuid::from_u128(1);
+    let x25519_pk = [0x42u8; 32];
+    let mlkem_pk = [0x24u8; 1568];
+    let config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot1,
+        serial: Some(1),
+    };
+    let challenge = [0x11u8; 32];
+    let kek = LockedKey::generate().unwrap();
+    let envelope = DerivedAeadEnvelope {
+        salt: [0u8; 32],
+        nonce: [0u8; 12],
+        ciphertext: Vec::new(),
+    };
+    let assert_mismatch = |factor_mask: u8, yubikey: Option<(&YubiKeyConfig, &[u8; 32])>| {
+        let binding = SlotBinding {
+            version: 1,
+            slot_id: &slot_id,
+            label: "primary",
+            factor_mask,
+            params: &params,
+            yubikey,
+            x25519_pk: &x25519_pk,
+            mlkem_pk: &mlkem_pk,
+        };
+        assert!(matches!(slot_dek_aad(&binding), Err(VaultError::Crypto(_))));
+        assert_authentication_failed(unwrap_slot_dek(&kek, &envelope, &binding));
+    };
+    assert_mismatch(FACTOR_KEYFILE, Some((&config, &challenge)));
+    assert_mismatch(FACTOR_YUBIKEY, None);
 }
 
 #[test]

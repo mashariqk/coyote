@@ -272,6 +272,8 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(release.contains("--verify-tag"));
     assert!(release.contains("cp LICENSE NOTICE README.md"));
     assert!(release.contains("uses: actions/attest@"));
+    assert!(release.contains("github-token: ${{ github.token }}"));
+    assert!(release.contains("Expected 10 release archives"));
 
     let codeowners_path = root.join(".github/CODEOWNERS");
     assert!(codeowners_path.exists());

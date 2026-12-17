@@ -293,6 +293,11 @@ pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
     if binding.factor_mask == 0 || binding.factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0 {
         return Err(VaultError::Crypto("invalid slot factor mask"));
     }
+    if (binding.factor_mask & FACTOR_YUBIKEY != 0) != binding.yubikey.is_some() {
+        return Err(VaultError::Crypto(
+            "slot factor mask does not match YubiKey binding presence",
+        ));
+    }
     let mut aad = Vec::new();
     aad.extend_from_slice(b"coyote:v1:cnsa2:slot-dek-aad:");
     aad.extend_from_slice(&binding.version.to_le_bytes());

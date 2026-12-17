@@ -220,8 +220,13 @@ fn main() -> anyhow::Result<()> {
                     &cli.vault,
                     &cli.key_file,
                 )?;
-                if !*dry_run && !cli.vault.exists() {
-                    bail!("vault does not exist: {}", cli.vault.display());
+                if !*dry_run {
+                    let metadata = fs::metadata(&cli.vault).with_context(|| {
+                        format!("vault does not exist: {}", cli.vault.display())
+                    })?;
+                    if !metadata.is_file() {
+                        bail!("vault path is not a regular file: {}", cli.vault.display());
+                    }
                 }
                 let batch = import_kdbx::extract_kdbx_interactive(
                     kdbx_path,
