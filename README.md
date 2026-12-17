@@ -56,7 +56,10 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 coyote/
 ├── AGENTS.md                 # Verified-commit and security contribution policy
 ├── deny.toml                 # cargo-deny license, advisory, and source policy
-├── .github/workflows/ci.yml  # Cross-platform anti-tamper CI guardrails
+├── .github/CODEOWNERS           # Owner review for security-critical files
+├── .github/workflows/ci.yml     # Cross-platform anti-tamper CI guardrails
+├── .github/workflows/release.yml # Signed multi-edition release pipeline
+├── SECURITY.md                 # Private disclosure and build-edition boundaries
 ├── LICENSE                   # Apache License 2.0 full text
 ├── NOTICE                    # Mandatory Section 4(d) attribution notice
 └── crates/
@@ -67,6 +70,29 @@ coyote/
 Isolating all cryptography and storage inside `vault-core` lets upcoming desktop daemons, Tauri apps, browser bridges, and mobile clients link directly to a single audited library.
 
 ---
+
+## Installation, Build Editions & Platform Notes
+
+| Edition | Archive / Build Command | Included Features & Dependencies |
+| :--- | :--- | :--- |
+| **Standard Edition (default)** | `coyote-<tag>-<target>` or `cargo build --release` | Core PQC vault, single/multi-keyfiles, YubiKey OTP (`ykman`), and KeePassXC `.kdbx` import. No external C headers beyond bundled SQLite; Linux release archives are static `musl` binaries. |
+| **Full Hardware (`-fido2`)** | `coyote-<tag>-<target>-fido2` or `cargo build --release --all-features` | Standard plus direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links C `hidapi` and `ring`; Linux source builds require `libudev-dev` and `pkg-config`. |
+| **Minimal Pure-Core** | `cargo build --release --no-default-features` | Core PQC vault, single/multi-keyfiles, and YubiKey OTP (`ykman`). Strips KDBX/XML/deflate parsers, legacy KDBX import ciphers, `hidapi`, and `ring`. |
+
+### Verifying Downloaded Releases
+
+Download `SHA256SUMS.txt` and the selected archive from the same GitHub Release:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify coyote-<tag>-<target>.tar.gz -R mashariqk/coyote
+```
+
+### Platform-Specific Hardware & OS Notes
+
+- **Linux:** Standard archives use static `*-linux-musl` binaries. Full Hardware uses `*-linux-gnu-fido2` and dynamically links `libudev`. Non-root FIDO2 access through `/dev/hidraw*` may require the distribution's `libfido2-udev` or `yubikey-manager` udev rules.
+- **Windows:** Windows 10/11 normally blocks unprivileged direct `0xF1D0` FIDO2 USB HID access, so `--yubikey-fido2` requires an elevated Administrator shell. Keyfiles and `--yubikey-slot 1|2` (`ykman` over PC/SC) run unprivileged. Native `webauthn.dll` PRF support is planned for Phase 3.
+- **macOS:** Pre-1.0 CLI binaries are unsigned. Verify build provenance with `gh attestation verify` before clearing Gatekeeper quarantine, then use `xattr -d com.apple.quarantine ./coyote` only if required.
 
 ## Quickstart (Phase 1 CLI)
 

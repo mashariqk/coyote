@@ -11,19 +11,20 @@ Agentic speed is a feature here—**as long as security, attribution, and commit
 **Every commit in this repository MUST be both locally tested and cryptographically signed (`Verified`). Unsigned or unverified commits are strictly rejected.**
 
 ### 1.1 Cryptographic Commit Signing (`git commit -S`)
-1. **Preflight Check Before Committing:** Verify that Git commit signing is active in the current environment:
+1. **Release Tag Authorization:** Agents MUST NOT create or push `v*` release tags without explicit user authorization in the current prompt. When authorized, tags MUST be signed annotated tags (`git tag -s vX.Y.Z -m "Coyote vX.Y.Z"`), verified via `git verify-tag vX.Y.Z`, and match `[workspace.package].version` in `Cargo.toml`.
+2. **Preflight Check Before Committing:** Verify that Git commit signing is active in the current environment:
    ```bash
    git config --get user.signingkey
    git config --get gpg.format   # "ssh" or "openpgp" (default)
    ```
-2. **Always Sign Commits:** Create every commit explicitly with `-S` (`git commit -S -m "..."`), even if `commit.gpgsign = true` is set globally.
-3. **Verify the Signature Immediately After Committing:** Run:
+3. **Always Sign Commits:** Create every commit explicitly with `-S` (`git commit -S -m "..."`), even if `commit.gpgsign = true` is set globally.
+4. **Verify the Signature Immediately After Committing:** Run:
    ```bash
    git verify-commit HEAD
    git log -1 --show-signature
    ```
    Confirm a valid GPG or SSH signature is attached before pushing or reporting completion.
-4. **Never Bypass Signing:**
+5. **Never Bypass Signing:**
    - **NEVER** pass `--no-gpg-sign` or `-c commit.gpgsign=false`.
    - **NEVER** generate throwaway/ephemeral signing keys on behalf of the user to fake a signature.
    - **NEVER** rebase, amend, or squash commits authored by the user without re-signing with their configured key.
@@ -45,7 +46,10 @@ coyote/
 ├── LICENSE                     # Verbatim Apache License 2.0
 ├── NOTICE                      # Plain-text Section 4(d) attribution notice
 ├── deny.toml                   # cargo-deny license/advisory/source policy
+├── .github/CODEOWNERS          # Owner review for security-critical files
 ├── .github/workflows/ci.yml    # Verified-commit and cross-platform CI gates
+├── .github/workflows/release.yml # Signed multi-edition release pipeline
+├── SECURITY.md                 # Private disclosure and build-edition boundaries
 └── crates/
     ├── vault-core/             # Pure-Rust zero-knowledge, PQC & SQLite engine
     └── vault-cli/              # Headless `coyote` CLI, TTY I/O & hardware transports

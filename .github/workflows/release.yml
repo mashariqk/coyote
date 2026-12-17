@@ -1,0 +1,318 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
+            git checkout --force "refs/tags/$REF_NAME"
+          else
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              '+refs/heads/*:refs/remotes/origin/*'
+            git checkout --force "$CHECKOUT_SHA"
+          fi
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      - name: Verify signed tag, signed commit, and Cargo.toml version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+            if [[ "v$cargo_version" != "$TAG_NAME" ]]; then
+              printf 'Tag %s does not match Cargo.toml version v%s.\n' "$TAG_NAME" "$cargo_version" >&2
+              exit 1
+            fi
+
+            obj_type="$(git cat-file -t "refs/tags/$TAG_NAME")"
+            if [[ "$obj_type" != "tag" ]]; then
+              printf 'Release tag %s must be a signed annotated tag (git tag -s).\n' "$TAG_NAME" >&2
+              exit 1
+            fi
+
+            tag_oid="$(git rev-parse "refs/tags/$TAG_NAME")"
+            tag_verified="$(gh api "repos/$REPO/git/tags/$tag_oid" --jq '.verification.verified')"
+            if [[ "$tag_verified" != "true" ]]; then
+              printf 'Annotated tag %s (%s) is not GitHub-verified.\n' "$TAG_NAME" "$tag_oid" >&2
+              exit 1
+            fi
+            commit_oid="$(git rev-parse "refs/tags/$TAG_NAME^{commit}")"
+          else
+            commit_oid="$HEAD_SHA"
+          fi
+
+          commit_verified="$(gh api "repos/$REPO/commits/$commit_oid" --jq '.commit.verification.verified')"
+          if [[ "$commit_verified" != "true" ]]; then
+            printf 'Commit %s is not GitHub-verified.\n' "$commit_oid" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny check
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
+
+  build-archives:
+    needs: verify-release
+    timeout-minutes: 35
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            flavor: standard
+            cargo_args: ""
+            apt_pkgs: "musl-tools"
+            ext: tar.gz
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            flavor: fido2
+            cargo_args: "--all-features"
+            apt_pkgs: "libudev-dev pkg-config"
+            ext: tar.gz
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            flavor: standard
+            cargo_args: ""
+            apt_pkgs: "musl-tools"
+            ext: tar.gz
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            flavor: fido2
+            cargo_args: "--all-features"
+            apt_pkgs: "libudev-dev pkg-config"
+            ext: tar.gz
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            flavor: standard
+            cargo_args: ""
+            apt_pkgs: ""
+            ext: tar.gz
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            flavor: fido2
+            cargo_args: "--all-features"
+            apt_pkgs: ""
+            ext: tar.gz
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            flavor: standard
+            cargo_args: ""
+            apt_pkgs: ""
+            ext: tar.gz
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            flavor: fido2
+            cargo_args: "--all-features"
+            apt_pkgs: ""
+            ext: tar.gz
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            flavor: standard
+            cargo_args: ""
+            apt_pkgs: ""
+            ext: zip
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            flavor: fido2
+            cargo_args: "--all-features"
+            apt_pkgs: ""
+            ext: zip
+
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
+            git checkout --force "refs/tags/$REF_NAME"
+          else
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              '+refs/heads/*:refs/remotes/origin/*'
+            git checkout --force "$CHECKOUT_SHA"
+          fi
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      - name: Install Linux build packages
+        if: matrix.apt_pkgs != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt_pkgs }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Test and build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
+          cargo build -p vault-cli --bin coyote --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
+
+      - name: Package binary with Apache-2.0 LICENSE and NOTICE
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+          FLAVOR: ${{ matrix.flavor }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          version_label="$REF_NAME"
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            version_label="dryrun-${SHORT_SHA:0:12}"
+          fi
+          suffix=""
+          if [[ "$FLAVOR" == "fido2" ]]; then
+            suffix="-fido2"
+          fi
+          stem="coyote-${version_label}-${TARGET}${suffix}"
+          mkdir -p "dist/${stem}"
+
+          if [[ "$EXT" == "zip" ]]; then
+            cp "target/${TARGET}/release/coyote.exe" "dist/${stem}/coyote.exe"
+          else
+            cp "target/${TARGET}/release/coyote" "dist/${stem}/coyote"
+            chmod 0755 "dist/${stem}/coyote"
+          fi
+          cp LICENSE NOTICE README.md "dist/${stem}/"
+
+          mkdir -p release-out
+          if [[ "$EXT" == "zip" ]]; then
+            powershell.exe -NoProfile -Command \
+              "Compress-Archive -Path 'dist/${stem}' -DestinationPath 'release-out/${stem}.zip' -Force"
+          else
+            tar -C dist -czf "release-out/${stem}.tar.gz" "${stem}"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: asset-${{ matrix.target }}-${{ matrix.flavor }}
+          path: release-out/*
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: build-archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            "+refs/tags/$TAG_NAME:refs/tags/$TAG_NAME"
+          git checkout --force "refs/tags/$TAG_NAME"
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum coyote-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance (public repositories)
+        if: github.event.repository.private == false
+        uses: actions/attest@v4
+        with:
+          subject-path: 'release-assets/*'
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          notes_file="$RUNNER_TEMP/release-header.md"
+          cat <<EOF> "$notes_file"
+          ### Choosing Your Binary
+          - **Standard (\`coyote-${TAG_NAME}-<target>\`)**: Recommended default. Includes keyfile/multi-keyfile unlock, YubiKey OTP (\`ykman\`), and KeePassXC \`.kdbx\` import. Linux archives are static \`musl\` binaries with no external shared-library dependencies.
+          - **Full Hardware (\`coyote-${TAG_NAME}-<target>-fido2\`)**: Adds direct USB HID CTAP2 FIDO2 \`hmac-secret\` (\`--yubikey-fido2\`). Links \`libudev\` dynamically on Linux (\`gnu\`) and typically requires Linux FIDO \`udev\` rules or an elevated Administrator shell on Windows.
+
+          ### Verify Checksums & Build Provenance
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          gh attestation verify <ARCHIVE_FILE> -R ${REPO}
+          \`\`\`
+          EOF
+
+          gh release create "$TAG_NAME" \
+            release-assets/* \
+            --verify-tag \
+            --title "Coyote $TAG_NAME" \
+            --notes-file "$notes_file" \
+            --generate-notes

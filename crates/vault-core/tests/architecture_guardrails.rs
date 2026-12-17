@@ -216,3 +216,44 @@ fn test_cli_contains_at_most_one_unix_rlimit_unsafe_block_and_spdx_headers() {
     }
     assert!(unsafe_count <= 1);
 }
+
+#[test]
+fn test_ci_release_workflows_and_governance_files_stay_hardened() {
+    let root = workspace();
+    for workflow in ["ci.yml", "release.yml"] {
+        let path = root.join(".github/workflows").join(workflow);
+        assert!(path.exists());
+        let source = fs::read_to_string(path).unwrap();
+        assert!(source.contains("permissions:\n  contents: read"));
+        assert!(!source.contains("actions/checkout"));
+        assert!(
+            source.contains("--unset-all http.https://github.com/.extraheader"),
+            "missing token scrub in {workflow}"
+        );
+    }
+
+    let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    assert!(release.contains("--verify-tag"));
+    assert!(release.contains("cp LICENSE NOTICE README.md"));
+    assert!(release.contains("actions/attest@v4"));
+
+    let codeowners_path = root.join(".github/CODEOWNERS");
+    assert!(codeowners_path.exists());
+    let codeowners = fs::read_to_string(codeowners_path).unwrap();
+    for protected in [
+        "/.github/",
+        "/AGENTS.md",
+        "/deny.toml",
+        "/crates/vault-core/",
+    ] {
+        assert!(codeowners.contains(protected));
+    }
+
+    let security_path = root.join("SECURITY.md");
+    assert!(security_path.exists());
+    assert!(
+        fs::read_to_string(security_path)
+            .unwrap()
+            .contains("/security/advisories/new")
+    );
+}
