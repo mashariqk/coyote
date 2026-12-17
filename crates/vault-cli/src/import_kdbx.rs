@@ -9,10 +9,11 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use secrecy::{ExposeSecret, SecretString};
+#[cfg(test)]
+use vault_core::storage::Vault;
 use vault_core::{
     envelope::{RecordKind, VaultRecord},
     keyfile::check_keyfile_permissions,
-    storage::Vault,
 };
 use zeroize::Zeroizing;
 
@@ -20,14 +21,14 @@ use keepass::{Database, DatabaseKey};
 
 pub const MAX_KDBX_BYTES: u64 = 128 * 1024 * 1024;
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub struct KdbxImportOptions {
     pub include_recycle_bin: bool,
     pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub struct KdbxImportReport {
     pub imported_count: usize,
     pub skipped_recycle_bin: usize,
@@ -144,7 +145,7 @@ pub fn extract_kdbx_interactive(
     )
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn import_kdbx_with_credentials(
     vault: &mut Vault,
     kdbx_path: &Path,
@@ -171,11 +172,15 @@ pub fn import_kdbx_with_credentials(
 fn read_bounded_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let file =
         File::open(path).with_context(|| format!("cannot access input file {}", path.display()))?;
-    validate_file_metadata(&file.metadata()?, path)?;
-    let mut bytes = Zeroizing::new(Vec::new());
+    let metadata = file.metadata()?;
+    validate_file_metadata(&metadata, path)?;
+    let capacity = usize::try_from(metadata.len())
+        .context("input file exceeds address space")?
+        .saturating_add(1);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     file.take(MAX_KDBX_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_KDBX_BYTES {
-        bail!("input file exceeds 128 MiB: {}", path.display());
+    if bytes.is_empty() || bytes.len() as u64 > MAX_KDBX_BYTES {
+        bail!("input file is empty or exceeds 128 MiB: {}", path.display());
     }
     Ok(bytes)
 }
@@ -274,13 +279,7 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_owned);
-    let mut notes = Zeroizing::new(
-        entry
-            .get(keepass::db::fields::NOTES)
-            .unwrap_or("")
-            .trim()
-            .to_owned(),
-    );
+    let base_notes = entry.get(keepass::db::fields::NOTES).unwrap_or("").trim();
     let mut custom: Vec<(&String, &str)> = entry
         .fields
         .keys()
@@ -299,6 +298,18 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
         .filter(|(_, value)| !value.trim().is_empty())
         .collect();
     custom.sort_by(|left, right| left.0.cmp(right.0));
+    let mut total_notes_len = base_notes.len();
+    for (key, value) in &custom {
+        if total_notes_len > 0 {
+            total_notes_len = total_notes_len.saturating_add(2);
+        }
+        total_notes_len = total_notes_len
+            .saturating_add(key.len())
+            .saturating_add(2)
+            .saturating_add(value.len());
+    }
+    let mut notes = Zeroizing::new(String::with_capacity(total_notes_len));
+    notes.push_str(base_notes);
     for (key, value) in custom {
         if !notes.is_empty() {
             notes.push_str("\n\n");

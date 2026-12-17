@@ -119,7 +119,7 @@ impl CliHardwareProvider {
             Some(pin.as_str())
         };
         let extensions = vec![AssertionExtension::HmacSecret(Some(*challenge))];
-        eprintln!("Touch your YubiKey (FIDO2 hmac-secret)...");
+        eprintln!("Touch your YubiKey to derive FIDO2 slot secret...");
         let assertion = match device.get_assertion_with_extensions(
             rp_id,
             challenge,
@@ -168,10 +168,23 @@ impl CliHardwareProvider {
         let mut challenge = Zeroizing::new([0u8; 32]);
         getrandom::fill(challenge.as_mut_slice()).map_err(|_| VaultError::Rng)?;
         let extensions = vec![CredentialExtension::HmacSecret(Some(true))];
-        eprintln!("Touch your YubiKey (FIDO2 hmac-secret)...");
-        let attestation = device
-            .make_credential_with_extensions(rp_id, challenge.as_slice(), pin, Some(&extensions))
-            .map_err(|_| VaultError::HardwareKey("FIDO2 credential enrollment failed".into()))?;
+        eprintln!("Touch your YubiKey to create FIDO2 credential...");
+        let attestation = match device.make_credential_with_extensions(
+            rp_id,
+            challenge.as_slice(),
+            pin,
+            Some(&extensions),
+        ) {
+            Ok(attestation) => attestation,
+            Err(_) => {
+                if let Ok(mut cached) = self.cached_fido2_pin.lock() {
+                    *cached = None;
+                }
+                return Err(VaultError::HardwareKey(
+                    "FIDO2 credential enrollment failed".into(),
+                ));
+            }
+        };
         if !attestation
             .extensions
             .iter()

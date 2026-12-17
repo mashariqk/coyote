@@ -124,7 +124,7 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         assert!(DEFAULT_T_COST >= 3);
         assert!(DEFAULT_P_COST >= 4);
         assert!(PAD_BLOCK_SIZE >= 512);
-        assert!(ISOLATED_PAGE_ALIGN >= 16_384);
+        assert!(ISOLATED_PAGE_ALIGN >= 65_536);
         assert!(CHAFF_BUCKET_QUANTUM >= 64);
         assert!(MIN_CHAFF_RESERVE >= 16);
     }
@@ -243,6 +243,19 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
             source.contains("--unset-all http.https://github.com/.extraheader"),
             "missing token scrub in {workflow}"
         );
+        for line in source.lines().filter(|line| line.contains("uses:")) {
+            let action = line
+                .split_once("uses:")
+                .and_then(|(_, value)| value.split_whitespace().next())
+                .unwrap();
+            let sha = action.rsplit_once('@').map(|(_, sha)| sha).unwrap();
+            assert_eq!(sha.len(), 40, "unpinned action in {workflow}: {action}");
+            assert!(
+                sha.bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "action is not pinned to a lowercase commit SHA in {workflow}: {action}"
+            );
+        }
     }
 
     let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
@@ -258,6 +271,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         "/AGENTS.md",
         "/deny.toml",
         "/crates/vault-core/",
+        "/crates/vault-cli/",
     ] {
         assert!(codeowners.contains(protected));
     }

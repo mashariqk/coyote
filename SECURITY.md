@@ -12,7 +12,7 @@ Include reproduction steps, affected version and build edition, operating system
 
 ## Scope and Build-Edition Security Boundaries
 
-`vault-core` forbids unsafe Rust and uses 16 KiB page-isolated RAM pinning, deterministic zeroization, single-use HKDF-SHA384 + AES-256-GCM subkeys, hybrid X25519 + ML-KEM-1024 identities, and 64-row quantized encrypted chaff. Its SQLite schema and adversarial tests enforce these boundaries.
+`vault-core` forbids unsafe Rust and uses 64 KiB page-isolated RAM pinning, deterministic zeroization, single-use HKDF-SHA384 + AES-256-GCM subkeys, hybrid X25519 + ML-KEM-1024 identities, and 64-row quantized encrypted chaff. Its SQLite schema and adversarial tests enforce these boundaries.
 
 Optional `vault-cli` build tiers have different parser and hardware dependencies:
 

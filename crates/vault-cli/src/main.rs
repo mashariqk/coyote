@@ -21,10 +21,16 @@ use vault_core::{
     VaultError,
     envelope::{RecordKind, VaultRecord},
     hardware::{HardwareKeyProvider, YubiKeyConfig, YubiKeyOtpSlot},
-    keyfile::{check_keyfile_permissions, derive_keyfiles_factor, generate_keyfile_bytes},
+    keyfile::{
+        MAX_KEYFILE_BYTES, check_keyfile_permissions, derive_keyfiles_factor,
+        generate_keyfile_bytes,
+    },
     memory::LockedKey,
     pqc::RecipientKeyBundle,
-    storage::{KeySlotSummary, NewSlotEnrollment, UnlockFactors, Vault},
+    storage::{
+        KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
+        validate_slot_label,
+    },
 };
 use yubikey::{CliHardwareProvider, detect_single_yubikey_serial};
 
@@ -154,6 +160,8 @@ enum SlotCommand {
     },
     Revoke {
         slot_id: Uuid,
+        #[arg(long)]
+        allow_active: bool,
     },
 }
 
@@ -342,7 +350,7 @@ fn main() -> anyhow::Result<()> {
         Command::RotatePassword => rotate_password(&cli),
         Command::ExportPubkey { out } => {
             if let Some(path) = out {
-                if path.exists() {
+                if path.symlink_metadata().is_ok() {
                     bail!("refusing to overwrite existing file: {}", path.display());
                 }
                 if path == &cli.vault
@@ -350,7 +358,12 @@ fn main() -> anyhow::Result<()> {
                     || cli.key_file.contains(path)
                     || path
                         .extension()
-                        .is_some_and(|extension| extension == "vault" || extension == "key")
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("vault")
+                                || ext.eq_ignore_ascii_case("key")
+                                || ext.eq_ignore_ascii_case("kdbx")
+                        })
                 {
                     bail!("public key export path overlaps vault or keyfile material");
                 }
@@ -408,10 +421,19 @@ fn main() -> anyhow::Result<()> {
             },
         ),
         Command::Slot {
-            command: SlotCommand::Revoke { slot_id },
+            command:
+                SlotCommand::Revoke {
+                    slot_id,
+                    allow_active,
+                },
         } => {
             let mut session = unlock_session(&cli)?;
             let active = session.vault.unlocked_via_slot_id();
+            if *slot_id == active && !*allow_active {
+                bail!(
+                    "refusing to revoke the currently active unlock slot ({slot_id}); unlock with another slot first or pass --allow-active"
+                );
+            }
             let factors = UnlockFactors {
                 master_password: &session.master_password,
                 keyfile_factor: session.keyfile_factor.as_ref(),
@@ -435,6 +457,7 @@ fn init(
     yubikey_slot: Option<u8>,
     yubikey_fido2: bool,
 ) -> anyhow::Result<()> {
+    validate_slot_label(label)?;
     if cli.vault.exists() {
         bail!("vault path already exists: {}", cli.vault.display());
     }
@@ -448,70 +471,78 @@ fn init(
     if cli.key_file.iter().any(|path| !unique_paths.insert(path)) {
         bail!("duplicate keyfile paths supplied");
     }
-    if generate_key_file && cli.key_file.iter().any(|path| path.exists()) {
+    if generate_key_file
+        && cli
+            .key_file
+            .iter()
+            .any(|path| path.symlink_metadata().is_ok())
+    {
         bail!("--generate-key-file requires all explicit keyfile paths to be new");
     }
     if cli.no_key_file && yubikey_slot.is_none() && !yubikey_fido2 {
         bail!("initialization requires at least one keyfile or YubiKey");
     }
+    for path in &cli.key_file {
+        if path.symlink_metadata().is_ok() {
+            validate_existing_keyfile(path)?;
+        }
+    }
 
     let default_keyfile = PathBuf::from(DEFAULT_KEYFILE);
     if cli.key_file.is_empty()
         && !cli.no_key_file
-        && (default_keyfile.exists() || default_keyfile == cli.vault)
+        && (default_keyfile.symlink_metadata().is_ok() || default_keyfile == cli.vault)
     {
         bail!("default keyfile path already exists or overlaps the vault");
     }
     let master_password =
         confirm_master_password("Master Password: ", "Confirm Master Password: ")?;
     let provider = CliHardwareProvider::new(cli.yubikey_serial);
-    let yubikey_config = hardware_config(&provider, yubikey_slot, yubikey_fido2)?;
-
     let mut generated_paths = Vec::new();
-    let keyfile_paths = if cli.no_key_file {
-        Vec::new()
-    } else if cli.key_file.is_empty() {
-        generate_keyfile(&default_keyfile)?;
-        generated_paths.push(default_keyfile.clone());
-        vec![default_keyfile]
-    } else {
-        let mut paths = Vec::new();
-        for path in &cli.key_file {
-            if !path.exists() {
-                generate_keyfile(path)?;
-                generated_paths.push(path.clone());
+    let outcome = (|| -> anyhow::Result<(Vault, Vec<PathBuf>)> {
+        let keyfile_paths = if cli.no_key_file {
+            Vec::new()
+        } else if cli.key_file.is_empty() {
+            generated_paths.push(default_keyfile.clone());
+            generate_keyfile(&default_keyfile)?;
+            vec![default_keyfile]
+        } else {
+            let mut paths = Vec::new();
+            for path in &cli.key_file {
+                if path.symlink_metadata().is_err() {
+                    generated_paths.push(path.clone());
+                    generate_keyfile(path)?;
+                }
+                warn_if_insecure(path)?;
+                paths.push(path.clone());
             }
-            warn_if_insecure(path)?;
-            paths.push(path.clone());
-        }
-        paths
-    };
-    let path_refs: Vec<&Path> = keyfile_paths.iter().map(PathBuf::as_path).collect();
-    let keyfile_factor = if path_refs.is_empty() {
-        None
-    } else {
-        match derive_keyfiles_factor(&path_refs) {
-            Ok(factor) => Some(factor),
-            Err(error) => {
-                cleanup_files(&generated_paths);
-                return Err(error.into());
-            }
-        }
-    };
-    let enrollment = NewSlotEnrollment {
-        label: label.to_owned(),
-        master_password: &master_password,
-        keyfile_factor: keyfile_factor.as_ref(),
-        yubikey: yubikey_config
-            .as_ref()
-            .map(|config| (config, &provider as &dyn HardwareKeyProvider)),
-        kdf_params: vault_core::crypto::KdfParams::new_default()?,
-    };
-    let vault = match Vault::init_with_enrollment(&cli.vault, enrollment) {
-        Ok(vault) => vault,
+            paths
+        };
+        let path_refs: Vec<&Path> = keyfile_paths.iter().map(PathBuf::as_path).collect();
+        let keyfile_factor = if path_refs.is_empty() {
+            None
+        } else {
+            Some(derive_keyfiles_factor(&path_refs)?)
+        };
+        let kdf_params = vault_core::crypto::KdfParams::new_default()?;
+        let yubikey_config = hardware_config(&provider, yubikey_slot, yubikey_fido2)?;
+        let enrollment = NewSlotEnrollment {
+            label: label.to_owned(),
+            master_password: &master_password,
+            keyfile_factor: keyfile_factor.as_ref(),
+            yubikey: yubikey_config
+                .as_ref()
+                .map(|config| (config, &provider as &dyn HardwareKeyProvider)),
+            kdf_params,
+        };
+        let vault = Vault::init_with_enrollment(&cli.vault, enrollment)?;
+        Ok((vault, keyfile_paths))
+    })();
+    let (vault, keyfile_paths) = match outcome {
+        Ok(initialized) => initialized,
         Err(error) => {
             cleanup_files(&generated_paths);
-            return Err(error.into());
+            return Err(error);
         }
     };
     println!("Vault: {}", cli.vault.display());
@@ -571,6 +602,7 @@ fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
 }
 
 fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
+    validate_slot_label(options.label)?;
     let has_explicit_factor = !options.new_key_files.is_empty()
         || options.generate_key_file.is_some()
         || options.reuse_current_keyfiles
@@ -580,65 +612,39 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
         bail!("slot add requires an explicit new-slot possession factor");
     }
     if let Some(path) = options.generate_key_file
-        && (path.exists()
+        && (path.symlink_metadata().is_ok()
             || path == cli.vault
             || options.new_key_files.contains(&path.to_path_buf()))
     {
         bail!("generated keyfile path exists or overlaps another protected path");
     }
+    let pre_derived_keyfile = if options.generate_key_file.is_none()
+        && !options.new_key_files.is_empty()
+    {
+        let path_refs: Vec<&Path> = options.new_key_files.iter().map(PathBuf::as_path).collect();
+        Some(derive_keyfiles_factor(&path_refs)?)
+    } else {
+        for path in options.new_key_files {
+            validate_existing_keyfile(path)?;
+        }
+        None
+    };
 
     let mut session = unlock_session(cli)?;
-    let provider = CliHardwareProvider::new(options.new_yubikey_serial);
-    let yubikey_config = hardware_config(&provider, options.yubikey_slot, options.yubikey_fido2)?;
-    if let Some(path) = options.generate_key_file {
-        generate_keyfile(path)?;
+    if options.reuse_current_keyfiles && session.keyfile_factor.is_none() {
+        bail!("the current slot has no keyfile to reuse");
     }
-    let mut paths = options.new_key_files.to_vec();
-    if let Some(path) = options.generate_key_file {
-        paths.push(path.to_path_buf());
-    }
-    let path_refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    let derived_keyfile = if path_refs.is_empty() {
-        None
-    } else {
-        match derive_keyfiles_factor(&path_refs) {
-            Ok(factor) => Some(factor),
-            Err(error) => {
-                if let Some(path) = options.generate_key_file {
-                    let _ = fs::remove_file(path);
-                }
-                return Err(error.into());
-            }
-        }
-    };
-    let keyfile_factor = if options.reuse_current_keyfiles {
-        if session.keyfile_factor.is_none() {
-            bail!("the current slot has no keyfile to reuse");
-        }
-        session.keyfile_factor.as_ref()
-    } else {
-        derived_keyfile.as_ref()
-    };
     let new_password = if options.same_password {
-        None
+        SecretString::from(session.master_password.expose_secret().to_owned())
     } else {
-        Some(confirm_master_password(
+        confirm_master_password(
             "New Slot Master Password: ",
             "Confirm New Slot Master Password: ",
-        )?)
+        )?
     };
-    let new_password = new_password.as_ref().unwrap_or(&session.master_password);
-    let enrollment = NewSlotEnrollment {
-        label: options.label.to_owned(),
-        master_password: new_password,
-        keyfile_factor,
-        yubikey: yubikey_config
-            .as_ref()
-            .map(|config| (config, &provider as &dyn HardwareKeyProvider)),
-        kdf_params: vault_core::crypto::KdfParams::new_default()?,
-    };
+    let new_provider = CliHardwareProvider::new(options.new_yubikey_serial);
     let active = session.vault.unlocked_via_slot_id();
-    let factors = UnlockFactors {
+    let current_factors = UnlockFactors {
         master_password: &session.master_password,
         keyfile_factor: session.keyfile_factor.as_ref(),
         hardware_provider: session
@@ -647,9 +653,58 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
             .map(|provider| provider as &dyn HardwareKeyProvider),
         target_slot_id: Some(active),
     };
-    let result = session.vault.add_slot(factors, enrollment);
-    if let Some(path) = options.generate_key_file
-        && result.is_err()
+    let result = session
+        .vault
+        .add_slot_with::<anyhow::Error, _>(current_factors, || {
+            if (options.yubikey_slot.is_some() || options.yubikey_fido2)
+                && session.hardware_provider.is_some()
+            {
+                let _ = rpassword::prompt_password(format!(
+                    "Current key verified. Insert YubiKey for new slot '{}' and press Enter: ",
+                    sanitize_terminal_line(options.label)
+                ))
+                .map_err(|error| {
+                    anyhow!("failed to read hardware swap confirmation from TTY: {error}")
+                })?;
+            }
+            if let Some(path) = options.generate_key_file {
+                generate_keyfile(path)?;
+            }
+            let keyfile_factor = if options.reuse_current_keyfiles {
+                let current = session
+                    .keyfile_factor
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("the current slot has no keyfile to reuse"))?;
+                let mut copied = zeroize::Zeroizing::new(*current.expose());
+                Some(LockedKey::from_mut_array(&mut copied)?)
+            } else if let Some(factor) = pre_derived_keyfile {
+                Some(factor)
+            } else {
+                let mut paths = options.new_key_files.to_vec();
+                if let Some(path) = options.generate_key_file {
+                    paths.push(path.to_path_buf());
+                }
+                let path_refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+                if path_refs.is_empty() {
+                    None
+                } else {
+                    Some(derive_keyfiles_factor(&path_refs)?)
+                }
+            };
+            let kdf_params = vault_core::crypto::KdfParams::new_default()?;
+            let yubikey_config =
+                hardware_config(&new_provider, options.yubikey_slot, options.yubikey_fido2)?;
+            Ok(OwnedSlotEnrollment {
+                label: options.label.to_owned(),
+                master_password: new_password,
+                keyfile_factor,
+                yubikey: yubikey_config
+                    .map(|config| (config, &new_provider as &dyn HardwareKeyProvider)),
+                kdf_params,
+            })
+        });
+    if result.is_err()
+        && let Some(path) = options.generate_key_file
     {
         let _ = fs::remove_file(path);
     }
@@ -816,6 +871,18 @@ fn generate_keyfile(path: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("failed to create keyfile {}", path.display()))?;
     file.write_all(material.as_bytes())?;
     file.sync_all()?;
+    Ok(())
+}
+
+fn validate_existing_keyfile(path: &Path) -> anyhow::Result<()> {
+    let metadata =
+        fs::metadata(path).with_context(|| format!("cannot access keyfile {}", path.display()))?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_KEYFILE_BYTES {
+        bail!(
+            "keyfile must be a non-empty regular file no larger than 64 MiB: {}",
+            path.display()
+        );
+    }
     Ok(())
 }
 

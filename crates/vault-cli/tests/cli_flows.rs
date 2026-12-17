@@ -65,6 +65,21 @@ fn init_rejects_no_possession_factor_before_prompting() {
     assert!(!directory.path().join("coyote.vault").exists());
 }
 
+#[test]
+fn init_rejects_empty_label_before_prompting_or_creating_files() {
+    let directory = TempDir::new().unwrap();
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["init", "--label", ""])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid unlock slot label"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Master Password"));
+    assert!(!directory.path().join("coyote.vault").exists());
+    assert!(!directory.path().join("coyote.key").exists());
+}
+
 #[cfg(feature = "kdbx-import")]
 #[test]
 fn import_kdbx_rejects_missing_file_and_directory_before_prompting() {
@@ -116,6 +131,42 @@ fn export_pubkey_rejects_existing_output_before_prompting() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("refusing to overwrite"));
     assert_eq!(fs::read(path).unwrap(), b"preserve-this");
+}
+
+#[test]
+fn export_pubkey_rejects_uppercase_forbidden_extension_before_prompting() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("bad.VAULT");
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("export-pubkey")
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("overlaps vault or keyfile"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Master Password"));
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn export_pubkey_rejects_dangling_symlink_before_prompting() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("dangling.json");
+    std::os::unix::fs::symlink(directory.path().join("missing.json"), &path).unwrap();
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("export-pubkey")
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("refusing to overwrite"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Master Password"));
+    assert!(path.symlink_metadata().is_ok());
 }
 
 #[test]

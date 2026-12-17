@@ -7,9 +7,9 @@ use zeroize::Zeroize;
 
 use crate::VaultError;
 
-pub const ISOLATED_PAGE_ALIGN: usize = 16_384;
+pub const ISOLATED_PAGE_ALIGN: usize = 65_536;
 
-#[repr(C, align(16384))]
+#[repr(C, align(65536))]
 struct IsolatedPage<const N: usize> {
     data: [u8; N],
 }

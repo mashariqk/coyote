@@ -24,6 +24,7 @@ const HYBRID_SUITE: &str = "X25519-ML-KEM-1024-HKDF-SHA384-AES-256-GCM";
 const KEM_INFO_PREFIX: &[u8] = b"coyote:v1:cnsa2:hybrid-kem:x25519-mlkem1024:";
 const SHARE_SUBKEY_INFO: &[u8] = b"coyote:v1:cnsa2:share-payload-subkey";
 const SHARE_AAD_PREFIX: &[u8] = b"coyote:v1:cnsa2:share-payload-aad:";
+const PUBKEY_FINGERPRINT_DOMAIN: &[u8] = b"coyote:v1:cnsa2:pubkey-fingerprint:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridPublicKey {
@@ -34,18 +35,20 @@ pub struct HybridPublicKey {
 impl HybridPublicKey {
     pub fn short_fingerprint(&self) -> String {
         let mut hasher = Sha384::new();
+        hasher.update(PUBKEY_FINGERPRINT_DOMAIN);
         hasher.update(self.x25519_pk);
         hasher.update(self.mlkem1024_pk.as_slice());
         hasher
             .finalize()
             .iter()
-            .take(12)
+            .take(16)
             .map(|byte| format!("{byte:02x}"))
             .collect()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HybridEncapsulation {
     pub ephemeral_x25519_pk: [u8; X25519_PK_LEN],
     #[serde(with = "mlkem_ciphertext_base64")]
@@ -79,6 +82,7 @@ mod mlkem_ciphertext_base64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SealedShareEnvelope {
     pub encapsulation: HybridEncapsulation,
     pub payload: DerivedAeadEnvelope,
@@ -300,6 +304,11 @@ pub fn open_share_payload(
     envelope: &SealedShareEnvelope,
     context_aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    if !(16..=crate::envelope::MAX_RECORD_CIPHERTEXT_BYTES)
+        .contains(&envelope.payload.ciphertext.len())
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let shared_key =
         decapsulate_hybrid_shared_key(recipient_seed, recipient_pk, &envelope.encapsulation)?;
     let aad = share_aad(context_aad, &envelope.encapsulation);
