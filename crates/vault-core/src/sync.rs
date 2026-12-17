@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub const MAX_HLC_DRIFT_MS: u64 = 86_400_000;
+pub const MAX_REMOTE_HLC_LOGICAL: u32 = 65_535;
 pub const SYNC_PAD_BLOCK_SIZE: usize = 4096;
 pub const MAX_SYNC_BUNDLE_PLAINTEXT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES: usize =
@@ -137,7 +138,9 @@ impl HlcClock {
         remote: &HlcTimestamp,
         now_wall_ms: u64,
     ) -> Result<(), VaultError> {
-        if remote.wall_ms > now_wall_ms.saturating_add(MAX_HLC_DRIFT_MS) {
+        if remote.wall_ms > now_wall_ms.saturating_add(MAX_HLC_DRIFT_MS)
+            || remote.logical > MAX_REMOTE_HLC_LOGICAL
+        {
             return Err(VaultError::AuthenticationFailed);
         }
         self.observe_local(remote);
@@ -216,6 +219,20 @@ pub fn unpad_sync_bytes(padded: &[u8]) -> Result<&[u8], VaultError> {
     padded
         .get(..marker_index)
         .ok_or(VaultError::AuthenticationFailed)
+}
+
+fn same_semantic_state(left: &VaultRecord, right: &VaultRecord) -> bool {
+    let mut left = left.clone();
+    let mut right = right.clone();
+    left.revision = 0;
+    right.revision = 0;
+    if let Some(file) = &mut left.file {
+        file.local_storage = None;
+    }
+    if let Some(file) = &mut right.file {
+        file.local_storage = None;
+    }
+    left == right
 }
 
 fn choose_field<T>(
@@ -334,33 +351,33 @@ fn merge_real_records(
         notes: remote.hlc,
         folder: remote.hlc,
     });
-    let (title_local, title, title_clock) = choose_field(
+    let (_, title, title_clock) = choose_field(
         &local.title,
         &remote.title,
         local_clocks.title,
         remote_clocks.title,
     )?;
-    let (username_local, username, username_clock) = choose_field(
+    let (_, username, username_clock) = choose_field(
         &local.username,
         &remote.username,
         local_clocks.username,
         remote_clocks.username,
     )?;
-    let (password_local, password, password_clock) = choose_field(
+    let (_, password, password_clock) = choose_field(
         &local.password,
         &remote.password,
         local_clocks.password,
         remote_clocks.password,
     )?;
-    let (url_local, url, url_clock) =
+    let (_, url, url_clock) =
         choose_field(&local.url, &remote.url, local_clocks.url, remote_clocks.url)?;
-    let (notes_local, notes, notes_clock) = choose_field(
+    let (_, notes, notes_clock) = choose_field(
         &local.notes,
         &remote.notes,
         local_clocks.notes,
         remote_clocks.notes,
     )?;
-    let (folder_local, folder_id, folder_clock) = choose_field(
+    let (_, folder_id, folder_clock) = choose_field(
         &local.folder_id,
         &remote.folder_id,
         local_clocks.folder,
@@ -380,14 +397,6 @@ fn merge_real_records(
         .max(url_clock)
         .max(notes_clock)
         .max(folder_clock);
-    let all_local =
-        title_local && username_local && password_local && url_local && notes_local && folder_local;
-    let all_remote = !title_local
-        && !username_local
-        && !password_local
-        && !url_local
-        && !notes_local
-        && !folder_local;
     let mut merged = local.clone();
     merged.title = title;
     merged.username = username;
@@ -410,10 +419,9 @@ fn merge_real_records(
     } else {
         Some(winning)
     };
-    merged.revision = if all_local {
-        local.revision
-    } else if all_remote {
-        remote.revision
+    merged.revision = if same_semantic_state(&merged, local) || same_semantic_state(&merged, remote)
+    {
+        local.revision.max(remote.revision)
     } else {
         local
             .revision
@@ -437,13 +445,13 @@ fn merge_file_records(
         .as_ref()
         .ok_or(VaultError::AuthenticationFailed)?;
     let mut merged = merge_real_records(local, remote)?;
-    let (parent_local, parent_id, parent_hlc) = choose_field(
+    let (_, parent_id, parent_hlc) = choose_field(
         &local_file.parent_id,
         &remote_file.parent_id,
         local_file.parent_hlc,
         remote_file.parent_hlc,
     )?;
-    let (content_local, byte_len, sha384, content_hlc) =
+    let (_, byte_len, sha384, content_hlc) =
         match local_file.content_hlc.cmp(&remote_file.content_hlc) {
             std::cmp::Ordering::Greater => (
                 true,
@@ -475,20 +483,9 @@ fn merge_file_records(
                 }
             }
         };
-    let real_local = merged.title == local.title
-        && merged.username == local.username
-        && merged.notes == local.notes
-        && merged.folder_id == local.folder_id;
-    let real_remote = merged.title == remote.title
-        && merged.username == remote.username
-        && merged.notes == remote.notes
-        && merged.folder_id == remote.folder_id;
-    let all_local = real_local && parent_local && content_local;
-    let all_remote = real_remote && !parent_local && !content_local;
-    merged.revision = if all_local {
-        local.revision
-    } else if all_remote {
-        remote.revision
+    merged.revision = if same_semantic_state(&merged, local) || same_semantic_state(&merged, remote)
+    {
+        local.revision.max(remote.revision)
     } else {
         local
             .revision

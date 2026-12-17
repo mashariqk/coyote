@@ -19,6 +19,8 @@ use crate::{
 pub const FILE_BLOCK_SIZE: usize = 65_536;
 pub const FILE_BLOCK_CIPHERTEXT_BYTES: usize = FILE_BLOCK_SIZE + 16;
 pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BLOCKS_PER_FILE: usize = MAX_FILE_BYTES / FILE_BLOCK_SIZE;
+pub const MAX_VAULT_BLOCKS: usize = 65_536;
 pub const BLOCK_BUCKET_QUANTUM: usize = 16;
 pub const MIN_BLOCK_CHAFF_RESERVE: usize = 4;
 pub const MAX_ATTACHMENTS_PER_ITEM: usize = 8;
@@ -155,12 +157,9 @@ pub fn encode_block_ids(ids: &[Uuid]) -> String {
     STANDARD_NO_PAD.encode(bytes)
 }
 
-pub fn decode_block_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
+fn decode_packed_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
     let decoded = crate::pqc::decode_base64_flexible(encoded)
         .map_err(|_| VaultError::AuthenticationFailed)?;
-    if !decoded.len().is_multiple_of(16) || decoded.len() > 64 * 16 {
-        return Err(VaultError::AuthenticationFailed);
-    }
     decoded
         .chunks(16)
         .map(|chunk| {
@@ -168,6 +167,30 @@ pub fn decode_block_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
             Ok(Uuid::from_bytes(bytes))
         })
         .collect()
+}
+
+pub fn decode_file_block_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
+    let decoded = crate::pqc::decode_base64_flexible(encoded)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    if decoded.is_empty()
+        || !decoded.len().is_multiple_of(16)
+        || decoded.len() > MAX_BLOCKS_PER_FILE * 16
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    decode_packed_ids(encoded)
+}
+
+pub fn decode_manifest_block_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
+    let decoded = crate::pqc::decode_base64_flexible(encoded)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    if decoded.len() < MIN_BLOCK_CHAFF_RESERVE * 16
+        || !decoded.len().is_multiple_of(16)
+        || decoded.len() > MAX_VAULT_BLOCKS * 16
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    decode_packed_ids(encoded)
 }
 
 pub fn locked_file_key(encoded: &str) -> Result<LockedKey, VaultError> {

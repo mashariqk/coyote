@@ -36,7 +36,7 @@ use vault_core::{
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
         KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
-        validate_slot_label,
+        validate_folder_name, validate_slot_label,
     },
     sync::EncryptedSyncBundle,
 };
@@ -381,6 +381,12 @@ fn main() -> anyhow::Result<()> {
                         batch.skipped_oversized_attachments
                     );
                 }
+                if batch.skipped_excess_attachments > 0 {
+                    eprintln!(
+                        "Warning: kept the first 8 attachments per entry and skipped {} excess attachment(s)",
+                        batch.skipped_excess_attachments
+                    );
+                }
                 if *dry_run {
                     println!(
                         "Dry run: found {} importable entries and {} attachments (skipped {} recycle-bin entries, {} oversized attachments); vault unchanged",
@@ -722,21 +728,28 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
         }
         FileCommand::Info { file_id } => {
             let session = unlock_session(cli)?;
-            let file = session.vault.get_file(file_id)?;
-            println!("File: {}", file.summary.id);
-            println!(
-                "Filename: {}",
-                sanitize_terminal_line(&file.summary.filename)
-            );
-            println!("MIME: {}", sanitize_terminal_line(&file.summary.mime_type));
-            println!("Bytes: {}", file.summary.byte_len);
-            println!("Revision: {}", file.summary.revision);
-            if let Some(parent) = file.summary.parent_id {
+            let file = session
+                .vault
+                .list_files()?
+                .into_iter()
+                .find(|file| &file.id == file_id)
+                .context("file not found")?;
+            println!("File: {}", file.id);
+            println!("Filename: {}", sanitize_terminal_line(&file.filename));
+            println!("MIME: {}", sanitize_terminal_line(&file.mime_type));
+            println!("Bytes: {}", file.byte_len);
+            println!("Revision: {}", file.revision);
+            if let Some(parent) = file.parent_id {
                 println!("Attached to: {parent}");
             }
-            if let Some(folder) = file.summary.folder_id {
+            if let Some(folder) = file.folder_id {
                 println!("Folder: {folder}");
             }
+            println!(
+                "Notes: {}",
+                sanitize_terminal_multiline(file.notes.as_deref().unwrap_or(""))
+            );
+            println!("Updated at: {}", file.updated_at_unix);
             Ok(())
         }
         FileCommand::Save { file_id, out } => {
@@ -758,6 +771,12 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
             folder,
             clear_folder,
         } => {
+            if let Some(name) = name {
+                validate_filename(name)?;
+            }
+            if let Some(mime) = mime {
+                validate_mime_type(mime)?;
+            }
             let mut session = unlock_session(cli)?;
             let existing = session
                 .vault
@@ -868,6 +887,7 @@ fn sync_command(cli: &Cli, command: &SyncCommand) -> anyhow::Result<()> {
 fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
     match command {
         FolderCommand::Create { name } => {
+            validate_folder_name(name)?;
             let mut session = unlock_session(cli)?;
             let folder_id = session.vault.create_shared_folder(name)?;
             println!("{folder_id}");
@@ -1434,6 +1454,7 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
         || path == Path::new(DEFAULT_KEYFILE);
     let canonical_overlap = fs::canonicalize(path).is_ok_and(|input| {
         fs::canonicalize(&cli.vault).is_ok_and(|vault| vault == input)
+            || fs::canonicalize(DEFAULT_KEYFILE).is_ok_and(|key| key == input)
             || cli
                 .key_file
                 .iter()
@@ -1446,6 +1467,9 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
     fs::File::open(path)?
         .take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        bail!("input exceeds 4 MiB after reading");
+    }
     Ok(bytes)
 }
 
@@ -1485,6 +1509,9 @@ fn read_json_input(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     fs::File::open(path)?
         .take(128 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > 128 * 1024 * 1024 {
+        bail!("input is empty or exceeds 128 MiB after reading");
+    }
     Ok(bytes)
 }
 

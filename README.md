@@ -67,7 +67,7 @@ coyote/
 ├── NOTICE                    # Mandatory Section 4(d) attribution notice
 └── crates/
     ├── vault-core/           # Headless zero-knowledge & PQC engine
-    └── vault-cli/            # Phase 1 `coyote` command-line interface
+    └── vault-cli/            # Headless `coyote` command-line interface
 ```
 
 Isolating all cryptography and storage inside `vault-core` lets upcoming desktop daemons, Tauri apps, browser bridges, and mobile clients link directly to a single audited library.
@@ -97,7 +97,7 @@ gh attestation verify coyote-v0.1.0-x86_64-unknown-linux-musl.tar.gz -R mashariq
 - **Windows:** Windows 10/11 normally blocks unprivileged direct `0xF1D0` FIDO2 USB HID access, so `--yubikey-fido2` requires an elevated Administrator shell. Keyfiles and `--yubikey-slot 1|2` (`ykman` over PC/SC) run unprivileged. Native `webauthn.dll` PRF support is planned for Phase 3.
 - **macOS:** Pre-1.0 CLI binaries are unsigned. Verify build provenance with `gh attestation verify` before clearing Gatekeeper quarantine, then use `xattr -d com.apple.quarantine ./coyote` only if required.
 
-## Quickstart (Phase 1 CLI)
+## Quickstart (CLI)
 
 ### Requirements
 - **Rust `1.89+`** (Edition 2024). SQLite compiles statically via `rusqlite` (`bundled`), requiring zero external system packages.

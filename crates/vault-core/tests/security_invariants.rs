@@ -40,7 +40,7 @@ use vault_core::{
         seal_share_payload,
     },
     storage::{NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault},
-    sync::{HlcClock, HlcTimestamp, MAX_HLC_DRIFT_MS},
+    sync::{HlcClock, HlcTimestamp, MAX_HLC_DRIFT_MS, MAX_REMOTE_HLC_LOGICAL},
 };
 use zeroize::Zeroizing;
 
@@ -2577,4 +2577,153 @@ fn flip_one_bit(value: &Value) -> Value {
         Value::Integer(value) => Value::Integer(value ^ 1),
         _ => panic!("test only mutates populated TEXT, BLOB, and INTEGER columns"),
     }
+}
+
+#[test]
+fn test_blocks_manifest_survives_more_than_64_chaff_blocks_across_reopen() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("large-block-pool.vault");
+    let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
+    let first = vec![0x41u8; 40 * 65_536];
+    let second = vec![0x42u8; 40 * 65_536];
+    let first_id = vault
+        .add_file(file_input("first-large.bin", &first, None, None))
+        .unwrap();
+    let second_id = vault
+        .add_file(file_input("second-large.bin", &second, None, None))
+        .unwrap();
+    vault.delete_file(&first_id).unwrap();
+    vault.delete_file(&second_id).unwrap();
+    assert_eq!(block_snapshot(&path).len(), 96);
+    drop(vault);
+    let mut vault = open_vault(&path, OLD_PASSWORD, &key).unwrap();
+    let id = vault
+        .add_file(file_input("after-reopen.bin", b"works", None, None))
+        .unwrap();
+    assert_eq!(vault.get_file(&id).unwrap().bytes.as_slice(), b"works");
+}
+
+#[test]
+fn test_reopened_vault_hlc_monotonic_after_future_remote_sync_and_rejects_logical_max_dos() {
+    let directory = TempDir::new().unwrap();
+    let a_path = directory.path().join("hlc-a.vault");
+    let b_path = directory.path().join("hlc-b.vault");
+    let (mut a, key) = init_vault(&a_path, OLD_PASSWORD);
+    fs::copy(&a_path, &b_path).unwrap();
+    let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
+    let item = a.add_item(&record("before", "user", "password")).unwrap();
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    drop(b);
+    let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
+    let mut edited = b.get_item(&item).unwrap();
+    edited.title = "after-reopen".into();
+    let revision = b.update_item(&item, &edited).unwrap();
+    assert_eq!(revision, 2);
+    b.delete_item(&item).unwrap();
+    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
+        .unwrap();
+    assert!(matches!(
+        a.get_item(&item),
+        Err(VaultError::ItemNotFound(_))
+    ));
+
+    let mut clock = HlcClock::new().unwrap();
+    let rejected = HlcTimestamp {
+        wall_ms: 1_700_000_000_000,
+        logical: MAX_REMOTE_HLC_LOGICAL + 1,
+        node_id: 1,
+    };
+    assert_authentication_failed(clock.validate_and_observe_remote(&rejected, 1_700_000_000_000));
+}
+
+#[test]
+fn test_single_writer_fast_forward_sync_converges_on_exact_revision_and_cleans_replaced_blocks() {
+    let directory = TempDir::new().unwrap();
+    let a_path = directory.path().join("fast-a.vault");
+    let b_path = directory.path().join("fast-b.vault");
+    let (mut a, key) = init_vault(&a_path, OLD_PASSWORD);
+    fs::copy(&a_path, &b_path).unwrap();
+    let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
+    let item = a.add_item(&record("original", "user", "password")).unwrap();
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    let mut edited = a.get_item(&item).unwrap();
+    edited.title = "single-writer-edit".into();
+    assert_eq!(a.update_item(&item, &edited).unwrap(), 2);
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(b.get_item(&item).unwrap().revision, 2);
+    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(a.get_item(&item).unwrap().revision, 2);
+
+    let file = a
+        .add_file(file_input("replace.bin", b"old-content", None, None))
+        .unwrap();
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    let before = block_snapshot(&b_path);
+    a.replace_file(&file, b"new-content", None, None, 1_700_000_001)
+        .unwrap();
+    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
+        .unwrap();
+    let after = block_snapshot(&b_path);
+    assert_eq!(b.get_file(&file).unwrap().bytes.as_slice(), b"new-content");
+    let before_ids: std::collections::BTreeSet<_> = before.iter().map(|row| &row.0).collect();
+    let after_ids: std::collections::BTreeSet<_> = after.iter().map(|row| &row.0).collect();
+    let removed: Vec<_> = before_ids.difference(&after_ids).collect();
+    let inserted: Vec<_> = after_ids.difference(&before_ids).collect();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(inserted.len(), 1);
+}
+
+#[test]
+fn test_non_owner_and_revoked_member_cannot_forge_epoch_rotation_or_unaccepted_folder_sync() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("auth-alice.vault");
+    let bob_path = directory.path().join("auth-bob.vault");
+    let carol_path = directory.path().join("auth-carol.vault");
+    let (mut alice, _alice_key) = init_vault(&alice_path, OLD_PASSWORD);
+    let (mut bob, _bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+    let (mut carol, _carol_key) = init_vault(&carol_path, OLD_PASSWORD);
+    let folder = alice.create_shared_folder("Authenticated").unwrap();
+    let bob_invite = alice
+        .invite_folder_member(
+            &folder,
+            "Bob",
+            &RecipientKeyBundle::from_public_key(bob.public_key()),
+        )
+        .unwrap();
+    let carol_invite = alice
+        .invite_folder_member(
+            &folder,
+            "Carol",
+            &RecipientKeyBundle::from_public_key(carol.public_key()),
+        )
+        .unwrap();
+    bob.accept_folder_invite(&bob_invite).unwrap();
+    carol.accept_folder_invite(&carol_invite).unwrap();
+    let bundle = alice.export_shared_folder_bundle(&folder).unwrap();
+    bob.merge_shared_folder_bundle(&bundle).unwrap();
+    carol.merge_shared_folder_bundle(&bundle).unwrap();
+
+    let mut forged = bundle.clone();
+    forged.key_epoch = 2;
+    forged.encrypted_items = bundle.encrypted_items.clone();
+    assert_authentication_failed(bob.merge_shared_folder_bundle(&forged));
+    assert_authentication_failed(carol.merge_shared_folder_bundle(&forged));
+
+    let rotated = alice
+        .revoke_folder_member(&folder, &carol.public_key().short_fingerprint())
+        .unwrap();
+    assert_authentication_failed(carol.merge_shared_folder_bundle(&rotated));
+    bob.merge_shared_folder_bundle(&rotated).unwrap();
+    let bob_update = bob.export_shared_folder_bundle(&folder).unwrap();
+    assert!(bob_update.recipient_grants.is_empty());
+    alice.merge_shared_folder_bundle(&bob_update).unwrap();
+
+    let unaccepted = init_vault(&directory.path().join("unaccepted.vault"), OLD_PASSWORD).0;
+    let mut unaccepted = unaccepted;
+    assert_authentication_failed(unaccepted.merge_shared_folder_bundle(&bundle));
 }

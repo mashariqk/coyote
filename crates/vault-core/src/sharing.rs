@@ -17,6 +17,7 @@ use crate::{
 };
 
 pub const MAX_FOLDER_MEMBERS: usize = 32;
+pub const MAX_FOLDER_EPOCHS: u64 = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +33,8 @@ pub struct SharedFolderMeta {
     pub key_epoch: u64,
     pub owner_fingerprint: String,
     pub fek_base64: String,
+    #[serde(with = "crate::files::sha384_base64")]
+    pub epoch_anchor: [u8; 48],
     pub members: Vec<FolderMember>,
 }
 
@@ -56,6 +59,10 @@ pub struct FolderKeyGrant {
     pub key_epoch: u64,
     pub owner_fingerprint: String,
     pub fek_base64: String,
+    #[serde(with = "crate::files::sha384_base64")]
+    pub epoch_token: [u8; 48],
+    #[serde(with = "crate::files::sha384_base64")]
+    pub owner_auth_tag: [u8; 48],
     pub members: Vec<FolderMember>,
 }
 
@@ -104,6 +111,8 @@ pub fn folder_grant(folder_id: Uuid, name: &str, meta: &SharedFolderMeta) -> Fol
         key_epoch: meta.key_epoch,
         owner_fingerprint: meta.owner_fingerprint.clone(),
         fek_base64: meta.fek_base64.clone(),
+        epoch_token: meta.epoch_anchor,
+        owner_auth_tag: [0u8; 48],
         members: meta.members.clone(),
     }
 }
@@ -162,13 +171,58 @@ pub fn shared_sync_aad(
     aad
 }
 
+fn push_transcript_field(output: &mut Vec<u8>, bytes: &[u8]) {
+    output.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    output.extend_from_slice(bytes);
+}
+
+pub fn folder_grant_transcript(grant: &FolderKeyGrant) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let members =
+        Zeroizing::new(serde_json::to_vec(&grant.members).map_err(|_| VaultError::Serialization)?);
+    let mut transcript = Zeroizing::new(Vec::new());
+    push_transcript_field(
+        &mut transcript,
+        &crate::storage::FORMAT_VERSION.to_le_bytes(),
+    );
+    push_transcript_field(&mut transcript, grant.folder_id.as_bytes());
+    push_transcript_field(&mut transcript, grant.name.as_bytes());
+    push_transcript_field(&mut transcript, &grant.key_epoch.to_le_bytes());
+    push_transcript_field(&mut transcript, grant.owner_fingerprint.as_bytes());
+    push_transcript_field(&mut transcript, grant.fek_base64.as_bytes());
+    push_transcript_field(&mut transcript, &grant.epoch_token);
+    push_transcript_field(&mut transcript, &members);
+    Ok(transcript)
+}
+
+pub fn sealed_owner_folder_grant(
+    owner_seed: &crate::memory::LockedHybridSeed,
+    owner_pk: &HybridPublicKey,
+    recipient: &HybridPublicKey,
+    grant: &FolderKeyGrant,
+    context_aad: &[u8],
+) -> Result<SealedShareEnvelope, VaultError> {
+    let mut grant = grant.clone();
+    let root = crate::pqc::folder_epoch_root(owner_seed, &grant.folder_id)?;
+    if !(1..=MAX_FOLDER_EPOCHS).contains(&grant.key_epoch) {
+        return Err(VaultError::Crypto("folder epoch exceeds supported range"));
+    }
+    grant.epoch_token = crate::pqc::advance_epoch_token(&root, MAX_FOLDER_EPOCHS - grant.key_epoch);
+    let transcript = folder_grant_transcript(&grant)?;
+    grant.owner_auth_tag =
+        crate::pqc::compute_owner_grant_tag(owner_seed, owner_pk, recipient, &transcript)?;
+    sealed_folder_grant(recipient, &grant, context_aad)
+}
+
 pub fn validate_folder_grant(
     grant: &FolderKeyGrant,
     folder_id: &Uuid,
     key_epoch: u64,
+    recipient_seed: &crate::memory::LockedHybridSeed,
+    recipient_pk: &HybridPublicKey,
 ) -> Result<(), VaultError> {
     if grant.folder_id != *folder_id
         || grant.key_epoch != key_epoch
+        || !(1..=MAX_FOLDER_EPOCHS).contains(&grant.key_epoch)
         || grant.name.is_empty()
         || grant.name.chars().count() > 256
         || grant.name.chars().any(char::is_control)
@@ -178,5 +232,31 @@ pub fn validate_folder_grant(
         return Err(VaultError::AuthenticationFailed);
     }
     locked_fek_base64(&grant.fek_base64)?;
-    Ok(())
+    let mut fingerprints = std::collections::BTreeSet::new();
+    let mut owner_pk = None;
+    for member in &grant.members {
+        crate::storage::validate_slot_label(&member.label)
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let public_key = member
+            .bundle
+            .to_public_key()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if member.fingerprint != public_key.short_fingerprint()
+            || !fingerprints.insert(member.fingerprint.clone())
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        if member.fingerprint == grant.owner_fingerprint {
+            owner_pk = Some(public_key);
+        }
+    }
+    let owner_pk = owner_pk.ok_or(VaultError::AuthenticationFailed)?;
+    let transcript = folder_grant_transcript(grant)?;
+    crate::pqc::verify_owner_grant_tag(
+        recipient_seed,
+        recipient_pk,
+        &owner_pk,
+        &transcript,
+        &grant.owner_auth_tag,
+    )
 }

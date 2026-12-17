@@ -30,11 +30,12 @@ use crate::{
         generate_chaff_record, unpad_payload,
     },
     files::{
-        BLOCK_BUCKET_QUANTUM, BlocksManifest, DecryptedFile, FileMeta, FileMetadataPatch,
-        FileSummary, MAX_ATTACHMENTS_PER_ITEM, MAX_FILE_BYTES, MIN_BLOCK_CHAFF_RESERVE,
-        NewFileInput, decode_block_ids, encode_block_ids, hash_block_rows, locked_file_key,
-        open_file_chunks, seal_chaff_block, seal_file_chunks, unwrap_blocks_manifest,
-        validate_filename, validate_mime_type, wrap_blocks_manifest,
+        BLOCK_BUCKET_QUANTUM, BlocksManifest, DecryptedFile, FILE_BLOCK_CIPHERTEXT_BYTES, FileMeta,
+        FileMetadataPatch, FileSummary, MAX_ATTACHMENTS_PER_ITEM, MAX_FILE_BYTES, MAX_VAULT_BLOCKS,
+        MIN_BLOCK_CHAFF_RESERVE, NewFileInput, decode_file_block_ids, decode_manifest_block_ids,
+        encode_block_ids, hash_block_rows, locked_file_key, open_file_chunks, seal_chaff_block,
+        seal_file_chunks, unwrap_blocks_manifest, validate_filename, validate_mime_type,
+        wrap_blocks_manifest,
     },
     hardware::{HardwareKeyProvider, YubiKeyConfig, derive_hardware_factor},
     keyfile::derive_keyfiles_factor,
@@ -44,9 +45,9 @@ use crate::{
         open_share_payload,
     },
     sharing::{
-        FolderInviteEnvelope, FolderKeyGrant, MAX_FOLDER_MEMBERS, SharedFolderMeta,
-        SharedFolderSummary, SharedFolderSyncBundle, grant_from_meta, grants_sha384, locked_fek,
-        sealed_folder_grant, shared_sync_aad, validate_folder_grant,
+        FolderInviteEnvelope, FolderKeyGrant, MAX_FOLDER_EPOCHS, MAX_FOLDER_MEMBERS,
+        SharedFolderMeta, SharedFolderSummary, SharedFolderSyncBundle, grant_from_meta,
+        grants_sha384, locked_fek, shared_sync_aad, validate_folder_grant,
     },
     sync::{
         EncryptedSyncBundle, FieldClocks, HlcClock, HlcTimestamp, MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES,
@@ -190,6 +191,7 @@ pub struct Vault {
     unlocked_slot_requires_keyfile: bool,
     chaff_entries: Option<Vec<(Uuid, u64)>>,
     clock: HlcClock,
+    hlc_seeded: bool,
 }
 
 impl Vault {
@@ -256,6 +258,7 @@ impl Vault {
             unlocked_slot_requires_keyfile,
             chaff_entries: None,
             clock: HlcClock::new()?,
+            hlc_seeded: false,
         })
     }
 
@@ -263,6 +266,7 @@ impl Vault {
         if record.kind != RecordKind::Real {
             return Err(VaultError::Serialization);
         }
+        self.validate_folder_id(record.folder_id)?;
         let id = generate_uuid()?;
         let mut record = record.clone();
         record.revision = 1;
@@ -276,6 +280,7 @@ impl Vault {
         if record.kind != RecordKind::Real {
             return Err(VaultError::Serialization);
         }
+        self.validate_folder_id(record.folder_id)?;
         self.ensure_chaff_loaded()?;
         let tick = self.next_hlc_tick()?;
         let mut next_chaff = self
@@ -403,7 +408,7 @@ impl Vault {
     }
 
     pub fn list_summaries(&self) -> Result<Vec<ItemSummary>, VaultError> {
-        Ok(scan_items(&self.conn, &self.dek)?.real)
+        Ok(scan_metadata(&self.conn, &self.dek, None)?.real)
     }
 
     pub fn delete_item(&mut self, id: &Uuid) -> Result<(), VaultError> {
@@ -413,6 +418,8 @@ impl Vault {
             .chaff_entries
             .clone()
             .ok_or(VaultError::AuthenticationFailed)?;
+        let (block_header, pool_chaff, previous_block_total) =
+            current_block_chaff(&self.conn, &self.dek)?;
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -420,6 +427,15 @@ impl Vault {
         if existing.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
         }
+        let attachments: Vec<(Uuid, VaultRecord)> = scan_metadata(&transaction, &self.dek, None)?
+            .index
+            .into_iter()
+            .filter(|(_, kind, _, parent)| *kind == RecordKind::File && *parent == Some(*id))
+            .map(|(attachment_id, _, _, _)| {
+                read_record_row(&transaction, &self.dek, &attachment_id)
+                    .map(|record| (attachment_id, record))
+            })
+            .collect::<Result<_, _>>()?;
         let mut tombstone = existing.scrubbed_tombstone(tick);
         tombstone.revision = existing
             .revision
@@ -437,6 +453,40 @@ impl Vault {
             existing_chaff_count,
             1,
         )?;
+        let has_attachments = !attachments.is_empty();
+        for (attachment_id, attachment) in attachments {
+            let previous_ids = attachment
+                .file
+                .as_ref()
+                .and_then(|meta| meta.local_storage.as_ref())
+                .map(|storage| decode_file_block_ids(&storage.block_ids_base64))
+                .transpose()?
+                .unwrap_or_default();
+            let mut attachment_tombstone = attachment.scrubbed_tombstone(tick);
+            attachment_tombstone.revision = attachment
+                .revision
+                .checked_add(1)
+                .ok_or(VaultError::Crypto("file revision overflow"))?;
+            insert_or_update_record_row(
+                &transaction,
+                &self.dek,
+                &attachment_id,
+                &attachment_tombstone,
+                true,
+            )?;
+            for block_id in previous_ids {
+                delete_block_row(&transaction, &block_id)?;
+            }
+        }
+        if has_attachments {
+            adjust_block_pool(
+                &transaction,
+                &self.dek,
+                &block_header,
+                pool_chaff,
+                previous_block_total,
+            )?;
+        }
         transaction.commit()?;
         self.chaff_entries = Some(next_chaff);
         checkpoint(&self.conn)?;
@@ -446,6 +496,9 @@ impl Vault {
     pub fn import_items(&mut self, records: &[VaultRecord]) -> Result<Vec<Uuid>, VaultError> {
         if records.iter().any(|record| record.kind != RecordKind::Real) {
             return Err(VaultError::Serialization);
+        }
+        for record in records {
+            self.validate_folder_id(record.folder_id)?;
         }
         if records.is_empty() {
             return Ok(Vec::new());
@@ -690,9 +743,10 @@ impl Vault {
 
     fn ensure_chaff_loaded(&mut self) -> Result<(), VaultError> {
         if self.chaff_entries.is_none() {
-            let scanned = scan_items(&self.conn, &self.dek)?;
+            let scanned = scan_metadata(&self.conn, &self.dek, Some(&mut self.clock))?;
             self.chaff_entries = Some(scanned.chaff);
         }
+        self.hlc_seeded = true;
         Ok(())
     }
 
@@ -709,6 +763,9 @@ impl Vault {
     }
 
     fn next_hlc_tick(&mut self) -> Result<HlcTimestamp, VaultError> {
+        if !self.hlc_seeded {
+            self.ensure_chaff_loaded()?;
+        }
         self.clock.tick(current_wall_ms()?)
     }
 
@@ -948,7 +1005,8 @@ impl Vault {
         if input.bytes.len() > MAX_FILE_BYTES {
             return Err(VaultError::Serialization);
         }
-        self.validate_attachment(input.parent_id, input.folder_id)?;
+        self.validate_folder_id(input.folder_id)?;
+        self.validate_attachment(input.parent_id, input.folder_id, None)?;
         let file_id = generate_uuid()?;
         let sealed = seal_file_chunks(&file_id, input.bytes)?;
         let (header, pool_chaff, previous_block_total) =
@@ -1019,11 +1077,7 @@ impl Vault {
     }
 
     pub fn list_files(&self) -> Result<Vec<FileSummary>, VaultError> {
-        Ok(scan_items(&self.conn, &self.dek)?
-            .records
-            .iter()
-            .filter_map(|(id, record)| file_summary(*id, record))
-            .collect())
+        Ok(scan_metadata(&self.conn, &self.dek, None)?.files)
     }
 
     pub fn get_file(&self, file_id: &Uuid) -> Result<DecryptedFile, VaultError> {
@@ -1047,7 +1101,8 @@ impl Vault {
     ) -> Result<u64, VaultError> {
         validate_filename(&patch.filename)?;
         validate_mime_type(&patch.mime_type)?;
-        self.validate_attachment(patch.parent_id, patch.folder_id)?;
+        self.validate_folder_id(patch.folder_id)?;
+        self.validate_attachment(patch.parent_id, patch.folder_id, Some(*file_id))?;
         let mut record = self.file_record(file_id)?;
         let tick = self.next_hlc_tick()?;
         let mut clocks = record.clocks.unwrap_or(FieldClocks {
@@ -1135,7 +1190,7 @@ impl Vault {
             .file
             .as_ref()
             .and_then(|meta| meta.local_storage.as_ref())
-            .map(|storage| decode_block_ids(&storage.block_ids_base64))
+            .map(|storage| decode_file_block_ids(&storage.block_ids_base64))
             .transpose()?
             .unwrap_or_default();
         record.file = Some(FileMeta {
@@ -1160,9 +1215,18 @@ impl Vault {
             .ok_or(VaultError::Crypto("file revision overflow"))?;
         record.hlc = record.max_hlc().max(tick);
         record.clocks = Some(clocks);
+        self.ensure_chaff_loaded()?;
+        let mut next_chaff = self
+            .chaff_entries
+            .clone()
+            .ok_or(VaultError::AuthenticationFailed)?;
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        remove_random_chaff(&transaction, &mut next_chaff, 2)?;
+        let existing_chaff = next_chaff.len();
+        insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, existing_chaff, 1)?;
         for (block_id, envelope) in sealed.block_ids.iter().zip(&sealed.envelopes) {
             insert_block_row(&transaction, block_id, envelope)?;
         }
@@ -1178,6 +1242,7 @@ impl Vault {
             previous_block_total,
         )?;
         transaction.commit()?;
+        self.chaff_entries = Some(next_chaff);
         checkpoint(&self.conn)?;
         Ok(record.revision)
     }
@@ -1200,7 +1265,7 @@ impl Vault {
             .file
             .as_ref()
             .and_then(|meta| meta.local_storage.as_ref())
-            .map(|storage| decode_block_ids(&storage.block_ids_base64))
+            .map(|storage| decode_file_block_ids(&storage.block_ids_base64))
             .transpose()?
             .unwrap_or_default();
         let transaction = self
@@ -1213,7 +1278,7 @@ impl Vault {
         churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, existing_chaff, 1)?;
         let header = read_header(&transaction)?;
         let manifest = verify_blocks_manifest(&transaction, &self.dek, &header)?;
-        let mut chaff_ids = decode_block_ids(&manifest.chaff_ids_base64)?;
+        let mut chaff_ids = decode_manifest_block_ids(&manifest.chaff_ids_base64)?;
         let old_count = old_ids.len();
         for block_id in old_ids {
             delete_block_row(&transaction, &block_id)?;
@@ -1243,6 +1308,9 @@ impl Vault {
             record.kind != RecordKind::Real || attachments.len() > MAX_ATTACHMENTS_PER_ITEM
         }) {
             return Err(VaultError::Serialization);
+        }
+        for (record, _) in entries {
+            self.validate_folder_id(record.folder_id)?;
         }
         let scanned = scan_items(&self.conn, &self.dek)?;
         let (header, pool_chaff, previous_block_total) =
@@ -1339,17 +1407,18 @@ impl Vault {
         Ok(record)
     }
 
+    fn validate_folder_id(&self, folder_id: Option<Uuid>) -> Result<(), VaultError> {
+        if let Some(folder_id) = folder_id {
+            self.folder_record(&folder_id)?;
+        }
+        Ok(())
+    }
+
     fn attachment_count_for(&self, parent_id: &Uuid) -> Result<usize, VaultError> {
-        Ok(scan_items(&self.conn, &self.dek)?
-            .records
+        Ok(scan_metadata(&self.conn, &self.dek, None)?
+            .index
             .iter()
-            .filter(|(_, record)| {
-                record.kind == RecordKind::File
-                    && record
-                        .file
-                        .as_ref()
-                        .is_some_and(|meta| meta.parent_id == Some(*parent_id))
-            })
+            .filter(|(_, kind, _, parent)| *kind == RecordKind::File && *parent == Some(*parent_id))
             .count())
     }
 
@@ -1357,6 +1426,7 @@ impl Vault {
         &self,
         parent_id: Option<Uuid>,
         folder_id: Option<Uuid>,
+        excluding_file_id: Option<Uuid>,
     ) -> Result<(), VaultError> {
         let Some(parent_id) = parent_id else {
             return Ok(());
@@ -1366,7 +1436,13 @@ impl Vault {
         if parent.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(parent_id));
         }
-        if self.attachment_count_for(&parent_id)? >= MAX_ATTACHMENTS_PER_ITEM {
+        let attachment_count = self.attachment_count_for(&parent_id)?;
+        let exceeds_limit = if excluding_file_id.is_some() {
+            attachment_count > MAX_ATTACHMENTS_PER_ITEM
+        } else {
+            attachment_count >= MAX_ATTACHMENTS_PER_ITEM
+        };
+        if exceeds_limit {
             return Err(VaultError::Crypto("maximum attachment count reached"));
         }
         if folder_id != parent.folder_id {
@@ -1381,6 +1457,8 @@ impl Vault {
         validate_folder_name(name)?;
         let folder_id = generate_uuid()?;
         let fek = LockedKey::generate()?;
+        let epoch_root = crate::pqc::folder_epoch_root(&self.hybrid_seed, &folder_id)?;
+        let epoch_anchor = crate::pqc::advance_epoch_token(&epoch_root, MAX_FOLDER_EPOCHS - 1);
         let owner_fingerprint = self.public_key.short_fingerprint();
         let owner = crate::sharing::FolderMember {
             label: "owner".into(),
@@ -1391,6 +1469,7 @@ impl Vault {
             key_epoch: 1,
             owner_fingerprint,
             fek_base64: STANDARD_NO_PAD.encode(fek.expose()),
+            epoch_anchor,
             members: vec![owner],
         };
         let record = VaultRecord {
@@ -1414,23 +1493,18 @@ impl Vault {
 
     pub fn list_shared_folders(&self) -> Result<Vec<SharedFolderSummary>, VaultError> {
         let fingerprint = self.public_key.short_fingerprint();
-        Ok(scan_items(&self.conn, &self.dek)?
-            .records
-            .into_iter()
-            .filter_map(|(id, record)| {
-                let meta = record.shared_folder.as_ref()?;
-                if record.kind != RecordKind::SharedFolder {
-                    return None;
-                }
-                Some(SharedFolderSummary {
-                    folder_id: record.folder_id.unwrap_or(id),
-                    name: record.title.clone(),
-                    key_epoch: meta.key_epoch,
-                    member_count: meta.members.len(),
-                    is_owner: meta.owner_fingerprint == fingerprint,
-                })
-            })
-            .collect())
+        let mut folders = scan_metadata(&self.conn, &self.dek, None)?.folders;
+        for folder in &mut folders {
+            folder.is_owner = self
+                .folder_record(&folder.folder_id)
+                .is_ok_and(|(_, record)| {
+                    record
+                        .shared_folder
+                        .as_ref()
+                        .is_some_and(|meta| meta.owner_fingerprint == fingerprint)
+                });
+        }
+        Ok(folders)
     }
 
     pub fn invite_folder_member(
@@ -1464,8 +1538,13 @@ impl Vault {
             bundle: recipient.clone(),
         });
         let grant = grant_from_meta(*folder_id, &existing.title, &meta);
-        let sealed_grant =
-            sealed_folder_grant(&public_key, &grant, b"coyote:v1:cnsa2:folder-invite-v1")?;
+        let sealed_grant = crate::sharing::sealed_owner_folder_grant(
+            &self.hybrid_seed,
+            &self.public_key,
+            &public_key,
+            &grant,
+            b"coyote:v1:cnsa2:folder-invite-v1",
+        )?;
         let mut updated = existing;
         updated.shared_folder = Some(meta);
         updated.revision = updated
@@ -1492,17 +1571,27 @@ impl Vault {
         let serialized = unpad_payload(&padded)?;
         let grant: FolderKeyGrant =
             serde_json::from_slice(serialized).map_err(|_| VaultError::AuthenticationFailed)?;
-        validate_folder_grant(&grant, &grant.folder_id, grant.key_epoch)?;
-        match self.folder_record(&grant.folder_id) {
-            Ok(_) => return Err(VaultError::AuthenticationFailed),
-            Err(VaultError::FolderNotFound(_)) => {}
-            Err(error) => return Err(error),
+        validate_folder_grant(
+            &grant,
+            &grant.folder_id,
+            grant.key_epoch,
+            &self.hybrid_seed,
+            &self.public_key,
+        )?;
+        if !grant
+            .members
+            .iter()
+            .any(|member| member.fingerprint == self.public_key.short_fingerprint())
+            || read_record_optional(&self.conn, &self.dek, &grant.folder_id)?.is_some()
+        {
+            return Err(VaultError::AuthenticationFailed);
         }
         let folder_id = grant.folder_id;
         let meta = SharedFolderMeta {
             key_epoch: grant.key_epoch,
             owner_fingerprint: grant.owner_fingerprint,
             fek_base64: grant.fek_base64,
+            epoch_anchor: grant.epoch_token,
             members: grant.members,
         };
         let record = VaultRecord {
@@ -1544,12 +1633,18 @@ impl Vault {
         if before == meta.members.len() {
             return Err(VaultError::Crypto("folder member not found"));
         }
+        if meta.key_epoch >= MAX_FOLDER_EPOCHS {
+            return Err(VaultError::Crypto("folder epoch limit reached"));
+        }
         meta.key_epoch = meta
             .key_epoch
             .checked_add(1)
             .ok_or(VaultError::Crypto("folder key epoch overflow"))?;
         let fek = LockedKey::generate()?;
         meta.fek_base64 = STANDARD_NO_PAD.encode(fek.expose());
+        let root = crate::pqc::folder_epoch_root(&self.hybrid_seed, folder_id)?;
+        meta.epoch_anchor =
+            crate::pqc::advance_epoch_token(&root, MAX_FOLDER_EPOCHS - meta.key_epoch);
         let mut updated = existing;
         updated.shared_folder = Some(meta);
         updated.revision = updated
@@ -1573,13 +1668,17 @@ impl Vault {
         let fek = locked_fek(meta)?;
         let grant = grant_from_meta(*folder_id, &folder.title, meta);
         let mut recipient_grants = Vec::with_capacity(meta.members.len());
-        for member in &meta.members {
-            let recipient = member.bundle.to_public_key()?;
-            recipient_grants.push(sealed_folder_grant(
-                &recipient,
-                &grant,
-                &folder_grant_aad(*folder_id, meta.key_epoch),
-            )?);
+        if meta.owner_fingerprint == self.public_key.short_fingerprint() {
+            for member in &meta.members {
+                let recipient = member.bundle.to_public_key()?;
+                recipient_grants.push(crate::sharing::sealed_owner_folder_grant(
+                    &self.hybrid_seed,
+                    &self.public_key,
+                    &recipient,
+                    &grant,
+                    &folder_grant_aad(*folder_id, meta.key_epoch),
+                )?);
+            }
         }
         let items: Vec<(Uuid, VaultRecord)> = scan_items(&self.conn, &self.dek)?
             .records
@@ -1616,20 +1715,25 @@ impl Vault {
         bundle: &SharedFolderSyncBundle,
     ) -> Result<SyncMergeReport, VaultError> {
         if bundle.version != FORMAT_VERSION
-            || bundle.recipient_grants.is_empty()
             || bundle.recipient_grants.len() > MAX_FOLDER_MEMBERS + 1
         {
             return Err(VaultError::AuthenticationFailed);
         }
-        let local_folder = self.folder_record(&bundle.folder_id).ok();
-        let local_epoch = local_folder
+        let local_folder = Some(
+            self.folder_record(&bundle.folder_id)
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+        );
+        let local_meta = local_folder
             .as_ref()
             .and_then(|(_, record)| record.shared_folder.as_ref())
-            .map(|meta| meta.key_epoch);
-        if local_epoch.is_some_and(|epoch| bundle.key_epoch < epoch) {
+            .ok_or(VaultError::AuthenticationFailed)?;
+        if bundle.key_epoch < local_meta.key_epoch {
             return Err(VaultError::AuthenticationFailed);
         }
-        let needs_grant = local_epoch != Some(bundle.key_epoch);
+        let needs_grant = bundle.key_epoch > local_meta.key_epoch;
+        if needs_grant && bundle.recipient_grants.is_empty() {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let mut accepted_grant = None;
         if needs_grant {
             for grant in &bundle.recipient_grants {
@@ -1642,7 +1746,24 @@ impl Vault {
                 let serialized = unpad_payload(&padded)?;
                 let candidate: FolderKeyGrant = serde_json::from_slice(serialized)
                     .map_err(|_| VaultError::AuthenticationFailed)?;
-                validate_folder_grant(&candidate, &bundle.folder_id, bundle.key_epoch)?;
+                validate_folder_grant(
+                    &candidate,
+                    &bundle.folder_id,
+                    bundle.key_epoch,
+                    &self.hybrid_seed,
+                    &self.public_key,
+                )?;
+                if candidate.owner_fingerprint != local_meta.owner_fingerprint
+                    || !bool::from(
+                        crate::pqc::advance_epoch_token(
+                            &candidate.epoch_token,
+                            bundle.key_epoch - local_meta.key_epoch,
+                        )
+                        .ct_eq(&local_meta.epoch_anchor),
+                    )
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
                 accepted_grant = Some(candidate);
                 break;
             }
@@ -1653,6 +1774,7 @@ impl Vault {
                 key_epoch: grant.key_epoch,
                 owner_fingerprint: grant.owner_fingerprint,
                 fek_base64: grant.fek_base64,
+                epoch_anchor: grant.epoch_token,
                 members: grant.members,
             }
         } else if let Some((_, folder)) = &local_folder {
@@ -1787,14 +1909,19 @@ impl Vault {
     }
 
     fn folder_record(&self, folder_id: &Uuid) -> Result<(Uuid, VaultRecord), VaultError> {
-        scan_items(&self.conn, &self.dek)?
-            .records
-            .into_iter()
-            .find(|(id, record)| {
-                record.kind == RecordKind::SharedFolder
-                    && (*id == *folder_id || record.folder_id == Some(*folder_id))
-            })
-            .ok_or(VaultError::FolderNotFound(*folder_id))
+        let metadata = scan_metadata(&self.conn, &self.dek, None)?;
+        let id = metadata
+            .folders
+            .iter()
+            .find(|folder| folder.folder_id == *folder_id)
+            .map(|folder| folder.folder_id)
+            .ok_or(VaultError::FolderNotFound(*folder_id))?;
+        let record = read_record_optional(&self.conn, &self.dek, &id)?
+            .ok_or(VaultError::FolderNotFound(*folder_id))?;
+        if record.kind != RecordKind::SharedFolder {
+            return Err(VaultError::FolderNotFound(*folder_id));
+        }
+        Ok((id, record))
     }
 
     fn require_folder_owner(&self, meta: &SharedFolderMeta) -> Result<(), VaultError> {
@@ -1823,9 +1950,106 @@ fn file_summary(id: Uuid, record: &VaultRecord) -> Option<FileSummary> {
     })
 }
 
+struct MetadataScan {
+    real: Vec<ItemSummary>,
+    files: Vec<FileSummary>,
+    folders: Vec<SharedFolderSummary>,
+    index: Vec<(Uuid, RecordKind, Option<Uuid>, Option<Uuid>)>,
+    chaff: Vec<(Uuid, u64)>,
+}
+
+fn scan_metadata(
+    conn: &Connection,
+    dek: &LockedKey,
+    mut clock: Option<&mut HlcClock>,
+) -> Result<MetadataScan, VaultError> {
+    let mut statement =
+        conn.prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items ORDER BY id")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+    let mut output = MetadataScan {
+        real: Vec::new(),
+        files: Vec::new(),
+        folders: Vec::new(),
+        index: Vec::new(),
+        chaff: Vec::new(),
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    for row in rows {
+        let (raw_id, record_salt, nonce, ciphertext) = row?;
+        let id = Uuid::parse_str(&raw_id).map_err(|_| VaultError::AuthenticationFailed)?;
+        if !ids.insert(id) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let envelope = DerivedAeadEnvelope {
+            salt: bytes_to_array(&record_salt)?,
+            nonce: bytes_to_array(&nonce)?,
+            ciphertext,
+        };
+        let record = decrypt_record(dek, &id, &envelope)?;
+        if let Some(clock) = clock.as_deref_mut() {
+            clock.observe_local(&record.max_hlc());
+        }
+        if record.kind == RecordKind::Chaff {
+            output.chaff.push((id, record.revision));
+            continue;
+        }
+        let parent_id = record.file.as_ref().and_then(|meta| meta.parent_id);
+        output
+            .index
+            .push((id, record.kind, record.folder_id, parent_id));
+        if record.kind == RecordKind::Real {
+            output.real.push(ItemSummary {
+                id,
+                revision: record.revision,
+                title: record.title.clone(),
+                username: record.username.clone(),
+                url: record.url.clone(),
+                updated_at_unix: record.updated_at_unix,
+                folder_id: record.folder_id,
+                attachment_count: 0,
+            });
+        }
+        if let Some(summary) = file_summary(id, &record) {
+            output.files.push(summary);
+        }
+        if let Some(meta) = &record.shared_folder
+            && record.kind == RecordKind::SharedFolder
+        {
+            output.folders.push(SharedFolderSummary {
+                folder_id: record.folder_id.unwrap_or(id),
+                name: record.title.clone(),
+                key_epoch: meta.key_epoch,
+                member_count: meta.members.len(),
+                is_owner: false,
+            });
+        }
+        drop(record);
+    }
+    for summary in &mut output.real {
+        summary.attachment_count = output
+            .index
+            .iter()
+            .filter(|(_, kind, _, parent)| *kind == RecordKind::File && *parent == Some(summary.id))
+            .count();
+    }
+    if output.index.len() + output.chaff.len() == 0
+        || !(output.index.len() + output.chaff.len()).is_multiple_of(CHAFF_BUCKET_QUANTUM)
+        || output.chaff.len() < MIN_CHAFF_RESERVE
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(output)
+}
+
 struct ScannedItems {
     chaff: Vec<(Uuid, u64)>,
-    real: Vec<ItemSummary>,
     records: Vec<(Uuid, VaultRecord)>,
 }
 
@@ -1841,7 +2065,6 @@ fn scan_items(conn: &Connection, dek: &LockedKey) -> Result<ScannedItems, VaultE
         ))
     })?;
     let mut chaff = Vec::new();
-    let mut real = Vec::new();
     let mut records = Vec::new();
     for row in rows {
         let (raw_id, record_salt, nonce, ciphertext) = row?;
@@ -1855,32 +2078,8 @@ fn scan_items(conn: &Connection, dek: &LockedKey) -> Result<ScannedItems, VaultE
         if record.kind == RecordKind::Chaff {
             chaff.push((id, record.revision));
         } else {
-            if record.kind == RecordKind::Real {
-                real.push(ItemSummary {
-                    id,
-                    revision: record.revision,
-                    title: record.title.clone(),
-                    username: record.username.clone(),
-                    url: record.url.clone(),
-                    updated_at_unix: record.updated_at_unix,
-                    folder_id: record.folder_id,
-                    attachment_count: 0,
-                });
-            }
             records.push((id, record));
         }
-    }
-    for summary in &mut real {
-        summary.attachment_count = records
-            .iter()
-            .filter(|(_, record)| {
-                record.kind == RecordKind::File
-                    && record
-                        .file
-                        .as_ref()
-                        .is_some_and(|meta| meta.parent_id == Some(summary.id))
-            })
-            .count();
     }
     if records.len() + chaff.len() == 0
         || !(records.len() + chaff.len()).is_multiple_of(CHAFF_BUCKET_QUANTUM)
@@ -1888,11 +2087,7 @@ fn scan_items(conn: &Connection, dek: &LockedKey) -> Result<ScannedItems, VaultE
     {
         return Err(VaultError::AuthenticationFailed);
     }
-    Ok(ScannedItems {
-        chaff,
-        real,
-        records,
-    })
+    Ok(ScannedItems { chaff, records })
 }
 
 fn read_record_optional(
@@ -2495,6 +2690,7 @@ fn initialize_with_enrollment(
         unlocked_slot_requires_keyfile,
         chaff_entries: Some(chaff_entries),
         clock: HlcClock::new()?,
+        hlc_seeded: true,
     })
 }
 
@@ -2544,7 +2740,7 @@ pub fn validate_slot_label(label: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn validate_folder_name(name: &str) -> Result<(), VaultError> {
+pub fn validate_folder_name(name: &str) -> Result<(), VaultError> {
     if name.is_empty() || name.chars().count() > 256 || name.chars().any(char::is_control) {
         return Err(VaultError::Crypto("invalid shared folder name"));
     }
@@ -2853,7 +3049,9 @@ fn delete_block_row(conn: &Connection, id: &Uuid) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn read_block_rows(conn: &Connection) -> Result<Vec<crate::files::BlockRow>, VaultError> {
+fn stream_blocks_digest_and_ids(
+    conn: &Connection,
+) -> Result<([u8; 48], std::collections::BTreeSet<Uuid>, usize), VaultError> {
     let mut statement = conn.prepare(
         "SELECT block_id, block_salt, nonce, ciphertext FROM vault_blocks ORDER BY block_id ASC",
     )?;
@@ -2865,11 +3063,34 @@ fn read_block_rows(conn: &Connection) -> Result<Vec<crate::files::BlockRow>, Vau
             row.get::<_, Vec<u8>>(3)?,
         ))
     })?;
-    let mut output = Vec::new();
+    let mut hasher = Sha384::new();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut count = 0usize;
     for row in rows {
-        output.push(row?);
+        let (id, salt, nonce, ciphertext) = row?;
+        if salt.len() != 32 || nonce.len() != 12 || ciphertext.len() != FILE_BLOCK_CIPHERTEXT_BYTES
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let id = Uuid::parse_str(&id).map_err(|_| VaultError::AuthenticationFailed)?;
+        if !ids.insert(id) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        for field in [id.to_string().as_bytes(), &salt, &nonce, &ciphertext] {
+            hash_field(&mut hasher, field);
+        }
+        count = count
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("block count overflow"))?;
     }
-    Ok(output)
+    if !(BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS).contains(&count)
+        || !count.is_multiple_of(BLOCK_BUCKET_QUANTUM)
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut output = [0u8; 48];
+    output.copy_from_slice(&hasher.finalize());
+    Ok((output, ids, count))
 }
 
 fn verify_blocks_manifest(
@@ -2877,23 +3098,20 @@ fn verify_blocks_manifest(
     dek: &LockedKey,
     header: &Header,
 ) -> Result<BlocksManifest, VaultError> {
-    let rows = read_block_rows(conn)?;
-    let hash = hash_block_rows(&rows)?;
+    let (hash, row_ids, total) = stream_blocks_digest_and_ids(conn)?;
     let manifest = unwrap_blocks_manifest(
         dek,
         &header.blocks_manifest,
         &header.identity_commitment(),
         &hash,
     )?;
-    let chaff_ids = decode_block_ids(&manifest.chaff_ids_base64)?;
+    let chaff_ids = decode_manifest_block_ids(&manifest.chaff_ids_base64)?;
     let unique: std::collections::BTreeSet<Uuid> = chaff_ids.iter().copied().collect();
-    let row_ids: std::collections::BTreeSet<String> =
-        rows.iter().map(|row| row.0.clone()).collect();
     if manifest.version != FORMAT_VERSION
-        || manifest.total_blocks as usize != rows.len()
+        || manifest.total_blocks as usize != total
         || chaff_ids.len() < MIN_BLOCK_CHAFF_RESERVE
         || unique.len() != chaff_ids.len()
-        || !chaff_ids.iter().all(|id| row_ids.contains(&id.to_string()))
+        || !chaff_ids.iter().all(|id| row_ids.contains(id))
     {
         return Err(VaultError::AuthenticationFailed);
     }
@@ -2906,13 +3124,12 @@ fn refresh_blocks_manifest(
     header: &Header,
     chaff_ids: &[Uuid],
 ) -> Result<(), VaultError> {
-    let rows = read_block_rows(conn)?;
-    let hash = hash_block_rows(&rows)?;
+    let (hash, _, total) = stream_blocks_digest_and_ids(conn)?;
     let manifest = wrap_blocks_manifest(
         dek,
         &BlocksManifest {
             version: FORMAT_VERSION,
-            total_blocks: u32::try_from(rows.len())
+            total_blocks: u32::try_from(total)
                 .map_err(|_| VaultError::Crypto("block count overflow"))?,
             chaff_ids_base64: encode_block_ids(chaff_ids),
         },
@@ -2954,7 +3171,7 @@ fn current_block_chaff(
 ) -> Result<(Header, Vec<Uuid>, usize), VaultError> {
     let header = read_header(conn)?;
     let manifest = verify_blocks_manifest(conn, dek, &header)?;
-    let ids = decode_block_ids(&manifest.chaff_ids_base64)?;
+    let ids = decode_manifest_block_ids(&manifest.chaff_ids_base64)?;
     Ok((header, ids, manifest.total_blocks as usize))
 }
 
@@ -2965,7 +3182,12 @@ fn adjust_block_pool(
     mut chaff_ids: Vec<Uuid>,
     previous_block_total: usize,
 ) -> Result<(), VaultError> {
-    let total = read_block_rows(conn)?.len();
+    let total = conn
+        .query_row("SELECT COUNT(*) FROM vault_blocks", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(VaultError::from)?;
+    let total = usize::try_from(total).map_err(|_| VaultError::AuthenticationFailed)?;
     let real = total
         .checked_sub(chaff_ids.len())
         .ok_or(VaultError::AuthenticationFailed)?;
@@ -2979,7 +3201,9 @@ fn adjust_block_pool(
     let target_chaff = target
         .checked_sub(real)
         .ok_or(VaultError::Crypto("block count overflow"))?;
+    let mut mutated = false;
     if chaff_ids.len() > target_chaff {
+        mutated = true;
         for _ in 0..chaff_ids.len() - target_chaff {
             let index = pick_random_index(chaff_ids.len())?;
             let id = chaff_ids.swap_remove(index);
@@ -2987,8 +3211,18 @@ fn adjust_block_pool(
         }
     }
     if chaff_ids.len() < target_chaff {
+        mutated = true;
         let count = target_chaff - chaff_ids.len();
         insert_fresh_chaff_blocks(conn, dek, &mut chaff_ids, count)?;
+    }
+    if mutated && !chaff_ids.is_empty() {
+        let index = pick_random_index(chaff_ids.len())?;
+        let block_id = chaff_ids
+            .get(index)
+            .copied()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let envelope = seal_chaff_block(dek, &block_id)?;
+        update_block_row(conn, &block_id, &envelope)?;
     }
     refresh_blocks_manifest(conn, dek, header, &chaff_ids)
 }
@@ -3003,7 +3237,7 @@ fn local_file_blocks(
         .as_ref()
         .ok_or(VaultError::FileNotFound(*file_id))?;
     let key = locked_file_key(&storage.file_key_base64)?;
-    let ids = decode_block_ids(&storage.block_ids_base64)?;
+    let ids = decode_file_block_ids(&storage.block_ids_base64)?;
     let expected = (meta.byte_len as usize)
         .max(1)
         .div_ceil(crate::files::FILE_BLOCK_SIZE);
@@ -3071,6 +3305,27 @@ fn folder_grant_aad(folder_id: Uuid, key_epoch: u64) -> Vec<u8> {
 fn decode_wire_files(
     wire: &SyncWirePayload,
 ) -> Result<std::collections::BTreeMap<Uuid, Zeroizing<Vec<u8>>>, VaultError> {
+    let mut ids = std::collections::BTreeSet::new();
+    for (id, record) in &wire.records {
+        if !ids.insert(*id) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        if record.kind == RecordKind::File {
+            validate_filename(&record.title).map_err(|_| VaultError::AuthenticationFailed)?;
+            validate_mime_type(&record.username).map_err(|_| VaultError::AuthenticationFailed)?;
+        }
+        if record.kind == RecordKind::Tombstone
+            && (!record.title.is_empty()
+                || !record.username.is_empty()
+                || !record.password.is_empty()
+                || record.url.is_some()
+                || record.notes.is_some()
+                || record.shared_folder.is_some()
+                || record.file.is_some())
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+    }
     let mut decoded = std::collections::BTreeMap::new();
     for file in &wire.files {
         let bytes = if file.data_base64.is_empty() {
@@ -3182,6 +3437,7 @@ fn merge_record_row(
         return Err(VaultError::AuthenticationFailed);
     }
     let mut merged = merge_crdt_records(&local, remote)?;
+    let mut wrote_remote_blocks = false;
     if merged.kind == RecordKind::File {
         let merged_meta = merged
             .file
@@ -3200,6 +3456,17 @@ fn merge_record_row(
                 .ok_or(VaultError::AuthenticationFailed)?;
             merged_meta.local_storage =
                 Some(materialize_synced_file(conn, id, merged_meta, bytes)?);
+            wrote_remote_blocks = true;
+        }
+    }
+    if wrote_remote_blocks
+        && let Some(storage) = local
+            .file
+            .as_ref()
+            .and_then(|meta| meta.local_storage.as_ref())
+    {
+        for block_id in decode_file_block_ids(&storage.block_ids_base64)? {
+            delete_block_row(conn, &block_id)?;
         }
     }
     if merged.kind == RecordKind::Tombstone
@@ -3209,7 +3476,7 @@ fn merge_record_row(
             .as_ref()
             .and_then(|meta| meta.local_storage.as_ref())
     {
-        for block_id in decode_block_ids(&storage.block_ids_base64)? {
+        for block_id in decode_file_block_ids(&storage.block_ids_base64)? {
             delete_block_row(conn, &block_id)?;
         }
     }
@@ -3242,7 +3509,8 @@ fn validate_folder_record_scope(
     }
     if let Some(parent_id) = incoming.file.as_ref().and_then(|meta| meta.parent_id)
         && let Some((_, parent)) = existing_records.iter().find(|(id, _)| id == &parent_id)
-        && (parent.kind != RecordKind::Real || parent.folder_id != Some(folder_id))
+        && (!matches!(parent.kind, RecordKind::Real | RecordKind::Tombstone)
+            || parent.folder_id != Some(folder_id))
     {
         return Err(VaultError::AuthenticationFailed);
     }

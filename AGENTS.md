@@ -117,7 +117,7 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
    - `LICENSE`, `crates/vault-core/LICENSE`, and `crates/vault-cli/LICENSE`
    - `NOTICE`, `crates/vault-core/NOTICE`, and `crates/vault-cli/NOTICE`
 3. **Clean Plain-Text `NOTICE`:** Keep `NOTICE` strictly informational plain text (no `[url](url)` Markdown links and no legal directives modifying Apache-2.0).
-4. **Dependency License Policy:** Any new dependency added to `Cargo.toml` must be actively maintained, audited/well-vetted for its role, and use a license allowed by `deny.toml` (`Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Unicode-DFS-2016`, `Zlib`, or `CC0-1.0`). Never add `GPL`, `AGPL`, `LGPL`, `MPL`, or noncommercial/source-available crates.
+4. **Dependency License Policy:** Any new dependency added to `Cargo.toml` must be actively maintained, audited/well-vetted for its role, and use a license allowed by `deny.toml` (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, or `CC0-1.0`). Never add `GPL`, `AGPL`, `LGPL`, `MPL`, or noncommercial/source-available crates.
 
 ---
 

@@ -12,27 +12,39 @@ all-features = true
 
 [advisories]
 version = 2
+unmaintained = "all"
+unsound = "all"
 yanked = "deny"
+unused-ignored-advisory = "allow"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Transitive via optional keepass KDBX import; Coyote uses SystemTime directly and excludes keepass from minimal builds." },
+    { id = "RUSTSEC-2026-0173", reason = "Compile-time proc-macro dependency of optional direct FIDO2 HID builds; excluded from Standard and minimal builds." },
+]
 
 [licenses]
 version = 2
 allow = [
     "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
     "MIT",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Zlib",
     "CC0-1.0",
 ]
 confidence-threshold = 0.8
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
 wildcards = "deny"
+skip = [
+    { name = "base64", version = "0.22", reason = "Required by keepass -> rust-argon2 while Coyote uses base64 0.23 directly." },
+    { name = "getrandom", version = "0.2", reason = "Required by optional ctap-hid-fido2 -> ring; Coyote directly uses getrandom 0.4." },
+    { name = "syn", version = "2.0", reason = "Required by existing proc-macro transitive dependencies alongside syn 3.0." },
+    { name = "windows-link", version = "0.2", reason = "Required by windows-sys 0.61 alongside Clap's windows-sys 0.101 chain." },
+    { name = "windows-sys", version = "0.61", reason = "Required by region, rpassword, hidapi, and tempfile alongside Clap's newer Windows chain." },
+]
 
 [sources]
 unknown-registry = "deny"

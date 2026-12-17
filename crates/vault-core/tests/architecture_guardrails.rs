@@ -306,6 +306,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let codeowners = fs::read_to_string(codeowners_path).unwrap();
     for protected in [
         "/.github/",
+        "/.cargo/",
         "/AGENTS.md",
         "/deny.toml",
         "/crates/vault-core/",

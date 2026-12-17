@@ -1,0 +1,15 @@
+[advisories]
+informational_warnings = ["unmaintained", "unsound", "notice"]
+ignore = [
+    # Transitive via optional `keepass 0.18` (`kdbx-import` CLI feature); Coyote stamps SystemTime::now() and strips `keepass` in `--no-default-features`.
+    "RUSTSEC-2026-0543",
+    # Compile-time proc-macro transitive via optional `ctap-hid-fido2 -> x509-parser -> asn1-rs` (`fido2-hid` CLI feature); not linked at runtime.
+    "RUSTSEC-2026-0173",
+]
+
+[output]
+deny = ["warnings"]
+quiet = false
+
+[yanked]
+enabled = true

@@ -396,3 +396,108 @@ pub mod vec_base64_flexible {
         Ok(decoded.to_vec())
     }
 }
+
+pub fn folder_epoch_root(
+    owner_seed: &LockedHybridSeed,
+    folder_id: &uuid::Uuid,
+) -> Result<Zeroizing<[u8; 48]>, VaultError> {
+    let hkdf = Hkdf::<Sha384>::new(Some(folder_id.as_bytes()), owner_seed.expose());
+    let mut root = Zeroizing::new([0u8; 48]);
+    hkdf.expand(b"coyote:v1:cnsa2:folder-epoch-root", root.as_mut_slice())
+        .map_err(|_| VaultError::Crypto("HKDF-SHA384 expansion failed"))?;
+    Ok(root)
+}
+
+pub fn advance_epoch_token(token: &[u8; 48], steps: u64) -> [u8; 48] {
+    let mut current = *token;
+    for _ in 0..steps {
+        let mut hasher = Sha384::new();
+        hasher.update(b"coyote:v1:cnsa2:folder-epoch-step:");
+        hasher.update(current);
+        current.copy_from_slice(&hasher.finalize());
+    }
+    current
+}
+
+fn seed_matches_public_key(seed: &LockedHybridSeed, public_key: &HybridPublicKey) -> bool {
+    let derived = derive_public_key_from_seed(seed);
+    bool::from(derived.x25519_pk.ct_eq(&public_key.x25519_pk))
+        & bool::from(
+            derived
+                .mlkem1024_pk
+                .as_slice()
+                .ct_eq(public_key.mlkem1024_pk.as_slice()),
+        )
+}
+
+fn owner_grant_tag(
+    my_seed: &LockedHybridSeed,
+    my_pk: &HybridPublicKey,
+    owner_pk: &HybridPublicKey,
+    recipient_pk: &HybridPublicKey,
+    grant_transcript: &[u8],
+) -> Result<[u8; 48], VaultError> {
+    if !seed_matches_public_key(my_seed, my_pk) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let my_static = x25519_static_secret(my_seed);
+    let owner_x25519 = PublicKey::from(owner_pk.x25519_pk);
+    let recipient_x25519 = PublicKey::from(recipient_pk.x25519_pk);
+    let dh = if my_pk.x25519_pk == owner_pk.x25519_pk {
+        my_static.diffie_hellman(&recipient_x25519)
+    } else {
+        my_static.diffie_hellman(&owner_x25519)
+    };
+    if bool::from(dh.as_bytes().ct_eq(&[0u8; 32])) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut transcript = Vec::new();
+    transcript.extend_from_slice(owner_pk.mlkem1024_pk.as_slice());
+    transcript.extend_from_slice(recipient_pk.mlkem1024_pk.as_slice());
+    transcript.extend_from_slice(grant_transcript);
+    let transcript_hash = Sha384::digest(&transcript);
+    let mut info = Vec::new();
+    info.extend_from_slice(b"coyote:v1:cnsa2:folder-owner-grant-mac:");
+    info.extend_from_slice(&recipient_pk.x25519_pk);
+    info.extend_from_slice(&transcript_hash);
+    let hkdf = Hkdf::<Sha384>::new(Some(&owner_pk.x25519_pk), dh.as_bytes());
+    let mut tag = Zeroizing::new([0u8; 48]);
+    hkdf.expand(&info, tag.as_mut_slice())
+        .map_err(|_| VaultError::Crypto("HKDF-SHA384 expansion failed"))?;
+    Ok(*tag)
+}
+
+pub fn compute_owner_grant_tag(
+    owner_seed: &LockedHybridSeed,
+    owner_pk: &HybridPublicKey,
+    recipient_pk: &HybridPublicKey,
+    grant_transcript: &[u8],
+) -> Result<[u8; 48], VaultError> {
+    owner_grant_tag(
+        owner_seed,
+        owner_pk,
+        owner_pk,
+        recipient_pk,
+        grant_transcript,
+    )
+}
+
+pub fn verify_owner_grant_tag(
+    recipient_seed: &LockedHybridSeed,
+    recipient_pk: &HybridPublicKey,
+    owner_pk: &HybridPublicKey,
+    grant_transcript: &[u8],
+    expected_tag: &[u8; 48],
+) -> Result<(), VaultError> {
+    let actual = owner_grant_tag(
+        recipient_seed,
+        recipient_pk,
+        owner_pk,
+        recipient_pk,
+        grant_transcript,
+    )?;
+    if !bool::from(actual.ct_eq(expected_tag)) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(())
+}

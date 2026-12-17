@@ -1,6 +1,7 @@
 # Security-critical governance, CI/CD, licensing, and cryptographic core require owner review
 *                               @mashariqk
 /.github/                       @mashariqk
+/.cargo/                        @mashariqk
 /AGENTS.md                      @mashariqk
 /SECURITY.md                    @mashariqk
 /deny.toml                      @mashariqk

@@ -15,7 +15,7 @@ use vault_core::storage::EntryWithAttachments;
 use vault_core::storage::Vault;
 use vault_core::{
     envelope::{RecordKind, VaultRecord},
-    files::{MAX_FILE_BYTES, sanitize_imported_filename},
+    files::{MAX_ATTACHMENTS_PER_ITEM, MAX_FILE_BYTES, sanitize_imported_filename},
     keyfile::check_keyfile_permissions,
 };
 use zeroize::Zeroizing;
@@ -37,6 +37,7 @@ pub struct KdbxImportReport {
     pub imported_attachments: usize,
     pub skipped_recycle_bin: usize,
     pub skipped_oversized_attachments: usize,
+    pub skipped_excess_attachments: usize,
 }
 
 pub struct ExtractedKdbxBatch {
@@ -45,6 +46,7 @@ pub struct ExtractedKdbxBatch {
     pub imported_attachments: usize,
     pub skipped_recycle_bin: usize,
     pub skipped_oversized_attachments: usize,
+    pub skipped_excess_attachments: usize,
 }
 
 pub type ImportedAttachments = Vec<(String, Zeroizing<Vec<u8>>)>;
@@ -55,6 +57,7 @@ struct ImportStats {
     attachments: Vec<ImportedAttachments>,
     skipped_recycle_bin: usize,
     skipped_oversized_attachments: usize,
+    skipped_excess_attachments: usize,
 }
 
 pub fn validate_kdbx_paths(
@@ -157,6 +160,7 @@ pub fn extract_kdbx_with_credentials(
         attachments: stats.attachments,
         skipped_recycle_bin: stats.skipped_recycle_bin,
         skipped_oversized_attachments: stats.skipped_oversized_attachments,
+        skipped_excess_attachments: stats.skipped_excess_attachments,
     })
 }
 
@@ -205,6 +209,7 @@ pub fn import_kdbx_with_credentials(
         imported_attachments: batch.imported_attachments,
         skipped_recycle_bin: batch.skipped_recycle_bin,
         skipped_oversized_attachments: batch.skipped_oversized_attachments,
+        skipped_excess_attachments: batch.skipped_excess_attachments,
     };
     if !options.dry_run {
         let entries: Vec<EntryWithAttachments> = batch
@@ -298,6 +303,8 @@ fn visit_group(
             let bytes = attachment.data.get().as_slice();
             if bytes.len() > MAX_FILE_BYTES {
                 stats.skipped_oversized_attachments += 1;
+            } else if entry_attachments.len() >= MAX_ATTACHMENTS_PER_ITEM {
+                stats.skipped_excess_attachments += 1;
             } else {
                 entry_attachments.push((
                     sanitize_imported_filename(name),

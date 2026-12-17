@@ -20,12 +20,12 @@ subtle = "2.6"
 getrandom = "0.4"
 zeroize = { version = "1.8", features = ["derive"] }
 secrecy = "0.10"
-region = "3.0"
+region = "4.0"
 rusqlite = { version = "0.42", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.29", features = ["v4", "serde"] }
-base64 = "0.22"
+base64 = "0.23"
 thiserror = "2.0"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
