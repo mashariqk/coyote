@@ -311,6 +311,10 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         root.join("apps/coyote-desktop/src-tauri/icons/icon.png")
             .is_file()
     );
+    assert!(
+        root.join("apps/coyote-desktop/src-tauri/icons/icon.ico")
+            .is_file()
+    );
 }
 
 #[test]

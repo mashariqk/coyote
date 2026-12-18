@@ -244,7 +244,7 @@ cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --
 cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
 ```
 
-The UI auto-starts `coyoted`, polls lock state every five seconds, scrubs revealed fields on lock or navigation, and clears copied passwords after 20 seconds. File and sync paths are processed by the daemon rather than streaming file contents through WebView JavaScript. The frontend uses local ES modules and `textContent` only, with no CDN, remote script, or HTML-string injection API.
+The UI verifies and caches a live daemon connection, automatically retries a lost connection, and offers an explicit Retry action if startup fails. It polls lock state every five seconds, scrubs revealed fields on lock or navigation, and clears copied passwords after 20 seconds. Native open/save dialogs select vaults, keyfiles, attachments, and sync paths without exposing file contents to WebView JavaScript; macOS uses `osascript`, Windows uses native Forms dialogs, and Linux requires `zenity` or `kdialog` at runtime. File contents and sync operations are processed by the daemon. The frontend uses local ES modules and `textContent` only, with no CDN, remote script, or HTML-string injection API.
 
 ---
 

@@ -4,9 +4,9 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -14,7 +14,7 @@ use std::{
 use tauri::State;
 use uuid::Uuid;
 use vault_daemon::{
-    DaemonClient, DaemonRequest, DaemonResponse,
+    DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse,
     ipc::{default_runtime_dir, default_state_dir},
     protocol::{FactorCredentials, RecipientKeyBundle, SensitiveString},
 };
@@ -28,6 +28,7 @@ pub struct DesktopState {
     vault_path: PathBuf,
     start_daemon: bool,
     spawn_lock: Mutex<()>,
+    client_cache: Mutex<Option<Arc<DaemonClient>>>,
 }
 
 impl DesktopState {
@@ -40,22 +41,26 @@ impl DesktopState {
             state_dir,
             start_daemon: true,
             spawn_lock: Mutex::new(()),
+            client_cache: Mutex::new(None),
         })
     }
 
-    fn client(&self) -> Result<DaemonClient, String> {
-        if let Ok(client) = DaemonClient::connect(&self.runtime_dir) {
+    fn client(&self) -> Result<Arc<DaemonClient>, String> {
+        if let Some(client) = self.cached_client() {
             return Ok(client);
-        }
-        if !self.start_daemon {
-            return Err("coyoted is not running".into());
         }
         let _guard = self
             .spawn_lock
             .lock()
             .map_err(|_| "daemon startup lock is unavailable".to_owned())?;
-        if let Ok(client) = DaemonClient::connect(&self.runtime_dir) {
+        if let Some(client) = self.cached_client() {
             return Ok(client);
+        }
+        if let Ok(client) = connect_verified(&self.runtime_dir) {
+            return self.cache_client(client);
+        }
+        if !self.start_daemon {
+            return Err("coyoted is not running or is not responding".into());
         }
         let executable = locate_daemon()?;
         let mut child = Command::new(executable)
@@ -69,8 +74,8 @@ impl DesktopState {
             .spawn()
             .map_err(|error| format!("failed to start coyoted: {error}"))?;
         for _ in 0..30 {
-            if let Ok(client) = DaemonClient::connect(&self.runtime_dir) {
-                return Ok(client);
+            if let Ok(client) = connect_verified(&self.runtime_dir) {
+                return self.cache_client(client);
             }
             if let Some(status) = child
                 .try_wait()
@@ -82,8 +87,37 @@ impl DesktopState {
         }
         let _ = child.kill();
         let _ = child.wait();
-        Err("coyoted did not become ready within 3 seconds".into())
+        Err("coyoted did not answer an authenticated status request within 3 seconds".into())
     }
+
+    fn cached_client(&self) -> Option<Arc<DaemonClient>> {
+        self.client_cache.lock().ok()?.clone()
+    }
+
+    fn cache_client(&self, client: DaemonClient) -> Result<Arc<DaemonClient>, String> {
+        let client = Arc::new(client);
+        let mut cache = self
+            .client_cache
+            .lock()
+            .map_err(|_| "daemon client cache is unavailable".to_owned())?;
+        *cache = Some(Arc::clone(&client));
+        Ok(client)
+    }
+
+    fn invalidate_client(&self) {
+        if let Ok(mut cache) = self.client_cache.lock() {
+            *cache = None;
+        }
+    }
+}
+
+fn connect_verified(runtime_dir: &Path) -> Result<DaemonClient, String> {
+    let client = DaemonClient::connect(runtime_dir)
+        .map_err(|_| "coyoted runtime capability is unavailable".to_owned())?;
+    client
+        .request_detailed(&DaemonRequest::Status)
+        .map_err(|_| "coyoted did not answer an authenticated status request".to_owned())?;
+    Ok(client)
 }
 
 fn locate_daemon() -> Result<PathBuf, String> {
@@ -106,15 +140,178 @@ fn locate_daemon() -> Result<PathBuf, String> {
         .ok_or_else(|| "coyoted was not found next to the desktop executable".into())
 }
 
+#[tauri::command]
+fn choose_file() -> Result<Option<PathBuf>, String> {
+    native_dialog(false, None)
+}
+
+#[tauri::command]
+fn choose_save_file(default_name: Option<String>) -> Result<Option<PathBuf>, String> {
+    if let Some(name) = default_name.as_deref()
+        && (name.is_empty()
+            || name.chars().count() > 255
+            || name.chars().any(char::is_control)
+            || name.contains('/')
+            || name.contains('\\'))
+    {
+        return Err("invalid default filename".into());
+    }
+    native_dialog(true, default_name)
+}
+
+fn native_dialog(save: bool, default_name: Option<String>) -> Result<Option<PathBuf>, String> {
+    native_dialog_for_platform(save, default_name)
+}
+
+#[cfg(target_os = "macos")]
+fn native_dialog_for_platform(
+    save: bool,
+    default_name: Option<String>,
+) -> Result<Option<PathBuf>, String> {
+    let script = if save {
+        "POSIX path of (choose file name with prompt \"Choose a new Coyote destination\" default name $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_DIALOG_NAME').js)"
+    } else {
+        "POSIX path of (choose file with prompt \"Choose a Coyote file\")"
+    };
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .env(
+            "COYOTE_DIALOG_NAME",
+            default_name.unwrap_or_else(|| "coyote-output".into()),
+        )
+        .output()
+        .map_err(command_error)?;
+    dialog_output(output)
+}
+
+#[cfg(target_os = "windows")]
+fn native_dialog_for_platform(
+    save: bool,
+    default_name: Option<String>,
+) -> Result<Option<PathBuf>, String> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms;
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new();
+$dialog = if ($env:COYOTE_DIALOG_SAVE -eq '1') {
+    New-Object System.Windows.Forms.SaveFileDialog;
+} else {
+    New-Object System.Windows.Forms.OpenFileDialog;
+};
+if ($env:COYOTE_DIALOG_SAVE -eq '1') {
+    $dialog.FileName = $env:COYOTE_DIALOG_NAME;
+    $dialog.OverwritePrompt = $false;
+} else {
+    $dialog.CheckFileExists = $true;
+};
+$dialog.CheckPathExists = $true;
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dialog.FileName);
+};
+$dialog.Dispose();
+"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .env("COYOTE_DIALOG_SAVE", if save { "1" } else { "0" })
+        .env(
+            "COYOTE_DIALOG_NAME",
+            default_name.unwrap_or_else(|| "coyote-output".into()),
+        )
+        .output()
+        .map_err(command_error)?;
+    dialog_output(output)
+}
+
+#[cfg(target_os = "linux")]
+fn native_dialog_for_platform(
+    save: bool,
+    default_name: Option<String>,
+) -> Result<Option<PathBuf>, String> {
+    let default_name = default_name.unwrap_or_else(|| "coyote-output".into());
+    let mut zenity = Command::new("zenity");
+    zenity.arg("--file-selection");
+    if save {
+        zenity
+            .arg("--save")
+            .arg(format!("--filename={default_name}"));
+    }
+    match zenity.output() {
+        Ok(output) => dialog_output(output),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut kdialog = Command::new("kdialog");
+            kdialog.arg(if save {
+                "--getsavefilename"
+            } else {
+                "--getopenfilename"
+            });
+            if save {
+                kdialog.arg(&default_name);
+            }
+            kdialog
+                .output()
+                .map_err(command_error)
+                .and_then(dialog_output)
+        }
+        Err(error) => Err(command_error(error)),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn native_dialog_for_platform(
+    _save: bool,
+    _default_name: Option<String>,
+) -> Result<Option<PathBuf>, String> {
+    Err("native file dialogs are unsupported on this platform".into())
+}
+
+fn dialog_output(output: std::process::Output) -> Result<Option<PathBuf>, String> {
+    if !output.status.success() {
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        return Err("native file dialog failed".into());
+    }
+    let selected = String::from_utf8(output.stdout).map_err(command_error)?;
+    let selected = selected.trim();
+    if selected.is_empty() {
+        Ok(None)
+    } else {
+        path(PathBuf::from(selected)).map(Some)
+    }
+}
+
+#[tauri::command]
+fn load_public_key(path: PathBuf) -> Result<RecipientKeyBundle, String> {
+    let path = self::path(path)?;
+    let metadata = std::fs::metadata(&path).map_err(command_error)?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 4 * 1024 * 1024 {
+        return Err(
+            "public-key input must be a non-empty regular file no larger than 4 MiB".into(),
+        );
+    }
+    let bytes = std::fs::read(path).map_err(command_error)?;
+    let bundle: RecipientKeyBundle = serde_json::from_slice(&bytes)
+        .map_err(|_| "invalid recipient public-key JSON".to_owned())?;
+    bundle.to_public_key().map_err(command_error)?;
+    Ok(bundle)
+}
+
 fn command_error(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
 fn send(state: &DesktopState, request: DaemonRequest) -> Result<DaemonResponse, String> {
-    state
-        .client()?
-        .request_detailed(&request)
-        .map_err(command_error)
+    let first = state.client()?.request_detailed(&request);
+    match first {
+        Err(DaemonClientError::Vault(error)) => {
+            state.invalidate_client();
+            state
+                .client()?
+                .request_detailed(&request)
+                .map_err(command_error)
+                .map_err(|retry| format!("{error}; reconnect attempt: {retry}"))
+        }
+        result => result.map_err(command_error),
+    }
 }
 
 fn required_text(value: String, field: &str, maximum: usize) -> Result<String, String> {
@@ -647,6 +844,9 @@ pub fn run() -> Result<(), tauri::Error> {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             ensure_daemon,
+            choose_file,
+            choose_save_file,
+            load_public_key,
             daemon_status,
             init_vault,
             unlock_vault,
@@ -685,7 +885,9 @@ mod tests {
     use tempfile::TempDir;
     use vault_daemon::{DaemonServer, ServerConfig, biometrics::SimulatedBiometricProvider};
 
-    use super::{DesktopState, list_items_impl, optional_text, path, required_text, secret};
+    use super::{
+        DesktopState, connect_verified, list_items_impl, optional_text, path, required_text, secret,
+    };
 
     #[test]
     fn input_sanitization_rejects_controls_and_oversized_fields() {
@@ -699,6 +901,37 @@ mod tests {
         let resolved = path(std::path::PathBuf::from("relative.vault")).unwrap();
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with("relative.vault"));
+    }
+
+    #[test]
+    fn stale_auth_capability_is_not_treated_as_a_live_daemon() {
+        let directory = TempDir::new().unwrap();
+        let runtime = directory.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        #[cfg(unix)]
+        let endpoint = {
+            let socket = vault_daemon::ipc::socket_path(&runtime);
+            std::fs::write(&socket, b"stale socket placeholder").unwrap();
+            socket.display().to_string()
+        };
+        #[cfg(windows)]
+        let endpoint = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        let auth = vault_daemon::protocol::AuthBootstrapFile {
+            version: 1,
+            pid: std::process::id(),
+            endpoint,
+            ipc_key_base64: "A".repeat(43),
+        };
+        std::fs::write(
+            vault_daemon::ipc::auth_file_path(&runtime),
+            serde_json::to_vec(&auth).unwrap(),
+        )
+        .unwrap();
+        assert!(vault_daemon::DaemonClient::connect(&runtime).is_ok());
+        assert!(connect_verified(&runtime).is_err());
     }
 
     #[test]
@@ -719,6 +952,7 @@ mod tests {
             vault_path: directory.path().join("test.vault"),
             start_daemon: false,
             spawn_lock: std::sync::Mutex::new(()),
+            client_cache: std::sync::Mutex::new(None),
         };
         let error = list_items_impl(&state, None).err().unwrap();
         assert_eq!(error, "authentication failed or vault data tampered");

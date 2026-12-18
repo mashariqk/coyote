@@ -22,5 +22,10 @@ fn main() {
         valid_signature && valid_header,
         "icons/icon.png must be 32x32, 8-bit RGBA"
     );
+    let ico = std::fs::read("icons/icon.ico").expect("icons/icon.ico must be present");
+    assert!(
+        ico.get(..4) == Some(b"\0\0\x01\0"),
+        "icons/icon.ico must be a valid icon"
+    );
     tauri_build::build()
 }

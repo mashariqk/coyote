@@ -10,6 +10,7 @@ let copyTimer = null;
 let copyGeneration = 0;
 let noticeTimer = null;
 let polling = false;
+let lastDaemonError = null;
 
 function notify(message, isError = false) {
   const element = byId("notice");
@@ -65,6 +66,8 @@ async function refreshStatus() {
   polling = true;
   try {
     const response = await invoke("daemon_status");
+    lastDaemonError = null;
+    byId("daemon-error").hidden = true;
     const status = response.status;
     if (status.vault_path && document.activeElement !== byId("unlock-vault-path")) {
       byId("unlock-vault-path").value = status.vault_path;
@@ -78,6 +81,8 @@ async function refreshStatus() {
       byId("navigation").hidden = true;
       byId("lock-button").hidden = true;
       showView("auth");
+      byId("auth-tabs").hidden = false;
+      selectAuthMode(byId("show-init").classList.contains("active") ? "init" : "unlock");
       byId("biometric-unlock").textContent = nextState === "soft_locked" ? "Resume with Biometrics" : "Unlock with Biometrics";
     } else {
       byId("navigation").hidden = false;
@@ -90,8 +95,20 @@ async function refreshStatus() {
     }
     sessionState = nextState;
   } catch (error) {
+    if (sessionState === "unlocked" || currentItem) scrubAllSecrets();
+    sessionState = null;
     byId("state-label").textContent = "daemon unavailable";
-    notify(String(error), true);
+    byId("state-dot").style.background = "#f0879b";
+    byId("navigation").hidden = true;
+    byId("lock-button").hidden = true;
+    showView("auth");
+    byId("auth-tabs").hidden = true;
+    byId("unlock-panel").hidden = true;
+    byId("init-panel").hidden = true;
+    byId("daemon-error").hidden = false;
+    byId("daemon-error-detail").textContent = String(error);
+    if (lastDaemonError !== String(error)) notify(String(error), true);
+    lastDaemonError = String(error);
   } finally {
     polling = false;
   }
@@ -167,7 +184,7 @@ async function refreshFiles() {
     buttons.className = "row";
     buttons.append(
       makeButton("Save", async () => {
-        const destPath = window.prompt("New destination path");
+        const destPath = await invoke("choose_save_file", { defaultName: file.filename });
         if (!destPath) return;
         try { await invoke("save_file", { fileId: file.id, destPath }); notify("Verified file saved."); } catch (error) { notify(String(error), true); }
       }),
@@ -235,6 +252,47 @@ async function refreshSlots() {
 async function refreshAll() {
   await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshSlots()]);
 }
+
+function selectAuthMode(mode) {
+  const unlock = mode === "unlock";
+  byId("unlock-panel").hidden = !unlock;
+  byId("init-panel").hidden = unlock;
+  byId("show-unlock").classList.toggle("active", unlock);
+  byId("show-init").classList.toggle("active", !unlock);
+  byId("show-unlock").setAttribute("aria-selected", String(unlock));
+  byId("show-init").setAttribute("aria-selected", String(!unlock));
+  byId("view-title").textContent = unlock ? "Unlock your vault" : "Create your vault";
+}
+byId("show-unlock").addEventListener("click", () => selectAuthMode("unlock"));
+byId("show-init").addEventListener("click", () => selectAuthMode("init"));
+byId("retry-daemon").addEventListener("click", refreshStatus);
+
+document.querySelectorAll("[data-picker]").forEach((button) => {
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      const save = button.dataset.picker === "save";
+      const selected = await invoke(save ? "choose_save_file" : "choose_file", save ? { defaultName: button.dataset.defaultName || null } : {});
+      if (selected) {
+        const input = byId(button.dataset.target);
+        input.value = selected;
+        input.title = selected;
+      }
+    } catch (error) { notify(String(error), true); } finally { button.disabled = false; }
+  });
+});
+
+document.querySelectorAll("[data-public-key-picker]").forEach((button) => {
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      const selected = await invoke("choose_file", {});
+      if (!selected) return;
+      const bundle = await invoke("load_public_key", { path: selected });
+      byId("invite-recipient").value = JSON.stringify(bundle);
+    } catch (error) { notify(String(error), true); } finally { button.disabled = false; }
+  });
+});
 
 byId("unlock-form").addEventListener("submit", async (event) => {
   event.preventDefault();

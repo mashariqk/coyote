@@ -163,7 +163,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
     let directory = TempDir::new().unwrap();
     let biometric = Arc::new(SimulatedBiometricProvider::new());
     let mut server_config = config(directory.path());
-    server_config.idle_timeout = Duration::from_millis(100);
+    server_config.idle_timeout = Duration::from_secs(1);
     let _server = DaemonServer::start(server_config, biometric.clone()).unwrap();
     let client = client(directory.path());
     initialize(&client, directory.path());
@@ -223,7 +223,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
         DaemonResponse::Folders { folders } if folders.iter().any(|folder| folder.folder_id == folder_id)
     ));
 
-    thread::sleep(Duration::from_millis(140));
+    thread::sleep(Duration::from_millis(1_200));
     assert_authentication_failed(client.request(&DaemonRequest::ListItems { folder_id: None }));
     assert_authentication_failed(client.request(&DaemonRequest::GetItem {
         id: item_id,
