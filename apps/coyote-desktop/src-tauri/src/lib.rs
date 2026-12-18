@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use tauri::State;
+use tauri::{Manager, State};
 use uuid::Uuid;
 use vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse,
@@ -169,9 +169,9 @@ fn native_dialog_for_platform(
     default_name: Option<String>,
 ) -> Result<Option<PathBuf>, String> {
     let script = if save {
-        "POSIX path of (choose file name with prompt \"Choose a new Coyote destination\" default name $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_DIALOG_NAME').js)"
+        "const app = Application.currentApplication(); app.includeStandardAdditions = true; const selected = app.chooseFileName({ withPrompt: 'Choose a new Coyote destination', defaultName: $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_DIALOG_NAME').js }); console.log(selected.toString());"
     } else {
-        "POSIX path of (choose file with prompt \"Choose a Coyote file\")"
+        "const app = Application.currentApplication(); app.includeStandardAdditions = true; const selected = app.chooseFile({ withPrompt: 'Choose a Coyote file' }); console.log(selected.toString());"
     };
     let output = Command::new("/usr/bin/osascript")
         .args(["-l", "JavaScript", "-e", script])
@@ -270,7 +270,12 @@ fn dialog_output(output: std::process::Output) -> Result<Option<PathBuf>, String
         }
         return Err("native file dialog failed".into());
     }
-    let selected = String::from_utf8(output.stdout).map_err(command_error)?;
+    let bytes = if cfg!(target_os = "macos") {
+        output.stderr
+    } else {
+        output.stdout
+    };
+    let selected = String::from_utf8(bytes).map_err(command_error)?;
     let selected = selected.trim();
     if selected.is_empty() {
         Ok(None)
@@ -438,6 +443,16 @@ fn unlock_vault(
         .map(path)
         .transpose()?
         .unwrap_or_else(|| state.vault_path.clone());
+    let keyfile_paths = if keyfile_paths.is_empty() {
+        let default_keyfile = state.state_dir.join("coyote.key");
+        if default_keyfile.is_file() {
+            vec![default_keyfile]
+        } else {
+            Vec::new()
+        }
+    } else {
+        keyfile_paths
+    };
     let credentials = credentials(
         master_password,
         keyfile_paths,
@@ -840,7 +855,23 @@ fn revoke_slot(
 pub fn run() -> Result<(), tauri::Error> {
     let state = DesktopState::new()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::NotFound, error))?;
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Regular);
+            let window = app.get_webview_window("main").ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "main window was not created")
+            })?;
+            let app_handle = app.app_handle().clone();
+            window.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                    app_handle.exit(0);
+                }
+            });
+            window.show()?;
+            window.set_focus()?;
+            Ok(())
+        })
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             ensure_daemon,
@@ -875,7 +906,17 @@ pub fn run() -> Result<(), tauri::Error> {
             enroll_biometric,
             revoke_slot
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())?;
+    app.run(|_app, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event
+            && let Some(window) = _app.get_webview_window("main")
+        {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -886,7 +927,8 @@ mod tests {
     use vault_daemon::{DaemonServer, ServerConfig, biometrics::SimulatedBiometricProvider};
 
     use super::{
-        DesktopState, connect_verified, list_items_impl, optional_text, path, required_text, secret,
+        DesktopState, connect_verified, dialog_output, list_items_impl, optional_text, path,
+        required_text, secret,
     };
 
     #[test]
@@ -901,6 +943,35 @@ mod tests {
         let resolved = path(std::path::PathBuf::from("relative.vault")).unwrap();
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with("relative.vault"));
+    }
+
+    #[test]
+    fn native_dialog_uses_the_correct_platform_output_stream() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        let stdout: &[u8] = if cfg!(windows) {
+            br"C:\stdout"
+        } else {
+            b"/tmp/stdout"
+        };
+        let stderr: &[u8] = if cfg!(windows) {
+            br"C:\stderr"
+        } else {
+            b"/tmp/stderr"
+        };
+        let output = std::process::Output {
+            status: ExitStatusExt::from_raw(0),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        let selected = dialog_output(output).unwrap().unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(selected.ends_with("stderr"));
+        } else {
+            assert!(selected.ends_with("stdout"));
+        }
     }
 
     #[test]

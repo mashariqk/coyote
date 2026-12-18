@@ -296,6 +296,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             "innerHTML",
             "outerHTML",
             "document.write",
+            "window.confirm",
             "eval(",
             "http://",
             "https://",
@@ -303,6 +304,12 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             assert!(!source.contains(forbidden), "{forbidden} found in {path:?}");
         }
     }
+    let frontend = fs::read_to_string(root.join("apps/coyote-desktop/ui/app.js")).unwrap();
+    assert!(!frontend.contains("status.status.state"));
+    assert!(frontend.contains("return status.state;"));
+    let bridge = fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
+    assert!(bridge.contains("tauri::WindowEvent::CloseRequested"));
+    assert!(bridge.contains("tauri::RunEvent::Reopen"));
     assert!(
         root.join("apps/coyote-desktop/src-tauri/Cargo.lock")
             .is_file()

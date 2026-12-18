@@ -11,6 +11,8 @@ let copyGeneration = 0;
 let noticeTimer = null;
 let polling = false;
 let lastDaemonError = null;
+let confirmationButton = null;
+let confirmationTimer = null;
 
 function notify(message, isError = false) {
   const element = byId("notice");
@@ -50,6 +52,7 @@ function scrubAllSecrets() {
 
 function showView(name) {
   if (!views.includes(name)) return;
+  resetConfirmation();
   if (name !== currentView) scrubDetail();
   currentView = name;
   for (const view of views) byId(`${view}-view`).hidden = view !== name;
@@ -58,7 +61,7 @@ function showView(name) {
 }
 
 function stateName(status) {
-  return status.status.state;
+  return status.state;
 }
 
 async function refreshStatus() {
@@ -89,6 +92,7 @@ async function refreshStatus() {
       byId("lock-button").hidden = false;
       if (sessionState !== "unlocked") {
         for (const id of ["unlock-password", "unlock-fido-pin"]) byId(id).value = "";
+        selectAuthMode("unlock");
         showView("vault");
         await refreshAll();
       }
@@ -127,6 +131,26 @@ function makeButton(label, handler, className = "secondary") {
   button.textContent = label;
   button.addEventListener("click", handler);
   return button;
+}
+
+function resetConfirmation() {
+  if (confirmationButton && confirmationButton.dataset.originalLabel) confirmationButton.textContent = confirmationButton.dataset.originalLabel;
+  confirmationButton = null;
+  if (confirmationTimer) clearTimeout(confirmationTimer);
+  confirmationTimer = null;
+}
+
+function confirmAction(button, action) {
+  if (confirmationButton !== button) {
+    resetConfirmation();
+    confirmationButton = button;
+    button.dataset.originalLabel = button.textContent;
+    button.textContent = `Confirm ${button.dataset.originalLabel.toLocaleLowerCase()}`;
+    confirmationTimer = setTimeout(resetConfirmation, 5000);
+    return;
+  }
+  resetConfirmation();
+  action();
 }
 
 async function refreshItems() {
@@ -196,9 +220,10 @@ async function refreshFiles() {
           await refreshFiles();
         } catch (error) { notify(String(error), true); }
       }),
-      makeButton("Delete", async () => {
-        if (!window.confirm(`Delete ${file.filename}?`)) return;
-        try { await invoke("delete_file", { fileId: file.id }); await refreshFiles(); } catch (error) { notify(String(error), true); }
+      makeButton("Delete", (event) => {
+        confirmAction(event.currentTarget, async () => {
+          try { await invoke("delete_file", { fileId: file.id }); await refreshFiles(); } catch (error) { notify(String(error), true); }
+        });
       }, "danger")
     );
     actions.append(buttons);
@@ -234,16 +259,17 @@ async function refreshSlots() {
     title.textContent = slot.label;
     const detail = document.createElement("small");
     detail.textContent = `${slot.slot_id} • keyfile: ${slot.requires_keyfile} • YubiKey: ${slot.has_yubikey}${slot.active ? " • active" : ""}`;
-    card.append(title, detail, makeButton("Revoke slot", async () => {
-      if (!window.confirm(`Revoke ${slot.label}?`)) return;
-      const currentPassword = byId("bio-current-password").value;
-      if (!currentPassword) { notify("Enter the current master password in the enrollment panel first.", true); return; }
-      try {
-        await invoke("revoke_slot", { slotId: slot.slot_id, allowActive: slot.active, biometric: slot.label.startsWith("biometric:"), currentPassword, keyfilePaths: byId("bio-keyfile").value ? [byId("bio-keyfile").value] : [], useYubikey: false, yubikeySerial: null, fido2Pin: null });
-        byId("bio-current-password").value = "";
-        await refreshSlots();
-        notify("Slot revoked.");
-      } catch (error) { notify(String(error), true); }
+    card.append(title, detail, makeButton("Revoke slot", (event) => {
+      confirmAction(event.currentTarget, async () => {
+        const currentPassword = byId("bio-current-password").value;
+        if (!currentPassword) { notify("Enter the current master password in the enrollment panel first.", true); return; }
+        try {
+          await invoke("revoke_slot", { slotId: slot.slot_id, allowActive: slot.active, biometric: slot.label.startsWith("biometric:"), currentPassword, keyfilePaths: byId("bio-keyfile").value ? [byId("bio-keyfile").value] : [], useYubikey: false, yubikeySerial: null, fido2Pin: null });
+          byId("bio-current-password").value = "";
+          await refreshSlots();
+          notify("Slot revoked.");
+        } catch (error) { notify(String(error), true); }
+      });
     }, "danger"));
     list.append(card);
   }
@@ -314,6 +340,8 @@ byId("init-form").addEventListener("submit", async (event) => {
   if (byId("init-password").value !== byId("init-confirm").value) { notify("Master passwords do not match.", true); return; }
   try {
     await invoke("init_vault", { masterPassword: byId("init-password").value, label: byId("init-label").value, vaultPath: optional(byId("init-vault-path").value), keyfilePath: optional(byId("init-keyfile").value), generateKeyfile: true });
+    byId("unlock-vault-path").value = byId("init-vault-path").value;
+    byId("unlock-keyfile").value = byId("init-keyfile").value;
     byId("init-confirm").value = "";
     notify("Vault initialized. Keep the generated keyfile safe.");
     await refreshStatus();
@@ -370,9 +398,11 @@ byId("item-form").addEventListener("submit", async (event) => {
     notify("Credential saved with a fresh encryption subkey.");
   } catch (error) { notify(String(error), true); }
 });
-byId("delete-item").addEventListener("click", async () => {
-  if (!currentItem || !window.confirm("Delete this credential and its attachments?")) return;
-  try { await invoke("delete_item", { id: currentItem.id }); scrubDetail(); await refreshItems(); } catch (error) { notify(String(error), true); }
+byId("delete-item").addEventListener("click", (event) => {
+  if (!currentItem) return;
+  confirmAction(event.currentTarget, async () => {
+    try { await invoke("delete_item", { id: currentItem.id }); scrubDetail(); await refreshItems(); } catch (error) { notify(String(error), true); }
+  });
 });
 
 byId("file-form").addEventListener("submit", async (event) => {

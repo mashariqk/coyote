@@ -16,6 +16,9 @@
         "height": 800,
         "minWidth": 900,
         "minHeight": 640,
+        "visible": true,
+        "center": true,
+        "focus": true,
         "contentProtected": true
       }
     ],
