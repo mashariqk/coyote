@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Coyote is pre-1.0 software. Security fixes are provided for the initial `0.1.x` series and the current `main` branch.
+Coyote is pre-1.0 software. Security fixes are provided for the `0.2.x` series and the current `main` branch.
 
 ## Private Vulnerability Disclosure
 
@@ -38,7 +38,7 @@ Download `SHA256SUMS.txt` and the selected archive from the same GitHub Release,
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify coyote-v0.1.0-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
+gh attestation verify coyote-v0.2.0-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
 ```
 
 On macOS, also verify the archive before clearing any Gatekeeper quarantine attribute. Never run a binary whose checksum or provenance verification fails.

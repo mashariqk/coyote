@@ -362,7 +362,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
                 .and_then(|line| line.strip_suffix('"'))
         })
         .unwrap();
-    assert_eq!(workspace_version, "0.1.0");
+    assert_eq!(workspace_version, "0.2.0");
     let daemon_manifest = fs::read_to_string(root.join("crates/vault-daemon/Cargo.toml")).unwrap();
     assert!(daemon_manifest.contains(&format!(
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
@@ -374,6 +374,12 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(cli_manifest.contains(&format!(
         "coyote-vault-daemon = {{ path = \"../vault-daemon\", version = \"{workspace_version}\" }}"
     )));
+    let desktop_manifest =
+        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
+    assert!(desktop_manifest.contains(&format!("version = \"{workspace_version}\"")));
+    let desktop_config =
+        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/tauri.conf.json")).unwrap();
+    assert!(desktop_config.contains(&format!("\"version\": \"{workspace_version}\"")));
     for workflow in ["ci.yml", "release.yml"] {
         let path = root.join(".github/workflows").join(workflow);
         assert!(path.exists());
