@@ -744,3 +744,129 @@ fn test_active_slot_revocation_scrubs_soft_capsule_even_when_os_cleanup_fails() 
         }
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn test_symlink_to_backup_keyfile_is_blocked_on_file_add_and_replace() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let backup = directory.path().join("backup.key");
+    fs::write(&backup, b"backup keyfile must not be ingested").unwrap();
+    let innocent = directory.path().join("innocent.bin");
+    std::os::unix::fs::symlink(&backup, &innocent).unwrap();
+
+    assert_authentication_failed_or_invalid(client.request(&DaemonRequest::AddFileFromPath {
+        input_path: innocent.clone(),
+        filename: "innocent.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        notes: None,
+        folder_id: None,
+        parent_id: None,
+    }));
+    assert_authentication_failed_or_invalid(client.request(&DaemonRequest::ReplaceFileFromPath {
+        file_id: Uuid::new_v4(),
+        input_path: innocent,
+        filename: None,
+        mime_type: None,
+    }));
+}
+
+#[test]
+fn test_attached_file_inherits_shared_folder_from_parent_item_over_ipc() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let folder_id = match client
+        .request(&DaemonRequest::CreateSharedFolder {
+            name: "Engineering".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+    let login_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Shared login".into(),
+            username: "alice".into(),
+            password: SensitiveString::new("entry secret"),
+            url: None,
+            notes: None,
+            folder_id: Some(folder_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let input = directory.path().join("attachment.bin");
+    fs::write(&input, b"shared attachment").unwrap();
+    let file_id = match client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: input,
+            filename: "attachment.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(login_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+    assert!(matches!(
+        client.request(&DaemonRequest::ListFiles {
+            folder_id: None,
+            attached_to: Some(login_id),
+        }).unwrap(),
+        DaemonResponse::Files { ref files } if files.len() == 1
+            && files[0].id == file_id
+            && files[0].folder_id == Some(folder_id)
+    ));
+}
+
+#[test]
+fn test_shutdown_blocks_subsequent_session_operations_immediately() {
+    let directory = TempDir::new().unwrap();
+    let mut server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let mut channel = client.open_channel().unwrap();
+    channel.send_request(0, &DaemonRequest::Shutdown).unwrap();
+    assert!(matches!(
+        channel.read_response(0).unwrap(),
+        DaemonResponse::Shutdown
+    ));
+    assert!(server.is_shutdown());
+    let subsequent = channel
+        .send_request(1, &DaemonRequest::Status)
+        .and_then(|()| channel.read_response(1));
+    assert!(subsequent.is_err());
+    server.stop();
+
+    let _restarted = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::client(directory.path()).request(&DaemonRequest::Status).unwrap(),
+        DaemonResponse::Status { ref status } if status.state == SessionState::ColdLocked
+    ));
+}

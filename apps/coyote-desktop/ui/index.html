@@ -57,7 +57,7 @@
         <div class="split">
           <div class="panel table-panel"><table><thead><tr><th>Title</th><th>Username</th><th>Revision</th></tr></thead><tbody id="item-list"></tbody></table></div>
           <form id="item-form" class="panel detail" hidden>
-            <input type="hidden" id="item-id">
+            <div id="item-id-row" hidden><label>Credential UUID<div class="password-row"><input id="item-id" readonly><button type="button" id="copy-item-id" class="icon">Copy UUID</button></div></label></div>
             <label>Title<input id="item-title" maxlength="4096" required></label>
             <label>Username<input id="item-username" maxlength="4096" required></label>
             <label>Password<div class="password-row"><input data-secret type="password" id="item-password" autocomplete="off"><button type="button" id="reveal-password" class="icon">Reveal</button><button type="button" id="copy-password" class="icon">Copy</button></div></label>
@@ -100,6 +100,7 @@
           </form>
         </div>
         <div class="auth-grid">
+          <form id="pubkey-export-form" class="panel"><h2>Export public key</h2><label>Public-key output<div class="path-row"><input id="pubkey-output" required readonly><button type="button" class="browse-button" data-picker="save" data-target="pubkey-output" data-default-name="coyote.pub.json">Choose location</button><button type="button" class="secondary" data-clear="pubkey-output">Clear</button></div></label><button type="submit" class="secondary">Export public key</button></form>
           <form id="sync-export-form" class="panel"><h2>Personal sync export</h2><label>New encrypted bundle<div class="path-row"><input id="sync-output" required readonly><button type="button" class="browse-button" data-picker="save" data-target="sync-output" data-default-name="coyote.sync.json">Choose location</button><button type="button" class="secondary" data-clear="sync-output">Clear</button></div></label><button type="submit" class="secondary">Export sync bundle</button></form>
           <form id="sync-merge-form" class="panel"><h2>Personal sync merge</h2><label>Encrypted bundle<div class="path-row"><input id="sync-input" required readonly><button type="button" class="browse-button" data-picker="open" data-target="sync-input">Browse</button><button type="button" class="secondary" data-clear="sync-input">Clear</button></div></label><button type="submit" class="secondary">Merge sync bundle</button></form>
         </div>

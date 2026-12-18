@@ -16,7 +16,7 @@ fn binary() -> &'static str {
 fn notice_outputs_clean_plain_text_attribution() {
     let output = Command::new(binary()).arg("notice").output().unwrap();
     assert!(output.status.success());
-    let expected = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../NOTICE")).unwrap();
+    let expected = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("NOTICE")).unwrap();
     assert_eq!(output.stdout, expected);
     assert!(!output.stdout.windows(2).any(|window| window == b"]("));
 }

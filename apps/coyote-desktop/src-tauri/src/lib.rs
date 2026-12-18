@@ -238,22 +238,35 @@ fn secret_is_empty(secret: &SensitiveString) -> bool {
     secret.as_str().is_empty()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_clipboard_candidates(
+    wayland_display: Option<&std::ffi::OsStr>,
+    clearing: bool,
+) -> Vec<(&'static str, &'static [&'static str])> {
+    let mut candidates = Vec::with_capacity(3);
+    if wayland_display.is_some_and(|value| !value.is_empty()) {
+        let arguments: &'static [&'static str] = if clearing { &["--clear"] } else { &[] };
+        candidates.push(("wl-copy", arguments));
+    }
+    candidates.push(("xclip", &["-selection", "clipboard"]));
+    candidates.push(("xsel", &["--clipboard", "--input"]));
+    candidates
+}
+
 #[cfg(target_os = "linux")]
 fn native_clipboard_write(secret: Option<SensitiveString>) -> Result<(), String> {
     let input = secret.unwrap_or_default();
-    let builders: [(&str, &[&str]); 3] = [
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
+    let candidates = linux_clipboard_candidates(
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        input.as_str().is_empty(),
+    );
     let mut last_error = None;
-    for (program, arguments) in builders {
+    for (program, arguments) in candidates {
         let mut command = Command::new(program);
         command.args(arguments);
         match pipe_clipboard_command(command, input.as_str().as_bytes()) {
             Ok(()) => return Ok(()),
-            Err(error) if error.contains("No such file") => last_error = Some(error),
-            Err(error) => return Err(error),
+            Err(error) => last_error = Some(error),
         }
     }
     Err(last_error.unwrap_or_else(|| "no native clipboard provider is available".into()))
@@ -269,8 +282,8 @@ fn copy_secret(state: State<'_, DesktopState>, secret: SensitiveString) -> Resul
     if secret.as_str().len() > MAX_SECRET_BYTES {
         return Err("secret exceeds the size boundary".into());
     }
-    let generation = state.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
     native_clipboard_write(Some(secret))?;
+    let generation = state.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
     state.clipboard_active.store(true, Ordering::SeqCst);
     let generations = Arc::clone(&state.clipboard_generation);
     let active = Arc::clone(&state.clipboard_active);
@@ -469,6 +482,54 @@ fn load_public_key(path: PathBuf) -> Result<RecipientKeyBundle, String> {
         .map_err(|_| "invalid recipient public-key JSON".to_owned())?;
     bundle.to_public_key().map_err(command_error)?;
     Ok(bundle)
+}
+
+#[tauri::command]
+fn save_public_key(state: State<'_, DesktopState>, out_path: PathBuf) -> Result<PathBuf, String> {
+    let out_path = path(out_path)?;
+    if out_path.symlink_metadata().is_ok() {
+        return Err("refusing to overwrite an existing public-key output".into());
+    }
+    if out_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            [
+                "vault",
+                "vault-wal",
+                "vault-shm",
+                "vault-journal",
+                "key",
+                "bio",
+                "dpapi",
+                "kdbx",
+                "auth",
+                "sock",
+            ]
+            .iter()
+            .any(|protected| extension.eq_ignore_ascii_case(protected))
+        })
+    {
+        return Err("public-key output uses a protected file extension".into());
+    }
+    let response = send(&state, DaemonRequest::ExportPubkey)?;
+    let public_key = match &response {
+        DaemonResponse::PublicKey { public_key } => public_key,
+        _ => return Err("unexpected daemon response to public-key export".into()),
+    };
+    let mut json = serde_json::to_string_pretty(public_key).map_err(command_error)?;
+    json.push('\n');
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&out_path).map_err(command_error)?;
+    file.write_all(json.as_bytes()).map_err(command_error)?;
+    file.sync_all().map_err(command_error)?;
+    Ok(out_path)
 }
 
 fn command_error(error: impl std::fmt::Display) -> String {
@@ -1060,6 +1121,7 @@ pub fn run() -> Result<(), tauri::Error> {
             choose_file,
             choose_save_file,
             load_public_key,
+            save_public_key,
             copy_secret,
             clear_clipboard,
             daemon_status,
@@ -1119,8 +1181,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        DesktopState, connect_verified, dialog_output, list_items_impl, optional_text, path,
-        required_text, secret,
+        DesktopState, connect_verified, dialog_output, linux_clipboard_candidates, list_items_impl,
+        optional_text, path, required_text, secret,
     };
     use coyote_vault_daemon::protocol::SensitiveString;
 
@@ -1136,6 +1198,20 @@ mod tests {
         let resolved = path(std::path::PathBuf::from("relative.vault")).unwrap();
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with("relative.vault"));
+    }
+
+    #[test]
+    fn linux_clipboard_candidates_follow_wayland_and_clearing_state() {
+        for candidates in [
+            linux_clipboard_candidates(None, false),
+            linux_clipboard_candidates(Some(std::ffi::OsStr::new("")), false),
+        ] {
+            assert!(!candidates.iter().any(|(program, _)| *program == "wl-copy"));
+            assert_eq!(candidates.len(), 2);
+        }
+        let wayland = linux_clipboard_candidates(Some(std::ffi::OsStr::new("wayland-0")), true);
+        assert_eq!(wayland.first(), Some(&("wl-copy", &["--clear"][..])));
+        assert_eq!(wayland.len(), 3);
     }
 
     #[test]

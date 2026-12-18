@@ -732,7 +732,18 @@ fn main() -> anyhow::Result<()> {
                     .map(|provider| provider as &dyn HardwareKeyProvider),
                 target_slot_id: Some(active),
             };
-            session.vault.revoke_slot(factors, slot_id)?;
+            let state_dir = cli.state_dir.clone().or_else(|| default_state_dir().ok());
+            if state_dir.as_ref().is_some_and(|dir| {
+                coyote_vault_daemon::biometrics::biometric_file(dir, slot_id).is_file()
+            }) {
+                let dir = state_dir.as_ref().ok_or_else(|| {
+                    anyhow!("biometric state directory is unavailable for slot revocation")
+                })?;
+                let biometric = SystemBiometricProvider::new(dir.clone());
+                revoke_biometric_slot(&mut session.vault, factors, dir, &biometric, slot_id)?;
+            } else {
+                session.vault.revoke_slot(factors, slot_id)?;
+            }
             println!("Revoked unlock slot {slot_id}");
             Ok(())
         }
@@ -1903,23 +1914,66 @@ fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn reject_protected_extension(path: &Path) -> anyhow::Result<()> {
+    if path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            [
+                "vault",
+                "vault-wal",
+                "vault-shm",
+                "vault-journal",
+                "key",
+                "bio",
+                "dpapi",
+                "auth",
+                "sock",
+            ]
+            .iter()
+            .any(|protected| extension.eq_ignore_ascii_case(protected))
+        })
+    {
+        bail!("input path uses a protected file extension");
+    }
+    Ok(())
+}
+
 fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
         bail!("input must be a regular file no larger than 4 MiB");
     }
+    reject_protected_extension(path)?;
+    let canonical_path = fs::canonicalize(path)
+        .with_context(|| format!("cannot resolve input file {}", path.display()))?;
+    reject_protected_extension(&canonical_path)?;
+    let state_dir = cli.state_dir.clone().or_else(|| default_state_dir().ok());
+    let runtime_dir = cli
+        .runtime_dir
+        .clone()
+        .or_else(|| default_runtime_dir().ok());
+    let biometric_dir = state_dir
+        .as_ref()
+        .map(|dir| coyote_vault_daemon::biometrics::biometric_directory(dir));
+    for directory in [biometric_dir, runtime_dir].into_iter().flatten() {
+        if directory.symlink_metadata().is_ok()
+            && fs::canonicalize(&directory)
+                .is_ok_and(|directory| canonical_path.starts_with(directory))
+        {
+            bail!("input file overlaps protected daemon material");
+        }
+    }
     let overlaps = cli.key_file.iter().any(|key| key == path)
         || path == cli.vault
         || path == Path::new(DEFAULT_KEYFILE);
-    let canonical_overlap = fs::canonicalize(path).is_ok_and(|input| {
-        fs::canonicalize(&cli.vault).is_ok_and(|vault| vault == input)
-            || fs::canonicalize(DEFAULT_KEYFILE).is_ok_and(|key| key == input)
-            || cli
-                .key_file
-                .iter()
-                .any(|key| fs::canonicalize(key).is_ok_and(|key| key == input))
-    });
+    let canonical_overlap = fs::canonicalize(&cli.vault).is_ok_and(|vault| vault == canonical_path)
+        || fs::canonicalize(DEFAULT_KEYFILE).is_ok_and(|key| key == canonical_path)
+        || cli
+            .key_file
+            .iter()
+            .any(|key| fs::canonicalize(key).is_ok_and(|key| key == canonical_path));
     if overlaps || canonical_overlap {
         bail!("input file overlaps vault or keyfile material");
     }

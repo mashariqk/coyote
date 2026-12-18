@@ -210,8 +210,10 @@ impl DaemonServer {
     pub fn stop(&mut self) {
         if let Ok(mut session) = self.inner.session.lock() {
             session.lock(true, Instant::now());
+            self.inner.shutdown.store(true, Ordering::SeqCst);
+        } else {
+            self.request_shutdown();
         }
-        self.request_shutdown();
         if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
         }
@@ -724,10 +726,8 @@ fn prepare_stale_endpoint(runtime_dir: &Path) -> Result<(), VaultError> {
     }
     #[cfg(windows)]
     if auth_file_path(runtime_dir).symlink_metadata().is_ok()
-        && let Ok(auth) = read_auth(runtime_dir)
-        && let Ok(address) = auth.endpoint.parse::<std::net::SocketAddr>()
-        && address.ip().is_loopback()
-        && TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok()
+        && let Ok(client) = DaemonClient::connect(runtime_dir)
+        && client.request_detailed(&DaemonRequest::Status).is_ok()
     {
         return Err(VaultError::Crypto("coyoted is already running"));
     }
@@ -867,7 +867,9 @@ fn process_request(
             state: lock_session(inner)?.lock(hard, now),
         }),
         DaemonRequest::Shutdown => {
-            lock_session(inner)?.lock(true, now);
+            let mut session = lock_session(inner)?;
+            session.lock(true, now);
+            inner.shutdown.store(true, Ordering::SeqCst);
             Ok(DaemonResponse::Shutdown)
         }
         DaemonRequest::InitVault {
@@ -998,12 +1000,19 @@ fn process_request(
             let input_path = validate_input(inner, input_path, now)?;
             let bytes = read_file_bounded(&input_path, MAX_FILE_BYTES as u64)?;
             let id = lock_session(inner)?.with_vault_mut(now, |vault| {
+                let effective_folder_id = if folder_id.is_none()
+                    && let Some(parent) = parent_id
+                {
+                    vault.get_item(&parent)?.folder_id
+                } else {
+                    folder_id
+                };
                 vault.add_file(NewFileInput {
                     filename: filename.clone(),
                     mime_type: mime_type.clone(),
                     notes: notes.clone(),
                     updated_at_unix: current_unix_seconds()?,
-                    folder_id,
+                    folder_id: effective_folder_id,
                     parent_id,
                     bytes: &bytes,
                 })
@@ -1041,6 +1050,23 @@ fn process_request(
             validate_filename(filename)?;
             validate_mime_type(mime_type)?;
             let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
+                let effective_folder_id = if folder_id.is_none()
+                    && let Some(parent) = parent_id
+                {
+                    let existing_parent = vault
+                        .list_files()?
+                        .into_iter()
+                        .find(|file| file.id == file_id)
+                        .map(|file| file.parent_id)
+                        .ok_or(VaultError::FileNotFound(file_id))?;
+                    if existing_parent != Some(parent) {
+                        vault.get_item(&parent)?.folder_id
+                    } else {
+                        folder_id
+                    }
+                } else {
+                    folder_id
+                };
                 vault.update_file_metadata(
                     &file_id,
                     FileMetadataPatch {
@@ -1048,7 +1074,7 @@ fn process_request(
                         mime_type: mime_type.clone(),
                         notes: notes.clone(),
                         updated_at_unix: current_unix_seconds()?,
-                        folder_id,
+                        folder_id: effective_folder_id,
                         parent_id,
                     },
                 )
@@ -1621,10 +1647,14 @@ fn derive_optional_keyfiles(paths: &[PathBuf]) -> Result<Option<LockedKey>, Vaul
 fn lock_session(
     inner: &Arc<ServerInner>,
 ) -> Result<std::sync::MutexGuard<'_, Session>, VaultError> {
-    inner
+    let guard = inner
         .session
         .lock()
-        .map_err(|_| VaultError::AuthenticationFailed)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    if inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(guard)
 }
 
 fn error_response(error: VaultError) -> DaemonResponse {
@@ -1699,6 +1729,7 @@ fn validate_input(
         ));
     }
     validate_binary_file_input(path)?;
+    validate_binary_file_input(&candidate)?;
     Ok(candidate)
 }
 
@@ -1713,8 +1744,24 @@ fn validate_new_output(
             "output overlaps protected vault material",
         ));
     }
+    let candidate = resolve_path_preserving_leaf(path)?;
     validate_new_output_path(path)?;
-    resolve_path_preserving_leaf(path)
+    reject_protected_extension(
+        &candidate,
+        &[
+            "vault",
+            "vault-wal",
+            "vault-shm",
+            "vault-journal",
+            "key",
+            "bio",
+            "dpapi",
+            "kdbx",
+            "auth",
+            "sock",
+        ],
+    )?;
+    Ok(candidate)
 }
 
 fn is_protected_path(
@@ -1729,6 +1776,7 @@ fn is_protected_path(
         resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
     let resolved_runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
     let resolved_default_key = resolve_path_preserving_leaf(&inner.state_dir.join("coyote.key"))?;
+    let resolved_vault_sibling_key = resolved_vault.parent().map(|dir| dir.join("coyote.key"));
     let vault_sidecars = ["-wal", "-shm", "-journal"]
         .iter()
         .map(|suffix| {
@@ -1740,6 +1788,9 @@ fn is_protected_path(
     if candidate == resolved_vault
         || vault_sidecars.contains(&candidate)
         || candidate == resolved_default_key
+        || resolved_vault_sibling_key
+            .as_ref()
+            .is_some_and(|path| candidate == *path)
         || candidate.starts_with(&resolved_bio)
         || candidate.starts_with(&resolved_runtime)
     {

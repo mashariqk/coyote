@@ -81,7 +81,7 @@ jobs:
             lower="${file,,}"
             case "$lower" in
               *.example) continue ;;
-              *.vault*|*.kdbx*|*.key|*.pem|*.p12|*.pfx|*.bio|coyoted.sock|*/coyoted.sock|coyoted.auth|*/coyoted.auth|vendor/*|*/vendor/*|.env|.env.*|*/.env|*/.env.*|.cargo/config|.cargo/config.toml)
+              *.vault*|*.kdbx*|*.key|*.pem|*.p12|*.pfx|*.bio|*.dpapi|coyoted.sock|*/coyoted.sock|coyoted.auth|*/coyoted.auth|vendor/*|*/vendor/*|.env|.env.*|*/.env|*/.env.*|.cargo/config|.cargo/config.toml)
                 printf 'Forbidden tracked file: %s\n' "$file" >&2
                 exit 1
                 ;;

@@ -11,6 +11,7 @@
 *.p12
 *.pfx
 *.bio
+*.dpapi
 coyoted.sock
 coyoted.auth
 /apps/coyote-desktop/src-tauri/target/

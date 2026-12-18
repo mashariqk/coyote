@@ -18,7 +18,15 @@ const COPYRIGHT: &str = "// Copyright 2026 Mashariq Khan and Coyote Contributors
 const SPDX: &str = "// SPDX-License-Identifier: Apache-2.0";
 
 fn workspace() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    crate_dir().join("../..")
+}
+
+fn crate_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+fn is_monorepo(root: &Path) -> bool {
+    root.join("crates/vault-daemon/Cargo.toml").is_file()
 }
 
 fn rust_files(directory: &Path) -> Vec<PathBuf> {
@@ -66,8 +74,7 @@ fn assert_spdx(path: &Path) {
 
 #[test]
 fn test_coyote_vault_core_forbids_unsafe_panics_indexing_and_io_pollution() {
-    let root = workspace();
-    let lib = fs::read_to_string(root.join("crates/vault-core/src/lib.rs")).unwrap();
+    let lib = fs::read_to_string(crate_dir().join("src/lib.rs")).unwrap();
     assert!(lib.contains("#![forbid(unsafe_code)]"));
     for lint in [
         "clippy::unwrap_used",
@@ -84,7 +91,7 @@ fn test_coyote_vault_core_forbids_unsafe_panics_indexing_and_io_pollution() {
         assert!(lib.contains("forbid("));
     }
 
-    for path in rust_files(&root.join("crates/vault-core/src")) {
+    for path in rust_files(&crate_dir().join("src")) {
         assert_spdx(&path);
         let source = fs::read_to_string(&path).unwrap();
         for forbidden in [
@@ -107,6 +114,13 @@ fn test_coyote_vault_core_forbids_unsafe_panics_indexing_and_io_pollution() {
 #[test]
 fn test_workspace_manifest_release_profile_and_no_patches() {
     let root = workspace();
+    assert_eq!(
+        crate_dir().ends_with("crates/vault-core"),
+        is_monorepo(&root)
+    );
+    if !is_monorepo(&root) {
+        return;
+    }
     for path in [
         root.join("Cargo.toml"),
         root.join("crates/vault-core/Cargo.toml"),
@@ -179,9 +193,8 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     let conn = Connection::open(&path).unwrap();
     let item_columns = table_columns(&conn, "vault_items");
     assert_eq!(item_columns, ["id", "record_salt", "nonce", "ciphertext"]);
-    let root = workspace();
     assert!(
-        !fs::read_to_string(root.join("crates/vault-core/Cargo.toml"))
+        !fs::read_to_string(crate_dir().join("Cargo.toml"))
             .unwrap()
             .contains("keepass")
     );
@@ -255,6 +268,13 @@ fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
 #[test]
 fn test_cli_contains_at_most_one_unix_rlimit_unsafe_block_and_spdx_headers() {
     let root = workspace();
+    assert_eq!(
+        crate_dir().ends_with("crates/vault-core"),
+        is_monorepo(&root)
+    );
+    if !is_monorepo(&root) {
+        return;
+    }
     let files = rust_files(&root.join("crates/vault-cli/src"));
     assert!(!files.is_empty());
     let mut unsafe_count = 0usize;
@@ -273,6 +293,13 @@ fn test_cli_contains_at_most_one_unix_rlimit_unsafe_block_and_spdx_headers() {
 #[test]
 fn test_daemon_desktop_and_frontend_guardrails() {
     let root = workspace();
+    assert_eq!(
+        crate_dir().ends_with("crates/vault-core"),
+        is_monorepo(&root)
+    );
+    if !is_monorepo(&root) {
+        return;
+    }
     let daemon_files = rust_files(&root.join("crates/vault-daemon/src"));
     assert!(!daemon_files.is_empty());
     for path in daemon_files {
@@ -354,6 +381,13 @@ fn test_daemon_desktop_and_frontend_guardrails() {
 #[test]
 fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let root = workspace();
+    assert_eq!(
+        crate_dir().ends_with("crates/vault-core"),
+        is_monorepo(&root)
+    );
+    if !is_monorepo(&root) {
+        return;
+    }
     let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let workspace_version = root_manifest
         .lines()
@@ -362,7 +396,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
                 .and_then(|line| line.strip_suffix('"'))
         })
         .unwrap();
-    assert_eq!(workspace_version, "0.2.0");
+    assert_eq!(workspace_version, "0.2.1");
     let daemon_manifest = fs::read_to_string(root.join("crates/vault-daemon/Cargo.toml")).unwrap();
     assert!(daemon_manifest.contains(&format!(
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
@@ -419,6 +453,9 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(release.contains("--verify-tag"));
     assert!(release.contains("cp LICENSE NOTICE README.md"));
     assert!(release.contains("uses: actions/attest@"));
+    assert!(release.contains("uses: rust-lang/crates-io-auth-action@"));
+    assert!(release.contains("environment: release"));
+    assert!(release.contains("cargo publish --workspace --locked"));
     assert!(release.contains("github-token: ${{ github.token }}"));
     assert!(release.contains("Expected 10 release archives"));
 

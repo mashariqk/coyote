@@ -61,6 +61,7 @@ function scrubDetail() {
   for (const id of ["item-id", "item-title", "item-username", "item-password", "item-url", "item-notes", "item-folder"]) byId(id).value = "";
   byId("item-password").type = "password";
   byId("reveal-password").textContent = "Reveal";
+  byId("item-id-row").hidden = true;
   byId("item-form").hidden = true;
   byId("empty-detail").hidden = false;
 }
@@ -210,6 +211,7 @@ async function selectItem(id) {
     const response = await invoke("get_item", { id, reveal: false });
     currentItem = response.item;
     byId("item-id").value = currentItem.id;
+    byId("item-id-row").hidden = false;
     byId("item-title").value = currentItem.title;
     byId("item-username").value = currentItem.username;
     byId("item-url").value = currentItem.url || "";
@@ -347,6 +349,9 @@ document.querySelectorAll("[data-picker]").forEach((button) => {
         const input = byId(button.dataset.target);
         input.value = selected;
         input.title = selected;
+        if (button.dataset.target === "file-input" && byId("file-name").value.trim() === "") {
+          byId("file-name").value = selected.split(/[\\/]/).pop() || "";
+        }
       }
     } catch (error) { notify(String(error), true); } finally { button.disabled = false; }
   });
@@ -373,10 +378,19 @@ document.querySelectorAll("[data-public-key-picker]").forEach((button) => {
   });
 });
 
+function prefillBiometricKeyfile(sourceId) {
+  const keyfile = byId(sourceId).value;
+  if (keyfile && byId("bio-keyfile").value === "") {
+    byId("bio-keyfile").value = keyfile;
+    byId("bio-keyfile").title = keyfile;
+  }
+}
+
 byId("unlock-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     await invoke("unlock_vault", { masterPassword: byId("unlock-password").value, keyfilePaths: byId("unlock-keyfile").value ? [byId("unlock-keyfile").value] : [], useYubikey: byId("unlock-yubikey").checked, yubikeySerial: serialArgument("unlock-serial"), fido2Pin: byId("unlock-fido-pin").value || null, vaultPath: optional(byId("unlock-vault-path").value) });
+    prefillBiometricKeyfile("unlock-keyfile");
     await refreshStatus();
   } catch (error) { notify(String(error), true); } finally {
     byId("unlock-password").value = "";
@@ -399,6 +413,7 @@ byId("init-form").addEventListener("submit", async (event) => {
   try {
     if (byId("init-password").value !== byId("init-confirm").value) { notify("Master passwords do not match.", true); return; }
     await invoke("init_vault", { masterPassword: byId("init-password").value, label: byId("init-label").value, vaultPath: optional(byId("init-vault-path").value), keyfilePath: optional(byId("init-keyfile").value), generateKeyfile: true });
+    prefillBiometricKeyfile("init-keyfile");
     byId("unlock-vault-path").value = byId("init-vault-path").value;
     byId("unlock-keyfile").value = byId("init-keyfile").value;
     notify("Vault initialized. Keep the generated keyfile safe.");
@@ -432,6 +447,14 @@ byId("reveal-password").addEventListener("click", async () => {
     const field = byId("item-password");
     field.type = field.type === "password" ? "text" : "password";
     byId("reveal-password").textContent = field.type === "password" ? "Reveal" : "Hide";
+  } catch (error) { notify(String(error), true); }
+});
+byId("copy-item-id").addEventListener("click", async () => {
+  try {
+    const id = byId("item-id").value;
+    if (!id) return;
+    await navigator.clipboard.writeText(id);
+    notify("Credential UUID copied.");
   } catch (error) { notify(String(error), true); }
 });
 byId("copy-password").addEventListener("click", async () => {
@@ -512,6 +535,13 @@ byId("folder-sync-out-form").addEventListener("submit", async (event) => {
 byId("folder-sync-in-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try { await invoke("sync_in_folder", { inputPath: byId("folder-sync-input").value }); await refreshAll(); } catch (error) { notify(String(error), true); }
+});
+byId("pubkey-export-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const exported = await invoke("save_public_key", { outPath: byId("pubkey-output").value });
+    notify(`Public key exported to ${exported}.`);
+  } catch (error) { notify(String(error), true); }
 });
 byId("sync-export-form").addEventListener("submit", async (event) => {
   event.preventDefault();

@@ -915,26 +915,33 @@ fn test_flexible_base64_padding_accepted_for_secret_key_and_public_key_bundle() 
 
 #[test]
 fn test_workspace_license_and_notice_files_are_synced_and_directive_free() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root_notice = fs::read(workspace.join("NOTICE")).unwrap();
-    let core_notice = fs::read(workspace.join("crates/vault-core/NOTICE")).unwrap();
-    let cli_notice = fs::read(workspace.join("crates/vault-cli/NOTICE")).unwrap();
-    let daemon_notice = fs::read(workspace.join("crates/vault-daemon/NOTICE")).unwrap();
-    assert_eq!(root_notice, core_notice);
-    assert_eq!(root_notice, cli_notice);
-    assert_eq!(root_notice, daemon_notice);
-
-    let root_license = fs::read(workspace.join("LICENSE")).unwrap();
-    let core_license = fs::read(workspace.join("crates/vault-core/LICENSE")).unwrap();
-    let cli_license = fs::read(workspace.join("crates/vault-cli/LICENSE")).unwrap();
-    let daemon_license = fs::read(workspace.join("crates/vault-daemon/LICENSE")).unwrap();
-    assert_eq!(root_license, core_license);
-    assert_eq!(root_license, cli_license);
-    assert_eq!(root_license, daemon_license);
-
-    let notice = String::from_utf8(root_notice).unwrap();
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = crate_dir.join("../..");
+    let core_notice = fs::read(crate_dir.join("NOTICE")).unwrap();
+    let core_license = fs::read(crate_dir.join("LICENSE")).unwrap();
+    assert!(!core_license.is_empty());
+    let notice = String::from_utf8(core_notice.clone()).unwrap();
     assert!(!notice.contains("Pursuant to Section 4(d)"));
     assert!(!notice.contains("]("));
+    assert!(notice.contains("(https://github.com/mashariqk/coyote)."));
+
+    let monorepo = workspace.join("crates/vault-cli/NOTICE").is_file();
+    assert_eq!(crate_dir.ends_with("crates/vault-core"), monorepo);
+    if monorepo {
+        let root_notice = fs::read(workspace.join("NOTICE")).unwrap();
+        let cli_notice = fs::read(workspace.join("crates/vault-cli/NOTICE")).unwrap();
+        let daemon_notice = fs::read(workspace.join("crates/vault-daemon/NOTICE")).unwrap();
+        assert_eq!(root_notice, core_notice);
+        assert_eq!(root_notice, cli_notice);
+        assert_eq!(root_notice, daemon_notice);
+
+        let root_license = fs::read(workspace.join("LICENSE")).unwrap();
+        let cli_license = fs::read(workspace.join("crates/vault-cli/LICENSE")).unwrap();
+        let daemon_license = fs::read(workspace.join("crates/vault-daemon/LICENSE")).unwrap();
+        assert_eq!(root_license, core_license);
+        assert_eq!(root_license, cli_license);
+        assert_eq!(root_license, daemon_license);
+    }
 }
 
 #[test]
@@ -1806,17 +1813,38 @@ fn test_strict_rfc4648_base64_padding_rejects_malformed_lengths() {
 
 #[test]
 fn test_notice_files_contain_clean_plain_text_urls_without_markdown() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = fs::read(workspace.join("NOTICE")).unwrap();
-    let core = fs::read(workspace.join("crates/vault-core/NOTICE")).unwrap();
-    let cli = fs::read(workspace.join("crates/vault-cli/NOTICE")).unwrap();
-    assert_eq!(root, core);
-    assert_eq!(root, cli);
-    let notice = String::from_utf8(root).unwrap();
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = crate_dir.join("../..");
+    let core = fs::read(crate_dir.join("NOTICE")).unwrap();
+    let license = fs::read(crate_dir.join("LICENSE")).unwrap();
+    assert!(!license.is_empty());
+    let notice = String::from_utf8(core.clone()).unwrap();
     assert!(notice.contains("(https://github.com/mashariqk/coyote)."));
     assert!(!notice.contains('['));
     assert!(!notice.contains("]("));
     assert!(!notice.contains("Pursuant to Section 4(d)"));
+
+    let monorepo = workspace.join("crates/vault-cli/NOTICE").is_file();
+    assert_eq!(crate_dir.ends_with("crates/vault-core"), monorepo);
+    if monorepo {
+        let root = fs::read(workspace.join("NOTICE")).unwrap();
+        let cli = fs::read(workspace.join("crates/vault-cli/NOTICE")).unwrap();
+        let daemon = fs::read(workspace.join("crates/vault-daemon/NOTICE")).unwrap();
+        assert_eq!(root, core);
+        assert_eq!(root, cli);
+        assert_eq!(root, daemon);
+
+        let root_license = fs::read(workspace.join("LICENSE")).unwrap();
+        assert_eq!(root_license, license);
+        assert_eq!(
+            root_license,
+            fs::read(workspace.join("crates/vault-cli/LICENSE")).unwrap()
+        );
+        assert_eq!(
+            root_license,
+            fs::read(workspace.join("crates/vault-daemon/LICENSE")).unwrap()
+        );
+    }
 }
 
 #[test]
