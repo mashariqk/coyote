@@ -907,9 +907,9 @@ pub fn run() -> Result<(), tauri::Error> {
             revoke_slot
         ])
         .build(tauri::generate_context!())?;
-    app.run(|_app, event| {
+    app.run(|_app, _event| {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { .. } = event
+        if let tauri::RunEvent::Reopen { .. } = _event
             && let Some(window) = _app.get_webview_window("main")
         {
             let _ = window.show();
