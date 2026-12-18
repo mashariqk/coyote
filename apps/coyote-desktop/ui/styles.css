@@ -260,3 +260,9 @@ tbody tr:hover { background: #182838; }
   #recovery-qr-canvas { width: 90mm; height: 90mm; }
   .no-print, .modal-close { display: none !important; }
 }
+
+.recovery-highlight { border: 1px solid #2c625b; background: #102824; border-radius: 12px; padding: 16px; margin: 14px 0; }
+.recovery-highlight h3 { color: #c7f1e5; margin-bottom: 8px; }
+.recovery-highlight p { color: #b4cfc7; font-size: 12px; line-height: 1.6; }
+#keyfile-required button + button { margin-top: 8px; }
+#emergency-qr-complete { margin: 12px 0 0; }

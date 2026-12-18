@@ -34,7 +34,7 @@ use coyote_vault_core::{
     pqc::RecipientKeyBundle,
     recovery_qr::{
         RecoveryPassphraseMode, inspect_recovery_qr, open_recovery_qr, render_qr_unicode,
-        seal_keyfiles_to_recovery_qr,
+        seal_keyfile_bytes_to_recovery_qr, seal_keyfiles_to_recovery_qr,
     },
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
@@ -51,6 +51,9 @@ use coyote_vault_daemon::{
     },
     hardware::SystemHardwareProvider,
     ipc::{default_runtime_dir, default_state_dir},
+    keychain::{
+        KeychainProvider, SystemKeychainProvider, keychain_directory, load_slot_locked_key,
+    },
     protocol::FactorCredentials,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -98,6 +101,8 @@ enum Command {
         label: String,
         #[arg(long)]
         generate_key_file: bool,
+        #[arg(long, conflicts_with_all = ["key_file", "generate_key_file", "no_key_file"])]
+        keychain: bool,
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
         yubikey_slot: Option<u8>,
         #[arg(long, conflicts_with = "yubikey_slot")]
@@ -204,8 +209,10 @@ enum KeyfileCommand {
     QrRecover {
         #[arg(long)]
         code: Option<String>,
-        #[arg(long, default_value = DEFAULT_KEYFILE)]
-        restore_out: PathBuf,
+        #[arg(long, default_value = DEFAULT_KEYFILE, conflicts_with = "keychain")]
+        restore_out: Option<PathBuf>,
+        #[arg(long)]
+        keychain: bool,
     },
 }
 
@@ -420,6 +427,7 @@ struct Session {
     vault: Vault,
     master_password: SecretString,
     keyfile_factor: Option<LockedKey>,
+    raw_keyfile_material: Option<Zeroizing<String>>,
     hardware_provider: Option<SystemHardwareProvider>,
 }
 
@@ -453,8 +461,13 @@ fn main() -> anyhow::Result<()> {
             *acknowledge_tradeoff,
         ),
         Command::Keyfile {
-            command: KeyfileCommand::QrRecover { code, restore_out },
-        } => recover_recovery_qr(&cli, code.as_deref(), restore_out),
+            command:
+                KeyfileCommand::QrRecover {
+                    code,
+                    restore_out,
+                    keychain,
+                },
+        } => recover_recovery_qr(&cli, code.as_deref(), restore_out.as_deref(), *keychain),
         Command::ImportKdbx {
             kdbx_path,
             kdbx_key_file,
@@ -537,12 +550,14 @@ fn main() -> anyhow::Result<()> {
         Command::Init {
             label,
             generate_key_file,
+            keychain,
             yubikey_slot,
             yubikey_fido2,
         } => init(
             &cli,
             label,
             *generate_key_file,
+            *keychain,
             *yubikey_slot,
             *yubikey_fido2,
         ),
@@ -1121,6 +1136,15 @@ fn daemon_keyfile_paths(cli: &Cli) -> Vec<PathBuf> {
         .collect()
 }
 
+fn system_keychain(cli: &Cli) -> anyhow::Result<SystemKeychainProvider> {
+    let state_dir = cli
+        .state_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_state_dir)?;
+    Ok(SystemKeychainProvider::new(state_dir))
+}
+
 fn daemon_default_keyfile_path(cli: &Cli) -> Option<PathBuf> {
     let default = PathBuf::from(DEFAULT_KEYFILE);
     if cli.key_file.is_empty() && !cli.no_key_file && default.is_file() {
@@ -1481,12 +1505,13 @@ fn init(
     cli: &Cli,
     label: &str,
     generate_key_file: bool,
+    use_keychain: bool,
     yubikey_slot: Option<u8>,
     yubikey_fido2: bool,
 ) -> anyhow::Result<()> {
     validate_slot_label(label)?;
     validate_parent_dir(&cli.vault)?;
-    if cli.key_file.is_empty() && !cli.no_key_file {
+    if cli.key_file.is_empty() && !cli.no_key_file && !use_keychain {
         validate_parent_dir(Path::new(DEFAULT_KEYFILE))?;
     }
     for path in &cli.key_file {
@@ -1515,7 +1540,7 @@ fn init(
     {
         bail!("--generate-key-file requires all explicit keyfile paths to be new");
     }
-    if cli.no_key_file && yubikey_slot.is_none() && !yubikey_fido2 {
+    if cli.no_key_file && !use_keychain && yubikey_slot.is_none() && !yubikey_fido2 {
         bail!("initialization requires at least one keyfile or YubiKey");
     }
     for path in &cli.key_file {
@@ -1527,16 +1552,25 @@ fn init(
     let default_keyfile = PathBuf::from(DEFAULT_KEYFILE);
     if cli.key_file.is_empty()
         && !cli.no_key_file
+        && !use_keychain
         && (default_keyfile.symlink_metadata().is_ok() || default_keyfile == cli.vault)
     {
         bail!("default keyfile path already exists or overlaps the vault");
+    }
+    if use_keychain && !system_keychain(cli)?.is_available() {
+        bail!("system keychain is unavailable; omit --keychain to use a disk keyfile");
     }
     let master_password =
         confirm_master_password("Master Password: ", "Confirm Master Password: ")?;
     let provider = SystemHardwareProvider::new(cli.yubikey_serial);
     let mut generated_paths = Vec::new();
     let outcome = (|| -> anyhow::Result<(Vault, Vec<PathBuf>)> {
-        let keyfile_paths = if cli.no_key_file {
+        let keychain_material = if use_keychain {
+            Some(generate_keyfile_bytes()?)
+        } else {
+            None
+        };
+        let keyfile_paths = if cli.no_key_file || use_keychain {
             Vec::new()
         } else if cli.key_file.is_empty() {
             generate_keyfile(&default_keyfile)?;
@@ -1555,7 +1589,11 @@ fn init(
             paths
         };
         let path_refs: Vec<&Path> = keyfile_paths.iter().map(PathBuf::as_path).collect();
-        let keyfile_factor = if path_refs.is_empty() {
+        let keyfile_factor = if let Some(material) = &keychain_material {
+            Some(coyote_vault_core::keyfile::derive_keyfile_slices_factor(
+                &[material.as_bytes()],
+            )?)
+        } else if path_refs.is_empty() {
             None
         } else {
             Some(derive_keyfiles_factor(&path_refs)?)
@@ -1572,16 +1610,26 @@ fn init(
             kdf_params,
         };
         let vault = Vault::init_with_enrollment(&cli.vault, enrollment)?;
+        if let Some(material) = &keychain_material {
+            system_keychain(cli)?
+                .store_slot_key(&vault.unlocked_via_slot_id(), material.as_str())?;
+        }
         Ok((vault, keyfile_paths))
     })();
     let (vault, keyfile_paths) = match outcome {
         Ok(initialized) => initialized,
         Err(error) => {
             cleanup_files(&generated_paths);
+            if use_keychain {
+                cleanup_files(std::slice::from_ref(&cli.vault));
+            }
             return Err(error);
         }
     };
     println!("Vault: {}", cli.vault.display());
+    if use_keychain {
+        println!("Device key: {}", system_keychain(cli)?.backend_name());
+    }
     for path in &keyfile_paths {
         println!("Key file: {}", path.display());
     }
@@ -1620,6 +1668,46 @@ fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
     } else {
         None
     };
+    if explicit_keyfile.is_none() && auto_keyfile.is_none() && !cli.no_key_file {
+        let keychain = system_keychain(cli)?;
+        if keychain.is_available() {
+            for slot in Vault::inspect_preauth_slots(&cli.vault)?
+                .into_iter()
+                .filter(|slot| {
+                    slot.requires_keyfile
+                        && cli
+                            .target_slot_id
+                            .is_none_or(|target| target == slot.slot_id)
+                        && keychain.has_slot_key(&slot.slot_id)
+                })
+            {
+                let Ok((factor, material)) = load_slot_locked_key(&keychain, &slot.slot_id) else {
+                    continue;
+                };
+                let Ok(vault) = Vault::open_with_factors(
+                    &cli.vault,
+                    UnlockFactors {
+                        master_password: &master_password,
+                        keyfile_factor: Some(&factor),
+                        hardware_provider: hardware_provider
+                            .as_ref()
+                            .map(|provider| provider as &dyn HardwareKeyProvider),
+                        target_slot_id: Some(slot.slot_id),
+                    },
+                ) else {
+                    continue;
+                };
+                return Ok(Session {
+                    vault,
+                    master_password,
+                    keyfile_factor: Some(factor),
+                    raw_keyfile_material: Some(material),
+                    hardware_provider,
+                });
+            }
+        }
+    }
+    let used_auto_keyfile = explicit_keyfile.is_none() && auto_keyfile.is_some();
     let vault = Vault::open_with_default_keyfile_fallback(
         &cli.vault,
         UnlockFactors {
@@ -1636,7 +1724,7 @@ fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
             auto_keyfile.as_ref()
         },
     )?;
-    if vault.unlocked_slot_requires_keyfile() && cli.key_file.is_empty() {
+    if vault.unlocked_slot_requires_keyfile() && used_auto_keyfile {
         warn_if_insecure(default_path)?;
     }
     let session_keyfile = if vault.unlocked_slot_requires_keyfile() {
@@ -1648,6 +1736,7 @@ fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
         vault,
         master_password,
         keyfile_factor: session_keyfile,
+        raw_keyfile_material: None,
         hardware_provider,
     })
 }
@@ -1947,24 +2036,26 @@ fn export_recovery_qr(
     } else {
         None
     };
-    let paths = if cli.key_file.is_empty() {
-        vec![PathBuf::from(DEFAULT_KEYFILE)]
+    let mode = if separate_passphrase {
+        RecoveryPassphraseMode::SeparatePassphrase
     } else {
-        cli.key_file.clone()
+        RecoveryPassphraseMode::MasterPassword
     };
-    let path_refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-    let bundle = seal_keyfiles_to_recovery_qr(
-        &path_refs,
-        recovery_password
-            .as_ref()
-            .unwrap_or(&session.master_password),
-        if separate_passphrase {
-            RecoveryPassphraseMode::SeparatePassphrase
+    let secret = recovery_password
+        .as_ref()
+        .unwrap_or(&session.master_password);
+    let params = coyote_vault_core::crypto::KdfParams::new_default()?;
+    let bundle = if let Some(material) = &session.raw_keyfile_material {
+        seal_keyfile_bytes_to_recovery_qr(&[material.as_bytes()], secret, mode, &params)?
+    } else {
+        let paths = if cli.key_file.is_empty() {
+            vec![PathBuf::from(DEFAULT_KEYFILE)]
         } else {
-            RecoveryPassphraseMode::MasterPassword
-        },
-        &coyote_vault_core::crypto::KdfParams::new_default()?,
-    )?;
+            cli.key_file.clone()
+        };
+        let path_refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+        seal_keyfiles_to_recovery_qr(&path_refs, secret, mode, &params)?
+    };
     let qr = render_qr_unicode(&bundle.qr_modules, bundle.qr_size)?;
     if let Some(path) = out {
         if path.symlink_metadata().is_ok() {
@@ -1988,17 +2079,29 @@ fn export_recovery_qr(
     Ok(())
 }
 
-fn recover_recovery_qr(cli: &Cli, code: Option<&str>, restore_out: &Path) -> anyhow::Result<()> {
-    validate_parent_dir(restore_out)?;
-    if restore_out.symlink_metadata().is_ok() || restore_out == cli.vault {
-        bail!("recovery destination exists or overlaps the vault");
-    }
-    if restore_out
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
-    {
-        bail!("recovery destination must use the .key extension");
+fn recover_recovery_qr(
+    cli: &Cli,
+    code: Option<&str>,
+    restore_out: Option<&Path>,
+    enroll_in_keychain: bool,
+) -> anyhow::Result<()> {
+    let restore_out = restore_out.unwrap_or_else(|| Path::new(DEFAULT_KEYFILE));
+    if enroll_in_keychain {
+        if !system_keychain(cli)?.is_available() {
+            bail!("system keychain is unavailable; restore to a new .key file instead");
+        }
+    } else {
+        validate_parent_dir(restore_out)?;
+        if restore_out.symlink_metadata().is_ok() || restore_out == cli.vault {
+            bail!("recovery destination exists or overlaps the vault");
+        }
+        if restore_out
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
+        {
+            bail!("recovery destination must use the .key extension");
+        }
     }
     let code = match code {
         Some(code) => Zeroizing::new(code.to_owned()),
@@ -2021,7 +2124,7 @@ fn recover_recovery_qr(cli: &Cli, code: Option<&str>, restore_out: &Path) -> any
     } else {
         None
     };
-    let _vault = Vault::open_with_factors(
+    let vault = Vault::open_with_factors(
         &cli.vault,
         UnlockFactors {
             master_password: &master_password,
@@ -2037,11 +2140,16 @@ fn recover_recovery_qr(cli: &Cli, code: Option<&str>, restore_out: &Path) -> any
             "this QR encodes a custom binary keyfile factor; it cannot restore a text .key file"
         )
     })?;
-    write_bytes_new(restore_out, keyfile.as_bytes())?;
-    println!(
-        "Authenticated vault and restored keyfile: {}",
-        restore_out.display()
-    );
+    if enroll_in_keychain {
+        system_keychain(cli)?.store_slot_key(&vault.unlocked_via_slot_id(), keyfile.as_str())?;
+        println!("Authenticated vault and enrolled device key in the OS keychain");
+    } else {
+        write_bytes_new(restore_out, keyfile.as_bytes())?;
+        println!(
+            "Authenticated vault and restored keyfile: {}",
+            restore_out.display()
+        );
+    }
     Ok(())
 }
 
@@ -2127,10 +2235,15 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
     let biometric_dir = state_dir
         .as_ref()
         .map(|dir| coyote_vault_daemon::biometrics::biometric_directory(dir));
-    for directory in [biometric_dir, runtime_dir].into_iter().flatten() {
-        if directory.symlink_metadata().is_ok()
-            && fs::canonicalize(&directory)
-                .is_ok_and(|directory| canonical_path.starts_with(directory))
+    let keychain_dir = state_dir.as_ref().map(|dir| keychain_directory(dir));
+    for directory in [biometric_dir, runtime_dir, keychain_dir]
+        .into_iter()
+        .flatten()
+    {
+        if (path.starts_with(&directory) && directory.symlink_metadata().is_ok())
+            || (directory.symlink_metadata().is_ok()
+                && fs::canonicalize(&directory)
+                    .is_ok_and(|directory| canonical_path.starts_with(directory)))
         {
             bail!("input file overlaps protected daemon material");
         }

@@ -23,6 +23,8 @@ pub struct DaemonStatus {
     pub state: SessionState,
     pub biometric_backend: String,
     pub biometric_available: bool,
+    pub keychain_backend: String,
+    pub keychain_available: bool,
     pub unlocked_slot_id: Option<Uuid>,
     pub vault_path: Option<PathBuf>,
     pub item_count: Option<usize>,
@@ -37,6 +39,9 @@ pub struct VaultInspectionView {
     pub valid_vault: bool,
     pub biometric_available: bool,
     pub biometric_backend: String,
+    pub keychain_available: bool,
+    pub keychain_backend: String,
+    pub keychain_key_enrolled: bool,
     pub biometric_enrolled: bool,
     pub biometric_requires_yubikey: bool,
     pub biometric_requires_fido2: bool,
@@ -207,6 +212,7 @@ pub struct KeySlotView {
     pub slot_id: Uuid,
     pub label: String,
     pub requires_keyfile: bool,
+    pub keychain_backed: bool,
     pub has_yubikey: bool,
     pub created_at_unix: i64,
     pub active: bool,
@@ -259,6 +265,8 @@ pub enum DaemonRequest {
         qr_code: SensitiveString,
         qr_passphrase: Option<SensitiveString>,
         restore_keyfile_path: Option<PathBuf>,
+        #[serde(default)]
+        enroll_in_keychain: bool,
         use_yubikey: bool,
         yubikey_serial: Option<u32>,
         fido2_pin: Option<SensitiveString>,
@@ -285,6 +293,12 @@ pub enum DaemonRequest {
         label: String,
         keyfile_path: Option<PathBuf>,
         generate_keyfile: bool,
+        #[serde(default)]
+        store_in_keychain: bool,
+    },
+    MigrateKeyfileToKeychain {
+        current: FactorCredentials,
+        shred_source_files: bool,
     },
     ListItems {
         folder_id: Option<Uuid>,
@@ -441,6 +455,7 @@ pub enum DaemonResponse {
         item_count: usize,
         state: SessionState,
         restored_keyfile_path: Option<PathBuf>,
+        stored_in_keychain: bool,
     },
     Unlocked {
         slot_id: Uuid,
@@ -453,7 +468,12 @@ pub enum DaemonResponse {
     Initialized {
         slot_id: Uuid,
         keyfile_path: Option<PathBuf>,
+        stored_in_keychain: bool,
         public_key: RecipientKeyBundle,
+    },
+    KeyfileMigrated {
+        slot_id: Uuid,
+        shredded_paths: Vec<PathBuf>,
     },
     Items {
         items: Vec<ItemSummaryView>,
@@ -578,6 +598,7 @@ impl Drop for DaemonRequest {
                 current.zeroize();
                 qr_passphrase.zeroize();
             }
+            Self::MigrateKeyfileToKeychain { current, .. } => current.zeroize(),
             Self::UnlockWithRecoveryQr {
                 master_password,
                 qr_code,
@@ -722,9 +743,13 @@ impl Drop for DaemonResponse {
         match self {
             Self::Status { status } => {
                 status.biometric_backend.zeroize();
+                status.keychain_backend.zeroize();
                 status.public_key_fingerprint.zeroize();
             }
-            Self::VaultInspection { inspection } => inspection.biometric_backend.zeroize(),
+            Self::VaultInspection { inspection } => {
+                inspection.biometric_backend.zeroize();
+                inspection.keychain_backend.zeroize();
+            }
             Self::RecoveryQrGenerated { qr } => qr.zeroize(),
             Self::Initialized { public_key, .. } | Self::PublicKey { public_key } => {
                 zeroize_recipient(public_key);
@@ -761,6 +786,7 @@ impl Drop for DaemonResponse {
             | Self::SlotAdded { .. }
             | Self::PasswordRotated { .. }
             | Self::BiometricEnrolled { .. }
+            | Self::KeyfileMigrated { .. }
             | Self::FolderCreated { .. }
             | Self::FolderAccepted { .. }
             | Self::SyncReport { .. }

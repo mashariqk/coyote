@@ -89,6 +89,12 @@ function filename(value) {
   return value.split(/[\\/]/).pop() || value;
 }
 
+function keychainName() {
+  if (bootstrap.platform === "macos") return "macOS Keychain";
+  if (bootstrap.platform === "windows") return "Windows Credential Store (DPAPI)";
+  return "Linux Secret Service";
+}
+
 function biometricName() {
   if (bootstrap.platform === "macos") return "Touch ID";
   if (bootstrap.platform === "windows") return "Windows Hello";
@@ -179,7 +185,7 @@ function selectAuthMode(mode) {
 async function inspectSelectedVault() {
   const response = await invoke("inspect_vault", { vaultPath: pathValue("unlock-vault-path") });
   inspection = response.inspection;
-  if (inspection.detected_keyfile_path && !pathValue("unlock-keyfile")) setPathInput("unlock-keyfile", inspection.detected_keyfile_path);
+  if (inspection.detected_keyfile_path && !inspection.keychain_key_enrolled && !pathValue("unlock-keyfile")) setPathInput("unlock-keyfile", inspection.detected_keyfile_path);
   byId("unlock-yubikey").checked = Boolean(inspection.password_only_yubikey);
   renderAuth();
   return inspection;
@@ -202,8 +208,11 @@ function renderAuth() {
   byId("biometric-tip").textContent = `${bioName} is available — unlock once with your Master Password to enable it in Security.`;
   byId("biometric-tip").hidden = !(inspection.biometric_available && !inspection.biometric_enrolled && sessionState === "cold_locked");
   const selected = pathValue("unlock-keyfile");
+  const keychainReady = Boolean(inspection.keychain_key_enrolled && !selected);
+  byId("keychain-ready").hidden = !keychainReady;
+  byId("keychain-ready-name").textContent = `Device Key ready in ${keychainName()}`;
   byId("keyfile-ready").hidden = !selected;
-  byId("keyfile-required").hidden = !inspection.password_requires_keyfile || Boolean(selected);
+  byId("keyfile-required").hidden = !inspection.password_requires_keyfile || Boolean(selected) || keychainReady;
   if (selected) {
     byId("keyfile-ready-name").textContent = `Keyfile ready: ${filename(selected)}`;
     byId("keyfile-ready-path").textContent = formatFriendlyPath(selected);
@@ -215,6 +224,19 @@ function renderAuth() {
   byId("enable-biometric-open").disabled = !inspection.biometric_available;
   byId("enable-biometric-open").title = inspection.biometric_available ? "" : `${bioName} is not available on this device.`;
   byId("emergency-reveal").textContent = revealLabel();
+  byId("init-protection-title").textContent = `Protected by Two Keys: Master Password + ${bootstrap.keychain_available ? keychainName() : "Emergency Keyfile"}`;
+  byId("init-protection-copy").textContent = bootstrap.keychain_available
+    ? `Coyote generates a random 512-bit device key and seals it directly inside ${keychainName()}—no loose .key file sitting on disk to get swept into cloud folders or file scrapers.`
+    : "No active system keyring was detected. Coyote will create a separate Emergency Keyfile; store it away from your vault.";
+  byId("init-advanced").open = !bootstrap.keychain_available || byId("init-advanced").open;
+  if (!bootstrap.keychain_available) {
+    byId("init-manual-keyfile").checked = true;
+    byId("init-manual-keyfile").disabled = true;
+  } else {
+    byId("init-manual-keyfile").disabled = false;
+  }
+  byId("init-keyfile-row").hidden = !byId("init-manual-keyfile").checked;
+  byId("init-no-keychain").hidden = Boolean(bootstrap.keychain_available);
 }
 
 async function refreshStatusOnce() {
@@ -436,7 +458,7 @@ function slotBadges(slot) {
   if (slot.label.startsWith("biometric:")) badges.push({ text: `${biometricName()} + ${slot.has_yubikey ? "YubiKey" : "Device Key"}`, current: false });
   else {
     const factors = ["Master Password"];
-    if (slot.requires_keyfile) factors.push("Keyfile");
+    if (slot.requires_keyfile) factors.push(slot.keychain_backed ? "OS Keychain" : "Disk Keyfile");
     if (slot.has_yubikey) factors.push("YubiKey");
     badges.push({ text: factors.join(" + "), current: false });
   }
@@ -446,6 +468,9 @@ function slotBadges(slot) {
 async function refreshSlots() {
   const response = await invoke("list_slots");
   currentSlots = response.slots;
+  const legacy = currentSlots.find((slot) => slot.active && !slot.label.startsWith("biometric:") && slot.requires_keyfile && !slot.keychain_backed);
+  byId("keychain-migration-banner").hidden = !bootstrap.keychain_available || !legacy;
+  byId("keychain-migration-copy").textContent = `Move your device key into ${keychainName()} and securely zero-wipe the raw .key file from disk.`;
   const list = byId("slot-list");
   clearChildren(list);
   for (const slot of currentSlots) {
@@ -491,12 +516,15 @@ function rememberKeyfile(path) {
 }
 
 function configureCurrentAuth() {
-  const active = currentSlots.find((slot) => slot.active);
+  const humanSlots = currentSlots.filter((slot) => !slot.label.startsWith("biometric:"));
+  const keychainBacked = humanSlots.some((slot) => slot.keychain_backed);
   const known = pathValue("current-keyfile") || pathValue("unlock-keyfile");
-  const needsPicker = Boolean(active?.requires_keyfile && !known);
+  const needsKeyfile = humanSlots.some((slot) => slot.requires_keyfile);
+  const needsPicker = Boolean(needsKeyfile && !keychainBacked && !known);
   byId("current-keyfield-required").hidden = !needsPicker;
-  byId("current-keyfile-note").hidden = !active?.requires_keyfile || needsPicker;
-  byId("current-yubikey-fields").hidden = !active?.has_yubikey;
+  byId("current-keyfile-note").hidden = !needsKeyfile || needsPicker;
+  byId("current-keyfile-note").textContent = keychainBacked ? `Using device key from ${keychainName()}` : "Using active keyfile";
+  byId("current-yubikey-fields").hidden = !humanSlots.length || !humanSlots.every((slot) => slot.has_yubikey);
 }
 
 function openModal(id, formId) {
@@ -507,7 +535,9 @@ function openModal(id, formId) {
   document.querySelectorAll("#modal-backdrop > .modal").forEach((modal) => { modal.hidden = modal.id !== id; });
   if (formId) {
     const form = byId(formId);
-    form.prepend(byId("current-auth-fields"));
+    const submit = form.querySelector("button[type=submit]");
+    if (submit) submit.before(byId("current-auth-fields"));
+    else form.append(byId("current-auth-fields"));
     byId("current-auth-fields").hidden = false;
     configureCurrentAuth();
   }
@@ -525,6 +555,9 @@ function closeModal() {
   modal.querySelectorAll("[data-secret]").forEach((input) => { input.value = ""; });
   modal.hidden = true;
   byId("current-auth-fields").hidden = true;
+  byId("auth-fields-parking").append(byId("current-auth-fields"));
+  byId("current-password").value = "";
+  byId("current-fido-pin").value = "";
   byId("modal-backdrop").hidden = true;
   activeModal = null;
   if (closing === "recovery-qr-preview-modal") scrubRecoveryQr();
@@ -532,20 +565,38 @@ function closeModal() {
     byId("recovery-code-input").value = "";
     recoveryInspection = null;
   }
-  if (recoveryReturnEmergency && !byId("emergency-ack").checked) {
+  if (recoveryReturnEmergency && (closing === "recovery-qr-preview-modal" || !byId("emergency-ack").checked)) {
+    if (closing === "recovery-qr-preview-modal") {
+      byId("emergency-ack").checked = true;
+      byId("emergency-continue").disabled = false;
+      byId("emergency-qr-complete").hidden = false;
+    }
     byId("emergency-keyfile-modal").hidden = false;
     recoveryReturnEmergency = false;
   }
 }
 
-function showEmergency(path) {
+function showEmergency(created) {
   clearNotices();
-  setPathInput("emergency-keyfile-path", path);
+  const keychain = Boolean(created.stored_in_keychain);
+  setPathInput("emergency-keyfile-path", created.keyfile_path || "");
+  byId("emergency-badge").textContent = keychain ? "VAULT READY · DEVICE KEY SEALED IN OS KEYCHAIN" : "EMERGENCY RECOVERY KIT";
+  byId("emergency-title").textContent = keychain ? "Create Your Off-Device Recovery Sheet (Optional)" : "Guard Your Keyfile Like Your House Keys";
+  byId("emergency-callout-title").textContent = keychain ? `Your 512-bit device key is sealed in ${keychainName()}.` : "You need BOTH your Master Password and this Keyfile.";
+  byId("emergency-callout-copy").textContent = keychain
+    ? "There is zero .key file on disk. Because Coyote is zero-knowledge, if this computer is lost, wiped, or replaced, you will need a recovery backup alongside your Master Password."
+    : "Keep this file separate from your vault. Coyote cannot recover it for you.";
+  byId("emergency-keychain-recovery").hidden = !keychain;
+  byId("emergency-manual-file").hidden = keychain;
+  byId("emergency-ack-copy").textContent = keychain
+    ? "I understand that without a Recovery QR (or backup unlock method in Security), losing this computer's OS Keychain makes my vault unrecoverable."
+    : "I have saved my Emergency Keyfile in a safe place and understand my vault cannot be opened without it.";
   byId("emergency-ack").checked = false;
   byId("emergency-continue").disabled = true;
   byId("emergency-backup-status").hidden = true;
+  byId("emergency-qr-complete").hidden = true;
   byId("emergency-keyfile-modal").hidden = false;
-  byId("emergency-backup").focus();
+  byId(keychain ? "emergency-qr-open" : "emergency-backup").focus();
 }
 
 function closeEmergency() {
@@ -585,7 +636,7 @@ byId("unlock-yubikey").addEventListener("change", () => { byId("unlock-yubikey-o
 byId("unlock-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   clearNotices();
-  if (inspection?.password_requires_keyfile && !pathValue("unlock-keyfile")) {
+  if (inspection?.password_requires_keyfile && !inspection?.keychain_key_enrolled && !pathValue("unlock-keyfile")) {
     formError("unlock-error", "Please select your .key Keyfile to unlock this vault.");
     return;
   }
@@ -641,6 +692,10 @@ function updatePasswordHint() {
 }
 byId("init-password").addEventListener("input", updatePasswordHint);
 byId("init-confirm").addEventListener("input", updatePasswordHint);
+byId("init-manual-keyfile").addEventListener("change", () => {
+  byId("init-keyfile-row").hidden = !byId("init-manual-keyfile").checked;
+  byId("init-keyfile").required = byId("init-manual-keyfile").checked;
+});
 
 byId("init-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -655,17 +710,22 @@ byId("init-form").addEventListener("submit", async (event) => {
   submit.textContent = "Creating encrypted vault…";
   let created = null;
   try {
-    created = await invoke("init_vault", { masterPassword: password, label: "Primary", vaultPath: pathValue("init-vault-path"), keyfilePath: pathValue("init-keyfile"), generateKeyfile: true });
-    rememberKeyfile(created.keyfile_path);
+    const manualKeyfile = byId("init-manual-keyfile").checked || !bootstrap.keychain_available;
+    created = await invoke("init_vault", { masterPassword: password, label: "Primary", vaultPath: pathValue("init-vault-path"), keyfilePath: manualKeyfile ? pathValue("init-keyfile") : null, generateKeyfile: manualKeyfile, storeInKeychain: !manualKeyfile });
+    if (created.keyfile_path) rememberKeyfile(created.keyfile_path);
+    else {
+      setPathInput("unlock-keyfile", "");
+      setPathInput("current-keyfile", "");
+    }
     if (byId("init-enable-biometric").checked && inspection?.biometric_available) {
       try {
-        await invoke("enroll_biometric", { deviceLabel: defaultDeviceLabel(), currentPassword: password, keyfilePaths: [created.keyfile_path], useYubikey: false, yubikeySerial: null, fido2Pin: null, yubikeySlot: null, yubikeyFido2: false, newYubikeySerial: null, newFido2Pin: null });
+        await invoke("enroll_biometric", { deviceLabel: defaultDeviceLabel(), currentPassword: password, keyfilePaths: created.keyfile_path ? [created.keyfile_path] : [], useYubikey: false, yubikeySerial: null, fido2Pin: null, yubikeySlot: null, yubikeyFido2: false, newYubikeySerial: null, newFido2Pin: null });
       } catch (_error) {
         notify("Vault created. Biometric setup was cancelled; you can enable it later in Security.");
       }
     }
     await refreshStatus();
-    showEmergency(created.keyfile_path);
+    showEmergency(created);
   } catch (error) {
     formError("init-error", friendlyError(error));
   } finally {
@@ -706,6 +766,11 @@ document.querySelectorAll("[data-picker]").forEach((button) => {
         setPathInput(button.dataset.target, selected);
         if (button.dataset.target === "file-input" && byId("file-name").value.trim() === "") byId("file-name").value = filename(selected);
         if (button.dataset.target === "unlock-keyfile") setPathInput("current-keyfile", selected);
+        if (button.dataset.target === "init-keyfile") {
+          const warning = await invoke("check_risky_keyfile_path", { vaultPath: pathValue("init-vault-path"), keyfilePath: selected });
+          byId("init-keyfile-warning").hidden = !warning;
+          byId("init-keyfile-warning").textContent = warning || "";
+        }
         if (button.dataset.target === "unlock-vault-path") {
           setPathInput("unlock-keyfile", "");
           showMasterPassword = false;
@@ -893,16 +958,32 @@ byId("folder-sync-in-action").addEventListener("click", async () => {
 });
 
 function currentAuthArgs() {
-  const active = currentSlots.find((slot) => slot.active);
+  const humanSlots = currentSlots.filter((slot) => !slot.label.startsWith("biometric:"));
   const selected = pathValue("current-keyfile") || pathValue("unlock-keyfile");
+  const needsKeyfile = humanSlots.some((slot) => slot.requires_keyfile);
+  const needsYubikey = humanSlots.length > 0 && humanSlots.every((slot) => slot.has_yubikey);
   return {
     currentPassword: byId("current-password").value,
-    keyfilePaths: active?.requires_keyfile && selected ? [selected] : [],
-    useYubikey: Boolean(active?.has_yubikey),
-    yubikeySerial: active?.has_yubikey ? serialArgument("current-yubikey-serial") : null,
-    fido2Pin: active?.has_yubikey ? byId("current-fido-pin").value || null : null
+    keyfilePaths: needsKeyfile && selected ? [selected] : [],
+    useYubikey: needsYubikey,
+    yubikeySerial: needsYubikey ? serialArgument("current-yubikey-serial") : null,
+    fido2Pin: needsYubikey ? byId("current-fido-pin").value || null : null
   };
 }
+
+byId("migrate-keychain-open").addEventListener("click", () => openModal("migrate-keychain-modal", "migrate-keychain-form"));
+byId("migrate-keychain-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await runForm(event.target, "Verifying and moving key…", async () => {
+    await invoke("migrate_keyfile_to_keychain", { ...currentAuthArgs(), shredSourceFiles: true });
+    setPathInput("current-keyfile", "");
+    setPathInput("unlock-keyfile", "");
+    closeModal();
+    await inspectSelectedVault();
+    await refreshSlots();
+    notify(`Device key moved to ${keychainName()}; the disk copy was shredded.`);
+  });
+});
 
 byId("enable-biometric-open").addEventListener("click", () => {
   if (!inspection?.biometric_available) { notify(`${biometricName()} is not available on this device.`, true); return; }
@@ -977,7 +1058,7 @@ byId("backup-keyfile-form").addEventListener("submit", async (event) => {
     });
     closeModal();
     await refreshSlots();
-    showEmergency(response.keyfile_path);
+    showEmergency({ keyfile_path: response.keyfile_path, stored_in_keychain: false });
   });
 });
 
@@ -1177,14 +1258,24 @@ function resetRecoveryUnlock() {
   byId("recovery-yubikey-fields").hidden = !byId("recovery-use-yubikey").checked;
   byId("recovery-restore-row").hidden = true;
   byId("recovery-restore-path-row").hidden = true;
+  byId("recovery-save-keychain-label").textContent = `Save recovered key in ${keychainName()} (Recommended — zero .key file on disk)`;
+  const keychainMode = document.querySelector('input[name="recovery-save-mode"][value="keychain"]');
+  if (keychainMode) keychainMode.checked = Boolean(bootstrap.keychain_available);
+  const sessionMode = document.querySelector('input[name="recovery-save-mode"][value="none"]');
+  if (sessionMode && !bootstrap.keychain_available) sessionMode.checked = true;
   const defaultPath = bootstrap.default_keyfile_path || bootstrap.default_vault_path;
   setPathInput("recovery-restore-path", defaultPath);
   byId("recovery-unlock-error").hidden = true;
 }
 
-byId("open-recovery-unlock").addEventListener("click", () => {
+function openRecoveryUnlock() {
   resetRecoveryUnlock();
   openModal("recovery-qr-unlock-modal");
+}
+byId("open-recovery-unlock").addEventListener("click", openRecoveryUnlock);
+byId("pair-recovery-unlock").addEventListener("click", openRecoveryUnlock);
+byId("unlock-use-file").addEventListener("click", () => {
+  document.querySelector('[data-target="unlock-keyfile"][data-picker="open"]')?.click();
 });
 
 function renderRecoveryInspection() {
@@ -1192,8 +1283,9 @@ function renderRecoveryInspection() {
   byId("recovery-passphrase-row").hidden = !recoveryInspection?.uses_separate_passphrase;
   const canRestore = Boolean(recoveryInspection?.can_restore_keyfile);
   byId("recovery-restore-row").hidden = !canRestore;
-  byId("recovery-restore-keyfile").checked = canRestore;
-  byId("recovery-restore-path-row").hidden = !canRestore || !byId("recovery-restore-keyfile").checked;
+  byId("recovery-save-keychain-option").hidden = !bootstrap.keychain_available;
+  const mode = document.querySelector('input[name="recovery-save-mode"]:checked')?.value || "none";
+  byId("recovery-restore-path-row").hidden = !canRestore || mode !== "disk";
 }
 
 async function validateRecoveryCode() {
@@ -1215,7 +1307,7 @@ async function validateRecoveryCode() {
 }
 byId("recovery-code-input").addEventListener("input", validateRecoveryCode);
 byId("recovery-use-yubikey").addEventListener("change", () => { byId("recovery-yubikey-fields").hidden = !byId("recovery-use-yubikey").checked; });
-byId("recovery-restore-keyfile").addEventListener("change", () => { byId("recovery-restore-path-row").hidden = !byId("recovery-restore-keyfile").checked; });
+document.querySelectorAll('input[name="recovery-save-mode"]').forEach((radio) => radio.addEventListener("change", renderRecoveryInspection));
 
 async function acceptScannedCode(code) {
   byId("recovery-code-input").value = code;
@@ -1331,7 +1423,11 @@ byId("recovery-qr-unlock-form").addEventListener("submit", async (event) => {
     formError("recovery-unlock-error", "Enter your Master Password.");
     return;
   }
-  const restore = recoveryInspection.can_restore_keyfile && byId("recovery-restore-keyfile").checked;
+  const saveMode = recoveryInspection.can_restore_keyfile
+    ? document.querySelector('input[name="recovery-save-mode"]:checked')?.value || "none"
+    : "none";
+  const enrollInKeychain = saveMode === "keychain";
+  const restore = saveMode === "disk";
   const restorePath = restore ? pathValue("recovery-restore-path") : null;
   if (restore && !restorePath) {
     formError("recovery-unlock-error", "Choose where to restore your .key file.");
@@ -1347,6 +1443,7 @@ byId("recovery-qr-unlock-form").addEventListener("submit", async (event) => {
       qrCode: code,
       qrPassphrase: recoveryInspection.uses_separate_passphrase ? byId("recovery-qr-passphrase").value : null,
       restoreKeyfilePath: restorePath,
+      enrollInKeychain,
       useYubikey,
       yubikeySerial: useYubikey ? serialArgument("recovery-yubikey-serial") : null,
       fido2Pin: useYubikey ? byId("recovery-fido-pin").value || null : null,
@@ -1355,7 +1452,7 @@ byId("recovery-qr-unlock-form").addEventListener("submit", async (event) => {
     if (response.restored_keyfile_path) rememberKeyfile(response.restored_keyfile_path);
     closeModal();
     await refreshStatus();
-    notify("Vault unlocked with your Recovery QR.");
+    notify(response.stored_in_keychain ? `Vault unlocked and device key sealed in ${keychainName()}.` : "Vault unlocked with your Recovery QR.");
   } catch (error) {
     formError("recovery-unlock-error", friendlyError(error));
   } finally {

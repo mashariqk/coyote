@@ -700,8 +700,10 @@ fn place_finder(matrix: &mut QrMatrix, row: isize, column: isize) {
 
 fn reserve_format(matrix: &mut QrMatrix) {
     for index in 0..=8 {
-        matrix.set(index, 8, false, true);
-        matrix.set(8, index, false, true);
+        if index != 6 {
+            matrix.set(index, 8, false, true);
+            matrix.set(8, index, false, true);
+        }
     }
     for column in 33..QR_V6_MODULES {
         matrix.set(8, column, false, true);
@@ -777,29 +779,17 @@ fn base_qr_matrix(data: &[u8]) -> Result<QrMatrix, VaultError> {
 }
 
 fn mask_bit(mask: u8, row: usize, column: usize) -> bool {
+    let product = row.saturating_mul(column);
+    let sum = row.saturating_add(column);
     match mask {
-        0 => (row + column).is_multiple_of(2),
+        0 => sum.is_multiple_of(2),
         1 => row.is_multiple_of(2),
         2 => column.is_multiple_of(3),
-        3 => (row + column).is_multiple_of(3),
+        3 => sum.is_multiple_of(3),
         4 => (row / 2 + column / 3).is_multiple_of(2),
-        5 => {
-            usize::from((row * column).is_multiple_of(2))
-                + usize::from((row * column).is_multiple_of(3))
-                == 0
-        }
-        6 => {
-            (usize::from((row * column).is_multiple_of(2))
-                + usize::from((row * column).is_multiple_of(3)))
-                % 2
-                == 0
-        }
-        7 => {
-            (usize::from((row + column).is_multiple_of(2))
-                + usize::from((row * column).is_multiple_of(3)))
-                % 2
-                == 0
-        }
+        5 => (product % 2) + (product % 3) == 0,
+        6 => ((product % 2) + (product % 3)).is_multiple_of(2),
+        7 => ((sum % 2) + (product % 3)).is_multiple_of(2),
         _ => false,
     }
 }
@@ -967,4 +957,158 @@ pub fn render_qr_unicode(modules: &[bool], size: usize) -> Result<String, VaultE
         row += 2;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        QR_TOTAL_CODEWORDS, QR_V6_MODULES, alphanumeric_data, base_qr_matrix, mask_bit, penalty,
+        place_format, rs_codewords,
+    };
+
+    #[test]
+    fn alphanumeric_payload_has_standard_mode_count_and_pair_packing() {
+        let data = alphanumeric_data(&"A".repeat(152));
+        assert!(data.is_ok());
+        let data = data.unwrap_or_default();
+        assert_eq!(
+            data.get(..8),
+            Some(&[0x24, 0xc1, 0xcc, 0x39, 0x87, 0x30, 0xe6, 0x1c][..])
+        );
+    }
+
+    #[test]
+    fn independent_function_map_matches_the_encoder() {
+        let data = alphanumeric_data(&"A".repeat(152)).unwrap_or_default();
+        let base = base_qr_matrix(&data).unwrap_or_else(|_| super::QrMatrix::new());
+        let mut independent = vec![false; QR_V6_MODULES * QR_V6_MODULES];
+        let mut mark = |row: isize, column: isize| {
+            if row >= 0 && column >= 0 && row < 41 && column < 41 {
+                independent[row as usize * 41 + column as usize] = true;
+            }
+        };
+        for (row, column) in [(0, 0), (0, 34), (34, 0)] {
+            for row_offset in -1..=7 {
+                for column_offset in -1..=7 {
+                    mark(row + row_offset, column + column_offset);
+                }
+            }
+        }
+        for index in 0..41 {
+            mark(6, index);
+            mark(index, 6);
+        }
+        for row in 32..=36 {
+            for column in 32..=36 {
+                mark(row, column);
+            }
+        }
+        for index in 0..=8 {
+            if index != 6 {
+                mark(index, 8);
+                mark(8, index);
+            }
+        }
+        for column in 33..41 {
+            mark(8, column);
+        }
+        for row in 33..41 {
+            mark(row, 8);
+        }
+        let differences = (0..QR_V6_MODULES)
+            .flat_map(|row| (0..QR_V6_MODULES).map(move |column| (row, column)))
+            .filter(|(row, column)| {
+                base.is_function(*row, *column) != independent[row * 41 + column]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(differences, Vec::new());
+    }
+
+    #[test]
+    fn repeated_payload_selected_mask_matches_the_integration_expectation() {
+        let data = alphanumeric_data(&"A".repeat(152)).unwrap_or_default();
+        let base = base_qr_matrix(&data).unwrap_or_else(|_| super::QrMatrix::new());
+        let mut best = None;
+        let mut best_modules = None;
+        let mut best_score = usize::MAX;
+        for mask in 0..=7 {
+            let mut candidate = base.clone();
+            for row in 0..QR_V6_MODULES {
+                for column in 0..QR_V6_MODULES {
+                    if !candidate.is_function(row, column) && mask_bit(mask, row, column) {
+                        let dark = !candidate.module(row, column);
+                        candidate.set(row, column, dark, false);
+                    }
+                }
+            }
+            place_format(&mut candidate, mask);
+            let score = penalty(&candidate);
+            if score < best_score {
+                best_score = score;
+                best = Some(mask);
+                best_modules = Some(candidate.modules);
+            }
+        }
+        assert_eq!(best, Some(2));
+        let encoded = super::encode_qr_v6_m(&"A".repeat(152)).unwrap_or_default();
+        assert_eq!(best_modules, Some(encoded));
+    }
+
+    #[test]
+    fn every_mask_reverses_to_the_original_interleaved_codewords() {
+        let data = alphanumeric_data(&"A".repeat(152)).unwrap_or_default();
+        let expected = rs_codewords(&data).unwrap_or_default();
+        let base = base_qr_matrix(&data);
+        assert!(base.is_ok());
+        let base = base.unwrap_or_else(|_| super::QrMatrix::new());
+        for mask in 0..=7 {
+            let mut candidate = base.clone();
+            for row in 0..QR_V6_MODULES {
+                for column in 0..QR_V6_MODULES {
+                    if !candidate.is_function(row, column) && mask_bit(mask, row, column) {
+                        let dark = !candidate.module(row, column);
+                        candidate.set(row, column, dark, false);
+                    }
+                }
+            }
+            place_format(&mut candidate, mask);
+            let mut bits = Vec::new();
+            let mut right = QR_V6_MODULES - 1;
+            let mut upward = true;
+            while right > 0 {
+                if right == 6 {
+                    right -= 1;
+                }
+                for step in 0..QR_V6_MODULES {
+                    let row = if upward {
+                        QR_V6_MODULES - 1 - step
+                    } else {
+                        step
+                    };
+                    for offset in 0..2 {
+                        let column = right - offset;
+                        if candidate.is_function(row, column) {
+                            continue;
+                        }
+                        bits.push(candidate.module(row, column) ^ mask_bit(mask, row, column));
+                    }
+                }
+                upward = !upward;
+                if right < 2 {
+                    break;
+                }
+                right -= 2;
+            }
+            let actual = bits
+                .chunks(8)
+                .take(QR_TOTAL_CODEWORDS)
+                .map(|chunk| {
+                    chunk
+                        .iter()
+                        .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "mask {mask}");
+        }
+    }
 }

@@ -3355,6 +3355,233 @@ fn crafted_recovery_code(m_cost: u32, t_cost: u8, p_cost: u8, flags: u8) -> Stri
     test_base32(&packet)
 }
 
+fn qr_test_module(modules: &[bool], row: usize, column: usize) -> bool {
+    modules[row * 41 + column]
+}
+
+fn qr_test_format_bits(mask: u8) -> u16 {
+    let data = u16::from(mask);
+    let mut remainder = data << 10;
+    for bit in (10..=14).rev() {
+        if remainder & (1 << bit) != 0 {
+            remainder ^= 0x537 << (bit - 10);
+        }
+    }
+    ((data << 10) | (remainder & 0x3ff)) ^ 0x5412
+}
+
+fn qr_test_mask(mask: u8, row: usize, column: usize) -> bool {
+    let product = row * column;
+    let sum = row + column;
+    match mask {
+        0 => sum.is_multiple_of(2),
+        1 => row.is_multiple_of(2),
+        2 => column.is_multiple_of(3),
+        3 => sum.is_multiple_of(3),
+        4 => (row / 2 + column / 3).is_multiple_of(2),
+        5 => product % 2 + product % 3 == 0,
+        6 => (product % 2 + product % 3).is_multiple_of(2),
+        7 => (sum % 2 + product % 3).is_multiple_of(2),
+        _ => unreachable!(),
+    }
+}
+
+fn qr_test_function_modules() -> Vec<bool> {
+    let mut function = vec![false; 41 * 41];
+    let mut mark = |row: isize, column: isize| {
+        if row >= 0 && column >= 0 && row < 41 && column < 41 {
+            function[row as usize * 41 + column as usize] = true;
+        }
+    };
+    for (row, column) in [(0, 0), (0, 34), (34, 0)] {
+        for row_offset in -1..=7 {
+            for column_offset in -1..=7 {
+                mark(row + row_offset, column + column_offset);
+            }
+        }
+    }
+    for index in 0..41 {
+        mark(6, index);
+        mark(index, 6);
+    }
+    for row in 32..=36 {
+        for column in 32..=36 {
+            mark(row, column);
+        }
+    }
+    for index in 0..=8 {
+        if index != 6 {
+            mark(index, 8);
+            mark(8, index);
+        }
+    }
+    for column in 33..41 {
+        mark(8, column);
+    }
+    for row in 33..41 {
+        mark(row, 8);
+    }
+    function
+}
+
+fn qr_test_gf_multiply(mut left: u8, mut right: u8) -> u8 {
+    let mut product = 0;
+    for _ in 0..8 {
+        if right & 1 != 0 {
+            product ^= left;
+        }
+        let high = left & 0x80;
+        left <<= 1;
+        if high != 0 {
+            left ^= 0x1d;
+        }
+        right >>= 1;
+    }
+    product
+}
+
+fn qr_test_gf_power(mut value: u8, mut exponent: usize) -> u8 {
+    let mut result = 1;
+    while exponent > 0 {
+        if exponent & 1 != 0 {
+            result = qr_test_gf_multiply(result, value);
+        }
+        value = qr_test_gf_multiply(value, value);
+        exponent >>= 1;
+    }
+    result
+}
+
+fn qr_test_decode(modules: &[bool]) -> (u8, String) {
+    assert_eq!(modules.len(), 41 * 41);
+    assert!(qr_test_module(modules, 6, 8));
+    assert!(qr_test_module(modules, 8, 6));
+    let observed = (0..=5)
+        .map(|index| u16::from(qr_test_module(modules, index, 8)) << index)
+        .chain([
+            u16::from(qr_test_module(modules, 7, 8)) << 6,
+            u16::from(qr_test_module(modules, 8, 8)) << 7,
+            u16::from(qr_test_module(modules, 8, 7)) << 8,
+        ])
+        .chain((9..15).map(|index| u16::from(qr_test_module(modules, 8, 14 - index)) << index))
+        .fold(0, |bits, bit| bits | bit);
+    let mask = (0..=7)
+        .find(|mask| qr_test_format_bits(*mask) == observed)
+        .expect("QR format information must have a valid BCH codeword");
+    let function = qr_test_function_modules();
+    let mut bits = Vec::new();
+    let mut right = 40;
+    let mut upward = true;
+    while right > 0 {
+        if right == 6 {
+            right -= 1;
+        }
+        for step in 0..41 {
+            let row = if upward { 40 - step } else { step };
+            for offset in 0..2 {
+                let column = right - offset;
+                if function[row * 41 + column] {
+                    continue;
+                }
+                bits.push(qr_test_module(modules, row, column) ^ qr_test_mask(mask, row, column));
+            }
+        }
+        upward = !upward;
+        if right < 2 {
+            break;
+        }
+        right -= 2;
+    }
+    assert_eq!(bits.len(), 172 * 8 + 7);
+    assert!(bits.iter().skip(172 * 8).all(|bit| !bit));
+    let codewords = bits
+        .chunks(8)
+        .take(172)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit))
+        })
+        .collect::<Vec<_>>();
+    for block in 0..4 {
+        let mut block_words = (0..27)
+            .map(|index| codewords[index * 4 + block])
+            .collect::<Vec<_>>();
+        block_words.extend((0..16).map(|index| codewords[108 + index * 4 + block]));
+        for root in 0..16 {
+            let x = qr_test_gf_power(2, root);
+            let syndrome = block_words.iter().fold(0u8, |value, coefficient| {
+                qr_test_gf_multiply(value, x) ^ coefficient
+            });
+            assert_eq!(syndrome, 0, "Reed-Solomon syndrome must be zero");
+        }
+    }
+    let mut data = Vec::with_capacity(108);
+    for block in 0..4 {
+        for index in 0..27 {
+            data.push(codewords[index * 4 + block]);
+        }
+    }
+    let data_bits = data
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |shift| byte & (1 << shift) != 0))
+        .collect::<Vec<_>>();
+    let read_bits = |offset: usize, count: usize| {
+        data_bits[offset..offset + count]
+            .iter()
+            .fold(0u32, |value, bit| (value << 1) | u32::from(*bit))
+    };
+    assert_eq!(read_bits(0, 4), 0b0010);
+    let length = read_bits(4, 9) as usize;
+    assert_eq!(length, 152);
+    let alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+    let mut offset = 13;
+    let mut decoded = String::new();
+    while decoded.len() + 1 < length {
+        let pair = read_bits(offset, 11);
+        decoded.push(char::from(alphabet[(pair / 45) as usize]));
+        decoded.push(char::from(alphabet[(pair % 45) as usize]));
+        offset += 11;
+    }
+    if decoded.len() < length {
+        decoded.push(char::from(alphabet[read_bits(offset, 6) as usize]));
+    }
+    (mask, decoded)
+}
+
+#[test]
+fn test_recovery_qr_matrix_independent_iso_18004_decoder_covers_all_masks() {
+    use coyote_vault_core::recovery_qr::encode_qr_v6_m;
+
+    let repeated = "A".repeat(152);
+    let repeated_matrix = encode_qr_v6_m(&repeated).unwrap();
+    assert_eq!(qr_test_decode(&repeated_matrix).1, repeated);
+
+    let mut seen = [false; 8];
+    let mut state = 0x43_59_51_31u64;
+    for _ in 0..256 {
+        let mut packet = [0u8; 95];
+        for byte in &mut packet {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        let code = test_base32(&packet);
+        let matrix = encode_qr_v6_m(&code).unwrap();
+        let (mask, decoded) = qr_test_decode(&matrix);
+        assert_eq!(decoded, code);
+        seen[usize::from(mask)] = true;
+        if seen.iter().all(|seen| *seen) {
+            return;
+        }
+    }
+    assert!(
+        seen.iter().all(|seen| *seen),
+        "all eight QR masks must be exercised"
+    );
+}
+
 #[test]
 fn test_recovery_qr_zero_oracle_roundtrip_keyfile_restoration_and_custom_binary_fallback() {
     use coyote_vault_core::recovery_qr::{
@@ -3475,12 +3702,8 @@ fn test_recovery_qr_rejects_crc_typos_reserved_flags_and_malicious_kdf_costs_pre
     )
     .unwrap();
     let mut typo = bundle.grouped_code.clone();
-    let index = typo.find('A').unwrap_or(0);
-    if index == 0 {
-        typo.replace_range(0..1, "A");
-    } else {
-        typo.replace_range(index..index + 1, "B");
-    }
+    let replacement = if typo.starts_with('A') { "B" } else { "A" };
+    typo.replace_range(0..1, replacement);
     let started = Instant::now();
     assert!(matches!(
         inspect_recovery_qr(&typo),

@@ -729,6 +729,11 @@ impl Vault {
         current_factors: UnlockFactors<'_>,
         updated_enrollment: NewSlotEnrollment<'_>,
     ) -> Result<Uuid, VaultError> {
+        if current_factors.target_slot_id.is_none() {
+            return Err(VaultError::Crypto(
+                "credential rotation requires an explicit human unlock slot",
+            ));
+        }
         let slot_id = self.reverify_current_slot(current_factors)?;
         let header = read_header(&self.conn)?;
         let prepared = prepare_slot(
@@ -788,16 +793,24 @@ impl Vault {
         self.reverify_current_slot(factors)
     }
 
-    fn reverify_current_slot(&self, factors: UnlockFactors<'_>) -> Result<Uuid, VaultError> {
+    pub fn verify_slot_with_default_keyfile(
+        &self,
+        factors: UnlockFactors<'_>,
+        default_keyfile: Option<&LockedKey>,
+    ) -> Result<Uuid, VaultError> {
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
         let commitment = header.identity_commitment();
         verify_slots_manifest(&self.dek, &header, &slots)?;
-        let (slot_id, dek) = try_unlock_slots(&slots, &commitment, &factors, None)?;
+        let (slot_id, dek) = try_unlock_slots(&slots, &commitment, &factors, default_keyfile)?;
         if !bool::from(dek.expose().ct_eq(self.dek.expose())) {
             return Err(VaultError::AuthenticationFailed);
         }
         Ok(slot_id)
+    }
+
+    fn reverify_current_slot(&self, factors: UnlockFactors<'_>) -> Result<Uuid, VaultError> {
+        self.verify_slot_with_default_keyfile(factors, None)
     }
 
     fn next_hlc_tick(&mut self) -> Result<HlcTimestamp, VaultError> {

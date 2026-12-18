@@ -33,6 +33,8 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 | Layer | Primitive / Construction | What It Protects Against |
 | :--- | :--- | :--- |
 | **Multi-Factor Unlock** | Master Password + 512-bit generated keyfile (or arbitrary binary keyfiles / YubiKey) | Renders leaked vault files immune to offline brute-force cracking, even if a user's memorized password is weak. |
+| **OS Device-Key Storage** | Per-slot device keys in macOS Keychain, Windows CurrentUser DPAPI, or Linux Secret Service | Desktop creation leaves no raw `.key` file by default; keychain read-back is verified, and headless sessions retain an explicit disk-keyfile fallback. |
+| **Zero-Oracle Recovery QR** | Optional `CYQ1` Argon2id + HKDF-SHA384 masked keyfile seed, public CRC-32, ISO/IEC 18004 Version 6-M | A printed sheet restores a lost device key without exposing plaintext or providing a password-verification oracle to someone who finds only the QR. |
 | **Key Derivation** | `Argon2id` (`256 MiB` RAM, `t=3`, `p=4`, RFC 9106 secret slot) → `HKDF-SHA384` | Memory-hard defense against GPU/ASIC cracking rigs paired with CNSA 2.0 hash strength. |
 | **Per-Write Subkey AEAD** | `AES-256-GCM` keyed via fresh 256-bit salt + `HKDF-SHA384` on every write | No AES key ever encrypts twice—eliminating 96-bit GCM nonce-collision risks across offline edits. |
 | **Post-Quantum Identity** | Hybrid `X25519` + `ML-KEM-1024` (FIPS 203 via formally verified `libcrux-ml-kem`) | Secures shared credentials against both classical cryptanalysis and quantum Shor's algorithm attacks. |
@@ -134,6 +136,9 @@ Coyote never accepts passwords via CLI flags or environment variables—all secr
 ```bash
 # 1. Create a new Coyote vault and 512-bit generated keyfile (coyote.key, mode 0600)
 ./target/release/coyote init
+
+# Or seal the generated device key in your OS keychain with zero .key file on disk
+./target/release/coyote init --keychain
 
 # 2. Store a new credential
 ./target/release/coyote add \
@@ -255,6 +260,8 @@ cargo run --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked
 cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
 cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
 ```
+
+Desktop vault creation uses the active OS keychain by default, with automatic manual-keyfile fallback on minimal headless Linux sessions. Security & sync can migrate and zero-wipe a legacy disk keyfile after authenticated read-back verification. The optional printable Recovery QR flow supports photo, camera, or typed-code recovery and can enroll the recovered device key without writing a `.key` file. Security mutations always re-verify a human password slot, including after Touch ID or Windows Hello unlock.
 
 The UI verifies and caches a live daemon connection, automatically retries a lost connection, and offers an explicit Retry action if startup fails. It polls lock state every five seconds, scrubs revealed fields on lock or navigation, and clears copied passwords after 20 seconds. Native open/save dialogs select vaults, keyfiles, attachments, and sync paths without exposing file contents to WebView JavaScript; macOS uses `osascript`, Windows uses native Forms dialogs, and Linux requires `zenity` or `kdialog` at runtime. File contents and sync operations are processed by the daemon. The frontend uses local ES modules and `textContent` only, with no CDN, remote script, or HTML-string injection API.
 

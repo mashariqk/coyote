@@ -1,0 +1,452 @@
+// Copyright 2026 Mashariq Khan and Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
+
+use coyote_vault_core::{VaultError, keyfile::derive_keyfile_slices_factor, memory::LockedKey};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(target_os = "windows")]
+use crate::{
+    biometrics::{create_private_directory, zero_wipe_and_remove_file},
+    ipc::write_new_private_file,
+};
+
+pub const KEYCHAIN_DIRECTORY: &str = "keychain";
+pub const SLOT_KEY_SERVICE: &str = "coyote.vault.slot-key.v1";
+#[cfg(target_os = "linux")]
+const MISSING_SLOT: &str = "00000000-0000-0000-0000-000000000000";
+
+pub trait KeychainProvider: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn is_available(&self) -> bool;
+    fn has_slot_key(&self, slot_id: &Uuid) -> bool;
+    fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError>;
+    fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError>;
+    fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError>;
+}
+
+pub fn keychain_directory(state_dir: &Path) -> PathBuf {
+    state_dir.join(KEYCHAIN_DIRECTORY)
+}
+
+pub fn canonicalize_slot_key_material(
+    keyfile_material: &str,
+) -> Result<Zeroizing<String>, VaultError> {
+    let trimmed = keyfile_material.trim_ascii();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || !trimmed.is_ascii()
+        || trimmed
+            .chars()
+            .any(|character| character.is_control() || character == '"' || character == '\'')
+    {
+        return Err(VaultError::InvalidKeyfile(
+            "keychain device key must be canonical printable ASCII".into(),
+        ));
+    }
+    let canonical = Zeroizing::new(format!("{trimmed}\n"));
+    let _ = derive_keyfile_slices_factor(&[canonical.as_bytes()])?;
+    Ok(canonical)
+}
+
+pub fn load_slot_locked_key(
+    provider: &dyn KeychainProvider,
+    slot_id: &Uuid,
+) -> Result<(LockedKey, Zeroizing<String>), VaultError> {
+    let material = provider.load_slot_key_material(slot_id)?;
+    let factor = derive_keyfile_slices_factor(&[material.as_bytes()])?;
+    Ok((factor, material))
+}
+
+pub struct SystemKeychainProvider {
+    #[cfg(target_os = "windows")]
+    state_dir: PathBuf,
+    #[cfg(target_os = "linux")]
+    available: OnceLock<bool>,
+}
+
+impl SystemKeychainProvider {
+    pub fn new(state_dir: PathBuf) -> Self {
+        #[cfg(not(target_os = "windows"))]
+        let _ = state_dir;
+        Self {
+            #[cfg(target_os = "windows")]
+            state_dir,
+            #[cfg(target_os = "linux")]
+            available: OnceLock::new(),
+        }
+    }
+}
+
+fn command_output(
+    command: &mut Command,
+    input: Option<&[u8]>,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(VaultError::Io)?;
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            VaultError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "keychain command stdin unavailable",
+            ))
+        })?;
+        stdin.write_all(input).map_err(VaultError::Io)?;
+        drop(stdin);
+    }
+    let mut output = child.wait_with_output().map_err(VaultError::Io)?;
+    output.stderr.zeroize();
+    if !output.status.success() {
+        output.stdout.zeroize();
+        return Err(VaultError::InvalidKeyfile(
+            "system keychain operation failed".into(),
+        ));
+    }
+    Ok(Zeroizing::new(output.stdout))
+}
+
+fn verify_stored_material(
+    provider: &dyn KeychainProvider,
+    slot_id: &Uuid,
+    expected: &Zeroizing<String>,
+) -> Result<(), VaultError> {
+    let loaded = provider.load_slot_key_material(slot_id)?;
+    if !bool::from(loaded.as_bytes().ct_eq(expected.as_bytes())) {
+        return Err(VaultError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "keychain read-back did not match the device key",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+impl KeychainProvider for SystemKeychainProvider {
+    fn backend_name(&self) -> &'static str {
+        "macos-keychain"
+    }
+
+    fn is_available(&self) -> bool {
+        Command::new("/usr/bin/security")
+            .arg("default-keychain")
+            .output()
+            .is_ok_and(|output| output.status.success() && !output.stdout.trim_ascii().is_empty())
+    }
+
+    fn has_slot_key(&self, slot_id: &Uuid) -> bool {
+        Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", SLOT_KEY_SERVICE, "-a"])
+            .arg(slot_id.to_string())
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
+        let canonical = canonicalize_slot_key_material(keyfile_material)?;
+        let command = Zeroizing::new(format!(
+            "add-generic-password -U -s \"{SLOT_KEY_SERVICE}\" -a \"{slot_id}\" -l \"Coyote Vault Device Key\" -w \"{}\"\n",
+            canonical.trim_ascii()
+        ));
+        let _ = command_output(
+            Command::new("/usr/bin/security").arg("-i"),
+            Some(command.as_bytes()),
+        )?;
+        verify_stored_material(self, slot_id, &canonical)
+    }
+
+    fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
+        let output = command_output(
+            Command::new("/usr/bin/security")
+                .args(["find-generic-password", "-s", SLOT_KEY_SERVICE, "-a"])
+                .arg(slot_id.to_string())
+                .arg("-w"),
+            None,
+        )?;
+        let text = std::str::from_utf8(output.as_slice())
+            .map_err(|_| VaultError::InvalidKeyfile("keychain returned invalid text".into()))?;
+        canonicalize_slot_key_material(text)
+    }
+
+    fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
+        if !self.has_slot_key(slot_id) {
+            return Ok(());
+        }
+        let _ = command_output(
+            Command::new("/usr/bin/security")
+                .args(["delete-generic-password", "-s", SLOT_KEY_SERVICE, "-a"])
+                .arg(slot_id.to_string()),
+            None,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn slot_blob_path(state_dir: &Path, slot_id: &Uuid) -> PathBuf {
+    keychain_directory(state_dir).join(format!("{slot_id}.dpapi"))
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_protect(input: &[u8], entropy: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let script = r#"
+Add-Type -AssemblyName System.Security;
+$plain = [Console]::In.ReadToEnd();
+$bytes = [Text.Encoding]::UTF8.GetBytes($plain);
+$entropy = [Text.Encoding]::UTF8.GetBytes($env:COYOTE_SLOT_ENTROPY);
+$protected = [Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, [Security.Cryptography.DataProtectionScope]::CurrentUser);
+[Console]::Out.Write([Convert]::ToBase64String($protected));
+[Array]::Clear($bytes, 0, $bytes.Length);
+[Array]::Clear($protected, 0, $protected.Length);
+"#;
+    command_output(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("COYOTE_SLOT_ENTROPY", entropy),
+        Some(input),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_unprotect(input: &[u8], entropy: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let script = r#"
+Add-Type -AssemblyName System.Security;
+$protected = [Convert]::FromBase64String([Console]::In.ReadToEnd());
+$entropy = [Text.Encoding]::UTF8.GetBytes($env:COYOTE_SLOT_ENTROPY);
+$bytes = [Security.Cryptography.ProtectedData]::Unprotect($protected, $entropy, [Security.Cryptography.DataProtectionScope]::CurrentUser);
+$stdout = [Console]::OpenStandardOutput();
+$stdout.Write($bytes, 0, $bytes.Length);
+[Array]::Clear($bytes, 0, $bytes.Length);
+[Array]::Clear($protected, 0, $protected.Length);
+"#;
+    command_output(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("COYOTE_SLOT_ENTROPY", entropy),
+        Some(input),
+    )
+}
+
+#[cfg(target_os = "windows")]
+impl KeychainProvider for SystemKeychainProvider {
+    fn backend_name(&self) -> &'static str {
+        "windows-dpapi"
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn has_slot_key(&self, slot_id: &Uuid) -> bool {
+        slot_blob_path(&self.state_dir, slot_id).is_file()
+    }
+
+    fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
+        let canonical = canonicalize_slot_key_material(keyfile_material)?;
+        create_private_directory(&keychain_directory(&self.state_dir))?;
+        let entropy = format!("coyote:v1:cnsa2:slot-key-dpapi:{slot_id}");
+        let protected = dpapi_protect(canonical.trim_ascii().as_bytes(), &entropy)?;
+        let directory = keychain_directory(&self.state_dir);
+        let temporary = directory.join(format!("{}.tmp", Uuid::new_v4()));
+        write_new_private_file(&temporary, protected.as_slice())?;
+        let destination = slot_blob_path(&self.state_dir, slot_id);
+        if let Err(error) = std::fs::rename(&temporary, &destination) {
+            let _ = zero_wipe_and_remove_file(&temporary);
+            return Err(VaultError::Io(error));
+        }
+        verify_stored_material(self, slot_id, &canonical)
+    }
+
+    fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
+        let encrypted = Zeroizing::new(std::fs::read(slot_blob_path(&self.state_dir, slot_id))?);
+        let entropy = format!("coyote:v1:cnsa2:slot-key-dpapi:{slot_id}");
+        let plaintext = dpapi_unprotect(encrypted.as_slice(), &entropy)?;
+        let text = std::str::from_utf8(plaintext.as_slice())
+            .map_err(|_| VaultError::InvalidKeyfile("keychain returned invalid text".into()))?;
+        canonicalize_slot_key_material(text)
+    }
+
+    fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
+        match zero_wipe_and_remove_file(&slot_blob_path(&self.state_dir, slot_id)) {
+            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl KeychainProvider for SystemKeychainProvider {
+    fn backend_name(&self) -> &'static str {
+        "linux-secret-service"
+    }
+
+    fn is_available(&self) -> bool {
+        *self.available.get_or_init(|| {
+            let bus_present =
+                std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
+            bus_present
+                && Command::new("secret-tool")
+                    .args([
+                        "lookup",
+                        "service",
+                        SLOT_KEY_SERVICE,
+                        "slot_id",
+                        MISSING_SLOT,
+                    ])
+                    .output()
+                    .is_ok_and(|output| {
+                        output.status.success() || output.stderr.trim_ascii().is_empty()
+                    })
+        })
+    }
+
+    fn has_slot_key(&self, slot_id: &Uuid) -> bool {
+        self.load_slot_key_material(slot_id).is_ok()
+    }
+
+    fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
+        let canonical = canonicalize_slot_key_material(keyfile_material)?;
+        let _ = command_output(
+            Command::new("secret-tool")
+                .args([
+                    "store",
+                    "--label=Coyote Vault Device Key",
+                    "service",
+                    SLOT_KEY_SERVICE,
+                    "slot_id",
+                ])
+                .arg(slot_id.to_string()),
+            Some(canonical.trim_ascii().as_bytes()),
+        )?;
+        verify_stored_material(self, slot_id, &canonical)
+    }
+
+    fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
+        let output = command_output(
+            Command::new("secret-tool")
+                .args(["lookup", "service", SLOT_KEY_SERVICE, "slot_id"])
+                .arg(slot_id.to_string()),
+            None,
+        )?;
+        let text = std::str::from_utf8(output.as_slice())
+            .map_err(|_| VaultError::InvalidKeyfile("keychain returned invalid text".into()))?;
+        canonicalize_slot_key_material(text)
+    }
+
+    fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
+        if !self.has_slot_key(slot_id) {
+            return Ok(());
+        }
+        let _ = command_output(
+            Command::new("secret-tool")
+                .args(["clear", "service", SLOT_KEY_SERVICE, "slot_id"])
+                .arg(slot_id.to_string()),
+            None,
+        )?;
+        Ok(())
+    }
+}
+
+pub struct SimulatedKeychainProvider {
+    available: AtomicBool,
+    slots: Mutex<BTreeMap<Uuid, Zeroizing<String>>>,
+}
+
+impl SimulatedKeychainProvider {
+    pub fn new() -> Self {
+        Self {
+            available: AtomicBool::new(true),
+            slots: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn set_available(&self, available: bool) {
+        self.available.store(available, Ordering::SeqCst);
+    }
+
+    pub fn stored_count(&self) -> usize {
+        self.slots.lock().map(|slots| slots.len()).unwrap_or(0)
+    }
+}
+
+impl Default for SimulatedKeychainProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeychainProvider for SimulatedKeychainProvider {
+    fn backend_name(&self) -> &'static str {
+        "simulated-keychain"
+    }
+
+    fn is_available(&self) -> bool {
+        self.available.load(Ordering::SeqCst)
+    }
+
+    fn has_slot_key(&self, slot_id: &Uuid) -> bool {
+        self.is_available()
+            && self
+                .slots
+                .lock()
+                .is_ok_and(|slots| slots.contains_key(slot_id))
+    }
+
+    fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        let canonical = canonicalize_slot_key_material(keyfile_material)?;
+        let expected = Zeroizing::new(canonical.as_str().to_owned());
+        let mut slots = self
+            .slots
+            .lock()
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?;
+        slots.insert(*slot_id, canonical);
+        drop(slots);
+        verify_stored_material(self, slot_id, &expected)
+    }
+
+    fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        let material = self
+            .slots
+            .lock()
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
+            .get(slot_id)
+            .map(|material| Zeroizing::new(material.as_str().to_owned()))
+            .ok_or_else(|| VaultError::InvalidKeyfile("device key is not enrolled".into()))?;
+        canonicalize_slot_key_material(&material)
+    }
+
+    fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
+        self.slots
+            .lock()
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
+            .remove(slot_id);
+        Ok(())
+    }
+}

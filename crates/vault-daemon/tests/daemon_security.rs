@@ -12,6 +12,7 @@ use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
     biometrics::SimulatedBiometricProvider,
     hardware::HardwareProviderFactory,
+    keychain::SimulatedKeychainProvider,
     protocol::{DaemonErrorKind, FactorCredentials, SensitiveString, SessionState},
 };
 use tempfile::TempDir;
@@ -92,6 +93,7 @@ fn initialize(client: &DaemonClient, root: &Path) -> Uuid {
             label: "primary".into(),
             keyfile_path: Some(root.join("vault.key")),
             generate_keyfile: true,
+            store_in_keychain: false,
         })
         .unwrap();
     match response {
@@ -421,6 +423,7 @@ fn initialize_at(client: &DaemonClient, vault_path: &Path, keyfile_path: &Path) 
             label: "primary".into(),
             keyfile_path: Some(keyfile_path.to_path_buf()),
             generate_keyfile: true,
+            store_in_keychain: false,
         })
         .unwrap();
     match response {
@@ -1066,6 +1069,7 @@ fn test_daemon_recovery_qr_reverification_unlock_and_verified_only_keyfile_resto
         qr_code: SensitiveString::new(&master_qr),
         qr_passphrase: None,
         restore_keyfile_path: Some(restored.clone()),
+        enroll_in_keychain: false,
         use_yubikey: false,
         yubikey_serial: None,
         fido2_pin: None,
@@ -1081,6 +1085,7 @@ fn test_daemon_recovery_qr_reverification_unlock_and_verified_only_keyfile_resto
             qr_code: SensitiveString::new(&master_qr),
             qr_passphrase: None,
             restore_keyfile_path: Some(restored.clone()),
+            enroll_in_keychain: false,
             use_yubikey: false,
             yubikey_serial: None,
             fido2_pin: None,
@@ -1121,6 +1126,7 @@ fn test_daemon_recovery_qr_reverification_unlock_and_verified_only_keyfile_resto
                 qr_code: SensitiveString::new(&separate_qr),
                 qr_passphrase: Some(SensitiveString::new("separate recovery passphrase")),
                 restore_keyfile_path: None,
+                enroll_in_keychain: false,
                 use_yubikey: false,
                 yubikey_serial: None,
                 fido2_pin: None,
@@ -1128,5 +1134,246 @@ fn test_daemon_recovery_qr_reverification_unlock_and_verified_only_keyfile_resto
             })
             .unwrap(),
         DaemonResponse::UnlockedWithRecoveryQr { .. }
+    ));
+}
+
+fn assert_no_disk_keyfiles(root: &Path) {
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_no_disk_keyfiles(&path);
+        } else {
+            assert_ne!(
+                path.extension().and_then(|value| value.to_str()),
+                Some("key")
+            );
+        }
+    }
+}
+
+fn keychain_credentials(password: &str) -> FactorCredentials {
+    FactorCredentials {
+        master_password: SensitiveString::new(password),
+        keyfile_paths: Vec::new(),
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    }
+}
+
+#[test]
+fn test_keychain_backed_init_unlock_qr_pairing_and_zero_disk_keyfile() {
+    let directory = TempDir::new().unwrap();
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let _server = DaemonServer::start_with_all_providers(
+        config(directory.path()),
+        biometric,
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let initialized = client
+        .request(&DaemonRequest::InitVault {
+            vault_path: directory.path().join("test.vault"),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            generate_keyfile: false,
+            store_in_keychain: true,
+        })
+        .unwrap();
+    let primary = match initialized {
+        DaemonResponse::Initialized {
+            slot_id,
+            ref keyfile_path,
+            stored_in_keychain,
+            ..
+        } => {
+            assert!(keyfile_path.is_none());
+            assert!(stored_in_keychain);
+            slot_id
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(keychain.stored_count(), 1);
+    assert_no_disk_keyfiles(directory.path());
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::InspectVault {
+                vault_path: directory.path().join("test.vault"),
+            })
+            .unwrap(),
+        DaemonResponse::VaultInspection { ref inspection }
+            if inspection.keychain_available && inspection.keychain_key_enrolled
+    ));
+
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                vault_path: directory.path().join("test.vault"),
+                credentials: keychain_credentials(HUMAN_PASSWORD),
+                target_slot_id: None,
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { slot_id, .. } if slot_id == primary
+    ));
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::EnrollBiometricSlot {
+                device_label: "this-device".into(),
+                current: keychain_credentials(HUMAN_PASSWORD),
+                yubikey_slot: None,
+                yubikey_fido2: false,
+                new_yubikey_serial: None,
+                new_fido2_pin: None,
+            })
+            .unwrap(),
+        DaemonResponse::BiometricEnrolled { .. }
+    ));
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithBiometric {
+                vault_path: directory.path().join("test.vault"),
+                slot_id: None,
+                yubikey_serial: None,
+                fido2_pin: None,
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { .. }
+    ));
+
+    let recovery_code = match client
+        .request(&DaemonRequest::GenerateRecoveryQr {
+            current: keychain_credentials(HUMAN_PASSWORD),
+            qr_passphrase: Some(SensitiveString::new("separate recovery passphrase")),
+        })
+        .unwrap()
+    {
+        DaemonResponse::RecoveryQrGenerated { ref qr } => qr.grouped_code.as_str().to_owned(),
+        _ => unreachable!(),
+    };
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::AddUnlockSlot {
+                label: "My YubiKey".into(),
+                current: keychain_credentials(HUMAN_PASSWORD),
+                new_password: None,
+                new_keyfile_path: None,
+                generate_keyfile: false,
+                reuse_current_keyfiles: true,
+                yubikey_slot: Some(2),
+                yubikey_fido2: false,
+                new_yubikey_serial: None,
+                new_fido2_pin: None,
+            })
+            .unwrap(),
+        DaemonResponse::SlotAdded { .. }
+    ));
+    let rotated_password = "rotated human master password";
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::RotateMasterPassword {
+                current: keychain_credentials(HUMAN_PASSWORD),
+                new_password: SensitiveString::new(rotated_password),
+            })
+            .unwrap(),
+        DaemonResponse::PasswordRotated { slot_id } if slot_id == primary
+    ));
+
+    let second_directory = TempDir::new().unwrap();
+    let second_keychain = Arc::new(SimulatedKeychainProvider::new());
+    let _second_server = DaemonServer::start_with_all_providers(
+        config(second_directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        second_keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let second_client = crate::client(second_directory.path());
+    assert!(matches!(
+        second_client
+            .request(&DaemonRequest::UnlockWithRecoveryQr {
+                vault_path: directory.path().join("test.vault"),
+                master_password: SensitiveString::new(rotated_password),
+                qr_code: SensitiveString::new(&recovery_code),
+                qr_passphrase: Some(SensitiveString::new("separate recovery passphrase")),
+                restore_keyfile_path: None,
+                enroll_in_keychain: true,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+                target_slot_id: Some(primary),
+            })
+            .unwrap(),
+        DaemonResponse::UnlockedWithRecoveryQr {
+            stored_in_keychain: true,
+            ..
+        }
+    ));
+    assert_eq!(second_keychain.stored_count(), 1);
+    assert_no_disk_keyfiles(directory.path());
+    assert_no_disk_keyfiles(second_directory.path());
+    second_client
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    assert!(matches!(
+        second_client
+            .request(&DaemonRequest::UnlockWithFactors {
+                vault_path: directory.path().join("test.vault"),
+                credentials: keychain_credentials(rotated_password),
+                target_slot_id: Some(primary),
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { slot_id, .. } if slot_id == primary
+    ));
+}
+
+#[test]
+fn test_migrate_legacy_disk_keyfile_to_keychain_and_shred_disk_copy() {
+    let directory = TempDir::new().unwrap();
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let _server = DaemonServer::start_with_all_providers(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let primary = initialize(&client, directory.path());
+    let keyfile = directory.path().join("vault.key");
+    assert!(keyfile.is_file());
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::MigrateKeyfileToKeychain {
+                current: credentials(directory.path()),
+                shred_source_files: true,
+            })
+            .unwrap(),
+        DaemonResponse::KeyfileMigrated { slot_id, ref shredded_paths }
+            if slot_id == primary && shredded_paths.len() == 1
+    ));
+    assert!(!keyfile.exists());
+    assert_eq!(keychain.stored_count(), 1);
+    assert!(matches!(
+        client.request(&DaemonRequest::ListSlots).unwrap(),
+        DaemonResponse::Slots { ref slots }
+            if slots.iter().any(|slot| slot.slot_id == primary && slot.keychain_backed)
+    ));
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                vault_path: directory.path().join("test.vault"),
+                credentials: keychain_credentials(HUMAN_PASSWORD),
+                target_slot_id: Some(primary),
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { slot_id, .. } if slot_id == primary
     ));
 }

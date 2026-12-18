@@ -30,11 +30,14 @@ use coyote_vault_core::{
     keyfile::{MAX_KEYFILE_BYTES, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::LockedKey,
     pqc::RecipientKeyBundle,
-    recovery_qr::{RecoveryPassphraseMode, inspect_recovery_qr, seal_keyfiles_to_recovery_qr},
+    recovery_qr::{
+        RecoveryPassphraseMode, inspect_recovery_qr, seal_keyfile_bytes_to_recovery_qr,
+        seal_keyfiles_to_recovery_qr,
+    },
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
-        FORMAT_VERSION, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
-        validate_folder_name, validate_slot_label,
+        FORMAT_VERSION, KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors,
+        Vault, validate_folder_name, validate_slot_label,
     },
     sync::{EncryptedSyncBundle, HlcTimestamp, SyncMergeReport},
 };
@@ -50,6 +53,10 @@ use crate::{
         zero_wipe_and_remove_file,
     },
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
+    keychain::{
+        KeychainProvider, SimulatedKeychainProvider, SystemKeychainProvider,
+        canonicalize_slot_key_material, keychain_directory, load_slot_locked_key,
+    },
     protocol::{
         AuthBootstrapFile, DaemonErrorKind, DaemonRequest, DaemonResponse, FactorCredentials,
         FileSummaryView, ItemSummaryView, ItemView, KeySlotView, RecoveryQrExportView,
@@ -110,6 +117,7 @@ struct ServerInner {
     runtime_dir: PathBuf,
     biometric: Arc<dyn BiometricProvider>,
     hardware_factory: Arc<dyn HardwareProviderFactory>,
+    keychain: Arc<dyn KeychainProvider>,
     kdf_params: KdfParams,
 }
 
@@ -125,12 +133,31 @@ impl DaemonServer {
         config: ServerConfig,
         biometric: Arc<dyn BiometricProvider>,
     ) -> Result<Self, VaultError> {
-        Self::start_with_providers(config, biometric, Arc::new(SystemHardwareProviderFactory))
+        Self::start_with_all_providers(
+            config,
+            biometric,
+            Arc::new(SimulatedKeychainProvider::new()),
+            Arc::new(SystemHardwareProviderFactory),
+        )
     }
 
     pub fn start_with_providers(
         config: ServerConfig,
         biometric: Arc<dyn BiometricProvider>,
+        hardware_factory: Arc<dyn HardwareProviderFactory>,
+    ) -> Result<Self, VaultError> {
+        Self::start_with_all_providers(
+            config,
+            biometric,
+            Arc::new(SimulatedKeychainProvider::new()),
+            hardware_factory,
+        )
+    }
+
+    pub fn start_with_all_providers(
+        config: ServerConfig,
+        biometric: Arc<dyn BiometricProvider>,
+        keychain: Arc<dyn KeychainProvider>,
         hardware_factory: Arc<dyn HardwareProviderFactory>,
     ) -> Result<Self, VaultError> {
         create_private_directory(&config.runtime_dir)?;
@@ -150,13 +177,14 @@ impl DaemonServer {
             Zeroizing::new(serde_json::to_vec(&auth).map_err(|_| VaultError::Serialization)?)
                 .as_slice(),
         )?;
-        let session = Session::with_hardware_factory(
+        let session = Session::with_all_providers(
             config.state_dir.clone(),
             Arc::clone(&biometric),
             config.idle_timeout,
             config.max_lifetime,
             config.allow_soft_biometric,
             Arc::clone(&hardware_factory),
+            Arc::clone(&keychain),
         );
         let inner = Arc::new(ServerInner {
             session: Mutex::new(session),
@@ -166,6 +194,7 @@ impl DaemonServer {
             runtime_dir: config.runtime_dir.clone(),
             biometric,
             hardware_factory,
+            keychain,
             kdf_params: config.kdf_params,
         });
         let accept_inner = Arc::clone(&inner);
@@ -199,7 +228,12 @@ impl DaemonServer {
     }
 
     pub fn start_system(config: ServerConfig, state_dir: PathBuf) -> Result<Self, VaultError> {
-        Self::start(config, Arc::new(SystemBiometricProvider::new(state_dir)))
+        Self::start_with_all_providers(
+            config,
+            Arc::new(SystemBiometricProvider::new(state_dir.clone())),
+            Arc::new(SystemKeychainProvider::new(state_dir)),
+            Arc::new(SystemHardwareProviderFactory),
+        )
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -812,13 +846,14 @@ fn process_request(
             ref qr_code,
             ref qr_passphrase,
             ref restore_keyfile_path,
+            enroll_in_keychain,
             use_yubikey,
             yubikey_serial,
             ref fido2_pin,
             target_slot_id,
         } => {
-            let (slot_id, item_count, restored_keyfile_path) = lock_session(inner)?
-                .unlock_with_recovery_qr(
+            let (slot_id, item_count, restored_keyfile_path, stored_in_keychain) =
+                lock_session(inner)?.unlock_with_recovery_qr(
                     vault_path.clone(),
                     SensitiveString::new(master_password.as_str()),
                     SensitiveString::new(qr_code.as_str()),
@@ -826,6 +861,7 @@ fn process_request(
                         .as_ref()
                         .map(|value| SensitiveString::new(value.as_str())),
                     restore_keyfile_path.clone(),
+                    enroll_in_keychain,
                     use_yubikey,
                     yubikey_serial,
                     fido2_pin
@@ -840,6 +876,7 @@ fn process_request(
                 item_count,
                 state: SessionState::Unlocked,
                 restored_keyfile_path,
+                stored_in_keychain,
             })
         }
         DaemonRequest::UnlockWithFactors {
@@ -935,6 +972,7 @@ fn process_request(
             ref label,
             ref keyfile_path,
             generate_keyfile,
+            store_in_keychain,
         } => init_vault(
             inner,
             vault_path.clone(),
@@ -942,8 +980,13 @@ fn process_request(
             label.clone(),
             keyfile_path.clone(),
             generate_keyfile,
+            store_in_keychain,
             now,
         ),
+        DaemonRequest::MigrateKeyfileToKeychain {
+            ref current,
+            shred_source_files,
+        } => migrate_keyfile_to_keychain(inner, current, shred_source_files, now),
         DaemonRequest::ListItems { folder_id } => {
             let items = lock_session(inner)?.with_vault(now, |vault| {
                 Ok(vault
@@ -1177,6 +1220,7 @@ fn process_request(
                         slot_id: slot.slot_id,
                         label: slot.label,
                         requires_keyfile: slot.requires_keyfile,
+                        keychain_backed: inner.keychain.has_slot_key(&slot.slot_id),
                         has_yubikey: slot.yubikey_config.is_some(),
                         created_at_unix: slot.created_at_unix,
                         active: slot.slot_id == active,
@@ -1383,6 +1427,9 @@ fn inspect_vault(
         valid_vault: false,
         biometric_available: inner.biometric.is_available(),
         biometric_backend: inner.biometric.backend_name().to_owned(),
+        keychain_available: inner.keychain.is_available(),
+        keychain_backend: inner.keychain.backend_name().to_owned(),
+        keychain_key_enrolled: false,
         biometric_enrolled: false,
         biometric_requires_yubikey: false,
         biometric_requires_fido2: false,
@@ -1413,6 +1460,10 @@ fn inspect_vault(
         if non_bio_slots.is_empty() {
             non_bio_slots = slots.iter().collect();
         }
+        inspection.keychain_key_enrolled = inner.keychain.is_available()
+            && non_bio_slots
+                .iter()
+                .any(|slot| slot.requires_keyfile && inner.keychain.has_slot_key(&slot.slot_id));
         inspection.password_requires_keyfile =
             !non_bio_slots.is_empty() && non_bio_slots.iter().all(|slot| slot.requires_keyfile);
         inspection.password_only_yubikey =
@@ -1421,6 +1472,140 @@ fn inspect_vault(
         inspection.has_fido2_slot = slots.iter().any(|slot| slot.is_fido2);
     }
     Ok(DaemonResponse::VaultInspection { inspection })
+}
+
+enum VerifiedKeyfileSource {
+    Disk(Vec<PathBuf>),
+    Keychain(Zeroizing<String>),
+    None,
+}
+
+struct VerifiedHumanCredentials {
+    slot: KeySlotSummary,
+    prepared: PreparedCredentials,
+    keyfile_source: VerifiedKeyfileSource,
+}
+
+fn verify_human_credentials_for_security_op(
+    inner: &Arc<ServerInner>,
+    current: &FactorCredentials,
+    now: Instant,
+) -> Result<VerifiedHumanCredentials, VaultError> {
+    let (_vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let mut disk_default = if current.keyfile_paths.is_empty() {
+        prepared.default_keyfile.take()
+    } else {
+        None
+    };
+    let mut session = lock_session(inner)?;
+    session.with_vault(now, |vault| {
+        let active = vault.unlocked_via_slot_id();
+        let mut candidates = vault
+            .list_slots()?
+            .into_iter()
+            .filter(|slot| !slot.label.starts_with("biometric:"))
+            .collect::<Vec<_>>();
+        let requested_hardware = current.use_yubikey || current.yubikey_serial.is_some();
+        candidates.sort_by_key(|slot| {
+            (
+                slot.slot_id != active,
+                slot.yubikey_config.is_some() != requested_hardware,
+                !slot.requires_keyfile,
+                slot.slot_id,
+            )
+        });
+        if candidates.is_empty() {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let mut last_error = VaultError::AuthenticationFailed;
+        for slot in &candidates {
+            prepared.use_yubikey = current.use_yubikey
+                || current.yubikey_serial.is_some()
+                || slot.yubikey_config.is_some();
+            if prepared.keyfile.is_none()
+                && current.keyfile_paths.is_empty()
+                && slot.requires_keyfile
+                && inner.keychain.is_available()
+                && let Ok((factor, material)) =
+                    load_slot_locked_key(inner.keychain.as_ref(), &slot.slot_id)
+            {
+                prepared.keyfile = Some(factor);
+                match vault
+                    .verify_slot_with_default_keyfile(prepared.factors(Some(slot.slot_id)), None)
+                {
+                    Ok(_) => {
+                        return Ok(VerifiedHumanCredentials {
+                            slot: slot.clone(),
+                            prepared,
+                            keyfile_source: VerifiedKeyfileSource::Keychain(material),
+                        });
+                    }
+                    Err(error) => {
+                        last_error = error;
+                        prepared.keyfile = None;
+                        continue;
+                    }
+                }
+            }
+            if prepared.keyfile.is_some() && !slot.requires_keyfile {
+                continue;
+            }
+            match vault.verify_slot_with_default_keyfile(
+                prepared.factors(Some(slot.slot_id)),
+                disk_default.as_ref(),
+            ) {
+                Ok(_) => {
+                    if slot.requires_keyfile && prepared.keyfile.is_none() {
+                        prepared.keyfile = disk_default.take();
+                    }
+                    let keyfile_source = if !slot.requires_keyfile {
+                        VerifiedKeyfileSource::None
+                    } else if !current.keyfile_paths.is_empty() {
+                        VerifiedKeyfileSource::Disk(current.keyfile_paths.clone())
+                    } else if let Some(path) = &current.default_keyfile_path {
+                        VerifiedKeyfileSource::Disk(vec![path.clone()])
+                    } else {
+                        VerifiedKeyfileSource::Disk(active_keyfiles.clone())
+                    };
+                    return Ok(VerifiedHumanCredentials {
+                        slot: slot.clone(),
+                        prepared,
+                        keyfile_source,
+                    });
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        if prepared.keyfile.is_none()
+            && current.keyfile_paths.is_empty()
+            && disk_default.is_none()
+            && !active_keyfiles.is_empty()
+        {
+            prepared.keyfile = derive_optional_keyfiles(&active_keyfiles)?;
+            for slot in &candidates {
+                if !slot.requires_keyfile {
+                    continue;
+                }
+                prepared.use_yubikey = current.use_yubikey
+                    || current.yubikey_serial.is_some()
+                    || slot.yubikey_config.is_some();
+                match vault
+                    .verify_slot_with_default_keyfile(prepared.factors(Some(slot.slot_id)), None)
+                {
+                    Ok(_) => {
+                        return Ok(VerifiedHumanCredentials {
+                            slot: slot.clone(),
+                            prepared,
+                            keyfile_source: VerifiedKeyfileSource::Disk(active_keyfiles.clone()),
+                        });
+                    }
+                    Err(error) => last_error = error,
+                }
+            }
+        }
+        Err(last_error)
+    })
 }
 
 fn generate_recovery_qr(
@@ -1435,43 +1620,33 @@ fn generate_recovery_qr(
     {
         return Err(VaultError::Crypto("recovery QR passphrase cannot be empty"));
     }
-    let (_vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
-    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
-    let bundle = lock_session(inner)?.with_vault(now, |vault| {
-        if !vault.unlocked_slot_requires_keyfile() && current.keyfile_paths.is_empty() {
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let (secret, mode) = if let Some(passphrase) = qr_passphrase {
+        (
+            SecretString::from(passphrase.as_str().to_owned()),
+            RecoveryPassphraseMode::SeparatePassphrase,
+        )
+    } else {
+        (
+            SecretString::from(current.master_password.as_str().to_owned()),
+            RecoveryPassphraseMode::MasterPassword,
+        )
+    };
+    let params = fresh_kdf_params(inner)?;
+    let bundle = match verified.keyfile_source {
+        VerifiedKeyfileSource::Keychain(material) => {
+            seal_keyfile_bytes_to_recovery_qr(&[material.as_bytes()], &secret, mode, &params)?
+        }
+        VerifiedKeyfileSource::Disk(paths) if !paths.is_empty() => {
+            let path_refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+            seal_keyfiles_to_recovery_qr(&path_refs, &secret, mode, &params)?
+        }
+        _ => {
             return Err(VaultError::InvalidKeyfile(
                 "this unlock method does not use a keyfile".into(),
             ));
         }
-        prepared.apply_default_keyfile(vault.unlocked_slot_requires_keyfile());
-        if prepared.keyfile.is_none() && current.keyfile_paths.is_empty() {
-            prepared.keyfile = derive_optional_keyfiles(&active_keyfiles)?;
-        }
-        vault.verify_current_slot(prepared.factors(Some(vault.unlocked_via_slot_id())))?;
-        let paths = if current.keyfile_paths.is_empty() {
-            active_keyfiles.as_slice()
-        } else {
-            current.keyfile_paths.as_slice()
-        };
-        if paths.is_empty() {
-            return Err(VaultError::InvalidKeyfile(
-                "this unlock method does not use a keyfile".into(),
-            ));
-        }
-        let path_refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-        let (secret, mode) = if let Some(passphrase) = qr_passphrase {
-            (
-                SecretString::from(passphrase.as_str().to_owned()),
-                RecoveryPassphraseMode::SeparatePassphrase,
-            )
-        } else {
-            (
-                SecretString::from(current.master_password.as_str().to_owned()),
-                RecoveryPassphraseMode::MasterPassword,
-            )
-        };
-        seal_keyfiles_to_recovery_qr(&path_refs, &secret, mode, &fresh_kdf_params(inner)?)
-    })?;
+    };
     Ok(DaemonResponse::RecoveryQrGenerated {
         qr: RecoveryQrExportView {
             compact_code: SensitiveString::new(bundle.compact_code),
@@ -1485,6 +1660,84 @@ fn generate_recovery_qr(
     })
 }
 
+fn migrate_keyfile_to_keychain(
+    inner: &Arc<ServerInner>,
+    current: &FactorCredentials,
+    shred_source_files: bool,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if !inner.keychain.is_available() {
+        return Err(VaultError::InvalidKeyfile(
+            "system keychain is unavailable".into(),
+        ));
+    }
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let VerifiedKeyfileSource::Disk(paths) = verified.keyfile_source else {
+        return Err(VaultError::InvalidKeyfile(
+            "the active unlock method does not use a disk keyfile".into(),
+        ));
+    };
+    if paths.len() != 1 {
+        return Err(VaultError::InvalidKeyfile(
+            "migrate exactly one standard Coyote keyfile at a time".into(),
+        ));
+    }
+    let path = paths.first().ok_or_else(|| {
+        VaultError::InvalidKeyfile("a disk keyfile is required for migration".into())
+    })?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 128 {
+        return Err(VaultError::InvalidKeyfile(
+            "only standard Coyote .key files can be migrated directly".into(),
+        ));
+    }
+    let bytes = Zeroizing::new(fs::read(path)?);
+    let text = std::str::from_utf8(bytes.as_slice()).map_err(|_| {
+        VaultError::InvalidKeyfile(
+            "custom binary keyfiles cannot be migrated directly; create a standard Backup Keyfile first".into(),
+        )
+    })?;
+    let canonical = canonicalize_slot_key_material(text)?;
+    let compact = canonical.trim_ascii();
+    let seed = Zeroizing::new(STANDARD_NO_PAD.decode(compact).map_err(|_| {
+        VaultError::InvalidKeyfile(
+            "only standard Coyote .key files can be migrated directly".into(),
+        )
+    })?);
+    if seed.len() != 64
+        || format!("{}\n", STANDARD_NO_PAD.encode(seed.as_slice())) != canonical.as_str()
+    {
+        return Err(VaultError::InvalidKeyfile(
+            "only standard Coyote .key files can be migrated directly".into(),
+        ));
+    }
+    let slot_id = verified.slot.slot_id;
+    inner
+        .keychain
+        .store_slot_key(&slot_id, canonical.as_str())?;
+    let (stored_factor, _) = load_slot_locked_key(inner.keychain.as_ref(), &slot_id)?;
+    let expected = verified.prepared.keyfile.as_ref().ok_or_else(|| {
+        VaultError::InvalidKeyfile("the active human slot has no keyfile factor".into())
+    })?;
+    if !bool::from(stored_factor.expose().ct_eq(expected.expose())) {
+        return Err(VaultError::InvalidKeyfile(
+            "keychain read-back did not match the active keyfile".into(),
+        ));
+    }
+    let shredded_paths = if shred_source_files {
+        zero_wipe_and_remove_file(path)?;
+        lock_session(inner)?.clear_active_keyfile_paths();
+        paths
+    } else {
+        Vec::new()
+    };
+    Ok(DaemonResponse::KeyfileMigrated {
+        slot_id,
+        shredded_paths,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn init_vault(
     inner: &Arc<ServerInner>,
     vault_path: PathBuf,
@@ -1492,10 +1745,21 @@ fn init_vault(
     label: String,
     keyfile_path: Option<PathBuf>,
     generate_keyfile: bool,
+    store_in_keychain: bool,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     validate_slot_label(&label)?;
     validate_master_password(&master_password)?;
+    if store_in_keychain && keyfile_path.is_some() {
+        return Err(VaultError::InvalidKeyfile(
+            "keychain initialization cannot also write a disk keyfile".into(),
+        ));
+    }
+    if store_in_keychain && !inner.keychain.is_available() {
+        return Err(VaultError::InvalidKeyfile(
+            "system keychain is unavailable; choose a separate disk keyfile".into(),
+        ));
+    }
     if lock_session(inner)?.status(now)?.state == SessionState::Unlocked {
         return Err(VaultError::Crypto(
             "lock the active vault before initialization",
@@ -1523,11 +1787,15 @@ fn init_vault(
     let runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
     let biometrics =
         resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
+    let keychain_state = resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?;
     if vault_path.starts_with(&runtime)
         || vault_path.starts_with(&biometrics)
-        || keyfile_path
-            .as_ref()
-            .is_some_and(|path| path.starts_with(&runtime) || path.starts_with(&biometrics))
+        || vault_path.starts_with(&keychain_state)
+        || keyfile_path.as_ref().is_some_and(|path| {
+            path.starts_with(&runtime)
+                || path.starts_with(&biometrics)
+                || path.starts_with(&keychain_state)
+        })
     {
         return Err(VaultError::Crypto(
             "initialization paths overlap protected daemon state",
@@ -1545,15 +1813,30 @@ fn init_vault(
     }
     let mut generated = false;
     let mut initialized = false;
+    let mut enrolled_keychain_slot = None;
     let outcome = (|| {
-        if generate_keyfile && let Some(path) = &keyfile_path {
+        let keychain_material = if store_in_keychain {
+            Some(generate_keyfile_bytes()?)
+        } else {
+            None
+        };
+        if generate_keyfile
+            && !store_in_keychain
+            && let Some(path) = &keyfile_path
+        {
             write_new_private_file(path, generate_keyfile_bytes()?.as_bytes())?;
             generated = true;
         }
-        let keyfile = keyfile_path
-            .as_ref()
-            .map(|path| derive_keyfiles_factor(&[path.as_path()]))
-            .transpose()?;
+        let keyfile = if let Some(material) = &keychain_material {
+            Some(coyote_vault_core::keyfile::derive_keyfile_slices_factor(
+                &[material.as_bytes()],
+            )?)
+        } else {
+            keyfile_path
+                .as_ref()
+                .map(|path| derive_keyfiles_factor(&[path.as_path()]))
+                .transpose()?
+        };
         let password = SecretString::from(master_password.as_str().to_owned());
         let vault = Vault::init_with_enrollment(
             &vault_path,
@@ -1566,11 +1849,16 @@ fn init_vault(
             },
         )?;
         initialized = true;
+        if let Some(material) = &keychain_material {
+            let slot_id = vault.unlocked_via_slot_id();
+            inner.keychain.store_slot_key(&slot_id, material.as_str())?;
+            enrolled_keychain_slot = Some(slot_id);
+        }
         let public_key = RecipientKeyBundle::from_public_key(vault.public_key());
         let active_keyfile_paths = keyfile_path.iter().cloned().collect();
         let (slot_id, _) = lock_session(inner)?.adopt_vault(
             vault,
-            vault_path,
+            vault_path.clone(),
             password,
             keyfile,
             active_keyfile_paths,
@@ -1581,15 +1869,22 @@ fn init_vault(
         Ok(DaemonResponse::Initialized {
             slot_id,
             keyfile_path: keyfile_path.clone(),
+            stored_in_keychain: store_in_keychain,
             public_key,
         })
     })();
-    if outcome.is_err()
-        && generated
-        && !initialized
-        && let Some(path) = keyfile_path
-    {
-        let _ = zero_wipe_and_remove_file(&path);
+    if outcome.is_err() {
+        if store_in_keychain {
+            if let Some(slot_id) = enrolled_keychain_slot {
+                let _ = inner.keychain.delete_slot_key(&slot_id);
+            }
+            let _ = zero_wipe_and_remove_file(&vault_path);
+        } else if generated
+            && !initialized
+            && let Some(path) = keyfile_path
+        {
+            let _ = zero_wipe_and_remove_file(&path);
+        }
     }
     outcome
 }
@@ -1634,12 +1929,6 @@ impl PreparedCredentials {
             provider: factory.create(credentials.yubikey_serial, pin),
             use_yubikey: credentials.use_yubikey || credentials.yubikey_serial.is_some(),
         })
-    }
-
-    fn apply_default_keyfile(&mut self, requires_keyfile: bool) {
-        if self.keyfile.is_none() && requires_keyfile {
-            self.keyfile = self.default_keyfile.take();
-        }
     }
 
     fn factors(&self, target_slot_id: Option<Uuid>) -> UnlockFactors<'_> {
@@ -1714,12 +2003,19 @@ fn add_unlock_slot(
         yubikey_slot,
         yubikey_fido2,
     )?;
-    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let verified_slot = verified.slot;
+    let keychain_material = match verified.keyfile_source {
+        VerifiedKeyfileSource::Keychain(material) => Some(material),
+        _ => None,
+    };
+    let prepared = verified.prepared;
     let mut session = lock_session(inner)?;
     let vault_path = resolve_path_preserving_leaf(&session.current_vault_path(now)?)?;
     let runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
     let biometrics =
         resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
+    let keychain_state = resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?;
     let sidecars = ["-wal", "-shm", "-journal"].map(|suffix| {
         let mut path = vault_path.as_os_str().to_os_string();
         path.push(suffix);
@@ -1728,6 +2024,7 @@ fn add_unlock_slot(
     if let Some(path) = &new_keyfile_path
         && (path.starts_with(&runtime)
             || path.starts_with(&biometrics)
+            || path.starts_with(&keychain_state)
             || path == &vault_path
             || sidecars.contains(path))
     {
@@ -1744,9 +2041,7 @@ fn add_unlock_slot(
     );
     let mut generated = false;
     let outcome = session.with_vault_mut(now, |vault| {
-        prepared.apply_default_keyfile(vault.unlocked_slot_requires_keyfile());
-        let active = vault.unlocked_via_slot_id();
-        vault.add_slot_with(prepared.factors(Some(active)), || {
+        vault.add_slot_with(prepared.factors(Some(verified_slot.slot_id)), || {
             let keyfile_factor = if let Some(path) = &new_keyfile_path {
                 if generate_keyfile {
                     write_new_private_file(path, generate_keyfile_bytes()?.as_bytes())?;
@@ -1754,18 +2049,11 @@ fn add_unlock_slot(
                 }
                 Some(derive_keyfiles_factor(&[path.as_path()])?)
             } else if reuse_current_keyfiles {
-                let reused = derive_optional_keyfiles(&current.keyfile_paths)?.or_else(|| {
-                    current
-                        .default_keyfile_path
-                        .as_ref()
-                        .and_then(|path| derive_keyfiles_factor(&[path.as_path()]).ok())
-                });
-                if reused.is_none() {
-                    return Err(VaultError::InvalidKeyfile(
-                        "the active keyfile is required to reuse it".into(),
-                    ));
-                }
-                reused
+                let factor = prepared.keyfile.as_ref().ok_or_else(|| {
+                    VaultError::InvalidKeyfile("the active keyfile is required to reuse it".into())
+                })?;
+                let mut copied = Zeroizing::new(*factor.expose());
+                Some(LockedKey::from_mut_array(&mut copied)?)
             } else {
                 None
             };
@@ -1787,6 +2075,12 @@ fn add_unlock_slot(
         let _ = zero_wipe_and_remove_file(path);
     }
     let slot_id = outcome?;
+    if reuse_current_keyfiles
+        && new_keyfile_path.is_none()
+        && let Some(material) = &keychain_material
+    {
+        inner.keychain.store_slot_key(&slot_id, material.as_str())?;
+    }
     Ok(DaemonResponse::SlotAdded {
         slot_id,
         keyfile_path: new_keyfile_path.clone(),
@@ -1800,20 +2094,14 @@ fn rotate_master_password(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     validate_master_password(new_password)?;
-    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let prepared = verified.prepared;
+    let slot = verified.slot;
     let mut session = lock_session(inner)?;
     let result = session.with_vault_mut(now, |vault| {
-        let active = vault.unlocked_via_slot_id();
-        let slot = vault
-            .list_slots()?
-            .into_iter()
-            .find(|slot| slot.slot_id == active)
-            .ok_or(VaultError::AuthenticationFailed)?;
-        prepared.apply_default_keyfile(slot.requires_keyfile);
-        prepared.use_yubikey |= slot.yubikey_config.is_some();
         let password = SecretString::from(new_password.as_str().to_owned());
         vault.rotate_slot_credentials(
-            prepared.factors(Some(active)),
+            prepared.factors(Some(slot.slot_id)),
             NewSlotEnrollment {
                 label: slot.label,
                 master_password: &password,
@@ -1841,7 +2129,9 @@ fn revoke_slot(
     biometric_slot: bool,
 ) -> Result<(), VaultError> {
     let biometric_slot = biometric_slot || biometric_file(&inner.state_dir, &slot_id).is_file();
-    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let prepared = verified.prepared;
+    let human_slot_id = verified.slot.slot_id;
     let mut session = lock_session(inner)?;
     let targets_active_slot = session.with_vault(now, |vault| {
         Ok(vault.unlocked_via_slot_id() == slot_id && allow_active)
@@ -1853,8 +2143,7 @@ fn revoke_slot(
                 "revoking the active slot requires explicit confirmation",
             ));
         }
-        prepared.apply_default_keyfile(vault.unlocked_slot_requires_keyfile());
-        let factors = prepared.factors(Some(active));
+        let factors = prepared.factors(Some(human_slot_id));
         if biometric_slot {
             revoke_biometric_slot(
                 vault,
@@ -1871,7 +2160,9 @@ fn revoke_slot(
     if targets_active_slot {
         session.clear_soft_capsule();
     }
-    result
+    result?;
+    let _ = inner.keychain.delete_slot_key(&slot_id);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1898,10 +2189,11 @@ fn enroll_biometric(
         yubikey_slot,
         yubikey_fido2,
     )?;
-    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let prepared = verified.prepared;
+    let human_slot_id = verified.slot.slot_id;
     let slot_id = lock_session(inner)?.with_vault_mut(now, |vault| {
-        prepared.apply_default_keyfile(vault.unlocked_slot_requires_keyfile());
-        let factors = prepared.factors(Some(vault.unlocked_via_slot_id()));
+        let factors = prepared.factors(Some(human_slot_id));
         enroll_biometric_slot(
             vault,
             factors,
@@ -2170,6 +2462,7 @@ fn is_protected_path(
     let resolved_bio =
         resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
     let resolved_runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
+    let resolved_keychain = resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?;
     let resolved_default_key = resolve_path_preserving_leaf(&inner.state_dir.join("coyote.key"))?;
     let resolved_vault_sibling_key = resolved_vault.parent().map(|dir| dir.join("coyote.key"));
     let vault_sidecars = ["-wal", "-shm", "-journal"]
@@ -2187,6 +2480,7 @@ fn is_protected_path(
             .as_ref()
             .is_some_and(|path| candidate == *path)
         || candidate.starts_with(&resolved_bio)
+        || candidate.starts_with(&resolved_keychain)
         || candidate.starts_with(&resolved_runtime)
     {
         return Ok(true);

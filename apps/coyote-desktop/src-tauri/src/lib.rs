@@ -29,7 +29,8 @@ const MAX_SECRET_BYTES: usize = 1024 * 1024;
 pub struct DesktopInner {
     runtime_dir: PathBuf,
     state_dir: PathBuf,
-    vault_path: PathBuf,
+    default_vault_path: PathBuf,
+    active_vault_path: Mutex<PathBuf>,
     start_daemon: bool,
     spawn_lock: Mutex<()>,
     client_cache: Mutex<Option<Arc<DaemonClient>>>,
@@ -58,7 +59,8 @@ impl DesktopState {
         Ok(Self {
             inner: Arc::new(DesktopInner {
                 runtime_dir,
-                vault_path: state_dir.join("coyote.vault"),
+                default_vault_path: state_dir.join("coyote.vault"),
+                active_vault_path: Mutex::new(state_dir.join("coyote.vault")),
                 state_dir,
                 start_daemon: true,
                 spawn_lock: Mutex::new(()),
@@ -805,6 +807,13 @@ fn credentials(
 }
 
 impl DesktopInner {
+    fn active_vault_path(&self) -> Result<PathBuf, String> {
+        self.active_vault_path
+            .lock()
+            .map(|path| path.clone())
+            .map_err(|_| "active vault path is unavailable".into())
+    }
+
     fn default_keyfile_path(
         &self,
         vault_path: &Path,
@@ -862,17 +871,35 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
         } else {
             "other"
         };
+        let (keychain_available, keychain_backend) = match send(&state, DaemonRequest::Status)? {
+            DaemonResponse::Status { ref status } => {
+                (status.keychain_available, status.keychain_backend.clone())
+            }
+            _ => return Err("daemon returned an unexpected status response".into()),
+        };
         Ok(serde_json::json!({
-            "default_vault_path": state.vault_path,
+            "default_vault_path": state.default_vault_path,
             "default_keyfile_path": state.state_dir.join("coyote.key"),
             "remembered_vault_path": remembered_vault_path,
             "home_dir": home_dir,
             "platform": platform,
+            "keychain_available": keychain_available,
+            "keychain_backend": keychain_backend,
         }))
     })
 }
 
+fn set_active_vault(state: &DesktopState, vault_path: PathBuf) -> Result<(), String> {
+    let mut active = state
+        .active_vault_path
+        .lock()
+        .map_err(|_| "active vault path is unavailable".to_owned())?;
+    *active = vault_path;
+    Ok(())
+}
+
 fn remember_vault(state: &DesktopState, vault_path: &Path) -> Result<(), String> {
+    set_active_vault(state, vault_path.to_path_buf())?;
     let path = state.state_dir.join("desktop-prefs.json");
     if path
         .symlink_metadata()
@@ -915,12 +942,9 @@ async fn inspect_vault(
     vault_path: PathBuf,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
-            &state,
-            DaemonRequest::InspectVault {
-                vault_path: path(vault_path)?,
-            },
-        )
+        let vault_path = path(vault_path)?;
+        set_active_vault(&state, vault_path.clone())?;
+        send(&state, DaemonRequest::InspectVault { vault_path })
     })
 }
 
@@ -942,16 +966,21 @@ async fn init_vault(
     vault_path: Option<PathBuf>,
     keyfile_path: Option<PathBuf>,
     generate_keyfile: bool,
+    store_in_keychain: bool,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         let vault_path = vault_path
             .map(path)
             .transpose()?
-            .unwrap_or_else(|| state.vault_path.clone());
-        let keyfile_path = keyfile_path
-            .map(path)
-            .transpose()?
-            .or_else(|| Some(state.state_dir.join("coyote.key")));
+            .map_or_else(|| state.active_vault_path(), path)?;
+        let keyfile_path = if store_in_keychain {
+            None
+        } else {
+            keyfile_path
+                .map(path)
+                .transpose()?
+                .or_else(|| Some(state.state_dir.join("coyote.key")))
+        };
         let response = send(
             &state,
             DaemonRequest::InitVault {
@@ -960,6 +989,7 @@ async fn init_vault(
                 label: required_text(label, "slot label", 64)?,
                 keyfile_path,
                 generate_keyfile,
+                store_in_keychain,
             },
         )?;
         if let DaemonResponse::Initialized { keyfile_path, .. } = &response {
@@ -985,7 +1015,7 @@ async fn unlock_vault(
         let vault_path = vault_path
             .map(path)
             .transpose()?
-            .unwrap_or_else(|| state.vault_path.clone());
+            .map_or_else(|| state.active_vault_path(), path)?;
         let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         let active_keyfile = keyfile_paths
             .first()
@@ -1027,7 +1057,7 @@ async fn unlock_biometric(
         let vault_path = vault_path
             .map(path)
             .transpose()?
-            .unwrap_or_else(|| state.vault_path.clone());
+            .map_or_else(|| state.active_vault_path(), path)?;
         let response = send(
             &state,
             DaemonRequest::UnlockWithBiometric {
@@ -1395,7 +1425,7 @@ async fn enroll_biometric(
     new_fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.vault_path.clone();
+        let vault_path = state.active_vault_path()?;
         let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         send(
             &state,
@@ -1438,7 +1468,7 @@ async fn add_unlock_slot(
     new_fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.vault_path.clone();
+        let vault_path = state.active_vault_path()?;
         let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         send(
             &state,
@@ -1479,7 +1509,7 @@ async fn rotate_master_password(
     new_password: SensitiveString,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.vault_path.clone();
+        let vault_path = state.active_vault_path()?;
         let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         send(
             &state,
@@ -1512,7 +1542,7 @@ async fn revoke_slot(
     fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.vault_path.clone();
+        let vault_path = state.active_vault_path()?;
         let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         let current = credentials(
             current_password,
@@ -1566,7 +1596,7 @@ async fn generate_recovery_qr(
     qr_passphrase: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.vault_path.clone();
+        let vault_path = state.active_vault_path()?;
         let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         send(
             &state,
@@ -1589,6 +1619,86 @@ async fn generate_recovery_qr(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+async fn migrate_keyfile_to_keychain(
+    state: State<'_, DesktopState>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    shred_source_files: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let vault_path = state.active_vault_path()?;
+        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+        let response = send(
+            &state,
+            DaemonRequest::MigrateKeyfileToKeychain {
+                current: credentials(
+                    current_password,
+                    keyfile_paths,
+                    default_keyfile_path,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+                shred_source_files,
+            },
+        )?;
+        if matches!(response, DaemonResponse::KeyfileMigrated { .. }) && shred_source_files {
+            set_active_keyfile(&state, None);
+        }
+        Ok(response)
+    })
+}
+
+#[tauri::command]
+async fn check_risky_keyfile_path(
+    vault_path: PathBuf,
+    keyfile_path: PathBuf,
+) -> Result<Option<String>, String> {
+    let vault_path = path(vault_path)?;
+    let keyfile_path = path(keyfile_path)?;
+    let same_directory = match (vault_path.parent(), keyfile_path.parent()) {
+        (Some(vault_parent), Some(key_parent)) => {
+            vault_parent == key_parent
+                || match (
+                    std::fs::canonicalize(vault_parent),
+                    std::fs::canonicalize(key_parent),
+                ) {
+                    (Ok(vault_parent), Ok(key_parent)) => vault_parent == key_parent,
+                    _ => false,
+                }
+        }
+        _ => false,
+    };
+    if same_directory {
+        return Ok(Some(
+            "This keyfile is next to your vault. Keep them in separate locations so one stolen folder does not contain both factors.".into(),
+        ));
+    }
+    let cloud_components = [
+        "Mobile Documents",
+        "iCloud",
+        "Dropbox",
+        "OneDrive",
+        "Google Drive",
+    ];
+    if keyfile_path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| cloud_components.contains(&name))
+    }) {
+        return Ok(Some(
+            "This location appears to sync to cloud storage. A raw keyfile there could be exposed by a cloud-account breach; choose a separate local folder or USB drive.".into(),
+        ));
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn unlock_with_recovery_qr(
     state: State<'_, DesktopState>,
     master_password: SensitiveString,
@@ -1599,12 +1709,13 @@ async fn unlock_with_recovery_qr(
     yubikey_serial: Option<u32>,
     fido2_pin: Option<SensitiveString>,
     vault_path: Option<PathBuf>,
+    enroll_in_keychain: bool,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         let vault_path = vault_path
             .map(path)
             .transpose()?
-            .unwrap_or_else(|| state.vault_path.clone());
+            .map_or_else(|| state.active_vault_path(), path)?;
         let response = send(
             &state,
             DaemonRequest::UnlockWithRecoveryQr {
@@ -1613,6 +1724,7 @@ async fn unlock_with_recovery_qr(
                 qr_code: secret(qr_code, false)?,
                 qr_passphrase: qr_passphrase.map(|value| secret(value, true)).transpose()?,
                 restore_keyfile_path: restore_keyfile_path.map(path).transpose()?,
+                enroll_in_keychain,
                 use_yubikey,
                 yubikey_serial,
                 fido2_pin: fido2_pin.map(|pin| secret(pin, true)).transpose()?,
@@ -1884,6 +1996,8 @@ pub fn run() -> Result<(), tauri::Error> {
             rotate_master_password,
             inspect_recovery_qr,
             generate_recovery_qr,
+            migrate_keyfile_to_keychain,
+            check_risky_keyfile_path,
             unlock_with_recovery_qr,
             decode_qr_image_file,
             read_qr_image_data_url,
@@ -1933,7 +2047,8 @@ mod tests {
             inner: Arc::new(DesktopInner {
                 runtime_dir,
                 state_dir,
-                vault_path,
+                default_vault_path: vault_path.clone(),
+                active_vault_path: std::sync::Mutex::new(vault_path),
                 start_daemon: false,
                 spawn_lock: std::sync::Mutex::new(()),
                 client_cache: std::sync::Mutex::new(None),
@@ -2106,6 +2221,7 @@ mod tests {
                 label: "primary".into(),
                 keyfile_path: Some(keyfile_path.clone()),
                 generate_keyfile: true,
+                store_in_keychain: false,
             })
             .unwrap();
         let state = desktop_state(runtime.clone(), state_dir, vault_path.clone());

@@ -25,6 +25,7 @@ use crate::{
     biometrics::{BiometricProvider, unlock_with_biometric_slot_for_session},
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
     ipc::{resolve_path_preserving_leaf, validate_parent_directory, write_new_private_file},
+    keychain::{KeychainProvider, SimulatedKeychainProvider, keychain_directory},
     protocol::{DaemonStatus, SensitiveString, SessionState},
 };
 
@@ -86,6 +87,7 @@ pub struct Session {
     hard_max_lifetime: Duration,
     allow_soft_biometric: bool,
     hardware_factory: Arc<dyn HardwareProviderFactory>,
+    keychain: Arc<dyn KeychainProvider>,
 }
 
 impl Session {
@@ -114,6 +116,27 @@ impl Session {
         allow_soft_biometric: bool,
         hardware_factory: Arc<dyn HardwareProviderFactory>,
     ) -> Self {
+        Self::with_all_providers(
+            state_dir,
+            biometric,
+            idle_timeout,
+            hard_max_lifetime,
+            allow_soft_biometric,
+            hardware_factory,
+            Arc::new(SimulatedKeychainProvider::new()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_providers(
+        state_dir: PathBuf,
+        biometric: Arc<dyn BiometricProvider>,
+        idle_timeout: Duration,
+        hard_max_lifetime: Duration,
+        allow_soft_biometric: bool,
+        hardware_factory: Arc<dyn HardwareProviderFactory>,
+        keychain: Arc<dyn KeychainProvider>,
+    ) -> Self {
         Self {
             state: State::ColdLocked,
             biometric,
@@ -122,6 +145,7 @@ impl Session {
             hard_max_lifetime,
             allow_soft_biometric,
             hardware_factory,
+            keychain,
         }
     }
 
@@ -181,6 +205,8 @@ impl Session {
             state: self.state(),
             biometric_backend: self.biometric.backend_name().to_owned(),
             biometric_available: self.biometric.is_available(),
+            keychain_backend: self.keychain.backend_name().to_owned(),
+            keychain_available: self.keychain.is_available(),
             unlocked_slot_id: None,
             vault_path: None,
             item_count: None,
@@ -266,6 +292,45 @@ impl Session {
             .as_ref()
             .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
         let provider = self.hardware_factory.create(yubikey_serial, pin);
+        if explicit.is_none() && self.keychain.is_available() {
+            let candidates = Vault::inspect_preauth_slots(&vault_path)?;
+            for slot in candidates.into_iter().filter(|slot| {
+                slot.requires_keyfile
+                    && target_slot_id.is_none_or(|target| target == slot.slot_id)
+                    && self.keychain.has_slot_key(&slot.slot_id)
+            }) {
+                let Ok((factor, _material)) =
+                    crate::keychain::load_slot_locked_key(self.keychain.as_ref(), &slot.slot_id)
+                else {
+                    continue;
+                };
+                let Ok(vault) = Vault::open_with_factors(
+                    &vault_path,
+                    UnlockFactors {
+                        master_password: &master_password,
+                        keyfile_factor: Some(&factor),
+                        hardware_provider: if use_yubikey || yubikey_serial.is_some() {
+                            Some(provider.as_ref())
+                        } else {
+                            None
+                        },
+                        target_slot_id: Some(slot.slot_id),
+                    },
+                ) else {
+                    continue;
+                };
+                return self.adopt_vault(
+                    vault,
+                    vault_path,
+                    master_password,
+                    Some(factor),
+                    Vec::new(),
+                    fido2_pin,
+                    yubikey_serial,
+                    now,
+                );
+            }
+        }
         let vault = Vault::open_with_default_keyfile_fallback(
             &vault_path,
             UnlockFactors {
@@ -310,15 +375,21 @@ impl Session {
         qr_code: SensitiveString,
         qr_passphrase: Option<SensitiveString>,
         restore_keyfile_path: Option<PathBuf>,
+        enroll_in_keychain: bool,
         use_yubikey: bool,
         yubikey_serial: Option<u32>,
         fido2_pin: Option<SensitiveString>,
         target_slot_id: Option<Uuid>,
         runtime_dir: &Path,
         now: Instant,
-    ) -> Result<(Uuid, usize, Option<PathBuf>), VaultError> {
+    ) -> Result<(Uuid, usize, Option<PathBuf>, bool), VaultError> {
         self.enforce_timeouts(now);
         validate_master_password(master_password.as_str())?;
+        if enroll_in_keychain && restore_keyfile_path.is_some() {
+            return Err(VaultError::InvalidKeyfile(
+                "choose either keychain enrollment or a disk keyfile".into(),
+            ));
+        }
         let vault_path = resolve_path_preserving_leaf(&vault_path)?;
         let restore_keyfile_path = restore_keyfile_path
             .as_ref()
@@ -341,7 +412,11 @@ impl Session {
             let biometrics = resolve_path_preserving_leaf(
                 &crate::biometrics::biometric_directory(&self.state_dir),
             )?;
-            if destination.starts_with(&runtime) || destination.starts_with(&biometrics) {
+            let keychain = resolve_path_preserving_leaf(&keychain_directory(&self.state_dir))?;
+            if destination.starts_with(&runtime)
+                || destination.starts_with(&biometrics)
+                || destination.starts_with(&keychain)
+            {
                 return Err(VaultError::Crypto(
                     "recovery destination overlaps protected daemon state",
                 ));
@@ -373,6 +448,15 @@ impl Session {
                 target_slot_id,
             },
         )?;
+        let slot_id = vault.unlocked_via_slot_id();
+        if enroll_in_keychain {
+            let bytes = unmasked.restorable_keyfile_bytes.as_ref().ok_or_else(|| {
+                VaultError::InvalidKeyfile(
+                    "this QR encodes a custom binary keyfile factor and cannot be enrolled in the OS keychain".into(),
+                )
+            })?;
+            self.keychain.store_slot_key(&slot_id, bytes.as_str())?;
+        }
         if let Some(destination) = &restore_keyfile_path {
             let bytes = unmasked.restorable_keyfile_bytes.as_ref().ok_or_else(|| {
                 VaultError::InvalidKeyfile(
@@ -392,7 +476,12 @@ impl Session {
             yubikey_serial,
             now,
         )?;
-        Ok((slot_id, item_count, restore_keyfile_path))
+        Ok((
+            slot_id,
+            item_count,
+            restore_keyfile_path,
+            enroll_in_keychain,
+        ))
     }
 
     pub fn unlock_with_biometric(
@@ -602,6 +691,16 @@ impl Session {
     pub fn clear_soft_capsule(&mut self) {
         if let State::Unlocked { soft_capsule, .. } = &mut self.state {
             *soft_capsule = None;
+        }
+    }
+
+    pub fn clear_active_keyfile_paths(&mut self) {
+        if let State::Unlocked {
+            active_keyfile_paths,
+            ..
+        } = &mut self.state
+        {
+            active_keyfile_paths.clear();
         }
     }
 
