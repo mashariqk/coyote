@@ -1036,6 +1036,7 @@ pub fn run() -> Result<(), tauri::Error> {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "main window was not created")
             })?;
             let app_handle = app.app_handle().clone();
+            #[cfg(target_os = "macos")]
             let event_window = window.clone();
             window.on_window_event(move |event| {
                 #[cfg(target_os = "macos")]
