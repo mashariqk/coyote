@@ -30,6 +30,7 @@ use coyote_vault_core::{
     keyfile::{MAX_KEYFILE_BYTES, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::LockedKey,
     pqc::RecipientKeyBundle,
+    recovery_qr::{RecoveryPassphraseMode, inspect_recovery_qr, seal_keyfiles_to_recovery_qr},
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
         FORMAT_VERSION, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
@@ -51,8 +52,9 @@ use crate::{
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
     protocol::{
         AuthBootstrapFile, DaemonErrorKind, DaemonRequest, DaemonResponse, FactorCredentials,
-        FileSummaryView, ItemSummaryView, ItemView, KeySlotView, SensitiveString, SessionState,
-        SharedFolderView, SyncReportView, VaultInspectionView,
+        FileSummaryView, ItemSummaryView, ItemView, KeySlotView, RecoveryQrExportView,
+        RecoveryQrInspectionView, SensitiveString, SessionState, SharedFolderView, SyncReportView,
+        VaultInspectionView,
     },
     session::Session,
 };
@@ -787,6 +789,59 @@ fn process_request(
             status: lock_session(inner)?.status(now)?,
         }),
         DaemonRequest::InspectVault { ref vault_path } => inspect_vault(inner, vault_path),
+        DaemonRequest::InspectRecoveryQr { ref qr_code } => {
+            let header = inspect_recovery_qr(qr_code.as_str())?;
+            Ok(DaemonResponse::RecoveryQrInspection {
+                inspection: RecoveryQrInspectionView {
+                    uses_separate_passphrase: header.passphrase_mode
+                        == RecoveryPassphraseMode::SeparatePassphrase,
+                    can_restore_keyfile: header.can_restore_keyfile,
+                    m_cost_kib: header.m_cost_kib,
+                    t_cost: header.t_cost,
+                    p_cost: header.p_cost,
+                },
+            })
+        }
+        DaemonRequest::GenerateRecoveryQr {
+            ref current,
+            ref qr_passphrase,
+        } => generate_recovery_qr(inner, current, qr_passphrase, now),
+        DaemonRequest::UnlockWithRecoveryQr {
+            ref vault_path,
+            ref master_password,
+            ref qr_code,
+            ref qr_passphrase,
+            ref restore_keyfile_path,
+            use_yubikey,
+            yubikey_serial,
+            ref fido2_pin,
+            target_slot_id,
+        } => {
+            let (slot_id, item_count, restored_keyfile_path) = lock_session(inner)?
+                .unlock_with_recovery_qr(
+                    vault_path.clone(),
+                    SensitiveString::new(master_password.as_str()),
+                    SensitiveString::new(qr_code.as_str()),
+                    qr_passphrase
+                        .as_ref()
+                        .map(|value| SensitiveString::new(value.as_str())),
+                    restore_keyfile_path.clone(),
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin
+                        .as_ref()
+                        .map(|value| SensitiveString::new(value.as_str())),
+                    target_slot_id,
+                    &inner.runtime_dir,
+                    now,
+                )?;
+            Ok(DaemonResponse::UnlockedWithRecoveryQr {
+                slot_id,
+                item_count,
+                state: SessionState::Unlocked,
+                restored_keyfile_path,
+            })
+        }
         DaemonRequest::UnlockWithFactors {
             ref vault_path,
             ref credentials,
@@ -1366,6 +1421,68 @@ fn inspect_vault(
         inspection.has_fido2_slot = slots.iter().any(|slot| slot.is_fido2);
     }
     Ok(DaemonResponse::VaultInspection { inspection })
+}
+
+fn generate_recovery_qr(
+    inner: &Arc<ServerInner>,
+    current: &FactorCredentials,
+    qr_passphrase: &Option<SensitiveString>,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if qr_passphrase
+        .as_ref()
+        .is_some_and(|passphrase| passphrase.as_str().is_empty())
+    {
+        return Err(VaultError::Crypto("recovery QR passphrase cannot be empty"));
+    }
+    let (_vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let bundle = lock_session(inner)?.with_vault(now, |vault| {
+        if !vault.unlocked_slot_requires_keyfile() && current.keyfile_paths.is_empty() {
+            return Err(VaultError::InvalidKeyfile(
+                "this unlock method does not use a keyfile".into(),
+            ));
+        }
+        prepared.apply_default_keyfile(vault.unlocked_slot_requires_keyfile());
+        if prepared.keyfile.is_none() && current.keyfile_paths.is_empty() {
+            prepared.keyfile = derive_optional_keyfiles(&active_keyfiles)?;
+        }
+        vault.verify_current_slot(prepared.factors(Some(vault.unlocked_via_slot_id())))?;
+        let paths = if current.keyfile_paths.is_empty() {
+            active_keyfiles.as_slice()
+        } else {
+            current.keyfile_paths.as_slice()
+        };
+        if paths.is_empty() {
+            return Err(VaultError::InvalidKeyfile(
+                "this unlock method does not use a keyfile".into(),
+            ));
+        }
+        let path_refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+        let (secret, mode) = if let Some(passphrase) = qr_passphrase {
+            (
+                SecretString::from(passphrase.as_str().to_owned()),
+                RecoveryPassphraseMode::SeparatePassphrase,
+            )
+        } else {
+            (
+                SecretString::from(current.master_password.as_str().to_owned()),
+                RecoveryPassphraseMode::MasterPassword,
+            )
+        };
+        seal_keyfiles_to_recovery_qr(&path_refs, &secret, mode, &fresh_kdf_params(inner)?)
+    })?;
+    Ok(DaemonResponse::RecoveryQrGenerated {
+        qr: RecoveryQrExportView {
+            compact_code: SensitiveString::new(bundle.compact_code),
+            grouped_code: SensitiveString::new(bundle.grouped_code),
+            uses_separate_passphrase: bundle.header.passphrase_mode
+                == RecoveryPassphraseMode::SeparatePassphrase,
+            can_restore_keyfile: bundle.header.can_restore_keyfile,
+            qr_size: bundle.qr_size,
+            qr_modules: bundle.qr_modules,
+        },
+    })
 }
 
 fn init_vault(
@@ -2136,7 +2253,7 @@ fn reject_protected_extension(path: &Path, protected: &[&str]) -> Result<(), Vau
     Ok(())
 }
 
-fn validate_parent_directory(path: &Path) -> Result<(), VaultError> {
+pub(crate) fn validate_parent_directory(path: &Path) -> Result<(), VaultError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !fs::metadata(parent).is_ok_and(|metadata| metadata.is_dir())
@@ -2177,7 +2294,7 @@ fn write_json_new<T: Serialize>(path: &Path, value: &T) -> Result<(), VaultError
     write_new_private_file(path, &serialized)
 }
 
-fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod protocol;
 pub mod session;
 
+pub use base64;
 pub use ipc::{DaemonClient, DaemonClientError, DaemonServer, ServerConfig};
 pub use protocol::{DaemonRequest, DaemonResponse, DaemonStatus, SessionState};
 pub use session::{

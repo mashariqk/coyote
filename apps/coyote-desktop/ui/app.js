@@ -147,6 +147,8 @@ function scrubDetail() {
 
 function scrubAllSecrets() {
   document.querySelectorAll("[data-secret]").forEach((element) => { element.value = ""; });
+  stopRecoveryCamera();
+  scrubRecoveryQr();
   scrubDetail();
   copyGeneration += 1;
   if (copyTimer) clearTimeout(copyTimer);
@@ -499,6 +501,7 @@ function configureCurrentAuth() {
 
 function openModal(id, formId) {
   clearNotices();
+  if (id.startsWith("recovery-qr-") && recoveryReturnEmergency) byId("emergency-keyfile-modal").hidden = true;
   activeModal = id;
   byId("modal-backdrop").hidden = false;
   document.querySelectorAll("#modal-backdrop > .modal").forEach((modal) => { modal.hidden = modal.id !== id; });
@@ -515,13 +518,24 @@ function openModal(id, formId) {
 
 function closeModal() {
   clearNotices();
+  stopRecoveryCamera();
   if (!activeModal) return;
-  const modal = byId(activeModal);
+  const closing = activeModal;
+  const modal = byId(closing);
   modal.querySelectorAll("[data-secret]").forEach((input) => { input.value = ""; });
   modal.hidden = true;
   byId("current-auth-fields").hidden = true;
   byId("modal-backdrop").hidden = true;
   activeModal = null;
+  if (closing === "recovery-qr-preview-modal") scrubRecoveryQr();
+  if (closing === "recovery-qr-unlock-modal") {
+    byId("recovery-code-input").value = "";
+    recoveryInspection = null;
+  }
+  if (recoveryReturnEmergency && !byId("emergency-ack").checked) {
+    byId("emergency-keyfile-modal").hidden = false;
+    recoveryReturnEmergency = false;
+  }
 }
 
 function showEmergency(path) {
@@ -1052,6 +1066,306 @@ document.addEventListener("keydown", (event) => {
   const nextIndex = currentIndex < 0 ? (event.shiftKey ? list.length - 1 : 0) : (currentIndex + (event.shiftKey ? -1 : 1) + list.length) % list.length;
   list[nextIndex].focus();
 }, true);
+
+let currentRecoveryQr = null;
+let recoveryInspection = null;
+let recoveryStream = null;
+let recoveryScanBusy = false;
+let recoveryScanTimer = null;
+let recoveryReturnEmergency = false;
+
+function stopRecoveryCamera() {
+  if (recoveryScanTimer) clearTimeout(recoveryScanTimer);
+  recoveryScanTimer = null;
+  recoveryScanBusy = false;
+  if (recoveryStream) recoveryStream.getTracks().forEach((track) => track.stop());
+  recoveryStream = null;
+  const video = byId("recovery-camera-preview");
+  video.srcObject = null;
+  video.hidden = true;
+}
+
+function scrubRecoveryQr() {
+  currentRecoveryQr = null;
+  const canvas = byId("recovery-qr-canvas");
+  const context = canvas.getContext("2d");
+  if (context) context.clearRect(0, 0, canvas.width, canvas.height);
+  byId("recovery-grouped-code").textContent = "";
+  byId("recovery-vault-name").textContent = "";
+  byId("recovery-created").textContent = "";
+  byId("recovery-mode-badge").textContent = "";
+}
+
+function renderRecoveryQr(qr) {
+  currentRecoveryQr = qr;
+  byId("recovery-vault-name").textContent = filename(currentStatus?.vault_path || pathValue("unlock-vault-path"));
+  byId("recovery-created").textContent = `Created ${new Date().toLocaleDateString()}`;
+  byId("recovery-mode-badge").textContent = qr.uses_separate_passphrase ? "Encrypted with Separate Recovery Passphrase" : "Encrypted with Master Password";
+  byId("recovery-grouped-code").textContent = qr.grouped_code;
+  const canvas = byId("recovery-qr-canvas");
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Canvas rendering is unavailable.");
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = "#000000";
+  for (let row = 0; row < qr.qr_size; row += 1) {
+    for (let column = 0; column < qr.qr_size; column += 1) {
+      if (qr.qr_modules[row * qr.qr_size + column]) context.fillRect((column + 4) * 8, (row + 4) * 8, 8, 8);
+    }
+  }
+}
+
+function openRecoveryGenerator(fromEmergency) {
+  recoveryReturnEmergency = fromEmergency;
+  if (fromEmergency) byId("emergency-keyfile-modal").hidden = true;
+  byId("recovery-tradeoff-ack").checked = false;
+  byId("recovery-generate-submit").disabled = true;
+  byId("recovery-new-passphrase").value = "";
+  byId("recovery-confirm-passphrase").value = "";
+  byId("recovery-separate-fields").hidden = true;
+  const master = document.querySelector("input[name=recovery-qr-mode][value=master]");
+  if (master) master.checked = true;
+  openModal("recovery-qr-generate-modal", "recovery-qr-generate-form");
+}
+
+byId("recovery-qr-open").addEventListener("click", () => openRecoveryGenerator(false));
+byId("emergency-qr-open").addEventListener("click", () => openRecoveryGenerator(true));
+byId("recovery-tradeoff-ack").addEventListener("change", () => { byId("recovery-generate-submit").disabled = !byId("recovery-tradeoff-ack").checked; });
+document.querySelectorAll("input[name=recovery-qr-mode]").forEach((radio) => radio.addEventListener("change", () => {
+  byId("recovery-separate-fields").hidden = document.querySelector("input[name=recovery-qr-mode]:checked")?.value !== "separate";
+}));
+
+byId("recovery-qr-generate-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!byId("recovery-tradeoff-ack").checked) return;
+  const separate = document.querySelector("input[name=recovery-qr-mode]:checked")?.value === "separate";
+  const passphrase = byId("recovery-new-passphrase").value;
+  if (separate && (!passphrase || passphrase !== byId("recovery-confirm-passphrase").value)) {
+    notify("Enter and confirm a separate Recovery Passphrase.", true);
+    return;
+  }
+  await runForm(event.target, "Generating encrypted QR…", async () => {
+    const response = await invoke("generate_recovery_qr", { ...currentAuthArgs(), qrPassphrase: separate ? passphrase : null });
+    const qr = response.qr;
+    closeModal();
+    openModal("recovery-qr-preview-modal");
+    renderRecoveryQr(qr);
+  });
+});
+byId("print-recovery-sheet").addEventListener("click", () => window.print());
+byId("copy-recovery-code").addEventListener("click", async () => {
+  if (!currentRecoveryQr) return;
+  try { await navigator.clipboard.writeText(currentRecoveryQr.grouped_code); notify("Encrypted text backup code copied."); } catch (error) { notify(friendlyError(error), true); }
+});
+byId("finish-recovery-preview").addEventListener("click", closeModal);
+
+function normalizedRecoveryCode(value) {
+  let upper = value.trim().toUpperCase();
+  if (upper.length > 152 && upper.startsWith("CYQ1")) upper = upper.slice(4);
+  return upper.replace(/[\s\-:]/g, "");
+}
+
+function resetRecoveryUnlock() {
+  stopRecoveryCamera();
+  recoveryInspection = null;
+  byId("recovery-code-input").value = "";
+  byId("recovery-code-valid").hidden = true;
+  byId("recovery-passphrase-row").hidden = true;
+  byId("recovery-master-password").value = byId("unlock-password").value;
+  byId("recovery-qr-passphrase").value = "";
+  byId("recovery-use-yubikey").checked = Boolean(inspection?.password_only_yubikey);
+  byId("recovery-yubikey-fields").hidden = !byId("recovery-use-yubikey").checked;
+  byId("recovery-restore-row").hidden = true;
+  byId("recovery-restore-path-row").hidden = true;
+  const defaultPath = bootstrap.default_keyfile_path || bootstrap.default_vault_path;
+  setPathInput("recovery-restore-path", defaultPath);
+  byId("recovery-unlock-error").hidden = true;
+}
+
+byId("open-recovery-unlock").addEventListener("click", () => {
+  resetRecoveryUnlock();
+  openModal("recovery-qr-unlock-modal");
+});
+
+function renderRecoveryInspection() {
+  byId("recovery-code-valid").hidden = !recoveryInspection;
+  byId("recovery-passphrase-row").hidden = !recoveryInspection?.uses_separate_passphrase;
+  const canRestore = Boolean(recoveryInspection?.can_restore_keyfile);
+  byId("recovery-restore-row").hidden = !canRestore;
+  byId("recovery-restore-keyfile").checked = canRestore;
+  byId("recovery-restore-path-row").hidden = !canRestore || !byId("recovery-restore-keyfile").checked;
+}
+
+async function validateRecoveryCode() {
+  const code = normalizedRecoveryCode(byId("recovery-code-input").value);
+  if (code.length !== 152) {
+    recoveryInspection = null;
+    renderRecoveryInspection();
+    return;
+  }
+  try {
+    const response = await invoke("inspect_recovery_qr", { qrCode: code });
+    recoveryInspection = response.inspection;
+    byId("recovery-code-input").value = code;
+    renderRecoveryInspection();
+  } catch (_error) {
+    recoveryInspection = null;
+    renderRecoveryInspection();
+  }
+}
+byId("recovery-code-input").addEventListener("input", validateRecoveryCode);
+byId("recovery-use-yubikey").addEventListener("change", () => { byId("recovery-yubikey-fields").hidden = !byId("recovery-use-yubikey").checked; });
+byId("recovery-restore-keyfile").addEventListener("change", () => { byId("recovery-restore-path-row").hidden = !byId("recovery-restore-keyfile").checked; });
+
+async function acceptScannedCode(code) {
+  byId("recovery-code-input").value = code;
+  await validateRecoveryCode();
+  if (recoveryInspection) {
+    stopRecoveryCamera();
+    notify("Recovery QR code scanned and verified.");
+  } else {
+    notify("The image did not contain a valid CYQ1 Recovery Code.", true);
+  }
+}
+
+async function decodeWithBarcodeDetector(dataUrl) {
+  if (!window.BarcodeDetector) throw new Error("BarcodeDetector is unavailable; enter the printed backup code instead.");
+  const image = new Image();
+  image.src = dataUrl;
+  await image.decode();
+  const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+  const results = await detector.detect(image);
+  const value = results.find((result) => result.rawValue)?.rawValue;
+  if (!value) throw new Error("No QR code was found in this image.");
+  return value;
+}
+
+byId("scan-recovery-photo").addEventListener("click", async () => {
+  const imagePath = await invoke("choose_file", { prompt: "Choose a photo or screenshot of your Recovery QR" });
+  if (!imagePath) return;
+  try {
+    const decoded = await invoke("decode_qr_image_file", { imagePath });
+    await acceptScannedCode(decoded);
+  } catch (_nativeError) {
+    try {
+      const dataUrl = await invoke("read_qr_image_data_url", { imagePath });
+      await acceptScannedCode(await decodeWithBarcodeDetector(dataUrl));
+    } catch (error) {
+      notify(`${friendlyError(error)} You can also type the printed 38-group code.`, true);
+    }
+  }
+});
+
+async function scanRecoveryFrame() {
+  if (!recoveryStream || recoveryScanBusy) return;
+  recoveryScanBusy = true;
+  try {
+    const video = byId("recovery-camera-preview");
+    if (video.readyState >= 2) {
+      let decoded = null;
+      if (window.BarcodeDetector) {
+        const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+        const results = await detector.detect(video);
+        decoded = results.find((result) => result.rawValue)?.rawValue || null;
+      } else {
+        const canvas = document.createElement("canvas");
+        const scale = Math.min(1, 640 / video.videoWidth);
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+        const context = canvas.getContext("2d");
+        if (context) context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const png = canvas.toDataURL("image/png").split(",").pop() || "";
+        decoded = await invoke("decode_qr_png_base64", { pngBase64: png });
+        context?.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      if (decoded) {
+        await acceptScannedCode(decoded);
+        return;
+      }
+    }
+  } catch (_error) {
+    byId("recovery-camera-status").textContent = "Camera scan is still looking. Photo Scan or Typed Code also works.";
+    byId("recovery-camera-status").hidden = false;
+  } finally {
+    recoveryScanBusy = false;
+  }
+  if (recoveryStream) recoveryScanTimer = setTimeout(scanRecoveryFrame, 400);
+}
+
+byId("scan-recovery-camera").addEventListener("click", async () => {
+  if (recoveryStream) {
+    stopRecoveryCamera();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    byId("recovery-camera-status").textContent = "Camera access is unavailable. Use Photo Scan or enter the printed code.";
+    byId("recovery-camera-status").hidden = false;
+    return;
+  }
+  try {
+    recoveryStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+    const video = byId("recovery-camera-preview");
+    video.srcObject = recoveryStream;
+    video.hidden = false;
+    await video.play();
+    byId("recovery-camera-status").textContent = "Point the camera at your Recovery QR sheet.";
+    byId("recovery-camera-status").hidden = false;
+    scanRecoveryFrame();
+  } catch (_error) {
+    stopRecoveryCamera();
+    byId("recovery-camera-status").textContent = "Camera permission was unavailable. Use Photo Scan or enter the printed code.";
+    byId("recovery-camera-status").hidden = false;
+  }
+});
+
+byId("recovery-qr-unlock-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const code = normalizedRecoveryCode(byId("recovery-code-input").value);
+  if (!recoveryInspection) await validateRecoveryCode();
+  if (!recoveryInspection) {
+    formError("recovery-unlock-error", "Enter a valid CYQ1 Recovery Code first.");
+    return;
+  }
+  const masterPassword = byId("recovery-master-password").value;
+  if (!masterPassword) {
+    formError("recovery-unlock-error", "Enter your Master Password.");
+    return;
+  }
+  const restore = recoveryInspection.can_restore_keyfile && byId("recovery-restore-keyfile").checked;
+  const restorePath = restore ? pathValue("recovery-restore-path") : null;
+  if (restore && !restorePath) {
+    formError("recovery-unlock-error", "Choose where to restore your .key file.");
+    return;
+  }
+  const submit = byId("recovery-unlock-submit");
+  submit.disabled = true;
+  submit.textContent = "Authenticating securely…";
+  try {
+    const useYubikey = byId("recovery-use-yubikey").checked;
+    const response = await invoke("unlock_with_recovery_qr", {
+      masterPassword,
+      qrCode: code,
+      qrPassphrase: recoveryInspection.uses_separate_passphrase ? byId("recovery-qr-passphrase").value : null,
+      restoreKeyfilePath: restorePath,
+      useYubikey,
+      yubikeySerial: useYubikey ? serialArgument("recovery-yubikey-serial") : null,
+      fido2Pin: useYubikey ? byId("recovery-fido-pin").value || null : null,
+      vaultPath: pathValue("unlock-vault-path")
+    });
+    if (response.restored_keyfile_path) rememberKeyfile(response.restored_keyfile_path);
+    closeModal();
+    await refreshStatus();
+    notify("Vault unlocked with your Recovery QR.");
+  } catch (error) {
+    formError("recovery-unlock-error", friendlyError(error));
+  } finally {
+    byId("recovery-master-password").value = "";
+    byId("recovery-qr-passphrase").value = "";
+    byId("recovery-fido-pin").value = "";
+    submit.disabled = false;
+    submit.textContent = "Unlock & Restore Securely";
+  }
+});
 
 async function start() {
   try {

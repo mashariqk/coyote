@@ -3309,3 +3309,195 @@ fn test_inspect_preauth_slots_reports_keyfile_otp_and_fido2_without_creating_vau
     assert!(Vault::inspect_preauth_slots(&missing).is_err());
     assert!(!missing.exists());
 }
+
+fn test_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+fn test_base32(bytes: &[u8]) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut output = String::new();
+    let mut accumulator = 0u32;
+    let mut bits = 0usize;
+    for byte in bytes {
+        accumulator = (accumulator << 8) | u32::from(*byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            output.push(char::from(alphabet[((accumulator >> bits) & 31) as usize]));
+        }
+    }
+    if bits > 0 {
+        output.push(char::from(
+            alphabet[((accumulator << (5 - bits)) & 31) as usize],
+        ));
+    }
+    output
+}
+
+fn crafted_recovery_code(m_cost: u32, t_cost: u8, p_cost: u8, flags: u8) -> String {
+    let mut packet = [0u8; 95];
+    packet[..4].copy_from_slice(b"CYQ1");
+    packet[4] = flags;
+    packet[5..9].copy_from_slice(&m_cost.to_le_bytes());
+    packet[9] = t_cost;
+    packet[10] = p_cost;
+    packet[11..27].copy_from_slice(&[0x42; 16]);
+    let checksum = test_crc32(&packet[..91]);
+    packet[91..95].copy_from_slice(&checksum.to_le_bytes());
+    test_base32(&packet)
+}
+
+#[test]
+fn test_recovery_qr_zero_oracle_roundtrip_keyfile_restoration_and_custom_binary_fallback() {
+    use coyote_vault_core::recovery_qr::{
+        QR_V6_MODULES, RECOVERY_QR_CODE_CHARS, RecoveryPassphraseMode, open_recovery_qr,
+        render_qr_unicode, seal_keyfile_bytes_to_recovery_qr,
+    };
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("generated.vault");
+    let (vault, keyfile) = init_vault(&path, OLD_PASSWORD);
+    let bundle = seal_keyfile_bytes_to_recovery_qr(
+        &[keyfile.as_bytes()],
+        &password(OLD_PASSWORD),
+        RecoveryPassphraseMode::MasterPassword,
+        &fast_params(),
+    )
+    .unwrap();
+    assert_eq!(bundle.compact_code.len(), RECOVERY_QR_CODE_CHARS);
+    assert_eq!(bundle.qr_size, QR_V6_MODULES);
+    assert_eq!(bundle.qr_modules.len(), QR_V6_MODULES * QR_V6_MODULES);
+    assert_eq!(bundle.grouped_code.split('-').count(), 38);
+    assert!(bundle.header.can_restore_keyfile);
+    assert!(
+        !render_qr_unicode(&bundle.qr_modules, bundle.qr_size)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!bundle.compact_code.contains(keyfile.trim()));
+    for (row, column) in [(0, 0), (0, 34), (34, 0)] {
+        for offset in 0..7 {
+            assert!(bundle.qr_modules[(row + offset) * QR_V6_MODULES + column]);
+            assert!(bundle.qr_modules[(row + offset) * QR_V6_MODULES + column + 6]);
+            assert!(bundle.qr_modules[row * QR_V6_MODULES + column + offset]);
+            assert!(bundle.qr_modules[(row + 6) * QR_V6_MODULES + column + offset]);
+        }
+        assert!(bundle.qr_modules[(row + 3) * QR_V6_MODULES + column + 3]);
+    }
+
+    let wrong = open_recovery_qr(&bundle.grouped_code, &password("wrong password")).unwrap();
+    let wrong_text = wrong.restorable_keyfile_bytes.unwrap();
+    assert_ne!(wrong_text.as_str(), keyfile.as_str());
+    assert_authentication_failed(Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&wrong.factor),
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    ));
+    let restored = open_recovery_qr(&bundle.grouped_code, &password(OLD_PASSWORD)).unwrap();
+    assert_eq!(
+        restored.restorable_keyfile_bytes.as_ref().unwrap().as_str(),
+        keyfile.as_str()
+    );
+    let unlocked = Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&restored.factor),
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+    drop(unlocked);
+    drop(vault);
+
+    let custom_path = directory.path().join("custom.vault");
+    let custom = [0x00, 0xff, 0x42, 0x13, 0x37];
+    let custom_factor = derive_keyfile_slices_factor(&[&custom]).unwrap();
+    let _custom_vault = Vault::init_with_enrollment(
+        &custom_path,
+        NewSlotEnrollment {
+            label: "custom".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&custom_factor),
+            yubikey: None,
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    let custom_bundle = seal_keyfile_bytes_to_recovery_qr(
+        &[&custom],
+        &password(OLD_PASSWORD),
+        RecoveryPassphraseMode::SeparatePassphrase,
+        &fast_params(),
+    )
+    .unwrap();
+    assert!(!custom_bundle.header.can_restore_keyfile);
+    let custom_open =
+        open_recovery_qr(&custom_bundle.compact_code, &password(OLD_PASSWORD)).unwrap();
+    assert!(custom_open.restorable_keyfile_bytes.is_none());
+    Vault::open_with_factors(
+        &custom_path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&custom_open.factor),
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_recovery_qr_rejects_crc_typos_reserved_flags_and_malicious_kdf_costs_pre_argon2() {
+    use coyote_vault_core::recovery_qr::{
+        RecoveryPassphraseMode, inspect_recovery_qr, open_recovery_qr,
+        seal_keyfile_bytes_to_recovery_qr,
+    };
+
+    let bundle = seal_keyfile_bytes_to_recovery_qr(
+        &[b"recovery typo test keyfile"],
+        &password(OLD_PASSWORD),
+        RecoveryPassphraseMode::MasterPassword,
+        &fast_params(),
+    )
+    .unwrap();
+    let mut typo = bundle.grouped_code.clone();
+    let index = typo.find('A').unwrap_or(0);
+    if index == 0 {
+        typo.replace_range(0..1, "A");
+    } else {
+        typo.replace_range(index..index + 1, "B");
+    }
+    let started = Instant::now();
+    assert!(matches!(
+        inspect_recovery_qr(&typo),
+        Err(VaultError::InvalidKeyfile(_))
+    ));
+    assert!(started.elapsed() < Duration::from_millis(50));
+
+    for code in [
+        crafted_recovery_code(u32::MAX, 1, 1, 1),
+        crafted_recovery_code(1024, 1, 1, 1),
+        crafted_recovery_code(19_456, 0, 1, 1),
+        crafted_recovery_code(19_456, 1, 99, 1),
+        crafted_recovery_code(19_456, 1, 1, 0x81),
+    ] {
+        let started = Instant::now();
+        assert!(inspect_recovery_qr(&code).is_err());
+        assert!(open_recovery_qr(&code, &password(OLD_PASSWORD)).is_err());
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+}

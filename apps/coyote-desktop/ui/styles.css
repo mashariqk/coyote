@@ -239,3 +239,24 @@ tbody tr:hover { background: #182838; }
   .modal { padding: 22px 18px; }
   .vault-pill, .slot-card { align-items: flex-start; flex-direction: column; }
 }
+
+
+.recovery-preview { width: min(680px, 100%); }
+#recovery-print-card { background: #ffffff; color: #111111; border-radius: 12px; padding: 22px; text-align: center; }
+#recovery-print-card .recovery-badge { color: #4b3b25; }
+#recovery-vault-name { overflow-wrap: anywhere; font-weight: 700; }
+#recovery-created { color: #444444; font-size: 12px; }
+#recovery-mode-badge { background: #e8eef2; color: #152633; }
+#recovery-qr-canvas { display: block; width: 392px; height: 392px; max-width: 100%; margin: 14px auto; background: #ffffff; image-rendering: pixelated; }
+.print-instruction { color: #333333; font-size: 12px; }
+.backup-code { color: #111111; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; text-align: left; user-select: text; }
+#recovery-camera-preview { display: block; width: 100%; max-height: 260px; background: #05090e; border-radius: 10px; margin-bottom: 12px; }
+.check small { display: block; color: #96a8ba; margin-top: 4px; line-height: 1.5; }
+@media print {
+  body { background: #ffffff; }
+  body * { visibility: hidden; }
+  #recovery-print-card, #recovery-print-card * { visibility: visible; }
+  #recovery-print-card { position: absolute; inset: 0; width: 100%; border: 0; border-radius: 0; box-shadow: none; padding: 12mm; }
+  #recovery-qr-canvas { width: 90mm; height: 90mm; }
+  .no-print, .modal-close { display: none !important; }
+}

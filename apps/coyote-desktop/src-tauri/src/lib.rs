@@ -16,7 +16,7 @@ use std::{
 };
 
 use coyote_vault_daemon::{
-    DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse,
+    DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, Zeroizing,
     ipc::{default_runtime_dir, default_state_dir},
     protocol::{FactorCredentials, RecipientKeyBundle, SensitiveString},
 };
@@ -1539,6 +1539,276 @@ async fn revoke_slot(
     })
 }
 
+#[tauri::command]
+async fn inspect_recovery_qr(
+    state: State<'_, DesktopState>,
+    qr_code: SensitiveString,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::InspectRecoveryQr {
+                qr_code: secret(qr_code, false)?,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn generate_recovery_qr(
+    state: State<'_, DesktopState>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    qr_passphrase: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let vault_path = state.vault_path.clone();
+        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+        send(
+            &state,
+            DaemonRequest::GenerateRecoveryQr {
+                current: credentials(
+                    current_password,
+                    keyfile_paths,
+                    default_keyfile_path,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+                qr_passphrase: qr_passphrase
+                    .map(|value| secret(value, false))
+                    .transpose()?,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn unlock_with_recovery_qr(
+    state: State<'_, DesktopState>,
+    master_password: SensitiveString,
+    qr_code: SensitiveString,
+    qr_passphrase: Option<SensitiveString>,
+    restore_keyfile_path: Option<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    vault_path: Option<PathBuf>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let vault_path = vault_path
+            .map(path)
+            .transpose()?
+            .unwrap_or_else(|| state.vault_path.clone());
+        let response = send(
+            &state,
+            DaemonRequest::UnlockWithRecoveryQr {
+                vault_path: vault_path.clone(),
+                master_password: secret(master_password, false)?,
+                qr_code: secret(qr_code, false)?,
+                qr_passphrase: qr_passphrase.map(|value| secret(value, true)).transpose()?,
+                restore_keyfile_path: restore_keyfile_path.map(path).transpose()?,
+                use_yubikey,
+                yubikey_serial,
+                fido2_pin: fido2_pin.map(|pin| secret(pin, true)).transpose()?,
+                target_slot_id: None,
+            },
+        )?;
+        if let DaemonResponse::UnlockedWithRecoveryQr {
+            restored_keyfile_path,
+            ..
+        } = &response
+        {
+            set_active_keyfile(&state, restored_keyfile_path.clone());
+            remember_vault(&state, &vault_path)?;
+        }
+        Ok(response)
+    })
+}
+
+fn command_stdout(
+    mut command: Command,
+    input: Option<&[u8]>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut child = command.spawn().map_err(command_error)?;
+    if let Some(bytes) = input {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "decoder input stream is unavailable".to_owned())?;
+        stdin.write_all(bytes).map_err(command_error)?;
+        drop(stdin);
+    }
+    let output = child.wait_with_output().map_err(command_error)?;
+    if !output.status.success() {
+        return Err("the native QR decoder could not read this image".into());
+    }
+    Ok(Zeroizing::new(output.stdout))
+}
+
+fn extracted_recovery_code(text: &str) -> Option<SensitiveString> {
+    let mut current = String::new();
+    for character in text.to_ascii_uppercase().chars() {
+        if character.is_ascii_uppercase()
+            || (character.is_ascii() && (b'2'..=b'7').contains(&(character as u8)))
+        {
+            current.push(character);
+        } else if character.is_ascii_whitespace() || character == '-' || character == ':' {
+            continue;
+        } else {
+            current.clear();
+        }
+        if current.starts_with("CYQ1") && current.len() > 152 {
+            current = current.split_off(4);
+        }
+        if current.len() == 152 {
+            return Some(SensitiveString::new(current));
+        }
+    }
+    None
+}
+
+fn decoded_output(output: Zeroizing<Vec<u8>>) -> Result<SensitiveString, String> {
+    let text = String::from_utf8(output.to_vec()).map_err(command_error)?;
+    extracted_recovery_code(text.trim())
+        .or_else(|| Some(SensitiveString::new(text.trim())))
+        .filter(|value| !value.as_str().is_empty())
+        .ok_or_else(|| "no CYQ1 Recovery QR code was found in this image".into())
+}
+
+#[cfg(target_os = "macos")]
+const QR_FILE_SCRIPT: &str = r#"
+ObjC.import('Foundation');
+ObjC.import('CoreImage');
+const raw = $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_QR_IMAGE_PATH');
+const path = ObjC.unwrap(raw);
+const image = $.CIImage.imageWithContentsOfURL($.NSURL.fileURLWithPath(path));
+const detector = $.CIDetector.detectorOfTypeContextOptions($.CIDetectorTypeQRCode, $(), $.NSDictionary.dictionaryWithObjectForKey($.CIDetectorAccuracyHigh, $.CIDetectorAccuracy));
+const features = detector.featuresInImage(image);
+features.count > 0 ? ObjC.unwrap(features.firstObject.messageString) : '';
+"#;
+
+#[cfg(target_os = "macos")]
+const QR_MEMORY_SCRIPT: &str = r#"
+ObjC.import('Foundation');
+ObjC.import('CoreImage');
+const input = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+const text = $.NSString.alloc.initWithDataEncoding(input, $.NSUTF8StringEncoding);
+const data = $.NSData.alloc.initWithBase64EncodedStringOptions(text, 0);
+const image = $.CIImage.imageWithData(data);
+const detector = $.CIDetector.detectorOfTypeContextOptions($.CIDetectorTypeQRCode, $(), $.NSDictionary.dictionaryWithObjectForKey($.CIDetectorAccuracyHigh, $.CIDetectorAccuracy));
+const features = detector.featuresInImage(image);
+features.count > 0 ? ObjC.unwrap(features.firstObject.messageString) : '';
+"#;
+
+#[tauri::command]
+async fn decode_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, String> {
+    run_blocking(move || {
+        let image_path = path(image_path)?;
+        let metadata = std::fs::metadata(&image_path).map_err(command_error)?;
+        if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+            return Err("QR image must be a regular file no larger than 16 MiB".into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut command = Command::new("/usr/bin/osascript");
+            command
+                .args(["-l", "JavaScript", "-e", QR_FILE_SCRIPT])
+                .env("COYOTE_QR_IMAGE_PATH", &image_path);
+            decoded_output(command_stdout(command, None)?)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut command = Command::new("zbarimg");
+            command.arg("--quiet").arg("--raw").arg(&image_path);
+            decoded_output(command_stdout(command, None)?)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let bytes = std::fs::read(&image_path).map_err(command_error)?;
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && let Some(code) = extracted_recovery_code(text)
+            {
+                Ok(code)
+            } else {
+                Err(
+                    "Use the built-in BarcodeDetector image scan or enter the printed backup code."
+                        .into(),
+                )
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = image_path;
+            Err("Use the printed backup code on this platform.".into())
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn read_qr_image_data_url(image_path: PathBuf) -> Result<SensitiveString, String> {
+    run_blocking(move || {
+        let image_path = path(image_path)?;
+        let metadata = std::fs::metadata(&image_path).map_err(command_error)?;
+        let extension = image_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let mime = match extension.as_deref() {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            _ => return Err("choose a PNG, JPEG, or WebP QR image".into()),
+        };
+        if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
+            return Err("QR image must be a regular file no larger than 8 MiB".into());
+        }
+        let bytes = Zeroizing::new(std::fs::read(&image_path).map_err(command_error)?);
+        use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD};
+        Ok(SensitiveString::new(format!(
+            "data:{mime};base64,{}",
+            STANDARD.encode(bytes.as_slice())
+        )))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn decode_qr_png_base64(
+    png_base64: SensitiveString,
+) -> Result<Option<SensitiveString>, String> {
+    run_blocking(move || {
+        if png_base64.as_str().len() > 4 * 1024 * 1024 {
+            return Err("camera QR frame exceeds the 4 MiB boundary".into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut command = Command::new("/usr/bin/osascript");
+            command.args(["-l", "JavaScript", "-e", QR_MEMORY_SCRIPT]);
+            let output = command_stdout(command, Some(png_base64.as_str().as_bytes()))?;
+            Ok(decoded_output(output).ok())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = png_base64;
+            Ok(None)
+        }
+    })
+    .await
+}
+
 pub fn run() -> Result<(), tauri::Error> {
     let state = DesktopState::new()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::NotFound, error))?;
@@ -1610,6 +1880,12 @@ pub fn run() -> Result<(), tauri::Error> {
             enroll_biometric,
             add_unlock_slot,
             rotate_master_password,
+            inspect_recovery_qr,
+            generate_recovery_qr,
+            unlock_with_recovery_qr,
+            decode_qr_image_file,
+            read_qr_image_data_url,
+            decode_qr_png_base64,
             revoke_slot
         ])
         .build(tauri::generate_context!())?;

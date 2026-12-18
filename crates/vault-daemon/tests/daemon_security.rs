@@ -1011,3 +1011,122 @@ fn test_add_unlock_slot_and_rotate_master_password_over_ipc() {
         DaemonResponse::Unlocked { .. }
     ));
 }
+
+#[test]
+fn test_daemon_recovery_qr_reverification_unlock_and_verified_only_keyfile_restore() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let mut wrong = credentials(directory.path());
+    wrong.master_password = SensitiveString::new("wrong current password");
+    assert_authentication_failed(client.request(&DaemonRequest::GenerateRecoveryQr {
+        current: wrong,
+        qr_passphrase: None,
+    }));
+
+    let master_qr = match client
+        .request(&DaemonRequest::GenerateRecoveryQr {
+            current: credentials(directory.path()),
+            qr_passphrase: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::RecoveryQrGenerated { ref qr } => {
+            assert!(!qr.uses_separate_passphrase);
+            assert!(qr.can_restore_keyfile);
+            qr.grouped_code.as_str().to_owned()
+        }
+        _ => unreachable!(),
+    };
+    let separate_qr = match client
+        .request(&DaemonRequest::GenerateRecoveryQr {
+            current: credentials(directory.path()),
+            qr_passphrase: Some(SensitiveString::new("separate recovery passphrase")),
+        })
+        .unwrap()
+    {
+        DaemonResponse::RecoveryQrGenerated { ref qr } => {
+            assert!(qr.uses_separate_passphrase);
+            qr.grouped_code.as_str().to_owned()
+        }
+        _ => unreachable!(),
+    };
+    assert_ne!(master_qr, separate_qr);
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    fs::remove_file(directory.path().join("vault.key")).unwrap();
+    let restored = directory.path().join("restored.key");
+    let wrong_recovery = DaemonRequest::UnlockWithRecoveryQr {
+        vault_path: directory.path().join("test.vault"),
+        master_password: SensitiveString::new("wrong password"),
+        qr_code: SensitiveString::new(&master_qr),
+        qr_passphrase: None,
+        restore_keyfile_path: Some(restored.clone()),
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+        target_slot_id: None,
+    };
+    assert_authentication_failed(client.request(&wrong_recovery));
+    assert!(!restored.exists());
+
+    let recovered = client
+        .request(&DaemonRequest::UnlockWithRecoveryQr {
+            vault_path: directory.path().join("test.vault"),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            qr_code: SensitiveString::new(&master_qr),
+            qr_passphrase: None,
+            restore_keyfile_path: Some(restored.clone()),
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+            target_slot_id: None,
+        })
+        .unwrap();
+    let resolved_restored = fs::canonicalize(&restored).unwrap();
+    assert!(matches!(
+        recovered,
+        DaemonResponse::UnlockedWithRecoveryQr { restored_keyfile_path: Some(ref path), .. } if path == &resolved_restored
+    ));
+    assert!(restored.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&restored).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                vault_path: directory.path().join("test.vault"),
+                credentials: credentials_at(&restored),
+                target_slot_id: None,
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { .. }
+    ));
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithRecoveryQr {
+                vault_path: directory.path().join("test.vault"),
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                qr_code: SensitiveString::new(&separate_qr),
+                qr_passphrase: Some(SensitiveString::new("separate recovery passphrase")),
+                restore_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+                target_slot_id: None,
+            })
+            .unwrap(),
+        DaemonResponse::UnlockedWithRecoveryQr { .. }
+    ));
+}

@@ -47,7 +47,30 @@ pub struct VaultInspectionView {
     pub has_fido2_slot: bool,
 }
 
-#[derive(Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryQrExportView {
+    pub compact_code: SensitiveString,
+    pub grouped_code: SensitiveString,
+    pub uses_separate_passphrase: bool,
+    pub can_restore_keyfile: bool,
+    #[zeroize(skip)]
+    pub qr_size: usize,
+    #[zeroize(skip)]
+    pub qr_modules: Vec<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryQrInspectionView {
+    pub uses_separate_passphrase: bool,
+    pub can_restore_keyfile: bool,
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(transparent)]
 pub struct SensitiveString(pub String);
 
@@ -223,6 +246,24 @@ pub enum DaemonRequest {
     InspectVault {
         vault_path: PathBuf,
     },
+    InspectRecoveryQr {
+        qr_code: SensitiveString,
+    },
+    GenerateRecoveryQr {
+        current: FactorCredentials,
+        qr_passphrase: Option<SensitiveString>,
+    },
+    UnlockWithRecoveryQr {
+        vault_path: PathBuf,
+        master_password: SensitiveString,
+        qr_code: SensitiveString,
+        qr_passphrase: Option<SensitiveString>,
+        restore_keyfile_path: Option<PathBuf>,
+        use_yubikey: bool,
+        yubikey_serial: Option<u32>,
+        fido2_pin: Option<SensitiveString>,
+        target_slot_id: Option<Uuid>,
+    },
     UnlockWithFactors {
         vault_path: PathBuf,
         credentials: FactorCredentials,
@@ -389,6 +430,18 @@ pub enum DaemonResponse {
     VaultInspection {
         inspection: VaultInspectionView,
     },
+    RecoveryQrInspection {
+        inspection: RecoveryQrInspectionView,
+    },
+    RecoveryQrGenerated {
+        qr: RecoveryQrExportView,
+    },
+    UnlockedWithRecoveryQr {
+        slot_id: Uuid,
+        item_count: usize,
+        state: SessionState,
+        restored_keyfile_path: Option<PathBuf>,
+    },
     Unlocked {
         slot_id: Uuid,
         item_count: usize,
@@ -517,6 +570,26 @@ impl Drop for DaemonRequest {
     fn drop(&mut self) {
         match self {
             Self::UnlockWithFactors { credentials, .. } => credentials.zeroize(),
+            Self::InspectRecoveryQr { qr_code } => qr_code.zeroize(),
+            Self::GenerateRecoveryQr {
+                current,
+                qr_passphrase,
+            } => {
+                current.zeroize();
+                qr_passphrase.zeroize();
+            }
+            Self::UnlockWithRecoveryQr {
+                master_password,
+                qr_code,
+                qr_passphrase,
+                fido2_pin,
+                ..
+            } => {
+                master_password.zeroize();
+                qr_code.zeroize();
+                qr_passphrase.zeroize();
+                fido2_pin.zeroize();
+            }
             Self::UnlockWithBiometric { fido2_pin, .. } => fido2_pin.zeroize(),
             Self::InitVault {
                 master_password,
@@ -652,6 +725,7 @@ impl Drop for DaemonResponse {
                 status.public_key_fingerprint.zeroize();
             }
             Self::VaultInspection { inspection } => inspection.biometric_backend.zeroize(),
+            Self::RecoveryQrGenerated { qr } => qr.zeroize(),
             Self::Initialized { public_key, .. } | Self::PublicKey { public_key } => {
                 zeroize_recipient(public_key);
             }
@@ -677,6 +751,8 @@ impl Drop for DaemonResponse {
             }
             Self::Error { message, .. } => message.zeroize(),
             Self::Unlocked { .. }
+            | Self::RecoveryQrInspection { .. }
+            | Self::UnlockedWithRecoveryQr { .. }
             | Self::Locked { .. }
             | Self::ItemAdded { .. }
             | Self::ItemUpdated { .. }

@@ -13,6 +13,7 @@ use coyote_vault_core::{
     envelope::{pad_payload, unpad_payload},
     keyfile::{MAX_KEYFILE_BYTES, derive_keyfiles_factor},
     memory::LockedKey,
+    recovery_qr::open_recovery_qr,
     storage::{FORMAT_VERSION, UnlockFactors, Vault},
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -23,7 +24,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     biometrics::{BiometricProvider, unlock_with_biometric_slot_for_session},
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
-    ipc::resolve_path_preserving_leaf,
+    ipc::{resolve_path_preserving_leaf, validate_parent_directory, write_new_private_file},
     protocol::{DaemonStatus, SensitiveString, SessionState},
 };
 
@@ -299,6 +300,99 @@ impl Session {
             yubikey_serial,
             now,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unlock_with_recovery_qr(
+        &mut self,
+        vault_path: PathBuf,
+        master_password: SensitiveString,
+        qr_code: SensitiveString,
+        qr_passphrase: Option<SensitiveString>,
+        restore_keyfile_path: Option<PathBuf>,
+        use_yubikey: bool,
+        yubikey_serial: Option<u32>,
+        fido2_pin: Option<SensitiveString>,
+        target_slot_id: Option<Uuid>,
+        runtime_dir: &Path,
+        now: Instant,
+    ) -> Result<(Uuid, usize, Option<PathBuf>), VaultError> {
+        self.enforce_timeouts(now);
+        validate_master_password(master_password.as_str())?;
+        let vault_path = resolve_path_preserving_leaf(&vault_path)?;
+        let restore_keyfile_path = restore_keyfile_path
+            .as_ref()
+            .map(|path| resolve_path_preserving_leaf(path))
+            .transpose()?;
+        if let Some(destination) = &restore_keyfile_path {
+            validate_parent_directory(destination)?;
+            if destination.symlink_metadata().is_ok()
+                || destination == &vault_path
+                || destination
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
+            {
+                return Err(VaultError::InvalidKeyfile(
+                    "recovery destination must be a new .key file".into(),
+                ));
+            }
+            let runtime = resolve_path_preserving_leaf(runtime_dir)?;
+            let biometrics = resolve_path_preserving_leaf(
+                &crate::biometrics::biometric_directory(&self.state_dir),
+            )?;
+            if destination.starts_with(&runtime) || destination.starts_with(&biometrics) {
+                return Err(VaultError::Crypto(
+                    "recovery destination overlaps protected daemon state",
+                ));
+            }
+        }
+        let effective_qr_secret = qr_passphrase
+            .as_ref()
+            .filter(|passphrase| !passphrase.as_str().is_empty())
+            .unwrap_or(&master_password);
+        let unmasked = open_recovery_qr(
+            qr_code.as_str(),
+            &SecretString::from(effective_qr_secret.as_str().to_owned()),
+        )?;
+        let pin = fido2_pin
+            .as_ref()
+            .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
+        let provider = self.hardware_factory.create(yubikey_serial, pin);
+        let password = SecretString::from(master_password.as_str().to_owned());
+        let vault = Vault::open_with_factors(
+            &vault_path,
+            UnlockFactors {
+                master_password: &password,
+                keyfile_factor: Some(&unmasked.factor),
+                hardware_provider: if use_yubikey || yubikey_serial.is_some() {
+                    Some(provider.as_ref())
+                } else {
+                    None
+                },
+                target_slot_id,
+            },
+        )?;
+        if let Some(destination) = &restore_keyfile_path {
+            let bytes = unmasked.restorable_keyfile_bytes.as_ref().ok_or_else(|| {
+                VaultError::InvalidKeyfile(
+                    "this QR encodes a custom binary keyfile factor; unlock without restore and create a new Backup Keyfile in Security".into(),
+                )
+            })?;
+            write_new_private_file(destination, bytes.as_bytes())?;
+        }
+        let active_keyfile_paths = restore_keyfile_path.iter().cloned().collect();
+        let (slot_id, item_count) = self.adopt_vault(
+            vault,
+            vault_path,
+            password,
+            Some(unmasked.factor),
+            active_keyfile_paths,
+            fido2_pin,
+            yubikey_serial,
+            now,
+        )?;
+        Ok((slot_id, item_count, restore_keyfile_path))
     }
 
     pub fn unlock_with_biometric(

@@ -784,6 +784,10 @@ impl Vault {
         Ok(())
     }
 
+    pub fn verify_current_slot(&self, factors: UnlockFactors<'_>) -> Result<Uuid, VaultError> {
+        self.reverify_current_slot(factors)
+    }
+
     fn reverify_current_slot(&self, factors: UnlockFactors<'_>) -> Result<Uuid, VaultError> {
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;

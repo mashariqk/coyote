@@ -32,6 +32,10 @@ use coyote_vault_core::{
     },
     memory::LockedKey,
     pqc::RecipientKeyBundle,
+    recovery_qr::{
+        RecoveryPassphraseMode, inspect_recovery_qr, open_recovery_qr, render_qr_unicode,
+        seal_keyfiles_to_recovery_qr,
+    },
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
         KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
@@ -186,7 +190,23 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum KeyfileCommand {
-    Generate { path: PathBuf },
+    Generate {
+        path: PathBuf,
+    },
+    QrExport {
+        #[arg(long)]
+        separate_passphrase: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        acknowledge_tradeoff: bool,
+    },
+    QrRecover {
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long, default_value = DEFAULT_KEYFILE)]
+        restore_out: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -419,6 +439,22 @@ fn main() -> anyhow::Result<()> {
             println!("Generated keyfile: {}", path.display());
             Ok(())
         }
+        Command::Keyfile {
+            command:
+                KeyfileCommand::QrExport {
+                    separate_passphrase,
+                    out,
+                    acknowledge_tradeoff,
+                },
+        } => export_recovery_qr(
+            &cli,
+            *separate_passphrase,
+            out.as_deref(),
+            *acknowledge_tradeoff,
+        ),
+        Command::Keyfile {
+            command: KeyfileCommand::QrRecover { code, restore_out },
+        } => recover_recovery_qr(&cli, code.as_deref(), restore_out),
         Command::ImportKdbx {
             kdbx_path,
             kdbx_key_file,
@@ -1873,6 +1909,140 @@ fn confirm_master_password(
         bail!("master password cannot be empty");
     }
     Ok(first)
+}
+
+fn print_recovery_tradeoffs() {
+    eprintln!("Recovery QR encrypts your keyfile with Argon2id + HKDF-SHA384 zero-oracle masking.");
+    eprintln!("Unlike a raw .key file in email or cloud storage, the QR reveals no plaintext key.");
+    eprintln!("A QR image alone provides no password-verification oracle or unmasked checksum.");
+    eprintln!("Keep the printed sheet separate from your .vault file and electronic screenshots.");
+    eprintln!("With a Master Password QR, theft of BOTH vault and QR relies on password strength.");
+    eprintln!("A separate Recovery Passphrase preserves two-factor separation during recovery.");
+}
+
+fn export_recovery_qr(
+    cli: &Cli,
+    separate_passphrase: bool,
+    out: Option<&Path>,
+    acknowledge_tradeoff: bool,
+) -> anyhow::Result<()> {
+    let session = unlock_session(cli)?;
+    if session.keyfile_factor.is_none() {
+        bail!("this unlock method does not use a keyfile");
+    }
+    print_recovery_tradeoffs();
+    if !acknowledge_tradeoff {
+        let answer = rpassword::prompt_password(
+            "Type YES to confirm separate storage of the Recovery QR: ",
+        )?;
+        if answer != "YES" {
+            bail!("Recovery QR export was not acknowledged");
+        }
+    }
+    let recovery_password = if separate_passphrase {
+        Some(confirm_master_password(
+            "Recovery QR Passphrase: ",
+            "Confirm Recovery QR Passphrase: ",
+        )?)
+    } else {
+        None
+    };
+    let paths = if cli.key_file.is_empty() {
+        vec![PathBuf::from(DEFAULT_KEYFILE)]
+    } else {
+        cli.key_file.clone()
+    };
+    let path_refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+    let bundle = seal_keyfiles_to_recovery_qr(
+        &path_refs,
+        recovery_password
+            .as_ref()
+            .unwrap_or(&session.master_password),
+        if separate_passphrase {
+            RecoveryPassphraseMode::SeparatePassphrase
+        } else {
+            RecoveryPassphraseMode::MasterPassword
+        },
+        &coyote_vault_core::crypto::KdfParams::new_default()?,
+    )?;
+    let qr = render_qr_unicode(&bundle.qr_modules, bundle.qr_size)?;
+    if let Some(path) = out {
+        if path.symlink_metadata().is_ok() {
+            bail!("refusing to overwrite existing file: {}", path.display());
+        }
+        let sheet = Zeroizing::new(format!(
+            "Coyote Password-Encrypted Recovery QR (CYQ1)\n\n{qr}\n{}\n\nEncryption: {}\nStore separately from your .vault file. Anyone with only this sheet gets no plaintext key or password-verification oracle.\n",
+            bundle.grouped_code,
+            if separate_passphrase {
+                "Separate Recovery Passphrase"
+            } else {
+                "Master Password"
+            }
+        ));
+        write_bytes_new(path, sheet.as_bytes())?;
+        println!("Recovery sheet: {}", path.display());
+    } else {
+        print!("{qr}");
+        println!("{}", bundle.grouped_code);
+    }
+    Ok(())
+}
+
+fn recover_recovery_qr(cli: &Cli, code: Option<&str>, restore_out: &Path) -> anyhow::Result<()> {
+    validate_parent_dir(restore_out)?;
+    if restore_out.symlink_metadata().is_ok() || restore_out == cli.vault {
+        bail!("recovery destination exists or overlaps the vault");
+    }
+    if restore_out
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
+    {
+        bail!("recovery destination must use the .key extension");
+    }
+    let code = match code {
+        Some(code) => Zeroizing::new(code.to_owned()),
+        None => Zeroizing::new(rpassword::prompt_password("Recovery QR code: ")?),
+    };
+    let header = inspect_recovery_qr(&code)?;
+    let master_password = read_password("Master Password: ")?;
+    let recovery_password = if header.passphrase_mode == RecoveryPassphraseMode::SeparatePassphrase
+    {
+        Some(read_password("Recovery QR Passphrase: ")?)
+    } else {
+        None
+    };
+    let unmasked = open_recovery_qr(
+        &code,
+        recovery_password.as_ref().unwrap_or(&master_password),
+    )?;
+    let hardware_provider = if cli.yubikey || cli.yubikey_serial.is_some() {
+        Some(SystemHardwareProvider::new(cli.yubikey_serial))
+    } else {
+        None
+    };
+    let _vault = Vault::open_with_factors(
+        &cli.vault,
+        UnlockFactors {
+            master_password: &master_password,
+            keyfile_factor: Some(&unmasked.factor),
+            hardware_provider: hardware_provider
+                .as_ref()
+                .map(|provider| provider as &dyn HardwareKeyProvider),
+            target_slot_id: cli.target_slot_id,
+        },
+    )?;
+    let keyfile = unmasked.restorable_keyfile_bytes.ok_or_else(|| {
+        anyhow!(
+            "this QR encodes a custom binary keyfile factor; it cannot restore a text .key file"
+        )
+    })?;
+    write_bytes_new(restore_out, keyfile.as_bytes())?;
+    println!(
+        "Authenticated vault and restored keyfile: {}",
+        restore_out.display()
+    );
+    Ok(())
 }
 
 fn generate_keyfile(path: &Path) -> anyhow::Result<()> {

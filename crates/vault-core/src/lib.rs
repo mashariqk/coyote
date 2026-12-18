@@ -25,6 +25,7 @@ pub mod hardware;
 pub mod keyfile;
 pub mod memory;
 pub mod pqc;
+pub mod recovery_qr;
 pub mod sharing;
 pub mod storage;
 pub mod sync;
