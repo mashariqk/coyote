@@ -38,6 +38,23 @@ fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+fn all_files(directory: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_all_files(directory, &mut files);
+    files
+}
+
+fn collect_all_files(directory: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_all_files(&path, files);
+        } else {
+            files.push(path);
+        }
+    }
+}
+
 fn assert_spdx(path: &Path) {
     let source = fs::read_to_string(path).unwrap();
     assert!(source.starts_with(COPYRIGHT), "missing copyright: {path:?}");
@@ -114,6 +131,8 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
     assert!(desktop_manifest.contains("rust-version = \"1.92\""));
     assert!(desktop_manifest.contains("[workspace]"));
+    assert!(!desktop_manifest.contains("vault-core"));
+    assert!(!desktop_manifest.contains("rusqlite"));
     for setting in [
         "[profile.release]",
         "lto = true",
@@ -286,18 +305,26 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         let source = fs::read_to_string(&path).unwrap();
         assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
     }
-    for entry in fs::read_dir(root.join("apps/coyote-desktop/ui")).unwrap() {
-        let path = entry.unwrap().path();
-        if !path.is_file() {
-            continue;
+    for crate_name in ["vault-core", "vault-daemon", "vault-cli"] {
+        for path in rust_files(&root.join("crates").join(crate_name).join("tests")) {
+            assert_spdx(&path);
         }
+    }
+    assert_spdx(&root.join("apps/coyote-desktop/src-tauri/build.rs"));
+    for path in all_files(&root.join("apps/coyote-desktop/ui")) {
         let source = fs::read_to_string(&path).unwrap();
         for forbidden in [
             "innerHTML",
             "outerHTML",
+            "insertAdjacentHTML",
+            "createContextualFragment",
             "document.write",
             "window.confirm",
+            "window.prompt",
+            "window.alert",
             "eval(",
+            "new Function",
+            "srcdoc",
             "http://",
             "https://",
         ] {

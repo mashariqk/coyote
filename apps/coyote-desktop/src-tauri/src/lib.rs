@@ -4,9 +4,13 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -29,6 +33,8 @@ pub struct DesktopState {
     start_daemon: bool,
     spawn_lock: Mutex<()>,
     client_cache: Mutex<Option<Arc<DaemonClient>>>,
+    clipboard_generation: Arc<AtomicU64>,
+    clipboard_active: Arc<AtomicBool>,
 }
 
 impl DesktopState {
@@ -42,6 +48,8 @@ impl DesktopState {
             start_daemon: true,
             spawn_lock: Mutex::new(()),
             client_cache: Mutex::new(None),
+            clipboard_generation: Arc::new(AtomicU64::new(0)),
+            clipboard_active: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -91,7 +99,15 @@ impl DesktopState {
     }
 
     fn cached_client(&self) -> Option<Arc<DaemonClient>> {
-        self.client_cache.lock().ok()?.clone()
+        let cached = self.client_cache.lock().ok()?.clone();
+        match cached {
+            Some(client) if client.has_current_capability() => Some(client),
+            Some(_) => {
+                self.invalidate_client();
+                None
+            }
+            None => None,
+        }
     }
 
     fn cache_client(&self, client: DaemonClient) -> Result<Arc<DaemonClient>, String> {
@@ -107,6 +123,42 @@ impl DesktopState {
     fn invalidate_client(&self) {
         if let Ok(mut cache) = self.client_cache.lock() {
             *cache = None;
+        }
+    }
+
+    fn send(&self, request: DaemonRequest) -> Result<DaemonResponse, String> {
+        let mut channel = match self.client()?.open_channel() {
+            Ok(channel) => channel,
+            Err(open_error) => {
+                self.invalidate_client();
+                self.client()?
+                    .open_channel()
+                    .map_err(|retry| format!("{open_error}; reconnect attempt: {retry}"))?
+            }
+        };
+        if let Err(error) = channel.send_request(0, &request) {
+            self.invalidate_client();
+            return Err(command_error(error));
+        }
+        match channel.read_response_detailed(0) {
+            Ok(response) => Ok(response),
+            Err(DaemonClientError::Remote { kind, message }) => {
+                Err(command_error(DaemonClientError::Remote { kind, message }))
+            }
+            Err(DaemonClientError::Vault(error)) => {
+                self.invalidate_client();
+                Err(command_error(error))
+            }
+        }
+    }
+
+    fn lock_and_scrub_on_close(&self) {
+        if self.clipboard_active.swap(false, Ordering::SeqCst) {
+            self.clipboard_generation.fetch_add(1, Ordering::SeqCst);
+            let _ = native_clipboard_write(None);
+        }
+        if let Some(client) = self.cached_client() {
+            let _ = client.request_detailed(&DaemonRequest::Lock { hard: false });
         }
     }
 }
@@ -140,6 +192,105 @@ fn locate_daemon() -> Result<PathBuf, String> {
         .ok_or_else(|| "coyoted was not found next to the desktop executable".into())
 }
 
+fn pipe_clipboard_command(mut command: Command, input: &[u8]) -> Result<(), String> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(command_error)?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "clipboard input stream is unavailable".to_owned())?;
+    stdin.write_all(input).map_err(command_error)?;
+    drop(stdin);
+    let status = child.wait().map_err(command_error)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("native clipboard command failed".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_clipboard_write(secret: Option<SensitiveString>) -> Result<(), String> {
+    let input = secret.unwrap_or_default();
+    pipe_clipboard_command(Command::new("/usr/bin/pbcopy"), input.as_str().as_bytes())
+}
+
+#[cfg(target_os = "windows")]
+fn native_clipboard_write(secret: Option<SensitiveString>) -> Result<(), String> {
+    let input = secret.unwrap_or_default();
+    let operation = if secret_is_empty(&input) {
+        "[System.Windows.Forms.Clipboard]::Clear();"
+    } else {
+        "$text = [Console]::In.ReadToEnd(); [System.Windows.Forms.Clipboard]::SetText($text);"
+    };
+    let script = format!("Add-Type -AssemblyName System.Windows.Forms; {operation}");
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script]);
+    pipe_clipboard_command(command, input.as_str().as_bytes())
+}
+
+#[cfg(target_os = "windows")]
+fn secret_is_empty(secret: &SensitiveString) -> bool {
+    secret.as_str().is_empty()
+}
+
+#[cfg(target_os = "linux")]
+fn native_clipboard_write(secret: Option<SensitiveString>) -> Result<(), String> {
+    let input = secret.unwrap_or_default();
+    let builders: [(&str, &[&str]); 3] = [
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    let mut last_error = None;
+    for (program, arguments) in builders {
+        let mut command = Command::new(program);
+        command.args(arguments);
+        match pipe_clipboard_command(command, input.as_str().as_bytes()) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.contains("No such file") => last_error = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "no native clipboard provider is available".into()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn native_clipboard_write(_secret: Option<SensitiveString>) -> Result<(), String> {
+    Err("native clipboard is unsupported on this platform".into())
+}
+
+#[tauri::command]
+fn copy_secret(state: State<'_, DesktopState>, secret: SensitiveString) -> Result<(), String> {
+    if secret.as_str().len() > MAX_SECRET_BYTES {
+        return Err("secret exceeds the size boundary".into());
+    }
+    let generation = state.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    native_clipboard_write(Some(secret))?;
+    state.clipboard_active.store(true, Ordering::SeqCst);
+    let generations = Arc::clone(&state.clipboard_generation);
+    let active = Arc::clone(&state.clipboard_active);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(20));
+        if generations.load(Ordering::SeqCst) == generation && active.swap(false, Ordering::SeqCst)
+        {
+            let _ = native_clipboard_write(None);
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_clipboard(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
+    state.clipboard_active.store(false, Ordering::SeqCst);
+    native_clipboard_write(None)
+}
+
 #[tauri::command]
 fn choose_file() -> Result<Option<PathBuf>, String> {
     native_dialog(false, None)
@@ -169,9 +320,31 @@ fn native_dialog_for_platform(
     default_name: Option<String>,
 ) -> Result<Option<PathBuf>, String> {
     let script = if save {
-        "const app = Application.currentApplication(); app.includeStandardAdditions = true; const selected = app.chooseFileName({ withPrompt: 'Choose a new Coyote destination', defaultName: $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_DIALOG_NAME').js }); console.log(selected.toString());"
+        r#"
+ObjC.import('Foundation');
+const app = Application.currentApplication();
+app.includeStandardAdditions = true;
+const raw = $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_DIALOG_NAME');
+const defaultName = raw.isNil() ? 'coyote-output' : ObjC.unwrap(raw);
+try {
+    const selected = app.chooseFileName({ withPrompt: 'Choose a new Coyote destination', defaultName });
+    selected.toString();
+} catch (error) {
+    if (error.errorNumber === -128) { ''; } else { throw error; }
+}
+"#
     } else {
-        "const app = Application.currentApplication(); app.includeStandardAdditions = true; const selected = app.chooseFile({ withPrompt: 'Choose a Coyote file' }); console.log(selected.toString());"
+        r#"
+ObjC.import('Foundation');
+const app = Application.currentApplication();
+app.includeStandardAdditions = true;
+try {
+    const selected = app.chooseFile({ withPrompt: 'Choose a Coyote file' });
+    selected.toString();
+} catch (error) {
+    if (error.errorNumber === -128) { ''; } else { throw error; }
+}
+"#
     };
     let output = Command::new("/usr/bin/osascript")
         .args(["-l", "JavaScript", "-e", script])
@@ -244,7 +417,10 @@ fn native_dialog_for_platform(
                 "--getopenfilename"
             });
             if save {
-                kdialog.arg(&default_name);
+                let default_path = std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("/tmp"))
+                    .join(&default_name);
+                kdialog.arg(default_path);
             }
             kdialog
                 .output()
@@ -270,12 +446,7 @@ fn dialog_output(output: std::process::Output) -> Result<Option<PathBuf>, String
         }
         return Err("native file dialog failed".into());
     }
-    let bytes = if cfg!(target_os = "macos") {
-        output.stderr
-    } else {
-        output.stdout
-    };
-    let selected = String::from_utf8(bytes).map_err(command_error)?;
+    let selected = String::from_utf8(output.stdout).map_err(command_error)?;
     let selected = selected.trim();
     if selected.is_empty() {
         Ok(None)
@@ -305,18 +476,7 @@ fn command_error(error: impl std::fmt::Display) -> String {
 }
 
 fn send(state: &DesktopState, request: DaemonRequest) -> Result<DaemonResponse, String> {
-    let first = state.client()?.request_detailed(&request);
-    match first {
-        Err(DaemonClientError::Vault(error)) => {
-            state.invalidate_client();
-            state
-                .client()?
-                .request_detailed(&request)
-                .map_err(command_error)
-                .map_err(|retry| format!("{error}; reconnect attempt: {retry}"))
-        }
-        result => result.map_err(command_error),
-    }
+    state.send(request)
 }
 
 fn required_text(value: String, field: &str, maximum: usize) -> Result<String, String> {
@@ -345,11 +505,11 @@ fn optional_text(value: Option<String>, maximum: usize) -> Result<Option<String>
         .transpose()
 }
 
-fn secret(value: String, allow_empty: bool) -> Result<SensitiveString, String> {
-    if value.len() > MAX_SECRET_BYTES || (!allow_empty && value.is_empty()) {
+fn secret(value: SensitiveString, allow_empty: bool) -> Result<SensitiveString, String> {
+    if value.as_str().len() > MAX_SECRET_BYTES || (!allow_empty && value.as_str().is_empty()) {
         return Err("secret is empty or exceeds the size boundary".into());
     }
-    Ok(SensitiveString::new(value))
+    Ok(value)
 }
 
 fn path(value: PathBuf) -> Result<PathBuf, String> {
@@ -371,22 +531,34 @@ fn path(value: PathBuf) -> Result<PathBuf, String> {
 }
 
 fn credentials(
-    password: String,
+    password: SensitiveString,
     keyfile_paths: Vec<PathBuf>,
+    default_keyfile_path: Option<PathBuf>,
     use_yubikey: bool,
     yubikey_serial: Option<u32>,
-    fido2_pin: Option<String>,
+    fido2_pin: Option<SensitiveString>,
 ) -> Result<FactorCredentials, String> {
+    let keyfile_paths = keyfile_paths
+        .into_iter()
+        .map(path)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(FactorCredentials {
         master_password: secret(password, false)?,
-        keyfile_paths: keyfile_paths
-            .into_iter()
-            .map(path)
-            .collect::<Result<Vec<_>, _>>()?,
+        keyfile_paths,
+        default_keyfile_path,
         use_yubikey,
         yubikey_serial,
         fido2_pin: fido2_pin.map(|pin| secret(pin, true)).transpose()?,
     })
+}
+
+fn default_keyfile_path(state: &DesktopState, keyfile_paths: &[PathBuf]) -> Option<PathBuf> {
+    let default = state.state_dir.join("coyote.key");
+    if keyfile_paths.is_empty() && default.is_file() {
+        Some(default)
+    } else {
+        None
+    }
 }
 
 #[tauri::command]
@@ -402,7 +574,7 @@ fn daemon_status(state: State<'_, DesktopState>) -> Result<DaemonResponse, Strin
 #[tauri::command]
 fn init_vault(
     state: State<'_, DesktopState>,
-    master_password: String,
+    master_password: SensitiveString,
     label: String,
     vault_path: Option<PathBuf>,
     keyfile_path: Option<PathBuf>,
@@ -432,30 +604,22 @@ fn init_vault(
 #[allow(clippy::too_many_arguments)]
 fn unlock_vault(
     state: State<'_, DesktopState>,
-    master_password: String,
+    master_password: SensitiveString,
     keyfile_paths: Vec<PathBuf>,
     use_yubikey: bool,
     yubikey_serial: Option<u32>,
-    fido2_pin: Option<String>,
+    fido2_pin: Option<SensitiveString>,
     vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
     let vault_path = vault_path
         .map(path)
         .transpose()?
         .unwrap_or_else(|| state.vault_path.clone());
-    let keyfile_paths = if keyfile_paths.is_empty() {
-        let default_keyfile = state.state_dir.join("coyote.key");
-        if default_keyfile.is_file() {
-            vec![default_keyfile]
-        } else {
-            Vec::new()
-        }
-    } else {
-        keyfile_paths
-    };
+    let default_keyfile_path = default_keyfile_path(&state, &keyfile_paths);
     let credentials = credentials(
         master_password,
         keyfile_paths,
+        default_keyfile_path,
         use_yubikey,
         yubikey_serial,
         fido2_pin,
@@ -475,7 +639,7 @@ fn unlock_biometric(
     state: State<'_, DesktopState>,
     slot_id: Option<Uuid>,
     yubikey_serial: Option<u32>,
-    fido2_pin: Option<String>,
+    fido2_pin: Option<SensitiveString>,
     vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
     let vault_path = vault_path
@@ -527,7 +691,7 @@ fn add_item(
     state: State<'_, DesktopState>,
     title: String,
     username: String,
-    password: String,
+    password: SensitiveString,
     url: Option<String>,
     notes: Option<String>,
     folder_id: Option<Uuid>,
@@ -552,7 +716,7 @@ fn update_item(
     id: Uuid,
     title: String,
     username: String,
-    password: String,
+    password: SensitiveString,
     url: Option<String>,
     notes: Option<String>,
     folder_id: Option<Uuid>,
@@ -791,14 +955,17 @@ fn list_slots(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> 
 fn enroll_biometric(
     state: State<'_, DesktopState>,
     device_label: String,
-    current_password: String,
+    current_password: SensitiveString,
     keyfile_paths: Vec<PathBuf>,
     use_yubikey: bool,
     yubikey_serial: Option<u32>,
-    fido2_pin: Option<String>,
+    fido2_pin: Option<SensitiveString>,
     yubikey_slot: Option<u8>,
     yubikey_fido2: bool,
+    new_yubikey_serial: Option<u32>,
+    new_fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
+    let default_keyfile_path = default_keyfile_path(&state, &keyfile_paths);
     send(
         &state,
         DaemonRequest::EnrollBiometricSlot {
@@ -806,12 +973,15 @@ fn enroll_biometric(
             current: credentials(
                 current_password,
                 keyfile_paths,
+                default_keyfile_path,
                 use_yubikey,
                 yubikey_serial,
                 fido2_pin,
             )?,
             yubikey_slot,
             yubikey_fido2,
+            new_yubikey_serial,
+            new_fido2_pin: new_fido2_pin.map(|pin| secret(pin, true)).transpose()?,
         },
     )
 }
@@ -823,15 +993,17 @@ fn revoke_slot(
     slot_id: Uuid,
     allow_active: bool,
     biometric: bool,
-    current_password: String,
+    current_password: SensitiveString,
     keyfile_paths: Vec<PathBuf>,
     use_yubikey: bool,
     yubikey_serial: Option<u32>,
-    fido2_pin: Option<String>,
+    fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
+    let default_keyfile_path = default_keyfile_path(&state, &keyfile_paths);
     let current = credentials(
         current_password,
         keyfile_paths,
+        default_keyfile_path,
         use_yubikey,
         yubikey_serial,
         fido2_pin,
@@ -856,6 +1028,7 @@ pub fn run() -> Result<(), tauri::Error> {
     let state = DesktopState::new()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::NotFound, error))?;
     let app = tauri::Builder::default()
+        .manage(state)
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Regular);
@@ -863,8 +1036,17 @@ pub fn run() -> Result<(), tauri::Error> {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "main window was not created")
             })?;
             let app_handle = app.app_handle().clone();
+            let event_window = window.clone();
             window.on_window_event(move |event| {
+                #[cfg(target_os = "macos")]
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    app_handle.state::<DesktopState>().lock_and_scrub_on_close();
+                    api.prevent_close();
+                    let _ = event_window.hide();
+                }
+                #[cfg(not(target_os = "macos"))]
                 if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                    app_handle.state::<DesktopState>().lock_and_scrub_on_close();
                     app_handle.exit(0);
                 }
             });
@@ -872,12 +1054,13 @@ pub fn run() -> Result<(), tauri::Error> {
             window.set_focus()?;
             Ok(())
         })
-        .manage(state)
         .invoke_handler(tauri::generate_handler![
             ensure_daemon,
             choose_file,
             choose_save_file,
             load_public_key,
+            copy_secret,
+            clear_clipboard,
             daemon_status,
             init_vault,
             unlock_vault,
@@ -907,14 +1090,22 @@ pub fn run() -> Result<(), tauri::Error> {
             revoke_slot
         ])
         .build(tauri::generate_context!())?;
-    app.run(|_app, _event| {
+    app.run(|app_handle, event| {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { .. } = _event
-            && let Some(window) = _app.get_webview_window("main")
-        {
-            let _ = window.show();
-            let _ = window.set_focus();
+        match event {
+            tauri::RunEvent::Reopen { .. } => {
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+            tauri::RunEvent::Exit => {
+                app_handle.state::<DesktopState>().lock_and_scrub_on_close();
+            }
+            _ => {}
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
     });
     Ok(())
 }
@@ -930,6 +1121,7 @@ mod tests {
         DesktopState, connect_verified, dialog_output, list_items_impl, optional_text, path,
         required_text, secret,
     };
+    use vault_daemon::protocol::SensitiveString;
 
     #[test]
     fn input_sanitization_rejects_controls_and_oversized_fields() {
@@ -938,8 +1130,8 @@ mod tests {
         assert!(required_text("x".repeat(101), "title", 100).is_err());
         assert!(optional_text(Some("line one\nline two".into()), 100).is_ok());
         assert!(optional_text(Some("bad\u{0}".into()), 100).is_err());
-        assert!(secret(String::new(), false).is_err());
-        assert!(secret("x".repeat(1_048_577), true).is_err());
+        assert!(secret(SensitiveString::new(""), false).is_err());
+        assert!(secret(SensitiveString::new("x".repeat(1_048_577)), true).is_err());
         let resolved = path(std::path::PathBuf::from("relative.vault")).unwrap();
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with("relative.vault"));
@@ -956,22 +1148,13 @@ mod tests {
         } else {
             b"/tmp/stdout"
         };
-        let stderr: &[u8] = if cfg!(windows) {
-            br"C:\stderr"
-        } else {
-            b"/tmp/stderr"
-        };
         let output = std::process::Output {
             status: ExitStatusExt::from_raw(0),
             stdout: stdout.to_vec(),
-            stderr: stderr.to_vec(),
+            stderr: Vec::new(),
         };
         let selected = dialog_output(output).unwrap().unwrap();
-        if cfg!(target_os = "macos") {
-            assert!(selected.ends_with("stderr"));
-        } else {
-            assert!(selected.ends_with("stdout"));
-        }
+        assert!(selected.ends_with("stdout"));
     }
 
     #[test]
@@ -1001,6 +1184,15 @@ mod tests {
             serde_json::to_vec(&auth).unwrap(),
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                vault_daemon::ipc::auth_file_path(&runtime),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
         assert!(vault_daemon::DaemonClient::connect(&runtime).is_ok());
         assert!(connect_verified(&runtime).is_err());
     }
@@ -1024,9 +1216,98 @@ mod tests {
             start_daemon: false,
             spawn_lock: std::sync::Mutex::new(()),
             client_cache: std::sync::Mutex::new(None),
+            clipboard_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            clipboard_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let error = list_items_impl(&state, None).err().unwrap();
         assert_eq!(error, "authentication failed or vault data tampered");
         assert!(!error.contains("DEK"));
+    }
+
+    #[test]
+    fn sensitive_string_is_a_transparent_json_string_only() {
+        let parsed: SensitiveString = serde_json::from_str("\"secret\"").unwrap();
+        assert_eq!(parsed.as_str(), "secret");
+        assert!(serde_json::from_str::<SensitiveString>("{\"0\":\"secret\"}").is_err());
+        assert!(serde_json::from_str::<SensitiveString>("42").is_err());
+        assert!(serde_json::from_str::<SensitiveString>("null").is_err());
+    }
+
+    #[test]
+    fn reconnect_does_not_duplicate_a_mutating_request() {
+        let directory = TempDir::new().unwrap();
+        let runtime = directory.path().join("runtime");
+        let state_dir = directory.path().join("state");
+        let vault_path = directory.path().join("test.vault");
+        let keyfile_path = directory.path().join("vault.key");
+        let mut config = ServerConfig::new(runtime.clone(), state_dir.clone()).unwrap();
+        config.set_kdf_costs(19_456, 3, 4).unwrap();
+        config.idle_timeout = Duration::from_secs(60);
+        let mut first =
+            DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+        let client = vault_daemon::DaemonClient::connect(&runtime).unwrap();
+        client
+            .request(&vault_daemon::DaemonRequest::InitVault {
+                vault_path: vault_path.clone(),
+                master_password: SensitiveString::new("test master password"),
+                label: "primary".into(),
+                keyfile_path: Some(keyfile_path.clone()),
+                generate_keyfile: true,
+            })
+            .unwrap();
+        let state = DesktopState {
+            runtime_dir: runtime.clone(),
+            state_dir,
+            vault_path: vault_path.clone(),
+            start_daemon: false,
+            spawn_lock: std::sync::Mutex::new(()),
+            client_cache: std::sync::Mutex::new(None),
+            clipboard_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            clipboard_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        state
+            .cache_client(vault_daemon::DaemonClient::connect(&runtime).unwrap())
+            .unwrap();
+        first.stop();
+
+        let mut config =
+            ServerConfig::new(runtime.clone(), directory.path().join("state")).unwrap();
+        config.set_kdf_costs(19_456, 3, 4).unwrap();
+        config.idle_timeout = Duration::from_secs(60);
+        let _second =
+            DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+        vault_daemon::DaemonClient::connect(&runtime)
+            .unwrap()
+            .request(&vault_daemon::DaemonRequest::UnlockWithFactors {
+                vault_path,
+                credentials: vault_daemon::protocol::FactorCredentials {
+                    master_password: SensitiveString::new("test master password"),
+                    keyfile_paths: vec![keyfile_path],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+                target_slot_id: None,
+            })
+            .unwrap();
+        let added = state.send(vault_daemon::DaemonRequest::AddItem {
+            title: "only once".into(),
+            username: "alice".into(),
+            password: SensitiveString::new("entry secret"),
+            url: None,
+            notes: None,
+            folder_id: None,
+        });
+        match added {
+            Ok(vault_daemon::DaemonResponse::ItemAdded { .. }) => {}
+            Ok(_) => panic!("unexpected daemon response"),
+            Err(error) => panic!("add after reconnect failed: {error}"),
+        }
+        let items = state.send(vault_daemon::DaemonRequest::ListItems { folder_id: None });
+        assert!(matches!(
+            items,
+            Ok(vault_daemon::DaemonResponse::Items { ref items }) if items.len() == 1
+        ));
     }
 }

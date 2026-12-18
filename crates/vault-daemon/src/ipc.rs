@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,6 +20,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use secrecy::SecretString;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use vault_core::{
     VaultError,
@@ -29,7 +30,7 @@ use vault_core::{
         FileMetadataPatch, MAX_FILE_BYTES, NewFileInput, validate_filename, validate_mime_type,
     },
     hardware::{HardwareKeyProvider, YubiKeyConfig, YubiKeyOtpSlot},
-    keyfile::{derive_keyfiles_factor, generate_keyfile_bytes},
+    keyfile::{MAX_KEYFILE_BYTES, derive_keyfiles_factor, generate_keyfile_bytes},
     memory::LockedKey,
     pqc::RecipientKeyBundle,
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
@@ -43,7 +44,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     biometrics::{
-        BiometricProvider, SystemBiometricProvider, enroll_biometric_slot, revoke_biometric_slot,
+        BiometricProvider, SystemBiometricProvider, biometric_file, create_private_directory,
+        enroll_biometric_slot, revoke_biometric_slot, zero_wipe_and_remove_file,
     },
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
     protocol::{
@@ -55,7 +57,9 @@ use crate::{
 };
 
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
 const MAX_INPUT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
 const REQUEST_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-ipc-req-subkey";
 const RESPONSE_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-ipc-resp-subkey";
 const REQUEST_AAD: &[u8] = b"coyote:v1:cnsa2:daemon-ipc-aad:req:";
@@ -98,6 +102,7 @@ impl ServerConfig {
 struct ServerInner {
     session: Mutex<Session>,
     shutdown: AtomicBool,
+    active_clients: AtomicUsize,
     state_dir: PathBuf,
     runtime_dir: PathBuf,
     biometric: Arc<dyn BiometricProvider>,
@@ -130,7 +135,7 @@ impl DaemonServer {
         prepare_stale_endpoint(&config.runtime_dir)?;
         let listener = Listener::bind(&config.runtime_dir)?;
         let endpoint = listener.endpoint();
-        let ipc_key = LockedKey::generate()?;
+        let ipc_key = Arc::new(LockedKey::generate()?);
         let auth = AuthBootstrapFile {
             version: FORMAT_VERSION,
             pid: std::process::id(),
@@ -153,6 +158,7 @@ impl DaemonServer {
         let inner = Arc::new(ServerInner {
             session: Mutex::new(session),
             shutdown: AtomicBool::new(false),
+            active_clients: AtomicUsize::new(0),
             state_dir: config.state_dir,
             runtime_dir: config.runtime_dir.clone(),
             biometric,
@@ -169,7 +175,12 @@ impl DaemonServer {
             .name("coyoted-autolock".into())
             .spawn(move || {
                 while !timer_inner.shutdown.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_secs(2));
+                    for _ in 0..40 {
+                        if timer_inner.shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
                     if let Ok(mut session) = timer_inner.session.lock() {
                         session.enforce_timeouts(Instant::now());
                     }
@@ -197,6 +208,9 @@ impl DaemonServer {
     }
 
     pub fn stop(&mut self) {
+        if let Ok(mut session) = self.inner.session.lock() {
+            session.lock(true, Instant::now());
+        }
         self.request_shutdown();
         if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
@@ -214,8 +228,27 @@ impl Drop for DaemonServer {
     }
 }
 
-trait IoStream: Read + Write + Send {}
-impl<T: Read + Write + Send> IoStream for T {}
+trait IoStream: Read + Write + Send {
+    fn set_timeouts(&self, timeout: Duration) -> Result<(), VaultError>;
+}
+
+#[cfg(unix)]
+impl IoStream for UnixStream {
+    fn set_timeouts(&self, timeout: Duration) -> Result<(), VaultError> {
+        self.set_read_timeout(Some(timeout))?;
+        self.set_write_timeout(Some(timeout))?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl IoStream for TcpStream {
+    fn set_timeouts(&self, timeout: Duration) -> Result<(), VaultError> {
+        self.set_read_timeout(Some(timeout))?;
+        self.set_write_timeout(Some(timeout))?;
+        Ok(())
+    }
+}
 
 enum Listener {
     #[cfg(unix)]
@@ -265,8 +298,7 @@ impl Listener {
             Self::Unix(listener) => {
                 let (stream, _) = listener.accept()?;
                 stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(Duration::from_secs(300)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(300)))?;
+                stream.set_timeouts(Duration::from_secs(5))?;
                 Ok(Box::new(stream))
             }
             #[cfg(windows)]
@@ -276,26 +308,31 @@ impl Listener {
                     return Err(VaultError::AuthenticationFailed);
                 }
                 stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(Duration::from_secs(300)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(300)))?;
+                stream.set_timeouts(Duration::from_secs(5))?;
                 Ok(Box::new(stream))
             }
         }
     }
 }
 
-fn accept_loop(listener: Listener, inner: Arc<ServerInner>, ipc_key: LockedKey) {
+fn accept_loop(listener: Listener, inner: Arc<ServerInner>, ipc_key: Arc<LockedKey>) {
     while !inner.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok(stream) => {
-                let inner = Arc::clone(&inner);
-                let mut key = Zeroizing::new(*ipc_key.expose());
-                let Ok(connection_key) = LockedKey::from_mut_array(&mut key) else {
+                let reserved = inner.active_clients.fetch_add(1, Ordering::SeqCst);
+                if reserved >= MAX_CONCURRENT_IPC_CLIENTS {
+                    inner.active_clients.fetch_sub(1, Ordering::SeqCst);
                     continue;
-                };
-                let _ = thread::Builder::new()
+                }
+                let connection_inner = Arc::clone(&inner);
+                let connection_key = Arc::clone(&ipc_key);
+                if thread::Builder::new()
                     .name("coyoted-client".into())
-                    .spawn(move || serve_connection(stream, inner, connection_key));
+                    .spawn(move || serve_connection(stream, connection_inner, connection_key))
+                    .is_err()
+                {
+                    inner.active_clients.fetch_sub(1, Ordering::SeqCst);
+                }
             }
             Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -305,7 +342,20 @@ fn accept_loop(listener: Listener, inner: Arc<ServerInner>, ipc_key: LockedKey) 
     }
 }
 
-fn serve_connection(mut stream: Box<dyn IoStream>, inner: Arc<ServerInner>, ipc_key: LockedKey) {
+struct ClientSlotGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ClientSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn serve_connection(
+    mut stream: Box<dyn IoStream>,
+    inner: Arc<ServerInner>,
+    ipc_key: Arc<LockedKey>,
+) {
+    let _client_slot = ClientSlotGuard(&inner.active_clients);
     let Ok(connection_id) = random_uuid() else {
         return;
     };
@@ -319,15 +369,21 @@ fn serve_connection(mut stream: Box<dyn IoStream>, inner: Arc<ServerInner>, ipc_
             Ok(None) => return,
             Err(_) => return,
         };
-        let response = receive_request(&ipc_key, &connection_id, expected_sequence, &envelope)
-            .and_then(|request| {
-                let shutdown = matches!(request, DaemonRequest::Shutdown);
-                let response = process_request(&inner, request);
-                if shutdown {
-                    inner.shutdown.store(true, Ordering::SeqCst);
-                }
-                response
-            });
+        let received = receive_request(&ipc_key, &connection_id, expected_sequence, &envelope);
+        if expected_sequence == 0
+            && received.is_ok()
+            && stream.set_timeouts(Duration::from_secs(60)).is_err()
+        {
+            return;
+        }
+        let response = received.and_then(|request| {
+            let shutdown = matches!(request, DaemonRequest::Shutdown);
+            let response = process_request(&inner, request);
+            if shutdown {
+                inner.shutdown.store(true, Ordering::SeqCst);
+            }
+            response
+        });
         let response = match response {
             Ok(response) => response,
             Err(error) => error_response(error),
@@ -409,13 +465,26 @@ impl DaemonClientError {
 pub struct DaemonClient {
     runtime_dir: PathBuf,
     endpoint: String,
-    ipc_key: LockedKey,
+    ipc_key: Arc<LockedKey>,
 }
 
 impl DaemonClient {
     pub fn connect(runtime_dir: &Path) -> Result<Self, VaultError> {
-        let key = read_auth_key(runtime_dir)?;
-        Self::connect_with_key(runtime_dir, &key)
+        let auth = read_auth(runtime_dir)?;
+        let decoded = Zeroizing::new(
+            STANDARD_NO_PAD
+                .decode(auth.ipc_key_base64.as_bytes())
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+        );
+        let mut key = Zeroizing::new(
+            <[u8; 32]>::try_from(decoded.as_slice())
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+        );
+        Ok(Self {
+            runtime_dir: runtime_dir.to_path_buf(),
+            endpoint: auth.endpoint.clone(),
+            ipc_key: Arc::new(LockedKey::from_mut_array(&mut key)?),
+        })
     }
 
     pub fn connect_with_key(runtime_dir: &Path, key: &LockedKey) -> Result<Self, VaultError> {
@@ -424,8 +493,19 @@ impl DaemonClient {
         Ok(Self {
             runtime_dir: runtime_dir.to_path_buf(),
             endpoint: auth.endpoint.clone(),
-            ipc_key: LockedKey::from_mut_array(&mut copied)?,
+            ipc_key: Arc::new(LockedKey::from_mut_array(&mut copied)?),
         })
+    }
+
+    pub fn has_current_capability(&self) -> bool {
+        let Ok(auth) = read_auth(&self.runtime_dir) else {
+            return false;
+        };
+        if auth.endpoint != self.endpoint {
+            return false;
+        }
+        let expected = Zeroizing::new(STANDARD_NO_PAD.encode(self.ipc_key.expose()));
+        bool::from(auth.ipc_key_base64.as_bytes().ct_eq(expected.as_bytes()))
     }
 
     pub fn request(&self, request: &DaemonRequest) -> Result<DaemonResponse, VaultError> {
@@ -447,11 +527,10 @@ impl DaemonClient {
         let mut id = [0u8; 16];
         stream.read_exact(&mut id)?;
         let connection_id = Uuid::from_bytes(id);
-        let mut key = Zeroizing::new(*self.ipc_key.expose());
         Ok(IpcChannel {
             stream,
             connection_id,
-            ipc_key: LockedKey::from_mut_array(&mut key)?,
+            ipc_key: Arc::clone(&self.ipc_key),
         })
     }
 }
@@ -459,7 +538,7 @@ impl DaemonClient {
 pub struct IpcChannel {
     stream: Box<dyn IoStream>,
     connection_id: Uuid,
-    ipc_key: LockedKey,
+    ipc_key: Arc<LockedKey>,
 }
 
 impl IpcChannel {
@@ -505,8 +584,11 @@ impl IpcChannel {
         )?;
         let response: DaemonResponse =
             serde_json::from_slice(&plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
-        if let DaemonResponse::Error { kind, message } = response {
-            return Err(DaemonClientError::Remote { kind, message });
+        if let DaemonResponse::Error { kind, ref message } = response {
+            return Err(DaemonClientError::Remote {
+                kind,
+                message: message.clone(),
+            });
         }
         Ok(response)
     }
@@ -583,28 +665,26 @@ pub fn endpoint_string(runtime_dir: &Path) -> String {
 
 fn read_auth(runtime_dir: &Path) -> Result<AuthBootstrapFile, VaultError> {
     let path = auth_file_path(runtime_dir);
-    let metadata = fs::metadata(&path).map_err(|_| VaultError::AuthenticationFailed)?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 4096 {
+    let metadata = fs::symlink_metadata(&path).map_err(|_| VaultError::AuthenticationFailed)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() == 0
+        || metadata.len() > 4096
+    {
         return Err(VaultError::AuthenticationFailed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(VaultError::AuthenticationFailed);
+        }
     }
     let bytes = Zeroizing::new(fs::read(path)?);
     let auth: AuthBootstrapFile =
         serde_json::from_slice(&bytes).map_err(|_| VaultError::AuthenticationFailed)?;
     auth.validate(runtime_dir)?;
     Ok(auth)
-}
-
-fn read_auth_key(runtime_dir: &Path) -> Result<LockedKey, VaultError> {
-    let auth = read_auth(runtime_dir)?;
-    let decoded = Zeroizing::new(
-        STANDARD_NO_PAD
-            .decode(auth.ipc_key_base64.as_bytes())
-            .map_err(|_| VaultError::AuthenticationFailed)?,
-    );
-    let mut key = Zeroizing::new(
-        <[u8; 32]>::try_from(decoded.as_slice()).map_err(|_| VaultError::AuthenticationFailed)?,
-    );
-    LockedKey::from_mut_array(&mut key)
 }
 
 fn connect_endpoint(runtime_dir: &Path, endpoint: &str) -> Result<Box<dyn IoStream>, VaultError> {
@@ -642,14 +722,23 @@ fn prepare_stale_endpoint(runtime_dir: &Path) -> Result<(), VaultError> {
         }
         fs::remove_file(socket_path(runtime_dir))?;
     }
+    #[cfg(windows)]
+    if auth_file_path(runtime_dir).symlink_metadata().is_ok()
+        && let Ok(auth) = read_auth(runtime_dir)
+        && let Ok(address) = auth.endpoint.parse::<std::net::SocketAddr>()
+        && address.ip().is_loopback()
+        && TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok()
+    {
+        return Err(VaultError::Crypto("coyoted is already running"));
+    }
     if auth_file_path(runtime_dir).symlink_metadata().is_ok() {
-        fs::remove_file(auth_file_path(runtime_dir))?;
+        zero_wipe_and_remove_file(&auth_file_path(runtime_dir))?;
     }
     Ok(())
 }
 
 fn cleanup_endpoint(runtime_dir: &Path) {
-    let _ = fs::remove_file(auth_file_path(runtime_dir));
+    let _ = zero_wipe_and_remove_file(&auth_file_path(runtime_dir));
     #[cfg(unix)]
     let _ = fs::remove_file(socket_path(runtime_dir));
 }
@@ -697,20 +786,20 @@ fn process_request(
             status: lock_session(inner)?.status(now)?,
         }),
         DaemonRequest::UnlockWithFactors {
-            vault_path,
-            credentials,
+            ref vault_path,
+            ref credentials,
             target_slot_id,
         } => {
-            let keyfile = derive_optional_keyfiles(&credentials.keyfile_paths)?;
             let password = SecretString::from(credentials.master_password.as_str().to_owned());
             let fido2_pin = credentials
                 .fido2_pin
                 .as_ref()
                 .map(|pin| SensitiveString::new(pin.as_str()));
             let (slot_id, item_count) = lock_session(inner)?.unlock_with_factors(
-                vault_path,
+                vault_path.clone(),
                 password,
-                keyfile,
+                credentials.keyfile_paths.clone(),
+                credentials.default_keyfile_path.clone(),
                 credentials.use_yubikey,
                 credentials.yubikey_serial,
                 fido2_pin,
@@ -724,21 +813,47 @@ fn process_request(
             })
         }
         DaemonRequest::UnlockWithBiometric {
-            vault_path,
+            ref vault_path,
             slot_id,
             yubikey_serial,
-            fido2_pin,
+            ref fido2_pin,
         } => {
             let mut session = lock_session(inner)?;
-            let soft = session.status(now)?.state == SessionState::SoftLocked;
+            let mut soft = session.status(now)?.state == SessionState::SoftLocked;
+            if soft {
+                let same_vault = match session.current_vault_path(now) {
+                    Ok(current) => match (
+                        resolve_path_preserving_leaf(&current),
+                        resolve_path_preserving_leaf(vault_path),
+                    ) {
+                        (Ok(current), Ok(requested)) => current == requested,
+                        _ => false,
+                    },
+                    Err(_) => false,
+                };
+                if !same_vault {
+                    session.lock(true, now);
+                    soft = false;
+                }
+            }
             let (slot_id, item_count) = if soft {
-                session.biometric_resume(&vault_path, slot_id, now)?
-            } else {
-                session.unlock_with_biometric(
+                session.biometric_resume(
                     vault_path,
                     slot_id,
                     yubikey_serial,
-                    fido2_pin,
+                    fido2_pin
+                        .as_ref()
+                        .map(|pin| SensitiveString::new(pin.as_str())),
+                    now,
+                )?
+            } else {
+                session.unlock_with_biometric(
+                    vault_path.clone(),
+                    slot_id,
+                    yubikey_serial,
+                    fido2_pin
+                        .as_ref()
+                        .map(|pin| SensitiveString::new(pin.as_str())),
                     now,
                 )?
             };
@@ -751,19 +866,22 @@ fn process_request(
         DaemonRequest::Lock { hard } => Ok(DaemonResponse::Locked {
             state: lock_session(inner)?.lock(hard, now),
         }),
-        DaemonRequest::Shutdown => Ok(DaemonResponse::Shutdown),
+        DaemonRequest::Shutdown => {
+            lock_session(inner)?.lock(true, now);
+            Ok(DaemonResponse::Shutdown)
+        }
         DaemonRequest::InitVault {
-            vault_path,
-            master_password,
-            label,
-            keyfile_path,
+            ref vault_path,
+            ref master_password,
+            ref label,
+            ref keyfile_path,
             generate_keyfile,
         } => init_vault(
             inner,
-            vault_path,
-            master_password,
-            label,
-            keyfile_path,
+            vault_path.clone(),
+            SensitiveString::new(master_password.as_str()),
+            label.clone(),
+            keyfile_path.clone(),
             generate_keyfile,
             now,
         ),
@@ -807,27 +925,41 @@ fn process_request(
             Ok(DaemonResponse::Item { item })
         }
         DaemonRequest::AddItem {
-            title,
-            username,
-            password,
-            url,
-            notes,
+            ref title,
+            ref username,
+            ref password,
+            ref url,
+            ref notes,
             folder_id,
         } => {
-            let record = new_record(title, username, password, url, notes, folder_id)?;
+            let record = new_record(
+                title.clone(),
+                username.clone(),
+                SensitiveString::new(password.as_str()),
+                url.clone(),
+                notes.clone(),
+                folder_id,
+            )?;
             let id = lock_session(inner)?.with_vault_mut(now, |vault| vault.add_item(&record))?;
             Ok(DaemonResponse::ItemAdded { id })
         }
         DaemonRequest::UpdateItem {
             id,
-            title,
-            username,
-            password,
-            url,
-            notes,
+            ref title,
+            ref username,
+            ref password,
+            ref url,
+            ref notes,
             folder_id,
         } => {
-            let record = new_record(title, username, password, url, notes, folder_id)?;
+            let record = new_record(
+                title.clone(),
+                username.clone(),
+                SensitiveString::new(password.as_str()),
+                url.clone(),
+                notes.clone(),
+                folder_id,
+            )?;
             let revision = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.update_item(&id, &record))?;
             Ok(DaemonResponse::ItemUpdated { revision })
@@ -854,22 +986,22 @@ fn process_request(
             Ok(DaemonResponse::Files { files })
         }
         DaemonRequest::AddFileFromPath {
-            input_path,
-            filename,
-            mime_type,
-            notes,
+            ref input_path,
+            ref filename,
+            ref mime_type,
+            ref notes,
             folder_id,
             parent_id,
         } => {
-            validate_filename(&filename)?;
-            validate_mime_type(&mime_type)?;
-            validate_input(inner, &input_path, now)?;
+            validate_filename(filename)?;
+            validate_mime_type(mime_type)?;
+            let input_path = validate_input(inner, input_path, now)?;
             let bytes = read_file_bounded(&input_path, MAX_FILE_BYTES as u64)?;
             let id = lock_session(inner)?.with_vault_mut(now, |vault| {
                 vault.add_file(NewFileInput {
-                    filename,
-                    mime_type,
-                    notes,
+                    filename: filename.clone(),
+                    mime_type: mime_type.clone(),
+                    notes: notes.clone(),
                     updated_at_unix: current_unix_seconds()?,
                     folder_id,
                     parent_id,
@@ -878,8 +1010,11 @@ fn process_request(
             })?;
             Ok(DaemonResponse::FileAdded { id })
         }
-        DaemonRequest::SaveFileToPath { file_id, dest_path } => {
-            validate_new_output(inner, &dest_path, now)?;
+        DaemonRequest::SaveFileToPath {
+            file_id,
+            ref dest_path,
+        } => {
+            let dest_path = validate_new_output(inner, dest_path, now)?;
             let bytes = lock_session(inner)?
                 .with_vault(now, |vault| Ok(vault.get_file(&file_id)?.bytes.clone()))?;
             write_new_private_file(&dest_path, &bytes)?;
@@ -897,21 +1032,21 @@ fn process_request(
         }
         DaemonRequest::UpdateFileMetadata {
             file_id,
-            filename,
-            mime_type,
-            notes,
+            ref filename,
+            ref mime_type,
+            ref notes,
             folder_id,
             parent_id,
         } => {
-            validate_filename(&filename)?;
-            validate_mime_type(&mime_type)?;
+            validate_filename(filename)?;
+            validate_mime_type(mime_type)?;
             let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
                 vault.update_file_metadata(
                     &file_id,
                     FileMetadataPatch {
-                        filename,
-                        mime_type,
-                        notes,
+                        filename: filename.clone(),
+                        mime_type: mime_type.clone(),
+                        notes: notes.clone(),
                         updated_at_unix: current_unix_seconds()?,
                         folder_id,
                         parent_id,
@@ -922,9 +1057,9 @@ fn process_request(
         }
         DaemonRequest::ReplaceFileFromPath {
             file_id,
-            input_path,
-            filename,
-            mime_type,
+            ref input_path,
+            ref filename,
+            ref mime_type,
         } => {
             if let Some(filename) = filename.as_deref() {
                 validate_filename(filename)?;
@@ -932,14 +1067,14 @@ fn process_request(
             if let Some(mime_type) = mime_type.as_deref() {
                 validate_mime_type(mime_type)?;
             }
-            validate_input(inner, &input_path, now)?;
+            let input_path = validate_input(inner, input_path, now)?;
             let bytes = read_file_bounded(&input_path, MAX_FILE_BYTES as u64)?;
             let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
                 vault.replace_file(
                     &file_id,
                     &bytes,
-                    filename,
-                    mime_type,
+                    filename.clone(),
+                    mime_type.clone(),
                     current_unix_seconds()?,
                 )
             })?;
@@ -970,7 +1105,7 @@ fn process_request(
         DaemonRequest::RevokeSlot {
             slot_id,
             allow_active,
-            current,
+            ref current,
         } => {
             revoke_slot(inner, slot_id, allow_active, current, now, false)?;
             Ok(DaemonResponse::Ack)
@@ -978,22 +1113,26 @@ fn process_request(
         DaemonRequest::RevokeBiometricSlot {
             slot_id,
             allow_active,
-            current,
+            ref current,
         } => {
             revoke_slot(inner, slot_id, allow_active, current, now, true)?;
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::EnrollBiometricSlot {
-            device_label,
-            current,
+            ref device_label,
+            ref current,
             yubikey_slot,
             yubikey_fido2,
+            new_yubikey_serial,
+            ref new_fido2_pin,
         } => enroll_biometric(
             inner,
             device_label,
             current,
             yubikey_slot,
             yubikey_fido2,
+            new_yubikey_serial,
+            new_fido2_pin,
             now,
         ),
         DaemonRequest::ExportPubkey => {
@@ -1018,29 +1157,29 @@ fn process_request(
             })?;
             Ok(DaemonResponse::Folders { folders })
         }
-        DaemonRequest::CreateSharedFolder { name } => {
-            validate_folder_name(&name)?;
+        DaemonRequest::CreateSharedFolder { ref name } => {
+            validate_folder_name(name)?;
             let folder_id = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.create_shared_folder(&name))?;
+                .with_vault_mut(now, |vault| vault.create_shared_folder(name))?;
             Ok(DaemonResponse::FolderCreated { folder_id })
         }
         DaemonRequest::InviteFolderMemberToPath {
             folder_id,
-            member_label,
-            recipient,
-            out_path,
+            ref member_label,
+            ref recipient,
+            ref out_path,
         } => {
-            validate_slot_label(&member_label)?;
+            validate_slot_label(member_label)?;
             recipient.to_public_key()?;
-            validate_new_output(inner, &out_path, now)?;
+            let out_path = validate_new_output(inner, out_path, now)?;
             let invite = lock_session(inner)?.with_vault_mut(now, |vault| {
-                vault.invite_folder_member(&folder_id, &member_label, &recipient)
+                vault.invite_folder_member(&folder_id, member_label, recipient)
             })?;
             write_json_new(&out_path, &invite)?;
             Ok(DaemonResponse::PathWritten { path: out_path })
         }
-        DaemonRequest::AcceptFolderInviteFromPath { input_path } => {
-            validate_input(inner, &input_path, now)?;
+        DaemonRequest::AcceptFolderInviteFromPath { ref input_path } => {
+            let input_path = validate_input(inner, input_path, now)?;
             let invite: FolderInviteEnvelope = read_json_bounded(&input_path)?;
             let folder_id = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.accept_folder_invite(&invite))?;
@@ -1048,28 +1187,28 @@ fn process_request(
         }
         DaemonRequest::RevokeFolderMemberToPath {
             folder_id,
-            member_fingerprint,
-            out_path,
+            ref member_fingerprint,
+            ref out_path,
         } => {
-            validate_new_output(inner, &out_path, now)?;
+            let out_path = validate_new_output(inner, out_path, now)?;
             let bundle = lock_session(inner)?.with_vault_mut(now, |vault| {
-                vault.revoke_folder_member(&folder_id, &member_fingerprint)
+                vault.revoke_folder_member(&folder_id, member_fingerprint)
             })?;
             write_json_new(&out_path, &bundle)?;
             Ok(DaemonResponse::PathWritten { path: out_path })
         }
         DaemonRequest::SyncOutFolderToPath {
             folder_id,
-            out_path,
+            ref out_path,
         } => {
-            validate_new_output(inner, &out_path, now)?;
+            let out_path = validate_new_output(inner, out_path, now)?;
             let bundle = lock_session(inner)?
                 .with_vault(now, |vault| vault.export_shared_folder_bundle(&folder_id))?;
             write_json_new(&out_path, &bundle)?;
             Ok(DaemonResponse::PathWritten { path: out_path })
         }
-        DaemonRequest::SyncInFolderFromPath { input_path } => {
-            validate_input(inner, &input_path, now)?;
+        DaemonRequest::SyncInFolderFromPath { ref input_path } => {
+            let input_path = validate_input(inner, input_path, now)?;
             let bundle: SharedFolderSyncBundle = read_json_bounded(&input_path)?;
             let report = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.merge_shared_folder_bundle(&bundle))?;
@@ -1077,15 +1216,15 @@ fn process_request(
                 report: sync_report(report),
             })
         }
-        DaemonRequest::SyncExportToPath { out_path } => {
-            validate_new_output(inner, &out_path, now)?;
+        DaemonRequest::SyncExportToPath { ref out_path } => {
+            let out_path = validate_new_output(inner, out_path, now)?;
             let bundle =
                 lock_session(inner)?.with_vault(now, |vault| vault.export_sync_bundle())?;
             write_json_new(&out_path, &bundle)?;
             Ok(DaemonResponse::PathWritten { path: out_path })
         }
-        DaemonRequest::SyncMergeFromPath { input_path } => {
-            validate_input(inner, &input_path, now)?;
+        DaemonRequest::SyncMergeFromPath { ref input_path } => {
+            let input_path = validate_input(inner, input_path, now)?;
             let bundle: EncryptedSyncBundle = read_json_bounded(&input_path)?;
             let report = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.merge_sync_bundle(&bundle))?;
@@ -1111,6 +1250,17 @@ fn init_vault(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     validate_slot_label(&label)?;
+    validate_master_password(&master_password)?;
+    if lock_session(inner)?.status(now)?.state == SessionState::Unlocked {
+        return Err(VaultError::Crypto(
+            "lock the active vault before initialization",
+        ));
+    }
+    let vault_path = resolve_path_preserving_leaf(&vault_path)?;
+    let keyfile_path = keyfile_path
+        .as_ref()
+        .map(|path| resolve_path_preserving_leaf(path))
+        .transpose()?;
     validate_parent_directory(&vault_path)?;
     if vault_path.symlink_metadata().is_ok() {
         return Err(VaultError::Crypto("vault path already exists"));
@@ -1125,6 +1275,19 @@ fn init_vault(
             "vault and keyfile paths must differ".into(),
         ));
     }
+    let runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
+    let biometrics =
+        resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
+    if vault_path.starts_with(&runtime)
+        || vault_path.starts_with(&biometrics)
+        || keyfile_path
+            .as_ref()
+            .is_some_and(|path| path.starts_with(&runtime) || path.starts_with(&biometrics))
+    {
+        return Err(VaultError::Crypto(
+            "initialization paths overlap protected daemon state",
+        ));
+    }
     if let Some(path) = &keyfile_path {
         if generate_keyfile {
             validate_parent_directory(path)?;
@@ -1134,11 +1297,6 @@ fn init_vault(
         } else {
             let _ = derive_keyfiles_factor(&[path])?;
         }
-    }
-    if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
-        return Err(VaultError::Crypto(
-            "lock the active vault before initialization",
-        ));
     }
     let mut generated = false;
     let mut initialized = false;
@@ -1164,8 +1322,17 @@ fn init_vault(
         )?;
         initialized = true;
         let public_key = RecipientKeyBundle::from_public_key(vault.public_key());
-        let (slot_id, _) = lock_session(inner)?
-            .adopt_vault(vault, vault_path, password, keyfile, None, None, now)?;
+        let active_keyfile_paths = keyfile_path.iter().cloned().collect();
+        let (slot_id, _) = lock_session(inner)?.adopt_vault(
+            vault,
+            vault_path,
+            password,
+            keyfile,
+            active_keyfile_paths,
+            None,
+            None,
+            now,
+        )?;
         Ok(DaemonResponse::Initialized {
             slot_id,
             keyfile_path: keyfile_path.clone(),
@@ -1177,7 +1344,7 @@ fn init_vault(
         && !initialized
         && let Some(path) = keyfile_path
     {
-        let _ = fs::remove_file(path);
+        let _ = zero_wipe_and_remove_file(&path);
     }
     outcome
 }
@@ -1185,25 +1352,49 @@ fn init_vault(
 struct PreparedCredentials {
     password: SecretString,
     keyfile: Option<LockedKey>,
+    default_keyfile: Option<LockedKey>,
     provider: Arc<dyn HardwareKeyProvider>,
     use_yubikey: bool,
 }
 
 impl PreparedCredentials {
     fn new(
-        credentials: FactorCredentials,
+        credentials: &FactorCredentials,
         factory: &dyn HardwareProviderFactory,
     ) -> Result<Self, VaultError> {
+        validate_master_password(&credentials.master_password)?;
         let pin = credentials
             .fido2_pin
             .as_ref()
             .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
+        let keyfile = derive_optional_keyfiles(&credentials.keyfile_paths)?;
+        let default_keyfile = if keyfile.is_none() {
+            credentials.default_keyfile_path.as_ref().and_then(|path| {
+                let valid = fs::symlink_metadata(path).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.len() > 0 && metadata.len() <= MAX_KEYFILE_BYTES
+                });
+                if valid {
+                    derive_keyfiles_factor(&[path]).ok()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         Ok(Self {
             password: SecretString::from(credentials.master_password.as_str().to_owned()),
-            keyfile: derive_optional_keyfiles(&credentials.keyfile_paths)?,
+            keyfile,
+            default_keyfile,
             provider: factory.create(credentials.yubikey_serial, pin),
             use_yubikey: credentials.use_yubikey || credentials.yubikey_serial.is_some(),
         })
+    }
+
+    fn apply_default_keyfile(&mut self, requires_keyfile: bool) {
+        if self.keyfile.is_none() && requires_keyfile {
+            self.keyfile = self.default_keyfile.take();
+        }
     }
 
     fn factors(&self, target_slot_id: Option<Uuid>) -> UnlockFactors<'_> {
@@ -1224,19 +1415,25 @@ fn revoke_slot(
     inner: &Arc<ServerInner>,
     slot_id: Uuid,
     allow_active: bool,
-    current: FactorCredentials,
+    current: &FactorCredentials,
     now: Instant,
     biometric_slot: bool,
 ) -> Result<(), VaultError> {
-    let prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let biometric_slot = biometric_slot || biometric_file(&inner.state_dir, &slot_id).is_file();
+    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
     let mut session = lock_session(inner)?;
-    session.with_vault_mut(now, |vault| {
-        if vault.unlocked_via_slot_id() == slot_id && !allow_active {
+    let targets_active_slot = session.with_vault(now, |vault| {
+        Ok(vault.unlocked_via_slot_id() == slot_id && allow_active)
+    })?;
+    let result = session.with_vault_mut(now, |vault| {
+        let active = vault.unlocked_via_slot_id();
+        if active == slot_id && !allow_active {
             return Err(VaultError::Crypto(
                 "revoking the active slot requires explicit confirmation",
             ));
         }
-        let factors = prepared.factors(Some(vault.unlocked_via_slot_id()));
+        prepared.apply_default_keyfile(vault.unlocked_slot_requires_keyfile());
+        let factors = prepared.factors(Some(active));
         if biometric_slot {
             revoke_biometric_slot(
                 vault,
@@ -1244,44 +1441,52 @@ fn revoke_slot(
                 &inner.state_dir,
                 inner.biometric.as_ref(),
                 &slot_id,
-            )
+            )?;
         } else {
-            vault.revoke_slot(factors, &slot_id)
+            vault.revoke_slot(factors, &slot_id)?;
         }
-    })
+        Ok(())
+    });
+    if targets_active_slot {
+        session.clear_soft_capsule();
+    }
+    result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enroll_biometric(
     inner: &Arc<ServerInner>,
-    device_label: String,
-    current: FactorCredentials,
+    device_label: &str,
+    current: &FactorCredentials,
     yubikey_slot: Option<u8>,
     yubikey_fido2: bool,
+    new_yubikey_serial: Option<u32>,
+    new_fido2_pin: &Option<SensitiveString>,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     if !inner.biometric.is_available() {
         return Err(VaultError::Crypto("biometric unlock is unavailable"));
     }
-    let new_pin = current
-        .fido2_pin
+    let new_pin = new_fido2_pin
         .as_ref()
         .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
     let config = hardware_config(
         inner.hardware_factory.as_ref(),
-        current.yubikey_serial,
+        new_yubikey_serial,
         new_pin,
         yubikey_slot,
         yubikey_fido2,
     )?;
-    let prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
     let slot_id = lock_session(inner)?.with_vault_mut(now, |vault| {
+        prepared.apply_default_keyfile(vault.unlocked_slot_requires_keyfile());
         let factors = prepared.factors(Some(vault.unlocked_via_slot_id()));
         enroll_biometric_slot(
             vault,
             factors,
             &inner.state_dir,
             inner.biometric.as_ref(),
-            &device_label,
+            device_label,
             config
                 .as_ref()
                 .map(|(config, provider)| (config, provider.as_ref())),
@@ -1319,6 +1524,13 @@ fn hardware_config(
     Ok(None)
 }
 
+fn validate_master_password(password: &SensitiveString) -> Result<(), VaultError> {
+    if password.as_str().is_empty() || password.as_str().len() > MAX_MASTER_PASSWORD_BYTES {
+        return Err(VaultError::Crypto("invalid master password length"));
+    }
+    Ok(())
+}
+
 fn new_record(
     title: String,
     username: String,
@@ -1327,8 +1539,32 @@ fn new_record(
     notes: Option<String>,
     folder_id: Option<Uuid>,
 ) -> Result<VaultRecord, VaultError> {
-    if title.is_empty() || title.chars().count() > 4096 || username.chars().count() > 4096 {
+    if title.is_empty()
+        || title.chars().count() > 4096
+        || username.chars().count() > 4096
+        || title.chars().any(char::is_control)
+        || username.chars().any(char::is_control)
+    {
         return Err(VaultError::Crypto("invalid item title or username"));
+    }
+    if password.as_str().len() > MAX_MASTER_PASSWORD_BYTES {
+        return Err(VaultError::Crypto(
+            "entry password exceeds the size boundary",
+        ));
+    }
+    if url
+        .as_ref()
+        .is_some_and(|url| url.chars().count() > 64 * 1024 || url.chars().any(char::is_control))
+    {
+        return Err(VaultError::Crypto("invalid item URL"));
+    }
+    if notes.as_ref().is_some_and(|notes| {
+        notes.chars().count() > 64 * 1024
+            || notes
+                .chars()
+                .any(|character| character.is_control() && character != '\n' && character != '\t')
+    }) {
+        return Err(VaultError::Crypto("invalid item notes"));
     }
     Ok(VaultRecord {
         kind: RecordKind::Real,
@@ -1426,66 +1662,147 @@ fn client_error_to_vault(error: DaemonClientError) -> VaultError {
     }
 }
 
-fn validate_input(inner: &Arc<ServerInner>, path: &Path, now: Instant) -> Result<(), VaultError> {
-    let vault_path = lock_session(inner)?.current_vault_path(now)?;
-    if is_protected_path(inner, &vault_path, path) {
+pub(crate) fn resolve_path_preserving_leaf(path: &Path) -> Result<PathBuf, VaultError> {
+    if path.as_os_str().is_empty()
+        || path
+            .as_os_str()
+            .to_string_lossy()
+            .chars()
+            .any(char::is_control)
+    {
+        return Err(VaultError::Crypto("invalid target path"));
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    let file_name = path
+        .file_name()
+        .ok_or(VaultError::Crypto("invalid target filename"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_parent = fs::canonicalize(parent)?;
+    Ok(canonical_parent.join(file_name))
+}
+
+fn validate_input(
+    inner: &Arc<ServerInner>,
+    path: &Path,
+    now: Instant,
+) -> Result<PathBuf, VaultError> {
+    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+    let candidate = resolve_path_preserving_leaf(path)?;
+    if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
             "input overlaps protected vault material",
         ));
     }
-    Ok(())
+    validate_binary_file_input(path)?;
+    Ok(candidate)
 }
 
 fn validate_new_output(
     inner: &Arc<ServerInner>,
     path: &Path,
     now: Instant,
-) -> Result<(), VaultError> {
-    let vault_path = lock_session(inner)?.current_vault_path(now)?;
-    if is_protected_path(inner, &vault_path, path) {
+) -> Result<PathBuf, VaultError> {
+    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+    if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
             "output overlaps protected vault material",
         ));
     }
-    validate_new_output_path(&vault_path, path)
+    validate_new_output_path(path)?;
+    resolve_path_preserving_leaf(path)
 }
 
-fn is_protected_path(inner: &ServerInner, vault_path: &Path, path: &Path) -> bool {
-    let biometric_directory = crate::biometrics::biometric_directory(&inner.state_dir);
-    if path == vault_path
-        || path.starts_with(&biometric_directory)
-        || path == auth_file_path(&inner.runtime_dir)
-        || path == socket_path(&inner.runtime_dir)
+fn is_protected_path(
+    inner: &ServerInner,
+    vault_path: &Path,
+    active_keyfiles: &[PathBuf],
+    candidate_raw: &Path,
+) -> Result<bool, VaultError> {
+    let candidate = resolve_path_preserving_leaf(candidate_raw)?;
+    let resolved_vault = resolve_path_preserving_leaf(vault_path)?;
+    let resolved_bio =
+        resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
+    let resolved_runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
+    let resolved_default_key = resolve_path_preserving_leaf(&inner.state_dir.join("coyote.key"))?;
+    let vault_sidecars = ["-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| {
+            let mut path = resolved_vault.as_os_str().to_os_string();
+            path.push(suffix);
+            PathBuf::from(path)
+        })
+        .collect::<Vec<_>>();
+    if candidate == resolved_vault
+        || vault_sidecars.contains(&candidate)
+        || candidate == resolved_default_key
+        || candidate.starts_with(&resolved_bio)
+        || candidate.starts_with(&resolved_runtime)
     {
-        return true;
+        return Ok(true);
     }
-    let Ok(candidate) = fs::canonicalize(path) else {
-        return false;
-    };
-    fs::canonicalize(vault_path).is_ok_and(|vault| vault == candidate)
-        || fs::canonicalize(&biometric_directory)
-            .is_ok_and(|directory| candidate.starts_with(directory))
-        || fs::canonicalize(auth_file_path(&inner.runtime_dir)).is_ok_and(|auth| auth == candidate)
+    for keyfile in active_keyfiles {
+        if candidate == resolve_path_preserving_leaf(keyfile)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-fn validate_new_output_path(vault_path: &Path, path: &Path) -> Result<(), VaultError> {
+fn validate_binary_file_input(path: &Path) -> Result<(), VaultError> {
+    reject_protected_extension(
+        path,
+        &[
+            "vault",
+            "vault-wal",
+            "vault-shm",
+            "vault-journal",
+            "key",
+            "bio",
+            "dpapi",
+            "auth",
+            "sock",
+        ],
+    )
+}
+
+fn validate_new_output_path(path: &Path) -> Result<(), VaultError> {
     validate_parent_directory(path)?;
     if path.symlink_metadata().is_ok() {
         return Err(VaultError::Crypto("refusing to overwrite an existing path"));
     }
-    if path == vault_path
-        || path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("vault")
-                    || extension.eq_ignore_ascii_case("key")
-                    || extension.eq_ignore_ascii_case("bio")
-            })
+    reject_protected_extension(
+        path,
+        &[
+            "vault",
+            "vault-wal",
+            "vault-shm",
+            "vault-journal",
+            "key",
+            "bio",
+            "dpapi",
+            "kdbx",
+            "auth",
+            "sock",
+        ],
+    )
+}
+
+fn reject_protected_extension(path: &Path, protected: &[&str]) -> Result<(), VaultError> {
+    if path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            protected
+                .iter()
+                .any(|protected| extension.eq_ignore_ascii_case(protected))
+        })
     {
-        return Err(VaultError::Crypto(
-            "output overlaps protected vault material",
-        ));
+        return Err(VaultError::Crypto("path uses a protected file extension"));
     }
     Ok(())
 }
@@ -1529,19 +1846,6 @@ fn write_json_new<T: Serialize>(path: &Path, value: &T) -> Result<(), VaultError
         Zeroizing::new(serde_json::to_vec_pretty(value).map_err(|_| VaultError::Serialization)?);
     serialized.push(b'\n');
     write_new_private_file(path, &serialized)
-}
-
-fn create_private_directory(path: &Path) -> Result<(), VaultError> {
-    if path.symlink_metadata().is_ok() && !path.is_dir() {
-        return Err(VaultError::Crypto("private path is not a directory"));
-    }
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {

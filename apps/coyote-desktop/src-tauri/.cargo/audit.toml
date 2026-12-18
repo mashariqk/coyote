@@ -1,0 +1,13 @@
+[advisories]
+informational_warnings = ["unmaintained", "unsound", "notice"]
+ignore = [
+    # Compile-time proc-macro transitive via libcrux -> hax-lib-macros; no fixed upgrade is available and it is not linked into runtime vault operations.
+    "RUSTSEC-2026-0173",
+]
+
+[output]
+deny = ["warnings"]
+quiet = false
+
+[yanked]
+enabled = true

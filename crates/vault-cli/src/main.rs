@@ -903,7 +903,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             .context("failed to start coyoted")?;
         for _ in 0..30 {
             if let Ok(client) = DaemonClient::connect(&runtime_dir)
-                && let Ok(DaemonResponse::Status { status }) =
+                && let Ok(DaemonResponse::Status { ref status }) =
                     client.request_detailed(&DaemonRequest::Status)
             {
                 println!("coyoted running: {:?}", status.state);
@@ -921,7 +921,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
         .map_err(|_| anyhow!("coyoted is not running or its runtime capability is invalid"))?;
     match command {
         DaemonCommand::Status => {
-            if let DaemonResponse::Status { status } =
+            if let DaemonResponse::Status { ref status } =
                 client.request_detailed(&DaemonRequest::Status)?
             {
                 println!("State: {:?}", status.state);
@@ -930,13 +930,13 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 if let Some(slot) = status.unlocked_slot_id {
                     println!("Slot: {slot}");
                 }
-                if let Some(path) = status.vault_path {
+                if let Some(path) = &status.vault_path {
                     println!("Vault: {}", path.display());
                 }
                 if let Some(count) = status.item_count {
                     println!("Items: {count}");
                 }
-                if let Some(fingerprint) = status.public_key_fingerprint {
+                if let Some(fingerprint) = &status.public_key_fingerprint {
                     println!("Public key fingerprint: {fingerprint}");
                 }
             }
@@ -970,6 +970,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                             password.expose_secret(),
                         ),
                         keyfile_paths,
+                        default_keyfile_path: daemon_default_keyfile_path(cli),
                         use_yubikey: cli.yubikey || *yubikey_fido2,
                         yubikey_serial: cli.yubikey_serial,
                         fido2_pin: pin,
@@ -1001,7 +1002,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             Ok(())
         }
         DaemonCommand::List { folder } => {
-            if let DaemonResponse::Items { items } =
+            if let DaemonResponse::Items { ref items } =
                 client.request_detailed(&DaemonRequest::ListItems { folder_id: *folder })?
             {
                 for item in items {
@@ -1026,7 +1027,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             reveal,
             password_only,
         } => {
-            if let DaemonResponse::Item { item } =
+            if let DaemonResponse::Item { ref item } =
                 client.request_detailed(&DaemonRequest::GetItem {
                     id: *id,
                     reveal: *reveal || *password_only,
@@ -1067,18 +1068,18 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
 }
 
 fn daemon_keyfile_paths(cli: &Cli) -> Vec<PathBuf> {
-    if !cli.key_file.is_empty() {
-        return cli
-            .key_file
-            .iter()
-            .map(|path| absolute_path(path))
-            .collect();
-    }
+    cli.key_file
+        .iter()
+        .map(|path| absolute_path(path))
+        .collect()
+}
+
+fn daemon_default_keyfile_path(cli: &Cli) -> Option<PathBuf> {
     let default = PathBuf::from(DEFAULT_KEYFILE);
-    if !cli.no_key_file && default.is_file() {
-        vec![absolute_path(&default)]
+    if cli.key_file.is_empty() && !cli.no_key_file && default.is_file() {
+        Some(absolute_path(&default))
     } else {
-        Vec::new()
+        None
     }
 }
 

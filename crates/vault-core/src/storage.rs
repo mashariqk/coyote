@@ -230,6 +230,16 @@ impl Vault {
         Self::open_with_default_keyfile_fallback(path, factors, None)
     }
 
+    pub fn slot_requires_yubikey(path: &Path, slot_id: &Uuid) -> Result<Option<bool>, VaultError> {
+        let conn = open_connection(path, false)?;
+        let _header = read_header(&conn)?;
+        let slots = read_slots(&conn)?;
+        Ok(slots
+            .iter()
+            .find(|slot| &slot.slot_id == slot_id)
+            .map(|slot| slot.factor_mask & FACTOR_YUBIKEY != 0))
+    }
+
     pub fn open_with_default_keyfile_fallback(
         path: &Path,
         factors: UnlockFactors<'_>,

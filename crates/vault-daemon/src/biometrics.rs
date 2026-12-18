@@ -93,6 +93,7 @@ pub struct SimulatedBiometricProvider {
     secrets: Mutex<BTreeMap<Uuid, LockedKey>>,
     available: AtomicBool,
     allowed: AtomicBool,
+    deletion_allowed: AtomicBool,
     presence_calls: AtomicUsize,
     successful_stores: AtomicUsize,
 }
@@ -103,6 +104,7 @@ impl SimulatedBiometricProvider {
             secrets: Mutex::new(BTreeMap::new()),
             available: AtomicBool::new(true),
             allowed: AtomicBool::new(true),
+            deletion_allowed: AtomicBool::new(true),
             presence_calls: AtomicUsize::new(0),
             successful_stores: AtomicUsize::new(0),
         }
@@ -114,6 +116,10 @@ impl SimulatedBiometricProvider {
 
     pub fn set_allowed(&self, allowed: bool) {
         self.allowed.store(allowed, Ordering::SeqCst);
+    }
+
+    pub fn set_deletion_allowed(&self, allowed: bool) {
+        self.deletion_allowed.store(allowed, Ordering::SeqCst);
     }
 
     pub fn presence_calls(&self) -> usize {
@@ -189,6 +195,9 @@ impl BiometricProvider for SimulatedBiometricProvider {
     }
 
     fn delete_biometric_secret(&self, slot_id: &Uuid) -> Result<(), VaultError> {
+        if !self.deletion_allowed.load(Ordering::SeqCst) {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let mut secrets = self
             .secrets
             .lock()
@@ -251,13 +260,13 @@ pub fn enroll_biometric_slot(
         }
         if let Err(error) = biometric.store_biometric_secret(&slot_id, bio_secret_os.expose()) {
             rollback_slot(vault, current_copy, &slot_id);
-            let _ = fs::remove_file(&final_path);
+            let _ = zero_wipe_and_remove_file(&final_path);
             return Err(error);
         }
         Ok(slot_id)
     })();
     if outcome.is_err() {
-        let _ = fs::remove_file(&temporary_path);
+        let _ = zero_wipe_and_remove_file(&temporary_path);
     }
     outcome
 }
@@ -276,9 +285,10 @@ pub fn unlock_with_biometric_slot(
         requested_slot,
         hardware_provider,
     )
-    .map(|(vault, password, keyfile)| {
+    .map(|(vault, password, keyfile, keyfile_path)| {
         drop(password);
         drop(keyfile);
+        drop(keyfile_path);
         vault
     })
 }
@@ -289,12 +299,15 @@ pub(crate) fn unlock_with_biometric_slot_for_session(
     biometric: &dyn BiometricProvider,
     requested_slot: Option<Uuid>,
     hardware_provider: Option<&dyn HardwareKeyProvider>,
-) -> Result<(Vault, SecretString, LockedKey), VaultError> {
+) -> Result<(Vault, SecretString, LockedKey, PathBuf), VaultError> {
     let directory = biometric_directory(state_dir);
     let entries = fs::read_dir(directory).map_err(|_| VaultError::AuthenticationFailed)?;
     let mut candidates = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|_| VaultError::AuthenticationFailed)?;
+        if entry.file_type().map_err(VaultError::Io)?.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         if path.extension().and_then(|value| value.to_str()) != Some(BIOMETRIC_SUFFIX) {
             continue;
@@ -311,7 +324,15 @@ pub(crate) fn unlock_with_biometric_slot_for_session(
         }
     }
     candidates.sort_by_key(|(slot_id, _)| *slot_id);
+    let mut saw_missing_hardware = false;
     for (slot_id, path) in candidates {
+        let Some(requires_yubikey) = Vault::slot_requires_yubikey(vault_path, &slot_id)? else {
+            continue;
+        };
+        if requires_yubikey && hardware_provider.is_none() {
+            saw_missing_hardware = true;
+            continue;
+        }
         let attempt = (|| {
             let keyfile_factor = derive_keyfiles_factor(&[&path])?;
             let secret = biometric.load_biometric_secret(&slot_id, "Unlock Coyote Vault")?;
@@ -321,15 +342,24 @@ pub(crate) fn unlock_with_biometric_slot_for_session(
                 UnlockFactors {
                     master_password: &password,
                     keyfile_factor: Some(&keyfile_factor),
-                    hardware_provider,
+                    hardware_provider: if requires_yubikey {
+                        hardware_provider
+                    } else {
+                        None
+                    },
                     target_slot_id: Some(slot_id),
                 },
             )
-            .map(|vault| (vault, password, keyfile_factor))
+            .map(|vault| (vault, password, keyfile_factor, path.clone()))
         })();
-        if let Ok((vault, password, keyfile_factor)) = attempt {
-            return Ok((vault, password, keyfile_factor));
+        if let Ok((vault, password, keyfile_factor, path)) = attempt {
+            return Ok((vault, password, keyfile_factor, path));
         }
+    }
+    if saw_missing_hardware {
+        return Err(VaultError::HardwareKey(
+            "biometric slot requires a YubiKey hardware provider".into(),
+        ));
     }
     Err(VaultError::AuthenticationFailed)
 }
@@ -342,9 +372,12 @@ pub fn revoke_biometric_slot(
     slot_id: &Uuid,
 ) -> Result<(), VaultError> {
     vault.revoke_slot(current_factors, slot_id)?;
-    biometric.delete_biometric_secret(slot_id)?;
-    fs::remove_file(biometric_file(state_dir, slot_id))?;
-    Ok(())
+    let file_result = match zero_wipe_and_remove_file(&biometric_file(state_dir, slot_id)) {
+        Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    let bio_result = biometric.delete_biometric_secret(slot_id);
+    file_result.and(bio_result)
 }
 
 pub fn biometric_file(state_dir: &Path, slot_id: &Uuid) -> PathBuf {
@@ -370,16 +403,35 @@ fn random_uuid() -> Result<Uuid, VaultError> {
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 
-fn create_private_directory(path: &Path) -> Result<(), VaultError> {
-    if path.symlink_metadata().is_ok() && !path.is_dir() {
-        return Err(VaultError::Crypto("biometric directory is not a directory"));
+pub(crate) fn create_private_directory(path: &Path) -> Result<(), VaultError> {
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && (metadata.file_type().is_symlink() || !metadata.is_dir())
+    {
+        return Err(VaultError::Crypto("private path must be a real directory"));
     }
     fs::create_dir_all(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(VaultError::Crypto("private path must be a real directory"));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(())
+}
+
+pub(crate) fn zero_wipe_and_remove_file(path: &Path) -> Result<(), VaultError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_symlink() && metadata.is_file() && metadata.len() <= 65_536 {
+        let length = usize::try_from(metadata.len()).map_err(|_| VaultError::Serialization)?;
+        let zeros = Zeroizing::new(vec![0u8; length]);
+        let mut file = OpenOptions::new().write(true).open(path)?;
+        file.write_all(&zeros)?;
+        file.sync_all()?;
+    }
+    fs::remove_file(path)?;
     Ok(())
 }
 
@@ -415,6 +467,43 @@ fn decode_locked_key(encoded: &[u8]) -> Result<LockedKey, VaultError> {
     LockedKey::from_mut_array(&mut bytes)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn classify_fprintd_result(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Option<Result<(), VaultError>> {
+    if success {
+        return Some(Ok(()));
+    }
+    let mut combined = Vec::with_capacity(stdout.len() + stderr.len());
+    combined.extend_from_slice(stdout);
+    combined.extend_from_slice(stderr);
+    let diagnostic = String::from_utf8_lossy(&combined).to_ascii_lowercase();
+    if [
+        "no devices available",
+        "list_devices failed",
+        "no fingers enrolled",
+        "noenrolledfingers",
+    ]
+    .iter()
+    .any(|needle| diagnostic.contains(needle))
+    {
+        None
+    } else {
+        Some(Err(VaultError::AuthenticationFailed))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_pkcheck_status(code: Option<i32>) -> Result<(), VaultError> {
+    if code == Some(0) {
+        Ok(())
+    } else {
+        Err(VaultError::AuthenticationFailed)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::{
@@ -437,10 +526,11 @@ mod platform {
 
     pub fn is_available() -> bool {
         let script = r#"
+ObjC.import('Foundation');
 ObjC.import('LocalAuthentication');
 const context = $.LAContext.alloc.init;
 const error = Ref();
-console.log(context.canEvaluatePolicy_error(1, error) ? 'available' : 'unavailable');
+context.canEvaluatePolicyError(1, error) ? 'available' : 'unavailable';
 "#;
         Command::new("/usr/bin/osascript")
             .args(["-l", "JavaScript", "-e", script])
@@ -451,29 +541,35 @@ console.log(context.canEvaluatePolicy_error(1, error) ? 'available' : 'unavailab
     }
 
     pub fn verify_presence(reason: &str) -> Result<(), VaultError> {
-        let reason: String = reason
+        let mut reason: String = reason
             .chars()
             .filter(|character| !char::is_control(*character))
             .take(120)
             .collect();
+        if reason.is_empty() {
+            reason = "Authenticate Coyote Vault".into();
+        }
         let script = r#"
+ObjC.import('Foundation');
 ObjC.import('LocalAuthentication');
-const reason = $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_BIO_REASON').js;
+const env = $.NSProcessInfo.processInfo.environment;
+const raw = env.objectForKey('COYOTE_BIO_REASON');
+const reason = raw.isNil() ? 'Authenticate Coyote Vault' : ObjC.unwrap(raw);
 const context = $.LAContext.alloc.init;
 let completed = false;
 let accepted = false;
 const deadline = Date.now() + 60000;
-context.evaluatePolicy_localizedReason_reply(1, reason, function(success, _error) {
-    accepted = success;
+context.evaluatePolicyLocalizedReasonReply(1, reason, function(success, _error) {
+    accepted = Boolean(success);
     completed = true;
 });
 while (!completed && Date.now() < deadline) {
-    $.NSRunLoop.currentRunLoop.runMode_beforeDate(
+    $.NSRunLoop.currentRunLoop.runModeBeforeDate(
         $.NSDefaultRunLoopMode,
         $.NSDate.dateWithTimeIntervalSinceNow(0.05)
     );
 }
-console.log(completed && accepted ? 'ok' : 'denied');
+completed && accepted ? 'ok' : 'denied';
 "#;
         let output = Command::new("/usr/bin/osascript")
             .args(["-l", "JavaScript", "-e", script])
@@ -541,7 +637,7 @@ console.log(completed && accepted ? 'ok' : 'denied');
 #[cfg(target_os = "windows")]
 mod platform {
     use std::{
-        fs::{self, OpenOptions},
+        fs,
         io::Write,
         path::{Path, PathBuf},
         process::{Command, Stdio},
@@ -553,6 +649,19 @@ mod platform {
     use zeroize::Zeroizing;
 
     use super::{LockedKey, decode_locked_key};
+
+    const WINRT_PRELUDE: &str = r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime;
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0];
+function Await-WinRt($WinRtOp, [Type]$ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType);
+    $netTask = $asTask.Invoke($null, @($WinRtOp));
+    $netTask.Wait(-1) | Out-Null;
+    return $netTask.Result;
+}
+"#;
 
     pub fn backend_name() -> &'static str {
         "windows-hello"
@@ -605,13 +714,10 @@ mod platform {
     }
 
     pub fn is_available() -> bool {
-        let script = r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime;
-$op = [Windows.Security.Credentials.KeyCredentialManager,Windows.Security.Credentials,ContentType=WindowsRuntime]::IsSupportedAsync();
-$result = [System.WindowsRuntimeSystemExtensions]::AsTask($op).GetAwaiter().GetResult();
-if ($result) { [Console]::Out.Write('available') } else { [Console]::Out.Write('unavailable') }
-"#;
-        powershell(script, None).is_ok_and(|output| output.trim_ascii() == b"available")
+        let script = format!(
+            "{WINRT_PRELUDE}\n$op = [Windows.Security.Credentials.KeyCredentialManager,Windows.Security.Credentials,ContentType=WindowsRuntime]::IsSupportedAsync();\n$result = Await-WinRt $op ([bool]);\nif ($result) {{ [Console]::Out.Write('available') }} else {{ [Console]::Out.Write('unavailable') }}"
+        );
+        powershell(&script, None).is_ok_and(|output| output.trim_ascii() == b"available")
     }
 
     pub fn verify_presence(reason: &str) -> Result<(), VaultError> {
@@ -623,23 +729,28 @@ if ($result) { [Console]::Out.Write('available') } else { [Console]::Out.Write('
             .filter(|character| !char::is_control(*character))
             .take(120)
             .collect();
-        let script = r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime;
+        let script = format!(
+            r#"{WINRT_PRELUDE}
 Add-Type -AssemblyName System.Security;
 $manager = [Windows.Security.Credentials.KeyCredentialManager,Windows.Security.Credentials,ContentType=WindowsRuntime];
-$createOp = $manager::RequestCreateAsync('coyote.biometric.v1', 'OpenIfExists');
-$credential = [System.WindowsRuntimeSystemExtensions]::AsTask($createOp).GetAwaiter().GetResult();
-if ($credential.Status -ne 'Success') { exit 1; }
+$creationOption = [Windows.Security.Credentials.KeyCredentialCreationOption,Windows.Security.Credentials,ContentType=WindowsRuntime]::OpenIfExists;
+$retrievalType = [Windows.Security.Credentials.KeyCredentialRetrievalResult,Windows.Security.Credentials,ContentType=WindowsRuntime];
+$opResultType = [Windows.Security.Credentials.KeyCredentialOperationResult,Windows.Security.Credentials,ContentType=WindowsRuntime];
+$cryptoBuffer = [Windows.Security.Cryptography.CryptographicBuffer,Windows.Security.Cryptography,ContentType=WindowsRuntime];
+$createOp = $manager::RequestCreateAsync('coyote.biometric.v1', $creationOption);
+$credential = Await-WinRt $createOp $retrievalType;
+if ($credential.Status -ne 'Success') {{ exit 1; }}
 $challengeText = [Console]::In.ReadToEnd().Trim();
-$buffer = [Windows.Security.Cryptography.CryptographicBuffer,Windows.Security.Cryptography,ContentType=WindowsRuntime]::DecodeFromBase64String($challengeText);
+$buffer = $cryptoBuffer::DecodeFromBase64String($challengeText);
 $signOp = $credential.Credential.RequestSignAsync($buffer);
-$result = [System.WindowsRuntimeSystemExtensions]::AsTask($signOp).GetAwaiter().GetResult();
-if ($result.Status -ne 'Success') { exit 1; }
-$signature = [Windows.Security.Cryptography.CryptographicBuffer]::EncodeToBase64String($result.Result);
-if ([string]::IsNullOrWhiteSpace($signature)) { exit 1; }
+$result = Await-WinRt $signOp $opResultType;
+if ($result.Status -ne 'Success') {{ exit 1; }}
+$signature = $cryptoBuffer::EncodeToBase64String($result.Result);
+if ([string]::IsNullOrWhiteSpace($signature)) {{ exit 1; }}
 [Console]::Out.Write($signature);
-"#;
-        let output = powershell_secret(script, encoded.as_bytes(), "COYOTE_BIO_REASON", &reason)?;
+"#
+        );
+        let output = powershell_secret(&script, encoded.as_bytes(), "COYOTE_BIO_REASON", &reason)?;
         if output.is_empty() {
             Err(VaultError::AuthenticationFailed)
         } else {
@@ -694,18 +805,7 @@ $secretBytes = [System.Security.Cryptography.ProtectedData]::Unprotect($protecte
     }
 
     pub fn delete_biometric_secret(state_dir: &Path, slot_id: &Uuid) -> Result<(), VaultError> {
-        let path = blob_path(state_dir, slot_id);
-        let length = fs::metadata(&path)?.len();
-        if length > 16 * 1024 {
-            return Err(VaultError::AuthenticationFailed);
-        }
-        let length = usize::try_from(length).map_err(|_| VaultError::AuthenticationFailed)?;
-        let zeros = Zeroizing::new(vec![0u8; length]);
-        let mut file = OpenOptions::new().write(true).open(&path)?;
-        file.write_all(&zeros)?;
-        file.sync_all()?;
-        fs::remove_file(path)?;
-        Ok(())
+        super::zero_wipe_and_remove_file(&blob_path(state_dir, slot_id))
     }
 }
 
@@ -727,26 +827,39 @@ mod platform {
     }
 
     pub fn is_available() -> bool {
-        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty())
+        let secret_service = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            .is_some_and(|value| !value.is_empty())
             && Command::new("secret-tool")
                 .arg("--version")
                 .output()
-                .is_ok_and(|output| output.status.success())
+                .is_ok_and(|output| output.status.success());
+        if !secret_service {
+            return false;
+        }
+        let polkit = Command::new("pkcheck")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        let fingerprint = match Command::new("fprintd-verify").arg("--help").output() {
+            Ok(_) => true,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        polkit || fingerprint
     }
 
     pub fn verify_presence(_reason: &str) -> Result<(), VaultError> {
-        match Command::new("fprintd-verify").output() {
-            Ok(output) if output.status.success() => return Ok(()),
+        match Command::new("fprintd-verify").env("LC_ALL", "C").output() {
             Ok(output) => {
-                let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-                if !diagnostic.contains("enrol") && !diagnostic.contains("no device") {
-                    return Err(VaultError::AuthenticationFailed);
+                if let Some(result) = super::classify_fprintd_result(
+                    output.status.success(),
+                    &output.stdout,
+                    &output.stderr,
+                ) {
+                    return result;
                 }
             }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(VaultError::AuthenticationFailed);
-            }
-            Err(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(VaultError::AuthenticationFailed),
         }
         let stat = fs::read_to_string("/proc/self/stat")?;
         let closing = stat.rfind(')').ok_or(VaultError::AuthenticationFailed)?;
@@ -766,10 +879,7 @@ mod platform {
             .arg("--allow-user-interaction")
             .output()
         {
-            Ok(output) if output.status.success() => Ok(()),
-            Ok(output) if output.status.code() == Some(2) && is_available() => Ok(()),
-            Ok(_) => Err(VaultError::AuthenticationFailed),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && is_available() => Ok(()),
+            Ok(output) => super::classify_pkcheck_status(output.status.code()),
             Err(_) => Err(VaultError::AuthenticationFailed),
         }
     }
@@ -850,5 +960,50 @@ mod platform {
     }
     pub fn delete_biometric_secret(_slot_id: &Uuid) -> Result<(), VaultError> {
         Err(VaultError::AuthenticationFailed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vault_core::VaultError;
+
+    use super::{classify_fprintd_result, classify_pkcheck_status};
+
+    #[test]
+    fn fprintd_only_falls_through_for_absent_or_unenrolled_devices() {
+        assert!(matches!(
+            classify_fprintd_result(true, b"", b""),
+            Some(Ok(()))
+        ));
+        for diagnostic in [
+            "No devices available",
+            "List_Devices failed",
+            "No fingers enrolled",
+            "NoEnrolledFingers",
+        ] {
+            assert!(classify_fprintd_result(false, diagnostic.as_bytes(), b"").is_none());
+            assert!(classify_fprintd_result(false, b"", diagnostic.as_bytes()).is_none());
+        }
+        for diagnostic in [
+            "fingerprint did not match",
+            "verification timed out",
+            "cancelled",
+        ] {
+            assert!(matches!(
+                classify_fprintd_result(false, diagnostic.as_bytes(), b""),
+                Some(Err(VaultError::AuthenticationFailed))
+            ));
+        }
+    }
+
+    #[test]
+    fn pkcheck_cancel_no_agent_and_unknown_statuses_fail_closed() {
+        assert!(classify_pkcheck_status(Some(0)).is_ok());
+        for code in [Some(1), Some(2), Some(3), None] {
+            assert!(matches!(
+                classify_pkcheck_status(code),
+                Err(VaultError::AuthenticationFailed)
+            ));
+        }
     }
 }

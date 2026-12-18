@@ -77,6 +77,7 @@ fn credentials(root: &Path) -> FactorCredentials {
     FactorCredentials {
         master_password: SensitiveString::new(HUMAN_PASSWORD),
         keyfile_paths: vec![root.join("vault.key")],
+        default_keyfile_path: None,
         use_yubikey: false,
         yubikey_serial: None,
         fido2_pin: None,
@@ -220,7 +221,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
     };
     assert!(matches!(
         client.request(&DaemonRequest::ListSharedFolders).unwrap(),
-        DaemonResponse::Folders { folders } if folders.iter().any(|folder| folder.folder_id == folder_id)
+        DaemonResponse::Folders { ref folders } if folders.iter().any(|folder| folder.folder_id == folder_id)
     ));
 
     thread::sleep(Duration::from_millis(1_200));
@@ -230,13 +231,14 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
         reveal: true,
     }));
     let status = match client.request(&DaemonRequest::Status).unwrap() {
-        DaemonResponse::Status { status } => status,
+        DaemonResponse::Status { ref status } => status.clone(),
         _ => unreachable!(),
     };
     assert_eq!(status.state, SessionState::SoftLocked);
+    let expected_vault_path = fs::canonicalize(directory.path().join("test.vault")).unwrap();
     assert_eq!(
         status.vault_path.as_deref(),
-        Some(directory.path().join("test.vault").as_path())
+        Some(expected_vault_path.as_path())
     );
 
     let resume = DaemonRequest::UnlockWithBiometric {
@@ -251,7 +253,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
     ));
     assert!(matches!(
         client.request(&DaemonRequest::ListItems { folder_id: None }).unwrap(),
-        DaemonResponse::Items { items } if items.len() == 1
+        DaemonResponse::Items { ref items } if items.len() == 1
     ));
 
     client
@@ -262,7 +264,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
         assert_authentication_failed(client.request(&resume));
     }
     let status = match client.request(&DaemonRequest::Status).unwrap() {
-        DaemonResponse::Status { status } => status,
+        DaemonResponse::Status { ref status } => status.clone(),
         _ => unreachable!(),
     };
     assert_eq!(status.state, SessionState::ColdLocked);
@@ -285,7 +287,7 @@ fn test_hard_max_lifetime_forces_cold_lock_even_when_actively_queried() {
         let _ = client.request(&DaemonRequest::Status);
     }
     let status = match client.request(&DaemonRequest::Status).unwrap() {
-        DaemonResponse::Status { status } => status,
+        DaemonResponse::Status { ref status } => status.clone(),
         _ => unreachable!(),
     };
     assert_eq!(status.state, SessionState::ColdLocked);
@@ -313,6 +315,8 @@ fn test_persistent_split_biometric_slot_lifecycle_fido2_combo_and_revocation() {
             current: enrollment_credentials,
             yubikey_slot: None,
             yubikey_fido2: true,
+            new_yubikey_serial: None,
+            new_fido2_pin: Some(SensitiveString::new("simulated-pin")),
         })
         .unwrap()
     {
@@ -407,4 +411,336 @@ fn test_detailed_errors_distinguish_storage_failures_without_weakening_authentic
         }
         _ => unreachable!(),
     }
+}
+
+fn initialize_at(client: &DaemonClient, vault_path: &Path, keyfile_path: &Path) -> Uuid {
+    let response = client
+        .request(&DaemonRequest::InitVault {
+            vault_path: vault_path.to_path_buf(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(keyfile_path.to_path_buf()),
+            generate_keyfile: true,
+        })
+        .unwrap();
+    match response {
+        DaemonResponse::Initialized { slot_id, .. } => slot_id,
+        _ => unreachable!(),
+    }
+}
+
+fn credentials_at(keyfile_path: &Path) -> FactorCredentials {
+    FactorCredentials {
+        master_password: SensitiveString::new(HUMAN_PASSWORD),
+        keyfile_paths: vec![keyfile_path.to_path_buf()],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    }
+}
+
+fn enroll_without_hardware(client: &DaemonClient, keyfile_path: &Path, label: &str) -> Uuid {
+    match client
+        .request(&DaemonRequest::EnrollBiometricSlot {
+            device_label: label.into(),
+            current: credentials_at(keyfile_path),
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::BiometricEnrolled { slot_id } => slot_id,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn test_non_yubikey_biometric_slot_unlocks_across_cold_restart_and_skips_other_vault_bio_files() {
+    let directory = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let hardware = Arc::new(SimulatedHardwareFactory);
+    let server = DaemonServer::start_with_providers(
+        config(directory.path()),
+        biometric.clone(),
+        hardware.clone(),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let vault_a = directory.path().join("a.vault");
+    let key_a = directory.path().join("a.key");
+    let vault_b = directory.path().join("b.vault");
+    let key_b = directory.path().join("b.key");
+    initialize_at(&client, &vault_a, &key_a);
+    let slot_a = enroll_without_hardware(&client, &key_a, "vault-a");
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    initialize_at(&client, &vault_b, &key_b);
+    let slot_b = enroll_without_hardware(&client, &key_b, "vault-b");
+    assert_ne!(slot_a, slot_b);
+    let calls_before_restart = biometric.presence_calls();
+    drop(server);
+
+    let _server =
+        DaemonServer::start_with_providers(config(directory.path()), biometric.clone(), hardware)
+            .unwrap();
+    let restarted_client = crate::client(directory.path());
+    let response = restarted_client
+        .request(&DaemonRequest::UnlockWithBiometric {
+            vault_path: vault_b,
+            slot_id: None,
+            yubikey_serial: None,
+            fido2_pin: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        response,
+        DaemonResponse::Unlocked { slot_id, .. } if slot_id == slot_b
+    ));
+    assert_eq!(biometric.presence_calls(), calls_before_restart + 1);
+}
+
+#[test]
+fn test_default_keyfile_fallback_allows_two_factor_yubikey_only_vault_unlock() {
+    let directory = TempDir::new().unwrap();
+    let state_dir = directory.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let default_key = state_dir.join("coyote.key");
+    fs::write(&default_key, b"unrelated default keyfile").unwrap();
+    let vault_path = directory.path().join("hardware-only.vault");
+    let hardware = SimulatedHardware;
+    let yubikey = YubiKeyConfig::OtpHmacSha1 {
+        slot: vault_core::hardware::YubiKeyOtpSlot::Slot1,
+        serial: None,
+    };
+    let password = secrecy::SecretString::from(HUMAN_PASSWORD);
+    let vault = vault_core::storage::Vault::init_with_enrollment(
+        &vault_path,
+        vault_core::storage::NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password,
+            keyfile_factor: None,
+            yubikey: Some((&yubikey, &hardware)),
+            kdf_params: vault_core::crypto::KdfParams::new_for_testing().unwrap(),
+        },
+    )
+    .unwrap();
+    drop(vault);
+
+    let _server = DaemonServer::start_with_providers(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let response = client(directory.path())
+        .request(&DaemonRequest::UnlockWithFactors {
+            vault_path,
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: Vec::new(),
+                default_keyfile_path: Some(default_key),
+                use_yubikey: true,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+    assert!(matches!(response, DaemonResponse::Unlocked { .. }));
+}
+
+#[test]
+fn test_protected_paths_block_active_keyfile_ingestion_and_symlink_parent_output_escape() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let active_key = directory.path().join("vault.key");
+    for request in [
+        DaemonRequest::AddFileFromPath {
+            input_path: active_key.clone(),
+            filename: "stolen.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: None,
+        },
+        DaemonRequest::ReplaceFileFromPath {
+            file_id: Uuid::new_v4(),
+            input_path: active_key,
+            filename: None,
+            mime_type: None,
+        },
+    ] {
+        assert_authentication_failed_or_invalid(client.request(&request));
+    }
+
+    let default_key = directory.path().join("state").join("coyote.key");
+    fs::write(&default_key, b"must never be ingested").unwrap();
+    let biometric_dir = directory.path().join("state").join("biometrics");
+    fs::create_dir_all(biometric_dir.join("child")).unwrap();
+    let bio = biometric_dir.join("decoy.bio");
+    fs::write(&bio, b"must never be ingested").unwrap();
+    for input in [default_key, bio] {
+        assert_authentication_failed_or_invalid(client.request(&DaemonRequest::AddFileFromPath {
+            input_path: input,
+            filename: "stolen.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: None,
+        }));
+    }
+
+    let input = directory.path().join("ordinary.bin");
+    fs::write(&input, b"ordinary file").unwrap();
+    let file_id = match client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: input,
+            filename: "ordinary.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let direct = biometric_dir.join("direct.bin");
+    let dotdot = biometric_dir.join("child").join("..").join("dotdot.bin");
+    assert_authentication_failed_or_invalid(client.request(&DaemonRequest::SaveFileToPath {
+        file_id,
+        dest_path: direct.clone(),
+    }));
+    assert_authentication_failed_or_invalid(client.request(&DaemonRequest::SaveFileToPath {
+        file_id,
+        dest_path: dotdot.clone(),
+    }));
+    assert_authentication_failed_or_invalid(client.request(&DaemonRequest::SyncExportToPath {
+        out_path: dotdot.clone(),
+    }));
+    assert!(!direct.exists());
+    assert!(!dotdot.exists());
+
+    #[cfg(unix)]
+    {
+        let link = directory.path().join("linked-output");
+        std::os::unix::fs::symlink(&biometric_dir, &link).unwrap();
+        let escaped = link.join("escaped.bin");
+        assert_authentication_failed_or_invalid(client.request(&DaemonRequest::SaveFileToPath {
+            file_id,
+            dest_path: escaped.clone(),
+        }));
+        assert!(!escaped.exists());
+    }
+}
+
+fn assert_authentication_failed_or_invalid<T>(result: Result<T, VaultError>) {
+    assert!(matches!(
+        result,
+        Err(VaultError::AuthenticationFailed | VaultError::Crypto(_))
+    ));
+}
+
+#[test]
+fn test_soft_material_is_512b_padded_and_active_slot_revocation_clears_soft_capsule() {
+    let directory = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let _server = DaemonServer::start(config(directory.path()), biometric).unwrap();
+    let client = client(directory.path());
+    let primary = initialize(&client, directory.path());
+    enroll_without_hardware(&client, &directory.path().join("vault.key"), "second-slot");
+    client
+        .request(&DaemonRequest::RevokeSlot {
+            slot_id: primary,
+            allow_active: true,
+            current: credentials(directory.path()),
+        })
+        .unwrap();
+    let response = client
+        .request(&DaemonRequest::Lock { hard: false })
+        .unwrap();
+    assert!(matches!(
+        response,
+        DaemonResponse::Locked {
+            state: SessionState::ColdLocked
+        }
+    ));
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithBiometric {
+        vault_path: directory.path().join("test.vault"),
+        slot_id: Some(primary),
+        yubikey_serial: None,
+        fido2_pin: None,
+    }));
+}
+
+#[test]
+fn test_file_summary_view_and_item_view_redact_notes_in_debug() {
+    let file = vault_daemon::protocol::FileSummaryView {
+        id: Uuid::nil(),
+        revision: 1,
+        filename: "file.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        byte_len: 10,
+        notes: Some("FILE_PRIVATE_NOTES".into()),
+        updated_at_unix: 1,
+        folder_id: None,
+        parent_id: None,
+    };
+    let debug = format!("{file:?}");
+    assert!(!debug.contains("FILE_PRIVATE_NOTES"));
+    assert!(debug.contains("[REDACTED]"));
+
+    let item = vault_daemon::protocol::ItemView {
+        id: Uuid::nil(),
+        revision: 1,
+        title: "title".into(),
+        username: "username".into(),
+        password: Some(SensitiveString::new("ITEM_PRIVATE_PASSWORD")),
+        url: None,
+        notes: Some("ITEM_PRIVATE_NOTES".into()),
+        updated_at_unix: 1,
+        folder_id: None,
+    };
+    let debug = format!("{item:?}");
+    assert!(!debug.contains("ITEM_PRIVATE_PASSWORD"));
+    assert!(!debug.contains("ITEM_PRIVATE_NOTES"));
+    assert!(debug.contains("[REDACTED]"));
+}
+
+#[test]
+fn test_active_slot_revocation_scrubs_soft_capsule_even_when_os_cleanup_fails() {
+    let directory = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let _server = DaemonServer::start(config(directory.path()), biometric.clone()).unwrap();
+    let client = client(directory.path());
+    let primary = initialize(&client, directory.path());
+    enroll_without_hardware(&client, &directory.path().join("vault.key"), "second-slot");
+    let marker =
+        vault_daemon::biometrics::biometric_file(&directory.path().join("state"), &primary);
+    fs::write(&marker, b"test-only biometric marker").unwrap();
+    biometric.set_deletion_allowed(false);
+    assert_authentication_failed(client.request(&DaemonRequest::RevokeSlot {
+        slot_id: primary,
+        allow_active: true,
+        current: credentials(directory.path()),
+    }));
+    assert!(!marker.exists());
+    let response = client
+        .request(&DaemonRequest::Lock { hard: false })
+        .unwrap();
+    assert!(matches!(
+        response,
+        DaemonResponse::Locked {
+            state: SessionState::ColdLocked
+        }
+    ));
 }

@@ -30,7 +30,7 @@ pub struct DaemonStatus {
 }
 
 #[derive(Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-#[serde(deny_unknown_fields)]
+#[serde(transparent)]
 pub struct SensitiveString(pub String);
 
 impl SensitiveString {
@@ -55,6 +55,9 @@ pub struct FactorCredentials {
     pub master_password: SensitiveString,
     #[zeroize(skip)]
     pub keyfile_paths: Vec<PathBuf>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub default_keyfile_path: Option<PathBuf>,
     pub use_yubikey: bool,
     #[zeroize(skip)]
     pub yubikey_serial: Option<u32>,
@@ -67,6 +70,7 @@ impl std::fmt::Debug for FactorCredentials {
             .debug_struct("FactorCredentials")
             .field("master_password", &"[REDACTED]")
             .field("keyfile_paths", &self.keyfile_paths)
+            .field("default_keyfile_path", &self.default_keyfile_path)
             .field("use_yubikey", &self.use_yubikey)
             .field("yubikey_serial", &self.yubikey_serial)
             .field("fido2_pin", &self.fido2_pin.as_ref().map(|_| "[REDACTED]"))
@@ -74,15 +78,17 @@ impl std::fmt::Debug for FactorCredentials {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ItemSummaryView {
+    #[zeroize(skip)]
     pub id: Uuid,
     pub revision: u64,
     pub title: String,
     pub username: String,
     pub url: Option<String>,
     pub updated_at_unix: i64,
+    #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
     pub attachment_count: usize,
 }
@@ -120,9 +126,10 @@ impl std::fmt::Debug for ItemView {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct FileSummaryView {
+    #[zeroize(skip)]
     pub id: Uuid,
     pub revision: u64,
     pub filename: String,
@@ -130,8 +137,27 @@ pub struct FileSummaryView {
     pub byte_len: u32,
     pub notes: Option<String>,
     pub updated_at_unix: i64,
+    #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
+    #[zeroize(skip)]
     pub parent_id: Option<Uuid>,
+}
+
+impl std::fmt::Debug for FileSummaryView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileSummaryView")
+            .field("id", &self.id)
+            .field("revision", &self.revision)
+            .field("filename", &self.filename)
+            .field("mime_type", &self.mime_type)
+            .field("byte_len", &self.byte_len)
+            .field("notes", &self.notes.as_ref().map(|_| "[REDACTED]"))
+            .field("updated_at_unix", &self.updated_at_unix)
+            .field("folder_id", &self.folder_id)
+            .field("parent_id", &self.parent_id)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +298,8 @@ pub enum DaemonRequest {
         current: FactorCredentials,
         yubikey_slot: Option<u8>,
         yubikey_fido2: bool,
+        new_yubikey_serial: Option<u32>,
+        new_fido2_pin: Option<SensitiveString>,
     },
     RevokeBiometricSlot {
         slot_id: Uuid,
@@ -426,5 +454,171 @@ impl AuthBootstrapFile {
             }
         }
         Ok(())
+    }
+}
+
+fn zeroize_recipient(recipient: &mut RecipientKeyBundle) {
+    recipient.suite.zeroize();
+    recipient.x25519_public_key.zeroize();
+    recipient.mlkem1024_public_key.zeroize();
+}
+
+impl Drop for DaemonRequest {
+    fn drop(&mut self) {
+        match self {
+            Self::UnlockWithFactors { credentials, .. } => credentials.zeroize(),
+            Self::UnlockWithBiometric { fido2_pin, .. } => fido2_pin.zeroize(),
+            Self::InitVault {
+                master_password,
+                label,
+                ..
+            } => {
+                master_password.zeroize();
+                label.zeroize();
+            }
+            Self::AddItem {
+                title,
+                username,
+                password,
+                url,
+                notes,
+                ..
+            }
+            | Self::UpdateItem {
+                title,
+                username,
+                password,
+                url,
+                notes,
+                ..
+            } => {
+                title.zeroize();
+                username.zeroize();
+                password.zeroize();
+                url.zeroize();
+                notes.zeroize();
+            }
+            Self::AddFileFromPath {
+                filename,
+                mime_type,
+                notes,
+                ..
+            } => {
+                filename.zeroize();
+                mime_type.zeroize();
+                notes.zeroize();
+            }
+            Self::UpdateFileMetadata {
+                filename,
+                mime_type,
+                notes,
+                ..
+            } => {
+                filename.zeroize();
+                mime_type.zeroize();
+                notes.zeroize();
+            }
+            Self::ReplaceFileFromPath {
+                filename,
+                mime_type,
+                ..
+            } => {
+                filename.zeroize();
+                mime_type.zeroize();
+            }
+            Self::RevokeSlot { current, .. } | Self::RevokeBiometricSlot { current, .. } => {
+                current.zeroize();
+            }
+            Self::EnrollBiometricSlot {
+                device_label,
+                current,
+                new_fido2_pin,
+                ..
+            } => {
+                device_label.zeroize();
+                current.zeroize();
+                new_fido2_pin.zeroize();
+            }
+            Self::CreateSharedFolder { name } => name.zeroize(),
+            Self::InviteFolderMemberToPath {
+                member_label,
+                recipient,
+                ..
+            } => {
+                member_label.zeroize();
+                zeroize_recipient(recipient);
+            }
+            Self::RevokeFolderMemberToPath {
+                member_fingerprint, ..
+            } => member_fingerprint.zeroize(),
+            Self::Status
+            | Self::Lock { .. }
+            | Self::Shutdown
+            | Self::ListItems { .. }
+            | Self::GetItem { .. }
+            | Self::DeleteItem { .. }
+            | Self::ListFiles { .. }
+            | Self::SaveFileToPath { .. }
+            | Self::GetFileBytes { .. }
+            | Self::DeleteFile { .. }
+            | Self::ListSlots
+            | Self::ExportPubkey
+            | Self::ListSharedFolders
+            | Self::AcceptFolderInviteFromPath { .. }
+            | Self::SyncOutFolderToPath { .. }
+            | Self::SyncInFolderFromPath { .. }
+            | Self::SyncExportToPath { .. }
+            | Self::SyncMergeFromPath { .. }
+            | Self::CompactTombstones { .. } => {}
+        }
+    }
+}
+
+impl Drop for DaemonResponse {
+    fn drop(&mut self) {
+        match self {
+            Self::Status { status } => {
+                status.biometric_backend.zeroize();
+                status.public_key_fingerprint.zeroize();
+            }
+            Self::Initialized { public_key, .. } | Self::PublicKey { public_key } => {
+                zeroize_recipient(public_key);
+            }
+            Self::Items { items } => items.zeroize(),
+            Self::Item { item } => item.zeroize(),
+            Self::Files { files } => files.zeroize(),
+            Self::FileBytes {
+                summary,
+                data_base64,
+            } => {
+                summary.zeroize();
+                data_base64.zeroize();
+            }
+            Self::Slots { slots } => {
+                for slot in slots {
+                    slot.label.zeroize();
+                }
+            }
+            Self::Folders { folders } => {
+                for folder in folders {
+                    folder.name.zeroize();
+                }
+            }
+            Self::Error { message, .. } => message.zeroize(),
+            Self::Unlocked { .. }
+            | Self::Locked { .. }
+            | Self::ItemAdded { .. }
+            | Self::ItemUpdated { .. }
+            | Self::FileAdded { .. }
+            | Self::FileUpdated { .. }
+            | Self::BiometricEnrolled { .. }
+            | Self::FolderCreated { .. }
+            | Self::FolderAccepted { .. }
+            | Self::SyncReport { .. }
+            | Self::Compacted { .. }
+            | Self::PathWritten { .. }
+            | Self::Ack
+            | Self::Shutdown => {}
+        }
     }
 }

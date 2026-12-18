@@ -13,6 +13,8 @@ use uuid::Uuid;
 use vault_core::{
     VaultError,
     crypto::{DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey},
+    envelope::{pad_payload, unpad_payload},
+    keyfile::{MAX_KEYFILE_BYTES, derive_keyfiles_factor},
     memory::LockedKey,
     storage::{FORMAT_VERSION, UnlockFactors, Vault},
 };
@@ -21,12 +23,14 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     biometrics::{BiometricProvider, unlock_with_biometric_slot_for_session},
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
+    ipc::resolve_path_preserving_leaf,
     protocol::{DaemonStatus, SensitiveString, SessionState},
 };
 
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 28_800;
 pub const MAX_BIOMETRIC_RESUME_FAILURES: u8 = 3;
+const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
 const SOFTLOCK_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-subkey";
 const SOFTLOCK_AAD: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-aad:";
 
@@ -44,6 +48,7 @@ struct SoftCapsule {
     yubikey_serial: Option<u32>,
     requires_yubikey: bool,
     slot_id: Uuid,
+    active_keyfile_paths: Vec<PathBuf>,
 }
 
 enum State {
@@ -55,6 +60,7 @@ enum State {
         yubikey_serial: Option<u32>,
         seal_key: LockedKey,
         sealed_material: DerivedAeadEnvelope,
+        active_keyfile_paths: Vec<PathBuf>,
         unlocked_at: Instant,
         hard_max_lifetime: Duration,
         failed_biometric_attempts: u8,
@@ -62,6 +68,7 @@ enum State {
     Unlocked {
         vault: Box<Vault>,
         vault_path: PathBuf,
+        active_keyfile_paths: Vec<PathBuf>,
         unlocked_at: Instant,
         last_activity: Instant,
         idle_timeout: Duration,
@@ -201,7 +208,7 @@ impl Session {
     }
 
     fn state(&self) -> SessionState {
-        match &self.state {
+        match self.state {
             State::ColdLocked => SessionState::ColdLocked,
             State::SoftLocked { .. } => SessionState::SoftLocked,
             State::Unlocked { .. } => SessionState::Unlocked,
@@ -213,7 +220,8 @@ impl Session {
         &mut self,
         vault_path: PathBuf,
         master_password: SecretString,
-        keyfile_factor: Option<LockedKey>,
+        keyfile_paths: Vec<PathBuf>,
+        default_keyfile_path: Option<PathBuf>,
         use_yubikey: bool,
         yubikey_serial: Option<u32>,
         fido2_pin: Option<SensitiveString>,
@@ -221,16 +229,47 @@ impl Session {
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
-        let password = master_password;
+        validate_master_password(master_password.expose_secret())?;
+        let vault_path = resolve_path_preserving_leaf(&vault_path)?;
+        let explicit_paths = keyfile_paths
+            .iter()
+            .map(|path| resolve_path_preserving_leaf(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let explicit = if explicit_paths.is_empty() {
+            None
+        } else {
+            let refs = explicit_paths
+                .iter()
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>();
+            Some(derive_keyfiles_factor(&refs)?)
+        };
+        let fallback_path = if explicit.is_none() {
+            default_keyfile_path
+                .map(|path| resolve_path_preserving_leaf(&path))
+                .transpose()?
+                .filter(|path| {
+                    std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+                        metadata.is_file()
+                            && metadata.len() > 0
+                            && metadata.len() <= MAX_KEYFILE_BYTES
+                    })
+                })
+        } else {
+            None
+        };
+        let fallback = fallback_path
+            .as_ref()
+            .and_then(|path| derive_keyfiles_factor(&[path]).ok());
         let pin = fido2_pin
             .as_ref()
             .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
         let provider = self.hardware_factory.create(yubikey_serial, pin);
-        let vault = Vault::open_with_factors(
+        let vault = Vault::open_with_default_keyfile_fallback(
             &vault_path,
             UnlockFactors {
-                master_password: &password,
-                keyfile_factor: keyfile_factor.as_ref(),
+                master_password: &master_password,
+                keyfile_factor: explicit.as_ref(),
                 hardware_provider: if use_yubikey || yubikey_serial.is_some() {
                     Some(provider.as_ref())
                 } else {
@@ -238,12 +277,24 @@ impl Session {
                 },
                 target_slot_id,
             },
+            fallback.as_ref(),
         )?;
+        let requires_keyfile = vault.unlocked_slot_requires_keyfile();
+        let (keyfile_factor, active_keyfile_paths) = if !requires_keyfile {
+            (None, Vec::new())
+        } else if let Some(explicit) = explicit {
+            (Some(explicit), explicit_paths)
+        } else if let (Some(fallback), Some(path)) = (fallback, fallback_path) {
+            (Some(fallback), vec![path])
+        } else {
+            (None, Vec::new())
+        };
         self.adopt_vault(
             vault,
             vault_path,
-            password,
+            master_password,
             keyfile_factor,
+            active_keyfile_paths,
             fido2_pin,
             yubikey_serial,
             now,
@@ -263,18 +314,20 @@ impl Session {
             .as_ref()
             .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
         let provider = self.hardware_factory.create(yubikey_serial, pin);
-        let (vault, password, keyfile) = unlock_with_biometric_slot_for_session(
+        let (vault, password, keyfile, keyfile_path) = unlock_with_biometric_slot_for_session(
             &vault_path,
             &self.state_dir,
             self.biometric.as_ref(),
             slot_id,
             Some(provider.as_ref()),
         )?;
+        let active_keyfile_paths = vec![resolve_path_preserving_leaf(&keyfile_path)?];
         self.adopt_vault(
             vault,
             vault_path,
             password,
             Some(keyfile),
+            active_keyfile_paths,
             fido2_pin,
             yubikey_serial,
             now,
@@ -288,11 +341,18 @@ impl Session {
         vault_path: PathBuf,
         password: SecretString,
         keyfile_factor: Option<LockedKey>,
+        active_keyfile_paths: Vec<PathBuf>,
         fido2_pin: Option<SensitiveString>,
         yubikey_serial: Option<u32>,
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
+        validate_master_password(password.expose_secret())?;
+        let vault_path = resolve_path_preserving_leaf(&vault_path)?;
+        let active_keyfile_paths = active_keyfile_paths
+            .iter()
+            .map(|path| resolve_path_preserving_leaf(path))
+            .collect::<Result<Vec<_>, _>>()?;
         let slot_id = vault.unlocked_via_slot_id();
         let requires_yubikey = vault
             .list_slots()?
@@ -310,6 +370,7 @@ impl Session {
                 slot_id,
                 yubikey_serial,
                 requires_yubikey,
+                active_keyfile_paths.clone(),
             )?)
         } else {
             None
@@ -317,6 +378,7 @@ impl Session {
         self.state = State::Unlocked {
             vault: Box::new(vault),
             vault_path,
+            active_keyfile_paths,
             unlocked_at: now,
             last_activity: now,
             idle_timeout: self.idle_timeout,
@@ -330,13 +392,17 @@ impl Session {
         &mut self,
         requested_path: &Path,
         requested_slot: Option<Uuid>,
+        yubikey_serial_override: Option<u32>,
+        fido2_pin_override: Option<SensitiveString>,
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
+        let requested_path = resolve_path_preserving_leaf(requested_path)?;
         if !matches!(
             &self.state,
             State::SoftLocked { vault_path, slot_id, .. }
-                if vault_path == requested_path && requested_slot.is_none_or(|requested| requested == *slot_id)
+                if resolve_path_preserving_leaf(vault_path).ok() == Some(requested_path.clone())
+                    && requested_slot.is_none_or(|requested| requested == *slot_id)
         ) {
             return Err(VaultError::AuthenticationFailed);
         }
@@ -347,6 +413,7 @@ impl Session {
             yubikey_serial,
             seal_key,
             sealed_material,
+            active_keyfile_paths,
             unlocked_at,
             hard_max_lifetime,
             mut failed_biometric_attempts,
@@ -364,6 +431,7 @@ impl Session {
                     yubikey_serial,
                     seal_key,
                     sealed_material,
+                    active_keyfile_paths,
                     unlocked_at,
                     hard_max_lifetime,
                     failed_biometric_attempts,
@@ -378,8 +446,9 @@ impl Session {
                 &sealed_material,
                 &softlock_aad(slot_id),
             )?;
-            let material: SoftMaterial =
-                serde_json::from_slice(&padded).map_err(|_| VaultError::AuthenticationFailed)?;
+            let plaintext = unpad_payload(&padded)?;
+            let mut material: SoftMaterial =
+                serde_json::from_slice(plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
             let password = SecretString::from(material.master_password.as_str().to_owned());
             let keyfile = material
                 .keyfile_key
@@ -388,11 +457,15 @@ impl Session {
                     LockedKey::from_mut_array(&mut copied)
                 })
                 .transpose()?;
+            let effective_serial = yubikey_serial_override.or(yubikey_serial);
+            if let Some(pin) = fido2_pin_override {
+                material.fido2_pin = Some(pin);
+            }
             let pin = material
                 .fido2_pin
                 .as_ref()
                 .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
-            let provider = self.hardware_factory.create(yubikey_serial, pin);
+            let provider = self.hardware_factory.create(effective_serial, pin);
             let vault = Vault::open_with_factors(
                 &vault_path,
                 UnlockFactors {
@@ -406,12 +479,18 @@ impl Session {
                     target_slot_id: Some(slot_id),
                 },
             )?;
-            let new_capsule =
-                seal_soft_material(&material, slot_id, yubikey_serial, requires_yubikey)?;
+            let new_capsule = seal_soft_material(
+                &material,
+                slot_id,
+                effective_serial,
+                requires_yubikey,
+                active_keyfile_paths.clone(),
+            )?;
             let item_count = vault.list_summaries()?.len();
             self.state = State::Unlocked {
                 vault: Box::new(vault),
                 vault_path,
+                active_keyfile_paths,
                 unlocked_at,
                 last_activity: now,
                 idle_timeout: self.idle_timeout,
@@ -424,6 +503,12 @@ impl Session {
             self.state = State::ColdLocked;
         }
         outcome
+    }
+
+    pub fn clear_soft_capsule(&mut self) {
+        if let State::Unlocked { soft_capsule, .. } = &mut self.state {
+            *soft_capsule = None;
+        }
     }
 
     pub fn lock(&mut self, hard: bool, now: Instant) -> SessionState {
@@ -473,14 +558,25 @@ impl Session {
         Ok(result)
     }
 
-    pub fn current_vault_path(&mut self, now: Instant) -> Result<PathBuf, VaultError> {
+    pub fn protected_paths(&mut self, now: Instant) -> Result<(PathBuf, Vec<PathBuf>), VaultError> {
         self.enforce_timeouts(now);
         match &self.state {
-            State::SoftLocked { vault_path, .. } | State::Unlocked { vault_path, .. } => {
-                Ok(vault_path.clone())
+            State::SoftLocked {
+                vault_path,
+                active_keyfile_paths,
+                ..
             }
+            | State::Unlocked {
+                vault_path,
+                active_keyfile_paths,
+                ..
+            } => Ok((vault_path.clone(), active_keyfile_paths.clone())),
             State::ColdLocked => Err(VaultError::AuthenticationFailed),
         }
+    }
+
+    pub fn current_vault_path(&mut self, now: Instant) -> Result<PathBuf, VaultError> {
+        self.protected_paths(now).map(|(vault_path, _)| vault_path)
     }
 
     fn touch(&mut self, now: Instant) {
@@ -493,6 +589,7 @@ impl Session {
         let State::Unlocked {
             vault,
             vault_path,
+            active_keyfile_paths: _,
             unlocked_at,
             hard_max_lifetime,
             soft_capsule,
@@ -522,6 +619,7 @@ impl SoftCapsule {
             yubikey_serial: self.yubikey_serial,
             seal_key: self.seal_key,
             sealed_material: self.sealed_material,
+            active_keyfile_paths: self.active_keyfile_paths,
             unlocked_at,
             hard_max_lifetime,
             failed_biometric_attempts: 0,
@@ -534,14 +632,16 @@ fn seal_soft_material(
     slot_id: Uuid,
     yubikey_serial: Option<u32>,
     requires_yubikey: bool,
+    active_keyfile_paths: Vec<PathBuf>,
 ) -> Result<SoftCapsule, VaultError> {
     let serialized =
         Zeroizing::new(serde_json::to_vec(material).map_err(|_| VaultError::Serialization)?);
+    let padded = pad_payload(&serialized)?;
     let seal_key = LockedKey::generate()?;
     let sealed_material = aead_seal_with_subkey(
         seal_key.expose(),
         SOFTLOCK_SUBKEY,
-        &serialized,
+        &padded,
         &softlock_aad(slot_id),
     )?;
     Ok(SoftCapsule {
@@ -550,7 +650,15 @@ fn seal_soft_material(
         yubikey_serial,
         requires_yubikey,
         slot_id,
+        active_keyfile_paths,
     })
+}
+
+fn validate_master_password(password: &str) -> Result<(), VaultError> {
+    if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_BYTES {
+        return Err(VaultError::Crypto("invalid master password length"));
+    }
+    Ok(())
 }
 
 fn softlock_aad(slot_id: Uuid) -> Vec<u8> {
@@ -563,4 +671,33 @@ fn softlock_aad(slot_id: Uuid) -> Vec<u8> {
 
 fn elapsed(now: Instant, earlier: Instant) -> Duration {
     now.checked_duration_since(earlier).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+    use vault_core::crypto::aead_open_with_subkey;
+
+    use super::{SOFTLOCK_SUBKEY, SensitiveString, SoftMaterial, seal_soft_material, softlock_aad};
+
+    #[test]
+    fn soft_material_plaintext_is_padded_to_512_byte_blocks() {
+        let slot_id = Uuid::new_v4();
+        let material = SoftMaterial {
+            master_password: SensitiveString::new("test master password"),
+            keyfile_key: Some([0x42; 32]),
+            fido2_pin: Some(SensitiveString::new("test pin")),
+        };
+        let capsule = seal_soft_material(&material, slot_id, None, false, Vec::new()).unwrap();
+        assert_eq!(capsule.sealed_material.ciphertext.len() % 512, 16);
+        let padded = aead_open_with_subkey(
+            capsule.seal_key.expose(),
+            SOFTLOCK_SUBKEY,
+            &capsule.sealed_material,
+            &softlock_aad(slot_id),
+        )
+        .unwrap();
+        assert_eq!(padded.len(), 512);
+        assert_eq!(padded.len(), capsule.sealed_material.ciphertext.len() - 16);
+    }
 }

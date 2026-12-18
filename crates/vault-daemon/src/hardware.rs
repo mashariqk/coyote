@@ -37,7 +37,7 @@ impl HardwareProviderFactory for SystemHardwareProviderFactory {
         serial_override: Option<u32>,
         pin: Option<Zeroizing<String>>,
     ) -> Arc<dyn HardwareKeyProvider> {
-        Arc::new(SystemHardwareProvider::with_fido2_pin(serial_override, pin))
+        Arc::new(SystemHardwareProvider::headless(serial_override, pin))
     }
 
     fn enroll_fido2(
@@ -46,7 +46,7 @@ impl HardwareProviderFactory for SystemHardwareProviderFactory {
         pin: Option<Zeroizing<String>>,
         rp_id: &str,
     ) -> Result<(Arc<dyn HardwareKeyProvider>, Vec<u8>), VaultError> {
-        let provider = Arc::new(SystemHardwareProvider::with_fido2_pin(serial_override, pin));
+        let provider = Arc::new(SystemHardwareProvider::headless(serial_override, pin));
         let credential_id = provider.enroll_fido2_credential(rp_id)?;
         Ok((provider, credential_id))
     }
@@ -54,6 +54,7 @@ impl HardwareProviderFactory for SystemHardwareProviderFactory {
 
 pub struct SystemHardwareProvider {
     pub serial_override: Option<u32>,
+    interactive_tty: bool,
     cached_otp_serials: Mutex<Option<Option<Vec<u32>>>>,
     #[cfg(feature = "fido2-hid")]
     cached_fido2_pin: Mutex<Option<Zeroizing<String>>>,
@@ -63,9 +64,18 @@ impl SystemHardwareProvider {
     pub fn new(serial_override: Option<u32>) -> Self {
         Self {
             serial_override,
+            interactive_tty: true,
             cached_otp_serials: Mutex::new(None),
             #[cfg(feature = "fido2-hid")]
             cached_fido2_pin: Mutex::new(None),
+        }
+    }
+
+    pub fn headless(serial_override: Option<u32>, pin: Option<Zeroizing<String>>) -> Self {
+        let provider = Self::with_fido2_pin(serial_override, pin);
+        Self {
+            interactive_tty: false,
+            ..provider
         }
     }
 
@@ -144,13 +154,15 @@ impl SystemHardwareProvider {
             .args(["otp", "calculate"])
             .arg(slot.number().to_string())
             .arg(encoded_challenge.as_str());
-        eprintln!(
-            "Touch your YubiKey{} (OTP slot {})...",
-            effective_serial
-                .map(|serial| format!(" [serial {serial}]"))
-                .unwrap_or_default(),
-            slot.number()
-        );
+        if self.interactive_tty {
+            eprintln!(
+                "Touch your YubiKey{} (OTP slot {})...",
+                effective_serial
+                    .map(|serial| format!(" [serial {serial}]"))
+                    .unwrap_or_default(),
+                slot.number()
+            );
+        }
         let output = command.output().map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
                 VaultError::HardwareKey(
@@ -191,6 +203,9 @@ impl SystemHardwareProvider {
         if let Some(pin) = cached.as_ref() {
             return Ok(Zeroizing::new(pin.to_string()));
         }
+        if !self.interactive_tty {
+            return Ok(Zeroizing::new(String::new()));
+        }
         let pin = Zeroizing::new(
             rpassword::prompt_password("YubiKey FIDO2 PIN (leave empty if none): ")
                 .map_err(|_| VaultError::HardwareKey("failed to read FIDO2 PIN from TTY".into()))?,
@@ -216,7 +231,9 @@ impl SystemHardwareProvider {
             Some(pin.as_str())
         };
         let extensions = vec![AssertionExtension::HmacSecret(Some(*challenge))];
-        eprintln!("Touch your YubiKey to derive FIDO2 slot secret...");
+        if self.interactive_tty {
+            eprintln!("Touch your YubiKey to derive FIDO2 slot secret...");
+        }
         let assertion = match device.get_assertion_with_extensions(
             rp_id,
             challenge,
@@ -265,7 +282,9 @@ impl SystemHardwareProvider {
         let mut challenge = Zeroizing::new([0u8; 32]);
         getrandom::fill(challenge.as_mut_slice()).map_err(|_| VaultError::Rng)?;
         let extensions = vec![CredentialExtension::HmacSecret(Some(true))];
-        eprintln!("Touch your YubiKey to create FIDO2 credential...");
+        if self.interactive_tty {
+            eprintln!("Touch your YubiKey to create FIDO2 credential...");
+        }
         let attestation = match device.make_credential_with_extensions(
             rp_id,
             challenge.as_slice(),

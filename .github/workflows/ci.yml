@@ -128,6 +128,9 @@ jobs:
           tool: cargo-audit
       - name: cargo-audit
         run: cargo audit
+      - name: cargo-audit (desktop sub-workspace)
+        working-directory: apps/coyote-desktop/src-tauri
+        run: cargo audit --no-yanked --deny unsound
 
   test-matrix:
     strategy:

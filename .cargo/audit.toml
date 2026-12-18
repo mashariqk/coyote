@@ -3,7 +3,7 @@ informational_warnings = ["unmaintained", "unsound", "notice"]
 ignore = [
     # Transitive via optional `keepass 0.18` (`kdbx-import` CLI feature); Coyote stamps SystemTime::now() and strips `keepass` in `--no-default-features`.
     "RUSTSEC-2026-0543",
-    # Compile-time proc-macro transitive via optional `ctap-hid-fido2 -> x509-parser -> asn1-rs` (`fido2-hid` CLI feature); not linked at runtime.
+    # Compile-time proc-macro transitive via `ctap-hid-fido2 -> x509-parser -> asn1-rs` and `libcrux -> hax-lib-macros`; no fixed upgrade is available and it is not linked into runtime vault operations.
     "RUSTSEC-2026-0173",
 ]
 
