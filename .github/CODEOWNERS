@@ -10,4 +10,6 @@
 /LICENSE                        @mashariqk
 /NOTICE                         @mashariqk
 /crates/vault-core/             @mashariqk
+/crates/vault-daemon/           @mashariqk
 /crates/vault-cli/              @mashariqk
+/apps/coyote-desktop/           @mashariqk

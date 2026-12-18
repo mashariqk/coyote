@@ -1,0 +1,76 @@
+// Copyright 2026 Mashariq Khan and Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{path::PathBuf, thread, time::Duration};
+
+use anyhow::{Context, bail};
+use clap::Parser;
+use vault_daemon::{
+    DaemonServer, ServerConfig,
+    ipc::{default_runtime_dir, default_state_dir},
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "coyoted",
+    version,
+    author = "Mashariq Khan and Coyote Contributors",
+    about = "Coyote zero-knowledge background vault daemon"
+)]
+struct Arguments {
+    #[arg(long)]
+    runtime_dir: Option<PathBuf>,
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = vault_daemon::DEFAULT_IDLE_TIMEOUT_SECS)]
+    idle_timeout_secs: u64,
+    #[arg(long, default_value_t = vault_daemon::DEFAULT_MAX_LIFETIME_SECS)]
+    max_lifetime_secs: u64,
+    #[arg(long)]
+    no_soft_biometric: bool,
+}
+
+fn main() -> anyhow::Result<()> {
+    disable_core_dumps()?;
+    let arguments = Arguments::parse();
+    if arguments.idle_timeout_secs == 0 || arguments.max_lifetime_secs == 0 {
+        bail!("session timeouts must be greater than zero");
+    }
+    let runtime_dir = arguments
+        .runtime_dir
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)?;
+    let state_dir = arguments
+        .state_dir
+        .map(Ok)
+        .unwrap_or_else(default_state_dir)?;
+    let mut config = ServerConfig::new(runtime_dir, state_dir.clone())?;
+    config.idle_timeout = Duration::from_secs(arguments.idle_timeout_secs);
+    config.max_lifetime = Duration::from_secs(arguments.max_lifetime_secs);
+    config.allow_soft_biometric = !arguments.no_soft_biometric;
+    let mut server =
+        DaemonServer::start_system(config, state_dir).context("failed to start coyoted")?;
+    while !server.is_shutdown() {
+        thread::sleep(Duration::from_millis(200));
+    }
+    server.stop();
+    Ok(())
+}
+
+#[cfg(unix)]
+fn disable_core_dumps() -> anyhow::Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let result = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to disable core dumps");
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn disable_core_dumps() -> anyhow::Result<()> {
+    Ok(())
+}

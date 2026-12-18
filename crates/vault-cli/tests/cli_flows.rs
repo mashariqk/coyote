@@ -301,3 +301,61 @@ fn slot_add_rejects_missing_explicit_new_factor_before_unlock() {
             .contains("requires an explicit new-slot possession factor")
     );
 }
+
+#[test]
+fn daemon_status_reports_missing_daemon_without_password_prompt() {
+    let directory = TempDir::new().unwrap();
+    let output = Command::new(binary())
+        .arg("--runtime-dir")
+        .arg(directory.path().join("runtime"))
+        .args(["daemon", "status"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("coyoted is not running"));
+    assert!(!stderr.contains("Master Password"));
+}
+
+#[test]
+fn biometric_status_is_headless_and_does_not_unlock_a_vault() {
+    let directory = TempDir::new().unwrap();
+    let output = Command::new(binary())
+        .arg("--state-dir")
+        .arg(directory.path())
+        .args(["biometric", "status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Backend:"));
+    assert!(stdout.contains("Available:"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Master Password"));
+}
+
+#[test]
+fn daemon_and_biometric_validate_paths_and_labels_before_prompting() {
+    let directory = TempDir::new().unwrap();
+    let file_path = directory.path().join("not-a-directory");
+    fs::write(&file_path, b"preserve").unwrap();
+    let daemon = Command::new(binary())
+        .arg("--runtime-dir")
+        .arg(&file_path)
+        .args(["daemon", "start"])
+        .output()
+        .unwrap();
+    assert!(!daemon.status.success());
+    assert!(String::from_utf8_lossy(&daemon.stderr).contains("runtime path is not a directory"));
+
+    let biometric = Command::new(binary())
+        .arg("--state-dir")
+        .arg(directory.path())
+        .args(["biometric", "enroll", "--label", ""])
+        .output()
+        .unwrap();
+    assert!(!biometric.status.success());
+    let stderr = String::from_utf8_lossy(&biometric.stderr);
+    assert!(stderr.contains("invalid biometric device label"));
+    assert!(!stderr.contains("Master Password"));
+    assert_eq!(fs::read(file_path).unwrap(), b"preserve");
+}

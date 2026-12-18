@@ -1,0 +1,16 @@
+// Copyright 2026 Mashariq Khan and Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![forbid(unsafe_code)]
+
+pub mod biometrics;
+pub mod hardware;
+pub mod ipc;
+pub mod protocol;
+pub mod session;
+
+pub use ipc::{DaemonClient, DaemonServer, ServerConfig};
+pub use protocol::{DaemonRequest, DaemonResponse, DaemonStatus, SessionState};
+pub use session::{
+    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_LIFETIME_SECS, MAX_BIOMETRIC_RESUME_FAILURES,
+};

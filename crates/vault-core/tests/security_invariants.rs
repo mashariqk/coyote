@@ -919,14 +919,18 @@ fn test_workspace_license_and_notice_files_are_synced_and_directive_free() {
     let root_notice = fs::read(workspace.join("NOTICE")).unwrap();
     let core_notice = fs::read(workspace.join("crates/vault-core/NOTICE")).unwrap();
     let cli_notice = fs::read(workspace.join("crates/vault-cli/NOTICE")).unwrap();
+    let daemon_notice = fs::read(workspace.join("crates/vault-daemon/NOTICE")).unwrap();
     assert_eq!(root_notice, core_notice);
     assert_eq!(root_notice, cli_notice);
+    assert_eq!(root_notice, daemon_notice);
 
     let root_license = fs::read(workspace.join("LICENSE")).unwrap();
     let core_license = fs::read(workspace.join("crates/vault-core/LICENSE")).unwrap();
     let cli_license = fs::read(workspace.join("crates/vault-cli/LICENSE")).unwrap();
+    let daemon_license = fs::read(workspace.join("crates/vault-daemon/LICENSE")).unwrap();
     assert_eq!(root_license, core_license);
     assert_eq!(root_license, cli_license);
+    assert_eq!(root_license, daemon_license);
 
     let notice = String::from_utf8(root_notice).unwrap();
     assert!(!notice.contains("Pursuant to Section 4(d)"));

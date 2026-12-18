@@ -1,22 +1,65 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{io::ErrorKind, process::Command, sync::Mutex};
+use std::{
+    io::ErrorKind,
+    process::Command,
+    sync::{Arc, Mutex},
+};
 
+use rpassword as _;
 use vault_core::{
     VaultError,
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig, YubiKeyOtpSlot},
 };
 use zeroize::Zeroizing;
 
-pub struct CliHardwareProvider {
+pub trait HardwareProviderFactory: Send + Sync {
+    fn create(
+        &self,
+        serial_override: Option<u32>,
+        pin: Option<Zeroizing<String>>,
+    ) -> Arc<dyn HardwareKeyProvider>;
+
+    fn enroll_fido2(
+        &self,
+        serial_override: Option<u32>,
+        pin: Option<Zeroizing<String>>,
+        rp_id: &str,
+    ) -> Result<(Arc<dyn HardwareKeyProvider>, Vec<u8>), VaultError>;
+}
+
+pub struct SystemHardwareProviderFactory;
+
+impl HardwareProviderFactory for SystemHardwareProviderFactory {
+    fn create(
+        &self,
+        serial_override: Option<u32>,
+        pin: Option<Zeroizing<String>>,
+    ) -> Arc<dyn HardwareKeyProvider> {
+        Arc::new(SystemHardwareProvider::with_fido2_pin(serial_override, pin))
+    }
+
+    fn enroll_fido2(
+        &self,
+        serial_override: Option<u32>,
+        pin: Option<Zeroizing<String>>,
+        rp_id: &str,
+    ) -> Result<(Arc<dyn HardwareKeyProvider>, Vec<u8>), VaultError> {
+        let provider = Arc::new(SystemHardwareProvider::with_fido2_pin(serial_override, pin));
+        let credential_id = provider.enroll_fido2_credential(rp_id)?;
+        Ok((provider, credential_id))
+    }
+}
+
+pub struct SystemHardwareProvider {
     pub serial_override: Option<u32>,
     cached_otp_serials: Mutex<Option<Option<Vec<u32>>>>,
     #[cfg(feature = "fido2-hid")]
     cached_fido2_pin: Mutex<Option<Zeroizing<String>>>,
 }
 
-impl CliHardwareProvider {
+impl SystemHardwareProvider {
     pub fn new(serial_override: Option<u32>) -> Self {
         Self {
             serial_override,
@@ -24,6 +67,17 @@ impl CliHardwareProvider {
             #[cfg(feature = "fido2-hid")]
             cached_fido2_pin: Mutex::new(None),
         }
+    }
+
+    pub fn with_fido2_pin(serial_override: Option<u32>, pin: Option<Zeroizing<String>>) -> Self {
+        let provider = Self::new(serial_override);
+        #[cfg(feature = "fido2-hid")]
+        if let Ok(mut cached) = provider.cached_fido2_pin.lock() {
+            *cached = pin;
+        }
+        #[cfg(not(feature = "fido2-hid"))]
+        drop(pin);
+        provider
     }
 
     fn connected_otp_serials(&self) -> Option<Vec<u32>> {
@@ -65,8 +119,7 @@ impl CliHardwareProvider {
         if let Some(serials) = self.connected_otp_serials() {
             if effective_serial.is_none() && serials.len() > 1 {
                 return Err(VaultError::HardwareKey(
-                    "multiple YubiKeys detected; unplug extra keys or pass --yubikey-serial <SERIAL>"
-                        .into(),
+                    "multiple YubiKeys detected; unplug extra keys or select a serial".into(),
                 ));
             }
             if serials.is_empty() {
@@ -194,7 +247,7 @@ impl CliHardwareProvider {
     #[cfg(not(feature = "fido2-hid"))]
     fn fido2_response(&self) -> Result<HardwareResponse, VaultError> {
         Err(VaultError::HardwareKey(
-            "FIDO2 support requires cargo build --release --features fido2-hid; alternatively use --yubikey-slot 1|2".into(),
+            "FIDO2 support requires a fido2-hid build; alternatively use an OTP slot".into(),
         ))
     }
 
@@ -244,12 +297,12 @@ impl CliHardwareProvider {
     #[cfg(not(feature = "fido2-hid"))]
     pub fn enroll_fido2_credential(&self, _rp_id: &str) -> Result<Vec<u8>, VaultError> {
         Err(VaultError::HardwareKey(
-            "FIDO2 enrollment requires cargo build --release --features fido2-hid; alternatively use --yubikey-slot 1|2".into(),
+            "FIDO2 enrollment requires a fido2-hid build; alternatively use an OTP slot".into(),
         ))
     }
 }
 
-impl HardwareKeyProvider for CliHardwareProvider {
+impl HardwareKeyProvider for SystemHardwareProvider {
     fn challenge_response(
         &self,
         config: &YubiKeyConfig,

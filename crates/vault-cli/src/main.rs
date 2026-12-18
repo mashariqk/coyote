@@ -3,14 +3,15 @@
 
 #[cfg(feature = "kdbx-import")]
 mod import_kdbx;
-mod yubikey;
 
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command as ProcessCommand, Stdio},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -40,7 +41,16 @@ use vault_core::{
     },
     sync::EncryptedSyncBundle,
 };
-use yubikey::CliHardwareProvider;
+use vault_daemon::{
+    DaemonClient, DaemonRequest, DaemonResponse,
+    biometrics::{
+        BiometricProvider, SystemBiometricProvider, enroll_biometric_slot, revoke_biometric_slot,
+        unlock_with_biometric_slot,
+    },
+    hardware::SystemHardwareProvider,
+    ipc::{default_runtime_dir, default_state_dir},
+    protocol::FactorCredentials,
+};
 use zeroize::Zeroizing;
 
 const NOTICE_TEXT: &str = include_str!("../NOTICE");
@@ -68,6 +78,10 @@ struct Cli {
     yubikey_serial: Option<u32>,
     #[arg(long, global = true)]
     target_slot_id: Option<Uuid>,
+    #[arg(long, global = true)]
+    runtime_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -113,6 +127,14 @@ enum Command {
     File {
         #[command(subcommand)]
         command: FileCommand,
+    },
+    Biometric {
+        #[command(subcommand)]
+        command: BiometricCommand,
+    },
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
     },
     Add {
         #[arg(long)]
@@ -307,6 +329,62 @@ enum FileCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum BiometricCommand {
+    Status,
+    Enroll {
+        #[arg(long, default_value = "this-device")]
+        label: String,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        yubikey_slot: Option<u8>,
+        #[arg(long, conflicts_with = "yubikey_slot")]
+        yubikey_fido2: bool,
+    },
+    Unlock,
+    Revoke {
+        slot_id: Uuid,
+        #[arg(long)]
+        allow_active: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    Start {
+        #[arg(long)]
+        foreground: bool,
+        #[arg(long, default_value_t = vault_daemon::DEFAULT_IDLE_TIMEOUT_SECS)]
+        idle_timeout_secs: u64,
+        #[arg(long, default_value_t = vault_daemon::DEFAULT_MAX_LIFETIME_SECS)]
+        max_lifetime_secs: u64,
+        #[arg(long)]
+        no_soft_biometric: bool,
+    },
+    Status,
+    Unlock {
+        #[arg(long)]
+        biometric: bool,
+        #[arg(long)]
+        yubikey_fido2: bool,
+    },
+    Lock {
+        #[arg(long)]
+        hard: bool,
+    },
+    Stop,
+    List {
+        #[arg(long)]
+        folder: Option<Uuid>,
+    },
+    Get {
+        id: Uuid,
+        #[arg(long)]
+        reveal: bool,
+        #[arg(long, conflicts_with = "reveal")]
+        password_only: bool,
+    },
+}
+
 struct NewSlotOptions<'a> {
     label: &'a str,
     new_key_files: &'a [PathBuf],
@@ -322,7 +400,7 @@ struct Session {
     vault: Vault,
     master_password: SecretString,
     keyfile_factor: Option<LockedKey>,
-    hardware_provider: Option<CliHardwareProvider>,
+    hardware_provider: Option<SystemHardwareProvider>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -415,6 +493,8 @@ fn main() -> anyhow::Result<()> {
                 Ok(())
             }
         }
+        Command::Biometric { command } => biometric_command(&cli, command),
+        Command::Daemon { command } => daemon_command(&cli, command),
         Command::Sync { command } => sync_command(&cli, command),
         Command::Folder { command } => folder_command(&cli, command),
         Command::File { command } => file_command(&cli, command),
@@ -656,6 +736,361 @@ fn main() -> anyhow::Result<()> {
             println!("Revoked unlock slot {slot_id}");
             Ok(())
         }
+    }
+}
+
+fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()> {
+    let state_dir = cli
+        .state_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_state_dir)?;
+    if state_dir.symlink_metadata().is_ok() && !state_dir.is_dir() {
+        bail!("state path is not a directory: {}", state_dir.display());
+    }
+    let biometric = SystemBiometricProvider::new(state_dir.clone());
+    match command {
+        BiometricCommand::Status => {
+            println!("Backend: {}", biometric.backend_name());
+            println!("Available: {}", biometric.is_available());
+            println!("Device factors: {}", state_dir.join("biometrics").display());
+            Ok(())
+        }
+        BiometricCommand::Enroll {
+            label,
+            yubikey_slot,
+            yubikey_fido2,
+        } => {
+            if label.is_empty() || label.chars().count() > 64 || label.chars().any(char::is_control)
+            {
+                bail!("invalid biometric device label");
+            }
+            let mut session = unlock_session(cli)?;
+            let new_pin = if *yubikey_fido2 {
+                Some(Zeroizing::new(rpassword::prompt_password(
+                    "New YubiKey FIDO2 PIN (leave empty if none): ",
+                )?))
+            } else {
+                None
+            };
+            let new_provider = SystemHardwareProvider::with_fido2_pin(cli.yubikey_serial, new_pin);
+            let config = hardware_config(&new_provider, *yubikey_slot, *yubikey_fido2)?;
+            let active = session.vault.unlocked_via_slot_id();
+            let slot_id = enroll_biometric_slot(
+                &mut session.vault,
+                UnlockFactors {
+                    master_password: &session.master_password,
+                    keyfile_factor: session.keyfile_factor.as_ref(),
+                    hardware_provider: session
+                        .hardware_provider
+                        .as_ref()
+                        .map(|provider| provider as &dyn HardwareKeyProvider),
+                    target_slot_id: Some(active),
+                },
+                &state_dir,
+                &biometric,
+                label,
+                config
+                    .as_ref()
+                    .map(|config| (config, &new_provider as &dyn HardwareKeyProvider)),
+                vault_core::crypto::KdfParams::new_default()?,
+            )?;
+            println!("Enrolled biometric unlock slot {slot_id}");
+            Ok(())
+        }
+        BiometricCommand::Unlock => {
+            let provider = SystemHardwareProvider::new(cli.yubikey_serial);
+            let vault = unlock_with_biometric_slot(
+                &cli.vault,
+                &state_dir,
+                &biometric,
+                cli.target_slot_id,
+                Some(&provider),
+            )?;
+            println!("Unlocked slot: {}", vault.unlocked_via_slot_id());
+            println!("Items: {}", vault.list_summaries()?.len());
+            Ok(())
+        }
+        BiometricCommand::Revoke {
+            slot_id,
+            allow_active,
+        } => {
+            let mut session = unlock_session(cli)?;
+            let active = session.vault.unlocked_via_slot_id();
+            if slot_id == &active && !allow_active {
+                bail!("revoking the active slot requires --allow-active");
+            }
+            revoke_biometric_slot(
+                &mut session.vault,
+                UnlockFactors {
+                    master_password: &session.master_password,
+                    keyfile_factor: session.keyfile_factor.as_ref(),
+                    hardware_provider: session
+                        .hardware_provider
+                        .as_ref()
+                        .map(|provider| provider as &dyn HardwareKeyProvider),
+                    target_slot_id: Some(active),
+                },
+                &state_dir,
+                &biometric,
+                slot_id,
+            )?;
+            println!("Revoked biometric unlock slot {slot_id}");
+            Ok(())
+        }
+    }
+}
+
+fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
+    let runtime_dir = cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)?;
+    if runtime_dir.symlink_metadata().is_ok() && !runtime_dir.is_dir() {
+        bail!("runtime path is not a directory: {}", runtime_dir.display());
+    }
+    if let DaemonCommand::Start {
+        foreground,
+        idle_timeout_secs,
+        max_lifetime_secs,
+        no_soft_biometric,
+    } = command
+    {
+        if *idle_timeout_secs == 0 || *max_lifetime_secs == 0 {
+            bail!("session timeouts must be greater than zero");
+        }
+        if let Ok(client) = DaemonClient::connect(&runtime_dir)
+            && client.request(&DaemonRequest::Status).is_ok()
+        {
+            bail!("coyoted is already running");
+        }
+        let daemon = locate_coyoted()?;
+        let state_dir = cli
+            .state_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(default_state_dir)?;
+        if state_dir.symlink_metadata().is_ok() && !state_dir.is_dir() {
+            bail!("state path is not a directory: {}", state_dir.display());
+        }
+        let mut process = ProcessCommand::new(daemon);
+        process
+            .arg("--runtime-dir")
+            .arg(&runtime_dir)
+            .arg("--state-dir")
+            .arg(state_dir)
+            .arg("--idle-timeout-secs")
+            .arg(idle_timeout_secs.to_string())
+            .arg("--max-lifetime-secs")
+            .arg(max_lifetime_secs.to_string());
+        if *no_soft_biometric {
+            process.arg("--no-soft-biometric");
+        }
+        if *foreground {
+            let status = process.status().context("failed to run coyoted")?;
+            if !status.success() {
+                bail!("coyoted exited with {status}");
+            }
+            return Ok(());
+        }
+        let mut child = process
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to start coyoted")?;
+        for _ in 0..30 {
+            if let Ok(client) = DaemonClient::connect(&runtime_dir)
+                && let Ok(DaemonResponse::Status { status }) =
+                    client.request(&DaemonRequest::Status)
+            {
+                println!("coyoted running: {:?}", status.state);
+                return Ok(());
+            }
+            if let Some(status) = child.try_wait()? {
+                bail!("coyoted exited before readiness: {status}");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        bail!("coyoted did not create its runtime capability within 3 seconds");
+    }
+
+    let client = DaemonClient::connect(&runtime_dir)
+        .map_err(|_| anyhow!("coyoted is not running or its runtime capability is invalid"))?;
+    match command {
+        DaemonCommand::Status => {
+            if let DaemonResponse::Status { status } = client.request(&DaemonRequest::Status)? {
+                println!("State: {:?}", status.state);
+                println!("Biometric backend: {}", status.biometric_backend);
+                println!("Biometric available: {}", status.biometric_available);
+                if let Some(slot) = status.unlocked_slot_id {
+                    println!("Slot: {slot}");
+                }
+                if let Some(count) = status.item_count {
+                    println!("Items: {count}");
+                }
+                if let Some(fingerprint) = status.public_key_fingerprint {
+                    println!("Public key fingerprint: {fingerprint}");
+                }
+            }
+            Ok(())
+        }
+        DaemonCommand::Unlock {
+            biometric,
+            yubikey_fido2,
+        } => {
+            let pin = if *yubikey_fido2 {
+                Some(vault_daemon::protocol::SensitiveString::new(
+                    rpassword::prompt_password("YubiKey FIDO2 PIN (leave empty if none): ")?,
+                ))
+            } else {
+                None
+            };
+            let request = if *biometric {
+                DaemonRequest::UnlockWithBiometric {
+                    vault_path: cli.vault.clone(),
+                    slot_id: cli.target_slot_id,
+                    yubikey_serial: cli.yubikey_serial,
+                    fido2_pin: pin,
+                }
+            } else {
+                let password = read_password("Master Password: ")?;
+                let keyfile_paths = daemon_keyfile_paths(cli);
+                DaemonRequest::UnlockWithFactors {
+                    vault_path: cli.vault.clone(),
+                    credentials: FactorCredentials {
+                        master_password: vault_daemon::protocol::SensitiveString::new(
+                            password.expose_secret(),
+                        ),
+                        keyfile_paths,
+                        use_yubikey: cli.yubikey || *yubikey_fido2,
+                        yubikey_serial: cli.yubikey_serial,
+                        fido2_pin: pin,
+                    },
+                    target_slot_id: cli.target_slot_id,
+                }
+            };
+            if let DaemonResponse::Unlocked {
+                slot_id,
+                item_count,
+                ..
+            } = client.request(&request)?
+            {
+                println!("Unlocked slot {slot_id}; {item_count} item(s)");
+            }
+            Ok(())
+        }
+        DaemonCommand::Lock { hard } => {
+            if let DaemonResponse::Locked { state } =
+                client.request(&DaemonRequest::Lock { hard: *hard })?
+            {
+                println!("State: {state:?}");
+            }
+            Ok(())
+        }
+        DaemonCommand::Stop => {
+            client.request(&DaemonRequest::Shutdown)?;
+            println!("coyoted stopped");
+            Ok(())
+        }
+        DaemonCommand::List { folder } => {
+            if let DaemonResponse::Items { items } =
+                client.request(&DaemonRequest::ListItems { folder_id: *folder })?
+            {
+                for item in items {
+                    println!(
+                        "{} | rev {} | {} ({}){}",
+                        item.id,
+                        item.revision,
+                        sanitize_terminal_line(&item.title),
+                        sanitize_terminal_line(&item.username),
+                        if item.attachment_count > 0 {
+                            format!(" [files: {}]", item.attachment_count)
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
+            }
+            Ok(())
+        }
+        DaemonCommand::Get {
+            id,
+            reveal,
+            password_only,
+        } => {
+            if let DaemonResponse::Item { item } = client.request(&DaemonRequest::GetItem {
+                id: *id,
+                reveal: *reveal || *password_only,
+            })? {
+                if *password_only {
+                    let mut stdout = std::io::stdout();
+                    if let Some(password) = &item.password {
+                        stdout.write_all(password.as_str().as_bytes())?;
+                        stdout.flush()?;
+                    }
+                    return Ok(());
+                }
+                println!("Title: {}", sanitize_terminal_line(&item.title));
+                println!("Username: {}", sanitize_terminal_line(&item.username));
+                if let Some(password) = &item.password {
+                    println!("Password: {}", sanitize_terminal_line(password.as_str()));
+                } else {
+                    println!("Password: [REDACTED — pass --reveal or --password-only]");
+                }
+                println!(
+                    "URL: {}",
+                    sanitize_terminal_line(item.url.as_deref().unwrap_or(""))
+                );
+                println!(
+                    "Notes: {}",
+                    sanitize_terminal_multiline(item.notes.as_deref().unwrap_or(""))
+                );
+                if let Some(folder) = item.folder_id {
+                    println!("Folder: {folder}");
+                }
+                println!("Updated at: {}", item.updated_at_unix);
+            }
+            Ok(())
+        }
+        DaemonCommand::Start { .. } => Ok(()),
+    }
+}
+
+fn daemon_keyfile_paths(cli: &Cli) -> Vec<PathBuf> {
+    if !cli.key_file.is_empty() {
+        return cli.key_file.clone();
+    }
+    let default = PathBuf::from(DEFAULT_KEYFILE);
+    if !cli.no_key_file && default.is_file() {
+        vec![default]
+    } else {
+        Vec::new()
+    }
+}
+
+fn locate_coyoted() -> anyhow::Result<PathBuf> {
+    if let Some(path) = std::env::var_os("COYOTED_BIN").map(PathBuf::from) {
+        if path.is_file() {
+            return Ok(path);
+        }
+        bail!("COYOTED_BIN does not identify a regular file");
+    }
+    let executable = std::env::current_exe().context("cannot locate current executable")?;
+    let name = if cfg!(windows) {
+        "coyoted.exe"
+    } else {
+        "coyoted"
+    };
+    let sibling = executable
+        .parent()
+        .map(|parent| parent.join(name))
+        .context("cannot locate executable directory")?;
+    if sibling.is_file() {
+        Ok(sibling)
+    } else {
+        bail!("coyoted binary not found next to coyote; set COYOTED_BIN for development")
     }
 }
 
@@ -1026,7 +1461,7 @@ fn init(
     }
     let master_password =
         confirm_master_password("Master Password: ", "Confirm Master Password: ")?;
-    let provider = CliHardwareProvider::new(cli.yubikey_serial);
+    let provider = SystemHardwareProvider::new(cli.yubikey_serial);
     let mut generated_paths = Vec::new();
     let outcome = (|| -> anyhow::Result<(Vault, Vec<PathBuf>)> {
         let keyfile_paths = if cli.no_key_file {
@@ -1109,7 +1544,7 @@ fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
         None
     };
     let hardware_provider = if cli.yubikey || cli.yubikey_serial.is_some() {
-        Some(CliHardwareProvider::new(cli.yubikey_serial))
+        Some(SystemHardwareProvider::new(cli.yubikey_serial))
     } else {
         None
     };
@@ -1188,7 +1623,7 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
             "Confirm New Slot Master Password: ",
         )?
     };
-    let new_provider = CliHardwareProvider::new(options.new_yubikey_serial);
+    let new_provider = SystemHardwareProvider::new(options.new_yubikey_serial);
     let active = session.vault.unlocked_via_slot_id();
     let current_factors = UnlockFactors {
         master_password: &session.master_password,
@@ -1308,7 +1743,7 @@ fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
 }
 
 fn hardware_config(
-    provider: &CliHardwareProvider,
+    provider: &SystemHardwareProvider,
     yubikey_slot: Option<u8>,
     yubikey_fido2: bool,
 ) -> anyhow::Result<Option<YubiKeyConfig>> {

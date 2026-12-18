@@ -1905,7 +1905,6 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "clap",
- "ctap-hid-fido2",
  "getrandom 0.4.4",
  "hex",
  "keepass",
@@ -1917,6 +1916,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "vault-core",
+ "vault-daemon",
  "zeroize",
 ]
 
@@ -1943,6 +1943,30 @@ dependencies = [
  "thiserror",
  "uuid",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "ctap-hid-fido2",
+ "getrandom 0.4.4",
+ "hex",
+ "libc",
+ "rpassword",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "uuid",
+ "vault-core",
  "zeroize",
 ]
 

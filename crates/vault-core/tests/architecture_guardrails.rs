@@ -93,7 +93,9 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
     for path in [
         root.join("Cargo.toml"),
         root.join("crates/vault-core/Cargo.toml"),
+        root.join("crates/vault-daemon/Cargo.toml"),
         root.join("crates/vault-cli/Cargo.toml"),
+        root.join("apps/coyote-desktop/src-tauri/Cargo.toml"),
     ] {
         let manifest = fs::read_to_string(path).unwrap();
         assert!(
@@ -107,6 +109,11 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
     }
     let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(root_manifest.contains("rust-version = \"1.89\""));
+    assert!(root_manifest.contains("exclude = [\"apps/coyote-desktop/src-tauri\"]"));
+    let desktop_manifest =
+        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
+    assert!(desktop_manifest.contains("rust-version = \"1.92\""));
+    assert!(desktop_manifest.contains("[workspace]"));
     for setting in [
         "[profile.release]",
         "lto = true",
@@ -245,6 +252,68 @@ fn test_cli_contains_at_most_one_unix_rlimit_unsafe_block_and_spdx_headers() {
 }
 
 #[test]
+fn test_daemon_desktop_and_frontend_guardrails() {
+    let root = workspace();
+    let daemon_files = rust_files(&root.join("crates/vault-daemon/src"));
+    assert!(!daemon_files.is_empty());
+    for path in daemon_files {
+        assert_spdx(&path);
+        let source = fs::read_to_string(&path).unwrap();
+        let expected_mentions = if path.ends_with("main.rs") || path.ends_with("lib.rs") {
+            1
+        } else {
+            0
+        };
+        assert_eq!(
+            source.matches("unsafe").count(),
+            expected_mentions,
+            "{path:?}"
+        );
+        if path.ends_with("main.rs") {
+            assert_eq!(source.matches("unsafe {").count(), 1);
+            assert!(source.contains("RLIMIT_CORE"));
+        } else {
+            assert_eq!(source.matches("unsafe {").count(), 0);
+        }
+    }
+    for relative in ["src/lib.rs", "src/main.rs"] {
+        let source =
+            fs::read_to_string(root.join("apps/coyote-desktop/src-tauri").join(relative)).unwrap();
+        assert!(source.contains("#![forbid(unsafe_code)]"));
+    }
+    for path in rust_files(&root.join("apps/coyote-desktop/src-tauri/src")) {
+        assert_spdx(&path);
+        let source = fs::read_to_string(&path).unwrap();
+        assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
+    }
+    for entry in fs::read_dir(root.join("apps/coyote-desktop/ui")).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let source = fs::read_to_string(&path).unwrap();
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "document.write",
+            "eval(",
+            "http://",
+            "https://",
+        ] {
+            assert!(!source.contains(forbidden), "{forbidden} found in {path:?}");
+        }
+    }
+    assert!(
+        root.join("apps/coyote-desktop/src-tauri/Cargo.lock")
+            .is_file()
+    );
+    assert!(
+        root.join("apps/coyote-desktop/src-tauri/icons/icon.png")
+            .is_file()
+    );
+}
+
+#[test]
 fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let root = workspace();
     let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
@@ -292,6 +361,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(ci.contains("  pull_request:"));
     assert!(ci.contains("guardrails:"));
     assert!(ci.contains("supply-chain:"));
+    assert!(ci.contains("desktop-ui:"));
     assert!(ci.contains("os: [ubuntu-latest, macos-latest, windows-latest]"));
 
     let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
@@ -310,7 +380,9 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         "/AGENTS.md",
         "/deny.toml",
         "/crates/vault-core/",
+        "/crates/vault-daemon/",
         "/crates/vault-cli/",
+        "/apps/coyote-desktop/",
     ] {
         assert!(codeowners.contains(protected));
     }

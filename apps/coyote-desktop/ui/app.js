@@ -1,0 +1,370 @@
+const invoke = window.__TAURI__.core.invoke;
+const byId = (id) => document.getElementById(id);
+const views = ["auth", "vault", "files", "folders", "security"];
+const titles = { auth: "Unlock your vault", vault: "Your credentials", files: "Encrypted files", folders: "Shared folders", security: "Security & sync" };
+let sessionState = null;
+let currentView = "auth";
+let currentItem = null;
+let allItems = [];
+let copyTimer = null;
+let copyGeneration = 0;
+let noticeTimer = null;
+let polling = false;
+
+function notify(message, isError = false) {
+  const element = byId("notice");
+  element.textContent = message;
+  element.classList.toggle("error", isError);
+  element.classList.add("visible");
+  if (noticeTimer) clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => element.classList.remove("visible"), 5000);
+}
+
+function optional(value) {
+  const trimmed = value.trim();
+  return trimmed.length ? trimmed : null;
+}
+
+function uuidOrNull(value) {
+  return optional(value);
+}
+
+function clearChildren(element) {
+  element.replaceChildren();
+}
+
+function scrubDetail() {
+  currentItem = null;
+  for (const id of ["item-id", "item-title", "item-username", "item-password", "item-url", "item-notes", "item-folder"]) byId(id).value = "";
+  byId("item-form").hidden = true;
+  byId("empty-detail").hidden = false;
+}
+
+function scrubAllSecrets() {
+  document.querySelectorAll("[data-secret]").forEach((element) => { element.value = ""; });
+  scrubDetail();
+  copyGeneration += 1;
+  if (copyTimer) clearTimeout(copyTimer);
+}
+
+function showView(name) {
+  if (!views.includes(name)) return;
+  if (name !== currentView) scrubDetail();
+  currentView = name;
+  for (const view of views) byId(`${view}-view`).hidden = view !== name;
+  document.querySelectorAll("[data-view]").forEach((button) => button.classList.toggle("active", button.dataset.view === name));
+  byId("view-title").textContent = titles[name];
+}
+
+function stateName(status) {
+  return status.status.state;
+}
+
+async function refreshStatus() {
+  if (polling) return;
+  polling = true;
+  try {
+    const response = await invoke("daemon_status");
+    const status = response.status;
+    const nextState = stateName(status);
+    byId("state-label").textContent = nextState.replace("_", " ");
+    byId("state-dot").style.background = nextState === "unlocked" ? "#63d6ad" : "#edb163";
+    byId("biometric-unlock").hidden = !status.biometric_available;
+    if (nextState !== "unlocked") {
+      if (sessionState === "unlocked" || currentItem) scrubAllSecrets();
+      byId("navigation").hidden = true;
+      byId("lock-button").hidden = true;
+      showView("auth");
+      byId("biometric-unlock").textContent = nextState === "soft_locked" ? "Resume with Biometrics" : "Unlock with Biometrics";
+    } else {
+      byId("navigation").hidden = false;
+      byId("lock-button").hidden = false;
+      if (sessionState !== "unlocked") {
+        for (const id of ["unlock-password", "unlock-fido-pin"]) byId(id).value = "";
+        showView("vault");
+        await refreshAll();
+      }
+    }
+    sessionState = nextState;
+  } catch (error) {
+    byId("state-label").textContent = "daemon unavailable";
+    notify(String(error), true);
+  } finally {
+    polling = false;
+  }
+}
+
+function makeCell(text) {
+  const cell = document.createElement("td");
+  cell.textContent = text;
+  return cell;
+}
+
+function makeButton(label, handler, className = "secondary") {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = label;
+  button.addEventListener("click", handler);
+  return button;
+}
+
+async function refreshItems() {
+  const response = await invoke("list_items", { folderId: null });
+  allItems = response.items;
+  renderItems();
+}
+
+function renderItems() {
+  const query = byId("item-search").value.toLocaleLowerCase();
+  const list = byId("item-list");
+  clearChildren(list);
+  for (const item of allItems.filter((entry) => `${entry.title} ${entry.username}`.toLocaleLowerCase().includes(query))) {
+    const row = document.createElement("tr");
+    row.append(makeCell(item.title), makeCell(item.username), makeCell(String(item.revision)));
+    if (currentItem && currentItem.id === item.id) row.classList.add("selected");
+    row.addEventListener("click", () => selectItem(item.id));
+    list.append(row);
+  }
+}
+
+async function selectItem(id) {
+  scrubDetail();
+  try {
+    const response = await invoke("get_item", { id, reveal: false });
+    currentItem = response.item;
+    byId("item-id").value = currentItem.id;
+    byId("item-title").value = currentItem.title;
+    byId("item-username").value = currentItem.username;
+    byId("item-url").value = currentItem.url || "";
+    byId("item-notes").value = currentItem.notes || "";
+    byId("item-folder").value = currentItem.folder_id || "";
+    byId("item-form").hidden = false;
+    byId("empty-detail").hidden = true;
+    renderItems();
+  } catch (error) { notify(String(error), true); }
+}
+
+async function revealSelected() {
+  if (!currentItem) return;
+  const response = await invoke("get_item", { id: currentItem.id, reveal: true });
+  currentItem = response.item;
+  byId("item-password").value = currentItem.password || "";
+}
+
+async function refreshFiles() {
+  const response = await invoke("list_files", { folderId: null, attachedTo: null });
+  const list = byId("file-list");
+  clearChildren(list);
+  for (const file of response.files) {
+    const row = document.createElement("tr");
+    row.append(makeCell(file.filename), makeCell(file.mime_type), makeCell(String(file.byte_len)));
+    const actions = document.createElement("td");
+    const buttons = document.createElement("div");
+    buttons.className = "row";
+    buttons.append(
+      makeButton("Save", async () => {
+        const destPath = window.prompt("New destination path");
+        if (!destPath) return;
+        try { await invoke("save_file", { fileId: file.id, destPath }); notify("Verified file saved."); } catch (error) { notify(String(error), true); }
+      }),
+      makeButton("Rename", async () => {
+        const filename = window.prompt("New filename", file.filename);
+        if (!filename) return;
+        try {
+          await invoke("update_file", { fileId: file.id, filename, mimeType: file.mime_type, notes: file.notes, folderId: file.folder_id, parentId: file.parent_id });
+          await refreshFiles();
+        } catch (error) { notify(String(error), true); }
+      }),
+      makeButton("Delete", async () => {
+        if (!window.confirm(`Delete ${file.filename}?`)) return;
+        try { await invoke("delete_file", { fileId: file.id }); await refreshFiles(); } catch (error) { notify(String(error), true); }
+      }, "danger")
+    );
+    actions.append(buttons);
+    row.append(actions);
+    list.append(row);
+  }
+}
+
+async function refreshFolders() {
+  const response = await invoke("list_folders");
+  const list = byId("folder-list");
+  clearChildren(list);
+  for (const folder of response.folders) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const title = document.createElement("strong");
+    title.textContent = folder.name;
+    const detail = document.createElement("small");
+    detail.textContent = `${folder.folder_id} • epoch ${folder.key_epoch} • ${folder.member_count} members${folder.is_owner ? " • owner" : ""}`;
+    card.append(title, detail, makeButton("Use for invite", () => { byId("invite-folder").value = folder.folder_id; byId("folder-sync-id").value = folder.folder_id; }));
+    list.append(card);
+  }
+}
+
+async function refreshSlots() {
+  const response = await invoke("list_slots");
+  const list = byId("slot-list");
+  clearChildren(list);
+  for (const slot of response.slots) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const title = document.createElement("strong");
+    title.textContent = slot.label;
+    const detail = document.createElement("small");
+    detail.textContent = `${slot.slot_id} • keyfile: ${slot.requires_keyfile} • YubiKey: ${slot.has_yubikey}${slot.active ? " • active" : ""}`;
+    card.append(title, detail, makeButton("Revoke slot", async () => {
+      if (!window.confirm(`Revoke ${slot.label}?`)) return;
+      const currentPassword = byId("bio-current-password").value;
+      if (!currentPassword) { notify("Enter the current master password in the enrollment panel first.", true); return; }
+      try {
+        await invoke("revoke_slot", { slotId: slot.slot_id, allowActive: slot.active, biometric: slot.label.startsWith("biometric:"), currentPassword, keyfilePaths: byId("bio-keyfile").value ? [byId("bio-keyfile").value] : [], useYubikey: false, yubikeySerial: null, fido2Pin: null });
+        byId("bio-current-password").value = "";
+        await refreshSlots();
+        notify("Slot revoked.");
+      } catch (error) { notify(String(error), true); }
+    }, "danger"));
+    list.append(card);
+  }
+}
+
+async function refreshAll() {
+  await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshSlots()]);
+}
+
+byId("unlock-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    await invoke("unlock_vault", { masterPassword: byId("unlock-password").value, keyfilePaths: byId("unlock-keyfile").value ? [byId("unlock-keyfile").value] : [], useYubikey: byId("unlock-yubikey").checked, yubikeySerial: optional(byId("unlock-serial").value), fido2Pin: byId("unlock-fido-pin").value || null });
+    await refreshStatus();
+  } catch (error) { notify(String(error), true); }
+});
+
+byId("biometric-unlock").addEventListener("click", async () => {
+  try {
+    await invoke("unlock_biometric", { slotId: null, yubikeySerial: optional(byId("unlock-serial").value), fido2Pin: byId("unlock-fido-pin").value || null });
+    await refreshStatus();
+  } catch (error) { notify(String(error), true); }
+});
+
+byId("init-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (byId("init-password").value !== byId("init-confirm").value) { notify("Master passwords do not match.", true); return; }
+  try {
+    await invoke("init_vault", { masterPassword: byId("init-password").value, label: byId("init-label").value, keyfilePath: optional(byId("init-keyfile").value), generateKeyfile: true });
+    byId("init-confirm").value = "";
+    notify("Vault initialized. Keep the generated keyfile safe.");
+    await refreshStatus();
+  } catch (error) { notify(String(error), true); }
+});
+
+byId("lock-button").addEventListener("click", async (event) => {
+  try { await invoke("lock_vault", { hard: event.altKey }); scrubAllSecrets(); await refreshStatus(); } catch (error) { notify(String(error), true); }
+});
+
+document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
+byId("item-search").addEventListener("input", renderItems);
+byId("new-item").addEventListener("click", () => {
+  scrubDetail();
+  currentItem = null;
+  byId("item-form").hidden = false;
+  byId("empty-detail").hidden = true;
+  byId("item-title").focus();
+});
+byId("reveal-password").addEventListener("click", async () => {
+  try {
+    if (currentItem && currentItem.password === null) await revealSelected();
+    const field = byId("item-password");
+    field.type = field.type === "password" ? "text" : "password";
+  } catch (error) { notify(String(error), true); }
+});
+byId("copy-password").addEventListener("click", async () => {
+  try {
+    if (currentItem && currentItem.password === null) await revealSelected();
+    const password = byId("item-password").value;
+    await navigator.clipboard.writeText(password);
+    const generation = ++copyGeneration;
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(async () => {
+      if (generation === copyGeneration) await navigator.clipboard.writeText("");
+    }, 20000);
+    notify("Password copied; clipboard clears in 20 seconds.");
+  } catch (error) { notify(String(error), true); }
+});
+
+byId("item-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const id = byId("item-id").value;
+    let password = byId("item-password").value;
+    if (id && currentItem && currentItem.password === null && !password) {
+      const existing = await invoke("get_item", { id, reveal: true });
+      password = existing.item.password || "";
+    }
+    const args = { title: byId("item-title").value, username: byId("item-username").value, password, url: optional(byId("item-url").value), notes: optional(byId("item-notes").value), folderId: uuidOrNull(byId("item-folder").value) };
+    if (id) await invoke("update_item", { id, ...args }); else await invoke("add_item", args);
+    scrubDetail();
+    await refreshItems();
+    notify("Credential saved with a fresh encryption subkey.");
+  } catch (error) { notify(String(error), true); }
+});
+byId("delete-item").addEventListener("click", async () => {
+  if (!currentItem || !window.confirm("Delete this credential and its attachments?")) return;
+  try { await invoke("delete_item", { id: currentItem.id }); scrubDetail(); await refreshItems(); } catch (error) { notify(String(error), true); }
+});
+
+byId("file-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    await invoke("add_file", { inputPath: byId("file-input").value, filename: byId("file-name").value, mimeType: byId("file-mime").value, notes: optional(byId("file-notes").value), folderId: uuidOrNull(byId("file-folder").value), parentId: uuidOrNull(byId("file-parent").value) });
+    event.target.reset();
+    byId("file-mime").value = "application/octet-stream";
+    await refreshFiles();
+  } catch (error) { notify(String(error), true); }
+});
+
+byId("folder-create-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try { await invoke("create_folder", { name: byId("folder-name").value }); byId("folder-name").value = ""; await refreshFolders(); } catch (error) { notify(String(error), true); }
+});
+byId("invite-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const recipient = JSON.parse(byId("invite-recipient").value);
+    await invoke("invite_folder_member", { folderId: byId("invite-folder").value, memberLabel: byId("invite-label").value, recipient, outPath: byId("invite-output").value });
+    notify("Encrypted invite written.");
+  } catch (error) { notify(String(error), true); }
+});
+byId("accept-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try { await invoke("accept_folder_invite", { inputPath: byId("accept-input").value }); await refreshFolders(); } catch (error) { notify(String(error), true); }
+});
+byId("folder-sync-out-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try { await invoke("sync_out_folder", { folderId: byId("folder-sync-id").value, outPath: byId("folder-sync-output").value }); notify("Folder sync exported."); } catch (error) { notify(String(error), true); }
+});
+byId("folder-sync-in-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try { await invoke("sync_in_folder", { inputPath: byId("folder-sync-input").value }); await refreshAll(); } catch (error) { notify(String(error), true); }
+});
+byId("sync-export-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try { await invoke("sync_export", { outPath: byId("sync-output").value }); notify("Personal sync exported."); } catch (error) { notify(String(error), true); }
+});
+byId("sync-merge-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try { await invoke("sync_merge", { inputPath: byId("sync-input").value }); await refreshAll(); } catch (error) { notify(String(error), true); }
+});
+byId("biometric-enroll-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    await invoke("enroll_biometric", { deviceLabel: byId("bio-label").value, currentPassword: byId("bio-current-password").value, keyfilePaths: byId("bio-keyfile").value ? [byId("bio-keyfile").value] : [], useYubikey: byId("bio-yubikey").checked, yubikeySerial: null, fido2Pin: null, yubikeySlot: byId("bio-yubikey").checked ? 1 : null, yubikeyFido2: false });
+    byId("bio-current-password").value = "";
+    await refreshSlots();
+    notify("Biometric device slot enrolled.");
+  } catch (error) { notify(String(error), true); }
+});
+
+refreshStatus();
+setInterval(refreshStatus, 5000);

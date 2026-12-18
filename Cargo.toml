@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/vault-core", "crates/vault-cli"]
+members = ["crates/vault-core", "crates/vault-daemon", "crates/vault-cli"]
+exclude = ["apps/coyote-desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

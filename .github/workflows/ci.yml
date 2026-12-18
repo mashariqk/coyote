@@ -81,7 +81,7 @@ jobs:
             lower="${file,,}"
             case "$lower" in
               *.example) continue ;;
-              *.vault*|*.kdbx*|*.key|*.pem|*.p12|*.pfx|vendor/*|*/vendor/*|.env|.env.*|*/.env|*/.env.*|.cargo/config|.cargo/config.toml)
+              *.vault*|*.kdbx*|*.key|*.pem|*.p12|*.pfx|*.bio|coyoted.sock|*/coyoted.sock|coyoted.auth|*/coyoted.auth|vendor/*|*/vendor/*|.env|.env.*|*/.env|*/.env.*|.cargo/config|.cargo/config.toml)
                 printf 'Forbidden tracked file: %s\n' "$file" >&2
                 exit 1
                 ;;
@@ -171,3 +171,37 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo test --workspace --all-features --locked --release
+
+  desktop-ui:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          git -c protocol.version=2 fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*:refs/remotes/origin/pull/*'
+          git checkout --force "$CHECKOUT_SHA"
+          git config --local --unset-all http.https://github.com/.extraheader || true
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install Linux desktop development packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libudev-dev
+      - run: cargo fmt --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all -- --check
+      - run: cargo clippy --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release

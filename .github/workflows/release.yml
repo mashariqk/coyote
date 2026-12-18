@@ -211,17 +211,22 @@ jobs:
           set -euo pipefail
           cargo test --workspace --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
           cargo build -p vault-cli --bin coyote --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
+          cargo build -p vault-daemon --bin coyoted --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
           if [[ "${{ matrix.target }}" == *-musl ]]; then
-            if readelf -d "target/${{ matrix.target }}/release/coyote" | grep -q '(NEEDED)'; then
-              printf 'Error: expected static musl binary without NEEDED shared libraries for %s\n' "${{ matrix.target }}" >&2
-              readelf -d "target/${{ matrix.target }}/release/coyote" >&2
-              exit 1
-            fi
+            for binary in coyote coyoted; do
+              if readelf -d "target/${{ matrix.target }}/release/${binary}" | grep -q '(NEEDED)'; then
+                printf 'Error: expected static musl binary without NEEDED shared libraries for %s\n' "${binary}" >&2
+                readelf -d "target/${{ matrix.target }}/release/${binary}" >&2
+                exit 1
+              fi
+            done
           fi
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             "target/${{ matrix.target }}/release/coyote.exe" notice >/dev/null
+            "target/${{ matrix.target }}/release/coyoted.exe" --version >/dev/null
           else
             "target/${{ matrix.target }}/release/coyote" notice >/dev/null
+            "target/${{ matrix.target }}/release/coyoted" --version >/dev/null
           fi
 
       - name: Package binary with Apache-2.0 LICENSE and NOTICE
@@ -248,9 +253,11 @@ jobs:
 
           if [[ "$EXT" == "zip" ]]; then
             cp "target/${TARGET}/release/coyote.exe" "dist/${stem}/coyote.exe"
+            cp "target/${TARGET}/release/coyoted.exe" "dist/${stem}/coyoted.exe"
           else
             cp "target/${TARGET}/release/coyote" "dist/${stem}/coyote"
-            chmod 0755 "dist/${stem}/coyote"
+            cp "target/${TARGET}/release/coyoted" "dist/${stem}/coyoted"
+            chmod 0755 "dist/${stem}/coyote" "dist/${stem}/coyoted"
           fi
           cp LICENSE NOTICE README.md "dist/${stem}/"
 

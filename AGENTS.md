@@ -50,12 +50,16 @@ coyote/
 ├── .github/workflows/ci.yml    # Verified-commit and cross-platform CI gates
 ├── .github/workflows/release.yml # Signed multi-edition release pipeline
 ├── SECURITY.md                 # Private disclosure and build-edition boundaries
-└── crates/
-    ├── vault-core/             # Pure-Rust zero-knowledge, PQC & SQLite engine
-    └── vault-cli/              # Headless `coyote` CLI, TTY I/O & hardware transports
+├── crates/
+│   ├── vault-core/             # Pure-Rust zero-knowledge, PQC & SQLite engine
+│   ├── vault-daemon/           # `coyoted`, OS biometrics, sessions & authenticated IPC
+│   └── vault-cli/              # Headless `coyote` CLI, TTY I/O & hardware transports
+└── apps/coyote-desktop/        # Isolated Tauri v2 thin client (separate Cargo workspace)
 ```
 
 - **`crates/vault-core` MUST stay headless and transport-agnostic:** Do not add terminal/TTY readers, CLI parsers, network clients, subprocess calls, OS USB/HID/PC-SC hardware crates, or KDBX migration dependencies to `vault-core`. Hardware tokens (e.g., YubiKey) must integrate through traits in `vault-core` and concrete providers in `vault-cli` (or future daemon crates). KeePassXC import stays feature-gated in `vault-cli`.
+- **Daemon Boundary:** `vault-daemon` owns OS keychain/biometric commands, hardware providers, session timeouts, path-based file/sync I/O, and local AEAD IPC. Never move IPC, subprocesses, OS keyrings, or home-directory resolution into `vault-core`. Secrets may cross IPC only inside authenticated frames; never use argv or environment variables for passwords, PINs, or keys.
+- **Desktop Isolation:** `apps/coyote-desktop/src-tauri` has its own `[workspace]` and committed lockfile. Keep Tauri/GTK dependencies out of the root lockfile. The desktop depends on `vault-daemon` only and must never hold `Vault`, raw DEKs, or a direct database connection.
 - **Release Profile Integrity:** Never weaken `[profile.release]` (`lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
 
 ---
@@ -65,7 +69,7 @@ coyote/
 Any change touching cryptography, memory handling, serialization, or SQLite storage must preserve all seven invariants:
 
 1. **100% Safe, Panic-Free Core (`vault-core`):**
-   - `#![forbid(unsafe_code)]` at the top of `crates/vault-core/src/lib.rs` is permanent. The only permitted `unsafe` block in the workspace is `libc::setrlimit(libc::RLIMIT_CORE, ...)` in `crates/vault-cli` on Unix targets.
+   - `#![forbid(unsafe_code)]` at the top of `crates/vault-core/src/lib.rs` is permanent. The only permitted `unsafe` blocks are Unix `libc::setrlimit(libc::RLIMIT_CORE, ...)` startup calls in `crates/vault-cli/src/main.rs` and `crates/vault-daemon/src/main.rs`. The daemon library and desktop crate forbid them completely.
    - Never use `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or unchecked slice indexing (`buf[i]`) in `crates/vault-core` library code. Return typed `Result<T, VaultError>` values.
    - `lib.rs` enforces non-overridable `forbid(...)` rules for unsafe code, unwrap/expect, panics, unfinished code, indexing/slicing, debug macros, and stdout/stderr pollution. Do not add `#[allow(...)]` bypasses.
 
@@ -93,6 +97,7 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
    - `vault_header` contains only encrypted identity and manifest envelopes. Derive the hybrid public key from the authenticated seed after unlock; never store public keys in SQLite. `vault_key_slots` uses binary KDF/YubiKey configuration, while labels and timestamps live only inside the 512-byte-padded encrypted `SlotsManifest`. `vault_items` stores revisions only inside encrypted records.
    - Phase 2 personal sync uses field-level HLC/CRDT records and encrypted tombstones without modifying unlock slots. Shared folders use page-locked FEKs, epoch rotation, hybrid PQC grants, grant-hash-bound AEAD, and strict folder-scope collision checks. All bundle plaintexts use minimal 4096-byte padding and bounded Base64 JSON envelopes.
    - Phase 2.5 adds `RecordKind::File` and a fourth table, `vault_blocks`, initialized with 16 authenticated 64 KiB chaff blocks. Files use random tail padding, per-file page-locked keys, whole-file SHA-384, 16-block pool quantization, and an identity-bound encrypted `BlocksManifest`. Sync transports bytes separately from records and never exports local file keys or block IDs. Login attachments are limited to eight 4 MiB files; KDBX imports preserve attachments up to that limit and report oversized skips.
+   - Phase 3 keeps these four tables unchanged. `coyoted` uses page-locked IPC and soft-lock seal keys, fresh single-use AEAD subkeys, per-connection IDs, and monotonic frame sequences. Soft-lock credentials exist only in an authenticated sealed capsule; persistent biometric slots split a random OS-held secret from a separate `0600` device keyfile. Three failed soft resumes or hard lifetime expiry force cold lock.
 
 6. **SQLite & Filesystem Hardening:**
    - Pre-create new vault and generated keyfiles atomically (`create_new(true)`) with `0600` permissions on Unix, and clean up partial files if initialization fails.
@@ -113,9 +118,9 @@ Any change touching cryptography, memory handling, serialization, or SQLite stor
    // Copyright 2026 Mashariq Khan and Coyote Contributors
    // SPDX-License-Identifier: Apache-2.0
    ```
-2. **Mirrored `LICENSE` and `NOTICE` Files:** Because `cargo package` bundles each crate directory independently, these three file pairs MUST remain byte-for-byte identical at all times:
-   - `LICENSE`, `crates/vault-core/LICENSE`, and `crates/vault-cli/LICENSE`
-   - `NOTICE`, `crates/vault-core/NOTICE`, and `crates/vault-cli/NOTICE`
+2. **Mirrored `LICENSE` and `NOTICE` Files:** Because `cargo package` bundles each crate directory independently, these three file groups MUST remain byte-for-byte identical at all times:
+   - `LICENSE`, `crates/vault-core/LICENSE`, `crates/vault-daemon/LICENSE`, and `crates/vault-cli/LICENSE`
+   - `NOTICE`, `crates/vault-core/NOTICE`, `crates/vault-daemon/NOTICE`, and `crates/vault-cli/NOTICE`
 3. **Clean Plain-Text `NOTICE`:** Keep `NOTICE` strictly informational plain text (no `[url](url)` Markdown links and no legal directives modifying Apache-2.0).
 4. **Dependency License Policy:** Any new dependency added to `Cargo.toml` must be actively maintained, audited/well-vetted for its role, and use a license allowed by `deny.toml` (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, or `CC0-1.0`). Never add `GPL`, `AGPL`, `LGPL`, `MPL`, or noncommercial/source-available crates.
 
@@ -131,22 +136,26 @@ Every security-relevant feature or bugfix must ship with regression tests in `cr
 
 ## 6. Required Verification Pipeline (Run Before Every Commit)
 
-Run all four checks locally and require zero warnings or failures before creating a signed commit:
+Run every applicable check locally and require zero warnings or failures before creating a signed commit:
 
 ```bash
-# 1. Formatting check
 cargo fmt --all -- --check
-
-# 2. Strict lints across library, binary, and test targets
-cargo clippy --workspace --all-targets -- -D warnings
-
-# 3. Full adversarial & unit test suite in release mode
-cargo test --workspace --release
-
-# 4. Crate packaging & mirrored LICENSE/NOTICE verification
 cargo package --workspace --list --allow-dirty
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+cargo clippy -p vault-cli --all-targets --no-default-features -- -D warnings
+cargo test -p vault-cli --no-default-features --release
+cargo deny check
+cargo audit
 
-# 5. Create a cryptographically signed commit & verify its signature
+# Isolated desktop workspace; install platform WebKit/GTK development headers first.
+cargo fmt --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all -- --check
+cargo clippy --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
+
+# Create a cryptographically signed commit and verify its signature.
 git commit -S -m "<type>: <concise summary>"
 git verify-commit HEAD
 ```
+
+Daemon integration tests must exercise wrong IPC capabilities, tampering, replay, soft/hard expiry, biometric failure thresholds, persistent slot restart, combined hardware factors, and revocation. Frontend guardrails must reject HTML-string injection APIs and remote script loads.

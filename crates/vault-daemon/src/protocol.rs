@@ -1,0 +1,429 @@
+// Copyright 2026 Mashariq Khan and Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+pub use vault_core::pqc::RecipientKeyBundle;
+use vault_core::storage::FORMAT_VERSION;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    ColdLocked,
+    SoftLocked,
+    Unlocked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonStatus {
+    pub state: SessionState,
+    pub biometric_backend: String,
+    pub biometric_available: bool,
+    pub unlocked_slot_id: Option<Uuid>,
+    pub item_count: Option<usize>,
+    pub public_key_fingerprint: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SensitiveString(pub String);
+
+impl SensitiveString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SensitiveString {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SensitiveString([REDACTED])")
+    }
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct FactorCredentials {
+    pub master_password: SensitiveString,
+    #[zeroize(skip)]
+    pub keyfile_paths: Vec<PathBuf>,
+    pub use_yubikey: bool,
+    #[zeroize(skip)]
+    pub yubikey_serial: Option<u32>,
+    pub fido2_pin: Option<SensitiveString>,
+}
+
+impl std::fmt::Debug for FactorCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FactorCredentials")
+            .field("master_password", &"[REDACTED]")
+            .field("keyfile_paths", &self.keyfile_paths)
+            .field("use_yubikey", &self.use_yubikey)
+            .field("yubikey_serial", &self.yubikey_serial)
+            .field("fido2_pin", &self.fido2_pin.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemSummaryView {
+    pub id: Uuid,
+    pub revision: u64,
+    pub title: String,
+    pub username: String,
+    pub url: Option<String>,
+    pub updated_at_unix: i64,
+    pub folder_id: Option<Uuid>,
+    pub attachment_count: usize,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ItemView {
+    #[zeroize(skip)]
+    pub id: Uuid,
+    pub revision: u64,
+    pub title: String,
+    pub username: String,
+    pub password: Option<SensitiveString>,
+    pub url: Option<String>,
+    pub notes: Option<String>,
+    pub updated_at_unix: i64,
+    #[zeroize(skip)]
+    pub folder_id: Option<Uuid>,
+}
+
+impl std::fmt::Debug for ItemView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ItemView")
+            .field("id", &self.id)
+            .field("revision", &self.revision)
+            .field("title", &self.title)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("url", &self.url)
+            .field("notes", &self.notes.as_ref().map(|_| "[REDACTED]"))
+            .field("updated_at_unix", &self.updated_at_unix)
+            .field("folder_id", &self.folder_id)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSummaryView {
+    pub id: Uuid,
+    pub revision: u64,
+    pub filename: String,
+    pub mime_type: String,
+    pub byte_len: u32,
+    pub notes: Option<String>,
+    pub updated_at_unix: i64,
+    pub folder_id: Option<Uuid>,
+    pub parent_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeySlotView {
+    pub slot_id: Uuid,
+    pub label: String,
+    pub requires_keyfile: bool,
+    pub has_yubikey: bool,
+    pub created_at_unix: i64,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedFolderView {
+    pub folder_id: Uuid,
+    pub name: String,
+    pub key_epoch: u64,
+    pub member_count: usize,
+    pub is_owner: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncReportView {
+    pub inserted: usize,
+    pub merged: usize,
+    pub unchanged: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonErrorKind {
+    Authentication,
+    InvalidInput,
+    Unavailable,
+    Internal,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DaemonRequest {
+    Status,
+    UnlockWithFactors {
+        vault_path: PathBuf,
+        credentials: FactorCredentials,
+        target_slot_id: Option<Uuid>,
+    },
+    UnlockWithBiometric {
+        vault_path: PathBuf,
+        slot_id: Option<Uuid>,
+        yubikey_serial: Option<u32>,
+        fido2_pin: Option<SensitiveString>,
+    },
+    Lock {
+        hard: bool,
+    },
+    Shutdown,
+    InitVault {
+        vault_path: PathBuf,
+        master_password: SensitiveString,
+        label: String,
+        keyfile_path: Option<PathBuf>,
+        generate_keyfile: bool,
+    },
+    ListItems {
+        folder_id: Option<Uuid>,
+    },
+    GetItem {
+        id: Uuid,
+        reveal: bool,
+    },
+    AddItem {
+        title: String,
+        username: String,
+        password: SensitiveString,
+        url: Option<String>,
+        notes: Option<String>,
+        folder_id: Option<Uuid>,
+    },
+    UpdateItem {
+        id: Uuid,
+        title: String,
+        username: String,
+        password: SensitiveString,
+        url: Option<String>,
+        notes: Option<String>,
+        folder_id: Option<Uuid>,
+    },
+    DeleteItem {
+        id: Uuid,
+    },
+    ListFiles {
+        folder_id: Option<Uuid>,
+        attached_to: Option<Uuid>,
+    },
+    AddFileFromPath {
+        input_path: PathBuf,
+        filename: String,
+        mime_type: String,
+        notes: Option<String>,
+        folder_id: Option<Uuid>,
+        parent_id: Option<Uuid>,
+    },
+    SaveFileToPath {
+        file_id: Uuid,
+        dest_path: PathBuf,
+    },
+    GetFileBytes {
+        file_id: Uuid,
+    },
+    UpdateFileMetadata {
+        file_id: Uuid,
+        filename: String,
+        mime_type: String,
+        notes: Option<String>,
+        folder_id: Option<Uuid>,
+        parent_id: Option<Uuid>,
+    },
+    ReplaceFileFromPath {
+        file_id: Uuid,
+        input_path: PathBuf,
+        filename: Option<String>,
+        mime_type: Option<String>,
+    },
+    DeleteFile {
+        file_id: Uuid,
+    },
+    ListSlots,
+    RevokeSlot {
+        slot_id: Uuid,
+        allow_active: bool,
+        current: FactorCredentials,
+    },
+    EnrollBiometricSlot {
+        device_label: String,
+        current: FactorCredentials,
+        yubikey_slot: Option<u8>,
+        yubikey_fido2: bool,
+    },
+    RevokeBiometricSlot {
+        slot_id: Uuid,
+        allow_active: bool,
+        current: FactorCredentials,
+    },
+    ExportPubkey,
+    ListSharedFolders,
+    CreateSharedFolder {
+        name: String,
+    },
+    InviteFolderMemberToPath {
+        folder_id: Uuid,
+        member_label: String,
+        recipient: RecipientKeyBundle,
+        out_path: PathBuf,
+    },
+    AcceptFolderInviteFromPath {
+        input_path: PathBuf,
+    },
+    RevokeFolderMemberToPath {
+        folder_id: Uuid,
+        member_fingerprint: String,
+        out_path: PathBuf,
+    },
+    SyncOutFolderToPath {
+        folder_id: Uuid,
+        out_path: PathBuf,
+    },
+    SyncInFolderFromPath {
+        input_path: PathBuf,
+    },
+    SyncExportToPath {
+        out_path: PathBuf,
+    },
+    SyncMergeFromPath {
+        input_path: PathBuf,
+    },
+    CompactTombstones {
+        max_age_ms: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DaemonResponse {
+    Status {
+        status: DaemonStatus,
+    },
+    Unlocked {
+        slot_id: Uuid,
+        item_count: usize,
+        state: SessionState,
+    },
+    Locked {
+        state: SessionState,
+    },
+    Initialized {
+        slot_id: Uuid,
+        keyfile_path: Option<PathBuf>,
+        public_key: RecipientKeyBundle,
+    },
+    Items {
+        items: Vec<ItemSummaryView>,
+    },
+    Item {
+        item: ItemView,
+    },
+    ItemAdded {
+        id: Uuid,
+    },
+    ItemUpdated {
+        revision: u64,
+    },
+    Files {
+        files: Vec<FileSummaryView>,
+    },
+    FileAdded {
+        id: Uuid,
+    },
+    FileBytes {
+        summary: FileSummaryView,
+        data_base64: SensitiveString,
+    },
+    FileUpdated {
+        revision: u64,
+    },
+    Slots {
+        slots: Vec<KeySlotView>,
+    },
+    BiometricEnrolled {
+        slot_id: Uuid,
+    },
+    PublicKey {
+        public_key: RecipientKeyBundle,
+    },
+    Folders {
+        folders: Vec<SharedFolderView>,
+    },
+    FolderCreated {
+        folder_id: Uuid,
+    },
+    FolderAccepted {
+        folder_id: Uuid,
+    },
+    SyncReport {
+        report: SyncReportView,
+    },
+    Compacted {
+        count: usize,
+    },
+    PathWritten {
+        path: PathBuf,
+    },
+    Ack,
+    Shutdown,
+    Error {
+        kind: DaemonErrorKind,
+        message: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct AuthBootstrapFile {
+    #[zeroize(skip)]
+    pub version: u32,
+    #[zeroize(skip)]
+    pub pid: u32,
+    pub endpoint: String,
+    pub ipc_key_base64: String,
+}
+
+impl AuthBootstrapFile {
+    pub fn validate(&self, runtime_dir: &std::path::Path) -> Result<(), vault_core::VaultError> {
+        if self.version != FORMAT_VERSION {
+            return Err(vault_core::VaultError::AuthenticationFailed);
+        }
+        #[cfg(unix)]
+        if self.endpoint != crate::ipc::endpoint_string(runtime_dir) {
+            return Err(vault_core::VaultError::AuthenticationFailed);
+        }
+        #[cfg(windows)]
+        {
+            let _ = runtime_dir;
+            let address: std::net::SocketAddr = self
+                .endpoint
+                .parse()
+                .map_err(|_| vault_core::VaultError::AuthenticationFailed)?;
+            if !address.ip().is_loopback() {
+                return Err(vault_core::VaultError::AuthenticationFailed);
+            }
+        }
+        Ok(())
+    }
+}

@@ -10,3 +10,8 @@
 *.pem
 *.p12
 *.pfx
+*.bio
+coyoted.sock
+coyoted.auth
+/apps/coyote-desktop/src-tauri/target/
+/apps/coyote-desktop/src-tauri/gen/

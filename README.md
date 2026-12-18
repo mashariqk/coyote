@@ -43,6 +43,8 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 | **Conflict-Free Sync** | Hybrid Logical Clocks + field-level CRDTs + encrypted tombstones | Converges concurrent edits without changing either device's unlock slots. |
 | **Anonymous PQC Folders** | Per-folder FEKs, epoch rotation, and hybrid X25519 + ML-KEM-1024 grants | Shares folders without exposing folder names, member fingerprints, or recipient identity on outer envelopes. |
 | **Encrypted Files & Attachments** | 64 KiB fixed chunks, per-file locked keys, whole-file SHA-384, and 16-row block buckets | Stores standalone documents and login attachments without exposing byte lengths, local block IDs, or file keys; deleted content becomes fresh chaff. |
+| **Authenticated Daemon IPC** | Per-connection IDs, monotonic sequences, fresh HKDF-SHA384 + AES-256-GCM subkeys, and a `0600` capability file | Protects local requests and responses against wrong tokens, bit flips, cross-connection substitution, and replay. |
+| **OS Biometric Unlock** | Touch ID + Keychain, Windows Hello + CurrentUser DPAPI, or Linux Secret Service with fingerprint/Polkit presence | Keeps human master passwords out of OS biometric storage and supports both ephemeral soft resume and persistent split-secret slots. |
 
 ### Memory & Process Hardening
 
@@ -65,12 +67,14 @@ coyote/
 ├── SECURITY.md                 # Private disclosure and build-edition boundaries
 ├── LICENSE                   # Apache License 2.0 full text
 ├── NOTICE                    # Mandatory Section 4(d) attribution notice
-└── crates/
-    ├── vault-core/           # Headless zero-knowledge & PQC engine
-    └── vault-cli/            # Headless `coyote` command-line interface
+├── crates/
+│   ├── vault-core/           # Headless zero-knowledge & PQC engine
+│   ├── vault-daemon/         # `coyoted`, OS biometrics, session engine & AEAD IPC
+│   └── vault-cli/            # Headless `coyote` command-line interface
+└── apps/coyote-desktop/      # Lean Tauri v2 desktop UI in an isolated Cargo workspace
 ```
 
-Isolating all cryptography and storage inside `vault-core` lets upcoming desktop daemons, Tauri apps, browser bridges, and mobile clients link directly to a single audited library.
+Isolating all cryptography and storage inside `vault-core` keeps one audited engine beneath every client. `coyoted` owns hardware, OS keychain operations, session timeouts, and path-based file/sync I/O; the desktop process communicates with it only through authenticated local IPC and never opens the vault database itself.
 
 ---
 
@@ -94,7 +98,7 @@ gh attestation verify coyote-v0.1.0-x86_64-unknown-linux-musl.tar.gz -R mashariq
 ### Platform-Specific Hardware & OS Notes
 
 - **Linux:** Standard archives use static `*-linux-musl` binaries. Full Hardware uses `*-linux-gnu-fido2` and dynamically links `libudev`. Non-root FIDO2 access through `/dev/hidraw*` may require the distribution's `libfido2-udev` or `yubikey-manager` udev rules.
-- **Windows:** Windows 10/11 normally blocks unprivileged direct `0xF1D0` FIDO2 USB HID access, so `--yubikey-fido2` requires an elevated Administrator shell. Keyfiles and `--yubikey-slot 1|2` (`ykman` over PC/SC) run unprivileged. Native `webauthn.dll` PRF support is planned for Phase 3.
+- **Windows:** Windows 10/11 normally blocks unprivileged direct `0xF1D0` FIDO2 USB HID access, so `--yubikey-fido2` requires an elevated Administrator shell. Keyfiles and `--yubikey-slot 1|2` (`ykman` over PC/SC) run unprivileged. Windows Hello uses KeyCredentialManager challenge-response and CurrentUser DPAPI rather than WebAuthn PRF.
 - **macOS:** Pre-1.0 CLI binaries are unsigned. Verify build provenance with `gh attestation verify` before clearing Gatekeeper quarantine, then use `xattr -d com.apple.quarantine ./coyote` only if required.
 
 ## Quickstart (CLI)
@@ -197,6 +201,51 @@ cargo build --release --features fido2-hid
 
 YubiKey OTP challenge-response uses `ykman` from `yubikey-manager` across Linux, macOS, and Windows. FIDO2 `hmac-secret` uses native HID when built with `--features fido2-hid`. Pass global `--yubikey` (or `--yubikey-serial <SERIAL>`) whenever unlocking via an existing hardware-backed slot, and omit `--yubikey` when unlocking via a keyfile-only slot (including when running `slot add` to enroll your first YubiKey). Up to 16 independent slots can protect the same DEK, allowing backup YubiKeys and offline emergency keyfiles without changing the vault's hybrid public key.
 
+## Background Daemon & Biometric Unlock
+
+Build both binaries with `cargo build --release`. Each release archive contains `coyote` and `coyoted`.
+
+```bash
+# Start, inspect, unlock, query, soft-lock, hard-lock, and stop the daemon
+./target/release/coyote daemon start
+./target/release/coyote daemon status
+./target/release/coyote daemon unlock
+./target/release/coyote daemon list
+./target/release/coyote daemon get <ITEM_UUID> --reveal
+./target/release/coyote daemon lock
+./target/release/coyote daemon lock --hard
+./target/release/coyote daemon stop
+
+# Inspect or enroll this OS device after unlocking with ordinary factors
+./target/release/coyote biometric status
+./target/release/coyote biometric enroll --label "MacBook"
+./target/release/coyote biometric unlock
+./target/release/coyote biometric revoke <SLOT_UUID>
+```
+
+Use `--runtime-dir <PATH>` and `--state-dir <PATH>` to override the per-user locations. The runtime directory is `0700`; `coyoted.sock` and `coyoted.auth` are `0600` on Unix. Windows uses a random loopback TCP port with the same authenticated framing. Passwords, PINs, and IPC keys are never accepted through arguments or secret-bearing environment variables.
+
+**Mode A — zero-disk soft-lock resume:** After an ordinary unlock, the daemon can retain credentials only in a sealed in-memory capsule guarded by a fresh page-locked key. Idle expiry drops the open `Vault`; OS presence verification restores it and rotates the seal key. Three failed resumes destroy the capsule. The eight-hour default hard lifetime always forces cold lock, even during active queries. `--no-soft-biometric` disables this capsule and makes idle expiry cold.
+
+**Mode B — persistent split-secret biometric slot:** Enrollment creates a real independent unlock slot. The OS keychain stores one random 256-bit secret, while a separate `0600` `.bio` keyfile under the Coyote state directory supplies a different factor. Neither alone unlocks the vault, and the human master password is not stored in the biometric provider. Optional YubiKey OTP/FIDO2 factors remain mandatory. Revocation removes the SQLite slot, OS secret, and device factor.
+
+Native backends are Touch ID + macOS Keychain, Windows Hello KeyCredentialManager + CurrentUser DPAPI, and Linux Secret Service (`secret-tool`) with `fprintd-verify` or Polkit presence. Backend availability is detected at runtime; headless CI uses deterministic simulated providers.
+
+## Desktop App (Tauri v2, zero npm)
+
+The desktop app uses an isolated Cargo workspace so WebKit/GTK libraries never enter the daemon/CLI supply chain or static musl builds. Install the platform's Tauri prerequisites; on Debian/Ubuntu this includes `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libudev-dev`.
+
+```bash
+# Development: place coyoted next to the desktop executable or set COYOTED_BIN to its path.
+cargo run --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked
+
+# Release UI and its verification gates
+cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
+cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
+```
+
+The UI auto-starts `coyoted`, polls lock state every five seconds, scrubs revealed fields on lock or navigation, and clears copied passwords after 20 seconds. File and sync paths are processed by the daemon rather than streaming file contents through WebView JavaScript. The frontend uses local ES modules and `textContent` only, with no CDN, remote script, or HTML-string injection API.
+
 ---
 
 ## Roadmap
@@ -204,7 +253,7 @@ YubiKey OTP challenge-response uses `ykman` from `yubikey-manager` across Linux,
 - [x] **Phase 1: Core Engine & Headless CLI (FORMAT_VERSION 1)** — Dual-secret `Argon2id`, single-use `HKDF-SHA384` + `AES-256-GCM` subkeys, hybrid `X25519` + `ML-KEM-1024` vault identity, arbitrary/multi-keyfile and YubiKey factors, 16 authenticated unlock slots with recovery management, quantized encrypted chaff with symmetric write churn, KeePassXC KDBX migration, 512-byte padded zero-metadata SQLite storage, and adversarial tamper suite.
 - [x] **Phase 2: Conflict-Free Sync & Post-Quantum Sharing** — Encrypted item-level CRDTs / Hybrid Logical Clocks so offline edits across devices merge cleanly without corrupting vaults, plus shared folders wrapped under the v1 hybrid KEM identity while preserving independently enrolled backup slots.
 - [x] **Phase 2.5: Encrypted Files & Attachment Migration** — Fixed 64 KiB encrypted blocks, quantized chaff pools, standalone documents, login attachments, CRDT/PQC file sync, and automatic KDBX binary attachment import.
-- [ ] **Phase 3: System Daemon, Biometrics & Native UI** — Background daemon with FIDO2 hardware key support, OS biometric unlock (Touch ID, Windows Hello, Linux Secret Service), and a lean Tauri desktop app.
+- [x] **Phase 3: System Daemon, Biometrics & Native UI** — `coyoted` with authenticated local AEAD IPC, three-state auto-lock, FIDO2/OTP provider sharing, Touch ID, Windows Hello, Linux Secret Service, persistent split-secret biometric slots, and a zero-npm Tauri v2 desktop app.
 - [ ] **Phase 4: Clickjacking-Proof Browser Bridge & Passkeys** — Native Messaging extension engineered against invisible DOM autofill attacks, paired with full WebAuthn / Passkey and TOTP support.
 
 ---

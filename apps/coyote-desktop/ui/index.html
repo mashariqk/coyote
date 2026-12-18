@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coyote Vault</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <aside>
+      <div class="brand"><span class="brand-mark">C</span><div><strong>Coyote</strong><small>Zero-knowledge vault</small></div></div>
+      <nav id="navigation" hidden>
+        <button data-view="vault" class="active">Vault</button>
+        <button data-view="files">Files</button>
+        <button data-view="folders">Shared folders</button>
+        <button data-view="security">Security & sync</button>
+      </nav>
+      <div class="sidebar-footer"><span id="state-dot"></span><span id="state-label">Starting daemon</span></div>
+    </aside>
+    <main>
+      <header><div><p class="eyebrow">LOCAL • ENCRYPTED • POST-QUANTUM</p><h1 id="view-title">Unlock your vault</h1></div><button id="lock-button" class="secondary" hidden>Lock now</button></header>
+      <div id="notice" role="status" aria-live="polite"></div>
+
+      <section id="auth-view" class="view">
+        <div class="auth-grid">
+          <article class="panel">
+            <p class="eyebrow">EXISTING VAULT</p><h2>Welcome back</h2>
+            <button id="biometric-unlock" class="biometric" hidden>Unlock with Biometrics</button>
+            <form id="unlock-form">
+              <label>Master password<input data-secret type="password" id="unlock-password" autocomplete="current-password" required></label>
+              <label>Keyfile path <span class="muted">(optional when using a device factor)</span><input id="unlock-keyfile" placeholder="/path/to/coyote.key"></label>
+              <div class="row"><label class="check"><input id="unlock-yubikey" type="checkbox"> Use YubiKey</label><input id="unlock-serial" type="number" min="0" placeholder="Serial (optional)"></div>
+              <label>FIDO2 PIN <span class="muted">(only when required)</span><input data-secret type="password" id="unlock-fido-pin" autocomplete="off"></label>
+              <button type="submit" class="primary">Unlock vault</button>
+            </form>
+          </article>
+          <article class="panel subdued">
+            <p class="eyebrow">NEW VAULT</p><h2>Start from scratch</h2>
+            <form id="init-form">
+              <label>Slot label<input id="init-label" value="primary" maxlength="64" required></label>
+              <label>New master password<input data-secret type="password" id="init-password" autocomplete="new-password" required></label>
+              <label>Confirm master password<input data-secret type="password" id="init-confirm" autocomplete="new-password" required></label>
+              <label>Generated keyfile path <span class="muted">(blank uses Coyote state directory)</span><input id="init-keyfile" placeholder="Default keyfile"></label>
+              <button type="submit" class="secondary">Create encrypted vault</button>
+            </form>
+          </article>
+        </div>
+      </section>
+
+      <section id="vault-view" class="view" hidden>
+        <div class="toolbar"><input id="item-search" type="search" placeholder="Search decrypted titles"><button id="new-item" class="primary">New credential</button></div>
+        <div class="split">
+          <div class="panel table-panel"><table><thead><tr><th>Title</th><th>Username</th><th>Revision</th></tr></thead><tbody id="item-list"></tbody></table></div>
+          <form id="item-form" class="panel detail" hidden>
+            <input type="hidden" id="item-id">
+            <label>Title<input id="item-title" maxlength="4096" required></label>
+            <label>Username<input id="item-username" maxlength="4096" required></label>
+            <label>Password<div class="password-row"><input data-secret type="password" id="item-password" autocomplete="off"><button type="button" id="reveal-password" class="icon">Reveal</button><button type="button" id="copy-password" class="icon">Copy</button></div></label>
+            <label>URL<input id="item-url"></label>
+            <label>Notes<textarea id="item-notes" rows="5"></textarea></label>
+            <label>Folder UUID <span class="muted">(optional)</span><input id="item-folder"></label>
+            <div class="actions"><button type="submit" class="primary">Save credential</button><button type="button" id="delete-item" class="danger">Delete</button></div>
+          </form>
+          <div id="empty-detail" class="panel empty">Select a credential to inspect it. Passwords stay redacted until you explicitly reveal them.</div>
+        </div>
+      </section>
+
+      <section id="files-view" class="view" hidden>
+        <form id="file-form" class="panel inline-form">
+          <h2>Add encrypted file</h2><div class="form-grid"><label>Input path<input id="file-input" required></label><label>Filename<input id="file-name" required></label><label>MIME type<input id="file-mime" value="application/octet-stream"></label><label>Parent login UUID<input id="file-parent"></label><label>Folder UUID<input id="file-folder"></label><label>Notes<input id="file-notes"></label></div><button class="primary" type="submit">Encrypt and store</button>
+        </form>
+        <div class="panel table-panel"><table><thead><tr><th>Filename</th><th>Type</th><th>Bytes</th><th>Actions</th></tr></thead><tbody id="file-list"></tbody></table></div>
+      </section>
+
+      <section id="folders-view" class="view" hidden>
+        <form id="folder-create-form" class="toolbar"><input id="folder-name" maxlength="256" placeholder="New shared folder name" required><button class="primary" type="submit">Create folder</button></form>
+        <div id="folder-list" class="card-list"></div>
+        <div class="auth-grid">
+          <form id="invite-form" class="panel"><h2>Invite member</h2><label>Folder UUID<input id="invite-folder" required></label><label>Member label<input id="invite-label" required></label><label>Recipient public-key JSON<textarea id="invite-recipient" rows="6" required></textarea></label><label>New invite output path<input id="invite-output" required></label><button class="primary" type="submit">Create encrypted invite</button></form>
+          <div class="panel"><h2>Folder transfer</h2><form id="accept-form"><label>Invite input path<input id="accept-input" required></label><button type="submit" class="secondary">Accept invite</button></form><form id="folder-sync-out-form"><label>Folder UUID<input id="folder-sync-id" required></label><label>New bundle output path<input id="folder-sync-output" required></label><button type="submit" class="secondary">Export folder sync</button></form><form id="folder-sync-in-form"><label>Bundle input path<input id="folder-sync-input" required></label><button type="submit" class="secondary">Merge folder sync</button></form></div>
+        </div>
+      </section>
+
+      <section id="security-view" class="view" hidden>
+        <div class="auth-grid">
+          <article class="panel"><h2>Unlock slots</h2><div id="slot-list" class="card-list"></div></article>
+          <form id="biometric-enroll-form" class="panel"><h2>Enroll this device</h2><p class="muted">The OS stores a random device secret; a separate local keyfile supplies the second factor. Your human master password is never enrolled.</p><label>Device label<input id="bio-label" value="this-device" required></label><label>Current master password<input data-secret id="bio-current-password" type="password" required></label><label>Current keyfile path<input id="bio-keyfile"></label><label class="check"><input id="bio-yubikey" type="checkbox"> Require YubiKey OTP slot 1</label><button type="submit" class="primary">Verify and enroll</button></form>
+        </div>
+        <div class="auth-grid">
+          <form id="sync-export-form" class="panel"><h2>Personal sync export</h2><label>New encrypted bundle path<input id="sync-output" required></label><button type="submit" class="secondary">Export sync bundle</button></form>
+          <form id="sync-merge-form" class="panel"><h2>Personal sync merge</h2><label>Encrypted bundle path<input id="sync-input" required></label><button type="submit" class="secondary">Merge sync bundle</button></form>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
