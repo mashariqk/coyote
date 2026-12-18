@@ -1,18 +1,21 @@
 [package]
-name = "vault-daemon"
+name = "coyote-vault-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "../../README.md"
 description = "Coyote background vault daemon, biometric unlock, and authenticated local IPC"
+keywords = ["password-manager", "post-quantum", "daemon", "biometrics", "fido2"]
+categories = ["cryptography", "authentication"]
 
 [features]
 default = []
 fido2-hid = ["dep:ctap-hid-fido2"]
 
 [lib]
-name = "vault_daemon"
+name = "coyote_vault_daemon"
 path = "src/lib.rs"
 
 [[bin]]
@@ -20,7 +23,7 @@ name = "coyoted"
 path = "src/main.rs"
 
 [dependencies]
-vault-core = { path = "../vault-core", version = "0.1.0" }
+coyote-vault-core = { path = "../vault-core", version = "0.1.0" }
 anyhow.workspace = true
 base64.workspace = true
 clap.workspace = true

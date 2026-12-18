@@ -7,11 +7,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use rpassword as _;
-use vault_core::{
+use coyote_vault_core::{
     VaultError,
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig, YubiKeyOtpSlot},
 };
+use rpassword as _;
 use zeroize::Zeroizing;
 
 pub trait HardwareProviderFactory: Send + Sync {

@@ -608,12 +608,57 @@ dependencies = [
 name = "coyote-desktop"
 version = "0.1.0"
 dependencies = [
+ "coyote-vault-daemon",
  "serde_json",
  "tauri",
  "tauri-build",
  "tempfile",
  "uuid",
- "vault-daemon",
+]
+
+[[package]]
+name = "coyote-vault-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "hkdf",
+ "libcrux-ml-kem",
+ "region",
+ "rusqlite",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "uuid",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "coyote-vault-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "coyote-vault-core",
+ "getrandom 0.4.4",
+ "hex",
+ "libc",
+ "rpassword",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4100,51 +4145,6 @@ dependencies = [
  "js-sys",
  "serde_core",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "vault-core"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "argon2",
- "base64 0.23.1",
- "getrandom 0.4.4",
- "hkdf",
- "libcrux-ml-kem",
- "region",
- "rusqlite",
- "secrecy",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "thiserror 2.0.21",
- "uuid",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "vault-daemon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "clap",
- "getrandom 0.4.4",
- "hex",
- "libc",
- "rpassword",
- "secrecy",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "thiserror 2.0.21",
- "uuid",
- "vault-core",
- "zeroize",
 ]
 
 [[package]]

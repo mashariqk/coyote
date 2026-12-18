@@ -3,19 +3,19 @@
 
 use std::{fs, path::Path, sync::Arc, thread, time::Duration};
 
-use tempfile::TempDir;
-use uuid::Uuid;
-use vault_core::{
+use coyote_vault_core::{
     VaultError,
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig},
     memory::LockedKey,
 };
-use vault_daemon::{
+use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
     biometrics::SimulatedBiometricProvider,
     hardware::HardwareProviderFactory,
     protocol::{DaemonErrorKind, FactorCredentials, SensitiveString, SessionState},
 };
+use tempfile::TempDir;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const HUMAN_PASSWORD: &str = "human master password never enrolled";
@@ -326,7 +326,7 @@ fn test_persistent_split_biometric_slot_lifecycle_fido2_combo_and_revocation() {
     assert_eq!(biometric.stored_secret_count(), 1);
     assert!(biometric.stores_only_device_secrets(HUMAN_PASSWORD));
     assert!(
-        vault_daemon::biometrics::biometric_file(
+        coyote_vault_daemon::biometrics::biometric_file(
             directory.path().join("state").as_path(),
             &slot_id
         )
@@ -511,18 +511,18 @@ fn test_default_keyfile_fallback_allows_two_factor_yubikey_only_vault_unlock() {
     let vault_path = directory.path().join("hardware-only.vault");
     let hardware = SimulatedHardware;
     let yubikey = YubiKeyConfig::OtpHmacSha1 {
-        slot: vault_core::hardware::YubiKeyOtpSlot::Slot1,
+        slot: coyote_vault_core::hardware::YubiKeyOtpSlot::Slot1,
         serial: None,
     };
     let password = secrecy::SecretString::from(HUMAN_PASSWORD);
-    let vault = vault_core::storage::Vault::init_with_enrollment(
+    let vault = coyote_vault_core::storage::Vault::init_with_enrollment(
         &vault_path,
-        vault_core::storage::NewSlotEnrollment {
+        coyote_vault_core::storage::NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password,
             keyfile_factor: None,
             yubikey: Some((&yubikey, &hardware)),
-            kdf_params: vault_core::crypto::KdfParams::new_for_testing().unwrap(),
+            kdf_params: coyote_vault_core::crypto::KdfParams::new_for_testing().unwrap(),
         },
     )
     .unwrap();
@@ -684,7 +684,7 @@ fn test_soft_material_is_512b_padded_and_active_slot_revocation_clears_soft_caps
 
 #[test]
 fn test_file_summary_view_and_item_view_redact_notes_in_debug() {
-    let file = vault_daemon::protocol::FileSummaryView {
+    let file = coyote_vault_daemon::protocol::FileSummaryView {
         id: Uuid::nil(),
         revision: 1,
         filename: "file.bin".into(),
@@ -699,7 +699,7 @@ fn test_file_summary_view_and_item_view_redact_notes_in_debug() {
     assert!(!debug.contains("FILE_PRIVATE_NOTES"));
     assert!(debug.contains("[REDACTED]"));
 
-    let item = vault_daemon::protocol::ItemView {
+    let item = coyote_vault_daemon::protocol::ItemView {
         id: Uuid::nil(),
         revision: 1,
         title: "title".into(),
@@ -725,7 +725,7 @@ fn test_active_slot_revocation_scrubs_soft_capsule_even_when_os_cleanup_fails() 
     let primary = initialize(&client, directory.path());
     enroll_without_hardware(&client, &directory.path().join("vault.key"), "second-slot");
     let marker =
-        vault_daemon::biometrics::biometric_file(&directory.path().join("state"), &primary);
+        coyote_vault_daemon::biometrics::biometric_file(&directory.path().join("state"), &primary);
     fs::write(&marker, b"test-only biometric marker").unwrap();
     biometric.set_deletion_allowed(false);
     assert_authentication_failed(client.request(&DaemonRequest::RevokeSlot {

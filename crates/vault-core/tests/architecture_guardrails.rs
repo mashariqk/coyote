@@ -3,9 +3,7 @@
 
 use std::{fs, path::Path, path::PathBuf};
 
-use rusqlite::Connection;
-use tempfile::TempDir;
-use vault_core::{
+use coyote_vault_core::{
     crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, KdfParams},
     envelope::PAD_BLOCK_SIZE,
     files::{BLOCK_BUCKET_QUANTUM, FILE_BLOCK_SIZE, MAX_FILE_BYTES, MIN_BLOCK_CHAFF_RESERVE},
@@ -13,6 +11,8 @@ use vault_core::{
     memory::ISOLATED_PAGE_ALIGN,
     storage::{CHAFF_BUCKET_QUANTUM, FORMAT_VERSION, MIN_CHAFF_RESERVE, NewSlotEnrollment, Vault},
 };
+use rusqlite::Connection;
+use tempfile::TempDir;
 
 const COPYRIGHT: &str = "// Copyright 2026 Mashariq Khan and Coyote Contributors";
 const SPDX: &str = "// SPDX-License-Identifier: Apache-2.0";
@@ -65,7 +65,7 @@ fn assert_spdx(path: &Path) {
 }
 
 #[test]
-fn test_vault_core_forbids_unsafe_panics_indexing_and_io_pollution() {
+fn test_coyote_vault_core_forbids_unsafe_panics_indexing_and_io_pollution() {
     let root = workspace();
     let lib = fs::read_to_string(root.join("crates/vault-core/src/lib.rs")).unwrap();
     assert!(lib.contains("#![forbid(unsafe_code)]"));
@@ -363,9 +363,16 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         })
         .unwrap();
     assert_eq!(workspace_version, "0.1.0");
+    let daemon_manifest = fs::read_to_string(root.join("crates/vault-daemon/Cargo.toml")).unwrap();
+    assert!(daemon_manifest.contains(&format!(
+        "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
+    )));
     let cli_manifest = fs::read_to_string(root.join("crates/vault-cli/Cargo.toml")).unwrap();
     assert!(cli_manifest.contains(&format!(
-        "vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
+        "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
+    )));
+    assert!(cli_manifest.contains(&format!(
+        "coyote-vault-daemon = {{ path = \"../vault-daemon\", version = \"{workspace_version}\" }}"
     )));
     for workflow in ["ci.yml", "release.yml"] {
         let path = root.join(".github/workflows").join(workflow);

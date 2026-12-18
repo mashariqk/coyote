@@ -3,10 +3,10 @@
 
 use std::path::PathBuf;
 
+pub use coyote_vault_core::pqc::RecipientKeyBundle;
+use coyote_vault_core::storage::FORMAT_VERSION;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-pub use vault_core::pqc::RecipientKeyBundle;
-use vault_core::storage::FORMAT_VERSION;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,13 +434,16 @@ pub struct AuthBootstrapFile {
 }
 
 impl AuthBootstrapFile {
-    pub fn validate(&self, runtime_dir: &std::path::Path) -> Result<(), vault_core::VaultError> {
+    pub fn validate(
+        &self,
+        runtime_dir: &std::path::Path,
+    ) -> Result<(), coyote_vault_core::VaultError> {
         if self.version != FORMAT_VERSION {
-            return Err(vault_core::VaultError::AuthenticationFailed);
+            return Err(coyote_vault_core::VaultError::AuthenticationFailed);
         }
         #[cfg(unix)]
         if self.endpoint != crate::ipc::endpoint_string(runtime_dir) {
-            return Err(vault_core::VaultError::AuthenticationFailed);
+            return Err(coyote_vault_core::VaultError::AuthenticationFailed);
         }
         #[cfg(windows)]
         {
@@ -448,9 +451,9 @@ impl AuthBootstrapFile {
             let address: std::net::SocketAddr = self
                 .endpoint
                 .parse()
-                .map_err(|_| vault_core::VaultError::AuthenticationFailed)?;
+                .map_err(|_| coyote_vault_core::VaultError::AuthenticationFailed)?;
             if !address.ip().is_loopback() {
-                return Err(vault_core::VaultError::AuthenticationFailed);
+                return Err(coyote_vault_core::VaultError::AuthenticationFailed);
             }
         }
         Ok(())

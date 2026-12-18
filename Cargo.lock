@@ -469,6 +469,78 @@ dependencies = [
 ]
 
 [[package]]
+name = "coyote-vault-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "coyote-vault-core",
+ "coyote-vault-daemon",
+ "getrandom 0.4.4",
+ "hex",
+ "keepass",
+ "libc",
+ "rpassword",
+ "rusqlite",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "coyote-vault-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "hkdf",
+ "hmac",
+ "libcrux-ml-kem",
+ "region",
+ "rusqlite",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "uuid",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "coyote-vault-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "coyote-vault-core",
+ "ctap-hid-fido2",
+ "getrandom 0.4.4",
+ "hex",
+ "libc",
+ "rpassword",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "cpubits"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1896,78 +1968,6 @@ dependencies = [
  "js-sys",
  "serde_core",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "vault-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "clap",
- "getrandom 0.4.4",
- "hex",
- "keepass",
- "libc",
- "rpassword",
- "rusqlite",
- "secrecy",
- "serde_json",
- "tempfile",
- "uuid",
- "vault-core",
- "vault-daemon",
- "zeroize",
-]
-
-[[package]]
-name = "vault-core"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "argon2",
- "base64 0.23.1",
- "getrandom 0.4.4",
- "hkdf",
- "hmac",
- "libcrux-ml-kem",
- "region",
- "rusqlite",
- "secrecy",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "subtle",
- "tempfile",
- "thiserror",
- "uuid",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "vault-daemon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "clap",
- "ctap-hid-fido2",
- "getrandom 0.4.4",
- "hex",
- "libc",
- "rpassword",
- "secrecy",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "thiserror",
- "uuid",
- "vault-core",
- "zeroize",
 ]
 
 [[package]]

@@ -143,8 +143,8 @@ cargo fmt --all -- --check
 cargo package --workspace --list --allow-dirty
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
-cargo clippy -p vault-cli --all-targets --no-default-features -- -D warnings
-cargo test -p vault-cli --no-default-features --release
+cargo clippy -p coyote-vault-cli --all-targets --no-default-features -- -D warnings
+cargo test -p coyote-vault-cli --no-default-features --release
 cargo deny check
 cargo audit
 

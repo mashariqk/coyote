@@ -86,6 +86,17 @@ Isolating all cryptography and storage inside `vault-core` keeps one audited eng
 | **Full Hardware (`-fido2`)** | `coyote-v0.1.0-<target>-fido2` or `cargo build --release --all-features` | Standard plus direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links C `hidapi` and `ring`; Linux source builds require `libudev-dev` and `pkg-config`. |
 | **Minimal Pure-Core** | `cargo build --release --no-default-features` | Core PQC vault, single/multi-keyfiles, and YubiKey OTP (`ykman`). Strips KDBX/XML/deflate parsers, legacy KDBX import ciphers, `hidapi`, and `ring`. |
 
+### crates.io Packages
+
+The published packages are named `coyote-vault-*`, while the repository directories remain `crates/vault-core`, `crates/vault-daemon`, and `crates/vault-cli`. Install the `coyote` CLI and `coyoted` daemon with locked dependencies:
+
+```bash
+cargo install coyote-vault-cli --locked
+cargo install coyote-vault-daemon --locked
+```
+
+Library consumers should depend on `coyote-vault-core`; its Rust crate identifier is `coyote_vault_core`.
+
 ### Verifying Downloaded Releases
 
 Download `SHA256SUMS.txt` and the selected archive from the same GitHub Release:

@@ -1,14 +1,14 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use hmac::Hmac;
-use sha1::Sha1;
-use sha2::Sha256;
-use vault_core::{
+use coyote_vault_core::{
     VaultError,
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig},
     memory::{LockedBuffer, LockedKey},
 };
+use hmac::Hmac;
+use sha1::Sha1;
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 pub struct SimulatedYubiKey {

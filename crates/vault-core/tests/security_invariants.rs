@@ -16,12 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use common::SimulatedYubiKey;
-use rusqlite::{Connection, params, types::Value};
-use secrecy::SecretString;
-use sha2::{Digest, Sha384};
-use tempfile::TempDir;
-use uuid::Uuid;
-use vault_core::{
+use coyote_vault_core::{
     VaultError,
     crypto::{
         DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, DerivedAeadEnvelope, FACTOR_KEYFILE,
@@ -54,6 +49,11 @@ use vault_core::{
         SyncWirePayload, SyncedFilePayload, merge_crdt_records, pad_sync_bytes,
     },
 };
+use rusqlite::{Connection, params, types::Value};
+use secrecy::SecretString;
+use sha2::{Digest, Sha384};
+use tempfile::TempDir;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const OLD_PASSWORD: &str = "correct horse battery staple";
@@ -79,7 +79,7 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         notes: Some("test note".to_owned()),
         updated_at_unix: 1_700_000_000,
         folder_id: None,
-        hlc: vault_core::sync::HlcTimestamp::default(),
+        hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
         file: None,
@@ -2409,7 +2409,7 @@ fn file_input<'a>(
     }
 }
 
-fn block_snapshot(path: &Path) -> Vec<vault_core::files::BlockRow> {
+fn block_snapshot(path: &Path) -> Vec<coyote_vault_core::files::BlockRow> {
     let conn = Connection::open(path).unwrap();
     let mut statement = conn
         .prepare(

@@ -168,8 +168,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
       - name: Minimal vault-cli feature boundary
         run: |
-          cargo clippy -p vault-cli --all-targets --no-default-features --locked -- -D warnings
-          cargo test -p vault-cli --no-default-features --locked --release
+          cargo clippy -p coyote-vault-cli --all-targets --no-default-features --locked -- -D warnings
+          cargo test -p coyote-vault-cli --no-default-features --locked --release
       - name: Full hardware feature build
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

@@ -19,10 +19,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use secrecy::SecretString;
-use subtle::ConstantTimeEq;
-use uuid::Uuid;
-use vault_core::{
+use coyote_vault_core::{
     VaultError,
     crypto::{DerivedAeadEnvelope, KdfParams, aead_open_with_subkey, aead_seal_with_subkey},
     envelope::{RecordKind, VaultRecord},
@@ -40,6 +37,9 @@ use vault_core::{
     },
     sync::{EncryptedSyncBundle, HlcTimestamp, SyncMergeReport},
 };
+use secrecy::SecretString;
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -1583,7 +1583,7 @@ fn new_record(
     })
 }
 
-fn file_view(file: vault_core::files::FileSummary) -> FileSummaryView {
+fn file_view(file: coyote_vault_core::files::FileSummary) -> FileSummaryView {
     FileSummaryView {
         id: file.id,
         revision: file.revision,

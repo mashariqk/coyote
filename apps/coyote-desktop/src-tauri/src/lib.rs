@@ -15,13 +15,13 @@ use std::{
     time::Duration,
 };
 
-use tauri::{Manager, State};
-use uuid::Uuid;
-use vault_daemon::{
+use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse,
     ipc::{default_runtime_dir, default_state_dir},
     protocol::{FactorCredentials, RecipientKeyBundle, SensitiveString},
 };
+use tauri::{Manager, State};
+use uuid::Uuid;
 
 const MAX_TEXT_CHARS: usize = 64 * 1024;
 const MAX_SECRET_BYTES: usize = 1024 * 1024;
@@ -1114,14 +1114,14 @@ pub fn run() -> Result<(), tauri::Error> {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
+    use coyote_vault_daemon::{DaemonServer, ServerConfig, biometrics::SimulatedBiometricProvider};
     use tempfile::TempDir;
-    use vault_daemon::{DaemonServer, ServerConfig, biometrics::SimulatedBiometricProvider};
 
     use super::{
         DesktopState, connect_verified, dialog_output, list_items_impl, optional_text, path,
         required_text, secret,
     };
-    use vault_daemon::protocol::SensitiveString;
+    use coyote_vault_daemon::protocol::SensitiveString;
 
     #[test]
     fn input_sanitization_rejects_controls_and_oversized_fields() {
@@ -1164,7 +1164,7 @@ mod tests {
         std::fs::create_dir_all(&runtime).unwrap();
         #[cfg(unix)]
         let endpoint = {
-            let socket = vault_daemon::ipc::socket_path(&runtime);
+            let socket = coyote_vault_daemon::ipc::socket_path(&runtime);
             std::fs::write(&socket, b"stale socket placeholder").unwrap();
             socket.display().to_string()
         };
@@ -1173,14 +1173,14 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().to_string()
         };
-        let auth = vault_daemon::protocol::AuthBootstrapFile {
+        let auth = coyote_vault_daemon::protocol::AuthBootstrapFile {
             version: 1,
             pid: std::process::id(),
             endpoint,
             ipc_key_base64: "A".repeat(43),
         };
         std::fs::write(
-            vault_daemon::ipc::auth_file_path(&runtime),
+            coyote_vault_daemon::ipc::auth_file_path(&runtime),
             serde_json::to_vec(&auth).unwrap(),
         )
         .unwrap();
@@ -1188,12 +1188,12 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(
-                vault_daemon::ipc::auth_file_path(&runtime),
+                coyote_vault_daemon::ipc::auth_file_path(&runtime),
                 std::fs::Permissions::from_mode(0o600),
             )
             .unwrap();
         }
-        assert!(vault_daemon::DaemonClient::connect(&runtime).is_ok());
+        assert!(coyote_vault_daemon::DaemonClient::connect(&runtime).is_ok());
         assert!(connect_verified(&runtime).is_err());
     }
 
@@ -1245,9 +1245,9 @@ mod tests {
         config.idle_timeout = Duration::from_secs(60);
         let mut first =
             DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
-        let client = vault_daemon::DaemonClient::connect(&runtime).unwrap();
+        let client = coyote_vault_daemon::DaemonClient::connect(&runtime).unwrap();
         client
-            .request(&vault_daemon::DaemonRequest::InitVault {
+            .request(&coyote_vault_daemon::DaemonRequest::InitVault {
                 vault_path: vault_path.clone(),
                 master_password: SensitiveString::new("test master password"),
                 label: "primary".into(),
@@ -1266,7 +1266,7 @@ mod tests {
             clipboard_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         state
-            .cache_client(vault_daemon::DaemonClient::connect(&runtime).unwrap())
+            .cache_client(coyote_vault_daemon::DaemonClient::connect(&runtime).unwrap())
             .unwrap();
         first.stop();
 
@@ -1276,11 +1276,11 @@ mod tests {
         config.idle_timeout = Duration::from_secs(60);
         let _second =
             DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
-        vault_daemon::DaemonClient::connect(&runtime)
+        coyote_vault_daemon::DaemonClient::connect(&runtime)
             .unwrap()
-            .request(&vault_daemon::DaemonRequest::UnlockWithFactors {
+            .request(&coyote_vault_daemon::DaemonRequest::UnlockWithFactors {
                 vault_path,
-                credentials: vault_daemon::protocol::FactorCredentials {
+                credentials: coyote_vault_daemon::protocol::FactorCredentials {
                     master_password: SensitiveString::new("test master password"),
                     keyfile_paths: vec![keyfile_path],
                     default_keyfile_path: None,
@@ -1291,7 +1291,7 @@ mod tests {
                 target_slot_id: None,
             })
             .unwrap();
-        let added = state.send(vault_daemon::DaemonRequest::AddItem {
+        let added = state.send(coyote_vault_daemon::DaemonRequest::AddItem {
             title: "only once".into(),
             username: "alice".into(),
             password: SensitiveString::new("entry secret"),
@@ -1300,14 +1300,14 @@ mod tests {
             folder_id: None,
         });
         match added {
-            Ok(vault_daemon::DaemonResponse::ItemAdded { .. }) => {}
+            Ok(coyote_vault_daemon::DaemonResponse::ItemAdded { .. }) => {}
             Ok(_) => panic!("unexpected daemon response"),
             Err(error) => panic!("add after reconnect failed: {error}"),
         }
-        let items = state.send(vault_daemon::DaemonRequest::ListItems { folder_id: None });
+        let items = state.send(coyote_vault_daemon::DaemonRequest::ListItems { folder_id: None });
         assert!(matches!(
             items,
-            Ok(vault_daemon::DaemonResponse::Items { ref items }) if items.len() == 1
+            Ok(coyote_vault_daemon::DaemonResponse::Items { ref items }) if items.len() == 1
         ));
     }
 }

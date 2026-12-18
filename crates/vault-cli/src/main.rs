@@ -16,11 +16,9 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand};
-use secrecy::{ExposeSecret, SecretString};
-use uuid::Uuid;
 #[cfg(feature = "kdbx-import")]
-use vault_core::storage::EntryWithAttachments;
-use vault_core::{
+use coyote_vault_core::storage::EntryWithAttachments;
+use coyote_vault_core::{
     VaultError,
     envelope::{RecordKind, VaultRecord},
     files::{
@@ -41,7 +39,7 @@ use vault_core::{
     },
     sync::EncryptedSyncBundle,
 };
-use vault_daemon::{
+use coyote_vault_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse,
     biometrics::{
         BiometricProvider, SystemBiometricProvider, enroll_biometric_slot, revoke_biometric_slot,
@@ -51,6 +49,8 @@ use vault_daemon::{
     ipc::{default_runtime_dir, default_state_dir},
     protocol::FactorCredentials,
 };
+use secrecy::{ExposeSecret, SecretString};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const NOTICE_TEXT: &str = include_str!("../NOTICE");
@@ -353,9 +353,9 @@ enum DaemonCommand {
     Start {
         #[arg(long)]
         foreground: bool,
-        #[arg(long, default_value_t = vault_daemon::DEFAULT_IDLE_TIMEOUT_SECS)]
+        #[arg(long, default_value_t = coyote_vault_daemon::DEFAULT_IDLE_TIMEOUT_SECS)]
         idle_timeout_secs: u64,
-        #[arg(long, default_value_t = vault_daemon::DEFAULT_MAX_LIFETIME_SECS)]
+        #[arg(long, default_value_t = coyote_vault_daemon::DEFAULT_MAX_LIFETIME_SECS)]
         max_lifetime_secs: u64,
         #[arg(long)]
         no_soft_biometric: bool,
@@ -793,7 +793,7 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
                 config
                     .as_ref()
                     .map(|config| (config, &new_provider as &dyn HardwareKeyProvider)),
-                vault_core::crypto::KdfParams::new_default()?,
+                coyote_vault_core::crypto::KdfParams::new_default()?,
             )?;
             println!("Enrolled biometric unlock slot {slot_id}");
             Ok(())
@@ -947,7 +947,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             yubikey_fido2,
         } => {
             let pin = if *yubikey_fido2 {
-                Some(vault_daemon::protocol::SensitiveString::new(
+                Some(coyote_vault_daemon::protocol::SensitiveString::new(
                     rpassword::prompt_password("YubiKey FIDO2 PIN (leave empty if none): ")?,
                 ))
             } else {
@@ -966,7 +966,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 DaemonRequest::UnlockWithFactors {
                     vault_path: vault_path.clone(),
                     credentials: FactorCredentials {
-                        master_password: vault_daemon::protocol::SensitiveString::new(
+                        master_password: coyote_vault_daemon::protocol::SensitiveString::new(
                             password.expose_secret(),
                         ),
                         keyfile_paths,
@@ -1513,7 +1513,7 @@ fn init(
         } else {
             Some(derive_keyfiles_factor(&path_refs)?)
         };
-        let kdf_params = vault_core::crypto::KdfParams::new_default()?;
+        let kdf_params = coyote_vault_core::crypto::KdfParams::new_default()?;
         let yubikey_config = hardware_config(&provider, yubikey_slot, yubikey_fido2)?;
         let enrollment = NewSlotEnrollment {
             label: label.to_owned(),
@@ -1699,7 +1699,7 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
                     Some(derive_keyfiles_factor(&path_refs)?)
                 }
             };
-            let kdf_params = vault_core::crypto::KdfParams::new_default()?;
+            let kdf_params = coyote_vault_core::crypto::KdfParams::new_default()?;
             let yubikey_config =
                 hardware_config(&new_provider, options.yubikey_slot, options.yubikey_fido2)?;
             Ok(OwnedSlotEnrollment {
@@ -1748,7 +1748,7 @@ fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
         master_password: &new_password,
         keyfile_factor: session.keyfile_factor.as_ref(),
         yubikey: current.yubikey_config.as_ref().zip(hardware_provider),
-        kdf_params: vault_core::crypto::KdfParams::new_default()?,
+        kdf_params: coyote_vault_core::crypto::KdfParams::new_default()?,
     };
     session.vault.rotate_slot_credentials(
         UnlockFactors {
@@ -2054,7 +2054,7 @@ fn make_record(
         updated_at_unix: i64::try_from(updated_at_unix.as_secs())
             .context("system timestamp exceeds supported range")?,
         folder_id: None,
-        hlc: vault_core::sync::HlcTimestamp::default(),
+        hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
         file: None,

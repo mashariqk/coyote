@@ -7,10 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
-use vault_core::{
+use coyote_vault_core::{
     VaultError,
     crypto::{DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey},
     envelope::{pad_payload, unpad_payload},
@@ -18,6 +15,9 @@ use vault_core::{
     memory::LockedKey,
     storage::{FORMAT_VERSION, UnlockFactors, Vault},
 };
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
@@ -675,8 +675,8 @@ fn elapsed(now: Instant, earlier: Instant) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use coyote_vault_core::crypto::aead_open_with_subkey;
     use uuid::Uuid;
-    use vault_core::crypto::aead_open_with_subkey;
 
     use super::{SOFTLOCK_SUBKEY, SensitiveString, SoftMaterial, seal_soft_material, softlock_aad};
 

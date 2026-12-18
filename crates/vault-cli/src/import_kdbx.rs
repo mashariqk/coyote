@@ -8,16 +8,16 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, bail};
-use secrecy::{ExposeSecret, SecretString};
 #[cfg(test)]
-use vault_core::storage::EntryWithAttachments;
+use coyote_vault_core::storage::EntryWithAttachments;
 #[cfg(test)]
-use vault_core::storage::Vault;
-use vault_core::{
+use coyote_vault_core::storage::Vault;
+use coyote_vault_core::{
     envelope::{RecordKind, VaultRecord},
     files::{MAX_ATTACHMENTS_PER_ITEM, MAX_FILE_BYTES, sanitize_imported_filename},
     keyfile::check_keyfile_permissions,
 };
+use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
 use keepass::{Database, DatabaseKey};
@@ -395,7 +395,7 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
         },
         updated_at_unix,
         folder_id: None,
-        hlc: vault_core::sync::HlcTimestamp::default(),
+        hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
         file: None,
@@ -405,12 +405,12 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
 #[cfg(all(test, feature = "kdbx-import"))]
 mod tests {
     use super::*;
+    use coyote_vault_core::{
+        crypto::KdfParams, keyfile::derive_keyfile_slices_factor, storage::NewSlotEnrollment,
+    };
     use keepass::db::fields;
     use rusqlite::Connection;
     use tempfile::TempDir;
-    use vault_core::{
-        crypto::KdfParams, keyfile::derive_keyfile_slices_factor, storage::NewSlotEnrollment,
-    };
 
     const KDBX_PASSWORD: &str = "kdbx-test-password";
     const ENTRY_PASSWORD: &str = "AWS-SECRET-9941";

@@ -210,8 +210,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --workspace --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
-          cargo build -p vault-cli --bin coyote --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
-          cargo build -p vault-daemon --bin coyoted --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
+          cargo build -p coyote-vault-cli --bin coyote --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
+          cargo build -p coyote-vault-daemon --bin coyoted --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
           if [[ "${{ matrix.target }}" == *-musl ]]; then
             for binary in coyote coyoted; do
               if readelf -d "target/${{ matrix.target }}/release/${binary}" | grep -q '(NEEDED)'; then

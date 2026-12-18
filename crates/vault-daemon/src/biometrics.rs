@@ -13,9 +13,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use secrecy::SecretString;
-use uuid::Uuid;
-use vault_core::{
+use coyote_vault_core::{
     VaultError,
     crypto::KdfParams,
     hardware::{HardwareKeyProvider, YubiKeyConfig},
@@ -23,6 +21,8 @@ use vault_core::{
     memory::LockedKey,
     storage::{NewSlotEnrollment, UnlockFactors, Vault},
 };
+use secrecy::SecretString;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const BIOMETRIC_DIRECTORY: &str = "biometrics";
@@ -512,8 +512,8 @@ mod platform {
     };
 
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use coyote_vault_core::VaultError;
     use uuid::Uuid;
-    use vault_core::VaultError;
     use zeroize::Zeroizing;
 
     use super::{LockedKey, decode_locked_key};
@@ -644,8 +644,8 @@ mod platform {
     };
 
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use coyote_vault_core::VaultError;
     use uuid::Uuid;
-    use vault_core::VaultError;
     use zeroize::Zeroizing;
 
     use super::{LockedKey, decode_locked_key};
@@ -814,8 +814,8 @@ mod platform {
     use std::{fs, io::Write, process::Command};
 
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use coyote_vault_core::VaultError;
     use uuid::Uuid;
-    use vault_core::VaultError;
     use zeroize::Zeroizing;
 
     use super::{LockedKey, decode_locked_key};
@@ -938,8 +938,8 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
+    use coyote_vault_core::VaultError;
     use uuid::Uuid;
-    use vault_core::VaultError;
 
     use super::LockedKey;
 
@@ -965,7 +965,7 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use vault_core::VaultError;
+    use coyote_vault_core::VaultError;
 
     use super::{classify_fprintd_result, classify_pkcheck_status};
 

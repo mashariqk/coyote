@@ -5,7 +5,7 @@ use std::{path::PathBuf, thread, time::Duration};
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use vault_daemon::{
+use coyote_vault_daemon::{
     DaemonServer, ServerConfig,
     ipc::{default_runtime_dir, default_state_dir},
 };
@@ -22,9 +22,9 @@ struct Arguments {
     runtime_dir: Option<PathBuf>,
     #[arg(long)]
     state_dir: Option<PathBuf>,
-    #[arg(long, default_value_t = vault_daemon::DEFAULT_IDLE_TIMEOUT_SECS)]
+    #[arg(long, default_value_t = coyote_vault_daemon::DEFAULT_IDLE_TIMEOUT_SECS)]
     idle_timeout_secs: u64,
-    #[arg(long, default_value_t = vault_daemon::DEFAULT_MAX_LIFETIME_SECS)]
+    #[arg(long, default_value_t = coyote_vault_daemon::DEFAULT_MAX_LIFETIME_SECS)]
     max_lifetime_secs: u64,
     #[arg(long)]
     no_soft_biometric: bool,
