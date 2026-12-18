@@ -174,14 +174,25 @@ impl Session {
             biometric_backend: self.biometric.backend_name().to_owned(),
             biometric_available: self.biometric.is_available(),
             unlocked_slot_id: None,
+            vault_path: None,
             item_count: None,
             public_key_fingerprint: None,
         };
         match &self.state {
             State::ColdLocked => {}
-            State::SoftLocked { slot_id, .. } => status.unlocked_slot_id = Some(*slot_id),
-            State::Unlocked { vault, .. } => {
+            State::SoftLocked {
+                slot_id,
+                vault_path,
+                ..
+            } => {
+                status.unlocked_slot_id = Some(*slot_id);
+                status.vault_path = Some(vault_path.clone());
+            }
+            State::Unlocked {
+                vault, vault_path, ..
+            } => {
                 status.unlocked_slot_id = Some(vault.unlocked_via_slot_id());
+                status.vault_path = Some(vault_path.clone());
                 status.item_count = Some(vault.list_summaries()?.len());
                 status.public_key_fingerprint = Some(vault.public_key().short_fingerprint());
             }

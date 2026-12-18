@@ -236,6 +236,7 @@ impl Listener {
         }
         #[cfg(windows)]
         {
+            let _ = runtime_dir;
             let listener = TcpListener::bind("127.0.0.1:0")?;
             listener.set_nonblocking(true)?;
             Ok(Self::Tcp(listener))
@@ -385,6 +386,26 @@ fn send_response(
     write_frame(stream, &envelope)
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonClientError {
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+    #[error("{message}")]
+    Remote {
+        kind: DaemonErrorKind,
+        message: String,
+    },
+}
+
+impl DaemonClientError {
+    pub fn kind(&self) -> Option<DaemonErrorKind> {
+        match self {
+            Self::Vault(_) => None,
+            Self::Remote { kind, .. } => Some(*kind),
+        }
+    }
+}
+
 pub struct DaemonClient {
     runtime_dir: PathBuf,
     endpoint: String,
@@ -408,9 +429,17 @@ impl DaemonClient {
     }
 
     pub fn request(&self, request: &DaemonRequest) -> Result<DaemonResponse, VaultError> {
+        self.request_detailed(request)
+            .map_err(client_error_to_vault)
+    }
+
+    pub fn request_detailed(
+        &self,
+        request: &DaemonRequest,
+    ) -> Result<DaemonResponse, DaemonClientError> {
         let mut channel = self.open_channel()?;
         channel.send_request(0, request)?;
-        channel.read_response(0)
+        channel.read_response_detailed(0)
     }
 
     pub fn open_channel(&self) -> Result<IpcChannel, VaultError> {
@@ -459,6 +488,14 @@ impl IpcChannel {
     }
 
     pub fn read_response(&mut self, sequence: u64) -> Result<DaemonResponse, VaultError> {
+        self.read_response_detailed(sequence)
+            .map_err(client_error_to_vault)
+    }
+
+    pub fn read_response_detailed(
+        &mut self,
+        sequence: u64,
+    ) -> Result<DaemonResponse, DaemonClientError> {
         let envelope = self.read_envelope()?;
         let plaintext = aead_open_with_subkey(
             self.ipc_key.expose(),
@@ -469,7 +506,7 @@ impl IpcChannel {
         let response: DaemonResponse =
             serde_json::from_slice(&plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
         if let DaemonResponse::Error { kind, message } = response {
-            return Err(remote_error(kind, &message));
+            return Err(DaemonClientError::Remote { kind, message });
         }
         Ok(response)
     }
@@ -1377,12 +1414,15 @@ fn error_response(error: VaultError) -> DaemonResponse {
     }
 }
 
-fn remote_error(kind: DaemonErrorKind, _message: &str) -> VaultError {
-    match kind {
-        DaemonErrorKind::Authentication => VaultError::AuthenticationFailed,
-        DaemonErrorKind::InvalidInput => VaultError::Crypto("daemon rejected the request"),
-        DaemonErrorKind::Unavailable => VaultError::Crypto("daemon operation is unavailable"),
-        DaemonErrorKind::Internal => VaultError::Crypto("daemon internal operation failed"),
+fn client_error_to_vault(error: DaemonClientError) -> VaultError {
+    match error {
+        DaemonClientError::Vault(error) => error,
+        DaemonClientError::Remote { kind, .. } => match kind {
+            DaemonErrorKind::Authentication => VaultError::AuthenticationFailed,
+            DaemonErrorKind::InvalidInput => VaultError::Crypto("daemon rejected the request"),
+            DaemonErrorKind::Unavailable => VaultError::Crypto("daemon operation is unavailable"),
+            DaemonErrorKind::Internal => VaultError::Crypto("daemon internal operation failed"),
+        },
     }
 }
 

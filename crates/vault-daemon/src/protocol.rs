@@ -24,6 +24,7 @@ pub struct DaemonStatus {
     pub biometric_backend: String,
     pub biometric_available: bool,
     pub unlocked_slot_id: Option<Uuid>,
+    pub vault_path: Option<PathBuf>,
     pub item_count: Option<usize>,
     pub public_key_fingerprint: Option<String>,
 }

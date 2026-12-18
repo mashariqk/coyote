@@ -639,7 +639,7 @@ $signature = [Windows.Security.Cryptography.CryptographicBuffer]::EncodeToBase64
 if ([string]::IsNullOrWhiteSpace($signature)) { exit 1; }
 [Console]::Out.Write($signature);
 "#;
-        let output = powershell_secret(script, &encoded, "COYOTE_BIO_REASON", &reason)?;
+        let output = powershell_secret(script, encoded.as_bytes(), "COYOTE_BIO_REASON", &reason)?;
         if output.is_empty() {
             Err(VaultError::AuthenticationFailed)
         } else {
@@ -668,7 +668,7 @@ $protectedBytes = [System.Security.Cryptography.ProtectedData]::Protect($secretB
 [Console]::Out.Write([Convert]::ToBase64String($protectedBytes));
 "#;
         let input = Zeroizing::new(STANDARD_NO_PAD.encode(secret));
-        let output = powershell_secret(script, &input, "COYOTE_DPAPI_ENTROPY", &entropy)?;
+        let output = powershell_secret(script, input.as_bytes(), "COYOTE_DPAPI_ENTROPY", &entropy)?;
         if output.is_empty() {
             return Err(VaultError::AuthenticationFailed);
         }

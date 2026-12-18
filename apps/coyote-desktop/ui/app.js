@@ -66,6 +66,9 @@ async function refreshStatus() {
   try {
     const response = await invoke("daemon_status");
     const status = response.status;
+    if (status.vault_path && document.activeElement !== byId("unlock-vault-path")) {
+      byId("unlock-vault-path").value = status.vault_path;
+    }
     const nextState = stateName(status);
     byId("state-label").textContent = nextState.replace("_", " ");
     byId("state-dot").style.background = nextState === "unlocked" ? "#63d6ad" : "#edb163";
@@ -236,14 +239,14 @@ async function refreshAll() {
 byId("unlock-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
-    await invoke("unlock_vault", { masterPassword: byId("unlock-password").value, keyfilePaths: byId("unlock-keyfile").value ? [byId("unlock-keyfile").value] : [], useYubikey: byId("unlock-yubikey").checked, yubikeySerial: optional(byId("unlock-serial").value), fido2Pin: byId("unlock-fido-pin").value || null });
+    await invoke("unlock_vault", { masterPassword: byId("unlock-password").value, keyfilePaths: byId("unlock-keyfile").value ? [byId("unlock-keyfile").value] : [], useYubikey: byId("unlock-yubikey").checked, yubikeySerial: optional(byId("unlock-serial").value), fido2Pin: byId("unlock-fido-pin").value || null, vaultPath: optional(byId("unlock-vault-path").value) });
     await refreshStatus();
   } catch (error) { notify(String(error), true); }
 });
 
 byId("biometric-unlock").addEventListener("click", async () => {
   try {
-    await invoke("unlock_biometric", { slotId: null, yubikeySerial: optional(byId("unlock-serial").value), fido2Pin: byId("unlock-fido-pin").value || null });
+    await invoke("unlock_biometric", { slotId: null, yubikeySerial: optional(byId("unlock-serial").value), fido2Pin: byId("unlock-fido-pin").value || null, vaultPath: optional(byId("unlock-vault-path").value) });
     await refreshStatus();
   } catch (error) { notify(String(error), true); }
 });
@@ -252,7 +255,7 @@ byId("init-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (byId("init-password").value !== byId("init-confirm").value) { notify("Master passwords do not match.", true); return; }
   try {
-    await invoke("init_vault", { masterPassword: byId("init-password").value, label: byId("init-label").value, keyfilePath: optional(byId("init-keyfile").value), generateKeyfile: true });
+    await invoke("init_vault", { masterPassword: byId("init-password").value, label: byId("init-label").value, vaultPath: optional(byId("init-vault-path").value), keyfilePath: optional(byId("init-keyfile").value), generateKeyfile: true });
     byId("init-confirm").value = "";
     notify("Vault initialized. Keep the generated keyfile safe.");
     await refreshStatus();

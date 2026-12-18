@@ -28,6 +28,7 @@
             <p class="eyebrow">EXISTING VAULT</p><h2>Welcome back</h2>
             <button id="biometric-unlock" class="biometric" hidden>Unlock with Biometrics</button>
             <form id="unlock-form">
+              <label>Vault path <span class="muted">(blank uses the Coyote state directory)</span><input id="unlock-vault-path" placeholder="Default vault"></label>
               <label>Master password<input data-secret type="password" id="unlock-password" autocomplete="current-password" required></label>
               <label>Keyfile path <span class="muted">(optional when using a device factor)</span><input id="unlock-keyfile" placeholder="/path/to/coyote.key"></label>
               <div class="row"><label class="check"><input id="unlock-yubikey" type="checkbox"> Use YubiKey</label><input id="unlock-serial" type="number" min="0" placeholder="Serial (optional)"></div>
@@ -38,6 +39,7 @@
           <article class="panel subdued">
             <p class="eyebrow">NEW VAULT</p><h2>Start from scratch</h2>
             <form id="init-form">
+              <label>New vault path <span class="muted">(blank uses the Coyote state directory)</span><input id="init-vault-path" placeholder="Default vault"></label>
               <label>Slot label<input id="init-label" value="primary" maxlength="64" required></label>
               <label>New master password<input data-secret type="password" id="init-password" autocomplete="new-password" required></label>
               <label>Confirm master password<input data-secret type="password" id="init-confirm" autocomplete="new-password" required></label>

@@ -11,10 +11,10 @@ use vault_core::{
     memory::LockedKey,
 };
 use vault_daemon::{
-    DaemonClient, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
+    DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
     biometrics::SimulatedBiometricProvider,
     hardware::HardwareProviderFactory,
-    protocol::{FactorCredentials, SensitiveString, SessionState},
+    protocol::{DaemonErrorKind, FactorCredentials, SensitiveString, SessionState},
 };
 use zeroize::Zeroizing;
 
@@ -234,6 +234,10 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
         _ => unreachable!(),
     };
     assert_eq!(status.state, SessionState::SoftLocked);
+    assert_eq!(
+        status.vault_path.as_deref(),
+        Some(directory.path().join("test.vault").as_path())
+    );
 
     let resume = DaemonRequest::UnlockWithBiometric {
         vault_path: directory.path().join("test.vault"),
@@ -352,4 +356,55 @@ fn test_persistent_split_biometric_slot_lifecycle_fido2_combo_and_revocation() {
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
     assert_authentication_failed(client.request(&biometric_unlock));
     assert_eq!(biometric.stored_secret_count(), 0);
+}
+
+#[test]
+fn test_detailed_errors_distinguish_storage_failures_without_weakening_authentication_opacity() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    let mut wrong_credentials = credentials(directory.path());
+    wrong_credentials.master_password = SensitiveString::new("definitely-wrong-password");
+    let wrong_password = client
+        .request_detailed(&DaemonRequest::UnlockWithFactors {
+            vault_path: directory.path().join("test.vault"),
+            credentials: wrong_credentials,
+            target_slot_id: None,
+        })
+        .err()
+        .unwrap();
+    match wrong_password {
+        DaemonClientError::Remote { kind, message } => {
+            assert_eq!(kind, DaemonErrorKind::Authentication);
+            assert_eq!(message, "authentication failed or vault data tampered");
+            assert!(!message.contains("definitely-wrong-password"));
+        }
+        _ => unreachable!(),
+    }
+
+    let legacy = directory.path().join("legacy.vault");
+    fs::write(&legacy, b"not a current vault database").unwrap();
+    let storage = client
+        .request_detailed(&DaemonRequest::UnlockWithFactors {
+            vault_path: legacy,
+            credentials: credentials(directory.path()),
+            target_slot_id: None,
+        })
+        .err()
+        .unwrap();
+    match storage {
+        DaemonClientError::Remote { kind, message } => {
+            assert_eq!(kind, DaemonErrorKind::Internal);
+            assert!(message.contains("storage engine error"));
+            assert!(!message.contains(HUMAN_PASSWORD));
+        }
+        _ => unreachable!(),
+    }
 }

@@ -111,7 +111,10 @@ fn command_error(error: impl std::fmt::Display) -> String {
 }
 
 fn send(state: &DesktopState, request: DaemonRequest) -> Result<DaemonResponse, String> {
-    state.client()?.request(&request).map_err(command_error)
+    state
+        .client()?
+        .request_detailed(&request)
+        .map_err(command_error)
 }
 
 fn required_text(value: String, field: &str, maximum: usize) -> Result<String, String> {
@@ -156,8 +159,12 @@ fn path(value: PathBuf) -> Result<PathBuf, String> {
             .any(char::is_control)
     {
         Err("path is empty or contains control characters".into())
-    } else {
+    } else if value.is_absolute() {
         Ok(value)
+    } else {
+        std::env::current_dir()
+            .map(|directory| directory.join(&value))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -195,9 +202,14 @@ fn init_vault(
     state: State<'_, DesktopState>,
     master_password: String,
     label: String,
+    vault_path: Option<PathBuf>,
     keyfile_path: Option<PathBuf>,
     generate_keyfile: bool,
 ) -> Result<DaemonResponse, String> {
+    let vault_path = vault_path
+        .map(path)
+        .transpose()?
+        .unwrap_or_else(|| state.vault_path.clone());
     let keyfile_path = keyfile_path
         .map(path)
         .transpose()?
@@ -205,7 +217,7 @@ fn init_vault(
     send(
         &state,
         DaemonRequest::InitVault {
-            vault_path: state.vault_path.clone(),
+            vault_path,
             master_password: secret(master_password, false)?,
             label: required_text(label, "slot label", 64)?,
             keyfile_path,
@@ -215,6 +227,7 @@ fn init_vault(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn unlock_vault(
     state: State<'_, DesktopState>,
     master_password: String,
@@ -222,7 +235,12 @@ fn unlock_vault(
     use_yubikey: bool,
     yubikey_serial: Option<u32>,
     fido2_pin: Option<String>,
+    vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
+    let vault_path = vault_path
+        .map(path)
+        .transpose()?
+        .unwrap_or_else(|| state.vault_path.clone());
     let credentials = credentials(
         master_password,
         keyfile_paths,
@@ -233,7 +251,7 @@ fn unlock_vault(
     send(
         &state,
         DaemonRequest::UnlockWithFactors {
-            vault_path: state.vault_path.clone(),
+            vault_path,
             credentials,
             target_slot_id: None,
         },
@@ -246,11 +264,16 @@ fn unlock_biometric(
     slot_id: Option<Uuid>,
     yubikey_serial: Option<u32>,
     fido2_pin: Option<String>,
+    vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
+    let vault_path = vault_path
+        .map(path)
+        .transpose()?
+        .unwrap_or_else(|| state.vault_path.clone());
     send(
         &state,
         DaemonRequest::UnlockWithBiometric {
-            vault_path: state.vault_path.clone(),
+            vault_path,
             slot_id,
             yubikey_serial,
             fido2_pin: fido2_pin.map(|pin| secret(pin, true)).transpose()?,
@@ -662,7 +685,7 @@ mod tests {
     use tempfile::TempDir;
     use vault_daemon::{DaemonServer, ServerConfig, biometrics::SimulatedBiometricProvider};
 
-    use super::{DesktopState, list_items_impl, optional_text, required_text, secret};
+    use super::{DesktopState, list_items_impl, optional_text, path, required_text, secret};
 
     #[test]
     fn input_sanitization_rejects_controls_and_oversized_fields() {
@@ -673,6 +696,9 @@ mod tests {
         assert!(optional_text(Some("bad\u{0}".into()), 100).is_err());
         assert!(secret(String::new(), false).is_err());
         assert!(secret("x".repeat(1_048_577), true).is_err());
+        let resolved = path(std::path::PathBuf::from("relative.vault")).unwrap();
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with("relative.vault"));
     }
 
     #[test]

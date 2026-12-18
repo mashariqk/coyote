@@ -842,6 +842,7 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
 }
 
 fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
+    let vault_path = absolute_path(&cli.vault);
     let runtime_dir = cli
         .runtime_dir
         .clone()
@@ -861,7 +862,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             bail!("session timeouts must be greater than zero");
         }
         if let Ok(client) = DaemonClient::connect(&runtime_dir)
-            && client.request(&DaemonRequest::Status).is_ok()
+            && client.request_detailed(&DaemonRequest::Status).is_ok()
         {
             bail!("coyoted is already running");
         }
@@ -903,7 +904,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
         for _ in 0..30 {
             if let Ok(client) = DaemonClient::connect(&runtime_dir)
                 && let Ok(DaemonResponse::Status { status }) =
-                    client.request(&DaemonRequest::Status)
+                    client.request_detailed(&DaemonRequest::Status)
             {
                 println!("coyoted running: {:?}", status.state);
                 return Ok(());
@@ -920,12 +921,17 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
         .map_err(|_| anyhow!("coyoted is not running or its runtime capability is invalid"))?;
     match command {
         DaemonCommand::Status => {
-            if let DaemonResponse::Status { status } = client.request(&DaemonRequest::Status)? {
+            if let DaemonResponse::Status { status } =
+                client.request_detailed(&DaemonRequest::Status)?
+            {
                 println!("State: {:?}", status.state);
                 println!("Biometric backend: {}", status.biometric_backend);
                 println!("Biometric available: {}", status.biometric_available);
                 if let Some(slot) = status.unlocked_slot_id {
                     println!("Slot: {slot}");
+                }
+                if let Some(path) = status.vault_path {
+                    println!("Vault: {}", path.display());
                 }
                 if let Some(count) = status.item_count {
                     println!("Items: {count}");
@@ -949,7 +955,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             };
             let request = if *biometric {
                 DaemonRequest::UnlockWithBiometric {
-                    vault_path: cli.vault.clone(),
+                    vault_path: vault_path.clone(),
                     slot_id: cli.target_slot_id,
                     yubikey_serial: cli.yubikey_serial,
                     fido2_pin: pin,
@@ -958,7 +964,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 let password = read_password("Master Password: ")?;
                 let keyfile_paths = daemon_keyfile_paths(cli);
                 DaemonRequest::UnlockWithFactors {
-                    vault_path: cli.vault.clone(),
+                    vault_path: vault_path.clone(),
                     credentials: FactorCredentials {
                         master_password: vault_daemon::protocol::SensitiveString::new(
                             password.expose_secret(),
@@ -975,7 +981,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 slot_id,
                 item_count,
                 ..
-            } = client.request(&request)?
+            } = client.request_detailed(&request)?
             {
                 println!("Unlocked slot {slot_id}; {item_count} item(s)");
             }
@@ -983,20 +989,20 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
         }
         DaemonCommand::Lock { hard } => {
             if let DaemonResponse::Locked { state } =
-                client.request(&DaemonRequest::Lock { hard: *hard })?
+                client.request_detailed(&DaemonRequest::Lock { hard: *hard })?
             {
                 println!("State: {state:?}");
             }
             Ok(())
         }
         DaemonCommand::Stop => {
-            client.request(&DaemonRequest::Shutdown)?;
+            client.request_detailed(&DaemonRequest::Shutdown)?;
             println!("coyoted stopped");
             Ok(())
         }
         DaemonCommand::List { folder } => {
             if let DaemonResponse::Items { items } =
-                client.request(&DaemonRequest::ListItems { folder_id: *folder })?
+                client.request_detailed(&DaemonRequest::ListItems { folder_id: *folder })?
             {
                 for item in items {
                     println!(
@@ -1020,10 +1026,12 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             reveal,
             password_only,
         } => {
-            if let DaemonResponse::Item { item } = client.request(&DaemonRequest::GetItem {
-                id: *id,
-                reveal: *reveal || *password_only,
-            })? {
+            if let DaemonResponse::Item { item } =
+                client.request_detailed(&DaemonRequest::GetItem {
+                    id: *id,
+                    reveal: *reveal || *password_only,
+                })?
+            {
                 if *password_only {
                     let mut stdout = std::io::stdout();
                     if let Some(password) = &item.password {
@@ -1060,14 +1068,30 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
 
 fn daemon_keyfile_paths(cli: &Cli) -> Vec<PathBuf> {
     if !cli.key_file.is_empty() {
-        return cli.key_file.clone();
+        return cli
+            .key_file
+            .iter()
+            .map(|path| absolute_path(path))
+            .collect();
     }
     let default = PathBuf::from(DEFAULT_KEYFILE);
     if !cli.no_key_file && default.is_file() {
-        vec![default]
+        vec![absolute_path(&default)]
     } else {
         Vec::new()
     }
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|directory| directory.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn locate_coyoted() -> anyhow::Result<PathBuf> {
@@ -2076,5 +2100,17 @@ mod tests {
             sanitize_terminal_multiline("\x1b[31mFirst\nSecond\tThird\x07"),
             "\u{FFFD}[31mFirst\nSecond\tThird\u{FFFD}"
         );
+    }
+}
+
+#[cfg(test)]
+mod daemon_path_tests {
+    #[test]
+    fn paths_are_absolute_even_when_daemon_has_another_working_directory() {
+        let relative = super::absolute_path(std::path::Path::new("coyote.key"));
+        assert!(relative.is_absolute());
+        assert!(relative.ends_with("coyote.key"));
+        let absolute = std::env::current_dir().unwrap().join("custom.vault");
+        assert_eq!(super::absolute_path(&absolute), absolute);
     }
 }
