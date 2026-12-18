@@ -1631,6 +1631,7 @@ async fn unlock_with_recovery_qr(
     })
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn command_stdout(
     mut command: Command,
     input: Option<&[u8]>,
@@ -1679,6 +1680,7 @@ fn extracted_recovery_code(text: &str) -> Option<SensitiveString> {
     None
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn decoded_output(output: Zeroizing<Vec<u8>>) -> Result<SensitiveString, String> {
     let text = String::from_utf8(output.to_vec()).map_err(command_error)?;
     extracted_recovery_code(text.trim())
