@@ -38,7 +38,7 @@ Download `SHA256SUMS.txt` and the selected archive from the same GitHub Release,
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify coyote-v0.2.1-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
+gh attestation verify coyote-v0.2.2-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
 ```
 
 On macOS, also verify the archive before clearing any Gatekeeper quarantine attribute. Never run a binary whose checksum or provenance verification fails.

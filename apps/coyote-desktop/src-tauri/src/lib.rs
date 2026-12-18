@@ -26,7 +26,7 @@ use uuid::Uuid;
 const MAX_TEXT_CHARS: usize = 64 * 1024;
 const MAX_SECRET_BYTES: usize = 1024 * 1024;
 
-pub struct DesktopState {
+pub struct DesktopInner {
     runtime_dir: PathBuf,
     state_dir: PathBuf,
     vault_path: PathBuf,
@@ -35,6 +35,20 @@ pub struct DesktopState {
     client_cache: Mutex<Option<Arc<DaemonClient>>>,
     clipboard_generation: Arc<AtomicU64>,
     clipboard_active: Arc<AtomicBool>,
+    active_keyfile_path: Mutex<Option<PathBuf>>,
+}
+
+#[derive(Clone)]
+pub struct DesktopState {
+    inner: Arc<DesktopInner>,
+}
+
+impl std::ops::Deref for DesktopState {
+    type Target = DesktopInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl DesktopState {
@@ -42,14 +56,17 @@ impl DesktopState {
         let runtime_dir = default_runtime_dir().map_err(command_error)?;
         let state_dir = default_state_dir().map_err(command_error)?;
         Ok(Self {
-            runtime_dir,
-            vault_path: state_dir.join("coyote.vault"),
-            state_dir,
-            start_daemon: true,
-            spawn_lock: Mutex::new(()),
-            client_cache: Mutex::new(None),
-            clipboard_generation: Arc::new(AtomicU64::new(0)),
-            clipboard_active: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(DesktopInner {
+                runtime_dir,
+                vault_path: state_dir.join("coyote.vault"),
+                state_dir,
+                start_daemon: true,
+                spawn_lock: Mutex::new(()),
+                client_cache: Mutex::new(None),
+                clipboard_generation: Arc::new(AtomicU64::new(0)),
+                clipboard_active: Arc::new(AtomicBool::new(false)),
+                active_keyfile_path: Mutex::new(None),
+            }),
         })
     }
 
@@ -156,6 +173,9 @@ impl DesktopState {
         if self.clipboard_active.swap(false, Ordering::SeqCst) {
             self.clipboard_generation.fetch_add(1, Ordering::SeqCst);
             let _ = native_clipboard_write(None);
+        }
+        if let Ok(mut active) = self.active_keyfile_path.lock() {
+            *active = None;
         }
         if let Some(client) = self.cached_client() {
             let _ = client.request_detailed(&DaemonRequest::Lock { hard: false });
@@ -277,60 +297,120 @@ fn native_clipboard_write(_secret: Option<SensitiveString>) -> Result<(), String
     Err("native clipboard is unsupported on this platform".into())
 }
 
+macro_rules! desktop_command {
+    ($state:ident, $body:block) => {{
+        let $state = DesktopState {
+            inner: Arc::clone(&$state.inner),
+        };
+        run_blocking(move || $body).await
+    }};
+}
+
 #[tauri::command]
-fn copy_secret(state: State<'_, DesktopState>, secret: SensitiveString) -> Result<(), String> {
-    if secret.as_str().len() > MAX_SECRET_BYTES {
-        return Err("secret exceeds the size boundary".into());
-    }
-    native_clipboard_write(Some(secret))?;
-    let generation = state.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    state.clipboard_active.store(true, Ordering::SeqCst);
-    let generations = Arc::clone(&state.clipboard_generation);
-    let active = Arc::clone(&state.clipboard_active);
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(20));
-        if generations.load(Ordering::SeqCst) == generation && active.swap(false, Ordering::SeqCst)
-        {
-            let _ = native_clipboard_write(None);
+async fn copy_secret(
+    state: State<'_, DesktopState>,
+    secret: SensitiveString,
+) -> Result<(), String> {
+    desktop_command!(state, {
+        if secret.as_str().len() > MAX_SECRET_BYTES {
+            return Err("secret exceeds the size boundary".into());
         }
-    });
-    Ok(())
+        native_clipboard_write(Some(secret))?;
+        let generation = state.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        state.clipboard_active.store(true, Ordering::SeqCst);
+        let generations = Arc::clone(&state.clipboard_generation);
+        let active = Arc::clone(&state.clipboard_active);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(20));
+            if generations.load(Ordering::SeqCst) == generation
+                && active.swap(false, Ordering::SeqCst)
+            {
+                let _ = native_clipboard_write(None);
+            }
+        });
+        Ok(())
+    })
 }
 
 #[tauri::command]
-fn clear_clipboard(state: State<'_, DesktopState>) -> Result<(), String> {
-    state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
-    state.clipboard_active.store(false, Ordering::SeqCst);
-    native_clipboard_write(None)
+async fn clear_clipboard(state: State<'_, DesktopState>) -> Result<(), String> {
+    desktop_command!(state, {
+        state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
+        state.clipboard_active.store(false, Ordering::SeqCst);
+        native_clipboard_write(None)
+    })
 }
 
 #[tauri::command]
-fn choose_file() -> Result<Option<PathBuf>, String> {
-    native_dialog(false, None)
+async fn choose_file(prompt: Option<String>) -> Result<Option<PathBuf>, String> {
+    run_blocking(move || native_dialog(false, None, dialog_prompt(prompt, "Select file"))).await
 }
 
 #[tauri::command]
-fn choose_save_file(default_name: Option<String>) -> Result<Option<PathBuf>, String> {
-    if let Some(name) = default_name.as_deref()
-        && (name.is_empty()
-            || name.chars().count() > 255
-            || name.chars().any(char::is_control)
-            || name.contains('/')
-            || name.contains('\\'))
-    {
-        return Err("invalid default filename".into());
+async fn choose_save_file(
+    default_name: Option<String>,
+    prompt: Option<String>,
+) -> Result<Option<PathBuf>, String> {
+    run_blocking(move || {
+        if let Some(name) = default_name.as_deref()
+            && (name.is_empty()
+                || name.chars().count() > 255
+                || name.chars().any(char::is_control)
+                || name.contains('/')
+                || name.contains('\\'))
+        {
+            return Err("invalid default filename".into());
+        }
+        let selected = native_dialog(
+            true,
+            default_name.clone(),
+            dialog_prompt(prompt, "Save file"),
+        )?;
+        Ok(selected.map(|selected| ensure_expected_extension(selected, default_name.as_deref())))
+    })
+    .await
+}
+
+fn dialog_prompt(value: Option<String>, fallback: &str) -> String {
+    let sanitized = value
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !char::is_control(*character))
+        .take(120)
+        .collect::<String>();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
     }
-    native_dialog(true, default_name)
 }
 
-fn native_dialog(save: bool, default_name: Option<String>) -> Result<Option<PathBuf>, String> {
-    native_dialog_for_platform(save, default_name)
+fn ensure_expected_extension(selected: impl Into<PathBuf>, default_name: Option<&str>) -> PathBuf {
+    let mut selected = selected.into();
+    if selected.extension().is_none()
+        && let Some(extension) = default_name
+            .and_then(|name| Path::new(name).extension())
+            .and_then(|extension| extension.to_str())
+    {
+        selected.set_extension(extension);
+    }
+    selected
+}
+
+fn native_dialog(
+    save: bool,
+    default_name: Option<String>,
+    prompt: String,
+) -> Result<Option<PathBuf>, String> {
+    native_dialog_for_platform(save, default_name, prompt)
 }
 
 #[cfg(target_os = "macos")]
 fn native_dialog_for_platform(
     save: bool,
     default_name: Option<String>,
+    prompt: String,
 ) -> Result<Option<PathBuf>, String> {
     let script = if save {
         r#"
@@ -339,8 +419,10 @@ const app = Application.currentApplication();
 app.includeStandardAdditions = true;
 const raw = $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_DIALOG_NAME');
 const defaultName = raw.isNil() ? 'coyote-output' : ObjC.unwrap(raw);
+const rawPrompt = $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_DIALOG_PROMPT');
+const prompt = rawPrompt.isNil() ? 'Save file' : ObjC.unwrap(rawPrompt);
 try {
-    const selected = app.chooseFileName({ withPrompt: 'Choose a new Coyote destination', defaultName });
+    const selected = app.chooseFileName({ withPrompt: prompt, defaultName });
     selected.toString();
 } catch (error) {
     if (error.errorNumber === -128) { ''; } else { throw error; }
@@ -351,8 +433,10 @@ try {
 ObjC.import('Foundation');
 const app = Application.currentApplication();
 app.includeStandardAdditions = true;
+const rawPrompt = $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_DIALOG_PROMPT');
+const prompt = rawPrompt.isNil() ? 'Select file' : ObjC.unwrap(rawPrompt);
 try {
-    const selected = app.chooseFile({ withPrompt: 'Choose a Coyote file' });
+    const selected = app.chooseFile({ withPrompt: prompt });
     selected.toString();
 } catch (error) {
     if (error.errorNumber === -128) { ''; } else { throw error; }
@@ -365,6 +449,7 @@ try {
             "COYOTE_DIALOG_NAME",
             default_name.unwrap_or_else(|| "coyote-output".into()),
         )
+        .env("COYOTE_DIALOG_PROMPT", prompt)
         .output()
         .map_err(command_error)?;
     dialog_output(output)
@@ -374,6 +459,7 @@ try {
 fn native_dialog_for_platform(
     save: bool,
     default_name: Option<String>,
+    prompt: String,
 ) -> Result<Option<PathBuf>, String> {
     let script = r#"
 Add-Type -AssemblyName System.Windows.Forms;
@@ -390,6 +476,7 @@ if ($env:COYOTE_DIALOG_SAVE -eq '1') {
     $dialog.CheckFileExists = $true;
 };
 $dialog.CheckPathExists = $true;
+$dialog.Title = $env:COYOTE_DIALOG_PROMPT;
 if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     [Console]::Out.Write($dialog.FileName);
 };
@@ -402,6 +489,7 @@ $dialog.Dispose();
             "COYOTE_DIALOG_NAME",
             default_name.unwrap_or_else(|| "coyote-output".into()),
         )
+        .env("COYOTE_DIALOG_PROMPT", prompt)
         .output()
         .map_err(command_error)?;
     dialog_output(output)
@@ -411,10 +499,11 @@ $dialog.Dispose();
 fn native_dialog_for_platform(
     save: bool,
     default_name: Option<String>,
+    prompt: String,
 ) -> Result<Option<PathBuf>, String> {
     let default_name = default_name.unwrap_or_else(|| "coyote-output".into());
     let mut zenity = Command::new("zenity");
-    zenity.arg("--file-selection");
+    zenity.arg("--file-selection").arg("--title").arg(&prompt);
     if save {
         zenity
             .arg("--save")
@@ -424,6 +513,7 @@ fn native_dialog_for_platform(
         Ok(output) => dialog_output(output),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let mut kdialog = Command::new("kdialog");
+            kdialog.arg("--title").arg(&prompt);
             kdialog.arg(if save {
                 "--getsavefilename"
             } else {
@@ -448,6 +538,7 @@ fn native_dialog_for_platform(
 fn native_dialog_for_platform(
     _save: bool,
     _default_name: Option<String>,
+    _prompt: String,
 ) -> Result<Option<PathBuf>, String> {
     Err("native file dialogs are unsupported on this platform".into())
 }
@@ -469,71 +560,171 @@ fn dialog_output(output: std::process::Output) -> Result<Option<PathBuf>, String
 }
 
 #[tauri::command]
-fn load_public_key(path: PathBuf) -> Result<RecipientKeyBundle, String> {
-    let path = self::path(path)?;
-    let metadata = std::fs::metadata(&path).map_err(command_error)?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 4 * 1024 * 1024 {
-        return Err(
-            "public-key input must be a non-empty regular file no larger than 4 MiB".into(),
-        );
-    }
-    let bytes = std::fs::read(path).map_err(command_error)?;
-    let bundle: RecipientKeyBundle = serde_json::from_slice(&bytes)
-        .map_err(|_| "invalid recipient public-key JSON".to_owned())?;
-    bundle.to_public_key().map_err(command_error)?;
-    Ok(bundle)
+async fn load_public_key(path: PathBuf) -> Result<RecipientKeyBundle, String> {
+    run_blocking(move || {
+        let path = self::path(path)?;
+        let metadata = std::fs::metadata(&path).map_err(command_error)?;
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 4 * 1024 * 1024 {
+            return Err(
+                "public-key input must be a non-empty regular file no larger than 4 MiB".into(),
+            );
+        }
+        let bytes = std::fs::read(path).map_err(command_error)?;
+        let bundle: RecipientKeyBundle = serde_json::from_slice(&bytes)
+            .map_err(|_| "invalid recipient public-key JSON".to_owned())?;
+        bundle.to_public_key().map_err(command_error)?;
+        Ok(bundle)
+    })
+    .await
 }
 
 #[tauri::command]
-fn save_public_key(state: State<'_, DesktopState>, out_path: PathBuf) -> Result<PathBuf, String> {
-    let out_path = path(out_path)?;
-    if out_path.symlink_metadata().is_ok() {
-        return Err("refusing to overwrite an existing public-key output".into());
-    }
-    if out_path
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|extension| {
-            [
-                "vault",
-                "vault-wal",
-                "vault-shm",
-                "vault-journal",
-                "key",
-                "bio",
-                "dpapi",
-                "kdbx",
-                "auth",
-                "sock",
-            ]
-            .iter()
-            .any(|protected| extension.eq_ignore_ascii_case(protected))
-        })
-    {
-        return Err("public-key output uses a protected file extension".into());
-    }
-    let response = send(&state, DaemonRequest::ExportPubkey)?;
-    let public_key = match &response {
-        DaemonResponse::PublicKey { public_key } => public_key,
-        _ => return Err("unexpected daemon response to public-key export".into()),
-    };
-    let mut json = serde_json::to_string_pretty(public_key).map_err(command_error)?;
-    json.push('\n');
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&out_path).map_err(command_error)?;
-    file.write_all(json.as_bytes()).map_err(command_error)?;
-    file.sync_all().map_err(command_error)?;
-    Ok(out_path)
+async fn save_public_key(
+    state: State<'_, DesktopState>,
+    out_path: PathBuf,
+) -> Result<PathBuf, String> {
+    desktop_command!(state, {
+        let out_path = path(out_path)?;
+        if out_path.symlink_metadata().is_ok() {
+            return Err("refusing to overwrite an existing public-key output".into());
+        }
+        if out_path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| {
+                [
+                    "vault",
+                    "vault-wal",
+                    "vault-shm",
+                    "vault-journal",
+                    "key",
+                    "bio",
+                    "dpapi",
+                    "kdbx",
+                    "auth",
+                    "sock",
+                ]
+                .iter()
+                .any(|protected| extension.eq_ignore_ascii_case(protected))
+            })
+        {
+            return Err("public-key output uses a protected file extension".into());
+        }
+        let response = send(&state, DaemonRequest::ExportPubkey)?;
+        let public_key = match &response {
+            DaemonResponse::PublicKey { public_key } => public_key,
+            _ => return Err("unexpected daemon response to public-key export".into()),
+        };
+        let mut json = serde_json::to_string_pretty(public_key).map_err(command_error)?;
+        json.push('\n');
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&out_path).map_err(command_error)?;
+        file.write_all(json.as_bytes()).map_err(command_error)?;
+        file.sync_all().map_err(command_error)?;
+        Ok(out_path)
+    })
+}
+
+#[tauri::command]
+async fn backup_keyfile(source_path: PathBuf, dest_path: PathBuf) -> Result<PathBuf, String> {
+    run_blocking(move || {
+        let source_path = path(source_path)?;
+        let dest_path = ensure_expected_extension(path(dest_path)?, Some("coyote-backup.key"));
+        if source_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
+        {
+            return Err("the emergency source must be a .key file".into());
+        }
+        let metadata = std::fs::metadata(&source_path).map_err(command_error)?;
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 64 * 1024 * 1024 {
+            return Err("the emergency keyfile is empty, too large, or not a file".into());
+        }
+        if dest_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
+        {
+            return Err("the backup destination must use the .key extension".into());
+        }
+        if dest_path.symlink_metadata().is_ok() || dest_path == source_path {
+            return Err("the backup destination already exists or matches the source".into());
+        }
+        let bytes = coyote_vault_daemon::Zeroizing::new(
+            std::fs::read(&source_path).map_err(command_error)?,
+        );
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&dest_path).map_err(command_error)?;
+        file.write_all(bytes.as_slice()).map_err(command_error)?;
+        file.sync_all().map_err(command_error)?;
+        Ok(dest_path)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn reveal_in_folder(target_path: PathBuf) -> Result<(), String> {
+    run_blocking(move || {
+        let target_path = path(target_path)?;
+        if !target_path.exists() {
+            return Err("the selected path does not exist".into());
+        }
+        let mut command;
+        #[cfg(target_os = "macos")]
+        {
+            command = Command::new("/usr/bin/open");
+            command.arg("-R").arg(&target_path);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            command = Command::new("explorer.exe");
+            command.arg(format!("/select,{}", target_path.display()));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            command = Command::new("xdg-open");
+            command.arg(target_path.parent().unwrap_or_else(|| Path::new(".")));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = target_path;
+            return Err("revealing files is unsupported on this platform".into());
+        }
+        let status = command.status().map_err(command_error)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("the operating system could not reveal the file".into())
+        }
+    })
+    .await
 }
 
 fn command_error(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+async fn run_blocking<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(command_error)?
 }
 
 fn send(state: &DesktopState, request: DaemonRequest) -> Result<DaemonResponse, String> {
@@ -613,27 +804,138 @@ fn credentials(
     })
 }
 
-fn default_keyfile_path(state: &DesktopState, keyfile_paths: &[PathBuf]) -> Option<PathBuf> {
-    let default = state.state_dir.join("coyote.key");
-    if keyfile_paths.is_empty() && default.is_file() {
-        Some(default)
-    } else {
-        None
+impl DesktopInner {
+    fn default_keyfile_path(
+        &self,
+        vault_path: &Path,
+        keyfile_paths: &[PathBuf],
+    ) -> Option<PathBuf> {
+        if !keyfile_paths.is_empty() {
+            return None;
+        }
+        let active = self
+            .active_keyfile_path
+            .lock()
+            .ok()
+            .and_then(|active| active.clone());
+        let sibling = vault_path
+            .parent()
+            .map(|parent| parent.join("coyote.key"))
+            .unwrap_or_else(|| PathBuf::from("coyote.key"));
+        [
+            active,
+            Some(vault_path.with_extension("key")),
+            Some(sibling),
+            Some(self.state_dir.join("coyote.key")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|path| path != vault_path && path.is_file())
+    }
+}
+
+type DesktopBootstrap = serde_json::Value;
+
+#[tauri::command]
+async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBootstrap, String> {
+    desktop_command!(state, {
+        let preferences = state.state_dir.join("desktop-prefs.json");
+        let remembered_vault_path = std::fs::read(&preferences)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| {
+                value
+                    .get("last_vault_path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(PathBuf::from)
+            })
+            .filter(|path| path.is_file());
+        let home_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let platform = if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else {
+            "other"
+        };
+        Ok(serde_json::json!({
+            "default_vault_path": state.vault_path,
+            "default_keyfile_path": state.state_dir.join("coyote.key"),
+            "remembered_vault_path": remembered_vault_path,
+            "home_dir": home_dir,
+            "platform": platform,
+        }))
+    })
+}
+
+fn remember_vault(state: &DesktopState, vault_path: &Path) -> Result<(), String> {
+    let path = state.state_dir.join("desktop-prefs.json");
+    if path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err("desktop preferences path is not a regular file".into());
+    }
+    let json = serde_json::to_string(&serde_json::json!({
+        "last_vault_path": vault_path,
+    }))
+    .map_err(command_error)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(command_error)?;
+    file.write_all(json.as_bytes()).map_err(command_error)?;
+    file.sync_all().map_err(command_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(command_error)?;
+    }
+    Ok(())
+}
+
+fn set_active_keyfile(state: &DesktopState, path: Option<PathBuf>) {
+    if let Ok(mut active) = state.active_keyfile_path.lock() {
+        *active = path;
     }
 }
 
 #[tauri::command]
-fn ensure_daemon(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
-    send(&state, DaemonRequest::Status)
+async fn inspect_vault(
+    state: State<'_, DesktopState>,
+    vault_path: PathBuf,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::InspectVault {
+                vault_path: path(vault_path)?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn daemon_status(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
-    send(&state, DaemonRequest::Status)
+async fn ensure_daemon(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::Status) })
 }
 
 #[tauri::command]
-fn init_vault(
+async fn daemon_status(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::Status) })
+}
+
+#[tauri::command]
+async fn init_vault(
     state: State<'_, DesktopState>,
     master_password: SensitiveString,
     label: String,
@@ -641,29 +943,36 @@ fn init_vault(
     keyfile_path: Option<PathBuf>,
     generate_keyfile: bool,
 ) -> Result<DaemonResponse, String> {
-    let vault_path = vault_path
-        .map(path)
-        .transpose()?
-        .unwrap_or_else(|| state.vault_path.clone());
-    let keyfile_path = keyfile_path
-        .map(path)
-        .transpose()?
-        .or_else(|| Some(state.state_dir.join("coyote.key")));
-    send(
-        &state,
-        DaemonRequest::InitVault {
-            vault_path,
-            master_password: secret(master_password, false)?,
-            label: required_text(label, "slot label", 64)?,
-            keyfile_path,
-            generate_keyfile,
-        },
-    )
+    desktop_command!(state, {
+        let vault_path = vault_path
+            .map(path)
+            .transpose()?
+            .unwrap_or_else(|| state.vault_path.clone());
+        let keyfile_path = keyfile_path
+            .map(path)
+            .transpose()?
+            .or_else(|| Some(state.state_dir.join("coyote.key")));
+        let response = send(
+            &state,
+            DaemonRequest::InitVault {
+                vault_path: vault_path.clone(),
+                master_password: secret(master_password, false)?,
+                label: required_text(label, "slot label", 64)?,
+                keyfile_path,
+                generate_keyfile,
+            },
+        )?;
+        if let DaemonResponse::Initialized { keyfile_path, .. } = &response {
+            set_active_keyfile(&state, keyfile_path.clone());
+            remember_vault(&state, &vault_path)?;
+        }
+        Ok(response)
+    })
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn unlock_vault(
+async fn unlock_vault(
     state: State<'_, DesktopState>,
     master_password: SensitiveString,
     keyfile_paths: Vec<PathBuf>,
@@ -672,63 +981,84 @@ fn unlock_vault(
     fido2_pin: Option<SensitiveString>,
     vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
-    let vault_path = vault_path
-        .map(path)
-        .transpose()?
-        .unwrap_or_else(|| state.vault_path.clone());
-    let default_keyfile_path = default_keyfile_path(&state, &keyfile_paths);
-    let credentials = credentials(
-        master_password,
-        keyfile_paths,
-        default_keyfile_path,
-        use_yubikey,
-        yubikey_serial,
-        fido2_pin,
-    )?;
-    send(
-        &state,
-        DaemonRequest::UnlockWithFactors {
-            vault_path,
-            credentials,
-            target_slot_id: None,
-        },
-    )
+    desktop_command!(state, {
+        let vault_path = vault_path
+            .map(path)
+            .transpose()?
+            .unwrap_or_else(|| state.vault_path.clone());
+        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+        let active_keyfile = keyfile_paths
+            .first()
+            .cloned()
+            .or_else(|| default_keyfile_path.clone());
+        let credentials = credentials(
+            master_password,
+            keyfile_paths,
+            default_keyfile_path,
+            use_yubikey,
+            yubikey_serial,
+            fido2_pin,
+        )?;
+        let response = send(
+            &state,
+            DaemonRequest::UnlockWithFactors {
+                vault_path: vault_path.clone(),
+                credentials,
+                target_slot_id: None,
+            },
+        )?;
+        if matches!(response, DaemonResponse::Unlocked { .. }) {
+            set_active_keyfile(&state, active_keyfile);
+            remember_vault(&state, &vault_path)?;
+        }
+        Ok(response)
+    })
 }
 
 #[tauri::command]
-fn unlock_biometric(
+async fn unlock_biometric(
     state: State<'_, DesktopState>,
     slot_id: Option<Uuid>,
     yubikey_serial: Option<u32>,
     fido2_pin: Option<SensitiveString>,
     vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
-    let vault_path = vault_path
-        .map(path)
-        .transpose()?
-        .unwrap_or_else(|| state.vault_path.clone());
-    send(
-        &state,
-        DaemonRequest::UnlockWithBiometric {
-            vault_path,
-            slot_id,
-            yubikey_serial,
-            fido2_pin: fido2_pin.map(|pin| secret(pin, true)).transpose()?,
-        },
-    )
+    desktop_command!(state, {
+        let vault_path = vault_path
+            .map(path)
+            .transpose()?
+            .unwrap_or_else(|| state.vault_path.clone());
+        let response = send(
+            &state,
+            DaemonRequest::UnlockWithBiometric {
+                vault_path: vault_path.clone(),
+                slot_id,
+                yubikey_serial,
+                fido2_pin: fido2_pin.map(|pin| secret(pin, true)).transpose()?,
+            },
+        )?;
+        if matches!(response, DaemonResponse::Unlocked { .. }) {
+            remember_vault(&state, &vault_path)?;
+        }
+        Ok(response)
+    })
 }
 
 #[tauri::command]
-fn lock_vault(state: State<'_, DesktopState>, hard: bool) -> Result<DaemonResponse, String> {
-    send(&state, DaemonRequest::Lock { hard })
+async fn lock_vault(state: State<'_, DesktopState>, hard: bool) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let response = send(&state, DaemonRequest::Lock { hard });
+        set_active_keyfile(&state, None);
+        response
+    })
 }
 
 #[tauri::command]
-fn list_items(
+async fn list_items(
     state: State<'_, DesktopState>,
     folder_id: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
-    list_items_impl(&state, folder_id)
+    desktop_command!(state, { list_items_impl(&state, folder_id) })
 }
 
 fn list_items_impl(
@@ -739,16 +1069,18 @@ fn list_items_impl(
 }
 
 #[tauri::command]
-fn get_item(
+async fn get_item(
     state: State<'_, DesktopState>,
     id: Uuid,
     reveal: bool,
 ) -> Result<DaemonResponse, String> {
-    send(&state, DaemonRequest::GetItem { id, reveal })
+    desktop_command!(state, {
+        send(&state, DaemonRequest::GetItem { id, reveal })
+    })
 }
 
 #[tauri::command]
-fn add_item(
+async fn add_item(
     state: State<'_, DesktopState>,
     title: String,
     username: String,
@@ -757,22 +1089,24 @@ fn add_item(
     notes: Option<String>,
     folder_id: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::AddItem {
-            title: required_text(title, "title", 4096)?,
-            username: required_text(username, "username", 4096)?,
-            password: secret(password, true)?,
-            url: optional_text(url, MAX_TEXT_CHARS)?,
-            notes: optional_text(notes, MAX_TEXT_CHARS)?,
-            folder_id,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::AddItem {
+                title: required_text(title, "title", 4096)?,
+                username: required_text(username, "username", 4096)?,
+                password: secret(password, true)?,
+                url: optional_text(url, MAX_TEXT_CHARS)?,
+                notes: optional_text(notes, MAX_TEXT_CHARS)?,
+                folder_id,
+            },
+        )
+    })
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn update_item(
+async fn update_item(
     state: State<'_, DesktopState>,
     id: Uuid,
     title: String,
@@ -782,42 +1116,46 @@ fn update_item(
     notes: Option<String>,
     folder_id: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::UpdateItem {
-            id,
-            title: required_text(title, "title", 4096)?,
-            username: required_text(username, "username", 4096)?,
-            password: secret(password, true)?,
-            url: optional_text(url, MAX_TEXT_CHARS)?,
-            notes: optional_text(notes, MAX_TEXT_CHARS)?,
-            folder_id,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::UpdateItem {
+                id,
+                title: required_text(title, "title", 4096)?,
+                username: required_text(username, "username", 4096)?,
+                password: secret(password, true)?,
+                url: optional_text(url, MAX_TEXT_CHARS)?,
+                notes: optional_text(notes, MAX_TEXT_CHARS)?,
+                folder_id,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn delete_item(state: State<'_, DesktopState>, id: Uuid) -> Result<DaemonResponse, String> {
-    send(&state, DaemonRequest::DeleteItem { id })
+async fn delete_item(state: State<'_, DesktopState>, id: Uuid) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::DeleteItem { id }) })
 }
 
 #[tauri::command]
-fn list_files(
+async fn list_files(
     state: State<'_, DesktopState>,
     folder_id: Option<Uuid>,
     attached_to: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::ListFiles {
-            folder_id,
-            attached_to,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::ListFiles {
+                folder_id,
+                attached_to,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn add_file(
+async fn add_file(
     state: State<'_, DesktopState>,
     input_path: PathBuf,
     filename: String,
@@ -826,36 +1164,40 @@ fn add_file(
     folder_id: Option<Uuid>,
     parent_id: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::AddFileFromPath {
-            input_path: path(input_path)?,
-            filename: required_text(filename, "filename", 255)?,
-            mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".into()),
-            notes: optional_text(notes, MAX_TEXT_CHARS)?,
-            folder_id,
-            parent_id,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::AddFileFromPath {
+                input_path: path(input_path)?,
+                filename: required_text(filename, "filename", 255)?,
+                mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".into()),
+                notes: optional_text(notes, MAX_TEXT_CHARS)?,
+                folder_id,
+                parent_id,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn save_file(
+async fn save_file(
     state: State<'_, DesktopState>,
     file_id: Uuid,
     dest_path: PathBuf,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::SaveFileToPath {
-            file_id,
-            dest_path: path(dest_path)?,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::SaveFileToPath {
+                file_id,
+                dest_path: path(dest_path)?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn update_file(
+async fn update_file(
     state: State<'_, DesktopState>,
     file_id: Uuid,
     filename: String,
@@ -864,156 +1206,182 @@ fn update_file(
     folder_id: Option<Uuid>,
     parent_id: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::UpdateFileMetadata {
-            file_id,
-            filename: required_text(filename, "filename", 255)?,
-            mime_type: required_text(mime_type, "MIME type", 127)?,
-            notes: optional_text(notes, MAX_TEXT_CHARS)?,
-            folder_id,
-            parent_id,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::UpdateFileMetadata {
+                file_id,
+                filename: required_text(filename, "filename", 255)?,
+                mime_type: required_text(mime_type, "MIME type", 127)?,
+                notes: optional_text(notes, MAX_TEXT_CHARS)?,
+                folder_id,
+                parent_id,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn replace_file(
+async fn replace_file(
     state: State<'_, DesktopState>,
     file_id: Uuid,
     input_path: PathBuf,
     filename: Option<String>,
     mime_type: Option<String>,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::ReplaceFileFromPath {
-            file_id,
-            input_path: path(input_path)?,
-            filename: filename
-                .map(|value| required_text(value, "filename", 255))
-                .transpose()?,
-            mime_type: mime_type
-                .map(|value| required_text(value, "MIME type", 127))
-                .transpose()?,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::ReplaceFileFromPath {
+                file_id,
+                input_path: path(input_path)?,
+                filename: filename
+                    .map(|value| required_text(value, "filename", 255))
+                    .transpose()?,
+                mime_type: mime_type
+                    .map(|value| required_text(value, "MIME type", 127))
+                    .transpose()?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn delete_file(state: State<'_, DesktopState>, file_id: Uuid) -> Result<DaemonResponse, String> {
-    send(&state, DaemonRequest::DeleteFile { file_id })
+async fn delete_file(
+    state: State<'_, DesktopState>,
+    file_id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::DeleteFile { file_id })
+    })
 }
 
 #[tauri::command]
-fn list_folders(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
-    send(&state, DaemonRequest::ListSharedFolders)
+async fn list_folders(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::ListSharedFolders) })
 }
 
 #[tauri::command]
-fn create_folder(state: State<'_, DesktopState>, name: String) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::CreateSharedFolder {
-            name: required_text(name, "folder name", 256)?,
-        },
-    )
+async fn create_folder(
+    state: State<'_, DesktopState>,
+    name: String,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::CreateSharedFolder {
+                name: required_text(name, "folder name", 256)?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn invite_folder_member(
+async fn invite_folder_member(
     state: State<'_, DesktopState>,
     folder_id: Uuid,
     member_label: String,
     recipient: RecipientKeyBundle,
     out_path: PathBuf,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::InviteFolderMemberToPath {
-            folder_id,
-            member_label: required_text(member_label, "member label", 64)?,
-            recipient,
-            out_path: path(out_path)?,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::InviteFolderMemberToPath {
+                folder_id,
+                member_label: required_text(member_label, "member label", 64)?,
+                recipient,
+                out_path: path(out_path)?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn accept_folder_invite(
+async fn accept_folder_invite(
     state: State<'_, DesktopState>,
     input_path: PathBuf,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::AcceptFolderInviteFromPath {
-            input_path: path(input_path)?,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::AcceptFolderInviteFromPath {
+                input_path: path(input_path)?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn sync_out_folder(
+async fn sync_out_folder(
     state: State<'_, DesktopState>,
     folder_id: Uuid,
     out_path: PathBuf,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::SyncOutFolderToPath {
-            folder_id,
-            out_path: path(out_path)?,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::SyncOutFolderToPath {
+                folder_id,
+                out_path: path(out_path)?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn sync_in_folder(
+async fn sync_in_folder(
     state: State<'_, DesktopState>,
     input_path: PathBuf,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::SyncInFolderFromPath {
-            input_path: path(input_path)?,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::SyncInFolderFromPath {
+                input_path: path(input_path)?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn sync_export(
+async fn sync_export(
     state: State<'_, DesktopState>,
     out_path: PathBuf,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::SyncExportToPath {
-            out_path: path(out_path)?,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::SyncExportToPath {
+                out_path: path(out_path)?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn sync_merge(
+async fn sync_merge(
     state: State<'_, DesktopState>,
     input_path: PathBuf,
 ) -> Result<DaemonResponse, String> {
-    send(
-        &state,
-        DaemonRequest::SyncMergeFromPath {
-            input_path: path(input_path)?,
-        },
-    )
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::SyncMergeFromPath {
+                input_path: path(input_path)?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
-fn list_slots(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
-    send(&state, DaemonRequest::ListSlots)
+async fn list_slots(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::ListSlots) })
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn enroll_biometric(
+async fn enroll_biometric(
     state: State<'_, DesktopState>,
     device_label: String,
     current_password: SensitiveString,
@@ -1026,30 +1394,113 @@ fn enroll_biometric(
     new_yubikey_serial: Option<u32>,
     new_fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
-    let default_keyfile_path = default_keyfile_path(&state, &keyfile_paths);
-    send(
-        &state,
-        DaemonRequest::EnrollBiometricSlot {
-            device_label: required_text(device_label, "device label", 64)?,
-            current: credentials(
-                current_password,
-                keyfile_paths,
-                default_keyfile_path,
-                use_yubikey,
-                yubikey_serial,
-                fido2_pin,
-            )?,
-            yubikey_slot,
-            yubikey_fido2,
-            new_yubikey_serial,
-            new_fido2_pin: new_fido2_pin.map(|pin| secret(pin, true)).transpose()?,
-        },
-    )
+    desktop_command!(state, {
+        let vault_path = state.vault_path.clone();
+        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+        send(
+            &state,
+            DaemonRequest::EnrollBiometricSlot {
+                device_label: required_text(device_label, "device label", 64)?,
+                current: credentials(
+                    current_password,
+                    keyfile_paths,
+                    default_keyfile_path,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+                yubikey_slot,
+                yubikey_fido2,
+                new_yubikey_serial,
+                new_fido2_pin: new_fido2_pin.map(|pin| secret(pin, true)).transpose()?,
+            },
+        )
+    })
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn revoke_slot(
+async fn add_unlock_slot(
+    state: State<'_, DesktopState>,
+    label: String,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    new_password: Option<SensitiveString>,
+    new_keyfile_path: Option<PathBuf>,
+    generate_keyfile: bool,
+    reuse_current_keyfiles: bool,
+    yubikey_slot: Option<u8>,
+    yubikey_fido2: bool,
+    new_yubikey_serial: Option<u32>,
+    new_fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let vault_path = state.vault_path.clone();
+        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+        send(
+            &state,
+            DaemonRequest::AddUnlockSlot {
+                label: required_text(label, "slot label", 64)?,
+                current: credentials(
+                    current_password,
+                    keyfile_paths,
+                    default_keyfile_path,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+                new_password: new_password
+                    .map(|password| secret(password, false))
+                    .transpose()?,
+                new_keyfile_path: new_keyfile_path.map(path).transpose()?,
+                generate_keyfile,
+                reuse_current_keyfiles,
+                yubikey_slot,
+                yubikey_fido2,
+                new_yubikey_serial,
+                new_fido2_pin: new_fido2_pin.map(|pin| secret(pin, true)).transpose()?,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn rotate_master_password(
+    state: State<'_, DesktopState>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    new_password: SensitiveString,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let vault_path = state.vault_path.clone();
+        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+        send(
+            &state,
+            DaemonRequest::RotateMasterPassword {
+                current: credentials(
+                    current_password,
+                    keyfile_paths,
+                    default_keyfile_path,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+                new_password: secret(new_password, false)?,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn revoke_slot(
     state: State<'_, DesktopState>,
     slot_id: Uuid,
     allow_active: bool,
@@ -1060,29 +1511,32 @@ fn revoke_slot(
     yubikey_serial: Option<u32>,
     fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
-    let default_keyfile_path = default_keyfile_path(&state, &keyfile_paths);
-    let current = credentials(
-        current_password,
-        keyfile_paths,
-        default_keyfile_path,
-        use_yubikey,
-        yubikey_serial,
-        fido2_pin,
-    )?;
-    let request = if biometric {
-        DaemonRequest::RevokeBiometricSlot {
-            slot_id,
-            allow_active,
-            current,
-        }
-    } else {
-        DaemonRequest::RevokeSlot {
-            slot_id,
-            allow_active,
-            current,
-        }
-    };
-    send(&state, request)
+    desktop_command!(state, {
+        let vault_path = state.vault_path.clone();
+        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+        let current = credentials(
+            current_password,
+            keyfile_paths,
+            default_keyfile_path,
+            use_yubikey,
+            yubikey_serial,
+            fido2_pin,
+        )?;
+        let request = if biometric {
+            DaemonRequest::RevokeBiometricSlot {
+                slot_id,
+                allow_active,
+                current,
+            }
+        } else {
+            DaemonRequest::RevokeSlot {
+                slot_id,
+                allow_active,
+                current,
+            }
+        };
+        send(&state, request)
+    })
 }
 
 pub fn run() -> Result<(), tauri::Error> {
@@ -1118,8 +1572,12 @@ pub fn run() -> Result<(), tauri::Error> {
         })
         .invoke_handler(tauri::generate_handler![
             ensure_daemon,
+            desktop_bootstrap,
+            inspect_vault,
             choose_file,
             choose_save_file,
+            backup_keyfile,
+            reveal_in_folder,
             load_public_key,
             save_public_key,
             copy_secret,
@@ -1150,6 +1608,8 @@ pub fn run() -> Result<(), tauri::Error> {
             sync_merge,
             list_slots,
             enroll_biometric,
+            add_unlock_slot,
+            rotate_master_password,
             revoke_slot
         ])
         .build(tauri::generate_context!())?;
@@ -1175,16 +1635,36 @@ pub fn run() -> Result<(), tauri::Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{path::PathBuf, sync::Arc, time::Duration};
 
     use coyote_vault_daemon::{DaemonServer, ServerConfig, biometrics::SimulatedBiometricProvider};
     use tempfile::TempDir;
 
     use super::{
-        DesktopState, connect_verified, dialog_output, linux_clipboard_candidates, list_items_impl,
-        optional_text, path, required_text, secret,
+        DesktopInner, DesktopState, connect_verified, dialog_output, ensure_expected_extension,
+        linux_clipboard_candidates, list_items_impl, optional_text, path, required_text, secret,
     };
     use coyote_vault_daemon::protocol::SensitiveString;
+
+    fn desktop_state(
+        runtime_dir: PathBuf,
+        state_dir: PathBuf,
+        vault_path: PathBuf,
+    ) -> DesktopState {
+        DesktopState {
+            inner: Arc::new(DesktopInner {
+                runtime_dir,
+                state_dir,
+                vault_path,
+                start_daemon: false,
+                spawn_lock: std::sync::Mutex::new(()),
+                client_cache: std::sync::Mutex::new(None),
+                clipboard_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                clipboard_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                active_keyfile_path: std::sync::Mutex::new(None),
+            }),
+        }
+    }
 
     #[test]
     fn input_sanitization_rejects_controls_and_oversized_fields() {
@@ -1198,6 +1678,29 @@ mod tests {
         let resolved = path(std::path::PathBuf::from("relative.vault")).unwrap();
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with("relative.vault"));
+    }
+
+    #[test]
+    fn expected_extensions_and_cli_sibling_keyfiles_are_preserved() {
+        assert_eq!(
+            ensure_expected_extension("coyote", Some("coyote.key")),
+            PathBuf::from("coyote.key")
+        );
+        assert_eq!(
+            ensure_expected_extension("my-key.key", Some("coyote.key")),
+            PathBuf::from("my-key.key")
+        );
+        let directory = TempDir::new().unwrap();
+        let vault = directory.path().join("cli-created.vault");
+        let sibling = directory.path().join("coyote.key");
+        std::fs::write(&vault, b"vault placeholder").unwrap();
+        std::fs::write(&sibling, b"keyfile placeholder").unwrap();
+        let state = desktop_state(
+            directory.path().join("runtime"),
+            directory.path().join("state"),
+            vault.clone(),
+        );
+        assert_eq!(state.default_keyfile_path(&vault, &[]), Some(sibling));
     }
 
     #[test]
@@ -1286,16 +1789,11 @@ mod tests {
         config.idle_timeout = Duration::from_secs(60);
         let _server =
             DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
-        let state = DesktopState {
-            runtime_dir: directory.path().join("runtime"),
-            state_dir: directory.path().join("state"),
-            vault_path: directory.path().join("test.vault"),
-            start_daemon: false,
-            spawn_lock: std::sync::Mutex::new(()),
-            client_cache: std::sync::Mutex::new(None),
-            clipboard_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            clipboard_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let state = desktop_state(
+            directory.path().join("runtime"),
+            directory.path().join("state"),
+            directory.path().join("test.vault"),
+        );
         let error = list_items_impl(&state, None).err().unwrap();
         assert_eq!(error, "authentication failed or vault data tampered");
         assert!(!error.contains("DEK"));
@@ -1332,16 +1830,7 @@ mod tests {
                 generate_keyfile: true,
             })
             .unwrap();
-        let state = DesktopState {
-            runtime_dir: runtime.clone(),
-            state_dir,
-            vault_path: vault_path.clone(),
-            start_daemon: false,
-            spawn_lock: std::sync::Mutex::new(()),
-            client_cache: std::sync::Mutex::new(None),
-            clipboard_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            clipboard_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let state = desktop_state(runtime.clone(), state_dir, vault_path.clone());
         state
             .cache_client(coyote_vault_daemon::DaemonClient::connect(&runtime).unwrap())
             .unwrap();

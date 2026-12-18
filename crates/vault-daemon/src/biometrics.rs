@@ -213,6 +213,31 @@ pub fn biometric_directory(state_dir: &Path) -> PathBuf {
     state_dir.join(BIOMETRIC_DIRECTORY)
 }
 
+pub fn enrolled_biometric_slot_ids(state_dir: &Path) -> Vec<Uuid> {
+    let Ok(entries) = fs::read_dir(biometric_directory(state_dir)) else {
+        return Vec::new();
+    };
+    let mut ids = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_file() || file_type.is_symlink() {
+                return None;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some(BIOMETRIC_SUFFIX) {
+                return None;
+            }
+            path.file_stem()
+                .and_then(|value| value.to_str())
+                .and_then(|value| Uuid::parse_str(value).ok())
+        })
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 pub fn enroll_biometric_slot(
     vault: &mut Vault,
     current_factors: UnlockFactors<'_>,
@@ -529,8 +554,16 @@ mod platform {
 ObjC.import('Foundation');
 ObjC.import('LocalAuthentication');
 const context = $.LAContext.alloc.init;
-const error = Ref();
-context.canEvaluatePolicyError(1, error) ? 'available' : 'unavailable';
+let ok = false;
+try {
+    ok = Boolean(context.canEvaluatePolicyError(1, $()));
+} catch (_e1) {}
+if (!ok) {
+    try {
+        ok = Boolean(context.canEvaluatePolicyError(2, $()));
+    } catch (_e2) {}
+}
+ok ? 'available' : 'unavailable';
 "#;
         Command::new("/usr/bin/osascript")
             .args(["-l", "JavaScript", "-e", script])
@@ -556,10 +589,16 @@ const env = $.NSProcessInfo.processInfo.environment;
 const raw = env.objectForKey('COYOTE_BIO_REASON');
 const reason = raw.isNil() ? 'Authenticate Coyote Vault' : ObjC.unwrap(raw);
 const context = $.LAContext.alloc.init;
+let policy = 1;
+try {
+    if (!context.canEvaluatePolicyError(1, $())) {
+        policy = 2;
+    }
+} catch (_e) {}
 let completed = false;
 let accepted = false;
 const deadline = Date.now() + 60000;
-context.evaluatePolicyLocalizedReasonReply(1, reason, function(success, _error) {
+context.evaluatePolicyLocalizedReasonReply(policy, reason, function(success, _error) {
     accepted = Boolean(success);
     completed = true;
 });

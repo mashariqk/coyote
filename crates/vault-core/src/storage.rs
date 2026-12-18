@@ -156,6 +156,14 @@ pub struct KeySlotSummary {
     pub created_at_unix: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreAuthSlotInfo {
+    pub slot_id: Uuid,
+    pub requires_keyfile: bool,
+    pub requires_yubikey: bool,
+    pub is_fido2: bool,
+}
+
 struct Header {
     wrapped_identity: DerivedAeadEnvelope,
     slots_manifest: DerivedAeadEnvelope,
@@ -228,6 +236,24 @@ impl Vault {
 
     pub fn open_with_factors(path: &Path, factors: UnlockFactors<'_>) -> Result<Self, VaultError> {
         Self::open_with_default_keyfile_fallback(path, factors, None)
+    }
+
+    pub fn inspect_preauth_slots(path: &Path) -> Result<Vec<PreAuthSlotInfo>, VaultError> {
+        let conn = open_connection(path, false)?;
+        let _header = read_header(&conn)?;
+        let slots = read_slots(&conn)?;
+        Ok(slots
+            .into_iter()
+            .map(|slot| PreAuthSlotInfo {
+                slot_id: slot.slot_id,
+                requires_keyfile: slot.factor_mask & FACTOR_KEYFILE != 0,
+                requires_yubikey: slot.factor_mask & FACTOR_YUBIKEY != 0,
+                is_fido2: matches!(
+                    slot.yubikey_config,
+                    Some(YubiKeyConfig::Fido2HmacSecret { .. })
+                ),
+            })
+            .collect())
     }
 
     pub fn slot_requires_yubikey(path: &Path, slot_id: &Uuid) -> Result<Option<bool>, VaultError> {

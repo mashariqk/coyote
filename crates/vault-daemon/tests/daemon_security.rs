@@ -870,3 +870,144 @@ fn test_shutdown_blocks_subsequent_session_operations_immediately() {
         DaemonResponse::Status { ref status } if status.state == SessionState::ColdLocked
     ));
 }
+
+#[test]
+fn test_inspect_vault_detects_cli_sibling_keyfile_and_enrolled_biometric_slots() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let sibling = directory.path().join("coyote.key");
+    initialize_at(&client, &directory.path().join("test.vault"), &sibling);
+    enroll_without_hardware(&client, &sibling, "this-device");
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    let response = client
+        .request(&DaemonRequest::InspectVault {
+            vault_path: directory.path().join("test.vault"),
+        })
+        .unwrap();
+    let expected = fs::canonicalize(&sibling).unwrap();
+    assert!(matches!(
+        response,
+        DaemonResponse::VaultInspection { ref inspection } if inspection.vault_exists
+            && inspection.valid_vault
+            && inspection.biometric_enrolled
+            && !inspection.biometric_requires_yubikey
+            && inspection.detected_keyfile_path.as_ref() == Some(&expected)
+    ));
+}
+
+#[test]
+fn test_add_unlock_slot_and_rotate_master_password_over_ipc() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start_with_providers(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let primary = initialize(&client, directory.path());
+    let yubikey = client
+        .request(&DaemonRequest::AddUnlockSlot {
+            label: "My YubiKey".into(),
+            current: credentials(directory.path()),
+            new_password: None,
+            new_keyfile_path: None,
+            generate_keyfile: false,
+            reuse_current_keyfiles: false,
+            yubikey_slot: Some(2),
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+    let yubikey_id = match yubikey {
+        DaemonResponse::SlotAdded { slot_id, .. } => slot_id,
+        _ => unreachable!(),
+    };
+    assert_ne!(yubikey_id, primary);
+
+    let backup_path = directory.path().join("backup.key");
+    let backup = client
+        .request(&DaemonRequest::AddUnlockSlot {
+            label: "Emergency backup".into(),
+            current: credentials(directory.path()),
+            new_password: Some(SensitiveString::new("independent backup password")),
+            new_keyfile_path: Some(backup_path.clone()),
+            generate_keyfile: true,
+            reuse_current_keyfiles: false,
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+    let resolved_backup = fs::canonicalize(&backup_path).unwrap();
+    assert!(matches!(
+        backup,
+        DaemonResponse::SlotAdded { ref keyfile_path, .. } if keyfile_path.as_ref() == Some(&resolved_backup)
+    ));
+    assert!(backup_path.is_file());
+
+    let rotated = client
+        .request(&DaemonRequest::RotateMasterPassword {
+            current: credentials(directory.path()),
+            new_password: SensitiveString::new("rotated primary password"),
+        })
+        .unwrap();
+    assert!(matches!(
+        rotated,
+        DaemonResponse::PasswordRotated { slot_id } if slot_id == primary
+    ));
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::Lock { hard: false })
+            .unwrap(),
+        DaemonResponse::Locked {
+            state: SessionState::ColdLocked
+        }
+    ));
+
+    let mut primary_new = credentials(directory.path());
+    primary_new.master_password = SensitiveString::new("rotated primary password");
+    assert!(matches!(
+        client.request(&DaemonRequest::UnlockWithFactors {
+            vault_path: directory.path().join("test.vault"),
+            credentials: primary_new,
+            target_slot_id: Some(primary),
+        }).unwrap(),
+        DaemonResponse::Unlocked { slot_id, .. } if slot_id == primary
+    ));
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    let mut yubikey_credentials = credentials(directory.path());
+    yubikey_credentials.keyfile_paths.clear();
+    yubikey_credentials.use_yubikey = true;
+    assert!(matches!(
+        client.request(&DaemonRequest::UnlockWithFactors {
+            vault_path: directory.path().join("test.vault"),
+            credentials: yubikey_credentials,
+            target_slot_id: Some(yubikey_id),
+        }).unwrap(),
+        DaemonResponse::Unlocked { slot_id, .. } if slot_id == yubikey_id
+    ));
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    let mut backup_credentials = credentials_at(&backup_path);
+    backup_credentials.master_password = SensitiveString::new("independent backup password");
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                vault_path: directory.path().join("test.vault"),
+                credentials: backup_credentials,
+                target_slot_id: None,
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { .. }
+    ));
+}

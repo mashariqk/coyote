@@ -3247,3 +3247,65 @@ fn test_debug_redacts_vault_record_passwords_notes_and_local_file_keys() {
     assert!(formatted.contains("[REDACTED]"));
     assert!(formatted.contains("public-block-ids"));
 }
+
+#[test]
+fn test_inspect_preauth_slots_reports_keyfile_otp_and_fido2_without_creating_vaults() {
+    let directory = TempDir::new().unwrap();
+    let keyfile_path = directory.path().join("keyfile.vault");
+    let (_vault, _key) = init_vault(&keyfile_path, OLD_PASSWORD);
+    let keyfile_slots = Vault::inspect_preauth_slots(&keyfile_path).unwrap();
+    assert_eq!(keyfile_slots.len(), 1);
+    assert!(keyfile_slots[0].requires_keyfile);
+    assert!(!keyfile_slots[0].requires_yubikey);
+    assert!(!keyfile_slots[0].is_fido2);
+
+    let otp_path = directory.path().join("otp.vault");
+    let hardware = SimulatedYubiKey::new([0x31; 20], [0x32; 32], None, vec![0x33; 32]).unwrap();
+    let otp = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot2,
+        serial: None,
+    };
+    let _otp_vault = Vault::init_with_enrollment(
+        &otp_path,
+        NewSlotEnrollment {
+            label: "otp".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: None,
+            yubikey: Some((&otp, &hardware)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    let otp_slots = Vault::inspect_preauth_slots(&otp_path).unwrap();
+    assert_eq!(otp_slots.len(), 1);
+    assert!(!otp_slots[0].requires_keyfile);
+    assert!(otp_slots[0].requires_yubikey);
+    assert!(!otp_slots[0].is_fido2);
+
+    let fido_path = directory.path().join("fido.vault");
+    let keyfile = derive_keyfile_slices_factor(&[b"three-factor-keyfile"]).unwrap();
+    let fido = YubiKeyConfig::Fido2HmacSecret {
+        rp_id: "coyote.local".into(),
+        credential_id: vec![0x33; 32],
+    };
+    let _fido_vault = Vault::init_with_enrollment(
+        &fido_path,
+        NewSlotEnrollment {
+            label: "three-factor".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: Some(&keyfile),
+            yubikey: Some((&fido, &hardware)),
+            kdf_params: fast_params(),
+        },
+    )
+    .unwrap();
+    let fido_slots = Vault::inspect_preauth_slots(&fido_path).unwrap();
+    assert_eq!(fido_slots.len(), 1);
+    assert!(fido_slots[0].requires_keyfile);
+    assert!(fido_slots[0].requires_yubikey);
+    assert!(fido_slots[0].is_fido2);
+
+    let missing = directory.path().join("missing.vault");
+    assert!(Vault::inspect_preauth_slots(&missing).is_err());
+    assert!(!missing.exists());
+}

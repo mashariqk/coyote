@@ -83,8 +83,8 @@ Isolating all cryptography and storage inside `vault-core` keeps one audited eng
 
 | Edition | Archive / Build Command | Included Features & Dependencies |
 | :--- | :--- | :--- |
-| **Standard Edition (default)** | `coyote-v0.2.1-<target>` or `cargo build --release` | Core PQC vault, single/multi-keyfiles, YubiKey OTP (`ykman`), and KeePassXC `.kdbx` import. No external C headers beyond bundled SQLite; Linux release archives are static `musl` binaries. |
-| **Full Hardware (`-fido2`)** | `coyote-v0.2.1-<target>-fido2` or `cargo build --release --all-features` | Standard plus direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links C `hidapi` and `ring`; Linux source builds require `libudev-dev` and `pkg-config`. |
+| **Standard Edition (default)** | `coyote-v0.2.2-<target>` or `cargo build --release` | Core PQC vault, single/multi-keyfiles, YubiKey OTP (`ykman`), and KeePassXC `.kdbx` import. No external C headers beyond bundled SQLite; Linux release archives are static `musl` binaries. |
+| **Full Hardware (`-fido2`)** | `coyote-v0.2.2-<target>-fido2` or `cargo build --release --all-features` | Standard plus direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links C `hidapi` and `ring`; Linux source builds require `libudev-dev` and `pkg-config`. |
 | **Minimal Pure-Core** | `cargo build --release --no-default-features` | Core PQC vault, single/multi-keyfiles, and YubiKey OTP (`ykman`). Strips KDBX/XML/deflate parsers, legacy KDBX import ciphers, `hidapi`, and `ring`. |
 
 ### crates.io Packages
@@ -104,7 +104,7 @@ Download `SHA256SUMS.txt` and the selected archive from the same GitHub Release:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify coyote-v0.2.1-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
+gh attestation verify coyote-v0.2.2-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
 ```
 
 ### Platform-Specific Hardware & OS Notes

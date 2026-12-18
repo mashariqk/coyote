@@ -32,8 +32,8 @@ use coyote_vault_core::{
     pqc::RecipientKeyBundle,
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
-        FORMAT_VERSION, NewSlotEnrollment, UnlockFactors, Vault, validate_folder_name,
-        validate_slot_label,
+        FORMAT_VERSION, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
+        validate_folder_name, validate_slot_label,
     },
     sync::{EncryptedSyncBundle, HlcTimestamp, SyncMergeReport},
 };
@@ -45,13 +45,14 @@ use zeroize::Zeroizing;
 use crate::{
     biometrics::{
         BiometricProvider, SystemBiometricProvider, biometric_file, create_private_directory,
-        enroll_biometric_slot, revoke_biometric_slot, zero_wipe_and_remove_file,
+        enroll_biometric_slot, enrolled_biometric_slot_ids, revoke_biometric_slot,
+        zero_wipe_and_remove_file,
     },
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
     protocol::{
         AuthBootstrapFile, DaemonErrorKind, DaemonRequest, DaemonResponse, FactorCredentials,
         FileSummaryView, ItemSummaryView, ItemView, KeySlotView, SensitiveString, SessionState,
-        SharedFolderView, SyncReportView,
+        SharedFolderView, SyncReportView, VaultInspectionView,
     },
     session::Session,
 };
@@ -785,6 +786,7 @@ fn process_request(
         DaemonRequest::Status => Ok(DaemonResponse::Status {
             status: lock_session(inner)?.status(now)?,
         }),
+        DaemonRequest::InspectVault { ref vault_path } => inspect_vault(inner, vault_path),
         DaemonRequest::UnlockWithFactors {
             ref vault_path,
             ref credentials,
@@ -1128,6 +1130,35 @@ fn process_request(
             })?;
             Ok(DaemonResponse::Slots { slots })
         }
+        DaemonRequest::AddUnlockSlot {
+            ref label,
+            ref current,
+            ref new_password,
+            ref new_keyfile_path,
+            generate_keyfile,
+            reuse_current_keyfiles,
+            yubikey_slot,
+            yubikey_fido2,
+            new_yubikey_serial,
+            ref new_fido2_pin,
+        } => add_unlock_slot(
+            inner,
+            label,
+            current,
+            new_password,
+            new_keyfile_path,
+            generate_keyfile,
+            reuse_current_keyfiles,
+            yubikey_slot,
+            yubikey_fido2,
+            new_yubikey_serial,
+            new_fido2_pin,
+            now,
+        ),
+        DaemonRequest::RotateMasterPassword {
+            ref current,
+            ref new_password,
+        } => rotate_master_password(inner, current, new_password, now),
         DaemonRequest::RevokeSlot {
             slot_id,
             allow_active,
@@ -1264,6 +1295,77 @@ fn process_request(
             Ok(DaemonResponse::Compacted { count })
         }
     }
+}
+
+fn inspect_vault(
+    inner: &Arc<ServerInner>,
+    vault_path: &Path,
+) -> Result<DaemonResponse, VaultError> {
+    let resolved_vault_path = if vault_path.parent().is_some_and(|parent| parent.exists()) {
+        resolve_path_preserving_leaf(vault_path)?
+    } else {
+        vault_path.to_path_buf()
+    };
+    let vault_exists = resolved_vault_path.is_file();
+    let detected_keyfile_path = [
+        resolved_vault_path.with_extension("key"),
+        resolved_vault_path
+            .parent()
+            .map(|parent| parent.join("coyote.key"))
+            .unwrap_or_else(|| PathBuf::from("coyote.key")),
+        inner.state_dir.join("coyote.key"),
+    ]
+    .into_iter()
+    .find(|path| {
+        path != &resolved_vault_path
+            && fs::metadata(path).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.len() > 0 && metadata.len() <= MAX_KEYFILE_BYTES
+            })
+    });
+    let mut inspection = VaultInspectionView {
+        vault_path: resolved_vault_path.clone(),
+        vault_exists,
+        valid_vault: false,
+        biometric_available: inner.biometric.is_available(),
+        biometric_backend: inner.biometric.backend_name().to_owned(),
+        biometric_enrolled: false,
+        biometric_requires_yubikey: false,
+        biometric_requires_fido2: false,
+        detected_keyfile_path,
+        password_requires_keyfile: false,
+        password_only_yubikey: false,
+        has_yubikey_slot: false,
+        has_fido2_slot: false,
+    };
+    if vault_exists && let Ok(slots) = Vault::inspect_preauth_slots(&resolved_vault_path) {
+        inspection.valid_vault = true;
+        let enrolled = enrolled_biometric_slot_ids(&inner.state_dir);
+        let biometric_slots = slots
+            .iter()
+            .filter(|slot| enrolled.contains(&slot.slot_id))
+            .collect::<Vec<_>>();
+        inspection.biometric_enrolled = !biometric_slots.is_empty();
+        inspection.biometric_requires_yubikey =
+            !biometric_slots.is_empty() && biometric_slots.iter().all(|slot| slot.requires_yubikey);
+        inspection.biometric_requires_fido2 = !biometric_slots.is_empty()
+            && biometric_slots
+                .iter()
+                .all(|slot| slot.requires_yubikey && slot.is_fido2);
+        let mut non_bio_slots = slots
+            .iter()
+            .filter(|slot| !enrolled.contains(&slot.slot_id))
+            .collect::<Vec<_>>();
+        if non_bio_slots.is_empty() {
+            non_bio_slots = slots.iter().collect();
+        }
+        inspection.password_requires_keyfile =
+            !non_bio_slots.is_empty() && non_bio_slots.iter().all(|slot| slot.requires_keyfile);
+        inspection.password_only_yubikey =
+            !non_bio_slots.is_empty() && non_bio_slots.iter().all(|slot| slot.requires_yubikey);
+        inspection.has_yubikey_slot = slots.iter().any(|slot| slot.requires_yubikey);
+        inspection.has_fido2_slot = slots.iter().any(|slot| slot.is_fido2);
+    }
+    Ok(DaemonResponse::VaultInspection { inspection })
 }
 
 fn init_vault(
@@ -1435,6 +1537,182 @@ impl PreparedCredentials {
             target_slot_id,
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_unlock_slot(
+    inner: &Arc<ServerInner>,
+    label: &str,
+    current: &FactorCredentials,
+    new_password: &Option<SensitiveString>,
+    new_keyfile_path: &Option<PathBuf>,
+    generate_keyfile: bool,
+    reuse_current_keyfiles: bool,
+    yubikey_slot: Option<u8>,
+    yubikey_fido2: bool,
+    new_yubikey_serial: Option<u32>,
+    new_fido2_pin: &Option<SensitiveString>,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    validate_slot_label(label)?;
+    if new_keyfile_path.is_none()
+        && !reuse_current_keyfiles
+        && yubikey_slot.is_none()
+        && !yubikey_fido2
+    {
+        return Err(VaultError::Crypto(
+            "a new unlock slot requires a possession factor",
+        ));
+    }
+    if new_keyfile_path.is_some() && reuse_current_keyfiles {
+        return Err(VaultError::Crypto(
+            "choose either a new keyfile or the current keyfile",
+        ));
+    }
+    if generate_keyfile && new_keyfile_path.is_none() {
+        return Err(VaultError::InvalidKeyfile(
+            "a generated keyfile requires an output path".into(),
+        ));
+    }
+    if let Some(password) = new_password {
+        validate_master_password(password)?;
+    }
+    let new_keyfile_path = new_keyfile_path
+        .as_ref()
+        .map(|path| resolve_path_preserving_leaf(path))
+        .transpose()?;
+    if generate_keyfile && let Some(path) = &new_keyfile_path {
+        validate_parent_directory(path)?;
+        if path.symlink_metadata().is_ok() {
+            return Err(VaultError::Crypto("generated keyfile path already exists"));
+        }
+    }
+    let new_pin = new_fido2_pin
+        .as_ref()
+        .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
+    let hardware = hardware_config(
+        inner.hardware_factory.as_ref(),
+        new_yubikey_serial,
+        new_pin,
+        yubikey_slot,
+        yubikey_fido2,
+    )?;
+    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let mut session = lock_session(inner)?;
+    let vault_path = resolve_path_preserving_leaf(&session.current_vault_path(now)?)?;
+    let runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
+    let biometrics =
+        resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
+    let sidecars = ["-wal", "-shm", "-journal"].map(|suffix| {
+        let mut path = vault_path.as_os_str().to_os_string();
+        path.push(suffix);
+        PathBuf::from(path)
+    });
+    if let Some(path) = &new_keyfile_path
+        && (path.starts_with(&runtime)
+            || path.starts_with(&biometrics)
+            || path == &vault_path
+            || sidecars.contains(path))
+    {
+        return Err(VaultError::Crypto(
+            "keyfile path overlaps protected daemon state",
+        ));
+    }
+    let slot_password = SecretString::from(
+        new_password
+            .as_ref()
+            .unwrap_or(&current.master_password)
+            .as_str()
+            .to_owned(),
+    );
+    let mut generated = false;
+    let outcome = session.with_vault_mut(now, |vault| {
+        prepared.apply_default_keyfile(vault.unlocked_slot_requires_keyfile());
+        let active = vault.unlocked_via_slot_id();
+        vault.add_slot_with(prepared.factors(Some(active)), || {
+            let keyfile_factor = if let Some(path) = &new_keyfile_path {
+                if generate_keyfile {
+                    write_new_private_file(path, generate_keyfile_bytes()?.as_bytes())?;
+                    generated = true;
+                }
+                Some(derive_keyfiles_factor(&[path.as_path()])?)
+            } else if reuse_current_keyfiles {
+                let reused = derive_optional_keyfiles(&current.keyfile_paths)?.or_else(|| {
+                    current
+                        .default_keyfile_path
+                        .as_ref()
+                        .and_then(|path| derive_keyfiles_factor(&[path.as_path()]).ok())
+                });
+                if reused.is_none() {
+                    return Err(VaultError::InvalidKeyfile(
+                        "the active keyfile is required to reuse it".into(),
+                    ));
+                }
+                reused
+            } else {
+                None
+            };
+            Ok(OwnedSlotEnrollment {
+                label: label.to_owned(),
+                master_password: slot_password,
+                keyfile_factor,
+                yubikey: hardware
+                    .as_ref()
+                    .map(|(config, provider)| (config.clone(), provider.as_ref())),
+                kdf_params: fresh_kdf_params(inner)?,
+            })
+        })
+    });
+    if outcome.is_err()
+        && generated
+        && let Some(path) = &new_keyfile_path
+    {
+        let _ = zero_wipe_and_remove_file(path);
+    }
+    let slot_id = outcome?;
+    Ok(DaemonResponse::SlotAdded {
+        slot_id,
+        keyfile_path: new_keyfile_path.clone(),
+    })
+}
+
+fn rotate_master_password(
+    inner: &Arc<ServerInner>,
+    current: &FactorCredentials,
+    new_password: &SensitiveString,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    validate_master_password(new_password)?;
+    let mut prepared = PreparedCredentials::new(current, inner.hardware_factory.as_ref())?;
+    let mut session = lock_session(inner)?;
+    let result = session.with_vault_mut(now, |vault| {
+        let active = vault.unlocked_via_slot_id();
+        let slot = vault
+            .list_slots()?
+            .into_iter()
+            .find(|slot| slot.slot_id == active)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        prepared.apply_default_keyfile(slot.requires_keyfile);
+        prepared.use_yubikey |= slot.yubikey_config.is_some();
+        let password = SecretString::from(new_password.as_str().to_owned());
+        vault.rotate_slot_credentials(
+            prepared.factors(Some(active)),
+            NewSlotEnrollment {
+                label: slot.label,
+                master_password: &password,
+                keyfile_factor: prepared.keyfile.as_ref(),
+                yubikey: slot
+                    .yubikey_config
+                    .as_ref()
+                    .map(|config| (config, prepared.provider.as_ref())),
+                kdf_params: fresh_kdf_params(inner)?,
+            },
+        )
+    });
+    if result.is_ok() {
+        session.clear_soft_capsule();
+    }
+    Ok(DaemonResponse::PasswordRotated { slot_id: result? })
 }
 
 fn revoke_slot(

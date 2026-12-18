@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "coyote-vault-daemon",
  "serde_json",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-daemon"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

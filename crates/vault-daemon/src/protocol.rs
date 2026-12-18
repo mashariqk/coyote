@@ -29,6 +29,24 @@ pub struct DaemonStatus {
     pub public_key_fingerprint: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultInspectionView {
+    pub vault_path: PathBuf,
+    pub vault_exists: bool,
+    pub valid_vault: bool,
+    pub biometric_available: bool,
+    pub biometric_backend: String,
+    pub biometric_enrolled: bool,
+    pub biometric_requires_yubikey: bool,
+    pub biometric_requires_fido2: bool,
+    pub detected_keyfile_path: Option<PathBuf>,
+    pub password_requires_keyfile: bool,
+    pub password_only_yubikey: bool,
+    pub has_yubikey_slot: bool,
+    pub has_fido2_slot: bool,
+}
+
 #[derive(Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(transparent)]
 pub struct SensitiveString(pub String);
@@ -202,6 +220,9 @@ pub enum DaemonErrorKind {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
     Status,
+    InspectVault {
+        vault_path: PathBuf,
+    },
     UnlockWithFactors {
         vault_path: PathBuf,
         credentials: FactorCredentials,
@@ -288,6 +309,22 @@ pub enum DaemonRequest {
         file_id: Uuid,
     },
     ListSlots,
+    AddUnlockSlot {
+        label: String,
+        current: FactorCredentials,
+        new_password: Option<SensitiveString>,
+        new_keyfile_path: Option<PathBuf>,
+        generate_keyfile: bool,
+        reuse_current_keyfiles: bool,
+        yubikey_slot: Option<u8>,
+        yubikey_fido2: bool,
+        new_yubikey_serial: Option<u32>,
+        new_fido2_pin: Option<SensitiveString>,
+    },
+    RotateMasterPassword {
+        current: FactorCredentials,
+        new_password: SensitiveString,
+    },
     RevokeSlot {
         slot_id: Uuid,
         allow_active: bool,
@@ -349,6 +386,9 @@ pub enum DaemonResponse {
     Status {
         status: DaemonStatus,
     },
+    VaultInspection {
+        inspection: VaultInspectionView,
+    },
     Unlocked {
         slot_id: Uuid,
         item_count: usize,
@@ -389,6 +429,13 @@ pub enum DaemonResponse {
     },
     Slots {
         slots: Vec<KeySlotView>,
+    },
+    SlotAdded {
+        slot_id: Uuid,
+        keyfile_path: Option<PathBuf>,
+    },
+    PasswordRotated {
+        slot_id: Uuid,
     },
     BiometricEnrolled {
         slot_id: Uuid,
@@ -529,6 +576,25 @@ impl Drop for DaemonRequest {
                 filename.zeroize();
                 mime_type.zeroize();
             }
+            Self::AddUnlockSlot {
+                label,
+                current,
+                new_password,
+                new_fido2_pin,
+                ..
+            } => {
+                label.zeroize();
+                current.zeroize();
+                new_password.zeroize();
+                new_fido2_pin.zeroize();
+            }
+            Self::RotateMasterPassword {
+                current,
+                new_password,
+            } => {
+                current.zeroize();
+                new_password.zeroize();
+            }
             Self::RevokeSlot { current, .. } | Self::RevokeBiometricSlot { current, .. } => {
                 current.zeroize();
             }
@@ -555,6 +621,7 @@ impl Drop for DaemonRequest {
                 member_fingerprint, ..
             } => member_fingerprint.zeroize(),
             Self::Status
+            | Self::InspectVault { .. }
             | Self::Lock { .. }
             | Self::Shutdown
             | Self::ListItems { .. }
@@ -584,6 +651,7 @@ impl Drop for DaemonResponse {
                 status.biometric_backend.zeroize();
                 status.public_key_fingerprint.zeroize();
             }
+            Self::VaultInspection { inspection } => inspection.biometric_backend.zeroize(),
             Self::Initialized { public_key, .. } | Self::PublicKey { public_key } => {
                 zeroize_recipient(public_key);
             }
@@ -614,6 +682,8 @@ impl Drop for DaemonResponse {
             | Self::ItemUpdated { .. }
             | Self::FileAdded { .. }
             | Self::FileUpdated { .. }
+            | Self::SlotAdded { .. }
+            | Self::PasswordRotated { .. }
             | Self::BiometricEnrolled { .. }
             | Self::FolderCreated { .. }
             | Self::FolderAccepted { .. }

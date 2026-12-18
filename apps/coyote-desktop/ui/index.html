@@ -9,104 +9,151 @@
 <body>
   <div id="app">
     <aside>
-      <div class="brand"><span class="brand-mark">C</span><div><strong>Coyote</strong><small>Zero-knowledge vault</small></div></div>
-      <nav id="navigation" hidden>
-        <button data-view="vault" class="active">Vault</button>
-        <button data-view="files">Files</button>
+      <div class="brand"><span class="brand-mark">C</span><div><strong>Coyote</strong><small>Private by design</small></div></div>
+      <nav id="navigation" hidden aria-label="Vault sections">
+        <button data-view="vault" class="active">Passwords</button>
+        <button data-view="files">Encrypted files</button>
         <button data-view="folders">Shared folders</button>
         <button data-view="security">Security & sync</button>
       </nav>
-      <div class="sidebar-footer"><span id="state-dot"></span><span id="state-label">Starting daemon</span></div>
+      <div class="sidebar-footer"><span id="state-dot"></span><span id="state-label">Starting Coyote</span></div>
     </aside>
     <main>
-      <header><div><p class="eyebrow">LOCAL • ENCRYPTED • POST-QUANTUM</p><h1 id="view-title">Unlock your vault</h1></div><button id="lock-button" class="secondary" hidden>Lock now</button></header>
-      <div id="notice" role="status" aria-live="polite"></div>
+      <header><div><p class="eyebrow">YOUR PRIVATE SPACE</p><h1 id="view-title">Welcome to Coyote</h1></div><button id="lock-button" class="secondary" hidden>Lock now</button></header>
+      <div id="notice" role="status" aria-live="polite"><span id="notice-text"></span><button id="notice-close" type="button" aria-label="Dismiss notification">×</button></div>
 
       <section id="auth-view" class="view">
-        <div id="daemon-error" class="daemon-error" hidden role="alert"><strong>Coyote could not reach its background daemon.</strong><p id="daemon-error-detail"></p><button id="retry-daemon" type="button" class="primary">Retry connection</button></div>
-        <div id="auth-tabs" class="auth-tabs" role="tablist" aria-label="Vault setup">
+        <div id="daemon-error" class="callout danger-callout" hidden role="alert"><strong>Coyote could not reach its background service.</strong><p id="daemon-error-detail"></p><button id="retry-daemon" type="button" class="primary">Try again</button></div>
+        <div id="auth-tabs" class="auth-tabs" role="tablist" aria-label="Vault access">
           <button id="show-unlock" class="active" type="button" role="tab" aria-selected="true">Unlock existing</button>
           <button id="show-init" type="button" role="tab" aria-selected="false">Create new vault</button>
         </div>
+
         <article id="unlock-panel" class="panel auth-panel">
-          <p class="eyebrow">EXISTING VAULT</p><h2>Welcome back</h2>
-          <button id="biometric-unlock" class="biometric" hidden>Unlock with Biometrics</button>
+          <div class="vault-pill">
+            <div><strong id="unlock-vault-name">coyote.vault</strong><small id="unlock-vault-friendly">~/.coyote/coyote.vault</small></div>
+            <button type="button" class="secondary" data-picker="open" data-target="unlock-vault-path" data-prompt="Select your Coyote Vault (.vault)">Switch vault…</button>
+          </div>
+          <input type="hidden" id="unlock-vault-path">
+
+          <div id="biometric-hero" class="biometric-hero" hidden>
+            <span class="hero-symbol" aria-hidden="true">◎</span>
+            <h2 id="biometric-title">Unlock with Touch ID</h2>
+            <p id="biometric-subtitle">A quick, secure way back into your vault.</p>
+            <button id="biometric-unlock" type="button" class="primary full-width">Unlock with Touch ID</button>
+            <div id="biometric-fido-row" hidden><label>FIDO2 PIN<input data-secret type="password" id="unlock-bio-fido-pin" autocomplete="off"></label></div>
+            <button id="show-password-unlock" type="button" class="link-button">Use Master Password instead</button>
+          </div>
+
           <form id="unlock-form">
-            <label>Vault file<div class="path-row"><input id="unlock-vault-path" placeholder="Default vault in Coyote state directory" readonly><button type="button" class="browse-button" data-picker="open" data-target="unlock-vault-path">Browse</button><button type="button" class="secondary" data-clear="unlock-vault-path">Clear</button></div></label>
-            <label>Master password<input data-secret type="password" id="unlock-password" autocomplete="current-password" required></label>
-            <label>Keyfile <span class="muted">(optional with a device factor)</span><div class="path-row"><input id="unlock-keyfile" placeholder="Choose keyfile" readonly><button type="button" class="browse-button" data-picker="open" data-target="unlock-keyfile">Browse</button><button type="button" class="secondary" data-clear="unlock-keyfile">Clear</button></div></label>
-            <details class="advanced"><summary>Hardware security key options</summary><label class="check"><input id="unlock-yubikey" type="checkbox"> Require YubiKey</label><label>Serial <span class="muted">(optional)</span><input id="unlock-serial" type="text" inputmode="numeric" pattern="[0-9]+" placeholder="0–4294967295"></label><label>FIDO2 PIN <span class="muted">(only when required)</span><input data-secret type="password" id="unlock-fido-pin" autocomplete="off"></label></details>
-            <button type="submit" class="primary full-width">Unlock vault</button>
+            <h2>Welcome back</h2>
+            <div id="unlock-error" class="inline-error" hidden role="alert"></div>
+            <label>Master password<div class="password-row"><input data-secret type="password" id="unlock-password" autocomplete="current-password" required><button type="button" id="toggle-unlock-password" class="icon" data-toggle-password="unlock-password">Show</button></div></label>
+            <input type="hidden" id="unlock-keyfile">
+            <div id="keyfile-ready" class="keyfile-status ready" hidden><div><strong id="keyfile-ready-name">Keyfile ready</strong><small id="keyfile-ready-path"></small></div><button type="button" class="secondary" data-picker="open" data-target="unlock-keyfile" data-prompt="Select your Coyote Keyfile (.key)">Change…</button></div>
+            <div id="keyfile-required" class="callout warning-callout" hidden><strong>Keyfile required</strong><p>Select the .key file created with this vault.</p><button type="button" class="secondary full-width" data-picker="open" data-target="unlock-keyfile" data-prompt="Select your Coyote Keyfile (.key)">Select Keyfile…</button></div>
+            <label class="check"><input id="unlock-yubikey" type="checkbox"> Unlock with a YubiKey</label>
+            <div id="unlock-yubikey-options" class="conditional-fields" hidden>
+              <label>YubiKey serial <span class="muted">(optional)</span><input id="unlock-serial" type="text" inputmode="numeric" pattern="[0-9]+"></label>
+              <label>FIDO2 PIN <span class="muted">(only when required)</span><input data-secret type="password" id="unlock-fido-pin" autocomplete="off"></label>
+            </div>
+            <button id="unlock-submit" type="submit" class="primary full-width">Unlock vault</button>
           </form>
+          <p id="biometric-tip" class="subtle-tip" hidden>Touch ID is available — unlock once with your Master Password to enable it in Security.</p>
         </article>
+
         <article id="init-panel" class="panel auth-panel" hidden>
-          <p class="eyebrow">NEW VAULT</p><h2>Create your encrypted vault</h2>
+          <div class="callout two-key-callout"><strong>Protected by Two Keys: Master Password + Emergency Keyfile</strong><p>Coyote creates an encrypted Vault file and a separate Emergency Keyfile (.key). Nobody can open your vault without both—even if your vault file is stolen.</p></div>
+          <div id="init-error" class="inline-error" hidden role="alert"></div>
           <form id="init-form">
-            <label>Vault location<div class="path-row"><input id="init-vault-path" placeholder="Default vault in Coyote state directory" readonly><button type="button" class="browse-button" data-picker="save" data-target="init-vault-path" data-default-name="coyote.vault">Choose location</button><button type="button" class="secondary" data-clear="init-vault-path">Clear</button></div></label>
-            <label>Slot label<input id="init-label" value="primary" maxlength="64" required></label>
-            <div class="password-grid"><label>New master password<input data-secret type="password" id="init-password" autocomplete="new-password" required></label><label>Confirm password<input data-secret type="password" id="init-confirm" autocomplete="new-password" required></label></div>
-            <label>Generated keyfile location<div class="path-row"><input id="init-keyfile" placeholder="Default keyfile in Coyote state directory" readonly><button type="button" class="browse-button" data-picker="save" data-target="init-keyfile" data-default-name="coyote.key">Choose location</button><button type="button" class="secondary" data-clear="init-keyfile">Clear</button></div></label>
-            <p class="form-hint">Both files are created with private permissions. Keep the keyfile separate from the vault.</p>
-            <button type="submit" class="primary full-width">Create encrypted vault</button>
+            <div class="password-grid">
+              <label>New master password<div class="password-row"><input data-secret type="password" id="init-password" autocomplete="new-password" required><button type="button" class="icon" data-toggle-password="init-password">Show</button></div></label>
+              <label>Confirm master password<div class="password-row"><input data-secret type="password" id="init-confirm" autocomplete="new-password" required><button type="button" class="icon" data-toggle-password="init-confirm">Show</button></div></label>
+            </div>
+            <p id="password-match-hint" class="form-hint">Use a long, memorable password. Both entries must match.</p>
+            <label>Emergency Keyfile (.key) save location<div class="path-row"><input id="init-keyfile" readonly required><button type="button" class="browse-button" data-picker="save" data-target="init-keyfile" data-default-name="coyote.key" data-prompt="Choose where to save your Emergency Keyfile (.key)">Choose Save Location…</button></div></label>
+            <p class="form-hint">Keep a backup on a separate drive or folder. You will review recovery steps next.</p>
+            <label id="init-biometric-row" class="check card-check" hidden><input id="init-enable-biometric" type="checkbox" checked> <span id="init-biometric-label">Also enable Touch ID on this Mac</span></label>
+            <details class="advanced"><summary>Vault file location</summary><label>Encrypted Vault (.vault)<div class="path-row"><input id="init-vault-path" readonly required><button type="button" class="browse-button" data-picker="save" data-target="init-vault-path" data-default-name="coyote.vault" data-prompt="Choose where to save your encrypted Vault (.vault)">Change…</button></div></label></details>
+            <button id="init-submit" type="submit" class="primary full-width">Create my encrypted vault</button>
           </form>
         </article>
       </section>
 
       <section id="vault-view" class="view" hidden>
-        <div class="toolbar"><input id="item-search" type="search" placeholder="Search decrypted titles"><button id="new-item" class="primary">New credential</button></div>
-        <div class="split">
-          <div class="panel table-panel"><table><thead><tr><th>Title</th><th>Username</th><th>Revision</th></tr></thead><tbody id="item-list"></tbody></table></div>
+        <div class="toolbar"><input id="item-search" type="search" placeholder="Search your passwords"><button id="new-item" class="primary">+ New password</button></div>
+        <div id="vault-empty" class="panel empty-state" hidden><span class="hero-symbol">+</span><h2>Your private space is ready</h2><p>Add a password you want Coyote to protect.</p><button id="first-item" class="primary">+ Add Your First Password</button></div>
+        <div id="vault-content" class="split">
+          <div class="panel table-panel"><table><thead><tr><th>Title</th><th>Username</th><th>Location</th></tr></thead><tbody id="item-list"></tbody></table></div>
           <form id="item-form" class="panel detail" hidden>
-            <div id="item-id-row" hidden><label>Credential UUID<div class="password-row"><input id="item-id" readonly><button type="button" id="copy-item-id" class="icon">Copy UUID</button></div></label></div>
+            <details class="advanced"><summary>Technical details</summary><div id="item-id-row"><label>Credential UUID<div class="password-row"><input id="item-id" readonly><button type="button" id="copy-item-id" class="icon">Copy UUID</button></div></label></div></details>
             <label>Title<input id="item-title" maxlength="4096" required></label>
             <label>Username<input id="item-username" maxlength="4096" required></label>
-            <label>Password<div class="password-row"><input data-secret type="password" id="item-password" autocomplete="off"><button type="button" id="reveal-password" class="icon">Reveal</button><button type="button" id="copy-password" class="icon">Copy</button></div></label>
-            <label>URL<input id="item-url"></label>
-            <label>Notes<textarea id="item-notes" rows="5"></textarea></label>
-            <label>Folder UUID <span class="muted">(optional)</span><input id="item-folder"></label>
-            <div class="actions"><button type="submit" class="primary">Save credential</button><button type="button" id="delete-item" class="danger">Delete</button></div>
+            <label>Password<div class="password-row"><input data-secret type="password" id="item-password" autocomplete="off"><button type="button" id="generate-password" class="icon">Generate</button><button type="button" id="reveal-password" class="icon">Show</button><button type="button" id="copy-password" class="icon">Copy</button></div></label>
+            <label>Website or URL<input id="item-url" placeholder="Optional"></label>
+            <label>Notes<textarea id="item-notes" rows="5" placeholder="Optional"></textarea></label>
+            <label>Location<select id="item-folder"><option value="">Personal (Not shared)</option></select></label>
+            <div class="actions"><button type="submit" class="primary">Save password</button><button type="button" id="delete-item" class="danger">Delete</button></div>
           </form>
-          <div id="empty-detail" class="panel empty">Select a credential to inspect it. Passwords stay redacted until you explicitly reveal them.</div>
+          <div id="empty-detail" class="panel empty">Choose a password to view it here. Secrets stay hidden until you ask.</div>
         </div>
       </section>
 
       <section id="files-view" class="view" hidden>
-        <form id="file-form" class="panel inline-form">
-          <h2>Add encrypted file</h2><div class="form-grid"><label>Input file<div class="path-row"><input id="file-input" required readonly><button type="button" class="browse-button" data-picker="open" data-target="file-input">Browse</button><button type="button" class="secondary" data-clear="file-input">Clear</button></div></label><label>Filename<input id="file-name" required></label><label>MIME type<input id="file-mime" value="application/octet-stream"></label><label>Parent login UUID<input id="file-parent"></label><label>Folder UUID<input id="file-folder"></label><label>Notes<input id="file-notes"></label></div><button class="primary" type="submit">Encrypt and store</button>
+        <form id="file-form" class="panel">
+          <h2>Add an encrypted file</h2>
+          <div class="form-grid">
+            <label>Input file<div class="path-row"><input id="file-input" required readonly><button type="button" class="browse-button" data-picker="open" data-target="file-input" data-prompt="Choose a file to encrypt">Choose file…</button></div></label>
+            <label>Filename<input id="file-name" required></label>
+            <label>Attach to a login<select id="file-parent"><option value="">Standalone file (not attached)</option></select></label>
+            <label>Location<select id="file-folder"><option value="">Personal (Not shared)</option></select></label>
+            <label>Notes<input id="file-notes" placeholder="Optional"></label>
+          </div>
+          <details class="advanced"><summary>Technical details</summary><label>MIME type<input id="file-mime" value="application/octet-stream"></label></details>
+          <button class="primary" type="submit">Encrypt and store</button>
         </form>
-        <div class="panel table-panel"><table><thead><tr><th>Filename</th><th>Type</th><th>Bytes</th><th>Actions</th></tr></thead><tbody id="file-list"></tbody></table></div>
+        <div class="panel table-panel"><table><thead><tr><th>Filename</th><th>Location</th><th>Size</th><th>Actions</th></tr></thead><tbody id="file-list"></tbody></table></div>
       </section>
 
       <section id="folders-view" class="view" hidden>
-        <form id="folder-create-form" class="toolbar"><input id="folder-name" maxlength="256" placeholder="New shared folder name" required><button class="primary" type="submit">Create folder</button></form>
+        <form id="folder-create-form" class="toolbar"><input id="folder-name" maxlength="256" placeholder="Name a new shared folder" required><button class="primary" type="submit">Create shared folder</button></form>
         <div id="folder-list" class="card-list"></div>
         <div class="auth-grid">
-          <form id="invite-form" class="panel"><h2>Invite member</h2><label>Folder UUID<input id="invite-folder" required></label><label>Member label<input id="invite-label" required></label><label>Recipient public-key JSON<textarea id="invite-recipient" rows="4" required></textarea><button type="button" class="browse-button" data-public-key-picker>Choose public-key file</button></label><label>New invite output<div class="path-row"><input id="invite-output" required readonly><button type="button" class="browse-button" data-picker="save" data-target="invite-output" data-default-name="folder.invite.json">Choose location</button><button type="button" class="secondary" data-clear="invite-output">Clear</button></div></label><button class="primary" type="submit">Create encrypted invite</button></form>
-          <div class="panel"><h2>Folder transfer</h2><form id="accept-form"><label>Invite input<div class="path-row"><input id="accept-input" required readonly><button type="button" class="browse-button" data-picker="open" data-target="accept-input">Browse</button><button type="button" class="secondary" data-clear="accept-input">Clear</button></div></label><button type="submit" class="secondary">Accept invite</button></form><form id="folder-sync-out-form"><label>Folder UUID<input id="folder-sync-id" required></label><label>New bundle output<div class="path-row"><input id="folder-sync-output" required readonly><button type="button" class="browse-button" data-picker="save" data-target="folder-sync-output" data-default-name="coyote.folder.json">Choose location</button><button type="button" class="secondary" data-clear="folder-sync-output">Clear</button></div></label><button type="submit" class="secondary">Export folder sync</button></form><form id="folder-sync-in-form"><label>Bundle input<div class="path-row"><input id="folder-sync-input" required readonly><button type="button" class="browse-button" data-picker="open" data-target="folder-sync-input">Browse</button><button type="button" class="secondary" data-clear="folder-sync-input">Clear</button></div></label><button type="submit" class="secondary">Merge folder sync</button></form></div>
+          <form id="invite-form" class="panel"><h2>Invite someone</h2><label>Shared folder<select id="invite-folder" required></select></label><label>Member label<input id="invite-label" required placeholder="Alex"></label><label>Recipient public-key JSON<textarea id="invite-recipient" rows="4" required></textarea></label><button type="button" class="secondary" data-public-key-picker>Choose public-key file…</button><label>New invite output<div class="path-row"><input id="invite-output" required readonly><button type="button" class="browse-button" data-picker="save" data-target="invite-output" data-default-name="coyote-invite.json" data-prompt="Save the encrypted folder invite">Choose location…</button></div></label><button class="primary" type="submit">Create encrypted invite</button></form>
+          <article class="panel"><h2>Folder tools</h2><p class="muted">Accept an invite or synchronize an existing shared folder.</p><button id="accept-invite-action" type="button" class="secondary full-width action-spacing">Accept Invite…</button><label>Folder to synchronize<select id="folder-sync-id"></select></label><button id="folder-sync-out-action" type="button" class="secondary full-width action-spacing">Export Folder Sync…</button><button id="folder-sync-in-action" type="button" class="secondary full-width action-spacing">Merge Folder Sync…</button></article>
         </div>
       </section>
 
       <section id="security-view" class="view" hidden>
-        <div class="auth-grid">
-          <article class="panel"><h2>Unlock slots</h2><div id="slot-list" class="card-list"></div></article>
-          <form id="biometric-enroll-form" class="panel">
-            <h2>Enroll this device</h2><p class="muted">The OS stores a random device secret; a separate local keyfile supplies the second factor. Your human master password is never enrolled.</p>
-            <label>Device label<input id="bio-label" value="this-device" required></label>
-            <label>Current master password<input data-secret id="bio-current-password" type="password" required></label>
-            <label>Current keyfile<div class="path-row"><input id="bio-keyfile" readonly><button type="button" class="browse-button" data-picker="open" data-target="bio-keyfile">Browse</button><button type="button" class="secondary" data-clear="bio-keyfile">Clear</button></div></label>
-            <details class="advanced" open><summary>Current slot YubiKey</summary><label class="check"><input id="bio-current-yubikey" type="checkbox"> Current slot requires YubiKey</label><label>Current serial<input id="bio-current-serial" type="text" inputmode="numeric" pattern="[0-9]+"></label><label>Current FIDO2 PIN<input data-secret id="bio-current-fido-pin" type="password" autocomplete="off"></label></details>
-            <details class="advanced" open><summary>New biometric slot YubiKey</summary><label>Hardware mode<select id="bio-new-hw-mode"><option value="none">None</option><option value="otp1">YubiKey OTP slot 1</option><option value="otp2">YubiKey OTP slot 2</option><option value="fido2">FIDO2 hmac-secret</option></select></label><label>New serial<input id="bio-new-serial" type="text" inputmode="numeric" pattern="[0-9]+"></label><label>New FIDO2 PIN<input data-secret id="bio-new-fido-pin" type="password" autocomplete="off"></label></details>
-            <button type="submit" class="primary">Verify and enroll</button>
-          </form>
-        </div>
-        <div class="auth-grid">
-          <form id="pubkey-export-form" class="panel"><h2>Export public key</h2><label>Public-key output<div class="path-row"><input id="pubkey-output" required readonly><button type="button" class="browse-button" data-picker="save" data-target="pubkey-output" data-default-name="coyote.pub.json">Choose location</button><button type="button" class="secondary" data-clear="pubkey-output">Clear</button></div></label><button type="submit" class="secondary">Export public key</button></form>
-          <form id="sync-export-form" class="panel"><h2>Personal sync export</h2><label>New encrypted bundle<div class="path-row"><input id="sync-output" required readonly><button type="button" class="browse-button" data-picker="save" data-target="sync-output" data-default-name="coyote.sync.json">Choose location</button><button type="button" class="secondary" data-clear="sync-output">Clear</button></div></label><button type="submit" class="secondary">Export sync bundle</button></form>
-          <form id="sync-merge-form" class="panel"><h2>Personal sync merge</h2><label>Encrypted bundle<div class="path-row"><input id="sync-input" required readonly><button type="button" class="browse-button" data-picker="open" data-target="sync-input">Browse</button><button type="button" class="secondary" data-clear="sync-input">Clear</button></div></label><button type="submit" class="secondary">Merge sync bundle</button></form>
-        </div>
+        <article class="panel security-card"><h2>Ways to unlock this vault</h2><p class="muted">Add a convenient or backup method. Removing your last method is never allowed.</p><div class="security-actions"><button id="enable-biometric-open" class="secondary">Enable Touch ID</button><button id="add-yubikey-open" class="secondary">Add a YubiKey</button><button id="backup-slot-open" class="secondary">Create Backup Keyfile</button><button id="rotate-password-open" class="secondary">Change Master Password</button></div><div id="slot-list" class="card-list"></div></article>
+        <article class="panel security-card"><h2>Sync & sharing identity</h2><div class="sync-grid"><div><h3>Personal device sync</h3><p class="muted">Move encrypted changes between your devices.</p><button id="sync-export-action" class="secondary">Export Sync File…</button><button id="sync-merge-action" class="secondary">Import & Merge Sync File…</button></div><div><h3>Sharing public key</h3><p id="public-fingerprint" class="fingerprint">Unlock to view your fingerprint.</p><button id="copy-fingerprint" class="secondary">Copy Fingerprint</button><button id="save-public-key-action" class="secondary">Save My Public Key…</button></div></div></article>
       </section>
     </main>
   </div>
+
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <section id="enable-biometric-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="enable-biometric-title"><button type="button" class="modal-close" data-close-modal aria-label="Close">×</button><h2 id="enable-biometric-title">Enable Touch ID</h2><p class="muted">Use this device for fast unlock while keeping your vault encrypted.</p><form id="enable-biometric-form"><label>Device name<input id="bio-device-label" required></label><label class="check"><input id="bio-advanced-yubikey" type="checkbox"> Advanced: Also require touching a YubiKey every time I use biometrics</label><div id="bio-yubikey-fields" class="conditional-fields" hidden><label>YubiKey mode<select id="bio-new-hw-mode"><option value="otp2">Challenge-Response (Slot 2)</option><option value="fido2">FIDO2 Hardware Key</option><option value="otp1">Challenge-Response (Slot 1)</option></select></label><label>New YubiKey serial <span class="muted">(optional)</span><input id="bio-new-serial" inputmode="numeric"></label><label>New FIDO2 PIN<input data-secret id="bio-new-fido-pin" type="password" autocomplete="off"></label></div><button type="submit" class="primary full-width">Verify & Enable Touch ID</button></form></section>
+
+    <section id="add-yubikey-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="add-yubikey-title"><button type="button" class="modal-close" data-close-modal aria-label="Close">×</button><h2 id="add-yubikey-title">Add a YubiKey</h2><form id="add-yubikey-form"><label>YubiKey nickname<input id="new-yubikey-label" value="My YubiKey" required></label><label>YubiKey mode<select id="new-yubikey-mode"><option value="otp2">Standard Challenge-Response (Slot 2 — Recommended, no admin rights needed)</option><option value="fido2">FIDO2 Hardware Key (Touch + optional PIN)</option><option value="otp1">Challenge-Response (Slot 1)</option></select></label><div id="new-yubikey-pin-row" hidden><label>FIDO2 PIN<input data-secret id="new-yubikey-fido-pin" type="password" autocomplete="off"></label></div><label class="check"><input type="radio" name="new-yubikey-reuse" value="no" checked> Unlock with Master Password + this YubiKey (no Keyfile needed)</label><label class="check"><input type="radio" name="new-yubikey-reuse" value="yes"> Require Master Password + Current Keyfile + this YubiKey</label><label>New YubiKey serial <span class="muted">(optional)</span><input id="new-yubikey-serial" inputmode="numeric"></label><button type="submit" class="primary full-width">Touch YubiKey & Add</button></form></section>
+
+    <section id="backup-keyfile-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="backup-keyfile-title"><button type="button" class="modal-close" data-close-modal aria-label="Close">×</button><h2 id="backup-keyfile-title">Create Backup Keyfile</h2><p class="muted">This adds an independent recovery method protected by your Master Password.</p><form id="backup-keyfile-form"><label>Backup nickname<input id="backup-slot-label" value="Emergency USB Backup" required></label><label>Where to save new Backup Keyfile (.key)<div class="path-row"><input id="backup-keyfile-path" readonly required><button type="button" class="browse-button" data-picker="save" data-target="backup-keyfile-path" data-default-name="coyote-backup.key" data-prompt="Choose where to save your Backup Keyfile (.key)">Choose location…</button></div></label><button type="submit" class="primary full-width">Generate Backup Keyfile</button></form></section>
+
+    <section id="rotate-password-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="rotate-password-title"><button type="button" class="modal-close" data-close-modal aria-label="Close">×</button><h2 id="rotate-password-title">Change Master Password</h2><form id="rotate-password-form"><label>New Master Password<input data-secret id="rotate-new-password" type="password" autocomplete="new-password" required></label><label>Confirm New Master Password<input data-secret id="rotate-confirm-password" type="password" autocomplete="new-password" required></label><button type="submit" class="primary full-width">Change Master Password</button></form></section>
+
+    <section id="remove-slot-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="remove-slot-title"><button type="button" class="modal-close" data-close-modal aria-label="Close">×</button><h2 id="remove-slot-title">Remove unlock method?</h2><p id="remove-slot-label" class="muted"></p><form id="remove-slot-form"><p class="warning-callout">This method will no longer open your vault. Other methods remain available.</p><button type="submit" class="danger full-width">Remove unlock method</button></form></section>
+  </div>
+
+  <div id="current-auth-fields" hidden>
+    <label>Confirm your Master Password<input data-secret id="current-password" type="password" autocomplete="current-password" required></label>
+    <div id="current-keyfield-required" hidden><label>Current Keyfile<div class="path-row"><input id="current-keyfile" readonly><button type="button" class="browse-button" data-picker="open" data-target="current-keyfile" data-prompt="Select the active Coyote Keyfile (.key)">Choose Keyfile…</button></div></label></div>
+    <p id="current-keyfile-note" class="subtle-tip" hidden>Using active keyfile. <button type="button" id="change-current-keyfile" class="link-button">Change</button></p>
+    <div id="current-yubikey-fields" hidden><p class="subtle-tip">This unlock method also requires your current YubiKey.</p><label>Current YubiKey serial <span class="muted">(optional)</span><input id="current-yubikey-serial" inputmode="numeric"></label><label>Current FIDO2 PIN<input data-secret id="current-fido-pin" type="password" autocomplete="off"></label></div>
+  </div>
+
+  <div id="emergency-keyfile-modal" class="modal-backdrop" hidden>
+    <section class="modal emergency-modal" role="dialog" aria-modal="true" aria-labelledby="emergency-title"><span class="recovery-badge">EMERGENCY RECOVERY KIT</span><h2 id="emergency-title">Guard Your Keyfile Like Your House Keys</h2><div class="callout warning-callout"><strong>You need BOTH your Master Password and this Keyfile to unlock your vault on new devices or if biometrics reset.</strong><p>Coyote is zero-knowledge—if you lose this Keyfile, nobody can recover your vault.</p></div><label>Your Emergency Keyfile<div class="path-row"><input id="emergency-keyfile-path" readonly></div></label><div class="emergency-actions"><button id="emergency-backup" type="button" class="primary">Save Backup Copy…</button><button id="emergency-reveal" type="button" class="secondary">Show in Finder</button><button id="emergency-copy" type="button" class="secondary">Copy Path</button></div><p id="emergency-backup-status" class="success-text" hidden>Backup copy saved!</p><label class="check acknowledgement"><input id="emergency-ack" type="checkbox"> I have saved my Emergency Keyfile in a safe place and understand my vault cannot be opened without it.</label><button id="emergency-continue" type="button" class="primary full-width" disabled>Continue to My Vault</button></section>
+  </div>
+
   <script type="module" src="app.js"></script>
 </body>
 </html>
