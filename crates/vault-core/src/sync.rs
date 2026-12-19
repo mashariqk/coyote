@@ -13,7 +13,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     VaultError,
     crypto::DerivedAeadEnvelope,
-    envelope::{RecordKind, VaultRecord},
+    envelope::{PasswordHistoryEntry, RecordKind, VaultRecord, normalize_password_history},
     memory::LockedKey,
 };
 
@@ -103,6 +103,12 @@ pub struct FieldClocks {
     pub url: HlcTimestamp,
     pub notes: HlcTimestamp,
     pub folder: HlcTimestamp,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub totp: HlcTimestamp,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub details: HlcTimestamp,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub custom_fields: HlcTimestamp,
 }
 
 impl FieldClocks {
@@ -114,6 +120,9 @@ impl FieldClocks {
             url: ts,
             notes: ts,
             folder: ts,
+            totp: ts,
+            details: ts,
+            custom_fields: ts,
         }
     }
 
@@ -124,6 +133,22 @@ impl FieldClocks {
             .max(self.url)
             .max(self.notes)
             .max(self.folder)
+            .max(self.totp)
+            .max(self.details)
+            .max(self.custom_fields)
+    }
+
+    pub fn without_unused_rich_clocks(mut self, record: &VaultRecord) -> Self {
+        if record.totp.is_none() {
+            self.totp = HlcTimestamp::default();
+        }
+        if record.item_type.is_login() && record.details.is_none() {
+            self.details = HlcTimestamp::default();
+        }
+        if record.custom_fields.is_empty() {
+            self.custom_fields = HlcTimestamp::default();
+        }
+        self
     }
 
     pub fn into_normalized_option(self, record_hlc: HlcTimestamp) -> Option<Self> {
@@ -194,6 +219,7 @@ impl<'de> Deserialize<'de> for HlcTimestamp {
     }
 }
 
+#[derive(Clone)]
 pub struct HlcClock {
     node_id: u64,
     last: HlcTimestamp,
@@ -464,6 +490,15 @@ fn merge_real_records(
     let remote_clocks = remote
         .clocks
         .unwrap_or_else(|| FieldClocks::uniform(remote.hlc));
+    let effective = |clock: HlcTimestamp, fallback: HlcTimestamp| {
+        if clock.is_zero() { fallback } else { clock }
+    };
+    let local_totp_clock = effective(local_clocks.totp, local.hlc);
+    let remote_totp_clock = effective(remote_clocks.totp, remote.hlc);
+    let local_details_clock = effective(local_clocks.details, local.hlc);
+    let remote_details_clock = effective(remote_clocks.details, remote.hlc);
+    let local_custom_clock = effective(local_clocks.custom_fields, local.hlc);
+    let remote_custom_clock = effective(remote_clocks.custom_fields, remote.hlc);
     let (_, title, title_clock) = choose_field(
         &local.title,
         &remote.title,
@@ -476,11 +511,29 @@ fn merge_real_records(
         local_clocks.username,
         remote_clocks.username,
     )?;
-    let (_, password, password_clock) = choose_field(
+    let (local_password_won, password, password_clock) = choose_field(
         &local.password,
         &remote.password,
         local_clocks.password,
         remote_clocks.password,
+    )?;
+    let (_, totp, totp_clock) = choose_field(
+        &local.totp,
+        &remote.totp,
+        local_totp_clock,
+        remote_totp_clock,
+    )?;
+    let (_, (item_type, details), details_clock) = choose_field(
+        &(local.item_type, local.details.clone()),
+        &(remote.item_type, remote.details.clone()),
+        local_details_clock,
+        remote_details_clock,
+    )?;
+    let (_, custom_fields, custom_fields_clock) = choose_field(
+        &local.custom_fields,
+        &remote.custom_fields,
+        local_custom_clock,
+        remote_custom_clock,
     )?;
     let (_, url, url_clock) =
         choose_field(&local.url, &remote.url, local_clocks.url, remote_clocks.url)?;
@@ -503,23 +556,48 @@ fn merge_real_records(
         url: url_clock,
         notes: notes_clock,
         folder: folder_clock,
+        totp: totp_clock,
+        details: details_clock,
+        custom_fields: custom_fields_clock,
     };
-    let hlc = title_clock
-        .max(username_clock)
-        .max(password_clock)
-        .max(url_clock)
-        .max(notes_clock)
-        .max(folder_clock);
+    let cleared_floor = local.history_cleared_hlc.max(remote.history_cleared_hlc);
+    let mut history = local.password_history.clone();
+    history.extend(remote.password_history.clone());
+    if local.password != remote.password {
+        let (losing_password, losing_clock) = if local_password_won {
+            (&remote.password, remote_clocks.password)
+        } else {
+            (&local.password, local_clocks.password)
+        };
+        if !losing_password.is_empty() && losing_password != &password {
+            history.push(PasswordHistoryEntry {
+                password: losing_password.clone(),
+                replaced_at_unix: local.updated_at_unix.max(remote.updated_at_unix),
+                replaced_hlc: losing_clock,
+            });
+        }
+    }
+    history.retain(|entry| cleared_floor.is_zero() || entry.replaced_hlc > cleared_floor);
+    let history = normalize_password_history(history);
+    let hlc = winning.max_clock().max(cleared_floor);
     let mut merged = local.clone();
     merged.title = title;
     merged.username = username;
     merged.password = password;
+    merged.item_type = item_type;
+    merged.totp = totp;
+    merged.details = details;
+    merged.custom_fields = custom_fields;
+    merged.password_history = history;
+    merged.history_cleared_hlc = cleared_floor;
     merged.url = url;
     merged.notes = notes;
     merged.folder_id = folder_id;
     merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
-    merged.hlc = hlc;
-    merged.clocks = winning.into_normalized_option(hlc);
+    merged.hlc = merged.max_hlc().max(hlc);
+    merged.clocks = winning
+        .without_unused_rich_clocks(&merged)
+        .into_normalized_option(merged.hlc);
     merged.revision = if same_semantic_state(&merged, local) || same_semantic_state(&merged, remote)
     {
         local.revision.max(remote.revision)
@@ -588,6 +666,9 @@ fn merge_file_records(
         url: choose_field(&local.url, &remote.url, local_clocks.url, remote_clocks.url)?.2,
         notes: notes_clock,
         folder: folder_clock,
+        totp: local_clocks.totp.max(remote_clocks.totp),
+        details: local_clocks.details.max(remote_clocks.details),
+        custom_fields: local_clocks.custom_fields.max(remote_clocks.custom_fields),
     };
     let (_, parent_id, parent_hlc) = choose_field(
         &local_file.parent_id,

@@ -34,6 +34,186 @@ fn default_revision() -> u64 {
     1
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Zeroize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemType {
+    #[default]
+    Login,
+    SecureNote,
+    PaymentCard,
+    Identity,
+    SshKey,
+    ApiCredential,
+}
+
+impl ItemType {
+    pub fn is_login(&self) -> bool {
+        matches!(self, Self::Login)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct CardDetails {
+    pub cardholder_name: String,
+    pub brand: Option<String>,
+    pub card_number: String,
+    pub expiry_month: Option<u8>,
+    pub expiry_year: Option<u16>,
+    pub cvv: Option<String>,
+    pub pin: Option<String>,
+    pub billing_zip: Option<String>,
+}
+
+impl std::fmt::Debug for CardDetails {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CardDetails")
+            .field("cardholder_name", &self.cardholder_name)
+            .field("brand", &self.brand)
+            .field("card_number", &"[REDACTED]")
+            .field("expiry_month", &self.expiry_month)
+            .field("expiry_year", &self.expiry_year)
+            .field("cvv", &self.cvv.as_ref().map(|_| "[REDACTED]"))
+            .field("pin", &self.pin.as_ref().map(|_| "[REDACTED]"))
+            .field("billing_zip", &self.billing_zip)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityDetails {
+    pub full_name: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub company: Option<String>,
+    pub address_line1: Option<String>,
+    pub address_line2: Option<String>,
+    pub city: Option<String>,
+    pub state_or_region: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: Option<String>,
+    pub id_number: Option<String>,
+}
+
+impl std::fmt::Debug for IdentityDetails {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IdentityDetails")
+            .field("full_name", &self.full_name)
+            .field("email", &self.email)
+            .field("phone", &self.phone)
+            .field("company", &self.company)
+            .field("address_line1", &self.address_line1)
+            .field("address_line2", &self.address_line2)
+            .field("city", &self.city)
+            .field("state_or_region", &self.state_or_region)
+            .field("postal_code", &self.postal_code)
+            .field("country", &self.country)
+            .field("id_number", &self.id_number.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SshKeyDetails {
+    pub public_key: String,
+    pub private_key: String,
+    pub fingerprint: Option<String>,
+    pub key_type: Option<String>,
+}
+
+impl std::fmt::Debug for SshKeyDetails {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SshKeyDetails")
+            .field("public_key", &self.public_key)
+            .field("private_key", &"[REDACTED]")
+            .field("fingerprint", &self.fingerprint)
+            .field("key_type", &self.key_type)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ApiCredentialDetails {
+    pub access_key_id: String,
+    pub scope: Option<String>,
+    pub expires_at_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ItemDetails {
+    PaymentCard(CardDetails),
+    Identity(IdentityDetails),
+    SshKey(SshKeyDetails),
+    ApiCredential(ApiCredentialDetails),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomFieldKind {
+    #[default]
+    Text,
+    Hidden,
+    Url,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct CustomField {
+    pub label: String,
+    pub kind: CustomFieldKind,
+    pub value: String,
+}
+
+impl std::fmt::Debug for CustomField {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CustomField")
+            .field("label", &self.label)
+            .field("kind", &self.kind)
+            .field(
+                "value",
+                &if self.kind == CustomFieldKind::Hidden {
+                    "[REDACTED]"
+                } else {
+                    self.value.as_str()
+                },
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordHistoryEntry {
+    pub password: String,
+    pub replaced_at_unix: i64,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub replaced_hlc: HlcTimestamp,
+}
+
+impl std::fmt::Debug for PasswordHistoryEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PasswordHistoryEntry")
+            .field("password", &"[REDACTED]")
+            .field("replaced_at_unix", &self.replaced_at_unix)
+            .field("replaced_hlc", &self.replaced_hlc)
+            .finish()
+    }
+}
+
+pub const MAX_CUSTOM_FIELDS: usize = 32;
+pub const MAX_PASSWORD_HISTORY: usize = 20;
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct VaultRecord {
@@ -43,6 +223,18 @@ pub struct VaultRecord {
     pub title: String,
     pub username: String,
     pub password: String,
+    #[serde(default, skip_serializing_if = "ItemType::is_login")]
+    pub item_type: ItemType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<ItemDetails>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_fields: Vec<CustomField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub password_history: Vec<PasswordHistoryEntry>,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub history_cleared_hlc: HlcTimestamp,
     pub url: Option<String>,
     pub notes: Option<String>,
     pub updated_at_unix: i64,
@@ -68,6 +260,12 @@ impl std::fmt::Debug for VaultRecord {
             .field("title", &self.title)
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
+            .field("item_type", &self.item_type)
+            .field("totp", &self.totp.as_ref().map(|_| "[REDACTED]"))
+            .field("details", &self.details)
+            .field("custom_fields", &self.custom_fields)
+            .field("password_history_count", &self.password_history.len())
+            .field("history_cleared_hlc", &self.history_cleared_hlc)
             .field("url", &self.url)
             .field("notes", &"[REDACTED]")
             .field("updated_at_unix", &self.updated_at_unix)
@@ -80,6 +278,46 @@ impl std::fmt::Debug for VaultRecord {
     }
 }
 
+fn valid_text(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -> bool {
+    (allow_empty || !value.is_empty())
+        && value.chars().count() <= maximum
+        && value
+            .chars()
+            .all(|character| !character.is_control() || (multiline && character == '\n'))
+}
+
+fn valid_optional_text(value: Option<&String>, maximum: usize, multiline: bool) -> bool {
+    value.is_none_or(|value| valid_text(value, maximum, true, multiline))
+}
+
+fn invalid_real_payload() -> VaultError {
+    VaultError::Crypto("invalid rich item payload")
+}
+
+pub fn normalize_password_history(
+    mut history: Vec<PasswordHistoryEntry>,
+) -> Vec<PasswordHistoryEntry> {
+    history.sort_by(|left, right| {
+        right
+            .replaced_hlc
+            .cmp(&left.replaced_hlc)
+            .then_with(|| right.replaced_at_unix.cmp(&left.replaced_at_unix))
+            .then_with(|| right.password.cmp(&left.password))
+    });
+    let mut seen = Vec::<(String, HlcTimestamp)>::new();
+    history.retain(|entry| {
+        let key = (entry.password.clone(), entry.replaced_hlc);
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    history.truncate(MAX_PASSWORD_HISTORY);
+    history
+}
+
 impl VaultRecord {
     pub fn max_hlc(&self) -> HlcTimestamp {
         let mut latest = self.clocks.as_ref().map_or(self.hlc, |clocks| {
@@ -90,11 +328,154 @@ impl VaultRecord {
                 .max(clocks.url)
                 .max(clocks.notes)
                 .max(clocks.folder)
+                .max(clocks.totp)
+                .max(clocks.details)
+                .max(clocks.custom_fields)
         });
+        latest = latest.max(self.history_cleared_hlc);
+        for entry in &self.password_history {
+            latest = latest.max(entry.replaced_hlc);
+        }
         if let Some(file) = &self.file {
             latest = latest.max(file.parent_hlc).max(file.content_hlc);
         }
         latest
+    }
+
+    pub fn subtitle(&self) -> String {
+        match self.item_type {
+            ItemType::Login => self.username.clone(),
+            ItemType::SecureNote => "Secure note".to_owned(),
+            ItemType::PaymentCard => match &self.details {
+                Some(ItemDetails::PaymentCard(card)) => {
+                    let digits = card
+                        .card_number
+                        .chars()
+                        .filter(|character| character.is_ascii_digit())
+                        .collect::<String>();
+                    if digits.len() >= 4
+                        && let Some(last4) = digits.get(digits.len().saturating_sub(4)..)
+                    {
+                        return format!("{} •••• {last4}", card.brand.as_deref().unwrap_or("Card"));
+                    }
+                    card.cardholder_name.clone()
+                }
+                _ => String::new(),
+            },
+            ItemType::Identity => match &self.details {
+                Some(ItemDetails::Identity(identity)) if !identity.full_name.is_empty() => {
+                    identity.full_name.clone()
+                }
+                Some(ItemDetails::Identity(identity)) => identity.email.clone().unwrap_or_default(),
+                _ => String::new(),
+            },
+            ItemType::SshKey => match &self.details {
+                Some(ItemDetails::SshKey(ssh)) => ssh
+                    .key_type
+                    .clone()
+                    .or_else(|| ssh.fingerprint.clone())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            },
+            ItemType::ApiCredential => match &self.details {
+                Some(ItemDetails::ApiCredential(api)) => api.access_key_id.clone(),
+                _ => String::new(),
+            },
+        }
+    }
+
+    pub fn validate_real_payload(&self) -> Result<(), VaultError> {
+        let details_match = match self.item_type {
+            ItemType::Login | ItemType::SecureNote => self.details.is_none(),
+            ItemType::PaymentCard => {
+                matches!(self.details, Some(ItemDetails::PaymentCard(_)))
+            }
+            ItemType::Identity => matches!(self.details, Some(ItemDetails::Identity(_))),
+            ItemType::SshKey => matches!(self.details, Some(ItemDetails::SshKey(_))),
+            ItemType::ApiCredential => {
+                matches!(self.details, Some(ItemDetails::ApiCredential(_)))
+            }
+        };
+        if self.kind != RecordKind::Real {
+            if !self.item_type.is_login()
+                || self.totp.is_some()
+                || self.details.is_some()
+                || !self.custom_fields.is_empty()
+                || !self.password_history.is_empty()
+                || !self.history_cleared_hlc.is_zero()
+            {
+                return Err(invalid_real_payload());
+            }
+            return Ok(());
+        }
+        if !details_match
+            || self.custom_fields.len() > MAX_CUSTOM_FIELDS
+            || self.password_history.len() > MAX_PASSWORD_HISTORY
+        {
+            return Err(invalid_real_payload());
+        }
+        if let Some(totp) = &self.totp {
+            crate::totp::TotpConfig::parse(totp)?;
+        }
+        for field in &self.custom_fields {
+            if !valid_text(&field.label, 128, false, false)
+                || !valid_text(&field.value, 16_384, true, false)
+            {
+                return Err(invalid_real_payload());
+            }
+        }
+        match &self.details {
+            Some(ItemDetails::PaymentCard(card)) => {
+                if !valid_text(&card.cardholder_name, 256, true, false)
+                    || !valid_optional_text(card.brand.as_ref(), 64, false)
+                    || !valid_text(&card.card_number, 64, true, false)
+                    || card
+                        .expiry_month
+                        .is_some_and(|month| !(1..=12).contains(&month))
+                    || card
+                        .expiry_year
+                        .is_some_and(|year| !(2000..=2200).contains(&year))
+                    || !valid_optional_text(card.cvv.as_ref(), 16, false)
+                    || !valid_optional_text(card.pin.as_ref(), 32, false)
+                    || !valid_optional_text(card.billing_zip.as_ref(), 32, false)
+                {
+                    return Err(invalid_real_payload());
+                }
+            }
+            Some(ItemDetails::Identity(identity)) => {
+                if !valid_text(&identity.full_name, 256, true, false)
+                    || !valid_optional_text(identity.email.as_ref(), 320, false)
+                    || !valid_optional_text(identity.phone.as_ref(), 64, false)
+                    || !valid_optional_text(identity.company.as_ref(), 256, false)
+                    || !valid_optional_text(identity.address_line1.as_ref(), 512, false)
+                    || !valid_optional_text(identity.address_line2.as_ref(), 512, false)
+                    || !valid_optional_text(identity.city.as_ref(), 128, false)
+                    || !valid_optional_text(identity.state_or_region.as_ref(), 128, false)
+                    || !valid_optional_text(identity.postal_code.as_ref(), 32, false)
+                    || !valid_optional_text(identity.country.as_ref(), 128, false)
+                    || !valid_optional_text(identity.id_number.as_ref(), 128, false)
+                {
+                    return Err(invalid_real_payload());
+                }
+            }
+            Some(ItemDetails::SshKey(ssh)) => {
+                if !valid_text(&ssh.public_key, 32_768, true, false)
+                    || !valid_text(&ssh.private_key, 131_072, true, true)
+                    || !valid_optional_text(ssh.fingerprint.as_ref(), 256, false)
+                    || !valid_optional_text(ssh.key_type.as_ref(), 64, false)
+                {
+                    return Err(invalid_real_payload());
+                }
+            }
+            Some(ItemDetails::ApiCredential(api))
+                if !valid_text(&api.access_key_id, 512, true, false)
+                    || !valid_optional_text(api.scope.as_ref(), 1024, false) =>
+            {
+                return Err(invalid_real_payload());
+            }
+            Some(ItemDetails::ApiCredential(_)) | None => {}
+        }
+        Ok(())
     }
 
     pub fn scrubbed_tombstone(&self, hlc: HlcTimestamp) -> Self {
@@ -104,6 +485,12 @@ impl VaultRecord {
             title: String::new(),
             username: String::new(),
             password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
             url: None,
             notes: None,
             updated_at_unix: self.updated_at_unix,
@@ -140,6 +527,12 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
         title: STANDARD_NO_PAD.encode(random.get(1..25).ok_or(VaultError::Rng)?),
         username: STANDARD_NO_PAD.encode(random.get(25..43).ok_or(VaultError::Rng)?),
         password: STANDARD_NO_PAD.encode(random.get(43..79).ok_or(VaultError::Rng)?),
+        item_type: ItemType::Login,
+        totp: None,
+        details: None,
+        custom_fields: Vec::new(),
+        password_history: Vec::new(),
+        history_cleared_hlc: HlcTimestamp::default(),
         url: None,
         notes,
         updated_at_unix: 0,

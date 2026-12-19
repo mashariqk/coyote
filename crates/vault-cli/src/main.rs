@@ -15,12 +15,15 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 #[cfg(feature = "kdbx-import")]
 use coyote_vault_core::storage::EntryWithAttachments;
 use coyote_vault_core::{
     VaultError,
-    envelope::{RecordKind, VaultRecord},
+    envelope::{
+        ApiCredentialDetails, CardDetails, CustomField, CustomFieldKind, IdentityDetails,
+        ItemDetails, ItemType, RecordKind, SshKeyDetails, VaultRecord,
+    },
     files::{
         DEFAULT_MIME_TYPE, FileMetadataPatch, MAX_FILE_BYTES, NewFileInput, validate_filename,
         validate_mime_type,
@@ -97,6 +100,84 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum ItemTypeArg {
+    #[default]
+    Login,
+    SecureNote,
+    PaymentCard,
+    Identity,
+    SshKey,
+    ApiCredential,
+}
+
+impl ItemTypeArg {
+    fn core(self) -> ItemType {
+        match self {
+            Self::Login => ItemType::Login,
+            Self::SecureNote => ItemType::SecureNote,
+            Self::PaymentCard => ItemType::PaymentCard,
+            Self::Identity => ItemType::Identity,
+            Self::SshKey => ItemType::SshKey,
+            Self::ApiCredential => ItemType::ApiCredential,
+        }
+    }
+}
+
+#[derive(Debug, Default, Args)]
+struct RichItemOptions {
+    #[arg(long)]
+    totp: bool,
+    #[arg(long)]
+    cardholder: Option<String>,
+    #[arg(long)]
+    brand: Option<String>,
+    #[arg(long)]
+    exp_month: Option<u8>,
+    #[arg(long)]
+    exp_year: Option<u16>,
+    #[arg(long)]
+    billing_zip: Option<String>,
+    #[arg(long)]
+    full_name: Option<String>,
+    #[arg(long)]
+    email: Option<String>,
+    #[arg(long)]
+    phone: Option<String>,
+    #[arg(long)]
+    company: Option<String>,
+    #[arg(long)]
+    address: Option<String>,
+    #[arg(long)]
+    city: Option<String>,
+    #[arg(long)]
+    region: Option<String>,
+    #[arg(long)]
+    postal_code: Option<String>,
+    #[arg(long)]
+    country: Option<String>,
+    #[arg(long)]
+    public_key_file: Option<PathBuf>,
+    #[arg(long)]
+    private_key_file: Option<PathBuf>,
+    #[arg(long)]
+    fingerprint: Option<String>,
+    #[arg(long)]
+    key_type: Option<String>,
+    #[arg(long)]
+    access_key_id: Option<String>,
+    #[arg(long)]
+    scope: Option<String>,
+    #[arg(long)]
+    expires_unix: Option<i64>,
+    #[arg(long = "field")]
+    fields: Vec<String>,
+    #[arg(long = "secret-field")]
+    secret_fields: Vec<String>,
+    #[arg(long)]
+    prompt_password: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     Notice,
@@ -153,7 +234,11 @@ enum Command {
         #[arg(long)]
         title: String,
         #[arg(long)]
-        username: String,
+        username: Option<String>,
+        #[arg(long, default_value = "login")]
+        item_type: ItemTypeArg,
+        #[command(flatten)]
+        rich: RichItemOptions,
         #[arg(long)]
         url: Option<String>,
         #[arg(long)]
@@ -164,9 +249,17 @@ enum Command {
     Update {
         id: Uuid,
         #[arg(long)]
-        title: String,
+        title: Option<String>,
         #[arg(long)]
-        username: String,
+        username: Option<String>,
+        #[arg(long)]
+        item_type: Option<ItemTypeArg>,
+        #[command(flatten)]
+        rich: RichItemOptions,
+        #[arg(long)]
+        keep_password: bool,
+        #[arg(long, conflicts_with = "totp")]
+        clear_totp: bool,
         #[arg(long)]
         url: Option<String>,
         #[arg(long)]
@@ -179,6 +272,8 @@ enum Command {
     List {
         #[arg(long)]
         folder: Option<Uuid>,
+        #[arg(long)]
+        item_type: Option<ItemTypeArg>,
     },
     Get {
         id: Uuid,
@@ -186,6 +281,18 @@ enum Command {
         reveal: bool,
         #[arg(long, conflicts_with = "reveal")]
         password_only: bool,
+    },
+    Totp {
+        id: Uuid,
+        #[arg(long)]
+        code_only: bool,
+    },
+    History {
+        id: Uuid,
+        #[arg(long)]
+        reveal: bool,
+        #[arg(long, conflicts_with = "reveal")]
+        clear: bool,
     },
     Delete {
         id: Uuid,
@@ -422,6 +529,11 @@ enum DaemonCommand {
         #[arg(long, conflicts_with = "reveal")]
         password_only: bool,
     },
+    Totp {
+        id: Uuid,
+        #[arg(long)]
+        code_only: bool,
+    },
 }
 
 struct NewSlotOptions<'a> {
@@ -576,66 +688,66 @@ fn main() -> anyhow::Result<()> {
         Command::Add {
             title,
             username,
+            item_type,
+            rich,
             url,
             notes,
             folder,
-        } => {
-            let mut session = unlock_session(&cli)?;
-            let password = read_password("Entry Password: ")?;
-            let mut record = make_record(
-                title.clone(),
-                username.clone(),
-                password,
-                url.clone(),
-                notes.clone(),
-            )?;
-            record.folder_id = *folder;
-            let id = session.vault.add_item(&record)?;
-            println!("{id}");
-            Ok(())
-        }
+        } => add_cli_item(
+            &cli,
+            title,
+            username.as_deref(),
+            *item_type,
+            rich,
+            url,
+            notes,
+            *folder,
+        ),
         Command::Update {
             id,
             title,
             username,
+            item_type,
+            rich,
+            keep_password,
+            clear_totp,
             url,
             notes,
             folder,
             clear_folder,
-        } => {
-            let mut session = unlock_session(&cli)?;
-            let existing_folder = session.vault.get_item(id)?.folder_id;
-            let password = read_password("Entry Password: ")?;
-            let mut record = make_record(
-                title.clone(),
-                username.clone(),
-                password,
-                url.clone(),
-                notes.clone(),
-            )?;
-            record.folder_id = if *clear_folder {
-                None
-            } else {
-                folder.or(existing_folder)
-            };
-            let revision = session.vault.update_item(id, &record)?;
-            println!("Updated {id} to revision {revision}");
-            Ok(())
-        }
-        Command::List { folder } => {
+        } => update_cli_item(
+            &cli,
+            id,
+            title.as_deref(),
+            username.as_deref(),
+            *item_type,
+            rich,
+            *keep_password,
+            *clear_totp,
+            url,
+            notes,
+            *folder,
+            *clear_folder,
+        ),
+        Command::List { folder, item_type } => {
             let session = unlock_session(&cli)?;
             for summary in session
                 .vault
                 .list_summaries()?
                 .into_iter()
                 .filter(|summary| folder.is_none_or(|folder| summary.folder_id == Some(folder)))
+                .filter(|summary| {
+                    item_type.is_none_or(|item_type| summary.item_type == item_type.core())
+                })
             {
                 println!(
-                    "{} | rev {} | {} ({}){}",
+                    "{} | rev {} | {}{}{} ({}){}",
                     summary.id,
                     summary.revision,
                     sanitize_terminal_line(&summary.title),
-                    sanitize_terminal_line(&summary.username),
+                    item_type_tag(summary.item_type),
+                    if summary.has_totp { " [2fa]" } else { "" },
+                    sanitize_terminal_line(&summary.subtitle),
                     if summary.attachment_count > 0 {
                         format!(" [files: {}]", summary.attachment_count)
                     } else {
@@ -658,40 +770,10 @@ fn main() -> anyhow::Result<()> {
                 stdout.flush()?;
                 return Ok(());
             }
-            println!("Title: {}", sanitize_terminal_line(&record.title));
-            println!("Username: {}", sanitize_terminal_line(&record.username));
-            if *reveal {
-                println!("Password: {}", sanitize_terminal_line(&record.password));
-            } else {
-                println!("Password: [REDACTED — pass --reveal or --password-only]");
-            }
-            println!(
-                "URL: {}",
-                sanitize_terminal_line(record.url.as_deref().unwrap_or(""))
-            );
-            println!(
-                "Notes: {}",
-                sanitize_terminal_multiline(record.notes.as_deref().unwrap_or(""))
-            );
-            if let Some(folder_id) = record.folder_id {
-                println!("Folder: {folder_id}");
-            }
-            for file in session
-                .vault
-                .list_files()?
-                .into_iter()
-                .filter(|file| file.parent_id == Some(*id))
-            {
-                println!(
-                    "Attachments:  {} | {} ({} bytes)",
-                    file.id,
-                    sanitize_terminal_line(&file.filename),
-                    file.byte_len
-                );
-            }
-            println!("Updated at: {}", record.updated_at_unix);
-            Ok(())
+            print_record_details(&session.vault, id, &record, *reveal)
         }
+        Command::Totp { id, code_only } => totp_cli_item(&cli, id, *code_only),
+        Command::History { id, reveal, clear } => history_cli_item(&cli, id, *reveal, *clear),
         Command::Delete { id } => {
             let mut session = unlock_session(&cli)?;
             session.vault.delete_item(id)?;
@@ -1109,11 +1191,13 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             {
                 for item in items {
                     println!(
-                        "{} | rev {} | {} ({}){}",
+                        "{} | rev {} | {}{}{} ({}){}",
                         item.id,
                         item.revision,
                         sanitize_terminal_line(&item.title),
-                        sanitize_terminal_line(&item.username),
+                        item_type_tag(item.item_type),
+                        if item.has_totp { " [2fa]" } else { "" },
+                        sanitize_terminal_line(&item.subtitle),
                         if item.attachment_count > 0 {
                             format!(" [files: {}]", item.attachment_count)
                         } else {
@@ -1144,6 +1228,8 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 println!("Title: {}", sanitize_terminal_line(&item.title));
+                println!("Type: {}", item_type_name(item.item_type));
+                println!("Details: {}", sanitize_terminal_line(&item.subtitle));
                 println!("Username: {}", sanitize_terminal_line(&item.username));
                 if let Some(password) = &item.password {
                     println!("Password: {}", sanitize_terminal_line(password.as_str()));
@@ -1158,10 +1244,55 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                     "Notes: {}",
                     sanitize_terminal_multiline(item.notes.as_deref().unwrap_or(""))
                 );
+                for field in &item.custom_fields {
+                    if let Some(value) = &field.value {
+                        print_optional(&field.label, Some(value.as_str()));
+                    } else {
+                        println!("{}: [REDACTED]", sanitize_terminal_line(&field.label));
+                    }
+                }
+                if item.has_totp {
+                    if *reveal {
+                        if let Some(totp) = &item.totp {
+                            println!("TOTP secret: {}", sanitize_terminal_line(totp.as_str()));
+                        }
+                        if let DaemonResponse::TotpCode {
+                            ref code,
+                            seconds_remaining,
+                            ..
+                        } = client.request_detailed(&DaemonRequest::GenerateTotp { id: *id })?
+                        {
+                            println!("TOTP: {} (expires in {seconds_remaining}s)", code.as_str());
+                        }
+                    } else {
+                        println!(
+                            "TOTP: [CONFIGURED — run 'coyote daemon totp <ID>' or pass --reveal]"
+                        );
+                    }
+                }
+                println!(
+                    "Password history: {} previous entry(s)",
+                    item.password_history_count
+                );
                 if let Some(folder) = item.folder_id {
                     println!("Folder: {folder}");
                 }
                 println!("Updated at: {}", item.updated_at_unix);
+            }
+            Ok(())
+        }
+        DaemonCommand::Totp { id, code_only } => {
+            if let DaemonResponse::TotpCode {
+                ref code,
+                seconds_remaining,
+                ..
+            } = client.request_detailed(&DaemonRequest::GenerateTotp { id: *id })?
+            {
+                if *code_only {
+                    println!("{}", code.as_str());
+                } else {
+                    println!("TOTP: {} (expires in {seconds_remaining}s)", code.as_str());
+                }
             }
             Ok(())
         }
@@ -1204,6 +1335,21 @@ fn absolute_path(path: &Path) -> PathBuf {
     std::env::current_dir()
         .map(|directory| directory.join(path))
         .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_with_existing_parent(path: &Path) -> anyhow::Result<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    let absolute = absolute_path(path);
+    let leaf = absolute
+        .file_name()
+        .context("protected directory path has no leaf")?;
+    let parent = absolute
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(fs::canonicalize(parent)?.join(leaf))
 }
 
 fn locate_coyoted() -> anyhow::Result<PathBuf> {
@@ -1444,7 +1590,7 @@ fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyho
         coyote_vault_daemon::biometrics::biometric_directory(&state_dir),
         keychain_directory(&state_dir),
     ] {
-        if fs::canonicalize(&protected).is_ok_and(|path| root.starts_with(path)) {
+        if root.starts_with(resolve_with_existing_parent(&protected)?) {
             bail!("sync directory overlaps protected daemon state");
         }
     }
@@ -2551,6 +2697,560 @@ fn cleanup_files(paths: &[PathBuf]) {
     }
 }
 
+fn item_type_tag(item_type: ItemType) -> &'static str {
+    match item_type {
+        ItemType::Login => "",
+        ItemType::SecureNote => " [note]",
+        ItemType::PaymentCard => " [card]",
+        ItemType::Identity => " [identity]",
+        ItemType::SshKey => " [ssh]",
+        ItemType::ApiCredential => " [api]",
+    }
+}
+
+fn item_type_name(item_type: ItemType) -> &'static str {
+    match item_type {
+        ItemType::Login => "Login",
+        ItemType::SecureNote => "Secure note",
+        ItemType::PaymentCard => "Payment card",
+        ItemType::Identity => "Identity",
+        ItemType::SshKey => "SSH key",
+        ItemType::ApiCredential => "API credential",
+    }
+}
+
+fn rich_metadata_requested(options: &RichItemOptions) -> bool {
+    options.cardholder.is_some()
+        || options.brand.is_some()
+        || options.exp_month.is_some()
+        || options.exp_year.is_some()
+        || options.billing_zip.is_some()
+        || options.full_name.is_some()
+        || options.email.is_some()
+        || options.phone.is_some()
+        || options.company.is_some()
+        || options.address.is_some()
+        || options.city.is_some()
+        || options.region.is_some()
+        || options.postal_code.is_some()
+        || options.country.is_some()
+        || options.public_key_file.is_some()
+        || options.private_key_file.is_some()
+        || options.fingerprint.is_some()
+        || options.key_type.is_some()
+        || options.access_key_id.is_some()
+        || options.scope.is_some()
+        || options.expires_unix.is_some()
+        || !options.fields.is_empty()
+        || !options.secret_fields.is_empty()
+}
+
+fn read_text_file(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<String>> {
+    let bytes = read_file_input(cli, path)?;
+    let text = std::str::from_utf8(bytes.as_slice()).context("key file must contain UTF-8 text")?;
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+fn prompted_or_existing(
+    prompt: &str,
+    existing: Option<&String>,
+    preserve_empty: bool,
+) -> anyhow::Result<String> {
+    let value = read_password(prompt)?;
+    if preserve_empty && value.expose_secret().is_empty() {
+        return Ok(existing.cloned().unwrap_or_default());
+    }
+    Ok(value.expose_secret().to_owned())
+}
+
+fn build_details(
+    cli: &Cli,
+    item_type: ItemType,
+    options: &RichItemOptions,
+    existing: Option<&VaultRecord>,
+    updating: bool,
+) -> anyhow::Result<Option<ItemDetails>> {
+    match item_type {
+        ItemType::Login | ItemType::SecureNote => Ok(None),
+        ItemType::PaymentCard => {
+            let current = existing.and_then(|record| match &record.details {
+                Some(ItemDetails::PaymentCard(card)) => Some(card),
+                _ => None,
+            });
+            let card_number = prompted_or_existing(
+                "Card Number: ",
+                current.map(|card| &card.card_number),
+                updating,
+            )?;
+            let cvv = prompted_or_existing(
+                "CVV (blank keeps current): ",
+                current.and_then(|card| card.cvv.as_ref()),
+                true,
+            )?;
+            let pin = prompted_or_existing(
+                "PIN (blank keeps current): ",
+                current.and_then(|card| card.pin.as_ref()),
+                true,
+            )?;
+            Ok(Some(ItemDetails::PaymentCard(CardDetails {
+                cardholder_name: options
+                    .cardholder
+                    .clone()
+                    .or_else(|| current.map(|card| card.cardholder_name.clone()))
+                    .unwrap_or_default(),
+                brand: options
+                    .brand
+                    .clone()
+                    .or_else(|| current.and_then(|card| card.brand.clone())),
+                card_number,
+                expiry_month: options
+                    .exp_month
+                    .or_else(|| current.and_then(|card| card.expiry_month)),
+                expiry_year: options
+                    .exp_year
+                    .or_else(|| current.and_then(|card| card.expiry_year)),
+                cvv: (!cvv.is_empty()).then_some(cvv),
+                pin: (!pin.is_empty()).then_some(pin),
+                billing_zip: options
+                    .billing_zip
+                    .clone()
+                    .or_else(|| current.and_then(|card| card.billing_zip.clone())),
+            })))
+        }
+        ItemType::Identity => {
+            let current = existing.and_then(|record| match &record.details {
+                Some(ItemDetails::Identity(identity)) => Some(identity),
+                _ => None,
+            });
+            let id_number = prompted_or_existing(
+                "ID / Passport / SSN (blank keeps current): ",
+                current.and_then(|identity| identity.id_number.as_ref()),
+                true,
+            )?;
+            Ok(Some(ItemDetails::Identity(IdentityDetails {
+                full_name: options
+                    .full_name
+                    .clone()
+                    .or_else(|| current.map(|identity| identity.full_name.clone()))
+                    .unwrap_or_default(),
+                email: options
+                    .email
+                    .clone()
+                    .or_else(|| current.and_then(|identity| identity.email.clone())),
+                phone: options
+                    .phone
+                    .clone()
+                    .or_else(|| current.and_then(|identity| identity.phone.clone())),
+                company: options
+                    .company
+                    .clone()
+                    .or_else(|| current.and_then(|identity| identity.company.clone())),
+                address_line1: options
+                    .address
+                    .clone()
+                    .or_else(|| current.and_then(|identity| identity.address_line1.clone())),
+                address_line2: current.and_then(|identity| identity.address_line2.clone()),
+                city: options
+                    .city
+                    .clone()
+                    .or_else(|| current.and_then(|identity| identity.city.clone())),
+                state_or_region: options
+                    .region
+                    .clone()
+                    .or_else(|| current.and_then(|identity| identity.state_or_region.clone())),
+                postal_code: options
+                    .postal_code
+                    .clone()
+                    .or_else(|| current.and_then(|identity| identity.postal_code.clone())),
+                country: options
+                    .country
+                    .clone()
+                    .or_else(|| current.and_then(|identity| identity.country.clone())),
+                id_number: (!id_number.is_empty()).then_some(id_number),
+            })))
+        }
+        ItemType::SshKey => {
+            let current = existing.and_then(|record| match &record.details {
+                Some(ItemDetails::SshKey(ssh)) => Some(ssh),
+                _ => None,
+            });
+            let public_key = if let Some(path) = &options.public_key_file {
+                read_text_file(cli, path)?.as_str().to_owned()
+            } else {
+                current
+                    .map(|ssh| ssh.public_key.clone())
+                    .unwrap_or_default()
+            };
+            let private_key = if let Some(path) = &options.private_key_file {
+                read_text_file(cli, path)?.as_str().to_owned()
+            } else {
+                current
+                    .map(|ssh| ssh.private_key.clone())
+                    .unwrap_or_default()
+            };
+            Ok(Some(ItemDetails::SshKey(SshKeyDetails {
+                public_key,
+                private_key,
+                fingerprint: options
+                    .fingerprint
+                    .clone()
+                    .or_else(|| current.and_then(|ssh| ssh.fingerprint.clone())),
+                key_type: options
+                    .key_type
+                    .clone()
+                    .or_else(|| current.and_then(|ssh| ssh.key_type.clone())),
+            })))
+        }
+        ItemType::ApiCredential => {
+            let current = existing.and_then(|record| match &record.details {
+                Some(ItemDetails::ApiCredential(api)) => Some(api),
+                _ => None,
+            });
+            Ok(Some(ItemDetails::ApiCredential(ApiCredentialDetails {
+                access_key_id: options
+                    .access_key_id
+                    .clone()
+                    .or_else(|| current.map(|api| api.access_key_id.clone()))
+                    .unwrap_or_default(),
+                scope: options
+                    .scope
+                    .clone()
+                    .or_else(|| current.and_then(|api| api.scope.clone())),
+                expires_at_unix: options
+                    .expires_unix
+                    .or_else(|| current.and_then(|api| api.expires_at_unix)),
+            })))
+        }
+    }
+}
+
+fn build_custom_fields(
+    options: &RichItemOptions,
+    existing: &[CustomField],
+) -> anyhow::Result<Vec<CustomField>> {
+    let mut fields = existing.to_vec();
+    for input in &options.fields {
+        let (label, value) = input
+            .split_once('=')
+            .context("--field requires LABEL=VALUE")?;
+        if label.trim().is_empty() {
+            bail!("custom field labels cannot be empty");
+        }
+        let field = CustomField {
+            label: label.trim().to_owned(),
+            kind: CustomFieldKind::Text,
+            value: value.to_owned(),
+        };
+        if let Some(current) = fields
+            .iter_mut()
+            .find(|current| current.label == field.label)
+        {
+            *current = field;
+        } else {
+            fields.push(field);
+        }
+    }
+    for label in &options.secret_fields {
+        if label.trim().is_empty() {
+            bail!("custom field labels cannot be empty");
+        }
+        let value = read_password(&format!(
+            "Hidden field '{}': ",
+            sanitize_terminal_line(label)
+        ))?;
+        let field = CustomField {
+            label: label.trim().to_owned(),
+            kind: CustomFieldKind::Hidden,
+            value: value.expose_secret().to_owned(),
+        };
+        if let Some(current) = fields
+            .iter_mut()
+            .find(|current| current.label == field.label)
+        {
+            *current = field;
+        } else {
+            fields.push(field);
+        }
+    }
+    Ok(fields)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_cli_item(
+    cli: &Cli,
+    title: &str,
+    username: Option<&str>,
+    item_type: ItemTypeArg,
+    options: &RichItemOptions,
+    url: &Option<String>,
+    notes: &Option<String>,
+    folder: Option<Uuid>,
+) -> anyhow::Result<()> {
+    let item_type = item_type.core();
+    let password = if item_type == ItemType::SecureNote && !options.prompt_password {
+        SecretString::from(String::new())
+    } else {
+        read_password("Entry Password / Secret: ")?
+    };
+    let totp = if options.totp {
+        Some(
+            read_password("TOTP Secret or otpauth:// URI: ")?
+                .expose_secret()
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    let details = build_details(cli, item_type, options, None, false)?;
+    let custom_fields = build_custom_fields(options, &[])?;
+    let mut record = make_record(
+        title.to_owned(),
+        username.unwrap_or("").to_owned(),
+        password,
+        url.clone(),
+        notes.clone(),
+    )?;
+    record.item_type = item_type;
+    record.totp = totp;
+    record.details = details;
+    record.custom_fields = custom_fields;
+    record.folder_id = folder;
+    let mut session = unlock_session(cli)?;
+    let id = session.vault.add_item(&record)?;
+    println!("{id}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_cli_item(
+    cli: &Cli,
+    id: &Uuid,
+    title: Option<&str>,
+    username: Option<&str>,
+    item_type: Option<ItemTypeArg>,
+    options: &RichItemOptions,
+    keep_password: bool,
+    clear_totp: bool,
+    url: &Option<String>,
+    notes: &Option<String>,
+    folder: Option<Uuid>,
+    clear_folder: bool,
+) -> anyhow::Result<()> {
+    let mut session = unlock_session(cli)?;
+    let existing = session.vault.get_item(id)?;
+    let item_type = item_type
+        .map(ItemTypeArg::core)
+        .unwrap_or(existing.item_type);
+    let password = if keep_password {
+        SecretString::from(existing.password.clone())
+    } else {
+        read_password("Entry Password / Secret: ")?
+    };
+    let update_details = item_type != existing.item_type || rich_metadata_requested(options);
+    let details = if update_details {
+        build_details(cli, item_type, options, Some(&existing), true)?
+    } else {
+        existing.details.clone()
+    };
+    let custom_fields = build_custom_fields(options, &existing.custom_fields)?;
+    let totp = if clear_totp {
+        None
+    } else if options.totp {
+        Some(
+            read_password("TOTP Secret or otpauth:// URI: ")?
+                .expose_secret()
+                .to_owned(),
+        )
+    } else {
+        existing.totp.clone()
+    };
+    let mut record = make_record(
+        title.unwrap_or(&existing.title).to_owned(),
+        username.unwrap_or(&existing.username).to_owned(),
+        password,
+        url.clone().or_else(|| existing.url.clone()),
+        notes.clone().or_else(|| existing.notes.clone()),
+    )?;
+    record.item_type = item_type;
+    record.totp = totp;
+    record.details = details;
+    record.custom_fields = custom_fields;
+    record.folder_id = if clear_folder {
+        None
+    } else {
+        folder.or(existing.folder_id)
+    };
+    let revision = session.vault.update_item(id, &record)?;
+    println!("Updated {id} to revision {revision}");
+    Ok(())
+}
+
+fn totp_cli_item(cli: &Cli, id: &Uuid, code_only: bool) -> anyhow::Result<()> {
+    let session = unlock_session(cli)?;
+    let snapshot = session.vault.generate_totp(id)?;
+    if code_only {
+        println!("{}", snapshot.code.as_str());
+    } else {
+        println!(
+            "TOTP: {} (expires in {}s)",
+            snapshot.code.as_str(),
+            snapshot.seconds_remaining
+        );
+    }
+    Ok(())
+}
+
+fn history_cli_item(cli: &Cli, id: &Uuid, reveal: bool, clear: bool) -> anyhow::Result<()> {
+    let mut session = unlock_session(cli)?;
+    if clear {
+        let revision = session.vault.clear_password_history(id)?;
+        println!("Cleared password history for {id} at revision {revision}");
+        return Ok(());
+    }
+    let record = session.vault.get_item(id)?;
+    println!(
+        "Password history: {} previous entry(s)",
+        record.password_history.len()
+    );
+    for entry in &record.password_history {
+        if reveal {
+            println!(
+                "{} | {}",
+                entry.replaced_at_unix,
+                sanitize_terminal_line(&entry.password)
+            );
+        } else {
+            println!("{} | [REDACTED — pass --reveal]", entry.replaced_at_unix);
+        }
+    }
+    Ok(())
+}
+
+fn print_optional(label: &str, value: Option<&str>) {
+    println!("{label}: {}", sanitize_terminal_line(value.unwrap_or("")));
+}
+
+fn print_optional_secret(label: &str, value: Option<&str>, reveal: bool) {
+    match value {
+        Some(value) if reveal => print_optional(label, Some(value)),
+        Some(_) => println!("{label}: [REDACTED]"),
+        None => print_optional(label, None),
+    }
+}
+
+fn print_record_details(
+    vault: &Vault,
+    id: &Uuid,
+    record: &VaultRecord,
+    reveal: bool,
+) -> anyhow::Result<()> {
+    println!("Title: {}", sanitize_terminal_line(&record.title));
+    println!("Type: {}", item_type_name(record.item_type));
+    print_optional("Username", Some(&record.username));
+    if reveal {
+        print_optional("Password / Secret", Some(&record.password));
+    } else {
+        println!("Password / Secret: [REDACTED — pass --reveal or --password-only]");
+    }
+    match &record.details {
+        Some(ItemDetails::PaymentCard(card)) => {
+            print_optional("Cardholder", Some(&card.cardholder_name));
+            print_optional("Brand", card.brand.as_deref());
+            let digits = card
+                .card_number
+                .chars()
+                .filter(|character| character.is_ascii_digit())
+                .collect::<String>();
+            if reveal {
+                print_optional("Card Number", Some(&card.card_number));
+            } else if digits.len() >= 4 {
+                if let Some(last4) = digits.get(digits.len() - 4..) {
+                    println!("Card Number: •••• {last4}");
+                }
+            } else {
+                println!("Card Number: [REDACTED]");
+            }
+            print_optional_secret("CVV", card.cvv.as_deref(), reveal);
+            print_optional_secret("PIN", card.pin.as_deref(), reveal);
+            print_optional("Billing ZIP", card.billing_zip.as_deref());
+            if let Some((month, year)) = card.expiry_month.zip(card.expiry_year) {
+                println!("Expiry: {month:02}/{year}");
+            }
+        }
+        Some(ItemDetails::Identity(identity)) => {
+            print_optional("Full name", Some(&identity.full_name));
+            print_optional("Email", identity.email.as_deref());
+            print_optional("Phone", identity.phone.as_deref());
+            print_optional("Company", identity.company.as_deref());
+            print_optional("Address", identity.address_line1.as_deref());
+            print_optional("Address 2", identity.address_line2.as_deref());
+            print_optional("City", identity.city.as_deref());
+            print_optional("Region", identity.state_or_region.as_deref());
+            print_optional("Postal code", identity.postal_code.as_deref());
+            print_optional("Country", identity.country.as_deref());
+            print_optional_secret("ID / Passport / SSN", identity.id_number.as_deref(), reveal);
+        }
+        Some(ItemDetails::SshKey(ssh)) => {
+            print_optional("Key type", ssh.key_type.as_deref());
+            print_optional("Fingerprint", ssh.fingerprint.as_deref());
+            println!(
+                "Public key: {}",
+                sanitize_terminal_multiline(&ssh.public_key)
+            );
+            if reveal {
+                println!(
+                    "Private key: {}",
+                    sanitize_terminal_multiline(&ssh.private_key)
+                );
+            } else {
+                println!("Private key: [REDACTED]");
+            }
+        }
+        Some(ItemDetails::ApiCredential(api)) => {
+            print_optional("Access key ID", Some(&api.access_key_id));
+            print_optional("Scope", api.scope.as_deref());
+            if let Some(expires_at) = api.expires_at_unix {
+                println!("Expires at: {expires_at}");
+            }
+        }
+        None => {}
+    }
+    for field in &record.custom_fields {
+        if field.kind == CustomFieldKind::Hidden && !reveal {
+            println!("{}: [REDACTED]", sanitize_terminal_line(&field.label));
+        } else {
+            print_optional(&field.label, Some(&field.value));
+        }
+    }
+    if let Some(totp) = &record.totp {
+        if reveal {
+            let snapshot = vault.generate_totp(id)?;
+            println!(
+                "TOTP: {} (expires in {}s)",
+                snapshot.code.as_str(),
+                snapshot.seconds_remaining
+            );
+            println!("TOTP secret: {}", sanitize_terminal_line(totp));
+        } else {
+            println!("TOTP: [CONFIGURED — run 'coyote totp <ID>' or pass --reveal]");
+        }
+    }
+    println!(
+        "Password history: {} previous entry(s)",
+        record.password_history.len()
+    );
+    print_optional("URL", record.url.as_deref());
+    println!(
+        "Notes: {}",
+        sanitize_terminal_multiline(record.notes.as_deref().unwrap_or(""))
+    );
+    if let Some(folder_id) = record.folder_id {
+        println!("Folder: {folder_id}");
+    }
+    println!("Updated at: {}", record.updated_at_unix);
+    Ok(())
+}
+
 fn make_record(
     title: String,
     username: String,
@@ -2567,6 +3267,12 @@ fn make_record(
         title,
         username,
         password: password.expose_secret().to_owned(),
+        item_type: coyote_vault_core::envelope::ItemType::Login,
+        totp: None,
+        details: None,
+        custom_fields: Vec::new(),
+        password_history: Vec::new(),
+        history_cleared_hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         url,
         notes,
         updated_at_unix: i64::try_from(updated_at_unix.as_secs())

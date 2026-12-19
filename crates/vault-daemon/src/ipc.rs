@@ -27,7 +27,10 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
     VaultError,
     crypto::{DerivedAeadEnvelope, KdfParams, aead_open_with_subkey, aead_seal_with_subkey},
-    envelope::{RecordKind, VaultRecord},
+    envelope::{
+        ApiCredentialDetails, CardDetails, CustomField, CustomFieldKind, IdentityDetails,
+        ItemDetails, ItemType, RecordKind, SshKeyDetails, VaultRecord,
+    },
     files::{
         FileMetadataPatch, MAX_FILE_BYTES, NewFileInput, validate_filename, validate_mime_type,
     },
@@ -63,9 +66,11 @@ use crate::{
         canonicalize_slot_key_material, keychain_directory, load_slot_locked_key,
     },
     protocol::{
-        AuthBootstrapFile, DaemonErrorKind, DaemonRequest, DaemonResponse, FactorCredentials,
-        FileSummaryView, ItemSummaryView, ItemView, KeySlotView, RecoveryQrExportView,
-        RecoveryQrInspectionView, SensitiveString, SessionState, SharedFolderView, SyncReportView,
+        ApiCredentialDetailsView, AuthBootstrapFile, CardDetailsView, CustomFieldView,
+        DaemonErrorKind, DaemonRequest, DaemonResponse, FactorCredentials, FileSummaryView,
+        IdentityDetailsView, ItemDetailsInput, ItemDetailsView, ItemSummaryView, ItemView,
+        KeySlotView, PasswordHistoryEntryView, RecoveryQrExportView, RecoveryQrInspectionView,
+        SensitiveString, SessionState, SharedFolderView, SshKeyDetailsView, SyncReportView,
         VaultInspectionView,
     },
     session::Session,
@@ -1016,6 +1021,9 @@ fn process_request(
                         revision: summary.revision,
                         title: summary.title.clone(),
                         username: summary.username.clone(),
+                        item_type: summary.item_type,
+                        subtitle: summary.subtitle.clone(),
+                        has_totp: summary.has_totp,
                         url: summary.url.clone(),
                         updated_at_unix: summary.updated_at_unix,
                         folder_id: summary.folder_id,
@@ -1033,24 +1041,53 @@ fn process_request(
                     revision: record.revision,
                     title: record.title.clone(),
                     username: record.username.clone(),
+                    item_type: record.item_type,
+                    subtitle: record.subtitle(),
+                    has_password: !record.password.is_empty(),
                     password: reveal.then(|| SensitiveString::new(record.password.as_str())),
+                    has_totp: record.totp.is_some(),
+                    totp: record
+                        .totp
+                        .as_ref()
+                        .filter(|_| reveal)
+                        .map(|value| SensitiveString::new(value.as_str())),
+                    details: details_view(record.details.as_ref(), reveal),
+                    custom_fields: record
+                        .custom_fields
+                        .iter()
+                        .map(|field| CustomFieldView {
+                            label: field.label.clone(),
+                            kind: field.kind,
+                            has_secret: field.kind == CustomFieldKind::Hidden
+                                && !field.value.is_empty(),
+                            value: (reveal || field.kind != CustomFieldKind::Hidden)
+                                .then(|| SensitiveString::new(field.value.as_str())),
+                        })
+                        .collect(),
+                    password_history_count: record.password_history.len(),
                     url: record.url.clone(),
                     notes: record.notes.clone(),
                     updated_at_unix: record.updated_at_unix,
                     folder_id: record.folder_id,
                 })
             })?;
-            Ok(DaemonResponse::Item { item })
+            Ok(DaemonResponse::Item {
+                item: Box::new(item),
+            })
         }
         DaemonRequest::AddItem {
             ref title,
             ref username,
             ref password,
+            item_type,
+            ref totp,
+            ref details,
+            ref custom_fields,
             ref url,
             ref notes,
             folder_id,
         } => {
-            let record = new_record(
+            let mut record = new_record(
                 title.clone(),
                 username.clone(),
                 SensitiveString::new(password.as_str()),
@@ -1058,6 +1095,13 @@ fn process_request(
                 notes.clone(),
                 folder_id,
             )?;
+            record.item_type = item_type;
+            record.totp = totp
+                .as_ref()
+                .map(|value| value.as_str().to_owned())
+                .filter(|value| !value.is_empty());
+            record.details = details_from_input(details.as_ref(), None);
+            record.custom_fields = custom_fields_from_input(custom_fields, &[]);
             let id = lock_session(inner)?.with_vault_mut(now, |vault| vault.add_item(&record))?;
             Ok(DaemonResponse::ItemAdded { id })
         }
@@ -1066,25 +1110,81 @@ fn process_request(
             ref title,
             ref username,
             ref password,
+            item_type,
+            ref totp,
+            ref details,
+            ref custom_fields,
             ref url,
             ref notes,
             folder_id,
         } => {
-            let record = new_record(
-                title.clone(),
-                username.clone(),
-                SensitiveString::new(password.as_str()),
-                url.clone(),
-                notes.clone(),
-                folder_id,
-            )?;
-            let revision = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.update_item(&id, &record))?;
+            let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
+                let existing = vault.get_item(&id)?;
+                let password = password
+                    .as_ref()
+                    .map(|value| value.as_str())
+                    .unwrap_or(existing.password.as_str());
+                let mut record = new_record(
+                    title.clone(),
+                    username.clone(),
+                    SensitiveString::new(password),
+                    url.clone(),
+                    notes.clone(),
+                    folder_id,
+                )?;
+                record.item_type = item_type;
+                record.totp = match totp.as_ref() {
+                    Some(value) if value.as_str().is_empty() => None,
+                    Some(value) => Some(value.as_str().to_owned()),
+                    None => existing.totp.clone(),
+                };
+                record.details = if matches!(item_type, ItemType::Login | ItemType::SecureNote) {
+                    None
+                } else {
+                    details_from_input(details.as_ref(), existing.details.as_ref())
+                };
+                record.custom_fields = match custom_fields.as_ref() {
+                    Some(fields) => custom_fields_from_input(fields, &existing.custom_fields),
+                    None => existing.custom_fields.clone(),
+                };
+                vault.update_item(&id, &record)
+            })?;
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::DeleteItem { id } => {
             lock_session(inner)?.with_vault_mut(now, |vault| vault.delete_item(&id))?;
             Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::GenerateTotp { id } => {
+            let snapshot =
+                lock_session(inner)?.with_vault(now, |vault| vault.generate_totp(&id))?;
+            Ok(DaemonResponse::TotpCode {
+                code: SensitiveString::new(snapshot.code.as_str()),
+                period: snapshot.period,
+                seconds_remaining: snapshot.seconds_remaining,
+                digits: snapshot.digits,
+                algorithm: snapshot.algorithm.as_str().to_owned(),
+                issuer: snapshot.issuer.clone(),
+            })
+        }
+        DaemonRequest::GetPasswordHistory { id } => {
+            let entries = lock_session(inner)?.with_vault(now, |vault| {
+                Ok(vault
+                    .get_item(&id)?
+                    .password_history
+                    .iter()
+                    .map(|entry| PasswordHistoryEntryView {
+                        password: SensitiveString::new(entry.password.as_str()),
+                        replaced_at_unix: entry.replaced_at_unix,
+                    })
+                    .collect())
+            })?;
+            Ok(DaemonResponse::PasswordHistory { entries })
+        }
+        DaemonRequest::ClearPasswordHistory { id } => {
+            let revision = lock_session(inner)?
+                .with_vault_mut(now, |vault| vault.clear_password_history(&id))?;
+            Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::ListFiles {
             folder_id,
@@ -1408,6 +1508,7 @@ fn process_request(
             ref sync_dir,
             folder_id,
         } => {
+            lock_session(inner)?.with_vault(now, |_| Ok(()))?;
             let sync_dir = validate_sync_directory(inner, sync_dir, now)?;
             let transport = DirectorySyncTransport::new(sync_dir, &inner.state_dir)?;
             let report = sync_with_transport(inner, &transport, folder_id, now)?;
@@ -1513,8 +1614,15 @@ fn inspect_vault(
                 .any(|slot| slot.requires_keyfile && inner.keychain.has_slot_key(&slot.slot_id));
         inspection.password_requires_keyfile =
             !non_bio_slots.is_empty() && non_bio_slots.iter().all(|slot| slot.requires_keyfile);
-        inspection.password_only_yubikey =
-            !non_bio_slots.is_empty() && non_bio_slots.iter().all(|slot| slot.requires_yubikey);
+        inspection.password_only_yubikey = (!non_bio_slots.is_empty()
+            && non_bio_slots.iter().all(|slot| slot.requires_yubikey))
+            || (inspection.keychain_key_enrolled
+                && non_bio_slots
+                    .iter()
+                    .filter(|slot| {
+                        slot.requires_keyfile && inner.keychain.has_slot_key(&slot.slot_id)
+                    })
+                    .all(|slot| slot.requires_yubikey));
         inspection.has_yubikey_slot = slots.iter().any(|slot| slot.requires_yubikey);
         inspection.has_fido2_slot = slots.iter().any(|slot| slot.is_fido2);
     }
@@ -1551,7 +1659,10 @@ fn verify_human_credentials_for_security_op(
         let mut candidates = vault
             .list_slots()?
             .into_iter()
-            .filter(|slot| !slot.label.starts_with("biometric:"))
+            .filter(|slot| {
+                !slot.label.starts_with("biometric:")
+                    && !biometric_file(&inner.state_dir, &slot.slot_id).is_file()
+            })
             .collect::<Vec<_>>();
         let requested_hardware = current.use_yubikey || current.yubikey_serial.is_some();
         candidates.sort_by_key(|slot| {
@@ -2343,6 +2454,198 @@ fn validate_master_password(password: &SensitiveString) -> Result<(), VaultError
     Ok(())
 }
 
+fn input_secret(value: Option<&SensitiveString>, existing: Option<&String>) -> String {
+    value
+        .map(|value| value.as_str().to_owned())
+        .or_else(|| existing.cloned())
+        .unwrap_or_default()
+}
+
+fn optional_input_secret(
+    value: Option<&SensitiveString>,
+    existing: Option<&String>,
+) -> Option<String> {
+    let value = input_secret(value, existing);
+    (!value.is_empty()).then_some(value)
+}
+
+fn details_from_input(
+    input: Option<&ItemDetailsInput>,
+    existing: Option<&ItemDetails>,
+) -> Option<ItemDetails> {
+    match input {
+        Some(ItemDetailsInput::PaymentCard(card)) => {
+            let existing = match existing {
+                Some(ItemDetails::PaymentCard(card)) => Some(card),
+                _ => None,
+            };
+            Some(ItemDetails::PaymentCard(CardDetails {
+                cardholder_name: card.cardholder_name.clone(),
+                brand: card.brand.clone(),
+                card_number: input_secret(
+                    card.card_number.as_ref(),
+                    existing.map(|card| &card.card_number),
+                ),
+                expiry_month: card.expiry_month,
+                expiry_year: card.expiry_year,
+                cvv: optional_input_secret(
+                    card.cvv.as_ref(),
+                    existing.and_then(|card| card.cvv.as_ref()),
+                ),
+                pin: optional_input_secret(
+                    card.pin.as_ref(),
+                    existing.and_then(|card| card.pin.as_ref()),
+                ),
+                billing_zip: card.billing_zip.clone(),
+            }))
+        }
+        Some(ItemDetailsInput::Identity(identity)) => {
+            let existing = match existing {
+                Some(ItemDetails::Identity(identity)) => Some(identity),
+                _ => None,
+            };
+            Some(ItemDetails::Identity(IdentityDetails {
+                full_name: identity.full_name.clone(),
+                email: identity.email.clone(),
+                phone: identity.phone.clone(),
+                company: identity.company.clone(),
+                address_line1: identity.address_line1.clone(),
+                address_line2: identity.address_line2.clone(),
+                city: identity.city.clone(),
+                state_or_region: identity.state_or_region.clone(),
+                postal_code: identity.postal_code.clone(),
+                country: identity.country.clone(),
+                id_number: optional_input_secret(
+                    identity.id_number.as_ref(),
+                    existing.and_then(|identity| identity.id_number.as_ref()),
+                ),
+            }))
+        }
+        Some(ItemDetailsInput::SshKey(ssh)) => {
+            let existing = match existing {
+                Some(ItemDetails::SshKey(ssh)) => Some(ssh),
+                _ => None,
+            };
+            Some(ItemDetails::SshKey(SshKeyDetails {
+                public_key: ssh.public_key.clone(),
+                private_key: input_secret(
+                    ssh.private_key.as_ref(),
+                    existing.map(|ssh| &ssh.private_key),
+                ),
+                fingerprint: ssh.fingerprint.clone(),
+                key_type: ssh.key_type.clone(),
+            }))
+        }
+        Some(ItemDetailsInput::ApiCredential(api)) => {
+            Some(ItemDetails::ApiCredential(ApiCredentialDetails {
+                access_key_id: api.access_key_id.clone(),
+                scope: api.scope.clone(),
+                expires_at_unix: api.expires_at_unix,
+            }))
+        }
+        None => existing.cloned(),
+    }
+}
+
+fn custom_fields_from_input(
+    input: &[crate::protocol::CustomFieldInput],
+    existing: &[CustomField],
+) -> Vec<CustomField> {
+    input
+        .iter()
+        .map(|field| {
+            let previous = existing
+                .iter()
+                .find(|candidate| candidate.label == field.label && candidate.kind == field.kind);
+            CustomField {
+                label: field.label.clone(),
+                kind: field.kind,
+                value: input_secret(field.value.as_ref(), previous.map(|field| &field.value)),
+            }
+        })
+        .collect()
+}
+
+fn ascii_last4(value: &str) -> Option<String> {
+    let digits = value
+        .chars()
+        .filter(|character| character.is_ascii_digit())
+        .collect::<String>();
+    if digits.len() < 4 {
+        return None;
+    }
+    digits
+        .get(digits.len().saturating_sub(4)..)
+        .map(str::to_owned)
+}
+
+fn details_view(details: Option<&ItemDetails>, reveal: bool) -> Option<ItemDetailsView> {
+    match details {
+        Some(ItemDetails::PaymentCard(card)) => {
+            Some(ItemDetailsView::PaymentCard(CardDetailsView {
+                cardholder_name: card.cardholder_name.clone(),
+                brand: card.brand.clone(),
+                card_last4: ascii_last4(&card.card_number),
+                has_card_number: !card.card_number.is_empty(),
+                card_number: reveal.then(|| SensitiveString::new(card.card_number.as_str())),
+                expiry_month: card.expiry_month,
+                expiry_year: card.expiry_year,
+                has_cvv: card.cvv.as_ref().is_some_and(|value| !value.is_empty()),
+                cvv: card
+                    .cvv
+                    .as_ref()
+                    .filter(|_| reveal)
+                    .map(|value| SensitiveString::new(value.as_str())),
+                has_pin: card.pin.as_ref().is_some_and(|value| !value.is_empty()),
+                pin: card
+                    .pin
+                    .as_ref()
+                    .filter(|_| reveal)
+                    .map(|value| SensitiveString::new(value.as_str())),
+                billing_zip: card.billing_zip.clone(),
+            }))
+        }
+        Some(ItemDetails::Identity(identity)) => {
+            Some(ItemDetailsView::Identity(IdentityDetailsView {
+                full_name: identity.full_name.clone(),
+                email: identity.email.clone(),
+                phone: identity.phone.clone(),
+                company: identity.company.clone(),
+                address_line1: identity.address_line1.clone(),
+                address_line2: identity.address_line2.clone(),
+                city: identity.city.clone(),
+                state_or_region: identity.state_or_region.clone(),
+                postal_code: identity.postal_code.clone(),
+                country: identity.country.clone(),
+                has_id_number: identity
+                    .id_number
+                    .as_ref()
+                    .is_some_and(|value| !value.is_empty()),
+                id_number: identity
+                    .id_number
+                    .as_ref()
+                    .filter(|_| reveal)
+                    .map(|value| SensitiveString::new(value.as_str())),
+            }))
+        }
+        Some(ItemDetails::SshKey(ssh)) => Some(ItemDetailsView::SshKey(SshKeyDetailsView {
+            public_key: ssh.public_key.clone(),
+            has_private_key: !ssh.private_key.is_empty(),
+            private_key: reveal.then(|| SensitiveString::new(ssh.private_key.as_str())),
+            fingerprint: ssh.fingerprint.clone(),
+            key_type: ssh.key_type.clone(),
+        })),
+        Some(ItemDetails::ApiCredential(api)) => {
+            Some(ItemDetailsView::ApiCredential(ApiCredentialDetailsView {
+                access_key_id: api.access_key_id.clone(),
+                scope: api.scope.clone(),
+                expires_at_unix: api.expires_at_unix,
+            }))
+        }
+        None => None,
+    }
+}
+
 fn new_record(
     title: String,
     username: String,
@@ -2384,6 +2687,12 @@ fn new_record(
         title,
         username,
         password: password.as_str().to_owned(),
+        item_type: coyote_vault_core::envelope::ItemType::Login,
+        totp: None,
+        details: None,
+        custom_fields: Vec::new(),
+        password_history: Vec::new(),
+        history_cleared_hlc: HlcTimestamp::default(),
         url,
         notes,
         updated_at_unix: current_unix_seconds()?,
@@ -2478,7 +2787,7 @@ fn sync_with_transport(
         bundles.sort_by_key(|bundle| (bundle.recipient_grants.is_empty(), bundle.key_epoch));
         for bundle in bundles {
             let result = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.merge_shared_folder_bundle(&bundle));
+                .with_vault_mut(now, |vault| Ok(vault.merge_shared_folder_bundle(&bundle)))?;
             match result {
                 Ok(report) => accumulate_sync_report(&mut total, report),
                 Err(error) if is_invalid_peer_bundle_error(&error) => {
@@ -2503,8 +2812,8 @@ fn sync_with_transport(
                     continue;
                 }
             };
-            let result =
-                lock_session(inner)?.with_vault_mut(now, |vault| vault.merge_sync_bundle(&bundle));
+            let result = lock_session(inner)?
+                .with_vault_mut(now, |vault| Ok(vault.merge_sync_bundle(&bundle)))?;
             match result {
                 Ok(report) => accumulate_sync_report(&mut total, report),
                 Err(error) if is_invalid_peer_bundle_error(&error) => {

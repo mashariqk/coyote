@@ -15,6 +15,8 @@ argon2.workspace = true
 aes-gcm.workspace = true
 hkdf.workspace = true
 sha2.workspace = true
+hmac.workspace = true
+sha1.workspace = true
 libcrux-ml-kem.workspace = true
 x25519-dalek.workspace = true
 subtle.workspace = true
@@ -31,5 +33,3 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile = "3.19"
-hmac.workspace = true
-sha1.workspace = true

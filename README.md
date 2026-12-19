@@ -44,6 +44,9 @@ Coyote assumes the underlying disk, network transport, and neighboring user-spac
 | **Slot-Registry Integrity** | Canonical binary slot hashing plus a 512-byte-padded `SlotsManifest` encrypted under the vault DEK | Keeps slot labels, timestamps, KDF parameters, and hardware configuration off the pre-auth disk; detects slot injection, deletion, and tampering. |
 | **Quantized Chaff Rows** | 64-row encrypted buckets with one-, two-, and six-block decoys and symmetric write churn | Hides real credential counts and shared-folder row sizes while making add, update, and delete structurally identical. |
 | **Conflict-Free Sync** | Hybrid Logical Clocks + field-level CRDTs + encrypted tombstones | Converges concurrent edits without changing either device's unlock slots. |
+| **TOTP Authenticators** | RFC 6238 / RFC 4226 HMAC-SHA1/256/512, 6–8 digits, bounded otpauth/Base32 parsing | Generates live 2FA codes locally while keeping seeds encrypted; imports KeePassXC/KeePass OTP fields automatically. |
+| **Rich Vault Items** | Login, Secure Note, Payment Card, Identity, SSH Key, API Credential, typed custom fields | Encrypts type-specific details and hidden fields without changing the four-table schema or ordinary-login ciphertext size. |
+| **CRDT Password History** | Bounded 20-entry encrypted history, deterministic conflict capture, HLC clear floor | Preserves concurrent rotation losers, prevents cleared secrets from resurrecting, and truncates the WAL after history clearing. |
 | **Anonymous PQC Folders** | Per-folder FEKs, epoch rotation, and hybrid X25519 + ML-KEM-1024 grants | Shares folders without exposing folder names, member fingerprints, or recipient identity on outer envelopes. |
 | **Encrypted Files & Attachments** | 64 KiB fixed chunks, per-file locked keys, whole-file SHA-384, and 16-row block buckets | Stores standalone documents and login attachments without exposing byte lengths, local block IDs, or file keys; deleted content becomes fresh chaff. |
 | **Authenticated Daemon IPC** | Per-connection IDs, monotonic sequences, fresh HKDF-SHA384 + AES-256-GCM subkeys, and a `0600` capability file | Protects local requests and responses against wrong tokens, bit flips, cross-connection substitution, and replay. |
@@ -154,6 +157,22 @@ Coyote never accepts passwords via CLI flags or environment variables—all secr
 ./target/release/coyote get <ITEM_UUID> --reveal
 ./target/release/coyote get <ITEM_UUID> --password-only
 
+# Generate a live RFC 6238 authenticator code, or review/rotate password history
+./target/release/coyote add --title "Example" --username "alice" --totp
+./target/release/coyote totp <ITEM_UUID>
+./target/release/coyote totp <ITEM_UUID> --code-only
+./target/release/coyote history <ITEM_UUID>
+./target/release/coyote history <ITEM_UUID> --reveal
+./target/release/coyote history <ITEM_UUID> --clear
+
+# Rich items use interactive prompts for card numbers, IDs, tokens, and hidden fields
+./target/release/coyote add --title "Personal card" --item-type payment-card --cardholder "Alice" --brand Visa
+./target/release/coyote add --title "Private note" --item-type secure-note
+./target/release/coyote add --title "Production API" --item-type api-credential --access-key-id "client-id" --secret-field "Team label"
+./target/release/coyote update <ITEM_UUID> --title "Renamed" --keep-password
+./target/release/coyote update <ITEM_UUID> --totp
+./target/release/coyote update <ITEM_UUID> --clear-totp
+
 # 5. Rotate your Master Password instantly (re-wraps DEK without changing your PQC public key)
 ./target/release/coyote rotate-password
 
@@ -213,6 +232,7 @@ cargo build --release --features fido2-hid
 
 # KDBX binary attachments up to 4 MiB are imported automatically and linked to their entries
 # Import KeePassXC entries without exposing KDBX credentials as arguments
+# Valid otp/TOTP Seed/TimeOtp fields become encrypted authenticators and leave notes
 ./target/release/coyote import-kdbx Passwords.kdbx
 ./target/release/coyote import-kdbx Passwords.kdbx --kdbx-key-file kdbx-keyfile.bin
 ./target/release/coyote import-kdbx Passwords.kdbx --dry-run

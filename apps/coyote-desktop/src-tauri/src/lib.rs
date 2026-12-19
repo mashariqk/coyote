@@ -18,7 +18,10 @@ use std::{
 use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, Zeroizing,
     ipc::{default_runtime_dir, default_state_dir},
-    protocol::{FactorCredentials, RecipientKeyBundle, SensitiveString},
+    protocol::{
+        CustomFieldInput, FactorCredentials, ItemDetailsInput, ItemType, RecipientKeyBundle,
+        SensitiveString,
+    },
 };
 use tauri::{Manager, State};
 use uuid::Uuid;
@@ -892,14 +895,37 @@ fn send(state: &DesktopState, request: DaemonRequest) -> Result<DaemonResponse, 
     state.send(request)
 }
 
-fn required_text(value: String, field: &str, maximum: usize) -> Result<String, String> {
-    if value.is_empty() || value.chars().count() > maximum {
+fn text_boundary(
+    value: &str,
+    field: &str,
+    maximum: usize,
+    allow_empty: bool,
+    multiline: bool,
+) -> Result<(), String> {
+    if (!allow_empty && value.is_empty()) || value.chars().count() > maximum {
         return Err(format!("{field} is empty or too large"));
     }
-    if value.chars().any(char::is_control) {
+    if value
+        .chars()
+        .any(|character| character.is_control() && !(multiline && character == '\n'))
+    {
         return Err(format!("{field} contains control characters"));
     }
+    Ok(())
+}
+
+fn single_line_text(
+    value: String,
+    field: &str,
+    maximum: usize,
+    allow_empty: bool,
+) -> Result<String, String> {
+    text_boundary(&value, field, maximum, allow_empty, false)?;
     Ok(value)
+}
+
+fn required_text(value: String, field: &str, maximum: usize) -> Result<String, String> {
+    single_line_text(value, field, maximum, false)
 }
 
 fn optional_text(value: Option<String>, maximum: usize) -> Result<Option<String>, String> {
@@ -923,6 +949,103 @@ fn secret(value: SensitiveString, allow_empty: bool) -> Result<SensitiveString, 
         return Err("secret is empty or exceeds the size boundary".into());
     }
     Ok(value)
+}
+
+fn rich_secret(
+    value: Option<&SensitiveString>,
+    maximum: usize,
+    multiline: bool,
+) -> Result<(), String> {
+    if let Some(value) = value {
+        text_boundary(value.as_str(), "secret field", maximum, true, multiline)?;
+    }
+    Ok(())
+}
+
+fn rich_text(value: Option<&String>, field: &str, maximum: usize) -> Result<(), String> {
+    if let Some(value) = value {
+        text_boundary(value, field, maximum, true, false)?;
+    }
+    Ok(())
+}
+
+fn validate_rich_details(details: Option<&ItemDetailsInput>) -> Result<(), String> {
+    match details {
+        Some(ItemDetailsInput::PaymentCard(card)) => {
+            text_boundary(&card.cardholder_name, "cardholder", 256, true, false)?;
+            rich_text(card.brand.as_ref(), "brand", 64)?;
+            rich_secret(card.card_number.as_ref(), 64, false)?;
+            rich_secret(card.cvv.as_ref(), 16, false)?;
+            rich_secret(card.pin.as_ref(), 32, false)?;
+            rich_text(card.billing_zip.as_ref(), "billing ZIP", 32)?;
+            if card
+                .expiry_month
+                .is_some_and(|month| !(1..=12).contains(&month))
+                || card
+                    .expiry_year
+                    .is_some_and(|year| !(2000..=2200).contains(&year))
+            {
+                return Err("card expiry is outside the supported range".into());
+            }
+        }
+        Some(ItemDetailsInput::Identity(identity)) => {
+            text_boundary(&identity.full_name, "full name", 256, true, false)?;
+            for (value, field, maximum) in [
+                (identity.email.as_ref(), "email", 320),
+                (identity.phone.as_ref(), "phone", 64),
+                (identity.company.as_ref(), "company", 256),
+                (identity.address_line1.as_ref(), "address", 512),
+                (identity.address_line2.as_ref(), "address", 512),
+                (identity.city.as_ref(), "city", 128),
+                (identity.state_or_region.as_ref(), "region", 128),
+                (identity.postal_code.as_ref(), "postal code", 32),
+                (identity.country.as_ref(), "country", 128),
+            ] {
+                rich_text(value, field, maximum)?;
+            }
+            rich_secret(identity.id_number.as_ref(), 128, false)?;
+        }
+        Some(ItemDetailsInput::SshKey(ssh)) => {
+            text_boundary(&ssh.public_key, "public key", 32_768, true, false)?;
+            rich_secret(ssh.private_key.as_ref(), 131_072, true)?;
+            rich_text(ssh.fingerprint.as_ref(), "fingerprint", 256)?;
+            rich_text(ssh.key_type.as_ref(), "key type", 64)?;
+        }
+        Some(ItemDetailsInput::ApiCredential(api)) => {
+            text_boundary(&api.access_key_id, "access key ID", 512, true, false)?;
+            rich_text(api.scope.as_ref(), "scope", 1024)?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn validate_custom_fields(fields: &[CustomFieldInput]) -> Result<(), String> {
+    if fields.len() > 32 {
+        return Err("too many custom fields".into());
+    }
+    for field in fields {
+        text_boundary(&field.label, "custom field label", 128, false, false)?;
+        rich_secret(field.value.as_ref(), 16_384, false)?;
+    }
+    Ok(())
+}
+
+fn validate_item_shape(
+    item_type: ItemType,
+    details: Option<&ItemDetailsInput>,
+) -> Result<(), String> {
+    let matching = match item_type {
+        ItemType::Login | ItemType::SecureNote => details.is_none(),
+        ItemType::PaymentCard => matches!(details, Some(ItemDetailsInput::PaymentCard(_))),
+        ItemType::Identity => matches!(details, Some(ItemDetailsInput::Identity(_))),
+        ItemType::SshKey => matches!(details, Some(ItemDetailsInput::SshKey(_))),
+        ItemType::ApiCredential => matches!(details, Some(ItemDetailsInput::ApiCredential(_))),
+    };
+    if !matching {
+        return Err("item type and details do not match".into());
+    }
+    validate_rich_details(details)
 }
 
 fn path(value: PathBuf) -> Result<PathBuf, String> {
@@ -1296,22 +1419,34 @@ async fn get_item(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn add_item(
     state: State<'_, DesktopState>,
     title: String,
     username: String,
     password: SensitiveString,
+    item_type: ItemType,
+    totp: Option<SensitiveString>,
+    details: Option<ItemDetailsInput>,
+    custom_fields: Vec<CustomFieldInput>,
     url: Option<String>,
     notes: Option<String>,
     folder_id: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
+        validate_item_shape(item_type, details.as_ref())?;
+        validate_custom_fields(&custom_fields)?;
+        rich_secret(totp.as_ref(), 2048, false)?;
         send(
             &state,
             DaemonRequest::AddItem {
                 title: required_text(title, "title", 4096)?,
-                username: required_text(username, "username", 4096)?,
+                username: single_line_text(username, "username", 4096, true)?,
                 password: secret(password, true)?,
+                item_type,
+                totp,
+                details,
+                custom_fields,
                 url: optional_text(url, MAX_TEXT_CHARS)?,
                 notes: optional_text(notes, MAX_TEXT_CHARS)?,
                 folder_id,
@@ -1327,24 +1462,67 @@ async fn update_item(
     id: Uuid,
     title: String,
     username: String,
-    password: SensitiveString,
+    password: Option<SensitiveString>,
+    item_type: ItemType,
+    totp: Option<SensitiveString>,
+    details: Option<ItemDetailsInput>,
+    custom_fields: Option<Vec<CustomFieldInput>>,
     url: Option<String>,
     notes: Option<String>,
     folder_id: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
+        if details.is_some() || matches!(item_type, ItemType::Login | ItemType::SecureNote) {
+            validate_item_shape(item_type, details.as_ref())?;
+        } else {
+            validate_rich_details(details.as_ref())?;
+        }
+        if let Some(fields) = custom_fields.as_deref() {
+            validate_custom_fields(fields)?;
+        }
+        rich_secret(totp.as_ref(), 2048, false)?;
+        let password = password.map(|value| secret(value, true)).transpose()?;
         send(
             &state,
             DaemonRequest::UpdateItem {
                 id,
                 title: required_text(title, "title", 4096)?,
-                username: required_text(username, "username", 4096)?,
-                password: secret(password, true)?,
+                username: single_line_text(username, "username", 4096, true)?,
+                password,
+                item_type,
+                totp,
+                details,
+                custom_fields,
                 url: optional_text(url, MAX_TEXT_CHARS)?,
                 notes: optional_text(notes, MAX_TEXT_CHARS)?,
                 folder_id,
             },
         )
+    })
+}
+
+#[tauri::command]
+async fn generate_totp(state: State<'_, DesktopState>, id: Uuid) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::GenerateTotp { id }) })
+}
+
+#[tauri::command]
+async fn get_password_history(
+    state: State<'_, DesktopState>,
+    id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::GetPasswordHistory { id })
+    })
+}
+
+#[tauri::command]
+async fn clear_password_history(
+    state: State<'_, DesktopState>,
+    id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::ClearPasswordHistory { id })
     })
 }
 
@@ -2128,6 +2306,37 @@ async fn decode_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, St
 }
 
 #[tauri::command]
+async fn read_private_key_file(key_path: PathBuf) -> Result<SensitiveString, String> {
+    run_blocking(move || {
+        let key_path = path(key_path)?;
+        let metadata = std::fs::metadata(&key_path).map_err(command_error)?;
+        if !metadata.is_file() || metadata.len() > 131_072 {
+            return Err("private key must be a regular UTF-8 file no larger than 128 KiB".into());
+        }
+        let bytes = Zeroizing::new(std::fs::read(&key_path).map_err(command_error)?);
+        let text = std::str::from_utf8(bytes.as_slice())
+            .map_err(|_| "private key must contain UTF-8 text")?;
+        text_boundary(text, "private key", 131_072, true, true)?;
+        Ok(SensitiveString::new(text))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn decode_totp_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, String> {
+    let decoded = decode_qr_image_file(image_path).await?;
+    if decoded
+        .as_str()
+        .get(..14)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("otpauth://totp"))
+    {
+        Ok(decoded)
+    } else {
+        Err("no TOTP authenticator URI was found in this image".into())
+    }
+}
+
+#[tauri::command]
 async fn read_qr_image_data_url(image_path: PathBuf) -> Result<SensitiveString, String> {
     run_blocking(move || {
         let image_path = path(image_path)?;
@@ -2237,6 +2446,9 @@ pub fn run() -> Result<(), tauri::Error> {
             get_item,
             add_item,
             update_item,
+            generate_totp,
+            get_password_history,
+            clear_password_history,
             delete_item,
             list_files,
             add_file,
@@ -2262,6 +2474,8 @@ pub fn run() -> Result<(), tauri::Error> {
             check_risky_keyfile_path,
             unlock_with_recovery_qr,
             decode_qr_image_file,
+            decode_totp_qr_image_file,
+            read_private_key_file,
             read_qr_image_data_url,
             decode_qr_png_base64,
             revoke_slot
@@ -2297,9 +2511,12 @@ mod tests {
     use super::{
         DesktopInner, DesktopState, connect_verified, dialog_output, ensure_expected_extension,
         linux_clipboard_candidates, list_items_impl, optional_text, path, required_text,
-        save_recovery_png_impl, secret, suggested_vault_path,
+        save_recovery_png_impl, secret, single_line_text, suggested_vault_path,
+        validate_item_shape,
     };
-    use coyote_vault_daemon::protocol::SensitiveString;
+    use coyote_vault_daemon::protocol::{
+        CardDetailsInput, ItemDetailsInput, ItemType, SensitiveString,
+    };
 
     fn desktop_state(
         runtime_dir: PathBuf,
@@ -2567,6 +2784,10 @@ mod tests {
             title: "only once".into(),
             username: "alice".into(),
             password: SensitiveString::new("entry secret"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
             url: None,
             notes: None,
             folder_id: None,
@@ -2581,5 +2802,48 @@ mod tests {
             items,
             Ok(coyote_vault_daemon::DaemonResponse::Items { ref items }) if items.len() == 1
         ));
+    }
+
+    #[test]
+    fn empty_usernames_and_rich_item_validation_follow_core_boundaries() {
+        assert_eq!(
+            single_line_text(String::new(), "username", 4096, true).unwrap(),
+            ""
+        );
+        assert!(single_line_text("bad\nname".into(), "username", 4096, true).is_err());
+        assert!(single_line_text("a".repeat(4097), "username", 4096, true).is_err());
+        let card = CardDetailsInput {
+            cardholder_name: "Alice".into(),
+            brand: Some("Visa".into()),
+            card_number: Some(SensitiveString::new("4111111111111111")),
+            expiry_month: Some(12),
+            expiry_year: Some(2035),
+            cvv: Some(SensitiveString::new("123")),
+            pin: None,
+            billing_zip: None,
+        };
+        assert!(
+            validate_item_shape(
+                ItemType::PaymentCard,
+                Some(&ItemDetailsInput::PaymentCard(card.clone())),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_item_shape(
+                ItemType::Login,
+                Some(&ItemDetailsInput::PaymentCard(card.clone())),
+            )
+            .is_err()
+        );
+        let mut invalid = card;
+        invalid.expiry_month = Some(13);
+        assert!(
+            validate_item_shape(
+                ItemType::PaymentCard,
+                Some(&ItemDetailsInput::PaymentCard(invalid)),
+            )
+            .is_err()
+        );
     }
 }

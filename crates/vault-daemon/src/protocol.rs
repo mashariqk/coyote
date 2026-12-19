@@ -3,13 +3,16 @@
 
 use std::path::PathBuf;
 
-pub use coyote_vault_core::pqc::RecipientKeyBundle;
 use coyote_vault_core::storage::FORMAT_VERSION;
+pub use coyote_vault_core::{
+    envelope::{CustomFieldKind, ItemType},
+    pqc::RecipientKeyBundle,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const DAEMON_PROTOCOL_REVISION: u32 = 5;
+pub const DAEMON_PROTOCOL_REVISION: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +90,7 @@ pub struct RecoveryQrInspectionView {
     pub p_cost: u32,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(transparent)]
 pub struct SensitiveString(pub String);
 
@@ -138,12 +141,155 @@ impl std::fmt::Debug for FactorCredentials {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
+pub struct CardDetailsInput {
+    pub cardholder_name: String,
+    pub brand: Option<String>,
+    pub card_number: Option<SensitiveString>,
+    pub expiry_month: Option<u8>,
+    pub expiry_year: Option<u16>,
+    pub cvv: Option<SensitiveString>,
+    pub pin: Option<SensitiveString>,
+    pub billing_zip: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityDetailsInput {
+    pub full_name: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub company: Option<String>,
+    pub address_line1: Option<String>,
+    pub address_line2: Option<String>,
+    pub city: Option<String>,
+    pub state_or_region: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: Option<String>,
+    pub id_number: Option<SensitiveString>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SshKeyDetailsInput {
+    pub public_key: String,
+    pub private_key: Option<SensitiveString>,
+    pub fingerprint: Option<String>,
+    pub key_type: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ApiCredentialDetailsInput {
+    pub access_key_id: String,
+    pub scope: Option<String>,
+    pub expires_at_unix: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ItemDetailsInput {
+    PaymentCard(CardDetailsInput),
+    Identity(IdentityDetailsInput),
+    SshKey(SshKeyDetailsInput),
+    ApiCredential(ApiCredentialDetailsInput),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct CustomFieldInput {
+    pub label: String,
+    pub kind: CustomFieldKind,
+    pub value: Option<SensitiveString>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct CardDetailsView {
+    pub cardholder_name: String,
+    pub brand: Option<String>,
+    pub card_last4: Option<String>,
+    pub has_card_number: bool,
+    pub card_number: Option<SensitiveString>,
+    pub expiry_month: Option<u8>,
+    pub expiry_year: Option<u16>,
+    pub has_cvv: bool,
+    pub cvv: Option<SensitiveString>,
+    pub has_pin: bool,
+    pub pin: Option<SensitiveString>,
+    pub billing_zip: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityDetailsView {
+    pub full_name: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub company: Option<String>,
+    pub address_line1: Option<String>,
+    pub address_line2: Option<String>,
+    pub city: Option<String>,
+    pub state_or_region: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: Option<String>,
+    pub has_id_number: bool,
+    pub id_number: Option<SensitiveString>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SshKeyDetailsView {
+    pub public_key: String,
+    pub has_private_key: bool,
+    pub private_key: Option<SensitiveString>,
+    pub fingerprint: Option<String>,
+    pub key_type: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ApiCredentialDetailsView {
+    pub access_key_id: String,
+    pub scope: Option<String>,
+    pub expires_at_unix: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ItemDetailsView {
+    PaymentCard(CardDetailsView),
+    Identity(IdentityDetailsView),
+    SshKey(SshKeyDetailsView),
+    ApiCredential(ApiCredentialDetailsView),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct CustomFieldView {
+    pub label: String,
+    pub kind: CustomFieldKind,
+    pub has_secret: bool,
+    pub value: Option<SensitiveString>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordHistoryEntryView {
+    pub password: SensitiveString,
+    pub replaced_at_unix: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct ItemSummaryView {
     #[zeroize(skip)]
     pub id: Uuid,
     pub revision: u64,
     pub title: String,
     pub username: String,
+    pub item_type: ItemType,
+    pub subtitle: String,
+    pub has_totp: bool,
     pub url: Option<String>,
     pub updated_at_unix: i64,
     #[zeroize(skip)]
@@ -151,7 +297,7 @@ pub struct ItemSummaryView {
     pub attachment_count: usize,
 }
 
-#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ItemView {
     #[zeroize(skip)]
@@ -159,7 +305,15 @@ pub struct ItemView {
     pub revision: u64,
     pub title: String,
     pub username: String,
+    pub item_type: ItemType,
+    pub subtitle: String,
+    pub has_password: bool,
     pub password: Option<SensitiveString>,
+    pub has_totp: bool,
+    pub totp: Option<SensitiveString>,
+    pub details: Option<ItemDetailsView>,
+    pub custom_fields: Vec<CustomFieldView>,
+    pub password_history_count: usize,
     pub url: Option<String>,
     pub notes: Option<String>,
     pub updated_at_unix: i64,
@@ -175,7 +329,14 @@ impl std::fmt::Debug for ItemView {
             .field("revision", &self.revision)
             .field("title", &self.title)
             .field("username", &self.username)
+            .field("item_type", &self.item_type)
+            .field("subtitle", &self.subtitle)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("has_totp", &self.has_totp)
+            .field("totp", &self.totp.as_ref().map(|_| "[REDACTED]"))
+            .field("details", &self.details)
+            .field("custom_fields", &self.custom_fields)
+            .field("password_history_count", &self.password_history_count)
             .field("url", &self.url)
             .field("notes", &self.notes.as_ref().map(|_| "[REDACTED]"))
             .field("updated_at_unix", &self.updated_at_unix)
@@ -325,6 +486,14 @@ pub enum DaemonRequest {
         title: String,
         username: String,
         password: SensitiveString,
+        #[serde(default)]
+        item_type: ItemType,
+        #[serde(default)]
+        totp: Option<SensitiveString>,
+        #[serde(default)]
+        details: Option<ItemDetailsInput>,
+        #[serde(default)]
+        custom_fields: Vec<CustomFieldInput>,
         url: Option<String>,
         notes: Option<String>,
         folder_id: Option<Uuid>,
@@ -333,12 +502,29 @@ pub enum DaemonRequest {
         id: Uuid,
         title: String,
         username: String,
-        password: SensitiveString,
+        password: Option<SensitiveString>,
+        #[serde(default)]
+        item_type: ItemType,
+        #[serde(default)]
+        totp: Option<SensitiveString>,
+        #[serde(default)]
+        details: Option<ItemDetailsInput>,
+        #[serde(default)]
+        custom_fields: Option<Vec<CustomFieldInput>>,
         url: Option<String>,
         notes: Option<String>,
         folder_id: Option<Uuid>,
     },
     DeleteItem {
+        id: Uuid,
+    },
+    GenerateTotp {
+        id: Uuid,
+    },
+    GetPasswordHistory {
+        id: Uuid,
+    },
+    ClearPasswordHistory {
         id: Uuid,
     },
     ListFiles {
@@ -506,13 +692,24 @@ pub enum DaemonResponse {
         items: Vec<ItemSummaryView>,
     },
     Item {
-        item: ItemView,
+        item: Box<ItemView>,
     },
     ItemAdded {
         id: Uuid,
     },
     ItemUpdated {
         revision: u64,
+    },
+    TotpCode {
+        code: SensitiveString,
+        period: u16,
+        seconds_remaining: u16,
+        digits: u8,
+        algorithm: String,
+        issuer: Option<String>,
+    },
+    PasswordHistory {
+        entries: Vec<PasswordHistoryEntryView>,
     },
     Files {
         files: Vec<FileSummaryView>,
@@ -653,19 +850,41 @@ impl Drop for DaemonRequest {
                 password,
                 url,
                 notes,
-                ..
-            }
-            | Self::UpdateItem {
-                title,
-                username,
-                password,
-                url,
-                notes,
+                item_type,
+                totp,
+                details,
+                custom_fields,
                 ..
             } => {
                 title.zeroize();
                 username.zeroize();
                 password.zeroize();
+                item_type.zeroize();
+                totp.zeroize();
+                details.zeroize();
+                custom_fields.zeroize();
+                url.zeroize();
+                notes.zeroize();
+            }
+            Self::UpdateItem {
+                title,
+                username,
+                password,
+                url,
+                notes,
+                item_type,
+                totp,
+                details,
+                custom_fields,
+                ..
+            } => {
+                title.zeroize();
+                username.zeroize();
+                password.zeroize();
+                item_type.zeroize();
+                totp.zeroize();
+                details.zeroize();
+                custom_fields.zeroize();
                 url.zeroize();
                 notes.zeroize();
             }
@@ -749,6 +968,9 @@ impl Drop for DaemonRequest {
             | Self::ListItems { .. }
             | Self::GetItem { .. }
             | Self::DeleteItem { .. }
+            | Self::GenerateTotp { .. }
+            | Self::GetPasswordHistory { .. }
+            | Self::ClearPasswordHistory { .. }
             | Self::ListFiles { .. }
             | Self::SaveFileToPath { .. }
             | Self::GetFileBytes { .. }
@@ -806,6 +1028,17 @@ impl Drop for DaemonResponse {
                     folder.name.zeroize();
                 }
             }
+            Self::TotpCode {
+                code,
+                algorithm,
+                issuer,
+                ..
+            } => {
+                code.zeroize();
+                algorithm.zeroize();
+                issuer.zeroize();
+            }
+            Self::PasswordHistory { entries } => entries.zeroize(),
             Self::Error { message, .. } => message.zeroize(),
             Self::Unlocked { .. }
             | Self::RecoveryQrInspection { .. }

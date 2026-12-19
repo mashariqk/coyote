@@ -4,7 +4,7 @@
 const invoke = window.__TAURI__.core.invoke;
 const byId = (id) => document.getElementById(id);
 const views = ["auth", "vault", "files", "folders", "security"];
-const titles = { auth: "Welcome to Coyote", vault: "Your passwords", files: "Encrypted files", folders: "Shared folders", security: "Security & sync" };
+const titles = { auth: "Welcome to Coyote", vault: "Your vault", files: "Encrypted files", folders: "Shared folders", security: "Security & sync" };
 let bootstrap = { platform: "other" };
 let inspection = null;
 let sessionState = null;
@@ -27,6 +27,11 @@ let authMode = "unlock";
 let userSwitchedVault = false;
 let customInitVaultPath = false;
 let manualCurrentKeyfileOverride = false;
+let activeItemFilter = "all";
+let totpTimer = null;
+let totpSnapshot = null;
+let totpRefreshing = false;
+let historyLoaded = false;
 
 function clearNotices() {
   if (noticeTimer) clearTimeout(noticeTimer);
@@ -170,11 +175,151 @@ function makeBadge(text, current = false) {
   return badge;
 }
 
+let secretInputSequence = 0;
+
+function itemTypeLabel(itemType) {
+  return ({ login: "Login", secure_note: "Note", payment_card: "Card", identity: "Identity", ssh_key: "SSH", api_credential: "API" })[itemType] || "Item";
+}
+
+function makeEyeToggle(input) {
+  if (!input.id) {
+    secretInputSequence += 1;
+    input.id = `dynamic-secret-${secretInputSequence}`;
+  }
+  const button = byId("eye-toggle-template").content.firstElementChild.cloneNode(true);
+  button.dataset.togglePassword = input.id;
+  bindEyeToggle(button);
+  return button;
+}
+
+function setSecretField(id, value, present) {
+  const input = byId(id);
+  input.value = value || "";
+  input.dataset.present = String(Boolean(present));
+  delete input.dataset.dirty;
+  input.placeholder = present ? "•••••••••••• (stored — use the eye icon or type to replace)" : "";
+}
+
+function renderTypeFields() {
+  const type = byId("item-type").value;
+  document.querySelectorAll("[data-item-group]").forEach((group) => { group.hidden = group.dataset.itemGroup !== type; });
+  byId("item-password-row").hidden = !["login", "ssh_key", "api_credential"].includes(type);
+  byId("generate-password").hidden = type === "ssh_key";
+  byId("totp-setup").hidden = type !== "login";
+  byId("item-url-row").hidden = !["login", "api_credential"].includes(type);
+  byId("item-url-label").textContent = type === "api_credential" ? "Endpoint / Host" : "Website or URL";
+  byId("item-url").placeholder = type === "api_credential" ? "api.example.com" : "example.com";
+  byId("item-notes").rows = type === "secure_note" ? 10 : 5;
+  byId("copy-note").hidden = type !== "secure_note";
+}
+
+function secretArgument(id) {
+  const input = byId(id);
+  if (currentItem && input.dataset.dirty !== "true" && input.value.length === 0) return null;
+  return input.value;
+}
+
+function customFieldsInput() {
+  return Array.from(byId("custom-field-list").children).map((row) => {
+    const value = row.querySelector("[data-custom-value]");
+    return {
+      label: row.querySelector("[data-custom-label]").value,
+      kind: row.querySelector("[data-custom-kind]").value,
+      value: value.dataset.dirty !== "true" && value.dataset.present === "true" && !value.value ? null : value.value
+    };
+  });
+}
+
+function addCustomField(field = null) {
+  const list = byId("custom-field-list");
+  if (list.children.length >= 32) {
+    notify("A maximum of 32 custom fields is supported.", true);
+    return;
+  }
+  const row = document.createElement("div");
+  row.className = "custom-field-row";
+  const label = document.createElement("input");
+  label.dataset.customLabel = "true";
+  label.setAttribute("aria-label", "Custom field label");
+  label.placeholder = "Label";
+  label.maxLength = 128;
+  label.value = field?.label || "";
+  const kind = document.createElement("select");
+  kind.dataset.customKind = "true";
+  kind.setAttribute("aria-label", "Custom field type");
+  for (const [value, text] of [["text", "Text"], ["hidden", "Hidden Password"], ["url", "Website"]]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    kind.append(option);
+  }
+  kind.value = field?.kind || "text";
+  const valueWrap = document.createElement("div");
+  valueWrap.className = "password-field";
+  const value = document.createElement("input");
+  value.dataset.customValue = "true";
+  value.setAttribute("aria-label", "Custom field value");
+  const hidden = kind.value === "hidden";
+  value.type = hidden ? "password" : "text";
+  value.value = field?.value || "";
+  value.dataset.present = String(Boolean(field?.has_secret));
+  if (hidden) {
+    value.dataset.secret = "true";
+    value.dataset.itemSecret = "true";
+    valueWrap.append(value, makeEyeToggle(value));
+  } else {
+    valueWrap.append(value);
+  }
+  const copy = makeButton("Copy", async () => {
+    if (kind.value === "hidden") await copy_secret(value.value, "Hidden field copied; clipboard clears in 20 seconds.");
+    else await copyPublicText(value.value, "Custom field copied.");
+  }, "icon");
+  copy.tabIndex = -1;
+  const remove = makeButton("Remove", () => row.remove(), "danger");
+  kind.addEventListener("change", () => {
+    const hidden = kind.value === "hidden";
+    value.type = hidden ? "password" : "text";
+    if (hidden) {
+      value.dataset.secret = "true";
+      value.dataset.itemSecret = "true";
+      if (!valueWrap.querySelector(".eye-toggle")) valueWrap.append(makeEyeToggle(value));
+    } else {
+      delete value.dataset.secret;
+      delete value.dataset.itemSecret;
+      valueWrap.querySelector(".eye-toggle")?.remove();
+    }
+  });
+  row.append(label, kind, valueWrap, copy, remove);
+  list.append(row);
+}
+
+function detailsInput() {
+  switch (byId("item-type").value) {
+    case "payment_card": return { kind: "payment_card", cardholder_name: byId("card-holder").value, brand: optional(byId("card-brand").value), card_number: secretArgument("card-number"), expiry_month: parseSerial("card-exp-month"), expiry_year: parseSerial("card-exp-year"), cvv: secretArgument("card-cvv"), pin: secretArgument("card-pin"), billing_zip: optional(byId("card-billing-zip").value) };
+    case "identity": return { kind: "identity", full_name: byId("identity-full-name").value, email: optional(byId("identity-email").value), phone: optional(byId("identity-phone").value), company: optional(byId("identity-company").value), address_line1: optional(byId("identity-address1").value), address_line2: optional(byId("identity-address2").value), city: optional(byId("identity-city").value), state_or_region: optional(byId("identity-region").value), postal_code: optional(byId("identity-postal").value), country: optional(byId("identity-country").value), id_number: secretArgument("identity-id") };
+    case "ssh_key": return { kind: "ssh_key", public_key: byId("ssh-public-key").value, private_key: secretArgument("ssh-private-key"), fingerprint: optional(byId("ssh-fingerprint").value), key_type: optional(byId("ssh-key-type").value) };
+    case "api_credential": return { kind: "api_credential", access_key_id: byId("api-access-key-id").value, scope: optional(byId("api-scope").value), expires_at_unix: parseSerial("api-expires") };
+    default: return null;
+  }
+}
+
 function scrubDetail() {
+  stopTotp();
   resetDeleteButton(byId("delete-item"));
+  resetDeleteButton(byId("clear-password-history"));
   currentItem = null;
-  for (const id of ["item-id", "item-title", "item-username", "item-password", "item-url", "item-notes"]) byId(id).value = "";
+  for (const id of ["item-id", "item-title", "item-username", "item-password", "item-totp", "item-url", "item-notes", "card-holder", "card-brand", "card-exp-month", "card-exp-year", "card-number", "card-cvv", "card-pin", "card-billing-zip", "identity-full-name", "identity-email", "identity-phone", "identity-company", "identity-address1", "identity-address2", "identity-city", "identity-region", "identity-postal", "identity-country", "identity-id", "ssh-public-key", "ssh-private-key", "ssh-fingerprint", "ssh-key-type", "api-access-key-id", "api-scope", "api-expires"]) {
+    byId(id).value = "";
+    delete byId(id).dataset.dirty;
+  }
   byId("item-folder").value = "";
+  byId("item-type").value = "login";
+  clearChildren(byId("custom-field-list"));
+  clearChildren(byId("password-history-list"));
+  byId("password-history-panel").open = false;
+  byId("password-history-panel").hidden = true;
+  historyLoaded = false;
+  renderTypeFields();
   resetAllPasswordVisibility();
   byId("item-form").hidden = true;
   byId("empty-detail").hidden = false;
@@ -370,7 +515,7 @@ function populateLocationSelects() {
   const folders = allFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }));
   for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal (Not shared)" }, ...folders]);
   for (const id of ["invite-folder", "folder-sync-id"]) fillSelect(id, folders);
-  fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...allItems.map((item) => ({ value: item.id, label: `${item.title} (${item.username})` }))]);
+  fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...allItems.map((item) => ({ value: item.id, label: `${item.title} (${item.subtitle})` }))]);
 }
 
 async function refreshItems() {
@@ -383,14 +528,21 @@ function renderItems() {
   const query = byId("item-search").value.toLocaleLowerCase();
   const list = byId("item-list");
   clearChildren(list);
-  for (const item of allItems.filter((entry) => `${entry.title} ${entry.username}`.toLocaleLowerCase().includes(query))) {
+  const filtered = allItems.filter((entry) => {
+    const categoryMatch = activeItemFilter === "all" || entry.item_type === activeItemFilter || (activeItemFilter === "ssh_api" && ["ssh_key", "api_credential"].includes(entry.item_type));
+    return categoryMatch && `${entry.title} ${entry.subtitle} ${entry.username} ${itemTypeLabel(entry.item_type)}`.toLocaleLowerCase().includes(query);
+  });
+  for (const item of filtered) {
     const row = document.createElement("tr");
+    const itemCell = makeCell(item.title);
+    if (item.item_type !== "login") itemCell.append(makeBadge(itemTypeLabel(item.item_type)));
+    if (item.has_totp) itemCell.append(makeBadge("2FA"));
     const location = document.createElement("span");
     location.textContent = item.folder_id ? folderName(item.folder_id) : "Personal";
     const locationCell = document.createElement("td");
     locationCell.append(location);
     if (item.attachment_count > 0) locationCell.append(makeBadge(`${item.attachment_count} file${item.attachment_count === 1 ? "" : "s"}`));
-    row.append(makeCell(item.title), makeCell(item.username), locationCell);
+    row.append(itemCell, makeCell(item.subtitle), locationCell);
     if (currentItem && currentItem.id === item.id) row.classList.add("selected");
     row.addEventListener("click", () => selectItem(item.id));
     list.append(row);
@@ -399,19 +551,55 @@ function renderItems() {
   byId("vault-content").hidden = allItems.length === 0;
 }
 
+function fillCurrentItemForm() {
+  if (!currentItem) return;
+  byId("item-id").value = currentItem.id;
+  byId("item-title").value = currentItem.title;
+  byId("item-type").value = currentItem.item_type;
+  byId("item-username").value = currentItem.username;
+  byId("item-url").value = currentItem.url || "";
+  byId("item-notes").value = currentItem.notes || "";
+  byId("item-folder").value = currentItem.folder_id || "";
+  setSecretField("item-password", currentItem.password, currentItem.has_password);
+  if (currentItem.password === null) byId("item-password").placeholder = "•••••••••••• (stored — click the eye icon or type to replace)";
+  setSecretField("item-totp", currentItem.totp, currentItem.has_totp);
+  clearChildren(byId("custom-field-list"));
+  for (const field of currentItem.custom_fields || []) addCustomField(field);
+  const details = currentItem.details;
+  byId("card-holder").value = details?.cardholder_name || "";
+  byId("card-brand").value = details?.brand || "";
+  byId("card-exp-month").value = details?.expiry_month || "";
+  byId("card-exp-year").value = details?.expiry_year || "";
+  byId("card-billing-zip").value = details?.billing_zip || "";
+  setSecretField("card-number", details?.card_number, details?.has_card_number);
+  setSecretField("card-cvv", details?.cvv, details?.has_cvv);
+  setSecretField("card-pin", details?.pin, details?.has_pin);
+  for (const [id, value] of [["identity-full-name", details?.full_name], ["identity-email", details?.email], ["identity-phone", details?.phone], ["identity-company", details?.company], ["identity-address1", details?.address_line1], ["identity-address2", details?.address_line2], ["identity-city", details?.city], ["identity-region", details?.state_or_region], ["identity-postal", details?.postal_code], ["identity-country", details?.country]]) byId(id).value = value || "";
+  setSecretField("identity-id", details?.id_number, details?.has_id_number);
+  byId("ssh-public-key").value = details?.public_key || "";
+  byId("ssh-fingerprint").value = details?.fingerprint || "";
+  byId("ssh-key-type").value = details?.key_type || "";
+  setSecretField("ssh-private-key", details?.private_key, details?.has_private_key);
+  byId("api-access-key-id").value = details?.access_key_id || "";
+  byId("api-scope").value = details?.scope || "";
+  byId("api-expires").value = details?.expires_at_unix || "";
+  byId("password-history-panel").hidden = !(currentItem.id && currentItem.password_history_count > 0);
+  byId("password-history-panel").querySelector("summary").textContent = `Password history (${currentItem.password_history_count || 0})`;
+  clearChildren(byId("password-history-list"));
+  byId("password-history-panel").open = false;
+  historyLoaded = false;
+  renderTypeFields();
+  resetAllPasswordVisibility();
+  startTotp();
+}
+
 async function selectItem(id) {
   scrubDetail();
   clearNotices();
   try {
     const response = await invoke("get_item", { id, reveal: false });
     currentItem = response.item;
-    byId("item-id").value = currentItem.id;
-    byId("item-title").value = currentItem.title;
-    byId("item-username").value = currentItem.username;
-    byId("item-url").value = currentItem.url || "";
-    byId("item-notes").value = currentItem.notes || "";
-    byId("item-folder").value = currentItem.folder_id || "";
-    byId("item-password").placeholder = currentItem.password === null ? "•••••••••••• (stored — click the eye icon or type to replace)" : "Enter or generate a password";
+    fillCurrentItemForm();
     byId("delete-item").hidden = false;
     byId("item-tech-details").hidden = false;
     byId("item-form").hidden = false;
@@ -424,8 +612,126 @@ async function revealSelected() {
   if (!currentItem) return;
   const response = await invoke("get_item", { id: currentItem.id, reveal: true });
   currentItem = response.item;
-  byId("item-password").value = currentItem.password || "";
+  fillCurrentItemForm();
 }
+
+function stopTotp() {
+  if (totpTimer) clearInterval(totpTimer);
+  totpTimer = null;
+  totpSnapshot = null;
+  totpRefreshing = false;
+  if (byId("live-totp")) byId("live-totp").hidden = true;
+  if (byId("totp-code")) byId("totp-code").textContent = "••• •••";
+}
+
+function renderTotpSnapshot() {
+  if (!totpSnapshot) return;
+  const code = totpSnapshot.code || "";
+  byId("totp-code").textContent = code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code.length === 8 ? `${code.slice(0, 4)} ${code.slice(4)}` : code;
+  byId("totp-issuer").textContent = totpSnapshot.issuer || currentItem?.title || "Authenticator";
+  byId("totp-countdown").textContent = `${totpSnapshot.seconds_remaining}s`;
+  byId("totp-progress-bar").style.width = `${Math.max(0, Math.min(100, totpSnapshot.seconds_remaining / totpSnapshot.period * 100))}%`;
+}
+
+async function refreshTotpCode() {
+  if (!currentItem?.has_totp || sessionState !== "unlocked" || totpRefreshing) return;
+  totpRefreshing = true;
+  const id = currentItem.id;
+  try {
+    const snapshot = await invoke("generate_totp", { id });
+    if (!currentItem || currentItem.id !== id || sessionState !== "unlocked") return;
+    totpSnapshot = snapshot;
+    renderTotpSnapshot();
+  } catch (error) {
+    notify(friendlyError(error), true);
+    stopTotp();
+  } finally {
+    totpRefreshing = false;
+  }
+}
+
+function startTotp() {
+  stopTotp();
+  if (!currentItem?.has_totp || sessionState !== "unlocked") return;
+  byId("live-totp").hidden = false;
+  refreshTotpCode();
+  totpTimer = setInterval(() => {
+    if (!totpSnapshot || !currentItem?.has_totp || sessionState !== "unlocked") return;
+    if (totpSnapshot.seconds_remaining <= 1) refreshTotpCode();
+    else {
+      totpSnapshot.seconds_remaining -= 1;
+      renderTotpSnapshot();
+    }
+  }, 1000);
+}
+
+byId("copy-totp").addEventListener("click", async () => {
+  if (!totpSnapshot) await refreshTotpCode();
+  if (totpSnapshot?.code) await copy_secret(totpSnapshot.code, "2FA code copied; clipboard clears in 20 seconds.");
+  else notify("No 2FA code is available.", true);
+});
+
+async function loadPasswordHistory() {
+  if (!currentItem || historyLoaded || !byId("password-history-panel").open) return;
+  try {
+    const response = await invoke("get_password_history", { id: currentItem.id });
+    if (!currentItem || !byId("password-history-panel").open) return;
+    const list = byId("password-history-list");
+    clearChildren(list);
+    for (const entry of response.entries) {
+      const container = document.createElement("div");
+      container.className = "history-entry";
+      const timestamp = document.createElement("time");
+      timestamp.textContent = new Date(entry.replaced_at_unix * 1000).toLocaleString();
+      const field = document.createElement("div");
+      field.className = "password-field";
+      const input = document.createElement("input");
+      input.type = "password";
+      input.readOnly = true;
+      input.value = entry.password;
+      input.dataset.secret = "true";
+      input.setAttribute("aria-label", "Previous password");
+      field.append(input, makeEyeToggle(input));
+      const actions = document.createElement("div");
+      actions.className = "row";
+      actions.append(
+        makeButton("Copy", () => copy_secret(entry.password, "Previous password copied; clipboard clears in 20 seconds."), "icon"),
+        makeButton("Restore", () => {
+          const password = byId("item-password");
+          password.value = entry.password;
+          password.dataset.dirty = "true";
+          setPasswordVisibility(password, true);
+          notify("Restored previous password into form — click Save to apply.");
+        }, "secondary")
+      );
+      container.append(timestamp, field, actions);
+      list.append(container);
+    }
+    historyLoaded = true;
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+byId("password-history-panel").addEventListener("toggle", () => {
+  if (byId("password-history-panel").open) loadPasswordHistory();
+  else {
+    clearChildren(byId("password-history-list"));
+    historyLoaded = false;
+  }
+});
+byId("clear-password-history").addEventListener("click", () => {
+  requestDelete(byId("clear-password-history"), async () => {
+    if (!currentItem) return;
+    try {
+      await invoke("clear_password_history", { id: currentItem.id });
+      currentItem.password_history_count = 0;
+      clearChildren(byId("password-history-list"));
+      byId("password-history-panel").open = false;
+      byId("password-history-panel").hidden = true;
+      historyLoaded = false;
+      notify("Password history cleared and securely scrubbed.");
+    } catch (error) { notify(friendlyError(error), true); }
+  });
+});
 
 function formatBytes(value) {
   if (value < 1024) return `${value} B`;
@@ -462,6 +768,15 @@ async function refreshFiles() {
             await refreshFiles();
           } catch (error) { notify(friendlyError(error), true); }
         };
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            save();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            refreshFiles();
+          }
+        });
         buttons.append(input, makeButton("Save name", save, "primary"), makeButton("Cancel", refreshFiles));
         input.focus();
         input.select();
@@ -863,7 +1178,8 @@ byId("lock-button").addEventListener("click", async () => {
 
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
 function setPasswordVisibility(input, visible) {
-  input.type = visible ? "text" : "password";
+  if (input instanceof HTMLTextAreaElement) input.classList.toggle("concealed", !visible);
+  else input.type = visible ? "text" : "password";
   const button = document.querySelector(`[data-toggle-password="${input.id}"]`);
   if (!button) return;
   button.setAttribute("aria-pressed", String(visible));
@@ -879,17 +1195,19 @@ function resetAllPasswordVisibility() {
   document.querySelectorAll("[data-secret]").forEach((input) => setPasswordVisibility(input, false));
 }
 
-document.querySelectorAll(".eye-toggle").forEach((button) => {
+function bindEyeToggle(button) {
   button.addEventListener("mousedown", (event) => event.preventDefault());
-});
-document.querySelectorAll("[data-toggle-password]").forEach((button) => button.addEventListener("click", async () => {
-  const input = byId(button.dataset.togglePassword);
-  const visible = input.type === "password";
-  if (input.id === "item-password" && visible && currentItem && currentItem.password === null && !input.value) {
-    try { await revealSelected(); } catch (error) { notify(friendlyError(error), true); return; }
-  }
-  setPasswordVisibility(input, visible);
-}));
+  button.addEventListener("click", async () => {
+    const input = byId(button.dataset.togglePassword);
+    const visible = input instanceof HTMLTextAreaElement ? input.classList.contains("concealed") : input.type === "password";
+    if (visible && currentItem && input.dataset.present === "true" && input.dataset.dirty !== "true" && !input.value) {
+      try { await revealSelected(); } catch (error) { notify(friendlyError(error), true); return; }
+    }
+    setPasswordVisibility(input, visible);
+  });
+}
+
+document.querySelectorAll(".eye-toggle").forEach(bindEyeToggle);
 
 document.querySelectorAll("[data-picker]").forEach((button) => {
   button.addEventListener("click", async () => {
@@ -974,23 +1292,123 @@ byId("copy-item-id").addEventListener("click", async () => {
   const id = byId("item-id").value;
   if (id) await copyPublicText(id, "Credential UUID copied.");
 });
-byId("copy-password").addEventListener("click", async () => {
+async function copy_secret(value, label) {
   try {
-    if (!currentItem) return;
-    let password = currentItem.password;
-    if (password === null) {
-      const response = await invoke("get_item", { id: currentItem.id, reveal: true });
-      password = response.item.password || "";
-    }
     try {
-      await invoke("copy_secret", { secret: password });
+      await invoke("copy_secret", { secret: value });
     } catch (_nativeError) {
-      await navigator.clipboard.writeText(password);
+      await navigator.clipboard.writeText(value);
       const generation = ++copyGeneration;
       if (copyTimer) clearTimeout(copyTimer);
       copyTimer = setTimeout(async () => { if (generation === copyGeneration) await navigator.clipboard.writeText(""); }, 20000);
     }
-    notify("Password copied; clipboard clears in 20 seconds.");
+    notify(label);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+async function copyFieldSecret(inputId, fetchRevealedFn, label) {
+  const input = byId(inputId);
+  if (input.value.length > 0) {
+    await copy_secret(input.value, label);
+    return;
+  }
+  if (input.dataset.dirty === "true") {
+    notify("No secret to copy.");
+    return;
+  }
+  if (!currentItem) return;
+  const value = await fetchRevealedFn();
+  if (!value) {
+    notify("No secret is stored for this field.");
+    return;
+  }
+  await copy_secret(value, label);
+}
+
+byId("copy-password").addEventListener("click", async () => {
+  try {
+    await copyFieldSecret("item-password", async () => {
+      const response = await invoke("get_item", { id: currentItem.id, reveal: true });
+      return response.item.password || "";
+    }, "Password copied; clipboard clears in 20 seconds.");
+  } catch (error) { notify(friendlyError(error), true); }
+});
+
+document.querySelectorAll("[data-item-filter]").forEach((button) => button.addEventListener("click", () => {
+  activeItemFilter = button.dataset.itemFilter;
+  document.querySelectorAll("[data-item-filter]").forEach((entry) => entry.classList.toggle("active", entry === button));
+  renderItems();
+}));
+byId("item-type").addEventListener("change", renderTypeFields);
+byId("add-custom-field").addEventListener("click", () => addCustomField());
+
+function revealedDetailValue(field) {
+  return invoke("get_item", { id: currentItem.id, reveal: true }).then((response) => response.item.details?.[field] || "");
+}
+
+for (const [inputId, field, label] of [["card-number", "card_number", "Card number"], ["card-cvv", "cvv", "CVV"], ["identity-id", "id_number", "Identity document number"]]) {
+  byId(inputId === "card-number" ? "copy-card-number" : inputId === "card-cvv" ? "copy-card-cvv" : "copy-identity-id").addEventListener("click", () => copyFieldSecret(inputId, () => revealedDetailValue(field), `${label} copied; clipboard clears in 20 seconds.`));
+}
+byId("copy-ssh-private").addEventListener("click", () => copyFieldSecret("ssh-private-key", () => revealedDetailValue("private_key"), "Private key copied; clipboard clears in 20 seconds."));
+byId("copy-ssh-public").addEventListener("click", () => copyPublicText(byId("ssh-public-key").value, "Public key copied."));
+byId("copy-api-key").addEventListener("click", () => copyPublicText(byId("api-access-key-id").value, "Key ID copied."));
+byId("copy-note").addEventListener("click", async () => {
+  const value = byId("item-notes").value;
+  if (!value) { notify("No note to copy."); return; }
+  await copy_secret(value, "Note copied; clipboard clears in 20 seconds.");
+});
+byId("clear-totp").addEventListener("click", () => {
+  const input = byId("item-totp");
+  input.value = "";
+  input.dataset.dirty = "true";
+  input.dataset.present = "false";
+  stopTotp();
+  notify("Authenticator will be removed when you save.");
+});
+
+async function detectTotpDataUrl(dataUrl) {
+  if (!window.BarcodeDetector) throw new Error("QR detection is unavailable in this WebView.");
+  const detector = new BarcodeDetector({ formats: ["qr_code"] });
+  const image = new Image();
+  image.src = dataUrl;
+  await image.decode();
+  const codes = await detector.detect(image);
+  const value = codes.map((code) => code.rawValue).find((value) => value.toLocaleLowerCase().startsWith("otpauth://totp"));
+  if (!value) throw new Error("No TOTP authenticator QR code was found.");
+  image.src = "";
+  return value;
+}
+
+byId("scan-totp-qr").addEventListener("click", async () => {
+  try {
+    const imagePath = await invoke("choose_file", { prompt: "Select a TOTP QR image" });
+    if (!imagePath) return;
+    let value;
+    try {
+      value = await invoke("decode_totp_qr_image_file", { imagePath });
+    } catch (_nativeError) {
+      const dataUrl = await invoke("read_qr_image_data_url", { imagePath });
+      value = await detectTotpDataUrl(dataUrl);
+    }
+    const input = byId("item-totp");
+    input.value = value;
+    input.dataset.dirty = "true";
+    input.dataset.present = "true";
+    setPasswordVisibility(input, true);
+    notify("TOTP authenticator scanned. Save the item to protect it.");
+  } catch (error) { notify(friendlyError(error), true); }
+});
+
+byId("import-private-key").addEventListener("click", async () => {
+  try {
+    const keyPath = await invoke("choose_file", { prompt: "Import an SSH private key" });
+    if (!keyPath) return;
+    const value = await invoke("read_private_key_file", { keyPath });
+    const input = byId("ssh-private-key");
+    input.value = value;
+    input.dataset.dirty = "true";
+    input.dataset.present = "true";
+    notify("Private key imported into the form. Save the item to protect it.");
   } catch (error) { notify(friendlyError(error), true); }
 });
 
@@ -1032,6 +1450,7 @@ byId("generate-password").addEventListener("click", () => {
     [characters[index], characters[other]] = [characters[other], characters[index]];
   }
   byId("item-password").value = characters.join("");
+  byId("item-password").dataset.dirty = "true";
   setPasswordVisibility(byId("item-password"), true);
   notify("Generated a 24-character password. Save the credential to protect it.");
 });
@@ -1040,12 +1459,18 @@ byId("item-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     const id = byId("item-id").value;
-    let password = byId("item-password").value;
-    if (id && currentItem && currentItem.password === null && !password) {
-      const existing = await invoke("get_item", { id, reveal: true });
-      password = existing.item.password || "";
-    }
-    const args = { title: byId("item-title").value, username: byId("item-username").value, password, url: optional(byId("item-url").value), notes: optional(byId("item-notes").value), folderId: byId("item-folder").value || null };
+    const args = {
+      title: byId("item-title").value,
+      username: byId("item-username").value,
+      password: id ? secretArgument("item-password") : byId("item-password").value,
+      itemType: byId("item-type").value,
+      totp: id ? secretArgument("item-totp") : byId("item-totp").value,
+      details: detailsInput(),
+      customFields: customFieldsInput(),
+      url: optional(byId("item-url").value),
+      notes: optional(byId("item-notes").value),
+      folderId: byId("item-folder").value || null
+    };
     let savedId = id;
     if (id) await invoke("update_item", { id, ...args });
     else {
@@ -1055,7 +1480,7 @@ byId("item-form").addEventListener("submit", async (event) => {
     await refreshItems();
     await selectItem(savedId);
     resetAllPasswordVisibility();
-    notify("Password saved with fresh encryption.");
+    notify("Item saved with fresh encryption.");
   } catch (error) { notify(friendlyError(error), true); }
 });
 byId("delete-item").addEventListener("click", () => {
@@ -1317,6 +1742,7 @@ byId("save-public-key-action").addEventListener("click", async () => {
 
 document.addEventListener("input", (event) => {
   const element = event.target;
+  if (element instanceof HTMLElement && element.hasAttribute("data-item-secret")) element.dataset.dirty = "true";
   if (element instanceof HTMLElement && element.closest("form")) {
     element.closest("form").querySelectorAll(".inline-error").forEach((error) => {
       error.hidden = true;
@@ -1331,8 +1757,8 @@ document.addEventListener("input", (event) => {
 
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (!byId("emergency-keyfile-modal").hidden) closeEmergency();
-    else if (activeModal) closeModal();
+    if (activeModal) closeModal();
+    else if (!byId("emergency-keyfile-modal").hidden) closeEmergency();
     return;
   }
   if (event.key !== "Tab" || event.metaKey || event.ctrlKey || event.altKey) return;

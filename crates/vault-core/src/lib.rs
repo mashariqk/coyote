@@ -29,5 +29,6 @@ pub mod recovery_qr;
 pub mod sharing;
 pub mod storage;
 pub mod sync;
+pub mod totp;
 
 pub use error::VaultError;

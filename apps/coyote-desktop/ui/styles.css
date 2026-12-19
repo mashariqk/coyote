@@ -276,3 +276,29 @@ tbody tr:hover { background: #182838; }
 .eye-toggle:hover { color: #eef4fa; background: #1a2b3c; }
 .eye-icon { width: 17px; height: 17px; pointer-events: none; }
 .delete-confirm { color: #ffd1d9; border-color: #a84c64; }
+
+.filter-pills { display: flex; flex-wrap: wrap; gap: 7px; margin: 0 0 14px; }
+.filter-pills button { border-radius: 999px; padding: 7px 12px; }
+.filter-pills button.active { background: #24527a; border-color: #5a9bd0; color: #f2f8fd; }
+.item-badges { white-space: nowrap; }
+.type-fields { border-top: 1px solid #2a3c4e; margin: 8px 0 14px; padding-top: 12px; }
+.custom-fields { border-top: 1px solid #2a3c4e; margin-top: 16px; padding-top: 12px; }
+.custom-fields > .row { justify-content: space-between; }
+.custom-field-row { position: relative; display: grid; grid-template-columns: minmax(110px, .7fr) minmax(100px, .45fr) minmax(150px, 1fr) auto; gap: 8px; align-items: end; margin-top: 10px; }
+.custom-field-row .password-field { min-height: 39px; }
+.concealed { -webkit-text-security: disc; }
+#ssh-private-key { font-family: ui-monospace, monospace; }
+.totp-card { display: flex; align-items: center; gap: 14px; background: #102c2b; border: 1px solid #2c625b; border-radius: 12px; padding: 13px; margin: 10px 0 16px; }
+.totp-card > div:first-child { flex: 1; min-width: 0; }
+.totp-card small { display: block; color: #9bc7be; overflow-wrap: anywhere; }
+#totp-code { display: block; color: #c9f5e8; font-family: ui-monospace, monospace; font-size: 26px; letter-spacing: .08em; margin-top: 4px; }
+.totp-progress { height: 3px; background: #274642; border-radius: 2px; margin-top: 8px; overflow: hidden; }
+#totp-progress-bar { display: block; height: 100%; background: #6de0bd; transition: width 1s linear; width: 100%; }
+#password-history-panel { margin-top: 16px; }
+.history-entry { border-top: 1px solid #2a3c4e; padding: 10px 0; }
+.history-entry time { display: block; color: #91a2b4; font-size: 11px; margin-bottom: 6px; }
+.history-entry .password-field { min-height: 39px; }
+@media (max-width: 720px) {
+  .custom-field-row { grid-template-columns: 1fr; }
+  .totp-card { align-items: flex-start; flex-wrap: wrap; }
+}

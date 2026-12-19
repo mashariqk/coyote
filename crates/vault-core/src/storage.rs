@@ -26,8 +26,9 @@ use crate::{
         wrap_hybrid_seed, wrap_slot_dek, wrap_slots_manifest,
     },
     envelope::{
-        MAX_RECORD_CIPHERTEXT_BYTES, RecordKind, VaultRecord, decrypt_record, encrypt_record,
-        generate_chaff_record, unpad_payload,
+        ItemType, MAX_RECORD_CIPHERTEXT_BYTES, PasswordHistoryEntry, RecordKind, VaultRecord,
+        decrypt_record, encrypt_record, generate_chaff_record, normalize_password_history,
+        unpad_payload,
     },
     files::{
         BLOCK_BUCKET_QUANTUM, BlocksManifest, DecryptedFile, FILE_BLOCK_CIPHERTEXT_BYTES, FileMeta,
@@ -118,6 +119,9 @@ pub struct ItemSummary {
     pub revision: u64,
     pub title: String,
     pub username: String,
+    pub item_type: ItemType,
+    pub subtitle: String,
+    pub has_totp: bool,
     pub url: Option<String>,
     pub updated_at_unix: i64,
     #[zeroize(skip)]
@@ -303,6 +307,7 @@ impl Vault {
         if record.kind != RecordKind::Real {
             return Err(VaultError::Serialization);
         }
+        record.validate_real_payload()?;
         self.validate_folder_id(record.folder_id)?;
         let id = generate_uuid()?;
         let mut record = record.clone();
@@ -317,6 +322,7 @@ impl Vault {
         if record.kind != RecordKind::Real {
             return Err(VaultError::Serialization);
         }
+        record.validate_real_payload()?;
         self.validate_folder_id(record.folder_id)?;
         self.ensure_chaff_loaded()?;
         let tick = self.next_hlc_tick()?;
@@ -331,6 +337,8 @@ impl Vault {
         if existing.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
         }
+        let mut history = existing.password_history.clone();
+        let history_cleared_hlc = existing.history_cleared_hlc;
         if let Some(existing_folder) = existing.folder_id
             && record.folder_id != Some(existing_folder)
         {
@@ -342,14 +350,9 @@ impl Vault {
             .revision
             .checked_add(1)
             .ok_or(VaultError::Crypto("item revision overflow"))?;
-        let mut clocks = existing.clocks.unwrap_or(FieldClocks {
-            title: existing.hlc,
-            username: existing.hlc,
-            password: existing.hlc,
-            url: existing.hlc,
-            notes: existing.hlc,
-            folder: existing.hlc,
-        });
+        let mut clocks = existing
+            .clocks
+            .unwrap_or_else(|| FieldClocks::uniform(existing.hlc));
         if existing.title != record.title {
             clocks.title = tick;
         }
@@ -358,6 +361,22 @@ impl Vault {
         }
         if existing.password != record.password {
             clocks.password = tick;
+            if !existing.password.is_empty() {
+                history.push(PasswordHistoryEntry {
+                    password: existing.password.clone(),
+                    replaced_at_unix: record.updated_at_unix.max(existing.updated_at_unix),
+                    replaced_hlc: tick,
+                });
+            }
+        }
+        if existing.totp != record.totp {
+            clocks.totp = tick;
+        }
+        if existing.item_type != record.item_type || existing.details != record.details {
+            clocks.details = tick;
+        }
+        if existing.custom_fields != record.custom_fields {
+            clocks.custom_fields = tick;
         }
         if existing.url != record.url {
             clocks.url = tick;
@@ -369,10 +388,14 @@ impl Vault {
             clocks.folder = tick;
         }
         let mut updated = record.clone();
+        updated.password_history = normalize_password_history(history);
+        updated.history_cleared_hlc = history_cleared_hlc;
         updated.revision = next_revision;
-        updated.hlc = tick.max(existing.hlc);
+        updated.hlc = tick.max(existing.max_hlc());
         updated.updated_at_unix = updated.updated_at_unix.max(existing.updated_at_unix);
-        updated.clocks = clocks.into_normalized_option(updated.hlc);
+        updated.clocks = clocks
+            .without_unused_rich_clocks(&updated)
+            .into_normalized_option(updated.hlc);
         let mut attachments = if existing.folder_id != updated.folder_id {
             scan_metadata(&transaction, &self.dek, None, None)?
                 .index
@@ -426,12 +449,46 @@ impl Vault {
         Ok(next_revision)
     }
 
+    pub fn clear_password_history(&mut self, id: &Uuid) -> Result<u64, VaultError> {
+        let mut updated = self.get_item(id)?;
+        let tick = self.next_hlc_tick()?;
+        updated.password_history.clear();
+        updated.history_cleared_hlc = tick;
+        updated.hlc = updated.max_hlc().max(tick);
+        updated.revision = updated
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("item revision overflow"))?;
+        self.update_covered(id, &updated)?;
+        Ok(updated.revision)
+    }
+
     pub fn get_item(&self, id: &Uuid) -> Result<VaultRecord, VaultError> {
         let record = read_record_row(&self.conn, &self.dek, id)?;
         if record.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
         }
         Ok(record)
+    }
+
+    pub fn generate_totp(&self, id: &Uuid) -> Result<crate::totp::TotpSnapshot, VaultError> {
+        let record = self.get_item(id)?;
+        let config = crate::totp::TotpConfig::parse(record.totp.as_deref().ok_or(
+            VaultError::Crypto("item has no TOTP authenticator configured"),
+        )?)?;
+        config.generate_now()
+    }
+
+    pub fn generate_totp_at(
+        &self,
+        id: &Uuid,
+        unix_seconds: u64,
+    ) -> Result<crate::totp::TotpSnapshot, VaultError> {
+        let record = self.get_item(id)?;
+        let config = crate::totp::TotpConfig::parse(record.totp.as_deref().ok_or(
+            VaultError::Crypto("item has no TOTP authenticator configured"),
+        )?)?;
+        config.generate_at(unix_seconds)
     }
 
     pub fn list_summaries(&self) -> Result<Vec<ItemSummary>, VaultError> {
@@ -533,6 +590,7 @@ impl Vault {
             return Err(VaultError::Serialization);
         }
         for record in records {
+            record.validate_real_payload()?;
             self.validate_folder_id(record.folder_id)?;
         }
         if records.is_empty() {
@@ -963,13 +1021,15 @@ impl Vault {
         if bundle.version != FORMAT_VERSION {
             return Err(VaultError::AuthenticationFailed);
         }
-        let records = self.open_personal_bundle(bundle)?;
-        self.merge_records_atomic(records, None)
+        let mut candidate_clock = self.clock.clone();
+        let records = self.open_personal_bundle(bundle, &mut candidate_clock)?;
+        self.merge_records_atomic(records, None, candidate_clock)
     }
 
     fn open_personal_bundle(
         &mut self,
         bundle: &EncryptedSyncBundle,
+        candidate_clock: &mut HlcClock,
     ) -> Result<SyncWirePayload, VaultError> {
         validate_sync_ciphertext(&bundle.envelope.ciphertext)?;
         let padded = crate::crypto::aead_open_with_subkey(
@@ -992,8 +1052,7 @@ impl Vault {
             {
                 return Err(VaultError::AuthenticationFailed);
             }
-            self.clock
-                .validate_and_observe_remote(&record.max_hlc(), now)?;
+            candidate_clock.validate_and_observe_remote(&record.max_hlc(), now)?;
         }
         Ok(wire)
     }
@@ -1002,6 +1061,7 @@ impl Vault {
         &mut self,
         incoming: SyncWirePayload,
         folder_scope: Option<Uuid>,
+        mut candidate_clock: HlcClock,
     ) -> Result<SyncMergeReport, VaultError> {
         let decoded_files = decode_wire_files(&incoming)?;
         let mut report = SyncMergeReport::default();
@@ -1009,7 +1069,7 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scanned = scan_metadata(&transaction, &self.dek, Some(&mut self.clock), None)?;
+        let scanned = scan_metadata(&transaction, &self.dek, Some(&mut candidate_clock), None)?;
         let may_mutate_blocks = incoming.records.iter().any(|(id, record)| {
             record.kind == RecordKind::File
                 || (record.kind == RecordKind::Tombstone
@@ -1061,6 +1121,7 @@ impl Vault {
             )?;
         }
         transaction.commit()?;
+        self.clock = candidate_clock;
         self.chaff_entries = Some(next_chaff);
         self.hlc_seeded = true;
         checkpoint(&self.conn)?;
@@ -1127,6 +1188,12 @@ impl Vault {
             title: input.filename,
             username: input.mime_type,
             password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
             url: None,
             notes: input.notes,
             updated_at_unix: input.updated_at_unix,
@@ -1220,14 +1287,9 @@ impl Vault {
             changing_parent,
         )?;
         let tick = self.next_hlc_tick()?;
-        let mut clocks = record.clocks.unwrap_or(FieldClocks {
-            title: record.hlc,
-            username: record.hlc,
-            password: record.hlc,
-            url: record.hlc,
-            notes: record.hlc,
-            folder: record.hlc,
-        });
+        let mut clocks = record
+            .clocks
+            .unwrap_or_else(|| FieldClocks::uniform(record.hlc));
         if record.title != patch.filename {
             clocks.title = tick;
         }
@@ -1277,14 +1339,9 @@ impl Vault {
         let mut record = self.file_record(file_id)?;
         let sealed = seal_file_chunks(file_id, bytes)?;
         let tick = self.next_hlc_tick()?;
-        let mut clocks = record.clocks.unwrap_or(FieldClocks {
-            title: record.hlc,
-            username: record.hlc,
-            password: record.hlc,
-            url: record.hlc,
-            notes: record.hlc,
-            folder: record.hlc,
-        });
+        let mut clocks = record
+            .clocks
+            .unwrap_or_else(|| FieldClocks::uniform(record.hlc));
         if let Some(filename) = filename {
             validate_filename(&filename)?;
             if record.title != filename {
@@ -1426,6 +1483,7 @@ impl Vault {
             return Err(VaultError::Serialization);
         }
         for (record, _) in entries {
+            record.validate_real_payload()?;
             self.validate_folder_id(record.folder_id)?;
         }
         let incoming_files: usize = entries
@@ -1452,6 +1510,12 @@ impl Vault {
                     title: filename.clone(),
                     username: crate::files::DEFAULT_MIME_TYPE.into(),
                     password: String::new(),
+                    item_type: ItemType::Login,
+                    totp: None,
+                    details: None,
+                    custom_fields: Vec::new(),
+                    password_history: Vec::new(),
+                    history_cleared_hlc: HlcTimestamp::default(),
                     url: None,
                     notes: None,
                     updated_at_unix: record.updated_at_unix,
@@ -1607,6 +1671,12 @@ impl Vault {
             title: name.to_owned(),
             username: String::new(),
             password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
             url: None,
             notes: None,
             updated_at_unix: current_unix_time()?,
@@ -1718,6 +1788,12 @@ impl Vault {
             title: grant.name.clone(),
             username: String::new(),
             password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
             url: None,
             notes: None,
             updated_at_unix: current_unix_time()?,
@@ -1931,6 +2007,7 @@ impl Vault {
         let wire: SyncWirePayload =
             serde_json::from_slice(serialized).map_err(|_| VaultError::AuthenticationFailed)?;
         let decoded_files = decode_wire_files(&wire)?;
+        let mut candidate_clock = self.clock.clone();
         let now = current_wall_ms()?;
         for (_, record) in &wire.records {
             if !matches!(
@@ -1940,11 +2017,10 @@ impl Vault {
             {
                 return Err(VaultError::AuthenticationFailed);
             }
-            self.clock
-                .validate_and_observe_remote(&record.max_hlc(), now)?;
+            candidate_clock.validate_and_observe_remote(&record.max_hlc(), now)?;
         }
         let folder_hlc = if folder_changed {
-            Some(self.next_hlc_tick()?)
+            Some(candidate_clock.tick(current_wall_ms()?)?)
         } else {
             None
         };
@@ -1953,7 +2029,7 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scanned = scan_metadata(&transaction, &self.dek, Some(&mut self.clock), None)?;
+        let scanned = scan_metadata(&transaction, &self.dek, Some(&mut candidate_clock), None)?;
         let may_mutate_blocks = wire.records.iter().any(|(id, record)| {
             record.kind == RecordKind::File
                 || (record.kind == RecordKind::Tombstone
@@ -2022,6 +2098,7 @@ impl Vault {
             )?;
         }
         transaction.commit()?;
+        self.clock = candidate_clock;
         self.chaff_entries = Some(next_chaff);
         self.hlc_seeded = true;
         checkpoint(&self.conn)?;
@@ -2138,6 +2215,9 @@ fn scan_metadata(
                 revision: record.revision,
                 title: record.title.clone(),
                 username: record.username.clone(),
+                item_type: record.item_type,
+                subtitle: record.subtitle(),
+                has_totp: record.totp.is_some(),
                 url: record.url.clone(),
                 updated_at_unix: record.updated_at_unix,
                 folder_id: record.folder_id,
@@ -3445,6 +3525,9 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
     if record.revision == 0 || record.kind == RecordKind::Chaff {
         return Err(VaultError::AuthenticationFailed);
     }
+    record
+        .validate_real_payload()
+        .map_err(|_| VaultError::AuthenticationFailed)?;
     match record.kind {
         RecordKind::Real => {
             if record.shared_folder.is_some() || record.file.is_some() {

@@ -359,3 +359,17 @@ fn daemon_and_biometric_validate_paths_and_labels_before_prompting() {
     assert!(!stderr.contains("Master Password"));
     assert_eq!(fs::read(file_path).unwrap(), b"preserve");
 }
+
+#[test]
+fn add_defaults_to_login_without_item_type_flag() {
+    let directory = TempDir::new().unwrap();
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["add", "--title", "Example", "--username", "alice"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to read password from TTY"));
+    assert!(!stderr.contains("--item-type"));
+}

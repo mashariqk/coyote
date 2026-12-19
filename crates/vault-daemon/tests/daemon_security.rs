@@ -181,6 +181,10 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
 
     let item_id = match client
         .request(&DaemonRequest::AddItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
             title: "Daemon item".into(),
             username: "alice".into(),
             password: SensitiveString::new("entry secret"),
@@ -729,7 +733,15 @@ fn test_file_summary_view_and_item_view_redact_notes_in_debug() {
         revision: 1,
         title: "title".into(),
         username: "username".into(),
+        item_type: coyote_vault_core::envelope::ItemType::Login,
+        subtitle: "username".into(),
+        has_password: true,
         password: Some(SensitiveString::new("ITEM_PRIVATE_PASSWORD")),
+        has_totp: false,
+        totp: None,
+        details: None,
+        custom_fields: Vec::new(),
+        password_history_count: 0,
         url: None,
         notes: Some("ITEM_PRIVATE_NOTES".into()),
         updated_at_unix: 1,
@@ -747,14 +759,26 @@ fn test_active_slot_revocation_scrubs_soft_capsule_even_when_os_cleanup_fails() 
     let biometric = Arc::new(SimulatedBiometricProvider::new());
     let _server = DaemonServer::start(config(directory.path()), biometric.clone()).unwrap();
     let client = client(directory.path());
-    let primary = initialize(&client, directory.path());
-    enroll_without_hardware(&client, &directory.path().join("vault.key"), "second-slot");
+    initialize(&client, directory.path());
+    let slot = enroll_without_hardware(&client, &directory.path().join("vault.key"), "second-slot");
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithBiometric {
+                vault_path: directory.path().join("test.vault"),
+                slot_id: Some(slot),
+                yubikey_serial: None,
+                fido2_pin: None,
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { slot_id, .. } if slot_id == slot
+    ));
     let marker =
-        coyote_vault_daemon::biometrics::biometric_file(&directory.path().join("state"), &primary);
-    fs::write(&marker, b"test-only biometric marker").unwrap();
+        coyote_vault_daemon::biometrics::biometric_file(&directory.path().join("state"), &slot);
+    assert!(marker.is_file());
     biometric.set_deletion_allowed(false);
-    assert_authentication_failed(client.request(&DaemonRequest::RevokeSlot {
-        slot_id: primary,
+    assert_authentication_failed(client.request(&DaemonRequest::RevokeBiometricSlot {
+        slot_id: slot,
         allow_active: true,
         current: credentials(directory.path()),
     }));
@@ -823,6 +847,10 @@ fn test_attached_file_inherits_shared_folder_from_parent_item_over_ipc() {
     };
     let login_id = match client
         .request(&DaemonRequest::AddItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
             title: "Shared login".into(),
             username: "alice".into(),
             password: SensitiveString::new("entry secret"),
@@ -1586,6 +1614,10 @@ fn update_item_fields(
     };
     client
         .request(&DaemonRequest::UpdateItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
             id,
             title: title
                 .map(str::to_owned)
@@ -1593,12 +1625,12 @@ fn update_item_fields(
             username: username
                 .map(str::to_owned)
                 .unwrap_or_else(|| item.username.clone()),
-            password: SensitiveString::new(
+            password: Some(SensitiveString::new(
                 item.password
                     .as_ref()
                     .map(|password| password.as_str())
                     .unwrap_or(""),
-            ),
+            )),
             url: item.url.clone(),
             notes: item.notes.clone(),
             folder_id: item.folder_id,
@@ -1671,6 +1703,10 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
 
     let personal_id = match alice_client
         .request(&DaemonRequest::AddItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
             title: "PERSONAL_TITLE_SENTINEL".into(),
             username: "PERSONAL_USER_SENTINEL".into(),
             password: SensitiveString::new("personal-password"),
@@ -1720,6 +1756,10 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
         .unwrap();
     let shared_id = match alice_client
         .request(&DaemonRequest::AddItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
             title: "SHARED_TITLE_SENTINEL".into(),
             username: "SHARED_USER_SENTINEL".into(),
             password: SensitiveString::new("shared-password"),
@@ -1869,6 +1909,10 @@ fn test_shared_folder_directory_sync_survives_member_revocation_epoch_rotation_a
     let carol_fingerprint = carol_public.to_public_key().unwrap().short_fingerprint();
     let item_id = match alice_client
         .request(&DaemonRequest::AddItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
             title: "epoch-one-title".into(),
             username: "shared-user".into(),
             password: SensitiveString::new("shared-password"),
@@ -2145,4 +2189,304 @@ fn test_sync_directory_and_file_inputs_reject_daemon_state_paths() {
             Err(VaultError::Crypto(_))
         ));
     }
+}
+
+#[test]
+fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates() {
+    use coyote_vault_core::envelope::{CustomFieldKind, ItemType};
+    use coyote_vault_daemon::protocol::{
+        CardDetailsInput, CustomFieldInput, IdentityDetailsInput, ItemDetailsInput,
+        SshKeyDetailsInput,
+    };
+
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let card_details = || {
+        ItemDetailsInput::PaymentCard(CardDetailsInput {
+            cardholder_name: "Alice Example".into(),
+            brand: Some("Visa".into()),
+            card_number: Some(SensitiveString::new("4111 1111 1111 1111")),
+            expiry_month: Some(12),
+            expiry_year: Some(2035),
+            cvv: Some(SensitiveString::new("123")),
+            pin: Some(SensitiveString::new("9876")),
+            billing_zip: Some("10001".into()),
+        })
+    };
+    let card_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Card".into(),
+            username: String::new(),
+            password: SensitiveString::new("initial-password"),
+            item_type: ItemType::PaymentCard,
+            totp: Some(SensitiveString::new("JBSWY3DPEHPK3PXP")),
+            details: Some(card_details()),
+            custom_fields: vec![
+                CustomFieldInput {
+                    label: "Visible".into(),
+                    kind: CustomFieldKind::Text,
+                    value: Some(SensitiveString::new("public-value")),
+                },
+                CustomFieldInput {
+                    label: "Hidden".into(),
+                    kind: CustomFieldKind::Hidden,
+                    value: Some(SensitiveString::new("hidden-value")),
+                },
+            ],
+            url: None,
+            notes: None,
+            folder_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let identity_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Identity".into(),
+            username: String::new(),
+            password: SensitiveString::new(""),
+            item_type: ItemType::Identity,
+            totp: None,
+            details: Some(ItemDetailsInput::Identity(IdentityDetailsInput {
+                full_name: "Alice Example".into(),
+                email: None,
+                phone: None,
+                company: None,
+                address_line1: None,
+                address_line2: None,
+                city: None,
+                state_or_region: None,
+                postal_code: None,
+                country: None,
+                id_number: Some(SensitiveString::new("GOVERNMENT-ID-SECRET")),
+            })),
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let ssh_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "SSH".into(),
+            username: String::new(),
+            password: SensitiveString::new(""),
+            item_type: ItemType::SshKey,
+            totp: None,
+            details: Some(ItemDetailsInput::SshKey(SshKeyDetailsInput {
+                public_key: "ssh-ed25519 public".into(),
+                private_key: Some(SensitiveString::new("PRIVATE-KEY-SECRET")),
+                fingerprint: None,
+                key_type: Some("ed25519".into()),
+            })),
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    let redacted = match client
+        .request(&DaemonRequest::GetItem {
+            id: card_id,
+            reveal: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert!(redacted.password.is_none());
+    assert!(redacted.totp.is_none());
+    assert!(redacted.has_password);
+    assert!(redacted.has_totp);
+    assert_eq!(redacted.password_history_count, 0);
+    let card = match redacted.details.as_ref() {
+        Some(coyote_vault_daemon::protocol::ItemDetailsView::PaymentCard(card)) => card,
+        _ => unreachable!(),
+    };
+    assert_eq!(card.card_last4.as_deref(), Some("1111"));
+    assert!(card.card_number.is_none() && card.cvv.is_none() && card.pin.is_none());
+    assert!(card.has_card_number && card.has_cvv && card.has_pin);
+    assert!(redacted.custom_fields.iter().any(|field| {
+        field.kind == CustomFieldKind::Hidden && field.has_secret && field.value.is_none()
+    }));
+    assert!(redacted.custom_fields.iter().any(|field| {
+        field.kind == CustomFieldKind::Text
+            && field
+                .value
+                .as_ref()
+                .is_some_and(|value| value.as_str() == "public-value")
+    }));
+    for (id, secret_present) in [(identity_id, true), (ssh_id, true)] {
+        let item = match client
+            .request(&DaemonRequest::GetItem { id, reveal: false })
+            .unwrap()
+        {
+            DaemonResponse::Item { ref item } => item.clone(),
+            _ => unreachable!(),
+        };
+        match item.details.as_ref() {
+            Some(coyote_vault_daemon::protocol::ItemDetailsView::Identity(identity)) => {
+                assert_eq!(identity.has_id_number, secret_present);
+                assert!(identity.id_number.is_none());
+            }
+            Some(coyote_vault_daemon::protocol::ItemDetailsView::SshKey(ssh)) => {
+                assert_eq!(ssh.has_private_key, secret_present);
+                assert!(ssh.private_key.is_none());
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let totp = match client
+        .request(&DaemonRequest::GenerateTotp { id: card_id })
+        .unwrap()
+    {
+        DaemonResponse::TotpCode { ref code, .. } => code.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(totp.as_str().len(), 6);
+    assert!(totp.as_str().bytes().all(|byte| byte.is_ascii_digit()));
+    client
+        .request(&DaemonRequest::Lock { hard: false })
+        .unwrap();
+    assert_authentication_failed(client.request(&DaemonRequest::GenerateTotp { id: card_id }));
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert_authentication_failed(client.request(&DaemonRequest::GenerateTotp { id: card_id }));
+    unlock_human(&client, directory.path());
+
+    let preserved = client
+        .request(&DaemonRequest::UpdateItem {
+            id: card_id,
+            title: "Card renamed".into(),
+            username: String::new(),
+            password: None,
+            item_type: ItemType::PaymentCard,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: Some("cards.example.test".into()),
+            notes: None,
+            folder_id: None,
+        })
+        .unwrap();
+    assert!(matches!(preserved, DaemonResponse::ItemUpdated { .. }));
+    let preserved = match client
+        .request(&DaemonRequest::GetItem {
+            id: card_id,
+            reveal: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        preserved.password.as_ref().map(|value| value.as_str()),
+        Some("initial-password")
+    );
+    assert_eq!(
+        preserved.totp.as_ref().map(|value| value.as_str()),
+        Some("JBSWY3DPEHPK3PXP")
+    );
+    assert_eq!(preserved.password_history_count, 0);
+
+    client
+        .request(&DaemonRequest::UpdateItem {
+            id: card_id,
+            title: "Card renamed".into(),
+            username: String::new(),
+            password: Some(SensitiveString::new("replacement-password")),
+            item_type: ItemType::PaymentCard,
+            totp: Some(SensitiveString::new("JBSWY3DPEHPK3PXP")),
+            details: Some(card_details()),
+            custom_fields: Some(vec![CustomFieldInput {
+                label: "Hidden".into(),
+                kind: CustomFieldKind::Hidden,
+                value: None,
+            }]),
+            url: Some("cards.example.test".into()),
+            notes: None,
+            folder_id: None,
+        })
+        .unwrap();
+    let updated = match client
+        .request(&DaemonRequest::GetItem {
+            id: card_id,
+            reveal: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(updated.password_history_count, 1);
+    assert_eq!(
+        updated
+            .custom_fields
+            .first()
+            .and_then(|field| field.value.as_ref())
+            .map(|value| value.as_str()),
+        Some("hidden-value")
+    );
+    let history = match client
+        .request(&DaemonRequest::GetPasswordHistory { id: card_id })
+        .unwrap()
+    {
+        DaemonResponse::PasswordHistory { ref entries } => entries.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].password.as_str(), "initial-password");
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::ClearPasswordHistory { id: card_id })
+            .unwrap(),
+        DaemonResponse::ItemUpdated { .. }
+    ));
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::GetPasswordHistory { id: card_id })
+            .unwrap(),
+        DaemonResponse::PasswordHistory { ref entries } if entries.is_empty()
+    ));
+}
+
+#[test]
+fn test_soft_locked_sync_directory_has_no_filesystem_side_effects() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    client
+        .request(&DaemonRequest::Lock { hard: false })
+        .unwrap();
+    let sync = directory.path().join("sync");
+    fs::create_dir(&sync).unwrap();
+    assert_authentication_failed(client.request(&DaemonRequest::SyncDirectory {
+        sync_dir: sync,
+        folder_id: None,
+    }));
+    assert!(!directory.path().join("state/sync-outbox-id").exists());
 }

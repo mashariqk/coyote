@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     fs,
     path::Path,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -24,8 +24,10 @@ use coyote_vault_core::{
         unwrap_slot_dek,
     },
     envelope::{
-        MAX_RECORD_CIPHERTEXT_BYTES, MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, RecordKind,
-        VaultRecord, decrypt_record, encrypt_record, generate_chaff_record, unpad_payload,
+        ApiCredentialDetails, CardDetails, CustomField, CustomFieldKind, IdentityDetails,
+        ItemDetails, ItemType, MAX_PASSWORD_HISTORY, MAX_RECORD_CIPHERTEXT_BYTES,
+        MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, RecordKind, SshKeyDetails, VaultRecord,
+        decrypt_record, encrypt_record, generate_chaff_record, unpad_payload,
     },
     files::{
         DEFAULT_MIME_TYPE, FileMeta, FileMetadataPatch, LocalFileStorage, MAX_FILE_BYTES,
@@ -48,6 +50,7 @@ use coyote_vault_core::{
         FieldClocks, HlcClock, HlcTimestamp, MAX_HLC_DRIFT_MS, MAX_REMOTE_HLC_LOGICAL,
         SyncWirePayload, SyncedFilePayload, merge_crdt_records, pad_sync_bytes,
     },
+    totp::{TotpAlgorithm, TotpConfig},
 };
 use rusqlite::{Connection, params, types::Value};
 use secrecy::SecretString;
@@ -75,6 +78,12 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         title: title.to_owned(),
         username: username.to_owned(),
         password: password.to_owned(),
+        item_type: coyote_vault_core::envelope::ItemType::Login,
+        totp: None,
+        details: None,
+        custom_fields: Vec::new(),
+        password_history: Vec::new(),
+        history_cleared_hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         url: Some("https://example.test".to_owned()),
         notes: Some("test note".to_owned()),
         updated_at_unix: 1_700_000_000,
@@ -2404,6 +2413,12 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
         title: "forged.bin".into(),
         username: DEFAULT_MIME_TYPE.into(),
         password: String::new(),
+        item_type: coyote_vault_core::envelope::ItemType::Login,
+        totp: None,
+        details: None,
+        custom_fields: Vec::new(),
+        password_history: Vec::new(),
+        history_cleared_hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         url: None,
         notes: None,
         updated_at_unix: 1_700_000_100,
@@ -3749,5 +3764,416 @@ fn test_recovery_qr_rejects_crc_typos_reserved_flags_and_malicious_kdf_costs_pre
         assert!(inspect_recovery_qr(&code).is_err());
         assert!(open_recovery_qr(&code, &password(OLD_PASSWORD)).is_err());
         assert!(started.elapsed() < Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn test_totp_rfc6238_appendix_b_vectors_otpauth_parsing_and_zero_disk_leakage() {
+    let timestamps = [
+        59u64,
+        1_111_111_109,
+        1_111_111_111,
+        1_234_567_890,
+        2_000_000_000,
+        20_000_000_000,
+    ];
+    let vectors = [
+        (
+            TotpAlgorithm::Sha1,
+            b"12345678901234567890".as_slice(),
+            [
+                "94287082", "07081804", "14050471", "89005924", "69279037", "65353130",
+            ],
+        ),
+        (
+            TotpAlgorithm::Sha256,
+            b"12345678901234567890123456789012".as_slice(),
+            [
+                "46119246", "68084774", "67062674", "91819424", "90698825", "77737706",
+            ],
+        ),
+        (
+            TotpAlgorithm::Sha512,
+            b"1234567890123456789012345678901234567890123456789012345678901234".as_slice(),
+            [
+                "90693936", "25091201", "99943326", "93441116", "38618901", "47863826",
+            ],
+        ),
+    ];
+    for (algorithm, secret, expected) in vectors {
+        let config = TotpConfig {
+            secret: Zeroizing::new(secret.to_vec()),
+            algorithm,
+            digits: 8,
+            period: 30,
+            issuer: None,
+            account_name: None,
+        };
+        for (timestamp, expected) in timestamps.iter().zip(expected) {
+            let snapshot = config.generate_at(*timestamp).unwrap();
+            assert_eq!(snapshot.code.as_str(), expected);
+            assert_eq!(snapshot.digits, 8);
+            assert!((1..=30).contains(&snapshot.seconds_remaining));
+        }
+    }
+
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let spaced = "gezd-gnbv gy3t qojq-gezd gnbv-gy3t qojq";
+    let uri = format!(
+        "otpauth://totp/Example%20Inc%3Aalice%40example.com?secret={spaced}&issuer=Example%20Inc&algorithm=SHA-256&digits=8&period=30"
+    );
+    let parsed = TotpConfig::parse(&uri).unwrap();
+    assert_eq!(parsed.algorithm, TotpAlgorithm::Sha256);
+    assert_eq!(parsed.digits, 8);
+    assert_eq!(parsed.issuer.as_deref(), Some("Example Inc"));
+    assert_eq!(parsed.account_name.as_deref(), Some("alice@example.com"));
+    assert_eq!(parsed.secret.as_slice(), b"12345678901234567890");
+    assert_eq!(parsed.generate_at(59).unwrap().code.as_str(), "32247374");
+    let raw = TotpConfig::parse(secret).unwrap();
+    assert_eq!(raw.generate_at(59).unwrap().code.as_str(), "287082");
+    assert_eq!(raw.generate_at(59).unwrap().seconds_remaining, 1);
+    assert!(TotpConfig::parse("otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP").is_err());
+    for invalid in [
+        "",
+        "not base32 !",
+        "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&digits=5",
+        "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&digits=9",
+        "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=0",
+        "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=999",
+        "otpauth://totp/Test?secret=",
+        "otpauth://totp/Test?secret=JB==WY3DP",
+    ] {
+        assert!(TotpConfig::parse(invalid).is_err(), "accepted {invalid}");
+    }
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("totp.vault");
+    let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let mut item = record("TOTP login", "alice", "entry-password");
+    item.totp = Some(secret.to_owned());
+    let id = vault.add_item(&item).unwrap();
+    assert_eq!(
+        vault.generate_totp_at(&id, 59).unwrap().code.as_str(),
+        "287082"
+    );
+    item.title = "TOTP login updated".into();
+    vault.update_item(&id, &item).unwrap();
+    vault.delete_item(&id).unwrap();
+    drop(vault);
+    for suffix in ["", "-wal"] {
+        let path = directory.path().join(format!("totp.vault{suffix}"));
+        if path.exists() {
+            let bytes = fs::read(path).unwrap();
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes())
+            );
+        }
+    }
+}
+
+#[test]
+fn test_rich_item_types_custom_fields_crdt_merge_and_zero_disk_leakage() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("rich-alice.vault");
+    let bob_path = directory.path().join("rich-bob.vault");
+    let carol_path = directory.path().join("rich-carol.vault");
+    let (mut alice, alice_key) = init_vault(&alice_path, OLD_PASSWORD);
+    fs::copy(&alice_path, &bob_path).unwrap();
+    let mut bob = open_vault(&bob_path, OLD_PASSWORD, &alice_key).unwrap();
+    let (mut carol, _carol_key) = init_vault(&carol_path, OLD_PASSWORD);
+    let custom_fields = vec![
+        CustomField {
+            label: "Visible".into(),
+            kind: CustomFieldKind::Text,
+            value: "visible-value".into(),
+        },
+        CustomField {
+            label: "Website".into(),
+            kind: CustomFieldKind::Url,
+            value: "vault.example.test".into(),
+        },
+        CustomField {
+            label: "Hidden".into(),
+            kind: CustomFieldKind::Hidden,
+            value: "HIDDEN-CUSTOM-FIELD-SECRET".into(),
+        },
+    ];
+    let mut card = record("Card", "", "card-password");
+    card.item_type = ItemType::PaymentCard;
+    card.details = Some(ItemDetails::PaymentCard(CardDetails {
+        cardholder_name: "Alice Example".into(),
+        brand: Some("Visa".into()),
+        card_number: "CARD-NUMBER-SECRET-9941".into(),
+        expiry_month: Some(12),
+        expiry_year: Some(2035),
+        cvv: Some("CVV-SECRET-8821".into()),
+        pin: Some("PIN-SECRET-7731".into()),
+        billing_zip: Some("10001".into()),
+    }));
+    card.custom_fields = custom_fields.clone();
+    let mut note = record("Note", "", "");
+    note.item_type = ItemType::SecureNote;
+    note.notes = Some("a secure note".into());
+    let mut identity = record("Identity", "", "");
+    identity.item_type = ItemType::Identity;
+    identity.details = Some(ItemDetails::Identity(IdentityDetails {
+        full_name: "Alice Example".into(),
+        email: Some("alice@example.test".into()),
+        phone: None,
+        company: None,
+        address_line1: None,
+        address_line2: None,
+        city: None,
+        state_or_region: None,
+        postal_code: None,
+        country: None,
+        id_number: Some("GOVERNMENT-ID-SECRET".into()),
+    }));
+    let mut ssh = record("SSH", "", "key-passphrase");
+    ssh.item_type = ItemType::SshKey;
+    ssh.details = Some(ItemDetails::SshKey(SshKeyDetails {
+        public_key: "ssh-ed25519 public".into(),
+        private_key: "SSH-PRIVATE-KEY-SECRET\nwith-newline".into(),
+        fingerprint: Some("SHA256:test".into()),
+        key_type: Some("ed25519".into()),
+    }));
+    let mut api = record("API", "", "api-token");
+    api.item_type = ItemType::ApiCredential;
+    api.details = Some(ItemDetails::ApiCredential(ApiCredentialDetails {
+        access_key_id: "client-id".into(),
+        scope: Some("read write".into()),
+        expires_at_unix: Some(2_000_000_000),
+    }));
+    for item in [&card, &note, &identity, &ssh, &api] {
+        assert!(alice.add_item(item).is_ok());
+    }
+    bob.merge_sync_bundle(&alice.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(bob.list_summaries().unwrap().len(), 5);
+    drop(bob);
+    let reopened = open_vault(&bob_path, OLD_PASSWORD, &alice_key).unwrap();
+    for summary in reopened.list_summaries().unwrap() {
+        let record = reopened.get_item(&summary.id).unwrap();
+        record.validate_real_payload().unwrap();
+        assert_eq!(
+            record.custom_fields,
+            if summary.item_type == ItemType::PaymentCard {
+                custom_fields.clone()
+            } else {
+                Vec::new()
+            }
+        );
+        assert_eq!(summary.subtitle, record.subtitle());
+        assert!(!summary.has_totp);
+    }
+
+    let folder_id = alice.create_shared_folder("Rich shared").unwrap();
+    let invite = alice
+        .invite_folder_member(
+            &folder_id,
+            "Carol",
+            &RecipientKeyBundle::from_public_key(carol.public_key()),
+        )
+        .unwrap();
+    let padded = carol
+        .open_shared_payload(&invite.sealed_grant, b"coyote:v1:cnsa2:folder-invite-v1")
+        .unwrap();
+    let grant: FolderKeyGrant = serde_json::from_slice(unpad_payload(&padded).unwrap()).unwrap();
+    let fek = locked_fek_base64(&grant.fek_base64).unwrap();
+    carol.accept_folder_invite(&invite).unwrap();
+    let mut shared = card.clone();
+    shared.folder_id = Some(folder_id);
+    shared.title = "Shared card".into();
+    let shared_id = alice.add_item(&shared).unwrap();
+    let bundle = alice.export_shared_folder_bundle(&folder_id).unwrap();
+    carol.merge_shared_folder_bundle(&bundle).unwrap();
+    let shared_roundtrip = carol.get_item(&shared_id).unwrap();
+    assert_eq!(shared_roundtrip.item_type, shared.item_type);
+    assert_eq!(shared_roundtrip.details, shared.details);
+    assert_eq!(shared_roundtrip.custom_fields, shared.custom_fields);
+    assert_eq!(shared_roundtrip.password, shared.password);
+    let mut mismatched = shared.clone();
+    mismatched.item_type = ItemType::PaymentCard;
+    mismatched.details = None;
+    let forged = forge_shared_bundle(
+        folder_id,
+        1,
+        Vec::new(),
+        SyncWirePayload {
+            records: vec![(shared_id, mismatched)],
+            files: Vec::new(),
+        },
+        &fek,
+    );
+    assert_authentication_failed(carol.merge_shared_folder_bundle(&forged));
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut earlier = carol.get_item(&shared_id).unwrap();
+    earlier.hlc = HlcTimestamp {
+        wall_ms: now_ms + 23 * 3_600_000,
+        logical: 0,
+        node_id: 77,
+    };
+    earlier.clocks = Some(FieldClocks::uniform(earlier.hlc));
+    let mut invalid = record("future-invalid", "", "");
+    invalid.folder_id = Some(folder_id);
+    invalid.hlc = HlcTimestamp {
+        wall_ms: now_ms + MAX_HLC_DRIFT_MS + 3_600_000,
+        logical: 0,
+        node_id: 78,
+    };
+    let rejected = forge_shared_bundle(
+        folder_id,
+        1,
+        Vec::new(),
+        SyncWirePayload {
+            records: vec![(shared_id, earlier.clone()), (Uuid::new_v4(), invalid)],
+            files: Vec::new(),
+        },
+        &fek,
+    );
+    assert_authentication_failed(carol.merge_shared_folder_bundle(&rejected));
+    earlier.title = "local-write-after-rejected-peer".into();
+    carol.update_item(&shared_id, &earlier).unwrap();
+    assert!(carol.get_item(&shared_id).unwrap().hlc.wall_ms < now_ms + 23 * 3_600_000);
+
+    let sentinels = [
+        "CARD-NUMBER-SECRET-9941",
+        "CVV-SECRET-8821",
+        "PIN-SECRET-7731",
+        "GOVERNMENT-ID-SECRET",
+        "SSH-PRIVATE-KEY-SECRET",
+        "HIDDEN-CUSTOM-FIELD-SECRET",
+    ];
+    for summary in alice.list_summaries().unwrap() {
+        alice.delete_item(&summary.id).unwrap();
+    }
+    drop(alice);
+    drop(carol);
+    for path in [alice_path, carol_path] {
+        for suffix in ["", "-wal"] {
+            let path = path.with_extension(format!("vault{suffix}"));
+            if !path.exists() {
+                continue;
+            }
+            let bytes = fs::read(&path).unwrap();
+            for sentinel in sentinels {
+                assert!(
+                    !bytes
+                        .windows(sentinel.len())
+                        .any(|window| window == sentinel.as_bytes())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_password_history_rotation_crdt_conflict_capture_clear_floor_and_wal_scrub() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("history-alice.vault");
+    let bob_path = directory.path().join("history-bob.vault");
+    let (mut alice, key) = init_vault(&alice_path, OLD_PASSWORD);
+    let id = alice
+        .add_item(&record("History", "alice", "original-password"))
+        .unwrap();
+    for index in 0..25 {
+        let mut updated = alice.get_item(&id).unwrap();
+        updated.password = format!("history-password-{index}");
+        alice.update_item(&id, &updated).unwrap();
+    }
+    let rotated = alice.get_item(&id).unwrap();
+    assert_eq!(rotated.password_history.len(), MAX_PASSWORD_HISTORY);
+    assert_eq!(rotated.password_history[0].password, "history-password-23");
+    for (title, url) in [
+        (Some("History renamed"), None),
+        (None, Some("history.example.test")),
+    ] {
+        let mut metadata = alice.get_item(&id).unwrap();
+        if let Some(title) = title {
+            metadata.title = title.into();
+        }
+        if let Some(url) = url {
+            metadata.url = Some(url.into());
+        }
+        alice.update_item(&id, &metadata).unwrap();
+        assert_eq!(
+            alice.get_item(&id).unwrap().password_history.len(),
+            MAX_PASSWORD_HISTORY
+        );
+    }
+
+    fs::copy(&alice_path, &bob_path).unwrap();
+    let mut bob = open_vault(&bob_path, OLD_PASSWORD, &key).unwrap();
+    let mut a = alice.get_item(&id).unwrap();
+    a.password = "concurrent-password-A".into();
+    alice.update_item(&id, &a).unwrap();
+    let mut b = bob.get_item(&id).unwrap();
+    b.password = "concurrent-password-B".into();
+    bob.update_item(&id, &b).unwrap();
+    let a = alice.get_item(&id).unwrap();
+    let b = bob.get_item(&id).unwrap();
+    let ab = merge_crdt_records(&a, &b).unwrap();
+    let ba = merge_crdt_records(&b, &a).unwrap();
+    assert_eq!(ab, ba);
+    let loser = if ab.password == "concurrent-password-A" {
+        "concurrent-password-B"
+    } else {
+        "concurrent-password-A"
+    };
+    assert!(
+        ab.password_history
+            .iter()
+            .any(|entry| entry.password == loser)
+    );
+    alice
+        .merge_sync_bundle(&bob.export_sync_bundle().unwrap())
+        .unwrap();
+    bob.merge_sync_bundle(&alice.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(alice.get_item(&id).unwrap(), bob.get_item(&id).unwrap());
+
+    alice.clear_password_history(&id).unwrap();
+    let cleared = alice.get_item(&id).unwrap();
+    assert!(cleared.password_history.is_empty());
+    assert!(!cleared.history_cleared_hlc.is_zero());
+    bob.merge_sync_bundle(&alice.export_sync_bundle().unwrap())
+        .unwrap();
+    alice
+        .merge_sync_bundle(&bob.export_sync_bundle().unwrap())
+        .unwrap();
+    assert!(alice.get_item(&id).unwrap().password_history.is_empty());
+    assert!(bob.get_item(&id).unwrap().password_history.is_empty());
+    drop(alice);
+    drop(bob);
+
+    let sentinels = [
+        "original-password".to_owned(),
+        "concurrent-password-A".to_owned(),
+        "concurrent-password-B".to_owned(),
+    ]
+    .into_iter()
+    .chain((0..25).map(|index| format!("history-password-{index}")))
+    .collect::<Vec<_>>();
+    for path in [alice_path, bob_path] {
+        for suffix in ["", "-wal"] {
+            let path = path.with_extension(format!("vault{suffix}"));
+            if !path.exists() {
+                continue;
+            }
+            let bytes = fs::read(&path).unwrap();
+            for sentinel in &sentinels {
+                assert!(
+                    !bytes
+                        .windows(sentinel.len())
+                        .any(|window| window == sentinel.as_bytes())
+                );
+            }
+        }
     }
 }

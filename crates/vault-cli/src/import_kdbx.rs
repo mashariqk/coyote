@@ -328,6 +328,81 @@ fn count_entries(group: &keepass::db::GroupRef<'_>) -> usize {
             .sum::<usize>()
 }
 
+fn extract_totp(entry: &keepass::db::Entry) -> (Option<String>, Vec<&'static str>) {
+    if let Some(value) = entry.get("otp") {
+        let candidate = value.trim();
+        if coyote_vault_core::totp::TotpConfig::parse(candidate).is_ok() {
+            return (Some(candidate.to_owned()), vec!["otp"]);
+        }
+    }
+    let (seed, settings_key) = if let Some(seed) = entry.get("TOTP Seed") {
+        (seed, "TOTP Seed")
+    } else if let Some(seed) = entry.get("TimeOtp-Secret-Base32") {
+        (seed, "TimeOtp-Secret-Base32")
+    } else {
+        return (None, Vec::new());
+    };
+    let seed = seed.trim();
+    let settings = entry.get("TOTP Settings");
+    if let Some(settings) = settings {
+        let mut parts = settings.split(';');
+        if !matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(_), Some(_), None)
+        ) {
+            return (None, Vec::new());
+        }
+    }
+    let period = entry.get("TimeOtp-Period");
+    let digits = entry.get("TimeOtp-Length");
+    let algorithm = entry.get("TimeOtp-Algorithm");
+    if settings.is_none() && period.is_none() && digits.is_none() && algorithm.is_none() {
+        return if coyote_vault_core::totp::TotpConfig::parse(seed).is_ok() {
+            (Some(seed.to_owned()), vec![settings_key])
+        } else {
+            (None, Vec::new())
+        };
+    }
+    let mut candidate = Zeroizing::new(format!("otpauth://totp/?secret={seed}"));
+    if let Some(settings) = settings {
+        let mut parts = settings.split(';');
+        if let (Some(period), Some(digits), None) = (parts.next(), parts.next(), parts.next()) {
+            candidate.push_str("&period=");
+            candidate.push_str(period.trim());
+            candidate.push_str("&digits=");
+            candidate.push_str(digits.trim());
+        }
+    }
+    for (name, value) in [
+        ("period", period),
+        ("digits", digits),
+        ("algorithm", algorithm),
+    ] {
+        if let Some(value) = value {
+            candidate.push('&');
+            candidate.push_str(name);
+            candidate.push('=');
+            candidate.push_str(value.trim());
+        }
+    }
+    if coyote_vault_core::totp::TotpConfig::parse(&candidate).is_ok() {
+        let mut consumed = vec![settings_key];
+        for (present, key) in [
+            (settings.is_some(), "TOTP Settings"),
+            (period.is_some(), "TimeOtp-Period"),
+            (digits.is_some(), "TimeOtp-Length"),
+            (algorithm.is_some(), "TimeOtp-Algorithm"),
+        ] {
+            if present {
+                consumed.push(key);
+            }
+        }
+        (Some(std::mem::take(&mut *candidate)), consumed)
+    } else {
+        (None, Vec::new())
+    }
+}
+
 fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64) -> VaultRecord {
     let title = entry.get_title().unwrap_or("").trim();
     let title = if title.is_empty() { "Untitled" } else { title };
@@ -342,19 +417,21 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
         .filter(|url| !url.is_empty())
         .map(str::to_owned);
     let base_notes = entry.get(keepass::db::fields::NOTES).unwrap_or("").trim();
+    let (totp, consumed_otp_fields) = extract_totp(entry);
     let mut custom: Vec<(&String, &str)> = entry
         .fields
         .keys()
         .filter(|key| {
             let key = key.as_str();
-            ![
-                keepass::db::fields::TITLE,
-                keepass::db::fields::USERNAME,
-                keepass::db::fields::PASSWORD,
-                keepass::db::fields::URL,
-                keepass::db::fields::NOTES,
-            ]
-            .contains(&key)
+            !consumed_otp_fields.contains(&key)
+                && ![
+                    keepass::db::fields::TITLE,
+                    keepass::db::fields::USERNAME,
+                    keepass::db::fields::PASSWORD,
+                    keepass::db::fields::URL,
+                    keepass::db::fields::NOTES,
+                ]
+                .contains(&key)
         })
         .filter_map(|key| entry.get(key).map(|value| (key, value)))
         .filter(|(_, value)| !value.trim().is_empty())
@@ -387,6 +464,12 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
         title,
         username: entry.get_username().unwrap_or("").to_owned(),
         password: entry.get_password().unwrap_or("").to_owned(),
+        item_type: coyote_vault_core::envelope::ItemType::Login,
+        totp,
+        details: None,
+        custom_fields: Vec::new(),
+        password_history: Vec::new(),
+        history_cleared_hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         url,
         notes: if notes.is_empty() {
             None
@@ -472,11 +555,15 @@ mod tests {
         let record = vault.get_item(&summaries[0].id).unwrap();
         assert_eq!(record.password, ENTRY_PASSWORD);
         assert_eq!(record.url.as_deref(), Some("https://aws.example"));
+        assert_eq!(record.totp.as_deref(), Some(OTP));
         let notes = record.notes.as_deref().unwrap();
-        assert!(notes.contains(OTP));
+        assert!(!notes.contains(OTP));
+        assert!(!notes.contains("JBSWY3DPEHPK3PXP"));
         assert!(notes.contains(&format!("recovery_pin: {RECOVERY_PIN}")));
         assert!(!notes.contains("empty_custom"));
-        assert!(notes.find("otp:").unwrap() < notes.find("recovery_pin:").unwrap());
+        let code = vault.generate_totp_at(&summaries[0].id, 59).unwrap();
+        assert_eq!(code.code.len(), 6);
+        assert!(code.code.bytes().all(|byte| byte.is_ascii_digit()));
 
         let wrong_password = import_kdbx_with_credentials(
             &mut vault,
