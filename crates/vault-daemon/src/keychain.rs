@@ -20,7 +20,9 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::sync_transport::{RELAY_TOKEN_SERVICE, validate_relay_token};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::sync_transport::RELAY_TOKEN_SERVICE;
+use crate::sync_transport::validate_relay_token;
 
 #[cfg(target_os = "windows")]
 use crate::{

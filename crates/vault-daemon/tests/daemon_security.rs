@@ -14,9 +14,8 @@ use coyote_vault_core::{
     sync::EncryptedSyncBundle,
 };
 #[cfg(unix)]
-use coyote_vault_daemon::sync_transport::{
-    RelayHelperTransport, SyncChannelKind, SyncTransport, TransportBundleEnvelope,
-};
+use coyote_vault_daemon::sync_transport::{RelayHelperTransport, SyncTransport};
+use coyote_vault_daemon::sync_transport::{SyncChannelKind, TransportBundleEnvelope};
 use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
     biometrics::SimulatedBiometricProvider,
