@@ -185,13 +185,33 @@ impl DesktopState {
     }
 }
 
-fn connect_verified(runtime_dir: &Path) -> Result<DaemonClient, String> {
-    let client = DaemonClient::connect(runtime_dir)
-        .map_err(|_| "coyoted runtime capability is unavailable".to_owned())?;
-    client
-        .request_detailed(&DaemonRequest::Status)
-        .map_err(|_| "coyoted did not answer an authenticated status request".to_owned())?;
-    Ok(client)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectFailure {
+    Unavailable,
+    IncompatibleOrStale,
+}
+
+fn connect_verified(runtime_dir: &Path) -> Result<DaemonClient, ConnectFailure> {
+    let client = DaemonClient::connect(runtime_dir).map_err(|_| ConnectFailure::Unavailable)?;
+    let compatible = match client.request_detailed(&DaemonRequest::Status) {
+        Ok(DaemonResponse::Status { ref status }) => {
+            status.protocol_revision == coyote_vault_daemon::protocol::DAEMON_PROTOCOL_REVISION
+                && status.daemon_version == env!("CARGO_PKG_VERSION")
+        }
+        _ => false,
+    };
+    if compatible {
+        return Ok(client);
+    }
+    let _ = client.request_detailed(&DaemonRequest::Shutdown);
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        if DaemonClient::connect(runtime_dir).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(ConnectFailure::IncompatibleOrStale)
 }
 
 fn locate_daemon() -> Result<PathBuf, String> {
@@ -201,17 +221,43 @@ fn locate_daemon() -> Result<PathBuf, String> {
         }
         return Err("COYOTED_BIN does not identify a regular file".into());
     }
-    let current = std::env::current_exe().map_err(|error| error.to_string())?;
     let name = if cfg!(windows) {
         "coyoted.exe"
     } else {
         "coyoted"
     };
-    current
+    let current = std::env::current_exe().map_err(|error| error.to_string())?;
+    if let Some(sibling) = current
         .parent()
         .map(|directory| directory.join(name))
         .filter(|path| path.is_file())
-        .ok_or_else(|| "coyoted was not found next to the desktop executable".into())
+    {
+        return Ok(sibling);
+    }
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target");
+    let profiles: [&str; 2] = if cfg!(debug_assertions) {
+        ["debug", "release"]
+    } else {
+        ["release", "debug"]
+    };
+    let mut candidates = profiles
+        .iter()
+        .map(|profile| target.join(profile).join(name))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        std::fs::metadata(right)
+            .and_then(|metadata| metadata.modified())
+            .and_then(|right_time| {
+                std::fs::metadata(left)
+                    .and_then(|metadata| metadata.modified())
+                    .map(|left_time| right_time.cmp(&left_time))
+            })
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    candidates.into_iter().next().ok_or_else(|| {
+        "coyoted was not found beside the app or in workspace build directories".into()
+    })
 }
 
 fn pipe_clipboard_command(mut command: Command, input: &[u8]) -> Result<(), String> {
@@ -332,6 +378,23 @@ async fn copy_secret(
         });
         Ok(())
     })
+}
+
+#[tauri::command]
+async fn copy_public_text(state: State<'_, DesktopState>, text: String) -> Result<(), String> {
+    desktop_command!(state, {
+        if text.is_empty() || text.len() > MAX_TEXT_CHARS {
+            return Err("public text is empty or exceeds the size boundary".into());
+        }
+        state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
+        state.clipboard_active.store(false, Ordering::SeqCst);
+        native_clipboard_write(Some(SensitiveString::new(text)))
+    })
+}
+
+#[tauri::command]
+fn print_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.print().map_err(command_error)
 }
 
 #[tauri::command]
@@ -843,6 +906,19 @@ impl DesktopInner {
     }
 }
 
+fn suggested_vault_path(default_vault_path: &Path, state_dir: &Path) -> PathBuf {
+    if default_vault_path.symlink_metadata().is_err() {
+        return default_vault_path.to_path_buf();
+    }
+    for suffix in 2..=999 {
+        let candidate = state_dir.join(format!("coyote-{suffix}.vault"));
+        if candidate.symlink_metadata().is_err() {
+            return candidate;
+        }
+    }
+    default_vault_path.to_path_buf()
+}
+
 type DesktopBootstrap = serde_json::Value;
 
 #[tauri::command]
@@ -871,6 +947,8 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
         } else {
             "other"
         };
+        let suggested_init_vault_path =
+            suggested_vault_path(&state.default_vault_path, &state.state_dir);
         let (keychain_available, keychain_backend) = match send(&state, DaemonRequest::Status)? {
             DaemonResponse::Status { ref status } => {
                 (status.keychain_available, status.keychain_backend.clone())
@@ -879,6 +957,7 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
         };
         Ok(serde_json::json!({
             "default_vault_path": state.default_vault_path,
+            "suggested_init_vault_path": suggested_init_vault_path,
             "default_keyfile_path": state.state_dir.join("coyote.key"),
             "remembered_vault_path": remembered_vault_path,
             "home_dir": home_dir,
@@ -969,10 +1048,10 @@ async fn init_vault(
     store_in_keychain: bool,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = vault_path
-            .map(path)
-            .transpose()?
-            .map_or_else(|| state.active_vault_path(), path)?;
+        let vault_path = match vault_path {
+            Some(selected) => path(selected)?,
+            None => state.default_vault_path.clone(),
+        };
         let keyfile_path = if store_in_keychain {
             None
         } else {
@@ -1012,10 +1091,10 @@ async fn unlock_vault(
     vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = vault_path
-            .map(path)
-            .transpose()?
-            .map_or_else(|| state.active_vault_path(), path)?;
+        let vault_path = match vault_path {
+            Some(selected) => path(selected)?,
+            None => state.active_vault_path()?,
+        };
         let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         let active_keyfile = keyfile_paths
             .first()
@@ -1054,10 +1133,10 @@ async fn unlock_biometric(
     vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = vault_path
-            .map(path)
-            .transpose()?
-            .map_or_else(|| state.active_vault_path(), path)?;
+        let vault_path = match vault_path {
+            Some(selected) => path(selected)?,
+            None => state.active_vault_path()?,
+        };
         let response = send(
             &state,
             DaemonRequest::UnlockWithBiometric {
@@ -1652,6 +1731,76 @@ async fn migrate_keyfile_to_keychain(
     })
 }
 
+fn save_recovery_png_impl(
+    state: &DesktopState,
+    out_path: PathBuf,
+    png_base64: SensitiveString,
+) -> Result<PathBuf, String> {
+    use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD};
+
+    let out_path = ensure_expected_extension(path(out_path)?, Some("coyote-recovery-qr.png"));
+    if out_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("png"))
+    {
+        return Err("Recovery QR export must use the .png extension".into());
+    }
+    if out_path.symlink_metadata().is_ok() {
+        return Err("refusing to overwrite an existing Recovery QR image".into());
+    }
+    if png_base64.as_str().is_empty() || png_base64.as_str().len() > 8 * 1024 * 1024 {
+        return Err("Recovery QR PNG exceeds the 8 MiB size boundary".into());
+    }
+    let active_vault = state.active_vault_path()?;
+    let same_directory = match (active_vault.parent(), out_path.parent()) {
+        (Some(vault_parent), Some(output_parent)) => {
+            vault_parent == output_parent
+                || match (
+                    std::fs::canonicalize(vault_parent),
+                    std::fs::canonicalize(output_parent),
+                ) {
+                    (Ok(vault_parent), Ok(output_parent)) => vault_parent == output_parent,
+                    _ => false,
+                }
+        }
+        _ => false,
+    };
+    if same_directory {
+        return Err("Choose a folder separate from your .vault file (such as a USB drive) for your Recovery QR image.".into());
+    }
+    let bytes = Zeroizing::new(
+        STANDARD
+            .decode(png_base64.as_str())
+            .map_err(|_| "Recovery QR image is not valid Base64".to_owned())?,
+    );
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Recovery QR export does not contain a PNG signature".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&out_path).map_err(command_error)?;
+    file.write_all(bytes.as_slice()).map_err(command_error)?;
+    file.sync_all().map_err(command_error)?;
+    Ok(out_path)
+}
+
+#[tauri::command]
+async fn save_recovery_png(
+    state: State<'_, DesktopState>,
+    out_path: PathBuf,
+    png_base64: SensitiveString,
+) -> Result<PathBuf, String> {
+    desktop_command!(state, {
+        save_recovery_png_impl(&state, out_path, png_base64)
+    })
+}
+
 #[tauri::command]
 async fn check_risky_keyfile_path(
     vault_path: PathBuf,
@@ -1712,10 +1861,10 @@ async fn unlock_with_recovery_qr(
     enroll_in_keychain: bool,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = vault_path
-            .map(path)
-            .transpose()?
-            .map_or_else(|| state.active_vault_path(), path)?;
+        let vault_path = match vault_path {
+            Some(selected) => path(selected)?,
+            None => state.active_vault_path()?,
+        };
         let response = send(
             &state,
             DaemonRequest::UnlockWithRecoveryQr {
@@ -1965,6 +2114,9 @@ pub fn run() -> Result<(), tauri::Error> {
             load_public_key,
             save_public_key,
             copy_secret,
+            copy_public_text,
+            print_window,
+            save_recovery_png,
             clear_clipboard,
             daemon_status,
             init_vault,
@@ -2034,7 +2186,8 @@ mod tests {
 
     use super::{
         DesktopInner, DesktopState, connect_verified, dialog_output, ensure_expected_extension,
-        linux_clipboard_candidates, list_items_impl, optional_text, path, required_text, secret,
+        linux_clipboard_candidates, list_items_impl, optional_text, path, required_text,
+        save_recovery_png_impl, secret, suggested_vault_path,
     };
     use coyote_vault_daemon::protocol::SensitiveString;
 
@@ -2128,6 +2281,55 @@ mod tests {
         };
         let selected = dialog_output(output).unwrap().unwrap();
         assert!(selected.ends_with("stdout"));
+    }
+
+    #[test]
+    fn suggested_vault_paths_and_recovery_png_outputs_are_safe() {
+        use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD};
+
+        let directory = TempDir::new().unwrap();
+        let state_dir = directory.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let default = state_dir.join("coyote.vault");
+        assert_eq!(suggested_vault_path(&default, &state_dir), default);
+        std::fs::write(&default, b"vault").unwrap();
+        let second = state_dir.join("coyote-2.vault");
+        assert_eq!(suggested_vault_path(&default, &state_dir), second);
+        std::fs::write(&second, b"vault").unwrap();
+        assert_eq!(
+            suggested_vault_path(&default, &state_dir),
+            state_dir.join("coyote-3.vault")
+        );
+
+        let state = desktop_state(directory.path().join("runtime"), state_dir.clone(), default);
+        let png = b"\x89PNG\r\n\x1a\ntest-image";
+        let encoded = SensitiveString::new(STANDARD.encode(png));
+        let same_directory = state_dir.join("recovery.png");
+        assert!(
+            save_recovery_png_impl(
+                &state,
+                same_directory,
+                SensitiveString::new(encoded.as_str())
+            )
+            .is_err()
+        );
+
+        let separate = directory.path().join("separate");
+        std::fs::create_dir_all(&separate).unwrap();
+        let output = save_recovery_png_impl(&state, separate.join("recovery"), encoded).unwrap();
+        assert_eq!(
+            output.extension().and_then(|value| value.to_str()),
+            Some("png")
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), png);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]

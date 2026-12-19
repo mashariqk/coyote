@@ -203,6 +203,8 @@ impl Session {
         self.enforce_timeouts(now);
         let mut status = DaemonStatus {
             state: self.state(),
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_revision: crate::protocol::DAEMON_PROTOCOL_REVISION,
             biometric_backend: self.biometric.backend_name().to_owned(),
             biometric_available: self.biometric.is_available(),
             keychain_backend: self.keychain.backend_name().to_owned(),

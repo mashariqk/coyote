@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+pub const DAEMON_PROTOCOL_REVISION: u32 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
@@ -21,9 +23,15 @@ pub enum SessionState {
 #[serde(deny_unknown_fields)]
 pub struct DaemonStatus {
     pub state: SessionState,
+    #[serde(default)]
+    pub daemon_version: String,
+    #[serde(default)]
+    pub protocol_revision: u32,
     pub biometric_backend: String,
     pub biometric_available: bool,
+    #[serde(default)]
     pub keychain_backend: String,
+    #[serde(default)]
     pub keychain_available: bool,
     pub unlocked_slot_id: Option<Uuid>,
     pub vault_path: Option<PathBuf>,
@@ -742,6 +750,7 @@ impl Drop for DaemonResponse {
     fn drop(&mut self) {
         match self {
             Self::Status { status } => {
+                status.daemon_version.zeroize();
                 status.biometric_backend.zeroize();
                 status.keychain_backend.zeroize();
                 status.public_key_fingerprint.zeroize();

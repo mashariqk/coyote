@@ -205,8 +205,9 @@ tbody tr:hover { background: #182838; }
   display: grid;
   place-items: center;
   padding: 24px;
-  z-index: 20;
+  z-index: 25;
 }
+#emergency-keyfile-modal { z-index: 20; }
 .modal {
   position: relative;
   width: min(570px, 100%);
@@ -253,12 +254,13 @@ tbody tr:hover { background: #182838; }
 #recovery-camera-preview { display: block; width: 100%; max-height: 260px; background: #05090e; border-radius: 10px; margin-bottom: 12px; }
 .check small { display: block; color: #96a8ba; margin-top: 4px; line-height: 1.5; }
 @media print {
-  body { background: #ffffff; }
-  body * { visibility: hidden; }
-  #recovery-print-card, #recovery-print-card * { visibility: visible; }
-  #recovery-print-card { position: absolute; inset: 0; width: 100%; border: 0; border-radius: 0; box-shadow: none; padding: 12mm; }
-  #recovery-qr-canvas { width: 90mm; height: 90mm; }
-  .no-print, .modal-close { display: none !important; }
+  html, body { height: auto !important; overflow: visible !important; background: #ffffff !important; color: #000000 !important; }
+  #app, #notice, #emergency-keyfile-modal, .no-print, .modal-close { display: none !important; }
+  #modal-backdrop { position: static !important; inset: auto !important; display: block !important; background: #ffffff !important; padding: 0 !important; }
+  #modal-backdrop > .modal:not(#recovery-qr-preview-modal) { display: none !important; }
+  #recovery-qr-preview-modal { position: static !important; width: 100% !important; max-height: none !important; overflow: visible !important; background: #ffffff !important; border: 0 !important; box-shadow: none !important; padding: 0 !important; }
+  #recovery-print-card { border: 0 !important; border-radius: 0 !important; box-shadow: none !important; padding: 8mm !important; }
+  #recovery-qr-canvas { width: 88mm !important; height: 88mm !important; }
 }
 
 .recovery-highlight { border: 1px solid #2c625b; background: #102824; border-radius: 12px; padding: 16px; margin: 14px 0; }

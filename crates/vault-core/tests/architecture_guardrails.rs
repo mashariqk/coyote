@@ -361,6 +361,10 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     let frontend = fs::read_to_string(root.join("apps/coyote-desktop/ui/app.js")).unwrap();
     assert!(!frontend.contains("status.status.state"));
     assert!(frontend.contains("return status.state;"));
+    assert!(!frontend.contains("byId(\"current-keyfile-note\").textContent"));
+    let styles = fs::read_to_string(root.join("apps/coyote-desktop/ui/styles.css")).unwrap();
+    assert!(styles.contains("z-index: 25"));
+    assert!(styles.contains("#emergency-keyfile-modal { z-index: 20; }"));
     let bridge = fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
     assert!(bridge.contains("tauri::WindowEvent::CloseRequested"));
     assert!(bridge.contains("tauri::RunEvent::Reopen"));
