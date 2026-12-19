@@ -1,14 +1,20 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt::Write;
+
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use hkdf::Hkdf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::Sha384;
+use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
     crypto::DerivedAeadEnvelope,
     envelope::{RecordKind, VaultRecord},
+    memory::LockedKey,
 };
 
 pub const MAX_HLC_DRIFT_MS: u64 = 86_400_000;
@@ -17,6 +23,74 @@ pub const SYNC_PAD_BLOCK_SIZE: usize = 4096;
 pub const MAX_SYNC_BUNDLE_PLAINTEXT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES: usize =
     MAX_SYNC_BUNDLE_PLAINTEXT_BYTES + SYNC_PAD_BLOCK_SIZE + 16;
+pub const SYNC_CHANNEL_ID_BYTES: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncChannelId([u8; SYNC_CHANNEL_ID_BYTES]);
+
+impl SyncChannelId {
+    pub fn to_hex(&self) -> String {
+        let mut output = String::with_capacity(SYNC_CHANNEL_ID_BYTES * 2);
+        for byte in self.0 {
+            let _ = write!(output, "{byte:02x}");
+        }
+        output
+    }
+
+    pub fn from_hex(text: &str) -> Result<Self, VaultError> {
+        if text.len() != SYNC_CHANNEL_ID_BYTES * 2 || !text.is_ascii() {
+            return Err(VaultError::Serialization);
+        }
+        let mut bytes = [0u8; SYNC_CHANNEL_ID_BYTES];
+        let (pairs, _) = text.as_bytes().as_chunks::<2>();
+        for (slot, pair) in bytes.iter_mut().zip(pairs) {
+            let high = pair.first().and_then(|value| hex_nibble(*value));
+            let low = pair.get(1).and_then(|value| hex_nibble(*value));
+            let (Some(high), Some(low)) = (high, low) else {
+                return Err(VaultError::Serialization);
+            };
+            *slot = (high << 4) | low;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+fn hex_nibble(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn derive_personal_sync_channel_id(
+    dek: &LockedKey,
+    identity_commitment: &[u8; 48],
+) -> Result<SyncChannelId, VaultError> {
+    let hkdf = Hkdf::<Sha384>::new(Some(identity_commitment), dek.expose());
+    let mut output = Zeroizing::new([0u8; SYNC_CHANNEL_ID_BYTES]);
+    hkdf.expand(
+        b"coyote:v1:cnsa2:sync-channel-id:personal-v1",
+        output.as_mut_slice(),
+    )
+    .map_err(|_| VaultError::Crypto("sync channel ID expansion failed"))?;
+    Ok(SyncChannelId(*output))
+}
+
+pub fn derive_shared_folder_sync_channel_id(
+    folder_id: &Uuid,
+    epoch_one_anchor: &[u8; 48],
+) -> Result<SyncChannelId, VaultError> {
+    let hkdf = Hkdf::<Sha384>::new(Some(folder_id.as_bytes()), epoch_one_anchor);
+    let mut output = Zeroizing::new([0u8; SYNC_CHANNEL_ID_BYTES]);
+    hkdf.expand(
+        b"coyote:v1:cnsa2:sync-channel-id:shared-folder-v1",
+        output.as_mut_slice(),
+    )
+    .map_err(|_| VaultError::Crypto("sync channel ID expansion failed"))?;
+    Ok(SyncChannelId(*output))
+}
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Zeroize,

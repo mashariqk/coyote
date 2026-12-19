@@ -38,8 +38,8 @@ use coyote_vault_core::{
     },
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
-        KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
-        validate_folder_name, validate_slot_label,
+        FORMAT_VERSION, KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors,
+        Vault, validate_folder_name, validate_slot_label,
     },
     sync::EncryptedSyncBundle,
 };
@@ -55,6 +55,10 @@ use coyote_vault_daemon::{
         KeychainProvider, SystemKeychainProvider, keychain_directory, load_slot_locked_key,
     },
     protocol::FactorCredentials,
+    sync_transport::{
+        DirectorySyncTransport, SyncChannelKind, SyncTransport, TransportBundleEnvelope,
+        sender_outbox_id,
+    },
 };
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
@@ -253,6 +257,9 @@ enum SyncCommand {
     Merge {
         path: PathBuf,
     },
+    Dir {
+        dir: PathBuf,
+    },
     Compact {
         #[arg(long, default_value_t = 30)]
         older_than_days: u64,
@@ -292,6 +299,11 @@ enum FolderCommand {
     },
     SyncIn {
         path: PathBuf,
+    },
+    SyncDir {
+        folder_id: Uuid,
+        #[arg(long)]
+        dir: PathBuf,
     },
 }
 
@@ -774,6 +786,32 @@ fn main() -> anyhow::Result<()> {
                     "refusing to revoke the currently active unlock slot ({slot_id}); unlock with another slot first or pass --allow-active"
                 );
             }
+            let state_dir = cli.state_dir.clone().or_else(|| default_state_dir().ok());
+            let slots = session.vault.list_slots()?;
+            let target = slots
+                .iter()
+                .find(|slot| &slot.slot_id == slot_id)
+                .ok_or(VaultError::SlotNotFound(*slot_id))?;
+            let target_is_biometric = target.label.starts_with("biometric:")
+                || state_dir.as_ref().is_some_and(|dir| {
+                    coyote_vault_daemon::biometrics::biometric_file(dir, slot_id).is_file()
+                });
+            if !target_is_biometric {
+                let remaining_human = slots
+                    .iter()
+                    .filter(|slot| {
+                        &slot.slot_id != slot_id
+                            && !slot.label.starts_with("biometric:")
+                            && state_dir.as_ref().is_none_or(|dir| {
+                                !coyote_vault_daemon::biometrics::biometric_file(dir, &slot.slot_id)
+                                    .is_file()
+                            })
+                    })
+                    .count();
+                if remaining_human == 0 {
+                    return Err(VaultError::LastUnlockSlot.into());
+                }
+            }
             let factors = UnlockFactors {
                 master_password: &session.master_password,
                 keyfile_factor: session.keyfile_factor.as_ref(),
@@ -783,7 +821,6 @@ fn main() -> anyhow::Result<()> {
                     .map(|provider| provider as &dyn HardwareKeyProvider),
                 target_slot_id: Some(active),
             };
-            let state_dir = cli.state_dir.clone().or_else(|| default_state_dir().ok());
             if state_dir.as_ref().is_some_and(|dir| {
                 coyote_vault_daemon::biometrics::biometric_file(dir, slot_id).is_file()
             }) {
@@ -794,6 +831,9 @@ fn main() -> anyhow::Result<()> {
                 revoke_biometric_slot(&mut session.vault, factors, dir, &biometric, slot_id)?;
             } else {
                 session.vault.revoke_slot(factors, slot_id)?;
+            }
+            if let Ok(keychain) = system_keychain(&cli) {
+                let _ = keychain.delete_slot_key(slot_id);
             }
             println!("Revoked unlock slot {slot_id}");
             Ok(())
@@ -1382,6 +1422,88 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
     }
 }
 
+fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyhow::Result<()> {
+    let root = fs::canonicalize(directory)?;
+    if !fs::symlink_metadata(&root)?.is_dir() {
+        bail!("sync root must be an existing directory");
+    }
+    let state_dir = cli
+        .state_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_state_dir)?;
+    let runtime_dir = cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)?;
+    let vault = fs::canonicalize(&cli.vault).unwrap_or_else(|_| absolute_path(&cli.vault));
+    for protected in [
+        runtime_dir,
+        coyote_vault_daemon::biometrics::biometric_directory(&state_dir),
+        keychain_directory(&state_dir),
+    ] {
+        if fs::canonicalize(&protected).is_ok_and(|path| root.starts_with(path)) {
+            bail!("sync directory overlaps protected daemon state");
+        }
+    }
+    if root == vault {
+        bail!("sync directory cannot be the active vault file");
+    }
+    let transport = DirectorySyncTransport::new(root, &state_dir)?;
+    let mut session = unlock_session(cli)?;
+    let (channel_id_hex, kind) = match folder_id {
+        Some(folder_id) => (
+            session
+                .vault
+                .shared_folder_sync_channel_id(&folder_id)?
+                .to_hex(),
+            SyncChannelKind::SharedFolder,
+        ),
+        None => (
+            session.vault.personal_sync_channel_id()?.to_hex(),
+            SyncChannelKind::Personal,
+        ),
+    };
+    let mut inserted = 0usize;
+    let mut merged = 0usize;
+    let mut unchanged = 0usize;
+    for envelope in transport.pull_bundles(&channel_id_hex)? {
+        if envelope.channel_kind != kind {
+            bail!("sync envelope channel kind mismatch");
+        }
+        let report = match folder_id {
+            Some(_) => {
+                let bundle: SharedFolderSyncBundle = serde_json::from_str(&envelope.payload_json)?;
+                session.vault.merge_shared_folder_bundle(&bundle)?
+            }
+            None => {
+                let bundle: EncryptedSyncBundle = serde_json::from_str(&envelope.payload_json)?;
+                session.vault.merge_sync_bundle(&bundle)?
+            }
+        };
+        inserted = inserted.saturating_add(report.inserted);
+        merged = merged.saturating_add(report.merged);
+        unchanged = unchanged.saturating_add(report.unchanged);
+    }
+    let payload_json = match folder_id {
+        Some(folder_id) => {
+            serde_json::to_string(&session.vault.export_shared_folder_bundle(&folder_id)?)?
+        }
+        None => serde_json::to_string(&session.vault.export_sync_bundle()?)?,
+    };
+    transport.push_bundle(&TransportBundleEnvelope {
+        version: FORMAT_VERSION,
+        channel_id_hex,
+        channel_kind: kind,
+        sender_outbox_id: sender_outbox_id(&state_dir)?,
+        bundle_id: Uuid::new_v4(),
+        payload_json,
+    })?;
+    println!("Directory sync: {inserted} inserted, {merged} merged, {unchanged} unchanged");
+    Ok(())
+}
+
 fn sync_command(cli: &Cli, command: &SyncCommand) -> anyhow::Result<()> {
     match command {
         SyncCommand::Export { out } => {
@@ -1403,6 +1525,7 @@ fn sync_command(cli: &Cli, command: &SyncCommand) -> anyhow::Result<()> {
             );
             Ok(())
         }
+        SyncCommand::Dir { dir } => sync_directory(cli, dir, None),
         SyncCommand::Compact { older_than_days } => {
             let max_age_ms = older_than_days
                 .checked_mul(86_400_000)
@@ -1487,6 +1610,7 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             println!("Exported shared folder bundle: {}", out.display());
             Ok(())
         }
+        FolderCommand::SyncDir { folder_id, dir } => sync_directory(cli, dir, Some(*folder_id)),
         FolderCommand::SyncIn { path } => {
             let bytes = read_json_input(path)?;
             let bundle: SharedFolderSyncBundle = serde_json::from_slice(&bytes)?;

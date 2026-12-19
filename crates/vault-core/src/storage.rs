@@ -51,8 +51,9 @@ use crate::{
     },
     sync::{
         EncryptedSyncBundle, FieldClocks, HlcClock, HlcTimestamp, MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES,
-        SyncMergeReport, SyncWirePayload, SyncedFilePayload, merge_crdt_records, pad_sync_bytes,
-        unpad_sync_bytes,
+        SyncChannelId, SyncMergeReport, SyncWirePayload, SyncedFilePayload,
+        derive_personal_sync_channel_id, derive_shared_folder_sync_channel_id, merge_crdt_records,
+        pad_sync_bytes, unpad_sync_bytes,
     },
 };
 
@@ -758,6 +759,28 @@ impl Vault {
         transaction.commit()?;
         checkpoint(&self.conn)?;
         Ok(slot_id)
+    }
+
+    pub fn personal_sync_channel_id(&self) -> Result<SyncChannelId, VaultError> {
+        let header = read_header(&self.conn)?;
+        derive_personal_sync_channel_id(&self.dek, &header.identity_commitment())
+    }
+
+    pub fn shared_folder_sync_channel_id(
+        &self,
+        folder_id: &Uuid,
+    ) -> Result<SyncChannelId, VaultError> {
+        let (_, folder) = self.folder_record(folder_id)?;
+        let meta = folder
+            .shared_folder
+            .as_ref()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let steps = meta
+            .key_epoch
+            .checked_sub(1)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let epoch_one_anchor = crate::pqc::advance_epoch_token(&meta.epoch_anchor, steps);
+        derive_shared_folder_sync_channel_id(folder_id, &epoch_one_anchor)
     }
 
     pub fn public_key(&self) -> &HybridPublicKey {

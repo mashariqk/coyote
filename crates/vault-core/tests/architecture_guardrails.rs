@@ -362,6 +362,9 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(!frontend.contains("status.status.state"));
     assert!(frontend.contains("return status.state;"));
     assert!(!frontend.contains("byId(\"current-keyfile-note\").textContent"));
+    let html = fs::read_to_string(root.join("apps/coyote-desktop/ui/index.html")).unwrap();
+    assert!(html.contains("class=\"eye-toggle\" tabindex=\"-1\""));
+    assert!(!html.contains(">Show</button>"));
     let styles = fs::read_to_string(root.join("apps/coyote-desktop/ui/styles.css")).unwrap();
     assert!(styles.contains("z-index: 25"));
     assert!(styles.contains("#emergency-keyfile-modal { z-index: 20; }"));

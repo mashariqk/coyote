@@ -209,6 +209,7 @@ impl Session {
             biometric_available: self.biometric.is_available(),
             keychain_backend: self.keychain.backend_name().to_owned(),
             keychain_available: self.keychain.is_available(),
+            relay_helper_available: false,
             unlocked_slot_id: None,
             vault_path: None,
             item_count: None,
@@ -256,7 +257,7 @@ impl Session {
         fido2_pin: Option<SensitiveString>,
         target_slot_id: Option<Uuid>,
         now: Instant,
-    ) -> Result<(Uuid, usize), VaultError> {
+    ) -> Result<(Uuid, usize, bool), VaultError> {
         self.enforce_timeouts(now);
         validate_master_password(master_password.expose_secret())?;
         let vault_path = resolve_path_preserving_leaf(&vault_path)?;
@@ -264,6 +265,7 @@ impl Session {
             .iter()
             .map(|path| resolve_path_preserving_leaf(path))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut explicit_error = None;
         let explicit = if explicit_paths.is_empty() {
             None
         } else {
@@ -271,7 +273,17 @@ impl Session {
                 .iter()
                 .map(PathBuf::as_path)
                 .collect::<Vec<_>>();
-            Some(derive_keyfiles_factor(&refs)?)
+            match derive_keyfiles_factor(&refs) {
+                Ok(factor) => Some(factor),
+                Err(error)
+                    if self.keychain.is_available()
+                        && explicit_paths.iter().any(|path| !path.is_file()) =>
+                {
+                    explicit_error = Some(error);
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         };
         let fallback_path = if explicit.is_none() {
             default_keyfile_path
@@ -321,7 +333,7 @@ impl Session {
                 ) else {
                     continue;
                 };
-                return self.adopt_vault(
+                let (slot_id, item_count) = self.adopt_vault(
                     vault,
                     vault_path,
                     master_password,
@@ -330,8 +342,12 @@ impl Session {
                     fido2_pin,
                     yubikey_serial,
                     now,
-                );
+                )?;
+                return Ok((slot_id, item_count, true));
             }
+        }
+        if let Some(error) = explicit_error {
+            return Err(error);
         }
         let vault = Vault::open_with_default_keyfile_fallback(
             &vault_path,
@@ -357,7 +373,7 @@ impl Session {
         } else {
             (None, Vec::new())
         };
-        self.adopt_vault(
+        let (slot_id, item_count) = self.adopt_vault(
             vault,
             vault_path,
             master_password,
@@ -366,7 +382,8 @@ impl Session {
             fido2_pin,
             yubikey_serial,
             now,
-        )
+        )?;
+        Ok((slot_id, item_count, false))
     }
 
     #[allow(clippy::too_many_arguments)]

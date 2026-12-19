@@ -8,6 +8,15 @@ use coyote_vault_core::{
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig},
     memory::LockedKey,
 };
+#[cfg(unix)]
+use coyote_vault_core::{
+    storage::{UnlockFactors, Vault},
+    sync::EncryptedSyncBundle,
+};
+#[cfg(unix)]
+use coyote_vault_daemon::sync_transport::{
+    RelayHelperTransport, SyncChannelKind, SyncTransport, TransportBundleEnvelope,
+};
 use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
     biometrics::SimulatedBiometricProvider,
@@ -661,6 +670,20 @@ fn test_soft_material_is_512b_padded_and_active_slot_revocation_clears_soft_caps
     let client = client(directory.path());
     let primary = initialize(&client, directory.path());
     enroll_without_hardware(&client, &directory.path().join("vault.key"), "second-slot");
+    client
+        .request(&DaemonRequest::AddUnlockSlot {
+            label: "human-backup".into(),
+            current: credentials(directory.path()),
+            new_password: Some(SensitiveString::new(HUMAN_PASSWORD)),
+            new_keyfile_path: Some(directory.path().join("backup.key")),
+            generate_keyfile: true,
+            reuse_current_keyfiles: false,
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
     client
         .request(&DaemonRequest::RevokeSlot {
             slot_id: primary,
@@ -1376,4 +1399,402 @@ fn test_migrate_legacy_disk_keyfile_to_keychain_and_shred_disk_copy() {
             .unwrap(),
         DaemonResponse::Unlocked { slot_id, .. } if slot_id == primary
     ));
+}
+
+#[test]
+fn test_cannot_revoke_last_human_password_slot_when_biometric_is_enrolled() {
+    let directory = TempDir::new().unwrap();
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let _server = DaemonServer::start_with_all_providers(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let initialized = client
+        .request(&DaemonRequest::InitVault {
+            vault_path: directory.path().join("test.vault"),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            generate_keyfile: false,
+            store_in_keychain: true,
+        })
+        .unwrap();
+    let primary = match initialized {
+        DaemonResponse::Initialized { slot_id, .. } => slot_id,
+        _ => unreachable!(),
+    };
+    client
+        .request(&DaemonRequest::EnrollBiometricSlot {
+            device_label: "this-device".into(),
+            current: keychain_credentials(HUMAN_PASSWORD),
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+    let revoked = client.request_detailed(&DaemonRequest::RevokeSlot {
+        slot_id: primary,
+        allow_active: true,
+        current: keychain_credentials(HUMAN_PASSWORD),
+    });
+    assert!(matches!(
+        revoked,
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::InvalidInput,
+            ..
+        })
+    ));
+    assert_eq!(keychain.stored_count(), 1);
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                vault_path: directory.path().join("test.vault"),
+                credentials: keychain_credentials(HUMAN_PASSWORD),
+                target_slot_id: Some(primary),
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked {
+            slot_id,
+            used_keychain: true,
+            ..
+        } if slot_id == primary
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_relay_helper_transport_mock_binary_roundtrips_ciphertext_and_rejects_tampered_or_oversized_frames()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().unwrap();
+    let helper = directory.path().join("coyote-sync-relay");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+with open(__file__ + '.meta', 'w') as output:
+    json.dump({'argv': sys.argv, 'env': dict(os.environ)}, output)
+def respond(value):
+    payload = json.dumps(value).encode()
+    sys.stdout.buffer.write(len(payload).to_bytes(4, 'little') + payload)
+    sys.stdout.buffer.flush()
+size = int.from_bytes(sys.stdin.buffer.read(4), 'little')
+request = json.loads(sys.stdin.buffer.read(size))
+if request['operation'] == 'capabilities':
+    respond({'result': 'capabilities', 'protocol_version': 1, 'max_bundle_bytes': 1048576, 'realtime_events': False})
+elif request['operation'] == 'push':
+    with open(__file__ + '.store', 'w') as output:
+        json.dump(request['envelope'], output)
+    respond({'result': 'ack'})
+elif request['operation'] == 'pull':
+    if request['channel_id_hex'] == '00' * 32:
+        respond({'result': 'error', 'reason_code': 'quota_exceeded'})
+    else:
+        with open(__file__ + '.store') as source:
+            envelope = json.load(source)
+        respond({'result': 'bundles', 'bundles': [envelope]})
+"#;
+    fs::write(&helper, script).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let password = secrecy::SecretString::from(HUMAN_PASSWORD);
+    let keyfile = derive_keyfiles_for_test(directory.path());
+    let mut vault = Vault::open_with_factors(
+        &directory.path().join("test.vault"),
+        UnlockFactors {
+            master_password: &password,
+            keyfile_factor: Some(&keyfile),
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+    let payload = serde_json::to_string(&vault.export_sync_bundle().unwrap()).unwrap();
+    let envelope = TransportBundleEnvelope {
+        version: 1,
+        channel_id_hex: "42".repeat(32),
+        channel_kind: SyncChannelKind::Personal,
+        sender_outbox_id: Uuid::new_v4(),
+        bundle_id: Uuid::new_v4(),
+        payload_json: payload,
+    };
+    let token = Zeroizing::new("test-relay-token-123".to_owned());
+    let transport = RelayHelperTransport::new(helper.clone(), token.clone()).unwrap();
+    assert_eq!(transport.capabilities().unwrap(), (1_048_576, false));
+    transport.push_bundle(&envelope).unwrap();
+    let pulled = transport.pull_bundles(&envelope.channel_id_hex).unwrap();
+    assert_eq!(pulled, vec![envelope.clone()]);
+    let metadata = fs::read_to_string(helper.with_extension("meta")).unwrap();
+    assert!(!metadata.contains(token.as_str()));
+
+    let mut tampered: EncryptedSyncBundle = serde_json::from_str(&envelope.payload_json).unwrap();
+    tampered.envelope.ciphertext[0] ^= 1;
+    assert_authentication_failed(vault.merge_sync_bundle(&tampered));
+    let error = transport.pull_bundles(&"00".repeat(32)).unwrap_err();
+    assert!(error.to_string().contains("quota"));
+    assert!(!error.to_string().contains("untrusted-server-text"));
+}
+
+#[cfg(unix)]
+fn derive_keyfiles_for_test(root: &Path) -> LockedKey {
+    let path = root.join("vault.key");
+    coyote_vault_core::keyfile::derive_keyfiles_factor(&[path.as_path()]).unwrap()
+}
+
+fn sync_dir(client: &DaemonClient, _root: &Path, sync_dir: &Path, folder_id: Option<Uuid>) {
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::SyncDirectory {
+                sync_dir: sync_dir.to_path_buf(),
+                folder_id,
+            })
+            .unwrap(),
+        DaemonResponse::SyncReport { .. }
+    ));
+}
+
+fn update_item_fields(
+    client: &DaemonClient,
+    id: Uuid,
+    title: Option<&str>,
+    username: Option<&str>,
+) {
+    let current = client
+        .request(&DaemonRequest::GetItem { id, reveal: true })
+        .unwrap();
+    let item = match current {
+        DaemonResponse::Item { ref item } => item,
+        _ => unreachable!(),
+    };
+    client
+        .request(&DaemonRequest::UpdateItem {
+            id,
+            title: title
+                .map(str::to_owned)
+                .unwrap_or_else(|| item.title.clone()),
+            username: username
+                .map(str::to_owned)
+                .unwrap_or_else(|| item.username.clone()),
+            password: SensitiveString::new(
+                item.password
+                    .as_ref()
+                    .map(|password| password.as_str())
+                    .unwrap_or(""),
+            ),
+            url: item.url.clone(),
+            notes: item.notes.clone(),
+            folder_id: item.folder_id,
+        })
+        .unwrap();
+}
+
+fn assert_item_fields(client: &DaemonClient, id: Uuid, title: &str, username: &str) {
+    let response = client
+        .request(&DaemonRequest::GetItem { id, reveal: false })
+        .unwrap();
+    assert!(matches!(
+        response,
+        DaemonResponse::Item { ref item }
+            if item.title == title && item.username == username
+    ));
+}
+
+fn assert_sync_directory_is_blind(root: &Path, sentinels: &[&str]) {
+    let mut files = 0usize;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_none_or(|extension| extension != "coyotesync")
+            {
+                continue;
+            }
+            files += 1;
+            let bytes = fs::read(&path).unwrap();
+            let path_text = path.display().to_string();
+            for sentinel in sentinels {
+                assert!(!path_text.contains(sentinel));
+                assert!(
+                    !bytes
+                        .windows(sentinel.len())
+                        .any(|window| window == sentinel.as_bytes()),
+                    "plaintext sentinel {sentinel:?} found in {path:?}"
+                );
+            }
+        }
+    }
+    assert!(files >= 3);
+}
+
+#[test]
+fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder_outboxes_with_blind_channel_ids()
+ {
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let bob = directory.path().join("bob");
+    let clone = directory.path().join("clone");
+    let sync = directory.path().join("sync");
+    fs::create_dir_all(&sync).unwrap();
+    let _alice_server =
+        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _bob_server =
+        DaemonServer::start(config(&bob), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let alice_client = client(&alice);
+    let bob_client = client(&bob);
+    initialize(&alice_client, &alice);
+    initialize(&bob_client, &bob);
+
+    let personal_id = match alice_client
+        .request(&DaemonRequest::AddItem {
+            title: "PERSONAL_TITLE_SENTINEL".into(),
+            username: "PERSONAL_USER_SENTINEL".into(),
+            password: SensitiveString::new("personal-password"),
+            url: None,
+            notes: None,
+            folder_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    fs::create_dir_all(&clone).unwrap();
+    fs::copy(alice.join("test.vault"), clone.join("test.vault")).unwrap();
+    fs::copy(alice.join("vault.key"), clone.join("vault.key")).unwrap();
+    let _clone_server =
+        DaemonServer::start(config(&clone), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let clone_client = client(&clone);
+    unlock_human(&clone_client, &clone);
+
+    let folder_id = match alice_client
+        .request(&DaemonRequest::CreateSharedFolder {
+            name: "FOLDER_NAME_SENTINEL".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+    let bob_public = match bob_client.request(&DaemonRequest::ExportPubkey).unwrap() {
+        DaemonResponse::PublicKey { ref public_key } => public_key.clone(),
+        _ => unreachable!(),
+    };
+    let invite_path = directory.path().join("invite.json");
+    alice_client
+        .request(&DaemonRequest::InviteFolderMemberToPath {
+            folder_id,
+            member_label: "Bob".into(),
+            recipient: bob_public,
+            out_path: invite_path.clone(),
+        })
+        .unwrap();
+    bob_client
+        .request(&DaemonRequest::AcceptFolderInviteFromPath {
+            input_path: invite_path,
+        })
+        .unwrap();
+    let shared_id = match alice_client
+        .request(&DaemonRequest::AddItem {
+            title: "SHARED_TITLE_SENTINEL".into(),
+            username: "SHARED_USER_SENTINEL".into(),
+            password: SensitiveString::new("shared-password"),
+            url: None,
+            notes: None,
+            folder_id: Some(folder_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    sync_dir(&alice_client, &alice, &sync, Some(folder_id));
+    sync_dir(&bob_client, &bob, &sync, Some(folder_id));
+
+    update_item_fields(
+        &alice_client,
+        shared_id,
+        Some("shared-title-offline-alice"),
+        None,
+    );
+    update_item_fields(
+        &bob_client,
+        shared_id,
+        None,
+        Some("shared-user-offline-bob"),
+    );
+    sync_dir(&alice_client, &alice, &sync, Some(folder_id));
+    sync_dir(&bob_client, &bob, &sync, Some(folder_id));
+    sync_dir(&alice_client, &alice, &sync, Some(folder_id));
+    sync_dir(&bob_client, &bob, &sync, Some(folder_id));
+    assert_item_fields(
+        &alice_client,
+        shared_id,
+        "shared-title-offline-alice",
+        "shared-user-offline-bob",
+    );
+    assert_item_fields(
+        &bob_client,
+        shared_id,
+        "shared-title-offline-alice",
+        "shared-user-offline-bob",
+    );
+
+    update_item_fields(
+        &alice_client,
+        personal_id,
+        Some("personal-title-offline-alice"),
+        None,
+    );
+    update_item_fields(
+        &clone_client,
+        personal_id,
+        None,
+        Some("personal-user-offline-clone"),
+    );
+    sync_dir(&alice_client, &alice, &sync, None);
+    sync_dir(&clone_client, &clone, &sync, None);
+    sync_dir(&alice_client, &alice, &sync, None);
+    sync_dir(&clone_client, &clone, &sync, None);
+    assert_item_fields(
+        &alice_client,
+        personal_id,
+        "personal-title-offline-alice",
+        "personal-user-offline-clone",
+    );
+    assert_item_fields(
+        &clone_client,
+        personal_id,
+        "personal-title-offline-alice",
+        "personal-user-offline-clone",
+    );
+
+    assert_sync_directory_is_blind(
+        &sync,
+        &[
+            "FOLDER_NAME_SENTINEL",
+            "SHARED_TITLE_SENTINEL",
+            "SHARED_USER_SENTINEL",
+            "PERSONAL_TITLE_SENTINEL",
+            "PERSONAL_USER_SENTINEL",
+        ],
+    );
 }

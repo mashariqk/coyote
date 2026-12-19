@@ -608,6 +608,95 @@ fn native_dialog_for_platform(
     Err("native file dialogs are unsupported on this platform".into())
 }
 
+#[cfg(target_os = "macos")]
+fn native_directory_dialog(prompt: String) -> Result<Option<PathBuf>, String> {
+    let script = r#"
+ObjC.import('Foundation');
+const app = Application.currentApplication();
+app.includeStandardAdditions = true;
+const rawPrompt = $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_DIALOG_PROMPT');
+const prompt = rawPrompt.isNil() ? 'Select folder' : ObjC.unwrap(rawPrompt);
+try {
+    const selected = app.chooseFolder({ withPrompt: prompt });
+    selected.toString();
+} catch (error) {
+    if (error.errorNumber === -128) { ''; } else { throw error; }
+}
+"#;
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .env("COYOTE_DIALOG_PROMPT", prompt)
+        .output()
+        .map_err(command_error)?;
+    dialog_output(output)
+}
+
+#[cfg(target_os = "windows")]
+fn native_directory_dialog(prompt: String) -> Result<Option<PathBuf>, String> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms;
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new();
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog;
+$dialog.Description = $env:COYOTE_DIALOG_PROMPT;
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dialog.SelectedPath);
+};
+$dialog.Dispose();
+"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .env("COYOTE_DIALOG_PROMPT", prompt)
+        .output()
+        .map_err(command_error)?;
+    dialog_output(output)
+}
+
+#[cfg(target_os = "linux")]
+fn native_directory_dialog(prompt: String) -> Result<Option<PathBuf>, String> {
+    match Command::new("zenity")
+        .args(["--file-selection", "--directory", "--title"])
+        .arg(&prompt)
+        .output()
+    {
+        Ok(output) => dialog_output(output),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Command::new("kdialog")
+            .arg("--getexistingdirectory")
+            .arg("--title")
+            .arg(&prompt)
+            .output()
+            .map_err(command_error)
+            .and_then(dialog_output),
+        Err(error) => Err(command_error(error)),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn native_directory_dialog(_prompt: String) -> Result<Option<PathBuf>, String> {
+    Err("native directory dialogs are unsupported on this platform".into())
+}
+
+#[tauri::command]
+async fn choose_directory(prompt: Option<String>) -> Result<Option<PathBuf>, String> {
+    run_blocking(move || native_directory_dialog(dialog_prompt(prompt, "Select folder"))).await
+}
+
+#[tauri::command]
+async fn sync_directory(
+    state: State<'_, DesktopState>,
+    sync_dir: PathBuf,
+    folder_id: Option<Uuid>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::SyncDirectory {
+                sync_dir: path(sync_dir)?,
+                folder_id,
+            },
+        )
+    })
+}
+
 fn dialog_output(output: std::process::Output) -> Result<Option<PathBuf>, String> {
     if !output.status.success() {
         if output.status.code() == Some(1) {
@@ -1028,6 +1117,17 @@ async fn inspect_vault(
 }
 
 #[tauri::command]
+async fn path_is_regular_file(target_path: PathBuf) -> Result<bool, String> {
+    run_blocking(move || {
+        let target_path = path(target_path)?;
+        Ok(target_path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink()))
+    })
+    .await
+}
+
+#[tauri::command]
 async fn ensure_daemon(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
     desktop_command!(state, { send(&state, DaemonRequest::Status) })
 }
@@ -1116,8 +1216,8 @@ async fn unlock_vault(
                 target_slot_id: None,
             },
         )?;
-        if matches!(response, DaemonResponse::Unlocked { .. }) {
-            set_active_keyfile(&state, active_keyfile);
+        if let DaemonResponse::Unlocked { used_keychain, .. } = &response {
+            set_active_keyfile(&state, if *used_keychain { None } else { active_keyfile });
             remember_vault(&state, &vault_path)?;
         }
         Ok(response)
@@ -2107,8 +2207,11 @@ pub fn run() -> Result<(), tauri::Error> {
             ensure_daemon,
             desktop_bootstrap,
             inspect_vault,
+            path_is_regular_file,
             choose_file,
             choose_save_file,
+            choose_directory,
+            sync_directory,
             backup_keyfile,
             reveal_in_folder,
             load_public_key,

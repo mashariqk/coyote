@@ -268,3 +268,10 @@ tbody tr:hover { background: #182838; }
 .recovery-highlight p { color: #b4cfc7; font-size: 12px; line-height: 1.6; }
 #keyfile-required button + button { margin-top: 8px; }
 #emergency-qr-complete { margin: 12px 0 0; }
+
+.password-field { position: relative; display: flex; align-items: center; flex: 1 1 auto; min-width: 0; }
+.password-field input { padding-right: 40px; }
+.eye-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 30px; height: 30px; padding: 5px; border: 0; border-radius: 7px; background: transparent; color: #8fa2b5; display: grid; place-items: center; }
+.eye-toggle:hover { color: #eef4fa; background: #1a2b3c; }
+.eye-icon { width: 17px; height: 17px; pointer-events: none; }
+.delete-confirm { color: #ffd1d9; border-color: #a84c64; }

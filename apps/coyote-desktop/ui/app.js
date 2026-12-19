@@ -138,6 +138,31 @@ function makeButton(label, handler, className = "secondary") {
   return button;
 }
 
+const deleteTimers = new WeakMap();
+
+function resetDeleteButton(button) {
+  if (!button) return;
+  const timer = deleteTimers.get(button);
+  if (timer) clearTimeout(timer);
+  deleteTimers.delete(button);
+  if (button.dataset.deleteLabel) button.textContent = button.dataset.deleteLabel;
+  delete button.dataset.deleteConfirming;
+  button.classList.remove("delete-confirm");
+}
+
+function requestDelete(button, action) {
+  if (button.dataset.deleteConfirming !== "true") {
+    button.dataset.deleteLabel = button.textContent;
+    button.dataset.deleteConfirming = "true";
+    button.textContent = "Confirm delete";
+    button.classList.add("delete-confirm");
+    deleteTimers.set(button, setTimeout(() => resetDeleteButton(button), 4000));
+    return;
+  }
+  resetDeleteButton(button);
+  action();
+}
+
 function makeBadge(text, current = false) {
   const badge = document.createElement("span");
   badge.className = current ? "badge current" : "badge";
@@ -146,17 +171,18 @@ function makeBadge(text, current = false) {
 }
 
 function scrubDetail() {
+  resetDeleteButton(byId("delete-item"));
   currentItem = null;
   for (const id of ["item-id", "item-title", "item-username", "item-password", "item-url", "item-notes"]) byId(id).value = "";
   byId("item-folder").value = "";
-  byId("item-password").type = "password";
-  byId("reveal-password").textContent = "Show";
+  resetAllPasswordVisibility();
   byId("item-form").hidden = true;
   byId("empty-detail").hidden = false;
 }
 
 function scrubAllSecrets() {
   document.querySelectorAll("[data-secret]").forEach((element) => { element.value = ""; });
+  resetAllPasswordVisibility();
   stopRecoveryCamera();
   scrubRecoveryQr();
   scrubDetail();
@@ -195,6 +221,10 @@ function selectAuthMode(mode) {
 async function inspectSelectedVault() {
   const response = await invoke("inspect_vault", { vaultPath: pathValue("unlock-vault-path") });
   inspection = response.inspection;
+  if (pathValue("unlock-keyfile") && (inspection.keychain_key_enrolled || !(await invoke("path_is_regular_file", { targetPath: pathValue("unlock-keyfile") })))) {
+    setPathInput("unlock-keyfile", "");
+    setPathInput("current-keyfile", "");
+  }
   if (inspection.detected_keyfile_path && !inspection.keychain_key_enrolled && !pathValue("unlock-keyfile")) setPathInput("unlock-keyfile", inspection.detected_keyfile_path);
   byId("unlock-yubikey").checked = Boolean(inspection.password_only_yubikey);
   renderAuth();
@@ -223,6 +253,7 @@ function renderAuth() {
   byId("keychain-ready").hidden = !keychainReady;
   byId("keychain-ready-name").textContent = `Device Key ready in ${keychainName()}`;
   byId("keyfile-ready").hidden = !selected;
+  byId("clear-unlock-keyfile").textContent = inspection.keychain_key_enrolled ? "Use OS Keychain" : "Clear";
   byId("keyfile-required").hidden = !inspection.password_requires_keyfile || Boolean(selected) || keychainReady;
   if (selected) {
     byId("keyfile-ready-name").textContent = `Keyfile ready: ${filename(selected)}`;
@@ -403,6 +434,7 @@ function formatBytes(value) {
 }
 
 async function refreshFiles() {
+  document.querySelectorAll("[data-delete-confirming]").forEach(resetDeleteButton);
   const response = await invoke("list_files", { folderId: null, attachedTo: null });
   allFiles = response.files;
   const list = byId("file-list");
@@ -434,8 +466,10 @@ async function refreshFiles() {
         input.focus();
         input.select();
       }),
-      makeButton("Delete", async () => {
-        try { await invoke("delete_file", { fileId: file.id }); await refreshFiles(); } catch (error) { notify(friendlyError(error), true); }
+      makeButton("Delete", (event) => {
+        requestDelete(event.currentTarget, async () => {
+          try { await invoke("delete_file", { fileId: file.id }); await refreshFiles(); } catch (error) { notify(friendlyError(error), true); }
+        });
       }, "danger")
     );
     actions.append(buttons);
@@ -469,7 +503,7 @@ async function refreshFolders() {
 }
 
 function slotDisplayName(slot) {
-  if (slot.label === "primary" || slot.label === "Primary") return "Primary Key";
+  if (slot.label === "primary" || slot.label === "Primary") return "Primary Master Password";
   if (slot.label.startsWith("biometric:")) return `${biometricName()} — ${slot.label.slice("biometric:".length)}`;
   return slot.label;
 }
@@ -490,6 +524,7 @@ function slotBadges(slot) {
 async function refreshSlots() {
   const response = await invoke("list_slots");
   currentSlots = response.slots;
+  const humanSlots = currentSlots.filter((slot) => !slot.label.startsWith("biometric:"));
   const legacy = currentSlots.find((slot) => slot.active && !slot.label.startsWith("biometric:") && slot.requires_keyfile && !slot.keychain_backed);
   byId("keychain-migration-banner").hidden = !bootstrap.keychain_available || !legacy;
   byId("keychain-migration-copy").textContent = `Move your device key into ${keychainName()} and securely zero-wipe the raw .key file from disk.`;
@@ -506,13 +541,25 @@ async function refreshSlots() {
     const created = document.createElement("p");
     created.textContent = `Added ${new Date(slot.created_at_unix * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`;
     content.append(title, badges, created);
+    const keychainHumanSlots = humanSlots.filter((entry) => entry.keychain_backed);
+    const isBiometric = slot.label.startsWith("biometric:");
+    const isLastHuman = !isBiometric && humanSlots.length <= 1;
+    const isActiveHuman = !isBiometric && slot.active;
+    const isOnlyLocalKeychainHuman = !isBiometric && slot.keychain_backed && keychainHumanSlots.length <= 1 && !humanSlots.some((entry) => entry.slot_id !== slot.slot_id && !entry.requires_keyfile);
+    if (isLastHuman) badges.append(makeBadge("Protected"));
     const remove = makeButton("Remove", () => {
       removeTarget = slot;
       byId("remove-slot-label").textContent = `${slotDisplayName(slot)} will be removed from this vault.`;
       openModal("remove-slot-modal", "remove-slot-form");
     }, "danger");
-    remove.disabled = currentSlots.length <= 1;
-    remove.title = currentSlots.length <= 1 ? "You must keep at least one unlock method" : "";
+    remove.disabled = currentSlots.length <= 1 || isLastHuman || isActiveHuman || isOnlyLocalKeychainHuman;
+    remove.title = isLastHuman
+      ? "Required — Touch ID / Windows Hello cannot replace your last Master Password method"
+      : isActiveHuman
+        ? "Unlock with another Master Password / Backup method first before removing this active method"
+        : isOnlyLocalKeychainHuman
+          ? "This slot holds your OS Keychain device key for Master-Password-only unlock on this computer"
+          : currentSlots.length <= 1 ? "You must keep at least one unlock method" : "";
     card.append(content, remove);
     list.append(card);
   }
@@ -590,6 +637,7 @@ function closeModal(transitioningToAnotherModal = false) {
   const closing = activeModal;
   const modal = byId(closing);
   modal.querySelectorAll("[data-secret]").forEach((input) => { input.value = ""; });
+  resetAllPasswordVisibility();
   modal.hidden = true;
   byId("current-auth-fields").hidden = true;
   byId("auth-fields-parking").append(byId("current-auth-fields"));
@@ -663,6 +711,7 @@ async function runForm(form, busyLabel, action) {
   }
   try { await action(); } catch (error) { notify(friendlyError(error), true); }
   finally {
+    resetAllPasswordVisibility();
     if (submit) {
       submit.disabled = false;
       submit.textContent = previous;
@@ -706,6 +755,7 @@ byId("unlock-form").addEventListener("submit", async (event) => {
   } catch (error) {
     formError("unlock-error", friendlyError(error));
   } finally {
+    resetAllPasswordVisibility();
     byId("unlock-password").value = "";
     byId("unlock-fido-pin").value = "";
     submit.disabled = false;
@@ -726,6 +776,7 @@ byId("biometric-unlock").addEventListener("click", async () => {
     byId("unlock-password").focus();
     formError("unlock-error", "Biometric unlock was not completed. You can use your Master Password instead.");
   } finally {
+    resetAllPasswordVisibility();
     byId("unlock-bio-fido-pin").value = "";
     button.disabled = false;
   }
@@ -743,7 +794,6 @@ byId("init-password").addEventListener("input", updatePasswordHint);
 byId("init-confirm").addEventListener("input", updatePasswordHint);
 byId("init-manual-keyfile").addEventListener("change", () => {
   byId("init-keyfile-row").hidden = !byId("init-manual-keyfile").checked;
-  byId("init-keyfile").required = byId("init-manual-keyfile").checked;
 });
 
 byId("init-form").addEventListener("submit", async (event) => {
@@ -788,6 +838,7 @@ byId("init-form").addEventListener("submit", async (event) => {
     if (String(error).includes("vault path already exists")) byId("init-advanced").open = true;
     formError("init-error", friendlyError(error));
   } finally {
+    resetAllPasswordVisibility();
     byId("init-password").value = "";
     byId("init-confirm").value = "";
     updatePasswordHint();
@@ -806,11 +857,33 @@ byId("lock-button").addEventListener("click", async () => {
 });
 
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
-document.querySelectorAll("[data-toggle-password]").forEach((button) => button.addEventListener("click", () => {
+function setPasswordVisibility(input, visible) {
+  input.type = visible ? "text" : "password";
+  const button = document.querySelector(`[data-toggle-password="${input.id}"]`);
+  if (!button) return;
+  button.setAttribute("aria-pressed", String(visible));
+  button.setAttribute("aria-label", visible ? "Hide password" : "Show password");
+  button.title = visible ? "Hide password" : "Show password";
+  const open = button.querySelector(".eye-open");
+  const off = button.querySelector(".eye-off");
+  if (open) open.hidden = visible;
+  if (off) off.hidden = !visible;
+}
+
+function resetAllPasswordVisibility() {
+  document.querySelectorAll("[data-secret]").forEach((input) => setPasswordVisibility(input, false));
+}
+
+document.querySelectorAll(".eye-toggle").forEach((button) => {
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+});
+document.querySelectorAll("[data-toggle-password]").forEach((button) => button.addEventListener("click", async () => {
   const input = byId(button.dataset.togglePassword);
-  const show = input.type === "password";
-  input.type = show ? "text" : "password";
-  button.textContent = show ? "Hide" : "Show";
+  const visible = input.type === "password";
+  if (input.id === "item-password" && visible && currentItem && currentItem.password === null && !input.value) {
+    try { await revealSelected(); } catch (error) { notify(friendlyError(error), true); return; }
+  }
+  setPasswordVisibility(input, visible);
 }));
 
 document.querySelectorAll("[data-picker]").forEach((button) => {
@@ -887,14 +960,6 @@ function newItem() {
 byId("new-item").addEventListener("click", newItem);
 byId("first-item").addEventListener("click", newItem);
 byId("item-search").addEventListener("input", renderItems);
-byId("reveal-password").addEventListener("click", async () => {
-  try {
-    if (currentItem && currentItem.password === null) await revealSelected();
-    const field = byId("item-password");
-    field.type = field.type === "password" ? "text" : "password";
-    byId("reveal-password").textContent = field.type === "password" ? "Show" : "Hide";
-  } catch (error) { notify(friendlyError(error), true); }
-});
 byId("copy-item-id").addEventListener("click", async () => {
   const id = byId("item-id").value;
   if (id) await copyPublicText(id, "Credential UUID copied.");
@@ -957,8 +1022,7 @@ byId("generate-password").addEventListener("click", () => {
     [characters[index], characters[other]] = [characters[other], characters[index]];
   }
   byId("item-password").value = characters.join("");
-  byId("item-password").type = "text";
-  byId("reveal-password").textContent = "Hide";
+  setPasswordVisibility(byId("item-password"), true);
   notify("Generated a 24-character password. Save the credential to protect it.");
 });
 
@@ -980,12 +1044,15 @@ byId("item-form").addEventListener("submit", async (event) => {
     }
     await refreshItems();
     await selectItem(savedId);
+    resetAllPasswordVisibility();
     notify("Password saved with fresh encryption.");
   } catch (error) { notify(friendlyError(error), true); }
 });
-byId("delete-item").addEventListener("click", async () => {
-  if (!currentItem) return;
-  try { await invoke("delete_item", { id: currentItem.id }); scrubDetail(); await refreshItems(); } catch (error) { notify(friendlyError(error), true); }
+byId("delete-item").addEventListener("click", () => {
+  requestDelete(byId("delete-item"), async () => {
+    if (!currentItem) return;
+    try { await invoke("delete_item", { id: currentItem.id }); scrubDetail(); await refreshItems(); } catch (error) { notify(friendlyError(error), true); }
+  });
 });
 
 byId("file-parent").addEventListener("change", () => {
@@ -1182,7 +1249,8 @@ byId("remove-slot-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!removeTarget) return;
   await runForm(event.target, "Removing…", async () => {
-    await invoke("revoke_slot", { slotId: removeTarget.slot_id, allowActive: removeTarget.active, biometric: removeTarget.label.startsWith("biometric:"), ...currentAuthArgs() });
+    const isBiometric = removeTarget.label.startsWith("biometric:");
+    await invoke("revoke_slot", { slotId: removeTarget.slot_id, allowActive: isBiometric && removeTarget.active, biometric: isBiometric, ...currentAuthArgs() });
     closeModal();
     await refreshSlots();
     await refreshStatus();
@@ -1211,6 +1279,21 @@ byId("sync-merge-action").addEventListener("click", async () => {
     notify(`Merged ${report.inserted} new, ${report.merged} updated items. ${report.unchanged} unchanged.`);
   } catch (error) { notify(friendlyError(error), true); }
 });
+async function syncWithDirectory(folderId) {
+  const syncDir = await invoke("choose_directory", { prompt: "Choose a shared sync folder on iCloud, Drive, Syncthing, or a NAS" });
+  if (!syncDir) return;
+  try {
+    const response = await invoke("sync_directory", { syncDir, folderId });
+    await refreshAll();
+    notify(`Directory sync complete: ${response.report.inserted} new, ${response.report.merged} merged, ${response.report.unchanged} unchanged.`);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+byId("directory-sync-action").addEventListener("click", () => syncWithDirectory(null));
+byId("folder-sync-dir-action").addEventListener("click", () => {
+  if (!byId("folder-sync-id").value) { notify("Create a shared folder first.", true); return; }
+  syncWithDirectory(byId("folder-sync-id").value);
+});
+
 byId("copy-fingerprint").addEventListener("click", async () => {
   if (currentStatus?.public_key_fingerprint) await copyPublicText(currentStatus.public_key_fingerprint, "Public-key fingerprint copied.");
 });
@@ -1438,6 +1521,11 @@ byId("pair-recovery-unlock").addEventListener("click", openRecoveryUnlock);
 byId("unlock-use-file").addEventListener("click", () => {
   document.querySelector('[data-target="unlock-keyfile"][data-picker="open"]')?.click();
 });
+byId("clear-unlock-keyfile").addEventListener("click", () => {
+  setPathInput("unlock-keyfile", "");
+  setPathInput("current-keyfile", "");
+  renderAuth();
+});
 
 function renderRecoveryInspection() {
   byId("recovery-code-valid").hidden = !recoveryInspection;
@@ -1614,12 +1702,17 @@ byId("recovery-qr-unlock-form").addEventListener("submit", async (event) => {
       vaultPath: pathValue("unlock-vault-path")
     });
     if (response.restored_keyfile_path) rememberKeyfile(response.restored_keyfile_path);
+    if (response.stored_in_keychain && !response.restored_keyfile_path) {
+      setPathInput("unlock-keyfile", "");
+      setPathInput("current-keyfile", "");
+    }
     closeModal();
     await refreshStatus();
     notify(response.stored_in_keychain ? `Vault unlocked and device key sealed in ${keychainName()}.` : "Vault unlocked with your Recovery QR.");
   } catch (error) {
     formError("recovery-unlock-error", friendlyError(error));
   } finally {
+    resetAllPasswordVisibility();
     byId("recovery-master-password").value = "";
     byId("recovery-qr-passphrase").value = "";
     byId("recovery-fido-pin").value = "";
@@ -1635,7 +1728,7 @@ async function start() {
     setPathInput("unlock-vault-path", selected);
     setPathInput("init-vault-path", bootstrap.suggested_init_vault_path || bootstrap.default_vault_path);
     byId("init-vault-friendly").textContent = formatFriendlyPath(pathValue("init-vault-path"));
-    setPathInput("init-keyfile", bootstrap.default_keyfile_path);
+    setPathInput("init-keyfile", "");
     await refreshStatus();
     await inspectSelectedVault();
     if (!inspection.vault_exists && sessionState === "cold_locked") selectAuthMode("init");

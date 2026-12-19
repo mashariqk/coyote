@@ -18,6 +18,10 @@ use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
+use crate::sync_transport::{
+    DirectorySyncTransport, RelayHelperTransport, SyncChannelKind, SyncTransport,
+    TransportBundleEnvelope, locate_verified_relay_helper, sender_outbox_id,
+};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
     VaultError,
@@ -84,6 +88,7 @@ pub struct ServerConfig {
     pub max_lifetime: Duration,
     pub allow_soft_biometric: bool,
     pub kdf_params: KdfParams,
+    pub relay_helper_path: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -95,6 +100,7 @@ impl ServerConfig {
             max_lifetime: Duration::from_secs(crate::DEFAULT_MAX_LIFETIME_SECS),
             allow_soft_biometric: true,
             kdf_params: KdfParams::new_default()?,
+            relay_helper_path: None,
         })
     }
 
@@ -118,6 +124,7 @@ struct ServerInner {
     biometric: Arc<dyn BiometricProvider>,
     hardware_factory: Arc<dyn HardwareProviderFactory>,
     keychain: Arc<dyn KeychainProvider>,
+    relay_helper_path: Option<PathBuf>,
     kdf_params: KdfParams,
 }
 
@@ -195,6 +202,7 @@ impl DaemonServer {
             biometric,
             hardware_factory,
             keychain,
+            relay_helper_path: config.relay_helper_path,
             kdf_params: config.kdf_params,
         });
         let accept_inner = Arc::clone(&inner);
@@ -819,9 +827,14 @@ fn process_request(
 ) -> Result<DaemonResponse, VaultError> {
     let now = Instant::now();
     match request {
-        DaemonRequest::Status => Ok(DaemonResponse::Status {
-            status: lock_session(inner)?.status(now)?,
-        }),
+        DaemonRequest::Status => {
+            let mut status = lock_session(inner)?.status(now)?;
+            status.relay_helper_available = crate::sync_transport::locate_verified_relay_helper(
+                inner.relay_helper_path.as_deref(),
+            )
+            .is_some();
+            Ok(DaemonResponse::Status { status })
+        }
         DaemonRequest::InspectVault { ref vault_path } => inspect_vault(inner, vault_path),
         DaemonRequest::InspectRecoveryQr { ref qr_code } => {
             let header = inspect_recovery_qr(qr_code.as_str())?;
@@ -889,7 +902,7 @@ fn process_request(
                 .fido2_pin
                 .as_ref()
                 .map(|pin| SensitiveString::new(pin.as_str()));
-            let (slot_id, item_count) = lock_session(inner)?.unlock_with_factors(
+            let (slot_id, item_count, used_keychain) = lock_session(inner)?.unlock_with_factors(
                 vault_path.clone(),
                 password,
                 credentials.keyfile_paths.clone(),
@@ -904,6 +917,7 @@ fn process_request(
                 slot_id,
                 item_count,
                 state: SessionState::Unlocked,
+                used_keychain,
             })
         }
         DaemonRequest::UnlockWithBiometric {
@@ -955,6 +969,7 @@ fn process_request(
                 slot_id,
                 item_count,
                 state: SessionState::Unlocked,
+                used_keychain: false,
             })
         }
         DaemonRequest::Lock { hard } => Ok(DaemonResponse::Locked {
@@ -1388,6 +1403,37 @@ fn process_request(
                 report: sync_report(report),
             })
         }
+        DaemonRequest::SyncDirectory {
+            ref sync_dir,
+            folder_id,
+        } => {
+            let sync_dir = validate_sync_directory(inner, sync_dir, now)?;
+            let transport = DirectorySyncTransport::new(sync_dir, &inner.state_dir)?;
+            let report = sync_with_transport(inner, &transport, folder_id, now)?;
+            Ok(DaemonResponse::SyncReport { report })
+        }
+        DaemonRequest::RelaySync { folder_id } => {
+            let helper = inner
+                .relay_helper_path
+                .clone()
+                .or_else(|| locate_verified_relay_helper(None))
+                .ok_or(VaultError::Crypto("relay helper is unavailable"))?;
+            let token = crate::sync_transport::load_relay_token(inner.keychain.as_ref())?;
+            let transport = RelayHelperTransport::new(helper, token)?;
+            transport.capabilities()?;
+            let report = sync_with_transport(inner, &transport, folder_id, now)?;
+            Ok(DaemonResponse::SyncReport { report })
+        }
+        DaemonRequest::SetRelayToken { ref token } => {
+            let _ = lock_session(inner)?.protected_paths(now)?;
+            crate::sync_transport::store_relay_token(inner.keychain.as_ref(), token.as_str())?;
+            Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::ClearRelayToken => {
+            let _ = lock_session(inner)?.protected_paths(now)?;
+            crate::sync_transport::clear_relay_token(inner.keychain.as_ref())?;
+            Ok(DaemonResponse::Ack)
+        }
         DaemonRequest::CompactTombstones { max_age_ms } => {
             let count = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.compact_tombstones(max_age_ms))?;
@@ -1430,6 +1476,7 @@ fn inspect_vault(
         keychain_available: inner.keychain.is_available(),
         keychain_backend: inner.keychain.backend_name().to_owned(),
         keychain_key_enrolled: false,
+        has_human_password_slot: false,
         biometric_enrolled: false,
         biometric_requires_yubikey: false,
         biometric_requires_fido2: false,
@@ -1453,13 +1500,11 @@ fn inspect_vault(
             && biometric_slots
                 .iter()
                 .all(|slot| slot.requires_yubikey && slot.is_fido2);
-        let mut non_bio_slots = slots
+        let non_bio_slots = slots
             .iter()
             .filter(|slot| !enrolled.contains(&slot.slot_id))
             .collect::<Vec<_>>();
-        if non_bio_slots.is_empty() {
-            non_bio_slots = slots.iter().collect();
-        }
+        inspection.has_human_password_slot = !non_bio_slots.is_empty();
         inspection.keychain_key_enrolled = inner.keychain.is_available()
             && non_bio_slots
                 .iter()
@@ -2129,6 +2174,45 @@ fn revoke_slot(
     biometric_slot: bool,
 ) -> Result<(), VaultError> {
     let biometric_slot = biometric_slot || biometric_file(&inner.state_dir, &slot_id).is_file();
+    if !biometric_slot {
+        lock_session(inner)?.with_vault(now, |vault| {
+            let active = vault.unlocked_via_slot_id();
+            let slots = vault.list_slots()?;
+            let target = slots
+                .iter()
+                .find(|slot| slot.slot_id == slot_id)
+                .ok_or(VaultError::SlotNotFound(slot_id))?;
+            if target.label.starts_with("biometric:") {
+                return Ok(());
+            }
+            let remaining_human = slots
+                .iter()
+                .filter(|slot| {
+                    slot.slot_id != slot_id
+                        && !slot.label.starts_with("biometric:")
+                        && !biometric_file(&inner.state_dir, &slot.slot_id).is_file()
+                })
+                .collect::<Vec<_>>();
+            if remaining_human.is_empty() {
+                return Err(VaultError::LastUnlockSlot);
+            }
+            if active == slot_id && !allow_active {
+                return Err(VaultError::Crypto(
+                    "unlock with your backup method first before removing your active Master Password method",
+                ));
+            }
+            if inner.keychain.has_slot_key(&slot_id)
+                && !remaining_human.iter().any(|slot| {
+                    !slot.requires_keyfile || inner.keychain.has_slot_key(&slot.slot_id)
+                })
+            {
+                return Err(VaultError::Crypto(
+                    "this slot holds the only OS Keychain device key usable for local Master Password unlock",
+                ));
+            }
+            Ok(())
+        })?;
+    }
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let prepared = verified.prepared;
     let human_slot_id = verified.slot.slot_id;
@@ -2308,6 +2392,95 @@ fn file_view(file: coyote_vault_core::files::FileSummary) -> FileSummaryView {
         folder_id: file.folder_id,
         parent_id: file.parent_id,
     }
+}
+
+fn validate_sync_directory(
+    inner: &Arc<ServerInner>,
+    path: &Path,
+    now: Instant,
+) -> Result<PathBuf, VaultError> {
+    let (vault_path, _) = lock_session(inner)?.protected_paths(now)?;
+    let sync_root = resolve_path_preserving_leaf(path)?;
+    let metadata = fs::symlink_metadata(&sync_root)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(VaultError::Crypto("sync root must be a real directory"));
+    }
+    let sync_root = fs::canonicalize(sync_root)?;
+    let protected = [
+        resolve_path_preserving_leaf(&inner.runtime_dir)?,
+        resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?,
+        resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?,
+    ];
+    if sync_root == resolve_path_preserving_leaf(&vault_path)?
+        || protected.iter().any(|path| sync_root.starts_with(path))
+    {
+        return Err(VaultError::Crypto(
+            "sync directory overlaps protected vault or daemon state",
+        ));
+    }
+    Ok(sync_root)
+}
+
+fn sync_with_transport(
+    inner: &Arc<ServerInner>,
+    transport: &dyn SyncTransport,
+    folder_id: Option<Uuid>,
+    now: Instant,
+) -> Result<SyncReportView, VaultError> {
+    let (channel_id_hex, kind) = lock_session(inner)?.with_vault(now, |vault| {
+        Ok(match folder_id {
+            Some(folder_id) => (
+                vault.shared_folder_sync_channel_id(&folder_id)?.to_hex(),
+                SyncChannelKind::SharedFolder,
+            ),
+            None => (
+                vault.personal_sync_channel_id()?.to_hex(),
+                SyncChannelKind::Personal,
+            ),
+        })
+    })?;
+    let envelopes = transport.pull_bundles(&channel_id_hex)?;
+    let mut total = SyncReportView::default();
+    for envelope in envelopes {
+        if envelope.channel_kind != kind {
+            return Err(VaultError::Serialization);
+        }
+        let report = lock_session(inner)?.with_vault_mut(now, |vault| match folder_id {
+            Some(_) => {
+                let bundle: coyote_vault_core::sharing::SharedFolderSyncBundle =
+                    serde_json::from_str(&envelope.payload_json)
+                        .map_err(|_| VaultError::Serialization)?;
+                vault.merge_shared_folder_bundle(&bundle)
+            }
+            None => {
+                let bundle: EncryptedSyncBundle = serde_json::from_str(&envelope.payload_json)
+                    .map_err(|_| VaultError::Serialization)?;
+                vault.merge_sync_bundle(&bundle)
+            }
+        })?;
+        total.inserted = total.inserted.saturating_add(report.inserted);
+        total.merged = total.merged.saturating_add(report.merged);
+        total.unchanged = total.unchanged.saturating_add(report.unchanged);
+    }
+    let payload_json = lock_session(inner)?.with_vault(now, |vault| {
+        match folder_id {
+            Some(folder_id) => {
+                serde_json::to_string(&vault.export_shared_folder_bundle(&folder_id)?)
+            }
+            None => serde_json::to_string(&vault.export_sync_bundle()?),
+        }
+        .map_err(|_| VaultError::Serialization)
+    })?;
+    let envelope = TransportBundleEnvelope {
+        version: FORMAT_VERSION,
+        channel_id_hex,
+        channel_kind: kind,
+        sender_outbox_id: sender_outbox_id(&inner.state_dir)?,
+        bundle_id: Uuid::new_v4(),
+        payload_json,
+    };
+    transport.push_bundle(&envelope)?;
+    Ok(total)
 }
 
 fn sync_report(report: SyncMergeReport) -> SyncReportView {

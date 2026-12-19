@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod keychain;
 pub mod protocol;
 pub mod session;
+pub mod sync_transport;
 
 pub use base64;
 pub use ipc::{DaemonClient, DaemonClientError, DaemonServer, ServerConfig};

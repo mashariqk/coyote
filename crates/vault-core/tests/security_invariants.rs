@@ -2252,6 +2252,12 @@ fn test_pqc_shared_folder_invite_backup_slot_unlock_sync_and_epoch_revocation() 
     .unwrap();
 
     let folder_id = alice.create_shared_folder("Engineering").unwrap();
+    let channel_id = alice.shared_folder_sync_channel_id(&folder_id).unwrap();
+    let other_folder = alice.create_shared_folder("Other").unwrap();
+    assert_ne!(
+        channel_id,
+        alice.shared_folder_sync_channel_id(&other_folder).unwrap()
+    );
     let bob_invite = alice
         .invite_folder_member(
             &folder_id,
@@ -2260,6 +2266,19 @@ fn test_pqc_shared_folder_invite_backup_slot_unlock_sync_and_epoch_revocation() 
         )
         .unwrap();
     assert_eq!(bob.accept_folder_invite(&bob_invite).unwrap(), folder_id);
+    assert_eq!(
+        bob.shared_folder_sync_channel_id(&folder_id).unwrap(),
+        channel_id
+    );
+    let personal_hex = bob.personal_sync_channel_id().unwrap().to_hex();
+    assert_eq!(personal_hex.len(), 64);
+    assert_eq!(
+        coyote_vault_core::sync::SyncChannelId::from_hex(&personal_hex)
+            .unwrap()
+            .to_hex(),
+        personal_hex
+    );
+    assert!(coyote_vault_core::sync::SyncChannelId::from_hex("not-a-channel").is_err());
     let mut item = record("shared-login", "shared-user", "shared-password");
     item.folder_id = Some(folder_id);
     let item_id = alice.add_item(&item).unwrap();
@@ -2281,9 +2300,17 @@ fn test_pqc_shared_folder_invite_backup_slot_unlock_sync_and_epoch_revocation() 
         .revoke_folder_member(&folder_id, &carol.public_key().short_fingerprint())
         .unwrap();
     assert_eq!(epoch_two.key_epoch, 2);
+    assert_eq!(
+        alice.shared_folder_sync_channel_id(&folder_id).unwrap(),
+        channel_id
+    );
     assert_ne!(epoch_one.encrypted_items, epoch_two.encrypted_items);
     assert_authentication_failed(carol.merge_shared_folder_bundle(&epoch_two));
     bob.merge_shared_folder_bundle(&epoch_two).unwrap();
+    assert_eq!(
+        bob.shared_folder_sync_channel_id(&folder_id).unwrap(),
+        channel_id
+    );
     assert_eq!(bob.get_item(&item_id).unwrap().title, "shared-login");
     assert_authentication_failed(bob.merge_shared_folder_bundle(&epoch_one));
     assert_eq!(

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const DAEMON_PROTOCOL_REVISION: u32 = 3;
+pub const DAEMON_PROTOCOL_REVISION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +33,8 @@ pub struct DaemonStatus {
     pub keychain_backend: String,
     #[serde(default)]
     pub keychain_available: bool,
+    #[serde(default)]
+    pub relay_helper_available: bool,
     pub unlocked_slot_id: Option<Uuid>,
     pub vault_path: Option<PathBuf>,
     pub item_count: Option<usize>,
@@ -50,6 +52,8 @@ pub struct VaultInspectionView {
     pub keychain_available: bool,
     pub keychain_backend: String,
     pub keychain_key_enrolled: bool,
+    #[serde(default)]
+    pub has_human_password_slot: bool,
     pub biometric_enrolled: bool,
     pub biometric_requires_yubikey: bool,
     pub biometric_requires_fido2: bool,
@@ -438,6 +442,17 @@ pub enum DaemonRequest {
     SyncMergeFromPath {
         input_path: PathBuf,
     },
+    SyncDirectory {
+        sync_dir: PathBuf,
+        folder_id: Option<Uuid>,
+    },
+    RelaySync {
+        folder_id: Option<Uuid>,
+    },
+    SetRelayToken {
+        token: SensitiveString,
+    },
+    ClearRelayToken,
     CompactTombstones {
         max_age_ms: u64,
     },
@@ -469,6 +484,8 @@ pub enum DaemonResponse {
         slot_id: Uuid,
         item_count: usize,
         state: SessionState,
+        #[serde(default)]
+        used_keychain: bool,
     },
     Locked {
         state: SessionState,
@@ -710,6 +727,7 @@ impl Drop for DaemonRequest {
                 current.zeroize();
                 new_fido2_pin.zeroize();
             }
+            Self::SetRelayToken { token } => token.zeroize(),
             Self::CreateSharedFolder { name } => name.zeroize(),
             Self::InviteFolderMemberToPath {
                 member_label,
@@ -741,6 +759,9 @@ impl Drop for DaemonRequest {
             | Self::SyncInFolderFromPath { .. }
             | Self::SyncExportToPath { .. }
             | Self::SyncMergeFromPath { .. }
+            | Self::SyncDirectory { .. }
+            | Self::RelaySync { .. }
+            | Self::ClearRelayToken
             | Self::CompactTombstones { .. } => {}
         }
     }
