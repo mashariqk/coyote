@@ -20,7 +20,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::sync_transport::{
     DirectorySyncTransport, RelayHelperTransport, SyncChannelKind, SyncTransport,
-    TransportBundleEnvelope, locate_verified_relay_helper, sender_outbox_id,
+    TransportBundleEnvelope, is_invalid_peer_bundle_error, locate_verified_relay_helper,
+    sender_outbox_id,
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
@@ -1413,6 +1414,7 @@ fn process_request(
             Ok(DaemonResponse::SyncReport { report })
         }
         DaemonRequest::RelaySync { folder_id } => {
+            lock_session(inner)?.with_vault(now, |_| Ok(()))?;
             let helper = inner
                 .relay_helper_path
                 .clone()
@@ -1425,12 +1427,12 @@ fn process_request(
             Ok(DaemonResponse::SyncReport { report })
         }
         DaemonRequest::SetRelayToken { ref token } => {
-            let _ = lock_session(inner)?.protected_paths(now)?;
+            lock_session(inner)?.with_vault(now, |_| Ok(()))?;
             crate::sync_transport::store_relay_token(inner.keychain.as_ref(), token.as_str())?;
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::ClearRelayToken => {
-            let _ = lock_session(inner)?.protected_paths(now)?;
+            lock_session(inner)?.with_vault(now, |_| Ok(()))?;
             crate::sync_transport::clear_relay_token(inner.keychain.as_ref())?;
             Ok(DaemonResponse::Ack)
         }
@@ -1769,13 +1771,26 @@ fn migrate_keyfile_to_keychain(
             "keychain read-back did not match the active keyfile".into(),
         ));
     }
-    let shredded_paths = if shred_source_files {
+    let (active_slot_id, shared_disk_keyfile) = lock_session(inner)?.with_vault(now, |vault| {
+        let slots = vault.list_slots()?;
+        let shared = slots.iter().any(|other| {
+            other.slot_id != slot_id
+                && !other.label.starts_with("biometric:")
+                && !biometric_file(&inner.state_dir, &other.slot_id).is_file()
+                && other.requires_keyfile
+                && !inner.keychain.has_slot_key(&other.slot_id)
+        });
+        Ok((vault.unlocked_via_slot_id(), shared))
+    })?;
+    let shredded_paths = if shred_source_files && !shared_disk_keyfile {
         zero_wipe_and_remove_file(path)?;
-        lock_session(inner)?.clear_active_keyfile_paths();
         paths
     } else {
         Vec::new()
     };
+    if active_slot_id == slot_id {
+        lock_session(inner)?.clear_active_keyfile_paths();
+    }
     Ok(DaemonResponse::KeyfileMigrated {
         slot_id,
         shredded_paths,
@@ -2406,8 +2421,11 @@ fn validate_sync_directory(
         return Err(VaultError::Crypto("sync root must be a real directory"));
     }
     let sync_root = fs::canonicalize(sync_root)?;
+    let resolved_state_dir = resolve_path_preserving_leaf(&inner.state_dir)?;
+    let resolved_runtime_dir = resolve_path_preserving_leaf(&inner.runtime_dir)?;
     let protected = [
-        resolve_path_preserving_leaf(&inner.runtime_dir)?,
+        resolved_state_dir,
+        resolved_runtime_dir,
         resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?,
         resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?,
     ];
@@ -2439,28 +2457,62 @@ fn sync_with_transport(
             ),
         })
     })?;
+    let local_outbox_id = sender_outbox_id(&inner.state_dir)?;
     let envelopes = transport.pull_bundles(&channel_id_hex)?;
     let mut total = SyncReportView::default();
-    for envelope in envelopes {
-        if envelope.channel_kind != kind {
-            return Err(VaultError::Serialization);
+    if folder_id.is_some() {
+        let mut bundles = Vec::new();
+        for envelope in envelopes {
+            if envelope.sender_outbox_id == local_outbox_id {
+                continue;
+            }
+            if envelope.channel_kind != SyncChannelKind::SharedFolder {
+                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                continue;
+            }
+            match serde_json::from_str::<SharedFolderSyncBundle>(&envelope.payload_json) {
+                Ok(bundle) => bundles.push(bundle),
+                Err(_) => total.skipped_invalid = total.skipped_invalid.saturating_add(1),
+            }
         }
-        let report = lock_session(inner)?.with_vault_mut(now, |vault| match folder_id {
-            Some(_) => {
-                let bundle: coyote_vault_core::sharing::SharedFolderSyncBundle =
-                    serde_json::from_str(&envelope.payload_json)
-                        .map_err(|_| VaultError::Serialization)?;
-                vault.merge_shared_folder_bundle(&bundle)
+        bundles.sort_by_key(|bundle| (bundle.recipient_grants.is_empty(), bundle.key_epoch));
+        for bundle in bundles {
+            let result = lock_session(inner)?
+                .with_vault_mut(now, |vault| vault.merge_shared_folder_bundle(&bundle));
+            match result {
+                Ok(report) => accumulate_sync_report(&mut total, report),
+                Err(error) if is_invalid_peer_bundle_error(&error) => {
+                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                }
+                Err(error) => return Err(error),
             }
-            None => {
-                let bundle: EncryptedSyncBundle = serde_json::from_str(&envelope.payload_json)
-                    .map_err(|_| VaultError::Serialization)?;
-                vault.merge_sync_bundle(&bundle)
+        }
+    } else {
+        for envelope in envelopes {
+            if envelope.sender_outbox_id == local_outbox_id {
+                continue;
             }
-        })?;
-        total.inserted = total.inserted.saturating_add(report.inserted);
-        total.merged = total.merged.saturating_add(report.merged);
-        total.unchanged = total.unchanged.saturating_add(report.unchanged);
+            if envelope.channel_kind != SyncChannelKind::Personal {
+                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                continue;
+            }
+            let bundle = match serde_json::from_str::<EncryptedSyncBundle>(&envelope.payload_json) {
+                Ok(bundle) => bundle,
+                Err(_) => {
+                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                    continue;
+                }
+            };
+            let result =
+                lock_session(inner)?.with_vault_mut(now, |vault| vault.merge_sync_bundle(&bundle));
+            match result {
+                Ok(report) => accumulate_sync_report(&mut total, report),
+                Err(error) if is_invalid_peer_bundle_error(&error) => {
+                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
     let payload_json = lock_session(inner)?.with_vault(now, |vault| {
         match folder_id {
@@ -2475,7 +2527,7 @@ fn sync_with_transport(
         version: FORMAT_VERSION,
         channel_id_hex,
         channel_kind: kind,
-        sender_outbox_id: sender_outbox_id(&inner.state_dir)?,
+        sender_outbox_id: local_outbox_id,
         bundle_id: Uuid::new_v4(),
         payload_json,
     };
@@ -2483,11 +2535,18 @@ fn sync_with_transport(
     Ok(total)
 }
 
+fn accumulate_sync_report(total: &mut SyncReportView, report: SyncMergeReport) {
+    total.inserted = total.inserted.saturating_add(report.inserted);
+    total.merged = total.merged.saturating_add(report.merged);
+    total.unchanged = total.unchanged.saturating_add(report.unchanged);
+}
+
 fn sync_report(report: SyncMergeReport) -> SyncReportView {
     SyncReportView {
         inserted: report.inserted,
         merged: report.merged,
         unchanged: report.unchanged,
+        skipped_invalid: 0,
     }
 }
 
@@ -2637,6 +2696,10 @@ fn is_protected_path(
     let resolved_runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
     let resolved_keychain = resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?;
     let resolved_default_key = resolve_path_preserving_leaf(&inner.state_dir.join("coyote.key"))?;
+    let resolved_sync_outbox =
+        resolve_path_preserving_leaf(&inner.state_dir.join("sync-outbox-id"))?;
+    let resolved_desktop_prefs =
+        resolve_path_preserving_leaf(&inner.state_dir.join("desktop-prefs.json"))?;
     let resolved_vault_sibling_key = resolved_vault.parent().map(|dir| dir.join("coyote.key"));
     let vault_sidecars = ["-wal", "-shm", "-journal"]
         .iter()
@@ -2649,6 +2712,8 @@ fn is_protected_path(
     if candidate == resolved_vault
         || vault_sidecars.contains(&candidate)
         || candidate == resolved_default_key
+        || candidate == resolved_sync_outbox
+        || candidate == resolved_desktop_prefs
         || resolved_vault_sibling_key
             .as_ref()
             .is_some_and(|path| candidate == *path)

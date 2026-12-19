@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const DAEMON_PROTOCOL_REVISION: u32 = 4;
+pub const DAEMON_PROTOCOL_REVISION: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -246,6 +246,8 @@ pub struct SyncReportView {
     pub inserted: usize,
     pub merged: usize,
     pub unchanged: usize,
+    #[serde(default)]
+    pub skipped_invalid: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

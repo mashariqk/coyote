@@ -54,10 +54,10 @@ use coyote_vault_daemon::{
     keychain::{
         KeychainProvider, SystemKeychainProvider, keychain_directory, load_slot_locked_key,
     },
-    protocol::FactorCredentials,
+    protocol::{FactorCredentials, SyncReportView},
     sync_transport::{
         DirectorySyncTransport, SyncChannelKind, SyncTransport, TransportBundleEnvelope,
-        sender_outbox_id,
+        is_invalid_peer_bundle_error, sender_outbox_id,
     },
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -1439,6 +1439,7 @@ fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyho
         .unwrap_or_else(default_runtime_dir)?;
     let vault = fs::canonicalize(&cli.vault).unwrap_or_else(|_| absolute_path(&cli.vault));
     for protected in [
+        state_dir.clone(),
         runtime_dir,
         coyote_vault_daemon::biometrics::biometric_directory(&state_dir),
         keychain_directory(&state_dir),
@@ -1465,26 +1466,66 @@ fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyho
             SyncChannelKind::Personal,
         ),
     };
-    let mut inserted = 0usize;
-    let mut merged = 0usize;
-    let mut unchanged = 0usize;
-    for envelope in transport.pull_bundles(&channel_id_hex)? {
-        if envelope.channel_kind != kind {
-            bail!("sync envelope channel kind mismatch");
+    let local_outbox_id = sender_outbox_id(&state_dir)?;
+    let envelopes = transport.pull_bundles(&channel_id_hex)?;
+    let mut total = SyncReportView::default();
+    if folder_id.is_some() {
+        let mut bundles = Vec::new();
+        for envelope in envelopes {
+            if envelope.sender_outbox_id == local_outbox_id {
+                continue;
+            }
+            if envelope.channel_kind != SyncChannelKind::SharedFolder {
+                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                continue;
+            }
+            match serde_json::from_str::<SharedFolderSyncBundle>(&envelope.payload_json) {
+                Ok(bundle) => bundles.push(bundle),
+                Err(_) => total.skipped_invalid = total.skipped_invalid.saturating_add(1),
+            }
         }
-        let report = match folder_id {
-            Some(_) => {
-                let bundle: SharedFolderSyncBundle = serde_json::from_str(&envelope.payload_json)?;
-                session.vault.merge_shared_folder_bundle(&bundle)?
+        bundles.sort_by_key(|bundle| (bundle.recipient_grants.is_empty(), bundle.key_epoch));
+        for bundle in bundles {
+            match session.vault.merge_shared_folder_bundle(&bundle) {
+                Ok(report) => {
+                    total.inserted = total.inserted.saturating_add(report.inserted);
+                    total.merged = total.merged.saturating_add(report.merged);
+                    total.unchanged = total.unchanged.saturating_add(report.unchanged);
+                }
+                Err(error) if is_invalid_peer_bundle_error(&error) => {
+                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                }
+                Err(error) => return Err(error.into()),
             }
-            None => {
-                let bundle: EncryptedSyncBundle = serde_json::from_str(&envelope.payload_json)?;
-                session.vault.merge_sync_bundle(&bundle)?
+        }
+    } else {
+        for envelope in envelopes {
+            if envelope.sender_outbox_id == local_outbox_id {
+                continue;
             }
-        };
-        inserted = inserted.saturating_add(report.inserted);
-        merged = merged.saturating_add(report.merged);
-        unchanged = unchanged.saturating_add(report.unchanged);
+            if envelope.channel_kind != SyncChannelKind::Personal {
+                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                continue;
+            }
+            let bundle = match serde_json::from_str::<EncryptedSyncBundle>(&envelope.payload_json) {
+                Ok(bundle) => bundle,
+                Err(_) => {
+                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                    continue;
+                }
+            };
+            match session.vault.merge_sync_bundle(&bundle) {
+                Ok(report) => {
+                    total.inserted = total.inserted.saturating_add(report.inserted);
+                    total.merged = total.merged.saturating_add(report.merged);
+                    total.unchanged = total.unchanged.saturating_add(report.unchanged);
+                }
+                Err(error) if is_invalid_peer_bundle_error(&error) => {
+                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     let payload_json = match folder_id {
         Some(folder_id) => {
@@ -1496,11 +1537,20 @@ fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyho
         version: FORMAT_VERSION,
         channel_id_hex,
         channel_kind: kind,
-        sender_outbox_id: sender_outbox_id(&state_dir)?,
+        sender_outbox_id: local_outbox_id,
         bundle_id: Uuid::new_v4(),
         payload_json,
     })?;
-    println!("Directory sync: {inserted} inserted, {merged} merged, {unchanged} unchanged");
+    println!(
+        "Directory sync: {} inserted, {} merged, {} unchanged",
+        total.inserted, total.merged, total.unchanged
+    );
+    if total.skipped_invalid > 0 {
+        println!(
+            "Skipped {} invalid or stale peer bundle(s)",
+            total.skipped_invalid
+        );
+    }
     Ok(())
 }
 
@@ -1978,6 +2028,13 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
         let _ = fs::remove_file(path);
     }
     let slot_id = result?;
+    if options.reuse_current_keyfiles
+        && options.generate_key_file.is_none()
+        && options.new_key_files.is_empty()
+        && let Some(material) = &session.raw_keyfile_material
+    {
+        system_keychain(cli)?.store_slot_key(&slot_id, material.as_str())?;
+    }
     println!("Added unlock slot {slot_id}");
     Ok(())
 }

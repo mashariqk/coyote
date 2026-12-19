@@ -411,7 +411,7 @@ async function selectItem(id) {
     byId("item-url").value = currentItem.url || "";
     byId("item-notes").value = currentItem.notes || "";
     byId("item-folder").value = currentItem.folder_id || "";
-    byId("item-password").placeholder = currentItem.password === null ? "•••••••••••• (stored — click Show or type to replace)" : "Enter or generate a password";
+    byId("item-password").placeholder = currentItem.password === null ? "•••••••••••• (stored — click the eye icon or type to replace)" : "Enter or generate a password";
     byId("delete-item").hidden = false;
     byId("item-tech-details").hidden = false;
     byId("item-form").hidden = false;
@@ -525,8 +525,8 @@ async function refreshSlots() {
   const response = await invoke("list_slots");
   currentSlots = response.slots;
   const humanSlots = currentSlots.filter((slot) => !slot.label.startsWith("biometric:"));
-  const legacy = currentSlots.find((slot) => slot.active && !slot.label.startsWith("biometric:") && slot.requires_keyfile && !slot.keychain_backed);
-  byId("keychain-migration-banner").hidden = !bootstrap.keychain_available || !legacy;
+  const needsKeychainUpgrade = bootstrap.keychain_available && humanSlots.length > 0 && !humanSlots.some((slot) => slot.keychain_backed) && humanSlots.some((slot) => slot.requires_keyfile);
+  byId("keychain-migration-banner").hidden = !needsKeychainUpgrade;
   byId("keychain-migration-copy").textContent = `Move your device key into ${keychainName()} and securely zero-wipe the raw .key file from disk.`;
   const list = byId("slot-list");
   clearChildren(list);
@@ -741,7 +741,7 @@ byId("unlock-form").addEventListener("submit", async (event) => {
   submit.disabled = true;
   submit.textContent = "Unlocking vault…";
   try {
-    await invoke("unlock_vault", {
+    const response = await invoke("unlock_vault", {
       masterPassword: byId("unlock-password").value,
       keyfilePaths: pathValue("unlock-keyfile") ? [pathValue("unlock-keyfile")] : [],
       useYubikey: byId("unlock-yubikey").checked,
@@ -749,7 +749,12 @@ byId("unlock-form").addEventListener("submit", async (event) => {
       fido2Pin: byId("unlock-yubikey").checked ? byId("unlock-fido-pin").value || null : null,
       vaultPath: pathValue("unlock-vault-path")
     });
-    rememberKeyfile(pathValue("unlock-keyfile"));
+    if (response.used_keychain) {
+      setPathInput("unlock-keyfile", "");
+      setPathInput("current-keyfile", "");
+    } else {
+      rememberKeyfile(pathValue("unlock-keyfile"));
+    }
     userSwitchedVault = false;
     await refreshStatus();
   } catch (error) {
@@ -906,6 +911,11 @@ document.querySelectorAll("[data-picker]").forEach((button) => {
         if (button.dataset.target === "init-vault-path") {
           customInitVaultPath = true;
           byId("init-vault-friendly").textContent = formatFriendlyPath(selected);
+          if (pathValue("init-keyfile")) {
+            const warning = await invoke("check_risky_keyfile_path", { vaultPath: selected, keyfilePath: pathValue("init-keyfile") });
+            byId("init-keyfile-warning").hidden = !warning;
+            byId("init-keyfile-warning").textContent = warning || "";
+          }
         }
         if (button.dataset.target === "unlock-vault-path") {
           userSwitchedVault = true;
@@ -1143,13 +1153,15 @@ byId("migrate-keychain-open").addEventListener("click", () => openModal("migrate
 byId("migrate-keychain-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   await runForm(event.target, "Verifying and moving key…", async () => {
-    await invoke("migrate_keyfile_to_keychain", { ...currentAuthArgs(), shredSourceFiles: true });
+    const response = await invoke("migrate_keyfile_to_keychain", { ...currentAuthArgs(), shredSourceFiles: true });
     setPathInput("current-keyfile", "");
     setPathInput("unlock-keyfile", "");
     closeModal();
     await inspectSelectedVault();
     await refreshSlots();
-    notify(`Device key moved to ${keychainName()}; the disk copy was shredded.`);
+    notify(response.shredded_paths?.length > 0
+      ? `Device key moved to ${keychainName()}; the disk copy was shredded.`
+      : `Device key saved to ${keychainName()}. Kept the disk .key file because another unlock slot on this vault still uses a disk keyfile.`);
   });
 });
 

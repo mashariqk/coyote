@@ -190,6 +190,8 @@ cargo build --release --features fido2-hid
 # Merge offline edits without changing either device's unlock slots
 ./target/release/coyote sync export --out device-a.sync.json
 ./target/release/coyote sync merge device-a.sync.json
+# Or synchronize personal devices through an iCloud/Dropbox/Syncthing/NAS directory
+./target/release/coyote sync dir /path/to/shared-sync-directory
 ./target/release/coyote sync compact --older-than-days 30
 
 # Create a shared folder, invite a hybrid-PQC recipient, and synchronize encrypted items
@@ -198,6 +200,7 @@ cargo build --release --features fido2-hid
 ./target/release/coyote folder accept bob.invite.json
 ./target/release/coyote folder sync-out <FOLDER_UUID> --out engineering.folder.json
 ./target/release/coyote folder sync-in engineering.folder.json
+./target/release/coyote folder sync-dir <FOLDER_UUID> --dir /path/to/shared-sync-directory
 
 # Store standalone documents or attach small files to a login (up to 4 MiB each)
 ./target/release/coyote file add ./document.pdf --name "Runbook.pdf"
@@ -215,6 +218,8 @@ cargo build --release --features fido2-hid
 ./target/release/coyote import-kdbx Passwords.kdbx --dry-run
 ./target/release/coyote import-kdbx Passwords.kdbx --include-recycle-bin
 ```
+
+Directory sync writes one atomically replaced, per-device `.coyotesync` outbox beneath a blind `SyncChannelId`. Personal channel IDs are derived from the vault DEK and identity commitment; shared-folder IDs are derived from the folder UUID and secret epoch-1 anchor, so they remain stable across epoch rotations without exposing folder names or member fingerprints to the storage provider. The daemon's zero-trust `SyncTransport` boundary treats every pulled bundle as untrusted ciphertext. An optional permission-checked `coyote-sync-relay` helper exchanges bounded, length-prefixed encrypted frames over stdio; relay tokens use a dedicated OS-keychain service and never pass through argv or environment variables.
 
 YubiKey OTP challenge-response uses `ykman` from `yubikey-manager` across Linux, macOS, and Windows. FIDO2 `hmac-secret` uses native HID when built with `--features fido2-hid`. Pass global `--yubikey` (or `--yubikey-serial <SERIAL>`) whenever unlocking via an existing hardware-backed slot, and omit `--yubikey` when unlocking via a keyfile-only slot (including when running `slot add` to enroll your first YubiKey). Up to 16 independent slots can protect the same DEK, allowing backup YubiKeys and offline emergency keyfiles without changing the vault's hybrid public key.
 

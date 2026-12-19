@@ -659,13 +659,20 @@ fn native_directory_dialog(prompt: String) -> Result<Option<PathBuf>, String> {
         .output()
     {
         Ok(output) => dialog_output(output),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Command::new("kdialog")
-            .arg("--getexistingdirectory")
-            .arg("--title")
-            .arg(&prompt)
-            .output()
-            .map_err(command_error)
-            .and_then(dialog_output),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let start_dir = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            Command::new("kdialog")
+                .arg("--title")
+                .arg(&prompt)
+                .arg("--getexistingdirectory")
+                .arg(start_dir)
+                .output()
+                .map_err(command_error)
+                .and_then(dialog_output)
+        }
         Err(error) => Err(command_error(error)),
     }
 }

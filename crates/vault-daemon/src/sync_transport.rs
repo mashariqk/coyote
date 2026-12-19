@@ -16,17 +16,29 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{
-    keychain::{KeychainProvider, canonicalize_slot_key_material},
-    protocol::SensitiveString,
-};
+use crate::{keychain::KeychainProvider, protocol::SensitiveString};
 
 pub const RELAY_HELPER_PROTOCOL_VERSION: u32 = 1;
 pub const RELAY_TOKEN_SERVICE: &str = "coyote.vault.relay-token.v1";
 pub const MAX_RELAY_FRAME_BYTES: usize =
     coyote_vault_core::sync::MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES + 65_536;
-pub const RELAY_TOKEN_ID: Uuid = Uuid::from_u128(0x434f594f_5445_5245_4c41_59544f4b454e);
 const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn validate_relay_token(token: &str) -> Result<Zeroizing<String>, VaultError> {
+    let trimmed = token.trim_ascii();
+    if !(1..=512).contains(&trimmed.len())
+        || !trimmed.is_ascii()
+        || trimmed.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || character == '"'
+                || character == '\''
+        })
+    {
+        return Err(VaultError::Crypto("invalid relay token"));
+    }
+    Ok(Zeroizing::new(trimmed.to_owned()))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +65,13 @@ pub trait SyncTransport: Send + Sync {
         &self,
         channel_id_hex: &str,
     ) -> Result<Vec<TransportBundleEnvelope>, VaultError>;
+}
+
+pub fn is_invalid_peer_bundle_error(error: &VaultError) -> bool {
+    matches!(
+        error,
+        VaultError::AuthenticationFailed | VaultError::Serialization | VaultError::InvalidPublicKey
+    )
 }
 
 pub fn sender_outbox_id(state_dir: &Path) -> Result<Uuid, VaultError> {
@@ -367,7 +386,7 @@ impl RelayHelperTransport {
     pub fn new(helper_path: PathBuf, auth_token: Zeroizing<String>) -> Result<Self, VaultError> {
         let helper_path = locate_verified_relay_helper(Some(&helper_path))
             .ok_or(VaultError::Crypto("relay helper binary is not trusted"))?;
-        let auth_token = canonicalize_slot_key_material(&auth_token)?;
+        let auth_token = validate_relay_token(&auth_token)?;
         Ok(Self {
             helper_path,
             auth_token,
@@ -420,28 +439,29 @@ impl SyncTransport for RelayHelperTransport {
             channel_id_hex: channel.to_hex(),
         };
         match invoke_relay_helper(&self.helper_path, &request)? {
-            RelayHelperResponse::Bundles { bundles } => {
-                for envelope in &bundles {
-                    DirectorySyncTransport::validate_envelope(envelope, Some(channel_id_hex))?;
-                }
-                Ok(bundles)
-            }
+            RelayHelperResponse::Bundles { bundles } => Ok(bundles
+                .into_iter()
+                .filter(|envelope| {
+                    DirectorySyncTransport::validate_envelope(envelope, Some(channel_id_hex))
+                        .is_ok()
+                })
+                .collect()),
             _ => Err(VaultError::Serialization),
         }
     }
 }
 
 pub fn store_relay_token(provider: &dyn KeychainProvider, token: &str) -> Result<(), VaultError> {
-    let canonical = canonicalize_slot_key_material(token)?;
-    provider.store_slot_key(&RELAY_TOKEN_ID, canonical.as_str())
+    let canonical = validate_relay_token(token)?;
+    provider.store_relay_token(canonical.as_str())
 }
 
 pub fn load_relay_token(provider: &dyn KeychainProvider) -> Result<Zeroizing<String>, VaultError> {
-    provider.load_slot_key_material(&RELAY_TOKEN_ID)
+    provider.load_relay_token()
 }
 
 pub fn clear_relay_token(provider: &dyn KeychainProvider) -> Result<(), VaultError> {
-    provider.delete_slot_key(&RELAY_TOKEN_ID)
+    provider.delete_relay_token()
 }
 
 #[cfg(test)]
@@ -450,7 +470,7 @@ mod tests {
 
     use super::{
         MAX_RELAY_FRAME_BYTES, RelayHelperRequest, RelayHelperResponse, RelayReasonCode,
-        decode_frame, encode_frame, relay_reason,
+        decode_frame, encode_frame, relay_reason, validate_relay_token,
     };
 
     #[test]
@@ -478,5 +498,20 @@ mod tests {
         let error = relay_reason(RelayReasonCode::QuotaExceeded).to_string();
         assert!(error.contains("quota"));
         assert!(!error.contains("untrusted-server-text"));
+    }
+
+    #[test]
+    fn relay_tokens_are_trimmed_without_newlines_and_reject_ambiguous_text() {
+        assert_eq!(
+            validate_relay_token("  exact-token-123\r\n")
+                .unwrap()
+                .as_str(),
+            "exact-token-123"
+        );
+        for invalid in ["", "has space", "has\ttab", "double\"quote", "single'quote"] {
+            assert!(validate_relay_token(invalid).is_err());
+        }
+        assert!(validate_relay_token(&"x".repeat(513)).is_err());
+        assert!(validate_relay_token("non-ascii-✓").is_err());
     }
 }

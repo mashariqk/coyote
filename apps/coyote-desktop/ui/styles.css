@@ -18,6 +18,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   outline-offset: 2px;
 }
 [hidden] { display: none !important; }
+.svg-sprite { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
 #app { display: grid; grid-template-columns: 238px minmax(0, 1fr); }
 aside {
   height: 100vh;

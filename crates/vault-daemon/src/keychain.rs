@@ -20,6 +20,8 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::sync_transport::{RELAY_TOKEN_SERVICE, validate_relay_token};
+
 #[cfg(target_os = "windows")]
 use crate::{
     biometrics::{create_private_directory, zero_wipe_and_remove_file},
@@ -38,6 +40,9 @@ pub trait KeychainProvider: Send + Sync {
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError>;
     fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError>;
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError>;
+    fn store_relay_token(&self, token: &str) -> Result<(), VaultError>;
+    fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError>;
+    fn delete_relay_token(&self) -> Result<(), VaultError>;
 }
 
 pub fn keychain_directory(state_dir: &Path) -> PathBuf {
@@ -138,6 +143,20 @@ fn verify_stored_material(
     Ok(())
 }
 
+fn verify_stored_relay_token(
+    provider: &dyn KeychainProvider,
+    expected: &Zeroizing<String>,
+) -> Result<(), VaultError> {
+    let loaded = provider.load_relay_token()?;
+    if !bool::from(loaded.as_bytes().ct_eq(expected.as_bytes())) {
+        return Err(VaultError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "keychain read-back did not match the relay token",
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 impl KeychainProvider for SystemKeychainProvider {
     fn backend_name(&self) -> &'static str {
@@ -197,11 +216,73 @@ impl KeychainProvider for SystemKeychainProvider {
         )?;
         Ok(())
     }
+
+    fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
+        let canonical = validate_relay_token(token)?;
+        let command = Zeroizing::new(format!(
+            "add-generic-password -U -s \"{RELAY_TOKEN_SERVICE}\" -a \"default\" -l \"Coyote Sync Relay Token\" -w \"{}\"\n",
+            canonical.as_str()
+        ));
+        let _ = command_output(
+            Command::new("/usr/bin/security").arg("-i"),
+            Some(command.as_bytes()),
+        )?;
+        verify_stored_relay_token(self, &canonical)
+    }
+
+    fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
+        let output = command_output(
+            Command::new("/usr/bin/security").args([
+                "find-generic-password",
+                "-s",
+                RELAY_TOKEN_SERVICE,
+                "-a",
+                "default",
+                "-w",
+            ]),
+            None,
+        )?;
+        let text = std::str::from_utf8(output.as_slice())
+            .map_err(|_| VaultError::InvalidKeyfile("keychain returned invalid text".into()))?;
+        validate_relay_token(text)
+    }
+
+    fn delete_relay_token(&self) -> Result<(), VaultError> {
+        let exists = Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                RELAY_TOKEN_SERVICE,
+                "-a",
+                "default",
+            ])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !exists {
+            return Ok(());
+        }
+        let _ = command_output(
+            Command::new("/usr/bin/security").args([
+                "delete-generic-password",
+                "-s",
+                RELAY_TOKEN_SERVICE,
+                "-a",
+                "default",
+            ]),
+            None,
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "windows")]
 fn slot_blob_path(state_dir: &Path, slot_id: &Uuid) -> PathBuf {
     keychain_directory(state_dir).join(format!("{slot_id}.dpapi"))
+}
+
+#[cfg(target_os = "windows")]
+fn relay_token_path(state_dir: &Path) -> PathBuf {
+    keychain_directory(state_dir).join("relay-token.dpapi")
 }
 
 #[cfg(target_os = "windows")]
@@ -289,6 +370,38 @@ impl KeychainProvider for SystemKeychainProvider {
             result => result,
         }
     }
+
+    fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
+        let canonical = validate_relay_token(token)?;
+        create_private_directory(&keychain_directory(&self.state_dir))?;
+        let protected =
+            dpapi_protect(canonical.as_bytes(), "coyote:v1:cnsa2:relay-token-dpapi:v1")?;
+        let directory = keychain_directory(&self.state_dir);
+        let temporary = directory.join(format!("{}.tmp", Uuid::new_v4()));
+        write_new_private_file(&temporary, protected.as_slice())?;
+        let destination = relay_token_path(&self.state_dir);
+        if let Err(error) = std::fs::rename(&temporary, &destination) {
+            let _ = zero_wipe_and_remove_file(&temporary);
+            return Err(VaultError::Io(error));
+        }
+        verify_stored_relay_token(self, &canonical)
+    }
+
+    fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
+        let encrypted = Zeroizing::new(std::fs::read(relay_token_path(&self.state_dir))?);
+        let plaintext =
+            dpapi_unprotect(encrypted.as_slice(), "coyote:v1:cnsa2:relay-token-dpapi:v1")?;
+        let text = std::str::from_utf8(plaintext.as_slice())
+            .map_err(|_| VaultError::InvalidKeyfile("keychain returned invalid text".into()))?;
+        validate_relay_token(text)
+    }
+
+    fn delete_relay_token(&self) -> Result<(), VaultError> {
+        match zero_wipe_and_remove_file(&relay_token_path(&self.state_dir)) {
+            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -362,11 +475,61 @@ impl KeychainProvider for SystemKeychainProvider {
         )?;
         Ok(())
     }
+
+    fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
+        let canonical = validate_relay_token(token)?;
+        let _ = command_output(
+            Command::new("secret-tool").args([
+                "store",
+                "--label=Coyote Sync Relay Token",
+                "service",
+                RELAY_TOKEN_SERVICE,
+                "account",
+                "default",
+            ]),
+            Some(canonical.as_bytes()),
+        )?;
+        verify_stored_relay_token(self, &canonical)
+    }
+
+    fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
+        let output = command_output(
+            Command::new("secret-tool").args([
+                "lookup",
+                "service",
+                RELAY_TOKEN_SERVICE,
+                "account",
+                "default",
+            ]),
+            None,
+        )?;
+        let text = std::str::from_utf8(output.as_slice())
+            .map_err(|_| VaultError::InvalidKeyfile("keychain returned invalid text".into()))?;
+        validate_relay_token(text)
+    }
+
+    fn delete_relay_token(&self) -> Result<(), VaultError> {
+        if self.load_relay_token().is_err() {
+            return Ok(());
+        }
+        let _ = command_output(
+            Command::new("secret-tool").args([
+                "clear",
+                "service",
+                RELAY_TOKEN_SERVICE,
+                "account",
+                "default",
+            ]),
+            None,
+        )?;
+        Ok(())
+    }
 }
 
 pub struct SimulatedKeychainProvider {
     available: AtomicBool,
     slots: Mutex<BTreeMap<Uuid, Zeroizing<String>>>,
+    relay_token: Mutex<Option<Zeroizing<String>>>,
 }
 
 impl SimulatedKeychainProvider {
@@ -374,6 +537,7 @@ impl SimulatedKeychainProvider {
         Self {
             available: AtomicBool::new(true),
             slots: Mutex::new(BTreeMap::new()),
+            relay_token: Mutex::new(None),
         }
     }
 
@@ -447,6 +611,41 @@ impl KeychainProvider for SimulatedKeychainProvider {
             .lock()
             .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
             .remove(slot_id);
+        Ok(())
+    }
+
+    fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        let canonical = validate_relay_token(token)?;
+        let expected = Zeroizing::new(canonical.as_str().to_owned());
+        *self.relay_token.lock().map_err(|_| {
+            VaultError::Io(std::io::Error::other("simulated keychain lock failed"))
+        })? = Some(canonical);
+        verify_stored_relay_token(self, &expected)
+    }
+
+    fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        self.relay_token
+            .lock()
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
+            .as_ref()
+            .map(|token| Zeroizing::new(token.as_str().to_owned()))
+            .ok_or_else(|| VaultError::InvalidKeyfile("relay token is not enrolled".into()))
+    }
+
+    fn delete_relay_token(&self) -> Result<(), VaultError> {
+        *self.relay_token.lock().map_err(|_| {
+            VaultError::Io(std::io::Error::other("simulated keychain lock failed"))
+        })? = None;
         Ok(())
     }
 }

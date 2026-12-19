@@ -365,7 +365,13 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     let html = fs::read_to_string(root.join("apps/coyote-desktop/ui/index.html")).unwrap();
     assert!(html.contains("class=\"eye-toggle\" tabindex=\"-1\""));
     assert!(!html.contains(">Show</button>"));
+    assert!(html.contains("<svg class=\"svg-sprite\" aria-hidden=\"true\">"));
+    assert!(!html.contains("<svg hidden aria-hidden=\"true\">"));
+    assert!(frontend.contains("response.used_keychain"));
+    assert!(frontend.contains("needsKeychainUpgrade"));
+    assert!(frontend.contains("click the eye icon or type to replace"));
     let styles = fs::read_to_string(root.join("apps/coyote-desktop/ui/styles.css")).unwrap();
+    assert!(styles.contains(".svg-sprite {"));
     assert!(styles.contains("z-index: 25"));
     assert!(styles.contains("#emergency-keyfile-modal { z-index: 20; }"));
     let bridge = fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
