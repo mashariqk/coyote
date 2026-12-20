@@ -2293,7 +2293,11 @@ fn extracted_recovery_code(text: &str) -> Option<SensitiveString> {
 fn raw_qr_text(mut output: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, String> {
     let text =
         Zeroizing::new(String::from_utf8(std::mem::take(&mut *output)).map_err(command_error)?);
-    Ok(Zeroizing::new(text.trim().to_owned()))
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("no QR code was found in this image".into());
+    }
+    Ok(Zeroizing::new(trimmed.to_owned()))
 }
 
 #[cfg(target_os = "macos")]
@@ -2602,8 +2606,8 @@ mod tests {
 
     use super::{
         DesktopInner, DesktopState, connect_verified, dialog_output, ensure_expected_extension,
-        linux_clipboard_candidates, list_items_impl, optional_text, path, required_text,
-        save_recovery_png_impl, secret, single_line_text, suggested_vault_path,
+        linux_clipboard_candidates, list_items_impl, optional_text, path, raw_qr_text,
+        required_text, save_recovery_png_impl, secret, single_line_text, suggested_vault_path,
         validate_item_shape, validate_private_key_path, validate_rich_details,
     };
     use coyote_vault_daemon::protocol::{
@@ -2982,6 +2986,21 @@ mod tests {
                 r#"{"label":"Hidden","kind":"hidden","value":null,"existingIndex":2}"#,
             )
             .is_err()
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn raw_qr_text_rejects_empty_output_and_preserves_otpauth() {
+        assert!(raw_qr_text(coyote_vault_daemon::Zeroizing::new(Vec::new())).is_err());
+        assert!(raw_qr_text(coyote_vault_daemon::Zeroizing::new(b"  \n\t ".to_vec())).is_err());
+        let decoded = raw_qr_text(coyote_vault_daemon::Zeroizing::new(
+            b"  otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP\n".to_vec(),
+        ))
+        .unwrap();
+        assert_eq!(
+            decoded.as_str(),
+            "otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP"
         );
     }
 }
