@@ -52,8 +52,17 @@ allow = ["MPL-2.0"]
 crate = "selectors"
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
 wildcards = "deny"
+skip = [
+    { name = "base64", version = "0.21", reason = "Required by Tauri swift-rs alongside Coyote's base64 0.23." },
+    { name = "getrandom", version = "0.3", reason = "Required by Tauri's dirs chain alongside Coyote's getrandom 0.4." },
+    { name = "miniz_oxide", version = "0.8", reason = "Required by Tauri's PNG/ICO chain alongside flate2's miniz_oxide 0.9." },
+    { name = "syn", version = "2.0", reason = "Required by existing proc-macro transitive dependencies alongside syn 3.0." },
+    { name = "system-deps", version = "7.0", reason = "Required by Tauri's soup3 chain alongside GTK's system-deps 9.0." },
+    { name = "windows-link", version = "0.2", reason = "Required by windows-sys 0.61 alongside Clap's windows-sys 0.101 chain." },
+    { name = "windows-sys", version = "0.61", reason = "Required by existing daemon and Tauri Windows dependencies alongside Clap's newer Windows chain." },
+]
 
 [sources]
 unknown-registry = "deny"

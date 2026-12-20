@@ -60,7 +60,7 @@ use coyote_vault_daemon::{
     protocol::{FactorCredentials, SyncReportView},
     sync_transport::{
         DirectorySyncTransport, SyncChannelKind, SyncTransport, TransportBundleEnvelope,
-        is_invalid_peer_bundle_error, sender_outbox_id,
+        is_invalid_peer_bundle_error,
     },
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -88,7 +88,7 @@ struct Cli {
     no_key_file: bool,
     #[arg(long, global = true)]
     yubikey: bool,
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_parser = clap::value_parser!(u32).range(1..))]
     yubikey_serial: Option<u32>,
     #[arg(long, global = true)]
     target_slot_id: Option<Uuid>,
@@ -345,7 +345,7 @@ enum SlotCommand {
         reuse_current_keyfiles: bool,
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
         yubikey_slot: Option<u8>,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         new_yubikey_serial: Option<u32>,
         #[arg(long, conflicts_with_all = ["yubikey_slot", "new_yubikey_serial"])]
         yubikey_fido2: bool,
@@ -647,6 +647,12 @@ fn main() -> anyhow::Result<()> {
                     eprintln!(
                         "Warning: kept the first 8 attachments per entry and skipped {} excess attachment(s)",
                         batch.skipped_excess_attachments
+                    );
+                }
+                if batch.truncated_fields > 0 {
+                    eprintln!(
+                        "Warning: truncated {} imported field(s) to Coyote's storage limits",
+                        batch.truncated_fields
                     );
                 }
                 if *dry_run {
@@ -1063,9 +1069,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
         if *idle_timeout_secs == 0 || *max_lifetime_secs == 0 {
             bail!("session timeouts must be greater than zero");
         }
-        if let Ok(client) = DaemonClient::connect(&runtime_dir)
-            && client.request_detailed(&DaemonRequest::Status).is_ok()
-        {
+        if DaemonClient::probe_status(&runtime_dir, Duration::from_secs(2)).is_ok() {
             bail!("coyoted is already running");
         }
         let daemon = locate_coyoted()?;
@@ -1104,9 +1108,8 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             .spawn()
             .context("failed to start coyoted")?;
         for _ in 0..30 {
-            if let Ok(client) = DaemonClient::connect(&runtime_dir)
-                && let Ok(DaemonResponse::Status { ref status }) =
-                    client.request_detailed(&DaemonRequest::Status)
+            if let Ok((_client, status)) =
+                DaemonClient::probe_status(&runtime_dir, Duration::from_millis(500))
             {
                 println!("coyoted running: {:?}", status.state);
                 return Ok(());
@@ -1116,7 +1119,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        bail!("coyoted did not create its runtime capability within 3 seconds");
+        bail!("coyoted did not create its runtime capability within 15 seconds");
     }
 
     let client = DaemonClient::connect(&runtime_dir)
@@ -1379,19 +1382,28 @@ fn absolute_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn resolve_with_existing_parent(path: &Path) -> anyhow::Result<PathBuf> {
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return Ok(canonical);
-    }
+fn resolve_with_existing_ancestor(path: &Path) -> anyhow::Result<PathBuf> {
     let absolute = absolute_path(path);
-    let leaf = absolute
-        .file_name()
-        .context("protected directory path has no leaf")?;
-    let parent = absolute
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    Ok(fs::canonicalize(parent)?.join(leaf))
+    let mut ancestor = absolute.as_path();
+    let mut trailing = Vec::new();
+    loop {
+        if ancestor.exists() {
+            if !ancestor.is_dir() {
+                bail!("protected path ancestor is not a directory");
+            }
+            let mut resolved = fs::canonicalize(ancestor)?;
+            for component in trailing.iter().rev() {
+                resolved.push(component);
+            }
+            return Ok(resolved);
+        }
+        if let Some(component) = ancestor.file_name() {
+            trailing.push(component.to_os_string());
+        }
+        ancestor = ancestor
+            .parent()
+            .context("protected path has no existing ancestor")?;
+    }
 }
 
 fn validate_daemon_executable(path: &Path) -> anyhow::Result<()> {
@@ -1632,10 +1644,11 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
 }
 
 fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyhow::Result<()> {
-    let root = fs::canonicalize(directory)?;
-    if !fs::symlink_metadata(&root)?.is_dir() {
-        bail!("sync root must be an existing directory");
+    let metadata = fs::symlink_metadata(directory)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("sync root must be a real existing directory");
     }
+    let root = fs::canonicalize(directory)?;
     let state_dir = cli
         .state_dir
         .clone()
@@ -1653,14 +1666,13 @@ fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyho
         coyote_vault_daemon::biometrics::biometric_directory(&state_dir),
         keychain_directory(&state_dir),
     ] {
-        if root.starts_with(resolve_with_existing_parent(&protected)?) {
+        if root.starts_with(resolve_with_existing_ancestor(&protected)?) {
             bail!("sync directory overlaps protected daemon state");
         }
     }
     if root == vault {
         bail!("sync directory cannot be the active vault file");
     }
-    let transport = DirectorySyncTransport::new(root, &state_dir)?;
     let mut session = unlock_session(cli)?;
     let (channel_id_hex, kind) = match folder_id {
         Some(folder_id) => (
@@ -1675,7 +1687,8 @@ fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyho
             SyncChannelKind::Personal,
         ),
     };
-    let local_outbox_id = sender_outbox_id(&state_dir)?;
+    let transport = DirectorySyncTransport::new(root, &state_dir)?;
+    let local_outbox_id = transport.sender_outbox_id();
     let envelopes = transport.pull_bundles(&channel_id_hex)?;
     let mut total = SyncReportView::default();
     if folder_id.is_some() {
@@ -3198,7 +3211,64 @@ fn build_custom_fields(
     Ok(fields)
 }
 
+fn validate_cli_item_text(
+    title: Option<&str>,
+    username: Option<&str>,
+    url: Option<&str>,
+    notes: Option<&str>,
+) -> anyhow::Result<()> {
+    fn valid(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -> bool {
+        (allow_empty || !value.is_empty())
+            && value.chars().count() <= maximum
+            && value.chars().all(|character| {
+                !coyote_vault_core::envelope::is_bidi_control(character)
+                    && (!character.is_control() || (multiline && matches!(character, '\n' | '\t')))
+            })
+    }
+    if title.is_some_and(|value| {
+        !valid(
+            value,
+            coyote_vault_core::envelope::MAX_ITEM_TITLE_CHARS,
+            false,
+            false,
+        )
+    }) || username.is_some_and(|value| {
+        !valid(
+            value,
+            coyote_vault_core::envelope::MAX_ITEM_USERNAME_CHARS,
+            true,
+            false,
+        )
+    }) || url.is_some_and(|value| {
+        !valid(
+            value,
+            coyote_vault_core::envelope::MAX_ITEM_URL_CHARS,
+            true,
+            false,
+        )
+    }) || notes.is_some_and(|value| {
+        !valid(
+            value,
+            coyote_vault_core::envelope::MAX_ITEM_NOTES_CHARS,
+            true,
+            true,
+        )
+    }) {
+        bail!("item text exceeds storage limits or contains invalid characters");
+    }
+    Ok(())
+}
+
 fn validate_rich_item_inputs(cli: &Cli, options: &RichItemOptions) -> anyhow::Result<()> {
+    if options
+        .exp_month
+        .is_some_and(|month| !(1..=12).contains(&month))
+        || options
+            .exp_year
+            .is_some_and(|year| !(2000..=2200).contains(&year))
+    {
+        bail!("card expiry is outside the supported range");
+    }
     for input in &options.fields {
         let (label, _) = input
             .split_once('=')
@@ -3241,6 +3311,7 @@ fn add_cli_item(
     folder: Option<Uuid>,
 ) -> anyhow::Result<()> {
     validate_rich_item_inputs(cli, options)?;
+    validate_cli_item_text(Some(title), username, url.as_deref(), notes.as_deref())?;
     let mut session = unlock_session(cli)?;
     let item_type = item_type.core();
     let password = if !options.prompt_password
@@ -3296,6 +3367,7 @@ fn update_cli_item(
     clear_folder: bool,
 ) -> anyhow::Result<()> {
     validate_rich_item_inputs(cli, options)?;
+    validate_cli_item_text(title, username, url.as_deref(), notes.as_deref())?;
     let mut session = unlock_session(cli)?;
     let existing = session.vault.get_item(id)?;
     let item_type_supplied = item_type.is_some();

@@ -170,6 +170,91 @@ fn test_ipc_rejects_wrong_token_tampered_frames_and_replayed_sequence_numbers() 
 }
 
 #[test]
+fn test_probe_status_times_out_on_silent_ipc_listener() {
+    use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+
+    let directory = TempDir::new().unwrap();
+    let runtime = directory.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(unix)]
+    let listener =
+        std::os::unix::net::UnixListener::bind(coyote_vault_daemon::ipc::socket_path(&runtime))
+            .unwrap();
+    #[cfg(windows)]
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    #[cfg(unix)]
+    let endpoint = coyote_vault_daemon::ipc::endpoint_string(&runtime);
+    #[cfg(windows)]
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let key = LockedKey::generate().unwrap();
+    let auth = coyote_vault_daemon::protocol::AuthBootstrapFile {
+        version: coyote_vault_core::storage::FORMAT_VERSION,
+        pid: std::process::id(),
+        endpoint,
+        ipc_key_base64: STANDARD_NO_PAD.encode(key.expose()),
+    };
+    let auth_path = coyote_vault_daemon::ipc::auth_file_path(&runtime);
+    fs::write(&auth_path, serde_json::to_vec(&auth).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let silent = thread::spawn(move || {
+        #[cfg(unix)]
+        if let Ok((stream, _)) = listener.accept() {
+            thread::sleep(Duration::from_millis(400));
+            drop(stream);
+        }
+        #[cfg(windows)]
+        if let Ok((stream, _)) = listener.accept() {
+            thread::sleep(Duration::from_millis(400));
+            drop(stream);
+        }
+    });
+    let started = std::time::Instant::now();
+    assert!(DaemonClient::probe_status(&runtime, Duration::from_millis(100)).is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    silent.join().unwrap();
+}
+
+#[test]
+fn test_ipc_channel_supports_sequential_requests_after_idle_pauses() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let (_client, status) =
+        DaemonClient::probe_status(&directory.path().join("runtime"), Duration::from_secs(1))
+            .unwrap();
+    assert_eq!(
+        status.protocol_revision,
+        coyote_vault_daemon::protocol::DAEMON_PROTOCOL_REVISION
+    );
+    let mut channel = client.open_channel().unwrap();
+    for sequence in 0..3 {
+        if sequence > 0 {
+            thread::sleep(Duration::from_millis(75));
+        }
+        channel
+            .send_request(sequence, &DaemonRequest::Status)
+            .unwrap();
+        assert!(matches!(
+            channel.read_response(sequence).unwrap(),
+            DaemonResponse::Status { .. }
+        ));
+    }
+}
+
+#[test]
 fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometric_failures() {
     let directory = TempDir::new().unwrap();
     let biometric = Arc::new(SimulatedBiometricProvider::new());
@@ -2710,6 +2795,38 @@ fn test_soft_locked_sync_directory_has_no_filesystem_side_effects() {
         folder_id: None,
     }));
     assert!(!directory.path().join("state/sync-outbox-id").exists());
+}
+
+#[test]
+fn test_directory_transport_creates_missing_private_state_and_stable_outbox_id() {
+    let directory = TempDir::new().unwrap();
+    let sync_root = directory.path().join("sync");
+    let state_dir = directory.path().join("missing/state");
+    fs::create_dir(&sync_root).unwrap();
+    let transport = coyote_vault_daemon::sync_transport::DirectorySyncTransport::new(
+        sync_root.clone(),
+        &state_dir,
+    )
+    .unwrap();
+    let id_path = state_dir.join("sync-outbox-id");
+    assert!(state_dir.is_dir());
+    assert!(id_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&id_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let second =
+        coyote_vault_daemon::sync_transport::DirectorySyncTransport::new(sync_root, &state_dir)
+            .unwrap();
+    assert_eq!(transport.sender_outbox_id(), second.sender_outbox_id());
 }
 
 #[test]

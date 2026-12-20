@@ -205,6 +205,7 @@ pub struct Vault {
     unlocked_slot_requires_keyfile: bool,
     chaff_entries: Option<Vec<(Uuid, u64)>>,
     last_data_version: Option<i64>,
+    verified_data_version: std::cell::Cell<Option<i64>>,
     clock: HlcClock,
     folder_clocks: std::collections::BTreeMap<Uuid, HlcClock>,
     hlc_seeded: bool,
@@ -302,6 +303,7 @@ impl Vault {
             unlocked_slot_requires_keyfile,
             chaff_entries: None,
             last_data_version: None,
+            verified_data_version: std::cell::Cell::new(None),
             clock: HlcClock::new()?,
             folder_clocks: std::collections::BTreeMap::new(),
             hlc_seeded: false,
@@ -331,6 +333,7 @@ impl Vault {
         self.validate_folder_id(record.folder_id)?;
         self.ensure_chaff_loaded()?;
         let tick = self.next_hlc_tick_scoped(record.folder_id)?;
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -405,7 +408,7 @@ impl Vault {
         updated.updated_at_unix = updated.updated_at_unix.max(existing.updated_at_unix);
         updated.clocks = clocks.into_normalized_option_for_record(&updated, updated.hlc);
         let mut attachments = if existing.folder_id != updated.folder_id {
-            scan_metadata(&transaction, &self.dek, None, None)?
+            scan_metadata(&transaction, &self.dek, None, None, true)?
                 .index
                 .into_iter()
                 .filter(|(_, kind, _, parent)| *kind == RecordKind::File && *parent == Some(*id))
@@ -473,7 +476,7 @@ impl Vault {
     }
 
     pub fn get_item(&self, id: &Uuid) -> Result<VaultRecord, VaultError> {
-        let _ = scan_metadata(&self.conn, &self.dek, None, None)?;
+        self.ensure_pool_verified()?;
         let record = read_record_row(&self.conn, &self.dek, id)?;
         if record.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
@@ -502,11 +505,17 @@ impl Vault {
     }
 
     pub fn list_summaries(&self) -> Result<Vec<ItemSummary>, VaultError> {
-        Ok(scan_metadata(&self.conn, &self.dek, None, None)?.real)
+        let need_blocks = !self.is_pool_verified()?;
+        let scanned = scan_metadata(&self.conn, &self.dek, None, None, need_blocks)?;
+        if need_blocks {
+            self.mark_pool_verified()?;
+        }
+        Ok(scanned.real)
     }
 
     pub fn delete_item(&mut self, id: &Uuid) -> Result<(), VaultError> {
         self.ensure_chaff_loaded()?;
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -531,7 +540,7 @@ impl Vault {
             existing.folder_id,
         )?;
         let attachments: Vec<(Uuid, VaultRecord)> =
-            scan_metadata(&transaction, &self.dek, None, None)?
+            scan_metadata(&transaction, &self.dek, None, None, true)?
                 .index
                 .into_iter()
                 .filter(|(_, kind, _, parent)| *kind == RecordKind::File && *parent == Some(*id))
@@ -626,10 +635,11 @@ impl Vault {
             imported.clocks = None;
             prepared.push((id, imported));
         }
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scanned = scan_metadata(&transaction, &self.dek, None, None)?;
+        let scanned = scan_metadata(&transaction, &self.dek, None, None, true)?;
         let mut next_chaff = scanned.chaff;
         let current_non_chaff = scanned.index.len();
         let current_total = current_non_chaff + next_chaff.len();
@@ -893,8 +903,28 @@ impl Vault {
         open_share_payload(&self.hybrid_seed, &self.public_key, envelope, context_aad)
     }
 
+    fn is_pool_verified(&self) -> Result<bool, VaultError> {
+        let current = sqlite_data_version(&self.conn)?;
+        Ok(self.verified_data_version.get() == Some(current))
+    }
+
+    fn mark_pool_verified(&self) -> Result<(), VaultError> {
+        let current = sqlite_data_version(&self.conn)?;
+        self.verified_data_version.set(Some(current));
+        Ok(())
+    }
+
+    fn ensure_pool_verified(&self) -> Result<(), VaultError> {
+        if !self.is_pool_verified()? {
+            let _ = scan_metadata(&self.conn, &self.dek, None, None, true)?;
+            self.mark_pool_verified()?;
+        }
+        Ok(())
+    }
+
     fn ensure_chaff_loaded(&mut self) -> Result<(), VaultError> {
         let data_version = sqlite_data_version(&self.conn)?;
+        let need_blocks = !self.is_pool_verified()?;
         if self.chaff_entries.is_none()
             || !self.hlc_seeded
             || self.last_data_version != Some(data_version)
@@ -904,17 +934,23 @@ impl Vault {
                 &self.dek,
                 Some((&mut self.clock, &mut self.folder_clocks)),
                 None,
+                need_blocks,
             )?;
             self.chaff_entries = Some(scanned.chaff);
             self.last_data_version = Some(data_version);
             self.hlc_seeded = true;
+            if need_blocks {
+                self.mark_pool_verified()?;
+            }
         }
         Ok(())
     }
 
     fn set_chaff_snapshot(&mut self, chaff: Vec<(Uuid, u64)>) -> Result<(), VaultError> {
         self.chaff_entries = Some(chaff);
-        self.last_data_version = Some(sqlite_data_version(&self.conn)?);
+        let data_version = sqlite_data_version(&self.conn)?;
+        self.last_data_version = Some(data_version);
+        self.verified_data_version.set(Some(data_version));
         Ok(())
     }
 
@@ -946,14 +982,13 @@ impl Vault {
         &mut self,
         folder_id: Option<Uuid>,
     ) -> Result<HlcTimestamp, VaultError> {
-        if !self.hlc_seeded {
-            self.ensure_chaff_loaded()?;
-        }
+        self.ensure_chaff_loaded()?;
         next_hlc_tick_from_clocks(&mut self.clock, &mut self.folder_clocks, folder_id)
     }
 
     fn insert_covered(&mut self, id: Uuid, record: &VaultRecord) -> Result<(), VaultError> {
         self.ensure_chaff_loaded()?;
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -995,6 +1030,7 @@ impl Vault {
 
     fn update_covered(&mut self, id: &Uuid, record: &VaultRecord) -> Result<(), VaultError> {
         self.ensure_chaff_loaded()?;
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1055,7 +1091,11 @@ impl Vault {
     }
 
     pub fn export_sync_bundle(&self) -> Result<EncryptedSyncBundle, VaultError> {
-        let scanned = scan_items_filtered(&self.conn, &self.dek, None)?;
+        let need_blocks = !self.is_pool_verified()?;
+        let scanned = scan_items_filtered(&self.conn, &self.dek, None, need_blocks)?;
+        if need_blocks {
+            self.mark_pool_verified()?;
+        }
         let records = Zeroizing::new(ExportRecords(scanned.records));
         let wire = self.wire_payload_from_records(records)?;
         let serialized =
@@ -1143,6 +1183,7 @@ impl Vault {
         let decoded_files = decode_wire_files(&incoming)?;
         let mut report = SyncMergeReport::default();
         let mut blocks_mutated = false;
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1151,6 +1192,7 @@ impl Vault {
             &self.dek,
             Some((&mut candidate_personal_clock, &mut candidate_folder_clocks)),
             None,
+            true,
         )?;
         validate_incoming_parent_relations(&incoming.records, &scanned.index, folder_scope)?;
         let may_mutate_blocks = incoming.records.iter().any(|(id, record)| {
@@ -1223,6 +1265,7 @@ impl Vault {
     pub fn compact_tombstones(&mut self, max_age_ms: u64) -> Result<usize, VaultError> {
         let now = current_wall_ms()?;
         let mut compacted = 0usize;
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1231,6 +1274,7 @@ impl Vault {
             &self.dek,
             Some((&mut self.clock, &mut self.folder_clocks)),
             None,
+            true,
         )?;
         let mut next_chaff = scanned.chaff;
         let max_clamped_wall = now.saturating_add(crate::sync::MAX_HLC_DRIFT_MS);
@@ -1311,6 +1355,7 @@ impl Vault {
             file: Some(meta),
         };
         self.ensure_chaff_loaded()?;
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1359,11 +1404,16 @@ impl Vault {
     }
 
     pub fn list_files(&self) -> Result<Vec<FileSummary>, VaultError> {
-        Ok(scan_metadata(&self.conn, &self.dek, None, None)?.files)
+        let need_blocks = !self.is_pool_verified()?;
+        let scanned = scan_metadata(&self.conn, &self.dek, None, None, need_blocks)?;
+        if need_blocks {
+            self.mark_pool_verified()?;
+        }
+        Ok(scanned.files)
     }
 
     pub fn get_file(&self, file_id: &Uuid) -> Result<DecryptedFile, VaultError> {
-        let _ = scan_metadata(&self.conn, &self.dek, None, None)?;
+        self.ensure_pool_verified()?;
         let record = self.file_record(file_id)?;
         let summary = file_summary(*file_id, &record).ok_or(VaultError::FileNotFound(*file_id))?;
         let bytes = local_file_blocks(
@@ -1505,6 +1555,7 @@ impl Vault {
         record.hlc = record.max_hlc().max(tick);
         record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
         self.ensure_chaff_loaded()?;
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1563,6 +1614,7 @@ impl Vault {
             .map(|storage| decode_file_block_ids(&storage.block_ids_base64))
             .transpose()?
             .unwrap_or_default();
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1677,10 +1729,11 @@ impl Vault {
                 prepared_files.push((file_id, file, block_ids, envelopes));
             }
         }
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scanned = scan_metadata(&transaction, &self.dek, None, None)?;
+        let scanned = scan_metadata(&transaction, &self.dek, None, None, true)?;
         let block_snapshot = if incoming_files > 0 {
             Some(current_block_chaff(&transaction, &self.dek)?)
         } else {
@@ -1750,7 +1803,12 @@ impl Vault {
         parent_id: &Uuid,
         excluding_file_id: Option<Uuid>,
     ) -> Result<usize, VaultError> {
-        Ok(scan_metadata(&self.conn, &self.dek, None, None)?
+        let need_blocks = !self.is_pool_verified()?;
+        let scanned = scan_metadata(&self.conn, &self.dek, None, None, need_blocks)?;
+        if need_blocks {
+            self.mark_pool_verified()?;
+        }
+        Ok(scanned
             .index
             .iter()
             .filter(|(id, kind, _, parent)| {
@@ -1835,7 +1893,12 @@ impl Vault {
 
     pub fn list_shared_folders(&self) -> Result<Vec<SharedFolderSummary>, VaultError> {
         let fingerprint = self.public_key.short_fingerprint();
-        Ok(scan_metadata(&self.conn, &self.dek, None, Some(&fingerprint))?.folders)
+        let need_blocks = !self.is_pool_verified()?;
+        let scanned = scan_metadata(&self.conn, &self.dek, None, Some(&fingerprint), need_blocks)?;
+        if need_blocks {
+            self.mark_pool_verified()?;
+        }
+        Ok(scanned.folders)
     }
 
     pub fn invite_folder_member(
@@ -2048,9 +2111,12 @@ impl Vault {
                 )?);
             }
         }
-        let items = Zeroizing::new(ExportRecords(
-            scan_items_filtered(&self.conn, &self.dek, Some(*folder_id))?.records,
-        ));
+        let need_blocks = !self.is_pool_verified()?;
+        let scanned = scan_items_filtered(&self.conn, &self.dek, Some(*folder_id), need_blocks)?;
+        if need_blocks {
+            self.mark_pool_verified()?;
+        }
+        let items = Zeroizing::new(ExportRecords(scanned.records));
         let wire = self.wire_payload_from_records(items)?;
         let serialized =
             Zeroizing::new(serde_json::to_vec(&wire).map_err(|_| VaultError::Serialization)?);
@@ -2217,6 +2283,7 @@ impl Vault {
         }
         let mut report = SyncMergeReport::default();
         let mut blocks_mutated = false;
+        self.verified_data_version.set(None);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2225,6 +2292,7 @@ impl Vault {
             &self.dek,
             Some((&mut candidate_personal_clock, &mut candidate_folder_clocks)),
             None,
+            true,
         )?;
         validate_incoming_parent_relations(&wire.records, &scanned.index, Some(bundle.folder_id))?;
         let folder_hlc = if folder_changed {
@@ -2314,7 +2382,11 @@ impl Vault {
     }
 
     fn folder_record(&self, folder_id: &Uuid) -> Result<(Uuid, VaultRecord), VaultError> {
-        let metadata = scan_metadata(&self.conn, &self.dek, None, None)?;
+        let need_blocks = !self.is_pool_verified()?;
+        let metadata = scan_metadata(&self.conn, &self.dek, None, None, need_blocks)?;
+        if need_blocks {
+            self.mark_pool_verified()?;
+        }
         let id = metadata
             .folders
             .iter()
@@ -2384,6 +2456,7 @@ fn load_transaction_chaff(
             dek,
             Some((sync.personal_clock, sync.folder_clocks)),
             None,
+            true,
         )?;
         *sync.last_data_version = Some(data_version);
         *sync.hlc_seeded = true;
@@ -2483,6 +2556,7 @@ fn scan_metadata(
     dek: &LockedKey,
     mut clocks: Option<ScopedClockRefs<'_>>,
     owner_fingerprint: Option<&str>,
+    verify_blocks: bool,
 ) -> Result<MetadataScan, VaultError> {
     let mut statement =
         conn.prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items ORDER BY id")?;
@@ -2589,7 +2663,9 @@ fn scan_metadata(
     {
         return Err(VaultError::AuthenticationFailed);
     }
-    verify_block_pool_partition(conn, dek, &live_file_blocks)?;
+    if verify_blocks {
+        verify_block_pool_partition(conn, dek, &live_file_blocks)?;
+    }
     Ok(output)
 }
 
@@ -2611,6 +2687,7 @@ fn scan_items_filtered(
     conn: &Connection,
     dek: &LockedKey,
     folder_filter: Option<Uuid>,
+    verify_blocks: bool,
 ) -> Result<ScannedItems, VaultError> {
     let mut statement =
         conn.prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items ORDER BY id")?;
@@ -2666,7 +2743,9 @@ fn scan_items_filtered(
     {
         return Err(VaultError::AuthenticationFailed);
     }
-    verify_block_pool_partition(conn, dek, &live_file_blocks)?;
+    if verify_blocks {
+        verify_block_pool_partition(conn, dek, &live_file_blocks)?;
+    }
     Ok(ScannedItems { records })
 }
 
@@ -3307,6 +3386,7 @@ fn initialize_with_enrollment(
         unlocked_slot_requires_keyfile,
         chaff_entries: Some(chaff_entries),
         last_data_version: Some(data_version),
+        verified_data_version: std::cell::Cell::new(Some(data_version)),
         clock: HlcClock::new()?,
         folder_clocks: std::collections::BTreeMap::new(),
         hlc_seeded: true,

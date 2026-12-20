@@ -68,9 +68,9 @@ function optional(value) {
 function parseSerial(value) {
   const trimmed = value.trim();
   if (!trimmed) return null;
-  if (!/^[0-9]+$/.test(trimmed)) throw new Error("YubiKey serial must be a whole number from 0 to 4294967295.");
+  if (!/^[0-9]+$/.test(trimmed)) throw new Error("YubiKey serial must be a whole number from 1 to 4294967295.");
   const parsed = Number(trimmed);
-  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 4294967295) throw new Error("YubiKey serial is out of range.");
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 4294967295) throw new Error("YubiKey serial is out of range.");
   return parsed;
 }
 
@@ -289,6 +289,7 @@ function addCustomField(field = null, existingIndex = null) {
   }
   const copy = makeButton("Copy", async () => {
     if (kind.value === "hidden") await copyFieldSecret(value.id, async () => {
+      if (existingIndex === null || !currentItem) return value.value;
       const response = await invoke("get_item", { id: currentItem.id, reveal: true });
       return response.item.custom_fields?.[existingIndex]?.value || "";
     }, "Hidden field copied; clipboard clears in 20 seconds.");
@@ -298,11 +299,14 @@ function addCustomField(field = null, existingIndex = null) {
   const remove = makeButton("Remove", () => row.remove(), "danger");
   kind.addEventListener("change", () => {
     const hidden = kind.value === "hidden";
+    const wasHidden = value.dataset.itemSecret === "true";
     if (!hidden && value.dataset.itemSecret === "true" && value.dataset.present === "true" && !value.value) {
       kind.value = "hidden";
       notify("Click the eye icon to reveal a hidden field before changing its type, or click Remove.", true);
       return;
     }
+    value.dataset.dirty = "true";
+    if (wasHidden && !hidden) value.dataset.present = "false";
     value.type = hidden ? "password" : "text";
     if (hidden) {
       value.dataset.secret = "true";
@@ -795,7 +799,9 @@ async function loadPasswordHistory() {
       const actions = document.createElement("div");
       actions.className = "row";
       actions.append(
-        makeButton("Copy", () => copy_secret(entry.password, "Previous password copied; clipboard clears in 20 seconds."), "icon"),
+        makeButton("Copy", () => copy_secret(entry.password, "Previous password copied; clipboard clears in 20 seconds."), "icon")
+      );
+      if (["login", "ssh_key", "api_credential"].includes(byId("item-type").value)) actions.append(
         makeButton("Restore", () => {
           const password = byId("item-password");
           password.value = entry.password;
@@ -1830,7 +1836,8 @@ byId("sync-merge-action").addEventListener("click", async () => {
     const response = await invoke("sync_merge", { inputPath });
     const report = response.report;
     await refreshAll();
-    notify(`Merged ${report.inserted} new, ${report.merged} updated items. ${report.unchanged} unchanged.`);
+    const skipped = report.skipped_invalid > 0 ? ` Skipped ${report.skipped_invalid} invalid or stale peer bundle(s).` : "";
+    notify(`Merged ${report.inserted} new, ${report.merged} updated items. ${report.unchanged} unchanged.${skipped}`);
   } catch (error) { notify(friendlyError(error), true); }
 });
 async function syncWithDirectory(folderId) {
@@ -1839,7 +1846,8 @@ async function syncWithDirectory(folderId) {
   try {
     const response = await invoke("sync_directory", { syncDir, folderId });
     await refreshAll();
-    notify(`Directory sync complete: ${response.report.inserted} new, ${response.report.merged} merged, ${response.report.unchanged} unchanged.`);
+    const skipped = response.report.skipped_invalid > 0 ? ` Skipped ${response.report.skipped_invalid} invalid or stale peer bundle(s).` : "";
+    notify(`Directory sync complete: ${response.report.inserted} new, ${response.report.merged} merged, ${response.report.unchanged} unchanged.${skipped}`);
   } catch (error) { notify(friendlyError(error), true); }
 }
 byId("directory-sync-action").addEventListener("click", () => syncWithDirectory(null));
@@ -2312,15 +2320,16 @@ function syncForegroundState() {
 }
 
 window.__TAURI__?.event?.listen?.("coyote-window-hidden", () => {
+  const canSoftLock = sessionState === "soft_locked" || (sessionState === "unlocked" && Boolean(inspection?.biometric_available));
   scrubAllSecrets();
   closeAllModals();
-  sessionState = "soft_locked";
+  sessionState = canSoftLock ? "soft_locked" : "cold_locked";
   showMasterPassword = false;
   byId("navigation").hidden = true;
-  byId("state-label").textContent = "Locked · quick resume";
+  byId("state-label").textContent = canSoftLock ? "Locked · quick resume" : "Locked";
   byId("state-dot").style.background = "#edb163";
-  byId("lock-button").hidden = false;
-  byId("lock-button").textContent = "Cold lock";
+  byId("lock-button").hidden = !canSoftLock;
+  byId("lock-button").textContent = canSoftLock ? "Cold lock" : "Lock now";
   selectAuthMode("unlock");
   showView("auth");
   byId("auth-tabs").hidden = false;

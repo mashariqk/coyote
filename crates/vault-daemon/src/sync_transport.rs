@@ -78,12 +78,22 @@ pub fn is_invalid_peer_bundle_error(error: &VaultError) -> bool {
 
 pub fn sender_outbox_id(state_dir: &Path) -> Result<Uuid, VaultError> {
     let id_path = state_dir.join("sync-outbox-id");
+    match fs::symlink_metadata(&id_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 128 {
+                return Err(VaultError::Crypto("invalid sync outbox identity file"));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(VaultError::Io(error)),
+    }
     match fs::read_to_string(&id_path) {
         Ok(text) => text
             .trim_ascii()
             .parse::<Uuid>()
             .map_err(|_| VaultError::Serialization),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::biometrics::create_private_directory(state_dir)?;
             let id = Uuid::new_v4();
             crate::ipc::write_new_private_file(&id_path, id.to_string().as_bytes())?;
             Ok(id)

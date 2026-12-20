@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
 };
@@ -13,6 +13,34 @@ use coyote_vault_core::{
 };
 use rpassword as _;
 use zeroize::{Zeroize, Zeroizing};
+
+fn is_trusted_ykman_binary(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0
+            || metadata.permissions().mode() & 0o002 != 0
+            || std::fs::symlink_metadata(path)
+                .is_ok_and(|raw| raw.permissions().mode() & 0o002 != 0)
+            || path
+                .parent()
+                .and_then(|parent| std::fs::metadata(parent).ok())
+                .is_none_or(|parent| parent.permissions().mode() & 0o002 != 0)
+        {
+            return false;
+        }
+    }
+    true
+}
 
 pub trait HardwareProviderFactory: Send + Sync {
     fn create(
@@ -103,49 +131,49 @@ impl SystemHardwareProvider {
 
     fn locate_trusted_ykman() -> Option<PathBuf> {
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let candidates = [
-                PathBuf::from("/opt/homebrew/bin/ykman"),
-                PathBuf::from("/usr/local/bin/ykman"),
-                PathBuf::from("/usr/bin/ykman"),
-                PathBuf::from("/snap/bin/ykman"),
-            ];
-            for path in candidates {
-                if let Ok(meta) = std::fs::metadata(&path)
-                    && meta.is_file()
-                    && meta.permissions().mode() & 0o022 == 0
-                    && path
-                        .parent()
-                        .and_then(|parent| std::fs::metadata(parent).ok())
-                        .is_some_and(|dir_meta| dir_meta.permissions().mode() & 0o022 == 0)
-                {
-                    return Some(path);
+        let candidates = [
+            "/opt/homebrew/bin/ykman",
+            "/usr/local/bin/ykman",
+            "/opt/local/bin/ykman",
+            "/usr/bin/ykman",
+            "/bin/ykman",
+            "/snap/bin/ykman",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+        #[cfg(windows)]
+        let candidates = {
+            let mut candidates = Vec::new();
+            for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+                if let Some(base) = std::env::var_os(variable) {
+                    for directory in ["YubiKey Manager", "YubiKey Manager CLI"] {
+                        candidates.push(
+                            PathBuf::from(&base)
+                                .join("Yubico")
+                                .join(directory)
+                                .join("ykman.exe"),
+                        );
+                    }
                 }
             }
-            None
+            candidates
+        };
+        if let Some(path) = candidates
+            .into_iter()
+            .find(|path| is_trusted_ykman_binary(path))
+        {
+            return Some(path);
         }
         #[cfg(windows)]
-        {
-            let mut candidates = Vec::new();
-            if let Some(pf) = std::env::var_os("ProgramFiles") {
-                candidates.push(
-                    PathBuf::from(pf)
-                        .join("Yubico")
-                        .join("YubiKey Manager")
-                        .join("ykman.exe"),
-                );
-            }
-            if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
-                candidates.push(
-                    PathBuf::from(pf86)
-                        .join("Yubico")
-                        .join("YubiKey Manager")
-                        .join("ykman.exe"),
-                );
-            }
-            candidates.into_iter().find(|path| path.is_file())
-        }
+        let binary_name = "ykman.exe";
+        #[cfg(not(windows))]
+        let binary_name = "ykman";
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(binary_name))
+            .find(|path| is_trusted_ykman_binary(path))
     }
 
     fn connected_otp_serials(&self) -> Option<Vec<u32>> {
@@ -263,7 +291,7 @@ impl SystemHardwareProvider {
             return Ok(Zeroizing::new(String::new()));
         }
         use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() && !std::io::stderr().is_terminal() {
+        if !std::io::stdin().is_terminal() {
             return Err(VaultError::HardwareKey(
                 "interactive TTY is required to prompt for FIDO2 PIN".into(),
             ));
@@ -418,4 +446,38 @@ impl HardwareKeyProvider for SystemHardwareProvider {
 fn fido2_device() -> Result<ctap_hid_fido2::FidoKeyHid, VaultError> {
     ctap_hid_fido2::FidoKeyHidFactory::create(&ctap_hid_fido2::LibCfg::init())
         .map_err(|_| VaultError::HardwareKey("FIDO2 YubiKey not found or busy".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_trusted_ykman_binary;
+
+    #[test]
+    fn trusted_ykman_rejects_relative_paths() {
+        assert!(!is_trusted_ykman_binary(std::path::Path::new("ykman")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_ykman_checks_executable_file_and_parent_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("ykman");
+        std::fs::write(&path, b"test executable").unwrap();
+        for mode in [0o775, 0o700] {
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(is_trusted_ykman_binary(&path));
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_trusted_ykman_binary(&path));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_trusted_ykman_binary(&path));
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_trusted_ykman_binary(&path));
+    }
 }

@@ -427,21 +427,29 @@ fn serve_connection(
     }
     let mut expected_sequence = 0u64;
     loop {
-        let frame_timeout = if expected_sequence == 0 {
-            Duration::from_secs(5)
+        let envelope = if expected_sequence == 0 {
+            read_frame_bounded(
+                &mut stream,
+                MAX_REQUEST_FRAME_BYTES,
+                Some(Duration::from_secs(5)),
+            )
         } else {
-            Duration::from_secs(60)
+            read_frame_after_idle(
+                &mut stream,
+                MAX_REQUEST_FRAME_BYTES,
+                Duration::from_secs(60),
+                Duration::from_secs(5),
+            )
         };
-        let envelope =
-            match read_frame_bounded(&mut stream, MAX_REQUEST_FRAME_BYTES, Some(frame_timeout)) {
-                Ok(Some(frame)) => frame,
-                Ok(None) | Err(_) => return,
-            };
+        let envelope = match envelope {
+            Ok(Some(frame)) => frame,
+            Ok(None) | Err(_) => return,
+        };
         let Ok(request) = receive_request(&ipc_key, &connection_id, expected_sequence, &envelope)
         else {
             return;
         };
-        if expected_sequence == 0 && stream.set_timeouts(Duration::from_secs(60)).is_err() {
+        if stream.set_timeouts(Duration::from_secs(60)).is_err() {
             return;
         }
         let shutdown = matches!(request, DaemonRequest::Shutdown);
@@ -587,15 +595,55 @@ impl DaemonClient {
     }
 
     pub fn open_channel(&self) -> Result<IpcChannel, VaultError> {
-        let mut stream = connect_endpoint(&self.runtime_dir, &self.endpoint)?;
+        self.open_channel_with_timeout(Duration::from_secs(5), Duration::from_secs(300))
+    }
+
+    pub fn open_channel_with_timeout(
+        &self,
+        handshake_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<IpcChannel, VaultError> {
+        let mut stream = connect_endpoint(&self.runtime_dir, &self.endpoint, handshake_timeout)?;
         let mut id = [0u8; 16];
-        stream.read_exact(&mut id)?;
+        if !read_exact_with_deadline(
+            &mut stream,
+            &mut id,
+            Some(Instant::now() + handshake_timeout),
+            false,
+        )? {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        stream.set_timeouts(io_timeout)?;
         let connection_id = Uuid::from_bytes(id);
         Ok(IpcChannel {
             stream,
             connection_id,
             ipc_key: Arc::clone(&self.ipc_key),
         })
+    }
+
+    pub fn probe_status(
+        runtime_dir: &Path,
+        timeout: Duration,
+    ) -> Result<(Self, crate::protocol::DaemonStatus), VaultError> {
+        let client = Self::connect(runtime_dir)?;
+        let mut channel = client.open_channel_with_timeout(timeout, timeout)?;
+        channel.send_request(0, &DaemonRequest::Status)?;
+        let envelope = read_frame_bounded(&mut channel.stream, MAX_IPC_FRAME_BYTES, Some(timeout))?
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let plaintext = aead_open_with_subkey(
+            channel.ipc_key.expose(),
+            RESPONSE_SUBKEY,
+            &envelope,
+            &frame_aad(RESPONSE_AAD, &channel.connection_id, 0),
+        )?;
+        let response: DaemonResponse =
+            serde_json::from_slice(&plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
+        if let DaemonResponse::Status { ref status } = response {
+            Ok((client, status.clone()))
+        } else {
+            Err(VaultError::AuthenticationFailed)
+        }
     }
 }
 
@@ -769,6 +817,40 @@ fn read_frame_bounded(
         .map_err(|_| VaultError::AuthenticationFailed)
 }
 
+fn read_frame_after_idle(
+    stream: &mut Box<dyn IoStream>,
+    max_bytes: usize,
+    idle_timeout: Duration,
+    frame_timeout: Duration,
+) -> Result<Option<DerivedAeadEnvelope>, VaultError> {
+    stream.set_timeouts(idle_timeout)?;
+    let mut length = [0u8; 4];
+    let Some(first) = length.get_mut(..1) else {
+        return Err(VaultError::AuthenticationFailed);
+    };
+    if !read_exact_with_deadline(stream, first, Some(Instant::now() + idle_timeout), true)? {
+        return Ok(None);
+    }
+    let deadline = Some(Instant::now() + frame_timeout);
+    let Some(remaining) = length.get_mut(1..) else {
+        return Err(VaultError::AuthenticationFailed);
+    };
+    if !read_exact_with_deadline(stream, remaining, deadline, false)? {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let length = u32::from_le_bytes(length) as usize;
+    if length == 0 || length > max_bytes {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut serialized = Zeroizing::new(vec![0u8; length]);
+    if !read_exact_with_deadline(stream, &mut serialized, deadline, false)? {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    serde_json::from_slice(&serialized)
+        .map(Some)
+        .map_err(|_| VaultError::AuthenticationFailed)
+}
+
 pub fn auth_file_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("coyoted.auth")
 }
@@ -811,15 +893,19 @@ fn read_auth(runtime_dir: &Path) -> Result<AuthBootstrapFile, VaultError> {
     Ok(auth)
 }
 
-fn connect_endpoint(runtime_dir: &Path, endpoint: &str) -> Result<Box<dyn IoStream>, VaultError> {
+fn connect_endpoint(
+    runtime_dir: &Path,
+    endpoint: &str,
+    handshake_timeout: Duration,
+) -> Result<Box<dyn IoStream>, VaultError> {
     #[cfg(unix)]
     {
         if endpoint != endpoint_string(runtime_dir) {
             return Err(VaultError::AuthenticationFailed);
         }
         let stream = UnixStream::connect(socket_path(runtime_dir))?;
-        stream.set_read_timeout(Some(Duration::from_secs(300)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(300)))?;
+        stream.set_read_timeout(Some(handshake_timeout))?;
+        stream.set_write_timeout(Some(handshake_timeout))?;
         Ok(Box::new(stream))
     }
     #[cfg(windows)]
@@ -831,9 +917,9 @@ fn connect_endpoint(runtime_dir: &Path, endpoint: &str) -> Result<Box<dyn IoStre
         if !address.ip().is_loopback() {
             return Err(VaultError::AuthenticationFailed);
         }
-        let stream = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
-        stream.set_read_timeout(Some(Duration::from_secs(300)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(300)))?;
+        let stream = TcpStream::connect_timeout(&address, handshake_timeout)?;
+        stream.set_read_timeout(Some(handshake_timeout))?;
+        stream.set_write_timeout(Some(handshake_timeout))?;
         Ok(Box::new(stream))
     }
 }
@@ -848,10 +934,7 @@ fn prepare_stale_endpoint(runtime_dir: &Path) -> Result<(), VaultError> {
     }
     #[cfg(windows)]
     if auth_file_path(runtime_dir).symlink_metadata().is_ok()
-        && let Ok(auth) = read_auth(runtime_dir)
-        && let Ok(address) = auth.endpoint.parse::<std::net::SocketAddr>()
-        && address.ip().is_loopback()
-        && TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok()
+        && DaemonClient::probe_status(runtime_dir, Duration::from_secs(2)).is_ok()
     {
         return Err(VaultError::Crypto("coyoted is already running"));
     }

@@ -2870,6 +2870,84 @@ fn test_pqc_shared_folder_file_sharing_epoch_revocation_and_cross_folder_attachm
     assert_eq!(bob.get_item(&personal).unwrap().title, "personal");
 }
 
+#[test]
+fn test_external_sqlite_writes_invalidate_pool_verification_for_open_vault() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("external-data-version.vault");
+    let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
+    let item_id = vault
+        .add_item(&record("cached-item", "user", "password"))
+        .unwrap();
+    let file_id = vault
+        .add_file(file_input(
+            "cached.bin",
+            b"cached file contents",
+            None,
+            None,
+        ))
+        .unwrap();
+    vault.get_item(&item_id).unwrap();
+    vault.list_summaries().unwrap();
+
+    let tamper_block = || {
+        let conn = Connection::open(&path).unwrap();
+        let (id, mut ciphertext): (String, Vec<u8>) = conn
+            .query_row(
+                "SELECT block_id, ciphertext FROM vault_blocks ORDER BY block_id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let original = ciphertext.clone();
+        *ciphertext.first_mut().unwrap() ^= 1;
+        conn.execute(
+            "UPDATE vault_blocks SET ciphertext = ?1 WHERE block_id = ?2",
+            params![&ciphertext, &id],
+        )
+        .unwrap();
+        (id, original)
+    };
+    let restore_block = |(id, ciphertext): (String, Vec<u8>)| {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE vault_blocks SET ciphertext = ?1 WHERE block_id = ?2",
+            params![ciphertext, id],
+        )
+        .unwrap();
+    };
+    let (block_id, original_block) = tamper_block();
+    assert_authentication_failed(vault.get_item(&item_id));
+    restore_block((block_id, original_block));
+    drop(vault);
+
+    let vault = open_vault(&path, OLD_PASSWORD, &key).unwrap();
+    vault.get_item(&item_id).unwrap();
+    vault.list_summaries().unwrap();
+    let (block_id, original_block) = tamper_block();
+    assert_authentication_failed(vault.get_file(&file_id));
+    restore_block((block_id, original_block));
+    drop(vault);
+
+    let vault = open_vault(&path, OLD_PASSWORD, &key).unwrap();
+    vault.get_item(&item_id).unwrap();
+    vault.list_summaries().unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let (id, mut ciphertext): (String, Vec<u8>) = conn
+        .query_row(
+            "SELECT id, ciphertext FROM vault_items WHERE id NOT IN (?1, ?2) ORDER BY id LIMIT 1",
+            params![item_id.to_string(), file_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    *ciphertext.first_mut().unwrap() ^= 1;
+    conn.execute(
+        "UPDATE vault_items SET ciphertext = ?1 WHERE id = ?2",
+        params![ciphertext, id],
+    )
+    .unwrap();
+    assert_authentication_failed(vault.list_summaries());
+}
+
 type RowSnapshot = HashMap<Uuid, (Vec<u8>, Vec<u8>, Vec<u8>)>;
 
 fn snapshot_rows(path: &Path) -> RowSnapshot {

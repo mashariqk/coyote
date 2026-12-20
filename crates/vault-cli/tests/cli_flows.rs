@@ -321,6 +321,53 @@ fn sync_and_folder_paths_fail_before_password_prompts() {
 }
 
 #[test]
+fn empty_titles_and_zero_yubikey_serials_fail_before_password_prompts() {
+    let directory = TempDir::new().unwrap();
+    let empty_title = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["add", "--title", ""])
+        .output()
+        .unwrap();
+    assert!(!empty_title.status.success());
+    assert!(String::from_utf8_lossy(&empty_title.stderr).contains("item text"));
+    assert!(!String::from_utf8_lossy(&empty_title.stderr).contains("Master Password"));
+
+    for arguments in [
+        vec!["add", "--title", "Example", "--yubikey-serial", "0"],
+        vec!["slot", "add", "--new-yubikey-serial", "0"],
+    ] {
+        let output = Command::new(binary())
+            .current_dir(directory.path())
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("Master Password"));
+    }
+}
+
+#[test]
+fn sync_directory_missing_state_dir_reaches_tty_check_without_side_effects() {
+    let directory = TempDir::new().unwrap();
+    let sync_root = directory.path().join("sync");
+    fs::create_dir(&sync_root).unwrap();
+    let state_dir = directory.path().join("missing/nested/state");
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["sync", "dir"])
+        .arg(&sync_root)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to read password from TTY"));
+    assert!(!stderr.contains("No such file or directory"));
+    assert!(!directory.path().join("missing").exists());
+}
+
+#[test]
 fn slot_add_rejects_missing_explicit_new_factor_before_unlock() {
     let directory = TempDir::new().unwrap();
     let output = Command::new(binary())

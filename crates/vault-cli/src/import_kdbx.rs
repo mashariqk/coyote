@@ -42,6 +42,9 @@ const KDF_UUID_ARGON2ID: [u8; 16] = [
 const KDF_UUID_AES: [u8; 16] = [
     0xC9, 0xD9, 0xF3, 0x9A, 0x62, 0x8A, 0x44, 0x60, 0xBF, 0x74, 0x0D, 0x08, 0xC1, 0x8A, 0x4F, 0xEA,
 ];
+const KDF_UUID_AES_KDBX41: [u8; 16] = [
+    0x7C, 0x02, 0xBB, 0x82, 0x79, 0xA7, 0x4A, 0xC0, 0x92, 0x7D, 0x11, 0x4A, 0x00, 0x64, 0x82, 0x38,
+];
 
 #[cfg(test)]
 pub struct KdbxImportOptions {
@@ -57,6 +60,7 @@ pub struct KdbxImportReport {
     pub skipped_recycle_bin: usize,
     pub skipped_oversized_attachments: usize,
     pub skipped_excess_attachments: usize,
+    pub truncated_fields: usize,
 }
 
 pub struct ExtractedKdbxBatch {
@@ -66,6 +70,7 @@ pub struct ExtractedKdbxBatch {
     pub skipped_recycle_bin: usize,
     pub skipped_oversized_attachments: usize,
     pub skipped_excess_attachments: usize,
+    pub truncated_fields: usize,
 }
 
 pub type ImportedAttachments = Vec<(String, Zeroizing<Vec<u8>>)>;
@@ -78,6 +83,7 @@ struct ImportStats {
     skipped_recycle_bin: usize,
     skipped_oversized_attachments: usize,
     skipped_excess_attachments: usize,
+    truncated_fields: usize,
 }
 
 pub fn validate_kdbx_paths(
@@ -183,6 +189,7 @@ pub fn extract_kdbx_with_credentials(
         skipped_recycle_bin: stats.skipped_recycle_bin,
         skipped_oversized_attachments: stats.skipped_oversized_attachments,
         skipped_excess_attachments: stats.skipped_excess_attachments,
+        truncated_fields: stats.truncated_fields,
     })
 }
 
@@ -238,6 +245,7 @@ pub fn import_kdbx_with_credentials(
         skipped_recycle_bin: batch.skipped_recycle_bin,
         skipped_oversized_attachments: batch.skipped_oversized_attachments,
         skipped_excess_attachments: batch.skipped_excess_attachments,
+        truncated_fields: batch.truncated_fields,
     };
     if !options.dry_run {
         let entries: Vec<EntryWithAttachments> = batch
@@ -403,7 +411,7 @@ fn validate_kdbx4_kdf_parameters(dict: &[u8]) -> anyhow::Result<()> {
                     );
                 }
                 return Ok(());
-            } else if uuid == KDF_UUID_AES {
+            } else if uuid == KDF_UUID_AES || uuid == KDF_UUID_AES_KDBX41 {
                 let rounds =
                     aes_rounds.ok_or_else(|| anyhow!("KDBX AES-KDF parameters missing rounds"))?;
                 if !(1..=MAX_KDBX_AES_ROUNDS).contains(&rounds) {
@@ -548,9 +556,8 @@ fn visit_group(
         if stats.records.len() >= MAX_KDBX_ENTRIES {
             bail!("KDBX database exceeds maximum importable entry count ({MAX_KDBX_ENTRIES})");
         }
-        stats
-            .records
-            .push(map_entry(&entry, &path, updated_at_unix));
+        let record = map_entry(&entry, &path, updated_at_unix, &mut stats.truncated_fields);
+        stats.records.push(record);
         let mut entry_attachments = Vec::new();
         for (name, attachment) in entry.attachments_named() {
             let bytes = attachment.data.get().as_slice();
@@ -720,7 +727,6 @@ fn sanitize_imported_username(raw: &str) -> String {
                 character
             }
         })
-        .take(4_096)
         .collect()
 }
 
@@ -746,15 +752,21 @@ fn normalize_imported_multiline(raw: &str, out: &mut String) {
     }
 }
 
-fn clamp_chars(value: String, max_chars: usize) -> String {
+fn clamp_chars(value: String, max_chars: usize, truncated_fields: &mut usize) -> String {
     if value.chars().count() <= max_chars {
         value
     } else {
+        *truncated_fields = truncated_fields.saturating_add(1);
         value.chars().take(max_chars).collect()
     }
 }
 
-fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64) -> VaultRecord {
+fn map_entry(
+    entry: &keepass::db::Entry,
+    group_path: &str,
+    updated_at_unix: i64,
+    truncated_fields: &mut usize,
+) -> VaultRecord {
     let title = sanitize_imported_single_line(entry.get_title().unwrap_or(""));
     let title = if title.is_empty() {
         "Untitled".to_owned()
@@ -768,12 +780,13 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
             format!("{group_path} / {title}")
         },
         4_096,
+        truncated_fields,
     );
     let url = entry
         .get_url()
         .map(sanitize_imported_single_line)
         .filter(|url| !url.is_empty())
-        .map(|url| clamp_chars(url, 65_536));
+        .map(|url| clamp_chars(url, 65_536, truncated_fields));
     let base_notes = entry.get(keepass::db::fields::NOTES).unwrap_or("").trim();
     let (totp, consumed_otp_fields) = extract_totp(entry);
     let mut custom: Vec<(&String, &str)> = entry
@@ -816,11 +829,27 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
         normalize_imported_multiline(value, &mut notes);
     }
 
+    let username = clamp_chars(
+        sanitize_imported_username(entry.get_username().unwrap_or("")),
+        4_096,
+        truncated_fields,
+    );
+    if notes.chars().count() > 65_536 {
+        *truncated_fields = truncated_fields.saturating_add(1);
+    }
+    let notes = if notes.is_empty() {
+        None
+    } else if notes.chars().count() <= 65_536 {
+        Some(std::mem::take(&mut *notes))
+    } else {
+        Some(notes.chars().take(65_536).collect())
+    };
+
     VaultRecord {
         kind: RecordKind::Real,
         revision: 1,
         title,
-        username: sanitize_imported_username(entry.get_username().unwrap_or("")),
+        username,
         password: entry.get_password().unwrap_or("").to_owned(),
         item_type: coyote_vault_core::envelope::ItemType::Login,
         totp,
@@ -829,13 +858,7 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
         password_history: Vec::new(),
         history_cleared_hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         url,
-        notes: if notes.is_empty() {
-            None
-        } else if notes.chars().count() <= 65_536 {
-            Some(std::mem::take(&mut *notes))
-        } else {
-            Some(notes.chars().take(65_536).collect())
-        },
+        notes,
         updated_at_unix,
         folder_id: None,
         hlc: coyote_vault_core::sync::HlcTimestamp::default(),
@@ -873,7 +896,8 @@ mod tests {
         });
         let root = database.root();
         let entry = root.entries().next().unwrap();
-        let record = map_entry(&entry, "", 1_700_000_000);
+        let mut truncated_fields = 0;
+        let record = map_entry(&entry, "", 1_700_000_000, &mut truncated_fields);
 
         assert_eq!(record.title, "Title With  Controls");
         assert_eq!(record.username, "user  name");
@@ -911,7 +935,8 @@ mod tests {
         });
         let root = database.root();
         let entry = root.entries().next().unwrap();
-        let record = map_entry(&entry, "", 1_700_000_000);
+        let mut truncated_fields = 0;
+        let record = map_entry(&entry, "", 1_700_000_000, &mut truncated_fields);
         let totp = record.totp.as_deref().unwrap();
         assert!(totp.contains("secret=JBSWY3DPEHPK3PXP"));
         assert!(totp.contains("algorithm=HMAC-SHA-256"));
@@ -1213,6 +1238,59 @@ mod tests {
         haystack
             .windows(needle.len())
             .any(|window| window == needle)
+    }
+
+    #[test]
+    fn kdbx41_aes_kdf_uuid_is_accepted_with_bounded_rounds() {
+        fn append_field(dict: &mut Vec<u8>, value_type: u8, key: &str, value: &[u8]) {
+            dict.push(value_type);
+            dict.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            dict.extend_from_slice(key.as_bytes());
+            dict.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            dict.extend_from_slice(value);
+        }
+        for uuid in [KDF_UUID_AES, KDF_UUID_AES_KDBX41] {
+            let mut dict = vec![0x00, 0x01];
+            append_field(&mut dict, 0x42, "$UUID", &uuid);
+            append_field(&mut dict, 0x05, "R", &1_000_000u64.to_le_bytes());
+            dict.push(0);
+            validate_kdbx4_kdf_parameters(&dict).unwrap();
+            let mut header = Vec::new();
+            header.extend_from_slice(&KDBX_SIG_PRIMARY);
+            header.extend_from_slice(&KDBX_SIG_SECONDARY);
+            header.extend_from_slice(&1u16.to_le_bytes());
+            header.extend_from_slice(&4u16.to_le_bytes());
+            header.push(11);
+            header.extend_from_slice(&(dict.len() as u32).to_le_bytes());
+            header.extend_from_slice(&dict);
+            header.push(0);
+            header.extend_from_slice(&4u32.to_le_bytes());
+            header.extend_from_slice(b"\r\n\r\n");
+            validate_kdbx_outer_header(&header).unwrap();
+        }
+    }
+
+    #[test]
+    fn kdbx_import_counts_every_clamped_text_field() {
+        let mut database = Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "t".repeat(4_097));
+            entry.set_unprotected(fields::USERNAME, "u".repeat(4_097));
+            entry.set_unprotected(fields::URL, "u".repeat(65_537));
+            entry.set_unprotected(fields::NOTES, "n".repeat(65_537));
+            entry.set_protected(fields::PASSWORD, ENTRY_PASSWORD);
+        });
+        let root = database.root();
+        let entry = root.entries().next().unwrap();
+        let mut truncated_fields = 0;
+        let record = map_entry(&entry, "", 1_700_000_000, &mut truncated_fields);
+        assert_eq!(truncated_fields, 4);
+        assert_eq!(record.title.chars().count(), 4_096);
+        assert_eq!(record.username.chars().count(), 4_096);
+        assert_eq!(record.url.as_deref().unwrap().chars().count(), 65_536);
+        assert_eq!(record.notes.as_deref().unwrap().chars().count(), 65_536);
+        assert_eq!(record.password, ENTRY_PASSWORD);
+        record.validate_real_payload().unwrap();
     }
 
     #[test]
