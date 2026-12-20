@@ -138,21 +138,57 @@ impl FieldClocks {
             .max(self.custom_fields)
     }
 
-    pub fn without_unused_rich_clocks(mut self, record: &VaultRecord) -> Self {
-        if record.totp.is_none() {
-            self.totp = HlcTimestamp::default();
+    pub fn baseline_for_record(record: &VaultRecord, ts: HlcTimestamp) -> Self {
+        Self {
+            title: ts,
+            username: ts,
+            password: ts,
+            url: ts,
+            notes: ts,
+            folder: ts,
+            totp: if record.totp.is_some() {
+                ts
+            } else {
+                HlcTimestamp::default()
+            },
+            details: if !record.item_type.is_login() || record.details.is_some() {
+                ts
+            } else {
+                HlcTimestamp::default()
+            },
+            custom_fields: if record.custom_fields.is_empty() {
+                HlcTimestamp::default()
+            } else {
+                ts
+            },
         }
-        if record.item_type.is_login() && record.details.is_none() {
-            self.details = HlcTimestamp::default();
-        }
-        if record.custom_fields.is_empty() {
-            self.custom_fields = HlcTimestamp::default();
-        }
-        self
     }
 
-    pub fn into_normalized_option(self, record_hlc: HlcTimestamp) -> Option<Self> {
-        if self == Self::uniform(record_hlc) {
+    pub fn for_record(record: &VaultRecord) -> Self {
+        if let Some(mut clocks) = record.clocks {
+            if record.totp.is_some() && clocks.totp.is_zero() {
+                clocks.totp = record.hlc;
+            }
+            if (!record.item_type.is_login() || record.details.is_some())
+                && clocks.details.is_zero()
+            {
+                clocks.details = record.hlc;
+            }
+            if !record.custom_fields.is_empty() && clocks.custom_fields.is_zero() {
+                clocks.custom_fields = record.hlc;
+            }
+            clocks
+        } else {
+            Self::baseline_for_record(record, record.hlc)
+        }
+    }
+
+    pub fn into_normalized_option_for_record(
+        self,
+        record: &VaultRecord,
+        record_hlc: HlcTimestamp,
+    ) -> Option<Self> {
+        if self == Self::baseline_for_record(record, record_hlc) {
             None
         } else {
             Some(self)
@@ -366,15 +402,8 @@ fn same_semantic_state(left: &VaultRecord, right: &VaultRecord) -> bool {
     right.revision = 0;
     left.updated_at_unix = 0;
     right.updated_at_unix = 0;
-    left.clocks = Some(
-        left.clocks
-            .unwrap_or_else(|| FieldClocks::uniform(left.hlc)),
-    );
-    right.clocks = Some(
-        right
-            .clocks
-            .unwrap_or_else(|| FieldClocks::uniform(right.hlc)),
-    );
+    left.clocks = Some(FieldClocks::for_record(&left));
+    right.clocks = Some(FieldClocks::for_record(&right));
     if let Some(file) = &mut left.file {
         file.local_storage = None;
     }
@@ -484,21 +513,14 @@ fn merge_real_records(
     local: &VaultRecord,
     remote: &VaultRecord,
 ) -> Result<VaultRecord, VaultError> {
-    let local_clocks = local
-        .clocks
-        .unwrap_or_else(|| FieldClocks::uniform(local.hlc));
-    let remote_clocks = remote
-        .clocks
-        .unwrap_or_else(|| FieldClocks::uniform(remote.hlc));
-    let effective = |clock: HlcTimestamp, fallback: HlcTimestamp| {
-        if clock.is_zero() { fallback } else { clock }
-    };
-    let local_totp_clock = effective(local_clocks.totp, local.hlc);
-    let remote_totp_clock = effective(remote_clocks.totp, remote.hlc);
-    let local_details_clock = effective(local_clocks.details, local.hlc);
-    let remote_details_clock = effective(remote_clocks.details, remote.hlc);
-    let local_custom_clock = effective(local_clocks.custom_fields, local.hlc);
-    let remote_custom_clock = effective(remote_clocks.custom_fields, remote.hlc);
+    let local_clocks = FieldClocks::for_record(local);
+    let remote_clocks = FieldClocks::for_record(remote);
+    let local_totp_clock = local_clocks.totp;
+    let remote_totp_clock = remote_clocks.totp;
+    let local_details_clock = local_clocks.details;
+    let remote_details_clock = remote_clocks.details;
+    let local_custom_clock = local_clocks.custom_fields;
+    let remote_custom_clock = remote_clocks.custom_fields;
     let (_, title, title_clock) = choose_field(
         &local.title,
         &remote.title,
@@ -569,7 +591,12 @@ fn merge_real_records(
         } else {
             (&local.password, local_clocks.password)
         };
-        if !losing_password.is_empty() && losing_password != &password {
+        if !losing_password.is_empty()
+            && losing_password != &password
+            && !history.iter().any(|entry| {
+                entry.password == *losing_password && entry.replaced_hlc >= losing_clock
+            })
+        {
             history.push(PasswordHistoryEntry {
                 password: losing_password.clone(),
                 replaced_at_unix: local.updated_at_unix.max(remote.updated_at_unix),
@@ -595,9 +622,7 @@ fn merge_real_records(
     merged.folder_id = folder_id;
     merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
     merged.hlc = merged.max_hlc().max(hlc);
-    merged.clocks = winning
-        .without_unused_rich_clocks(&merged)
-        .into_normalized_option(merged.hlc);
+    merged.clocks = winning.into_normalized_option_for_record(&merged, merged.hlc);
     merged.revision = if same_semantic_state(&merged, local) || same_semantic_state(&merged, remote)
     {
         local.revision.max(remote.revision)
@@ -623,12 +648,8 @@ fn merge_file_records(
         .file
         .as_ref()
         .ok_or(VaultError::AuthenticationFailed)?;
-    let local_clocks = local
-        .clocks
-        .unwrap_or_else(|| FieldClocks::uniform(local.hlc));
-    let remote_clocks = remote
-        .clocks
-        .unwrap_or_else(|| FieldClocks::uniform(remote.hlc));
+    let local_clocks = FieldClocks::for_record(local);
+    let remote_clocks = FieldClocks::for_record(remote);
     let (_, title, title_clock) = choose_field(
         &local.title,
         &remote.title,
@@ -712,7 +733,7 @@ fn merge_file_records(
     merged.folder_id = folder_id;
     merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
     merged.hlc = final_hlc;
-    merged.clocks = winning_clocks.into_normalized_option(final_hlc);
+    merged.clocks = winning_clocks.into_normalized_option_for_record(&merged, final_hlc);
     merged.file = Some(crate::files::FileMeta {
         parent_id,
         parent_hlc,

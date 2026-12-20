@@ -4177,3 +4177,102 @@ fn test_password_history_rotation_crdt_conflict_capture_clear_floor_and_wal_scru
         }
     }
 }
+
+#[test]
+fn test_rich_field_clock_deletion_history_fast_forward_and_clear_regressions() {
+    let ts = |wall_ms, node_id| HlcTimestamp {
+        wall_ms,
+        logical: 0,
+        node_id,
+    };
+    let base = record("base", "user", "pw");
+    let mut rich = base.clone();
+    rich.hlc = ts(2, 1);
+    rich.totp = Some("JBSWY3DPEHPK3PXP".into());
+    rich.custom_fields = vec![CustomField {
+        label: "hidden".into(),
+        kind: CustomFieldKind::Hidden,
+        value: "secret".into(),
+    }];
+    let mut rich_clocks = FieldClocks::baseline_for_record(&base, ts(1, 1));
+    rich_clocks.totp = ts(2, 1);
+    rich_clocks.custom_fields = ts(2, 1);
+    rich.clocks = Some(rich_clocks);
+    let mut notes = base.clone();
+    notes.notes = Some("offline notes".into());
+    notes.hlc = ts(3, 2);
+    let mut notes_clocks = FieldClocks::baseline_for_record(&base, ts(1, 2));
+    notes_clocks.notes = ts(3, 2);
+    notes.clocks = Some(notes_clocks);
+    for merged in [
+        merge_crdt_records(&rich, &notes).unwrap(),
+        merge_crdt_records(&notes, &rich).unwrap(),
+    ] {
+        assert_eq!(merged.totp.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert_eq!(merged.custom_fields, rich.custom_fields);
+        assert_eq!(merged.notes.as_deref(), Some("offline notes"));
+    }
+
+    let mut deleted = base.clone();
+    deleted.totp = None;
+    deleted.notes = Some("later local notes".into());
+    deleted.hlc = ts(4, 1);
+    let mut deleted_clocks = FieldClocks::baseline_for_record(&base, ts(1, 1));
+    deleted_clocks.totp = ts(2, 1);
+    deleted_clocks.notes = ts(4, 1);
+    deleted.clocks = Some(deleted_clocks);
+    let mut rotated = base.clone();
+    rotated.totp = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+    rotated.hlc = ts(3, 2);
+    let mut rotated_clocks = FieldClocks::baseline_for_record(&base, ts(1, 2));
+    rotated_clocks.totp = ts(3, 2);
+    rotated.clocks = Some(rotated_clocks);
+    for merged in [
+        merge_crdt_records(&deleted, &rotated).unwrap(),
+        merge_crdt_records(&rotated, &deleted).unwrap(),
+    ] {
+        assert_eq!(merged.totp.as_deref(), rotated.totp.as_deref());
+        assert_eq!(merged.notes.as_deref(), Some("later local notes"));
+    }
+
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("fast-forward-a.vault");
+    let bob_path = directory.path().join("fast-forward-b.vault");
+    let (mut alice, key) = init_vault(&alice_path, OLD_PASSWORD);
+    let id = alice.add_item(&record("fast", "user", "pw1")).unwrap();
+    fs::copy(&alice_path, &bob_path).unwrap();
+    let mut bob = open_vault(&bob_path, OLD_PASSWORD, &key).unwrap();
+    let mut rotated = alice.get_item(&id).unwrap();
+    rotated.password = "pw2".into();
+    alice.update_item(&id, &rotated).unwrap();
+    let before_revision = bob.get_item(&id).unwrap().revision;
+    bob.merge_sync_bundle(&alice.export_sync_bundle().unwrap())
+        .unwrap();
+    let merged = bob.get_item(&id).unwrap();
+    assert_eq!(merged.password, "pw2");
+    assert_eq!(merged.password_history.len(), 1);
+    assert_eq!(merged.password_history[0].password, "pw1");
+    assert_eq!(merged.revision, before_revision + 1);
+
+    let clear_path = directory.path().join("clear-clock-a.vault");
+    let clear_peer_path = directory.path().join("clear-clock-b.vault");
+    let (mut local, clear_key) = init_vault(&clear_path, OLD_PASSWORD);
+    let id = local.add_item(&record("clear", "user", "pw")).unwrap();
+    fs::copy(&clear_path, &clear_peer_path).unwrap();
+    let mut peer = open_vault(&clear_peer_path, OLD_PASSWORD, &clear_key).unwrap();
+    assert_eq!(local.get_item(&id).unwrap().clocks, None);
+    local.clear_password_history(&id).unwrap();
+    let cleared = local.get_item(&id).unwrap();
+    let clear_floor = cleared.history_cleared_hlc;
+    let clocks = FieldClocks::for_record(&cleared);
+    for clock in [clocks.title, clocks.username, clocks.password, clocks.notes] {
+        assert!(clock < clear_floor);
+    }
+    let mut peer_edit = peer.get_item(&id).unwrap();
+    peer_edit.title = "concurrent peer edit".into();
+    peer.update_item(&id, &peer_edit).unwrap();
+    local
+        .merge_sync_bundle(&peer.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(local.get_item(&id).unwrap().title, "concurrent peer edit");
+}

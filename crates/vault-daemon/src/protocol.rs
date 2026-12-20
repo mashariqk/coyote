@@ -200,6 +200,8 @@ pub struct CustomFieldInput {
     pub label: String,
     pub kind: CustomFieldKind,
     pub value: Option<SensitiveString>,
+    #[serde(default)]
+    pub existing_index: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]

@@ -1006,14 +1006,16 @@ fn validate_rich_details(details: Option<&ItemDetailsInput>) -> Result<(), Strin
             rich_secret(identity.id_number.as_ref(), 128, false)?;
         }
         Some(ItemDetailsInput::SshKey(ssh)) => {
-            text_boundary(&ssh.public_key, "public key", 32_768, true, false)?;
+            text_boundary(&ssh.public_key, "public key", 32_768, true, true)?;
             rich_secret(ssh.private_key.as_ref(), 131_072, true)?;
             rich_text(ssh.fingerprint.as_ref(), "fingerprint", 256)?;
             rich_text(ssh.key_type.as_ref(), "key type", 64)?;
         }
         Some(ItemDetailsInput::ApiCredential(api)) => {
             text_boundary(&api.access_key_id, "access key ID", 512, true, false)?;
-            rich_text(api.scope.as_ref(), "scope", 1024)?;
+            if let Some(scope) = &api.scope {
+                text_boundary(scope, "scope", 1024, true, true)?;
+            }
         }
         None => {}
     }
@@ -1064,6 +1066,67 @@ fn path(value: PathBuf) -> Result<PathBuf, String> {
             .map(|directory| directory.join(&value))
             .map_err(|error| error.to_string())
     }
+}
+
+fn validate_private_key_path(state: &DesktopState, value: PathBuf) -> Result<PathBuf, String> {
+    let candidate = path(value)?;
+    let raw_metadata = std::fs::symlink_metadata(&candidate).map_err(command_error)?;
+    if raw_metadata.file_type().is_symlink() {
+        return Err("private key input cannot be a symbolic link".into());
+    }
+    let resolved = std::fs::canonicalize(&candidate).map_err(command_error)?;
+    for path in [&candidate, &resolved] {
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        if [
+            "vault",
+            "vault-wal",
+            "vault-shm",
+            "vault-journal",
+            "key",
+            "bio",
+            "dpapi",
+            "kdbx",
+            "auth",
+            "sock",
+        ]
+        .iter()
+        .any(|protected| extension.eq_ignore_ascii_case(protected))
+        {
+            return Err("private key input uses a protected extension".into());
+        }
+    }
+    let mut protected_roots = Vec::new();
+    for root in [&state.runtime_dir, &state.state_dir] {
+        if let Ok(root) = std::fs::canonicalize(root) {
+            protected_roots.push(root);
+        }
+    }
+    if protected_roots
+        .iter()
+        .any(|root| candidate.starts_with(root) || resolved.starts_with(root))
+    {
+        return Err("private key input overlaps protected daemon state".into());
+    }
+    let active_vault = state.active_vault_path()?;
+    let active_vault = std::fs::canonicalize(&active_vault).unwrap_or(active_vault);
+    if resolved == active_vault {
+        return Err("private key input cannot be the active vault".into());
+    }
+    if let Some(active_keyfile) = state
+        .active_keyfile_path
+        .lock()
+        .map_err(|_| "active keyfile path is unavailable")?
+        .clone()
+    {
+        let active_keyfile = std::fs::canonicalize(&active_keyfile).unwrap_or(active_keyfile);
+        if resolved == active_keyfile {
+            return Err("private key input cannot be the active keyfile".into());
+        }
+    }
+    Ok(resolved)
 }
 
 fn credentials(
@@ -2227,10 +2290,17 @@ fn extracted_recovery_code(text: &str) -> Option<SensitiveString> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn raw_qr_text(mut output: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, String> {
+    let text =
+        Zeroizing::new(String::from_utf8(std::mem::take(&mut *output)).map_err(command_error)?);
+    Ok(Zeroizing::new(text.trim().to_owned()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn decoded_output(output: Zeroizing<Vec<u8>>) -> Result<SensitiveString, String> {
-    let text = String::from_utf8(output.to_vec()).map_err(command_error)?;
-    extracted_recovery_code(text.trim())
-        .or_else(|| Some(SensitiveString::new(text.trim())))
+    let text = raw_qr_text(output)?;
+    extracted_recovery_code(text.as_str())
+        .or_else(|| Some(SensitiveString::new(text.as_str())))
         .filter(|value| !value.as_str().is_empty())
         .ok_or_else(|| "no CYQ1 Recovery QR code was found in this image".into())
 }
@@ -2284,8 +2354,8 @@ async fn decode_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, St
         }
         #[cfg(target_os = "windows")]
         {
-            let bytes = std::fs::read(&image_path).map_err(command_error)?;
-            if let Ok(text) = std::str::from_utf8(&bytes)
+            let bytes = Zeroizing::new(std::fs::read(&image_path).map_err(command_error)?);
+            if let Ok(text) = std::str::from_utf8(bytes.as_slice())
                 && let Some(code) = extracted_recovery_code(text)
             {
                 Ok(code)
@@ -2306,18 +2376,37 @@ async fn decode_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, St
 }
 
 #[tauri::command]
-async fn read_private_key_file(key_path: PathBuf) -> Result<SensitiveString, String> {
+async fn read_private_key_file(
+    state: State<'_, DesktopState>,
+    key_path: PathBuf,
+) -> Result<SensitiveString, String> {
+    let state = state.inner().clone();
     run_blocking(move || {
-        let key_path = path(key_path)?;
+        let key_path = validate_private_key_path(&state, key_path)?;
         let metadata = std::fs::metadata(&key_path).map_err(command_error)?;
         if !metadata.is_file() || metadata.len() > 131_072 {
             return Err("private key must be a regular UTF-8 file no larger than 128 KiB".into());
         }
         let bytes = Zeroizing::new(std::fs::read(&key_path).map_err(command_error)?);
-        let text = std::str::from_utf8(bytes.as_slice())
-            .map_err(|_| "private key must contain UTF-8 text")?;
-        text_boundary(text, "private key", 131_072, true, true)?;
-        Ok(SensitiveString::new(text))
+        let text = Zeroizing::new(
+            std::str::from_utf8(bytes.as_slice())
+                .map_err(|_| "private key must contain UTF-8 text")?
+                .to_owned(),
+        );
+        let mut normalized = Zeroizing::new(String::with_capacity(text.len()));
+        let mut characters = text.chars().peekable();
+        while let Some(character) = characters.next() {
+            if character == '\r' {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                normalized.push('\n');
+            } else {
+                normalized.push(character);
+            }
+        }
+        text_boundary(&normalized, "private key", 131_072, true, true)?;
+        Ok(SensitiveString::new(normalized.as_str()))
     })
     .await
 }
@@ -2503,7 +2592,7 @@ pub fn run() -> Result<(), tauri::Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
     use coyote_vault_daemon::{DaemonServer, ServerConfig, biometrics::SimulatedBiometricProvider};
     use tempfile::TempDir;
@@ -2512,10 +2601,10 @@ mod tests {
         DesktopInner, DesktopState, connect_verified, dialog_output, ensure_expected_extension,
         linux_clipboard_candidates, list_items_impl, optional_text, path, required_text,
         save_recovery_png_impl, secret, single_line_text, suggested_vault_path,
-        validate_item_shape,
+        validate_item_shape, validate_private_key_path, validate_rich_details,
     };
     use coyote_vault_daemon::protocol::{
-        CardDetailsInput, ItemDetailsInput, ItemType, SensitiveString,
+        CardDetailsInput, ItemDetailsInput, ItemType, SensitiveString, SshKeyDetailsInput,
     };
 
     fn desktop_state(
@@ -2845,5 +2934,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn private_key_paths_reject_protected_inputs_and_allow_multiline_public_keys() {
+        let directory = TempDir::new().unwrap();
+        let runtime = directory.path().join("runtime");
+        let state = directory.path().join("state");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let state_handle = desktop_state(runtime, state, directory.path().join("active.vault"));
+        for name in ["protected.key", "protected.auth"] {
+            let path = directory.path().join(name);
+            fs::write(&path, b"not a private key").unwrap();
+            assert!(validate_private_key_path(&state_handle, path).is_err());
+        }
+        let state_key = state_handle.state_dir.join("coyote.key");
+        fs::write(&state_key, b"state secret").unwrap();
+        assert!(validate_private_key_path(&state_handle, state_key).is_err());
+
+        let public_path = directory.path().join("team.pub");
+        fs::write(&public_path, "ssh-ed25519 first\nssh-ed25519 second\n").unwrap();
+        assert!(validate_private_key_path(&state_handle, public_path).is_ok());
+        let ssh = SshKeyDetailsInput {
+            public_key: "ssh-ed25519 first\nssh-ed25519 second".into(),
+            private_key: None,
+            fingerprint: None,
+            key_type: Some("ed25519".into()),
+        };
+        assert!(validate_rich_details(Some(&ItemDetailsInput::SshKey(ssh))).is_ok());
     }
 }

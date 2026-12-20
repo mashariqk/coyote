@@ -335,15 +335,24 @@ fn extract_totp(entry: &keepass::db::Entry) -> (Option<String>, Vec<&'static str
             return (Some(candidate.to_owned()), vec!["otp"]);
         }
     }
-    let (seed, settings_key) = if let Some(seed) = entry.get("TOTP Seed") {
-        (seed, "TOTP Seed")
+    let (seed, settings_key, keepassxc) = if let Some(seed) = entry.get("TOTP Seed") {
+        (seed, "TOTP Seed", true)
     } else if let Some(seed) = entry.get("TimeOtp-Secret-Base32") {
-        (seed, "TimeOtp-Secret-Base32")
+        (seed, "TimeOtp-Secret-Base32", false)
     } else {
         return (None, Vec::new());
     };
-    let seed = seed.trim();
-    let settings = entry.get("TOTP Settings");
+    let seed = Zeroizing::new(
+        seed.trim()
+            .chars()
+            .filter(|character| !character.is_ascii_whitespace() && *character != '-')
+            .collect::<String>(),
+    );
+    let settings = if keepassxc {
+        entry.get("TOTP Settings")
+    } else {
+        None
+    };
     if let Some(settings) = settings {
         let mut parts = settings.split(';');
         if !matches!(
@@ -353,17 +362,19 @@ fn extract_totp(entry: &keepass::db::Entry) -> (Option<String>, Vec<&'static str
             return (None, Vec::new());
         }
     }
-    let period = entry.get("TimeOtp-Period");
-    let digits = entry.get("TimeOtp-Length");
-    let algorithm = entry.get("TimeOtp-Algorithm");
+    let period = (!keepassxc).then(|| entry.get("TimeOtp-Period")).flatten();
+    let digits = (!keepassxc).then(|| entry.get("TimeOtp-Length")).flatten();
+    let algorithm = (!keepassxc)
+        .then(|| entry.get("TimeOtp-Algorithm"))
+        .flatten();
     if settings.is_none() && period.is_none() && digits.is_none() && algorithm.is_none() {
-        return if coyote_vault_core::totp::TotpConfig::parse(seed).is_ok() {
-            (Some(seed.to_owned()), vec![settings_key])
+        return if coyote_vault_core::totp::TotpConfig::parse(seed.as_str()).is_ok() {
+            (Some(seed.as_str().to_owned()), vec![settings_key])
         } else {
             (None, Vec::new())
         };
     }
-    let mut candidate = Zeroizing::new(format!("otpauth://totp/?secret={seed}"));
+    let mut candidate = Zeroizing::new(format!("otpauth://totp/?secret={}", seed.as_str()));
     if let Some(settings) = settings {
         let mut parts = settings.split(';');
         if let (Some(period), Some(digits), None) = (parts.next(), parts.next(), parts.next()) {
@@ -499,6 +510,35 @@ mod tests {
     const ENTRY_PASSWORD: &str = "AWS-SECRET-9941";
     const OTP: &str = "otpauth://totp/AWS?secret=JBSWY3DPEHPK3PXP";
     const RECOVERY_PIN: &str = "RECOVERY-PIN-SECRET-7F3A9C2E-9941";
+
+    #[test]
+    fn keepass_timeotp_hmac_aliases_migrate_without_leaking_into_notes() {
+        let mut database = Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "TimeOtp entry");
+            entry.set_unprotected(fields::NOTES, "retain ordinary notes");
+            entry.set_unprotected("TimeOtp-Secret-Base32", "JBSW-Y3DP EHPK3PXP");
+            entry.set_unprotected("TimeOtp-Period", "30");
+            entry.set_unprotected("TimeOtp-Length", "6");
+            entry.set_unprotected("TimeOtp-Algorithm", "HMAC-SHA-256");
+        });
+        let root = database.root();
+        let entry = root.entries().next().unwrap();
+        let record = map_entry(&entry, "", 1_700_000_000);
+        let totp = record.totp.as_deref().unwrap();
+        assert!(totp.contains("secret=JBSWY3DPEHPK3PXP"));
+        assert!(totp.contains("algorithm=HMAC-SHA-256"));
+        let config = coyote_vault_core::totp::TotpConfig::parse(totp).unwrap();
+        assert_eq!(
+            config.algorithm,
+            coyote_vault_core::totp::TotpAlgorithm::Sha256
+        );
+        assert_eq!(config.generate_at(59).unwrap().code.len(), 6);
+        let notes = record.notes.as_deref().unwrap();
+        assert!(notes.contains("retain ordinary notes"));
+        assert!(!notes.contains("JBSW"));
+        assert!(!notes.contains("TimeOtp"));
+    }
 
     #[test]
     fn encrypted_kdbx4_import_maps_nested_entries_and_preserves_custom_secrets() {

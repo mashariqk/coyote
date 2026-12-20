@@ -350,9 +350,7 @@ impl Vault {
             .revision
             .checked_add(1)
             .ok_or(VaultError::Crypto("item revision overflow"))?;
-        let mut clocks = existing
-            .clocks
-            .unwrap_or_else(|| FieldClocks::uniform(existing.hlc));
+        let mut clocks = FieldClocks::for_record(&existing);
         if existing.title != record.title {
             clocks.title = tick;
         }
@@ -393,9 +391,7 @@ impl Vault {
         updated.revision = next_revision;
         updated.hlc = tick.max(existing.max_hlc());
         updated.updated_at_unix = updated.updated_at_unix.max(existing.updated_at_unix);
-        updated.clocks = clocks
-            .without_unused_rich_clocks(&updated)
-            .into_normalized_option(updated.hlc);
+        updated.clocks = clocks.into_normalized_option_for_record(&updated, updated.hlc);
         let mut attachments = if existing.folder_id != updated.folder_id {
             scan_metadata(&transaction, &self.dek, None, None)?
                 .index
@@ -410,9 +406,7 @@ impl Vault {
             Vec::new()
         };
         for (_, attachment) in &mut attachments {
-            let mut clocks = attachment
-                .clocks
-                .unwrap_or_else(|| FieldClocks::uniform(attachment.hlc));
+            let mut clocks = FieldClocks::for_record(attachment);
             clocks.folder = tick;
             attachment.folder_id = updated.folder_id;
             attachment.updated_at_unix = attachment.updated_at_unix.max(updated.updated_at_unix);
@@ -421,7 +415,8 @@ impl Vault {
                 .checked_add(1)
                 .ok_or(VaultError::Crypto("file revision overflow"))?;
             attachment.hlc = attachment.max_hlc().max(tick);
-            attachment.clocks = clocks.into_normalized_option(attachment.hlc);
+            attachment.clocks =
+                clocks.into_normalized_option_for_record(attachment, attachment.hlc);
         }
         remove_random_chaff(&transaction, &mut next_chaff, 2)?;
         let existing_chaff_count = next_chaff.len();
@@ -454,7 +449,9 @@ impl Vault {
         let tick = self.next_hlc_tick()?;
         updated.password_history.clear();
         updated.history_cleared_hlc = tick;
+        let clocks = FieldClocks::for_record(&updated);
         updated.hlc = updated.max_hlc().max(tick);
+        updated.clocks = clocks.into_normalized_option_for_record(&updated, updated.hlc);
         updated.revision = updated
             .revision
             .checked_add(1)
@@ -1287,9 +1284,7 @@ impl Vault {
             changing_parent,
         )?;
         let tick = self.next_hlc_tick()?;
-        let mut clocks = record
-            .clocks
-            .unwrap_or_else(|| FieldClocks::uniform(record.hlc));
+        let mut clocks = FieldClocks::for_record(&record);
         if record.title != patch.filename {
             clocks.title = tick;
         }
@@ -1320,7 +1315,7 @@ impl Vault {
             .checked_add(1)
             .ok_or(VaultError::Crypto("file revision overflow"))?;
         record.hlc = record.max_hlc().max(tick);
-        record.clocks = clocks.into_normalized_option(record.hlc);
+        record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
         self.update_covered(file_id, &record)?;
         Ok(record.revision)
     }
@@ -1339,9 +1334,7 @@ impl Vault {
         let mut record = self.file_record(file_id)?;
         let sealed = seal_file_chunks(file_id, bytes)?;
         let tick = self.next_hlc_tick()?;
-        let mut clocks = record
-            .clocks
-            .unwrap_or_else(|| FieldClocks::uniform(record.hlc));
+        let mut clocks = FieldClocks::for_record(&record);
         if let Some(filename) = filename {
             validate_filename(&filename)?;
             if record.title != filename {
@@ -1384,7 +1377,7 @@ impl Vault {
             .checked_add(1)
             .ok_or(VaultError::Crypto("file revision overflow"))?;
         record.hlc = record.max_hlc().max(tick);
-        record.clocks = clocks.into_normalized_option(record.hlc);
+        record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
         self.ensure_chaff_loaded()?;
         let mut next_chaff = self
             .chaff_entries
@@ -3706,6 +3699,12 @@ fn merge_record_row(
     let local = read_record_optional(conn, dek, id)?;
     let Some(local) = local else {
         let mut inserted = remote.clone();
+        if inserted.kind == RecordKind::Real {
+            let mut history = std::mem::take(&mut inserted.password_history);
+            let cleared_floor = inserted.history_cleared_hlc;
+            history.retain(|entry| cleared_floor.is_zero() || entry.replaced_hlc > cleared_floor);
+            inserted.password_history = normalize_password_history(history);
+        }
         if inserted.kind == RecordKind::File {
             let bytes = decoded_files
                 .get(id)

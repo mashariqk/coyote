@@ -107,7 +107,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 fn percent_decode(input: &str) -> Result<String, VaultError> {
-    let mut output = Vec::with_capacity(input.len());
+    let mut output = Zeroizing::new(Vec::with_capacity(input.len()));
     let mut bytes = input.bytes();
     while let Some(byte) = bytes.next() {
         if byte == b'%' {
@@ -118,7 +118,7 @@ fn percent_decode(input: &str) -> Result<String, VaultError> {
             output.push(byte);
         }
     }
-    String::from_utf8(output).map_err(|_| invalid_totp())
+    String::from_utf8(std::mem::take(&mut *output)).map_err(|_| invalid_totp())
 }
 
 fn decode_base32(input: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -174,9 +174,9 @@ fn parse_algorithm(value: Option<&str>) -> Result<TotpAlgorithm, VaultError> {
     };
     let normalized = value.to_ascii_uppercase().replace('-', "");
     match normalized.as_str() {
-        "SHA1" => Ok(TotpAlgorithm::Sha1),
-        "SHA256" => Ok(TotpAlgorithm::Sha256),
-        "SHA512" => Ok(TotpAlgorithm::Sha512),
+        "SHA1" | "HMACSHA1" => Ok(TotpAlgorithm::Sha1),
+        "SHA256" | "HMACSHA256" => Ok(TotpAlgorithm::Sha256),
+        "SHA512" | "HMACSHA512" => Ok(TotpAlgorithm::Sha512),
         _ => Err(invalid_totp()),
     }
 }
@@ -205,6 +205,7 @@ fn parse_period(value: Option<&str>) -> Result<u16, VaultError> {
 
 impl TotpConfig {
     pub fn parse(input: &str) -> Result<Self, VaultError> {
+        let input = input.trim_ascii();
         if input.is_empty()
             || input.chars().count() > MAX_TOTP_URI_CHARS
             || input.chars().any(char::is_control)
@@ -265,10 +266,10 @@ impl TotpConfig {
         if let Some(raw_label) = raw_label.filter(|label| !label.is_empty()) {
             let label = Zeroizing::new(percent_decode(raw_label)?);
             if let Some((label_issuer, account)) = label.split_once(':') {
-                issuer = Some(label_issuer.to_owned());
-                account_name = Some(account.to_owned());
+                issuer = Some(label_issuer.trim().to_owned());
+                account_name = Some(account.trim().to_owned());
             } else {
-                account_name = Some(label.as_str().to_owned());
+                account_name = Some(label.trim().to_owned());
             }
         }
         if let Some(value) = parameters.get("issuer") {

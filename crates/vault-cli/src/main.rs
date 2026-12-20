@@ -22,7 +22,7 @@ use coyote_vault_core::{
     VaultError,
     envelope::{
         ApiCredentialDetails, CardDetails, CustomField, CustomFieldKind, IdentityDetails,
-        ItemDetails, ItemType, RecordKind, SshKeyDetails, VaultRecord,
+        ItemDetails, ItemType, RecordKind, SshKeyDetails, VaultRecord, card_last4,
     },
     files::{
         DEFAULT_MIME_TYPE, FileMetadataPatch, MAX_FILE_BYTES, NewFileInput, validate_filename,
@@ -174,8 +174,12 @@ struct RichItemOptions {
     fields: Vec<String>,
     #[arg(long = "secret-field")]
     secret_fields: Vec<String>,
+    #[arg(long = "url-field")]
+    url_fields: Vec<String>,
     #[arg(long)]
     prompt_password: bool,
+    #[arg(long)]
+    prompt_secrets: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -521,6 +525,8 @@ enum DaemonCommand {
     List {
         #[arg(long)]
         folder: Option<Uuid>,
+        #[arg(long)]
+        item_type: Option<ItemTypeArg>,
     },
     Get {
         id: Uuid,
@@ -1185,11 +1191,13 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             println!("coyoted stopped");
             Ok(())
         }
-        DaemonCommand::List { folder } => {
+        DaemonCommand::List { folder, item_type } => {
             if let DaemonResponse::Items { ref items } =
                 client.request_detailed(&DaemonRequest::ListItems { folder_id: *folder })?
             {
-                for item in items {
+                for item in items.iter().filter(|item| {
+                    item_type.is_none_or(|item_type| item.item_type == item_type.core())
+                }) {
                     println!(
                         "{} | rev {} | {}{}{} ({}){}",
                         item.id,
@@ -1233,9 +1241,12 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 println!("Username: {}", sanitize_terminal_line(&item.username));
                 if let Some(password) = &item.password {
                     println!("Password: {}", sanitize_terminal_line(password.as_str()));
-                } else {
+                } else if item.has_password {
                     println!("Password: [REDACTED — pass --reveal or --password-only]");
+                } else {
+                    println!("Password: [NOT SET]");
                 }
+                print_daemon_item_details(item.details.as_ref(), *reveal);
                 println!(
                     "URL: {}",
                     sanitize_terminal_line(item.url.as_deref().unwrap_or(""))
@@ -2741,14 +2752,24 @@ fn rich_metadata_requested(options: &RichItemOptions) -> bool {
         || options.access_key_id.is_some()
         || options.scope.is_some()
         || options.expires_unix.is_some()
-        || !options.fields.is_empty()
-        || !options.secret_fields.is_empty()
 }
 
 fn read_text_file(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<String>> {
     let bytes = read_file_input(cli, path)?;
     let text = std::str::from_utf8(bytes.as_slice()).context("key file must contain UTF-8 text")?;
-    Ok(Zeroizing::new(text.to_owned()))
+    let mut normalized = Zeroizing::new(String::with_capacity(text.len()));
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\r' {
+            if characters.peek() == Some(&'\n') {
+                characters.next();
+            }
+            normalized.push('\n');
+        } else {
+            normalized.push(character);
+        }
+    }
+    Ok(normalized)
 }
 
 fn prompted_or_existing(
@@ -2769,6 +2790,7 @@ fn build_details(
     options: &RichItemOptions,
     existing: Option<&VaultRecord>,
     updating: bool,
+    prompt_rich_secrets: bool,
 ) -> anyhow::Result<Option<ItemDetails>> {
     match item_type {
         ItemType::Login | ItemType::SecureNote => Ok(None),
@@ -2777,21 +2799,39 @@ fn build_details(
                 Some(ItemDetails::PaymentCard(card)) => Some(card),
                 _ => None,
             });
-            let card_number = prompted_or_existing(
-                "Card Number: ",
-                current.map(|card| &card.card_number),
-                updating,
-            )?;
-            let cvv = prompted_or_existing(
-                "CVV (blank keeps current): ",
-                current.and_then(|card| card.cvv.as_ref()),
-                true,
-            )?;
-            let pin = prompted_or_existing(
-                "PIN (blank keeps current): ",
-                current.and_then(|card| card.pin.as_ref()),
-                true,
-            )?;
+            let card_number = if updating && !prompt_rich_secrets {
+                current
+                    .map(|card| card.card_number.clone())
+                    .unwrap_or_default()
+            } else {
+                prompted_or_existing(
+                    "Card Number: ",
+                    current.map(|card| &card.card_number),
+                    updating,
+                )?
+            };
+            let cvv = if updating && !prompt_rich_secrets {
+                current
+                    .and_then(|card| card.cvv.clone())
+                    .unwrap_or_default()
+            } else {
+                prompted_or_existing(
+                    "CVV (blank keeps current): ",
+                    current.and_then(|card| card.cvv.as_ref()),
+                    true,
+                )?
+            };
+            let pin = if updating && !prompt_rich_secrets {
+                current
+                    .and_then(|card| card.pin.clone())
+                    .unwrap_or_default()
+            } else {
+                prompted_or_existing(
+                    "PIN (blank keeps current): ",
+                    current.and_then(|card| card.pin.as_ref()),
+                    true,
+                )?
+            };
             Ok(Some(ItemDetails::PaymentCard(CardDetails {
                 cardholder_name: options
                     .cardholder
@@ -2822,11 +2862,17 @@ fn build_details(
                 Some(ItemDetails::Identity(identity)) => Some(identity),
                 _ => None,
             });
-            let id_number = prompted_or_existing(
-                "ID / Passport / SSN (blank keeps current): ",
-                current.and_then(|identity| identity.id_number.as_ref()),
-                true,
-            )?;
+            let id_number = if updating && !prompt_rich_secrets {
+                current
+                    .and_then(|identity| identity.id_number.clone())
+                    .unwrap_or_default()
+            } else {
+                prompted_or_existing(
+                    "ID / Passport / SSN (blank keeps current): ",
+                    current.and_then(|identity| identity.id_number.as_ref()),
+                    true,
+                )?
+            };
             Ok(Some(ItemDetails::Identity(IdentityDetails {
                 full_name: options
                     .full_name
@@ -2875,7 +2921,7 @@ fn build_details(
                 _ => None,
             });
             let public_key = if let Some(path) = &options.public_key_file {
-                read_text_file(cli, path)?.as_str().to_owned()
+                read_text_file(cli, path)?.trim_end_matches('\n').to_owned()
             } else {
                 current
                     .map(|ssh| ssh.public_key.clone())
@@ -2950,6 +2996,27 @@ fn build_custom_fields(
             fields.push(field);
         }
     }
+    for input in &options.url_fields {
+        let (label, value) = input
+            .split_once('=')
+            .context("--url-field requires LABEL=VALUE")?;
+        if label.trim().is_empty() {
+            bail!("custom field labels cannot be empty");
+        }
+        let field = CustomField {
+            label: label.trim().to_owned(),
+            kind: CustomFieldKind::Url,
+            value: value.to_owned(),
+        };
+        if let Some(current) = fields
+            .iter_mut()
+            .find(|current| current.label == field.label)
+        {
+            *current = field;
+        } else {
+            fields.push(field);
+        }
+    }
     for label in &options.secret_fields {
         if label.trim().is_empty() {
             bail!("custom field labels cannot be empty");
@@ -3001,7 +3068,7 @@ fn add_cli_item(
     } else {
         None
     };
-    let details = build_details(cli, item_type, options, None, false)?;
+    let details = build_details(cli, item_type, options, None, false, true)?;
     let custom_fields = build_custom_fields(options, &[])?;
     let mut record = make_record(
         title.to_owned(),
@@ -3038,17 +3105,32 @@ fn update_cli_item(
 ) -> anyhow::Result<()> {
     let mut session = unlock_session(cli)?;
     let existing = session.vault.get_item(id)?;
+    let item_type_supplied = item_type.is_some();
     let item_type = item_type
         .map(ItemTypeArg::core)
         .unwrap_or(existing.item_type);
-    let password = if keep_password {
+    let password = if keep_password
+        || (existing.password.is_empty()
+            && !options.prompt_password
+            && matches!(
+                existing.item_type,
+                ItemType::SecureNote | ItemType::PaymentCard | ItemType::Identity
+            )) {
         SecretString::from(existing.password.clone())
     } else {
         read_password("Entry Password / Secret: ")?
     };
-    let update_details = item_type != existing.item_type || rich_metadata_requested(options);
+    let update_details =
+        item_type_supplied || options.prompt_secrets || rich_metadata_requested(options);
     let details = if update_details {
-        build_details(cli, item_type, options, Some(&existing), true)?
+        build_details(
+            cli,
+            item_type,
+            options,
+            Some(&existing),
+            true,
+            options.prompt_secrets || item_type_supplied,
+        )?
     } else {
         existing.details.clone()
     };
@@ -3138,6 +3220,73 @@ fn print_optional_secret(label: &str, value: Option<&str>, reveal: bool) {
     }
 }
 
+fn print_daemon_item_details(
+    details: Option<&coyote_vault_daemon::protocol::ItemDetailsView>,
+    reveal: bool,
+) {
+    use coyote_vault_daemon::protocol::ItemDetailsView;
+    match details {
+        Some(ItemDetailsView::PaymentCard(card)) => {
+            print_optional("Cardholder", Some(&card.cardholder_name));
+            print_optional("Brand", card.brand.as_deref());
+            if let Some(number) = &card.card_number {
+                print_optional("Card Number", Some(number.as_str()));
+            } else if let Some(last4) = &card.card_last4 {
+                println!("Card Number: •••• {last4}");
+            } else {
+                println!("Card Number: [REDACTED]");
+            }
+            print_optional_secret("CVV", card.cvv.as_ref().map(|value| value.as_str()), reveal);
+            print_optional_secret("PIN", card.pin.as_ref().map(|value| value.as_str()), reveal);
+            print_optional("Billing ZIP", card.billing_zip.as_deref());
+            if let Some((month, year)) = card.expiry_month.zip(card.expiry_year) {
+                println!("Expiry: {month:02}/{year}");
+            }
+        }
+        Some(ItemDetailsView::Identity(identity)) => {
+            print_optional("Full name", Some(&identity.full_name));
+            print_optional("Email", identity.email.as_deref());
+            print_optional("Phone", identity.phone.as_deref());
+            print_optional("Company", identity.company.as_deref());
+            print_optional("Address", identity.address_line1.as_deref());
+            print_optional("Address 2", identity.address_line2.as_deref());
+            print_optional("City", identity.city.as_deref());
+            print_optional("Region", identity.state_or_region.as_deref());
+            print_optional("Postal code", identity.postal_code.as_deref());
+            print_optional("Country", identity.country.as_deref());
+            print_optional_secret(
+                "ID / Passport / SSN",
+                identity.id_number.as_ref().map(|value| value.as_str()),
+                reveal,
+            );
+        }
+        Some(ItemDetailsView::SshKey(ssh)) => {
+            print_optional("Key type", ssh.key_type.as_deref());
+            print_optional("Fingerprint", ssh.fingerprint.as_deref());
+            println!(
+                "Public key: {}",
+                sanitize_terminal_multiline(&ssh.public_key)
+            );
+            if let Some(private_key) = &ssh.private_key {
+                println!(
+                    "Private key: {}",
+                    sanitize_terminal_multiline(private_key.as_str())
+                );
+            } else {
+                println!("Private key: [REDACTED]");
+            }
+        }
+        Some(ItemDetailsView::ApiCredential(api)) => {
+            print_optional("Access key ID", Some(&api.access_key_id));
+            print_optional("Scope", api.scope.as_deref());
+            if let Some(expires_at) = api.expires_at_unix {
+                println!("Expires at: {expires_at}");
+            }
+        }
+        None => {}
+    }
+}
+
 fn print_record_details(
     vault: &Vault,
     id: &Uuid,
@@ -3156,17 +3305,10 @@ fn print_record_details(
         Some(ItemDetails::PaymentCard(card)) => {
             print_optional("Cardholder", Some(&card.cardholder_name));
             print_optional("Brand", card.brand.as_deref());
-            let digits = card
-                .card_number
-                .chars()
-                .filter(|character| character.is_ascii_digit())
-                .collect::<String>();
             if reveal {
                 print_optional("Card Number", Some(&card.card_number));
-            } else if digits.len() >= 4 {
-                if let Some(last4) = digits.get(digits.len() - 4..) {
-                    println!("Card Number: •••• {last4}");
-                }
+            } else if let Some(last4) = card_last4(&card.card_number) {
+                println!("Card Number: •••• {last4}");
             } else {
                 println!("Card Number: [REDACTED]");
             }

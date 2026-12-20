@@ -76,6 +76,15 @@ function serialArgument(id) {
   return parseSerial(byId(id).value);
 }
 
+function parseOptionalInt(id, label, min, max) {
+  const raw = byId(id).value.trim();
+  if (!raw) return null;
+  if (!/^[0-9]+$/.test(raw)) throw new Error(`${label} must be a whole number.`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${label} is out of range.`);
+  return value;
+}
+
 function formatFriendlyPath(value) {
   if (!value) return "";
   const home = bootstrap.home_dir || "";
@@ -205,7 +214,7 @@ function renderTypeFields() {
   document.querySelectorAll("[data-item-group]").forEach((group) => { group.hidden = group.dataset.itemGroup !== type; });
   byId("item-password-row").hidden = !["login", "ssh_key", "api_credential"].includes(type);
   byId("generate-password").hidden = type === "ssh_key";
-  byId("totp-setup").hidden = type !== "login";
+  byId("totp-setup").hidden = !(["login", "api_credential"].includes(type) || currentItem?.has_totp || Boolean(byId("item-totp").value));
   byId("item-url-row").hidden = !["login", "api_credential"].includes(type);
   byId("item-url-label").textContent = type === "api_credential" ? "Endpoint / Host" : "Website or URL";
   byId("item-url").placeholder = type === "api_credential" ? "api.example.com" : "example.com";
@@ -225,12 +234,13 @@ function customFieldsInput() {
     return {
       label: row.querySelector("[data-custom-label]").value,
       kind: row.querySelector("[data-custom-kind]").value,
-      value: value.dataset.dirty !== "true" && value.dataset.present === "true" && !value.value ? null : value.value
+      value: value.dataset.dirty !== "true" && value.dataset.present === "true" && !value.value ? null : value.value,
+      existingIndex: row.dataset.existingIndex === undefined ? null : Number(row.dataset.existingIndex)
     };
   });
 }
 
-function addCustomField(field = null) {
+function addCustomField(field = null, existingIndex = null) {
   const list = byId("custom-field-list");
   if (list.children.length >= 32) {
     notify("A maximum of 32 custom fields is supported.", true);
@@ -238,6 +248,7 @@ function addCustomField(field = null) {
   }
   const row = document.createElement("div");
   row.className = "custom-field-row";
+  if (existingIndex !== null) row.dataset.existingIndex = String(existingIndex);
   const label = document.createElement("input");
   label.dataset.customLabel = "true";
   label.setAttribute("aria-label", "Custom field label");
@@ -263,6 +274,7 @@ function addCustomField(field = null) {
   value.type = hidden ? "password" : "text";
   value.value = field?.value || "";
   value.dataset.present = String(Boolean(field?.has_secret));
+  if (field?.has_secret && !field?.value) value.placeholder = "••••••••••••";
   if (hidden) {
     value.dataset.secret = "true";
     value.dataset.itemSecret = "true";
@@ -271,13 +283,20 @@ function addCustomField(field = null) {
     valueWrap.append(value);
   }
   const copy = makeButton("Copy", async () => {
-    if (kind.value === "hidden") await copy_secret(value.value, "Hidden field copied; clipboard clears in 20 seconds.");
+    if (kind.value === "hidden") await copyFieldSecret(value.id, async () => {
+      const response = await invoke("get_item", { id: currentItem.id, reveal: true });
+      return response.item.custom_fields?.[existingIndex]?.value || "";
+    }, "Hidden field copied; clipboard clears in 20 seconds.");
     else await copyPublicText(value.value, "Custom field copied.");
   }, "icon");
   copy.tabIndex = -1;
   const remove = makeButton("Remove", () => row.remove(), "danger");
   kind.addEventListener("change", () => {
     const hidden = kind.value === "hidden";
+    if (!hidden && value.dataset.itemSecret === "true" && value.dataset.present === "true" && !value.value) {
+      value.dataset.present = "false";
+      value.dataset.dirty = "true";
+    }
     value.type = hidden ? "password" : "text";
     if (hidden) {
       value.dataset.secret = "true";
@@ -295,10 +314,10 @@ function addCustomField(field = null) {
 
 function detailsInput() {
   switch (byId("item-type").value) {
-    case "payment_card": return { kind: "payment_card", cardholder_name: byId("card-holder").value, brand: optional(byId("card-brand").value), card_number: secretArgument("card-number"), expiry_month: parseSerial("card-exp-month"), expiry_year: parseSerial("card-exp-year"), cvv: secretArgument("card-cvv"), pin: secretArgument("card-pin"), billing_zip: optional(byId("card-billing-zip").value) };
+    case "payment_card": return { kind: "payment_card", cardholder_name: byId("card-holder").value, brand: optional(byId("card-brand").value), card_number: secretArgument("card-number"), expiry_month: parseOptionalInt("card-exp-month", "Expiry month", 1, 12), expiry_year: parseOptionalInt("card-exp-year", "Expiry year", 2000, 2200), cvv: secretArgument("card-cvv"), pin: secretArgument("card-pin"), billing_zip: optional(byId("card-billing-zip").value) };
     case "identity": return { kind: "identity", full_name: byId("identity-full-name").value, email: optional(byId("identity-email").value), phone: optional(byId("identity-phone").value), company: optional(byId("identity-company").value), address_line1: optional(byId("identity-address1").value), address_line2: optional(byId("identity-address2").value), city: optional(byId("identity-city").value), state_or_region: optional(byId("identity-region").value), postal_code: optional(byId("identity-postal").value), country: optional(byId("identity-country").value), id_number: secretArgument("identity-id") };
     case "ssh_key": return { kind: "ssh_key", public_key: byId("ssh-public-key").value, private_key: secretArgument("ssh-private-key"), fingerprint: optional(byId("ssh-fingerprint").value), key_type: optional(byId("ssh-key-type").value) };
-    case "api_credential": return { kind: "api_credential", access_key_id: byId("api-access-key-id").value, scope: optional(byId("api-scope").value), expires_at_unix: parseSerial("api-expires") };
+    case "api_credential": return { kind: "api_credential", access_key_id: byId("api-access-key-id").value, scope: optional(byId("api-scope").value), expires_at_unix: parseOptionalInt("api-expires", "Expiry timestamp", 0, 253402300799) };
     default: return null;
   }
 }
@@ -310,8 +329,13 @@ function scrubDetail() {
   currentItem = null;
   for (const id of ["item-id", "item-title", "item-username", "item-password", "item-totp", "item-url", "item-notes", "card-holder", "card-brand", "card-exp-month", "card-exp-year", "card-number", "card-cvv", "card-pin", "card-billing-zip", "identity-full-name", "identity-email", "identity-phone", "identity-company", "identity-address1", "identity-address2", "identity-city", "identity-region", "identity-postal", "identity-country", "identity-id", "ssh-public-key", "ssh-private-key", "ssh-fingerprint", "ssh-key-type", "api-access-key-id", "api-scope", "api-expires"]) {
     byId(id).value = "";
+    byId(id).dataset.present = "false";
+    byId(id).placeholder = "";
     delete byId(id).dataset.dirty;
   }
+  document.querySelectorAll("[data-custom-brand]").forEach((select) => {
+    select.querySelectorAll("[data-custom-option]").forEach((option) => option.remove());
+  });
   byId("item-folder").value = "";
   byId("item-type").value = "login";
   clearChildren(byId("custom-field-list"));
@@ -515,7 +539,7 @@ function populateLocationSelects() {
   const folders = allFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }));
   for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal (Not shared)" }, ...folders]);
   for (const id of ["invite-folder", "folder-sync-id"]) fillSelect(id, folders);
-  fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...allItems.map((item) => ({ value: item.id, label: `${item.title} (${item.subtitle})` }))]);
+  fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...allItems.map((item) => ({ value: item.id, label: `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}` }))]);
 }
 
 async function refreshItems() {
@@ -564,14 +588,23 @@ function fillCurrentItemForm() {
   if (currentItem.password === null) byId("item-password").placeholder = "•••••••••••• (stored — click the eye icon or type to replace)";
   setSecretField("item-totp", currentItem.totp, currentItem.has_totp);
   clearChildren(byId("custom-field-list"));
-  for (const field of currentItem.custom_fields || []) addCustomField(field);
+  for (const [index, field] of (currentItem.custom_fields || []).entries()) addCustomField(field, index);
   const details = currentItem.details;
   byId("card-holder").value = details?.cardholder_name || "";
-  byId("card-brand").value = details?.brand || "";
+  const customBrand = details?.brand || "";
+  if (customBrand && !Array.from(byId("card-brand").options).some((option) => option.value === customBrand)) {
+    const option = document.createElement("option");
+    option.value = customBrand;
+    option.textContent = customBrand;
+    option.dataset.customOption = "true";
+    byId("card-brand").append(option);
+  }
+  byId("card-brand").value = customBrand;
   byId("card-exp-month").value = details?.expiry_month || "";
   byId("card-exp-year").value = details?.expiry_year || "";
   byId("card-billing-zip").value = details?.billing_zip || "";
   setSecretField("card-number", details?.card_number, details?.has_card_number);
+  if (!details?.card_number && details?.card_last4) byId("card-number").placeholder = `•••••••••••• (stored, ending ${details.card_last4})`;
   setSecretField("card-cvv", details?.cvv, details?.has_cvv);
   setSecretField("card-pin", details?.pin, details?.has_pin);
   for (const [id, value] of [["identity-full-name", details?.full_name], ["identity-email", details?.email], ["identity-phone", details?.phone], ["identity-company", details?.company], ["identity-address1", details?.address_line1], ["identity-address2", details?.address_line2], ["identity-city", details?.city], ["identity-region", details?.state_or_region], ["identity-postal", details?.postal_code], ["identity-country", details?.country]]) byId(id).value = value || "";
@@ -608,11 +641,37 @@ async function selectItem(id) {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+function revealCleanInput(id, value) {
+  const input = byId(id);
+  if (input.dataset.dirty !== "true" && input.value === "" && value !== null && value !== undefined) {
+    input.value = value;
+    input.dataset.present = "true";
+  }
+}
+
 async function revealSelected() {
   if (!currentItem) return;
   const response = await invoke("get_item", { id: currentItem.id, reveal: true });
   currentItem = response.item;
-  fillCurrentItemForm();
+  revealCleanInput("item-password", currentItem.password);
+  revealCleanInput("item-totp", currentItem.totp);
+  const details = currentItem.details;
+  revealCleanInput("card-number", details?.card_number);
+  revealCleanInput("card-cvv", details?.cvv);
+  revealCleanInput("card-pin", details?.pin);
+  revealCleanInput("identity-id", details?.id_number);
+  revealCleanInput("ssh-private-key", details?.private_key);
+  for (const row of byId("custom-field-list").children) {
+    if (row.dataset.existingIndex === undefined) continue;
+    const input = row.querySelector("[data-custom-value]");
+    const value = currentItem.custom_fields?.[Number(row.dataset.existingIndex)]?.value;
+    if (input.dataset.dirty !== "true" && input.value === "" && value !== null && value !== undefined) {
+      input.value = value;
+      input.dataset.present = "true";
+    }
+  }
+  renderTypeFields();
+  startTotp();
 }
 
 function stopTotp() {
@@ -622,6 +681,8 @@ function stopTotp() {
   totpRefreshing = false;
   if (byId("live-totp")) byId("live-totp").hidden = true;
   if (byId("totp-code")) byId("totp-code").textContent = "••• •••";
+  if (byId("totp-issuer")) byId("totp-issuer").textContent = "Authenticator";
+  if (byId("totp-countdown")) byId("totp-countdown").textContent = "30s";
 }
 
 function renderTotpSnapshot() {
@@ -1307,22 +1368,24 @@ async function copy_secret(value, label) {
 }
 
 async function copyFieldSecret(inputId, fetchRevealedFn, label) {
-  const input = byId(inputId);
-  if (input.value.length > 0) {
-    await copy_secret(input.value, label);
-    return;
-  }
-  if (input.dataset.dirty === "true") {
-    notify("No secret to copy.");
-    return;
-  }
-  if (!currentItem) return;
-  const value = await fetchRevealedFn();
-  if (!value) {
-    notify("No secret is stored for this field.");
-    return;
-  }
-  await copy_secret(value, label);
+  try {
+    const input = byId(inputId);
+    if (input.value.length > 0) {
+      await copy_secret(input.value, label);
+      return;
+    }
+    if (input.dataset.dirty === "true") {
+      notify("No secret to copy.");
+      return;
+    }
+    if (!currentItem) return;
+    const value = await fetchRevealedFn();
+    if (!value) {
+      notify("No secret is stored for this field.");
+      return;
+    }
+    await copy_secret(value, label);
+  } catch (error) { notify(friendlyError(error), true); }
 }
 
 byId("copy-password").addEventListener("click", async () => {
@@ -1457,7 +1520,10 @@ byId("generate-password").addEventListener("click", () => {
 
 byId("item-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  try {
+  await runForm(event.target, "Saving item…", async () => {
+    for (const id of ["item-notes", "ssh-public-key", "ssh-private-key", "api-scope"]) {
+      byId(id).value = byId(id).value.replace(/\r\n?/g, "\n");
+    }
     const id = byId("item-id").value;
     const args = {
       title: byId("item-title").value,
@@ -1481,7 +1547,7 @@ byId("item-form").addEventListener("submit", async (event) => {
     await selectItem(savedId);
     resetAllPasswordVisibility();
     notify("Item saved with fresh encryption.");
-  } catch (error) { notify(friendlyError(error), true); }
+  });
 });
 byId("delete-item").addEventListener("click", () => {
   requestDelete(byId("delete-item"), async () => {

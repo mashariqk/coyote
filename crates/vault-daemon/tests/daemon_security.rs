@@ -2229,11 +2229,13 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             details: Some(card_details()),
             custom_fields: vec![
                 CustomFieldInput {
+                    existing_index: None,
                     label: "Visible".into(),
                     kind: CustomFieldKind::Text,
                     value: Some(SensitiveString::new("public-value")),
                 },
                 CustomFieldInput {
+                    existing_index: None,
                     label: "Hidden".into(),
                     kind: CustomFieldKind::Hidden,
                     value: Some(SensitiveString::new("hidden-value")),
@@ -2418,6 +2420,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             totp: Some(SensitiveString::new("JBSWY3DPEHPK3PXP")),
             details: Some(card_details()),
             custom_fields: Some(vec![CustomFieldInput {
+                existing_index: None,
                 label: "Hidden".into(),
                 kind: CustomFieldKind::Hidden,
                 value: None,
@@ -2455,6 +2458,45 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
     };
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].password.as_str(), "initial-password");
+
+    client
+        .request(&DaemonRequest::UpdateItem {
+            id: card_id,
+            title: "Card renamed".into(),
+            username: String::new(),
+            password: None,
+            item_type: ItemType::PaymentCard,
+            totp: None,
+            details: None,
+            custom_fields: Some(vec![CustomFieldInput {
+                existing_index: Some(0),
+                label: "Renamed hidden field".into(),
+                kind: CustomFieldKind::Hidden,
+                value: None,
+            }]),
+            url: Some("cards.example.test".into()),
+            notes: None,
+            folder_id: None,
+        })
+        .unwrap();
+    let renamed = match client
+        .request(&DaemonRequest::GetItem {
+            id: card_id,
+            reveal: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(renamed.custom_fields[0].label, "Renamed hidden field");
+    assert_eq!(
+        renamed.custom_fields[0]
+            .value
+            .as_ref()
+            .map(|value| value.as_str()),
+        Some("hidden-value")
+    );
     assert!(matches!(
         client
             .request(&DaemonRequest::ClearPasswordHistory { id: card_id })

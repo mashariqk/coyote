@@ -29,7 +29,7 @@ use coyote_vault_core::{
     crypto::{DerivedAeadEnvelope, KdfParams, aead_open_with_subkey, aead_seal_with_subkey},
     envelope::{
         ApiCredentialDetails, CardDetails, CustomField, CustomFieldKind, IdentityDetails,
-        ItemDetails, ItemType, RecordKind, SshKeyDetails, VaultRecord,
+        ItemDetails, ItemType, RecordKind, SshKeyDetails, VaultRecord, card_last4,
     },
     files::{
         FileMetadataPatch, MAX_FILE_BYTES, NewFileInput, validate_filename, validate_mime_type,
@@ -2554,9 +2554,19 @@ fn custom_fields_from_input(
     input
         .iter()
         .map(|field| {
-            let previous = existing
-                .iter()
-                .find(|candidate| candidate.label == field.label && candidate.kind == field.kind);
+            let previous = if field.value.is_none() {
+                field
+                    .existing_index
+                    .and_then(|index| existing.get(index))
+                    .filter(|candidate| candidate.kind == field.kind)
+            } else {
+                None
+            }
+            .or_else(|| {
+                existing.iter().find(|candidate| {
+                    candidate.label == field.label && candidate.kind == field.kind
+                })
+            });
             CustomField {
                 label: field.label.clone(),
                 kind: field.kind,
@@ -2566,26 +2576,13 @@ fn custom_fields_from_input(
         .collect()
 }
 
-fn ascii_last4(value: &str) -> Option<String> {
-    let digits = value
-        .chars()
-        .filter(|character| character.is_ascii_digit())
-        .collect::<String>();
-    if digits.len() < 4 {
-        return None;
-    }
-    digits
-        .get(digits.len().saturating_sub(4)..)
-        .map(str::to_owned)
-}
-
 fn details_view(details: Option<&ItemDetails>, reveal: bool) -> Option<ItemDetailsView> {
     match details {
         Some(ItemDetails::PaymentCard(card)) => {
             Some(ItemDetailsView::PaymentCard(CardDetailsView {
                 cardholder_name: card.cardholder_name.clone(),
                 brand: card.brand.clone(),
-                card_last4: ascii_last4(&card.card_number),
+                card_last4: card_last4(&card.card_number),
                 has_card_number: !card.card_number.is_empty(),
                 card_number: reveal.then(|| SensitiveString::new(card.card_number.as_str())),
                 expiry_month: card.expiry_month,

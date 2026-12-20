@@ -284,9 +284,10 @@ tbody tr:hover { background: #182838; }
 .type-fields { border-top: 1px solid #2a3c4e; margin: 8px 0 14px; padding-top: 12px; }
 .custom-fields { border-top: 1px solid #2a3c4e; margin-top: 16px; padding-top: 12px; }
 .custom-fields > .row { justify-content: space-between; }
-.custom-field-row { position: relative; display: grid; grid-template-columns: minmax(110px, .7fr) minmax(100px, .45fr) minmax(150px, 1fr) auto; gap: 8px; align-items: end; margin-top: 10px; }
+.custom-field-row { position: relative; display: grid; grid-template-columns: minmax(100px, .65fr) minmax(115px, .5fr) minmax(140px, 1fr) auto auto; gap: 8px; align-items: end; margin-top: 10px; }
 .custom-field-row .password-field { min-height: 39px; }
 .concealed { -webkit-text-security: disc; }
+.concealed::placeholder { -webkit-text-security: none; }
 #ssh-private-key { font-family: ui-monospace, monospace; }
 .totp-card { display: flex; align-items: center; gap: 14px; background: #102c2b; border: 1px solid #2c625b; border-radius: 12px; padding: 13px; margin: 10px 0 16px; }
 .totp-card > div:first-child { flex: 1; min-width: 0; }

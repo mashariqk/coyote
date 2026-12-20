@@ -304,9 +304,9 @@ pub fn normalize_password_history(
             .then_with(|| right.replaced_at_unix.cmp(&left.replaced_at_unix))
             .then_with(|| right.password.cmp(&left.password))
     });
-    let mut seen = Vec::<(String, HlcTimestamp)>::new();
+    let mut seen = Vec::<(Zeroizing<String>, HlcTimestamp)>::new();
     history.retain(|entry| {
-        let key = (entry.password.clone(), entry.replaced_hlc);
+        let key = (Zeroizing::new(entry.password.clone()), entry.replaced_hlc);
         if seen.contains(&key) {
             false
         } else {
@@ -316,6 +316,23 @@ pub fn normalize_password_history(
     });
     history.truncate(MAX_PASSWORD_HISTORY);
     history
+}
+
+pub fn card_last4(card_number: &str) -> Option<String> {
+    let mut last4 = [0u8; 4];
+    let mut count = 0usize;
+    for digit in card_number.bytes().rev().filter(u8::is_ascii_digit) {
+        if count >= 4 {
+            break;
+        }
+        let destination = last4.get_mut(3usize.checked_sub(count)?)?;
+        *destination = digit;
+        count += 1;
+    }
+    if count != 4 {
+        return None;
+    }
+    std::str::from_utf8(&last4).ok().map(str::to_owned)
 }
 
 impl VaultRecord {
@@ -348,15 +365,14 @@ impl VaultRecord {
             ItemType::SecureNote => "Secure note".to_owned(),
             ItemType::PaymentCard => match &self.details {
                 Some(ItemDetails::PaymentCard(card)) => {
-                    let digits = card
-                        .card_number
-                        .chars()
-                        .filter(|character| character.is_ascii_digit())
-                        .collect::<String>();
-                    if digits.len() >= 4
-                        && let Some(last4) = digits.get(digits.len().saturating_sub(4)..)
-                    {
-                        return format!("{} •••• {last4}", card.brand.as_deref().unwrap_or("Card"));
+                    if let Some(last4) = card_last4(&card.card_number) {
+                        return format!(
+                            "{} •••• {last4}",
+                            card.brand
+                                .as_deref()
+                                .filter(|brand| !brand.is_empty())
+                                .unwrap_or("Card")
+                        );
                     }
                     card.cardholder_name.clone()
                 }
@@ -459,7 +475,7 @@ impl VaultRecord {
                 }
             }
             Some(ItemDetails::SshKey(ssh)) => {
-                if !valid_text(&ssh.public_key, 32_768, true, false)
+                if !valid_text(&ssh.public_key, 32_768, true, true)
                     || !valid_text(&ssh.private_key, 131_072, true, true)
                     || !valid_optional_text(ssh.fingerprint.as_ref(), 256, false)
                     || !valid_optional_text(ssh.key_type.as_ref(), 64, false)
@@ -469,7 +485,7 @@ impl VaultRecord {
             }
             Some(ItemDetails::ApiCredential(api))
                 if !valid_text(&api.access_key_id, 512, true, false)
-                    || !valid_optional_text(api.scope.as_ref(), 1024, false) =>
+                    || !valid_optional_text(api.scope.as_ref(), 1024, true) =>
             {
                 return Err(invalid_real_payload());
             }
