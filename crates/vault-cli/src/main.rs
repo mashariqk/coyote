@@ -7,7 +7,7 @@ mod import_kdbx;
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
     thread,
@@ -2318,6 +2318,9 @@ fn print_slot(slot: &KeySlotSummary, active: Uuid) {
 }
 
 fn read_password(prompt: &str) -> anyhow::Result<SecretString> {
+    if !std::io::stdin().is_terminal() {
+        bail!("failed to read password from TTY: standard input is not a terminal");
+    }
     let password = rpassword::prompt_password(prompt)
         .map_err(|error| anyhow!("failed to read password from TTY: {error}"))?;
     Ok(SecretString::from(password))
