@@ -211,7 +211,10 @@ function setSecretField(id, value, present) {
 
 function renderTypeFields() {
   const type = byId("item-type").value;
-  document.querySelectorAll("[data-item-group]").forEach((group) => { group.hidden = group.dataset.itemGroup !== type; });
+  document.querySelectorAll("[data-item-group]").forEach((group) => {
+    group.hidden = group.dataset.itemGroup !== type;
+    group.querySelectorAll("input, select, textarea").forEach((control) => { control.disabled = group.hidden; });
+  });
   byId("item-password-row").hidden = !["login", "ssh_key", "api_credential"].includes(type);
   byId("generate-password").hidden = type === "ssh_key";
   byId("totp-setup").hidden = !(["login", "api_credential"].includes(type) || currentItem?.has_totp || Boolean(byId("item-totp").value));
@@ -235,7 +238,7 @@ function customFieldsInput() {
       label: row.querySelector("[data-custom-label]").value,
       kind: row.querySelector("[data-custom-kind]").value,
       value: value.dataset.dirty !== "true" && value.dataset.present === "true" && !value.value ? null : value.value,
-      existingIndex: row.dataset.existingIndex === undefined ? null : Number(row.dataset.existingIndex)
+      existing_index: row.dataset.existingIndex === undefined ? null : Number(row.dataset.existingIndex)
     };
   });
 }
@@ -305,6 +308,7 @@ function addCustomField(field = null, existingIndex = null) {
     } else {
       delete value.dataset.secret;
       delete value.dataset.itemSecret;
+      value.placeholder = "";
       valueWrap.querySelector(".eye-toggle")?.remove();
     }
   });
@@ -545,6 +549,7 @@ function populateLocationSelects() {
 async function refreshItems() {
   const response = await invoke("list_items", { folderId: null });
   allItems = response.items;
+  populateLocationSelects();
   renderItems();
 }
 
@@ -571,8 +576,9 @@ function renderItems() {
     row.addEventListener("click", () => selectItem(item.id));
     list.append(row);
   }
-  byId("vault-empty").hidden = allItems.length !== 0;
-  byId("vault-content").hidden = allItems.length === 0;
+  const showEmpty = allItems.length === 0 && byId("item-form").hidden;
+  byId("vault-empty").hidden = !showEmpty;
+  byId("vault-content").hidden = showEmpty;
 }
 
 function fillCurrentItemForm() {
@@ -1339,6 +1345,8 @@ byId("emergency-copy").addEventListener("click", async () => {
 
 function newItem() {
   scrubDetail();
+  byId("vault-empty").hidden = true;
+  byId("vault-content").hidden = false;
   byId("delete-item").hidden = true;
   byId("item-tech-details").hidden = true;
   byId("item-password").placeholder = "Enter or generate a password";
@@ -1348,6 +1356,7 @@ function newItem() {
 }
 byId("new-item").addEventListener("click", newItem);
 byId("first-item").addEventListener("click", newItem);
+byId("cancel-item").addEventListener("click", () => { scrubDetail(); renderItems(); });
 byId("item-search").addEventListener("input", renderItems);
 byId("copy-item-id").addEventListener("click", async () => {
   const id = byId("item-id").value;
@@ -1476,6 +1485,10 @@ byId("import-private-key").addEventListener("click", async () => {
 });
 
 async function copyPublicText(value, label) {
+  if (!value) {
+    notify("Nothing to copy.");
+    return;
+  }
   copyGeneration += 1;
   if (copyTimer) clearTimeout(copyTimer);
   copyTimer = null;

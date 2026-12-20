@@ -370,6 +370,9 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(frontend.contains("response.used_keychain"));
     assert!(frontend.contains("needsKeychainUpgrade"));
     assert!(frontend.contains("click the eye icon or type to replace"));
+    assert!(frontend.contains("existing_index:"));
+    assert!(!frontend.contains("existingIndex:"));
+    assert!(frontend.contains("byId(\"vault-content\").hidden = false;"));
     let styles = fs::read_to_string(root.join("apps/coyote-desktop/ui/styles.css")).unwrap();
     assert!(styles.contains(".svg-sprite {"));
     assert!(styles.contains("z-index: 25"));

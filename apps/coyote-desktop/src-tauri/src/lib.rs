@@ -2330,8 +2330,7 @@ const features = detector.featuresInImage(image);
 features.count > 0 ? ObjC.unwrap(features.firstObject.messageString) : '';
 "#;
 
-#[tauri::command]
-async fn decode_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, String> {
+async fn decode_raw_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, String> {
     run_blocking(move || {
         let image_path = path(image_path)?;
         let metadata = std::fs::metadata(&image_path).map_err(command_error)?;
@@ -2344,26 +2343,24 @@ async fn decode_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, St
             command
                 .args(["-l", "JavaScript", "-e", QR_FILE_SCRIPT])
                 .env("COYOTE_QR_IMAGE_PATH", &image_path);
-            decoded_output(command_stdout(command, None)?)
+            raw_qr_text(command_stdout(command, None)?)
+                .map(|text| SensitiveString::new(text.as_str()))
         }
         #[cfg(target_os = "linux")]
         {
             let mut command = Command::new("zbarimg");
             command.arg("--quiet").arg("--raw").arg(&image_path);
-            decoded_output(command_stdout(command, None)?)
+            raw_qr_text(command_stdout(command, None)?)
+                .map(|text| SensitiveString::new(text.as_str()))
         }
         #[cfg(target_os = "windows")]
         {
             let bytes = Zeroizing::new(std::fs::read(&image_path).map_err(command_error)?);
-            if let Ok(text) = std::str::from_utf8(bytes.as_slice())
-                && let Some(code) = extracted_recovery_code(text)
-            {
-                Ok(code)
+            let text = std::str::from_utf8(bytes.as_slice()).map_err(command_error)?;
+            if text.trim().is_empty() {
+                Err("no QR text was found in this image".into())
             } else {
-                Err(
-                    "Use the built-in BarcodeDetector image scan or enter the printed backup code."
-                        .into(),
-                )
+                Ok(SensitiveString::new(text.trim()))
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -2373,6 +2370,12 @@ async fn decode_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, St
         }
     })
     .await
+}
+
+#[tauri::command]
+async fn decode_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, String> {
+    let decoded = decode_raw_qr_image_file(image_path).await?;
+    Ok(extracted_recovery_code(decoded.as_str()).unwrap_or(decoded))
 }
 
 #[tauri::command]
@@ -2413,7 +2416,7 @@ async fn read_private_key_file(
 
 #[tauri::command]
 async fn decode_totp_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, String> {
-    let decoded = decode_qr_image_file(image_path).await?;
+    let decoded = decode_raw_qr_image_file(image_path).await?;
     if decoded
         .as_str()
         .get(..14)
@@ -2604,7 +2607,8 @@ mod tests {
         validate_item_shape, validate_private_key_path, validate_rich_details,
     };
     use coyote_vault_daemon::protocol::{
-        CardDetailsInput, ItemDetailsInput, ItemType, SensitiveString, SshKeyDetailsInput,
+        CardDetailsInput, CustomFieldInput, ItemDetailsInput, ItemType, SensitiveString,
+        SshKeyDetailsInput,
     };
 
     fn desktop_state(
@@ -2963,5 +2967,21 @@ mod tests {
             key_type: Some("ed25519".into()),
         };
         assert!(validate_rich_details(Some(&ItemDetailsInput::SshKey(ssh))).is_ok());
+    }
+
+    #[test]
+    fn custom_field_input_uses_snake_case_existing_index() {
+        let input: CustomFieldInput = serde_json::from_str(
+            r#"{"label":"Hidden","kind":"hidden","value":null,"existing_index":2}"#,
+        )
+        .unwrap();
+        assert_eq!(input.existing_index, Some(2));
+        assert!(input.value.is_none());
+        assert!(
+            serde_json::from_str::<CustomFieldInput>(
+                r#"{"label":"Hidden","kind":"hidden","value":null,"existingIndex":2}"#,
+            )
+            .is_err()
+        );
     }
 }

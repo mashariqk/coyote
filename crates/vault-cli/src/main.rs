@@ -3236,8 +3236,22 @@ fn print_daemon_item_details(
             } else {
                 println!("Card Number: [REDACTED]");
             }
-            print_optional_secret("CVV", card.cvv.as_ref().map(|value| value.as_str()), reveal);
-            print_optional_secret("PIN", card.pin.as_ref().map(|value| value.as_str()), reveal);
+            print_optional_secret(
+                "CVV",
+                card.cvv
+                    .as_ref()
+                    .map(|value| value.as_str())
+                    .or_else(|| (!reveal && card.has_cvv).then_some("")),
+                reveal,
+            );
+            print_optional_secret(
+                "PIN",
+                card.pin
+                    .as_ref()
+                    .map(|value| value.as_str())
+                    .or_else(|| (!reveal && card.has_pin).then_some("")),
+                reveal,
+            );
             print_optional("Billing ZIP", card.billing_zip.as_deref());
             if let Some((month, year)) = card.expiry_month.zip(card.expiry_year) {
                 println!("Expiry: {month:02}/{year}");
@@ -3256,7 +3270,11 @@ fn print_daemon_item_details(
             print_optional("Country", identity.country.as_deref());
             print_optional_secret(
                 "ID / Passport / SSN",
-                identity.id_number.as_ref().map(|value| value.as_str()),
+                identity
+                    .id_number
+                    .as_ref()
+                    .map(|value| value.as_str())
+                    .or_else(|| (!reveal && identity.has_id_number).then_some("")),
                 reveal,
             );
         }
