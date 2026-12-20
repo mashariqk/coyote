@@ -174,11 +174,15 @@ impl DesktopState {
         }
     }
 
-    fn lock_and_scrub_on_close(&self) {
+    fn scrub_active_clipboard(&self) {
         if self.clipboard_active.swap(false, Ordering::SeqCst) {
             self.clipboard_generation.fetch_add(1, Ordering::SeqCst);
             let _ = native_clipboard_write(None);
         }
+    }
+
+    fn lock_and_scrub_on_close(&self) {
+        self.scrub_active_clipboard();
         if let Ok(mut active) = self.active_keyfile_path.lock() {
             *active = None;
         }
@@ -724,9 +728,13 @@ fn dialog_output(output: std::process::Output) -> Result<Option<PathBuf>, String
 }
 
 #[tauri::command]
-async fn load_public_key(path: PathBuf) -> Result<RecipientKeyBundle, String> {
+async fn load_public_key(
+    state: State<'_, DesktopState>,
+    path: PathBuf,
+) -> Result<RecipientKeyBundle, String> {
+    let state = state.inner().clone();
     run_blocking(move || {
-        let path = self::path(path)?;
+        let path = validate_external_read_path(&state, path)?;
         let metadata = std::fs::metadata(&path).map_err(command_error)?;
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 4 * 1024 * 1024 {
             return Err(
@@ -1068,7 +1076,7 @@ fn path(value: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
-fn validate_private_key_path(state: &DesktopState, value: PathBuf) -> Result<PathBuf, String> {
+fn validate_external_read_path(state: &DesktopState, value: PathBuf) -> Result<PathBuf, String> {
     let candidate = path(value)?;
     let raw_metadata = std::fs::symlink_metadata(&candidate).map_err(command_error)?;
     if raw_metadata.file_type().is_symlink() {
@@ -1127,6 +1135,10 @@ fn validate_private_key_path(state: &DesktopState, value: PathBuf) -> Result<Pat
         }
     }
     Ok(resolved)
+}
+
+fn validate_private_key_path(state: &DesktopState, value: PathBuf) -> Result<PathBuf, String> {
+    validate_external_read_path(state, value)
 }
 
 fn credentials(
@@ -1451,6 +1463,7 @@ async fn lock_vault(state: State<'_, DesktopState>, hard: bool) -> Result<Daemon
     desktop_command!(state, {
         let response = send(&state, DaemonRequest::Lock { hard });
         set_active_keyfile(&state, None);
+        state.scrub_active_clipboard();
         response
     })
 }
@@ -2268,25 +2281,7 @@ fn command_stdout(
 }
 
 fn extracted_recovery_code(text: &str) -> Option<SensitiveString> {
-    let mut current = String::new();
-    for character in text.to_ascii_uppercase().chars() {
-        if character.is_ascii_uppercase()
-            || (character.is_ascii() && (b'2'..=b'7').contains(&(character as u8)))
-        {
-            current.push(character);
-        } else if character.is_ascii_whitespace() || character == '-' || character == ':' {
-            continue;
-        } else {
-            current.clear();
-        }
-        if current.starts_with("CYQ1") && current.len() > 152 {
-            current = current.split_off(4);
-        }
-        if current.len() == 152 {
-            return Some(SensitiveString::new(current));
-        }
-    }
-    None
+    coyote_vault_daemon::extract_valid_recovery_qr(text)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2304,7 +2299,6 @@ fn raw_qr_text(mut output: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, Stri
 fn decoded_output(output: Zeroizing<Vec<u8>>) -> Result<SensitiveString, String> {
     let text = raw_qr_text(output)?;
     extracted_recovery_code(text.as_str())
-        .or_else(|| Some(SensitiveString::new(text.as_str())))
         .filter(|value| !value.as_str().is_empty())
         .ok_or_else(|| "no CYQ1 Recovery QR code was found in this image".into())
 }
@@ -2334,9 +2328,13 @@ const features = detector.featuresInImage(image);
 features.count > 0 ? ObjC.unwrap(features.firstObject.messageString) : '';
 "#;
 
-async fn decode_raw_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, String> {
+async fn decode_raw_qr_image_file(
+    state: State<'_, DesktopState>,
+    image_path: PathBuf,
+) -> Result<SensitiveString, String> {
+    let state = state.inner().clone();
     run_blocking(move || {
-        let image_path = path(image_path)?;
+        let image_path = validate_external_read_path(&state, image_path)?;
         let metadata = std::fs::metadata(&image_path).map_err(command_error)?;
         if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
             return Err("QR image must be a regular file no larger than 16 MiB".into());
@@ -2377,9 +2375,13 @@ async fn decode_raw_qr_image_file(image_path: PathBuf) -> Result<SensitiveString
 }
 
 #[tauri::command]
-async fn decode_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, String> {
-    let decoded = decode_raw_qr_image_file(image_path).await?;
-    Ok(extracted_recovery_code(decoded.as_str()).unwrap_or(decoded))
+async fn decode_qr_image_file(
+    state: State<'_, DesktopState>,
+    image_path: PathBuf,
+) -> Result<SensitiveString, String> {
+    let decoded = decode_raw_qr_image_file(state, image_path).await?;
+    extracted_recovery_code(decoded.as_str())
+        .ok_or_else(|| "no CYQ1 Recovery QR code was found in this image".to_owned())
 }
 
 #[tauri::command]
@@ -2419,8 +2421,11 @@ async fn read_private_key_file(
 }
 
 #[tauri::command]
-async fn decode_totp_qr_image_file(image_path: PathBuf) -> Result<SensitiveString, String> {
-    let decoded = decode_raw_qr_image_file(image_path).await?;
+async fn decode_totp_qr_image_file(
+    state: State<'_, DesktopState>,
+    image_path: PathBuf,
+) -> Result<SensitiveString, String> {
+    let decoded = decode_raw_qr_image_file(state, image_path).await?;
     if decoded
         .as_str()
         .get(..14)
@@ -2433,9 +2438,13 @@ async fn decode_totp_qr_image_file(image_path: PathBuf) -> Result<SensitiveStrin
 }
 
 #[tauri::command]
-async fn read_qr_image_data_url(image_path: PathBuf) -> Result<SensitiveString, String> {
+async fn read_qr_image_data_url(
+    state: State<'_, DesktopState>,
+    image_path: PathBuf,
+) -> Result<SensitiveString, String> {
+    let state = state.inner().clone();
     run_blocking(move || {
-        let image_path = path(image_path)?;
+        let image_path = validate_external_read_path(&state, image_path)?;
         let metadata = std::fs::metadata(&image_path).map_err(command_error)?;
         let extension = image_path
             .extension()
@@ -2495,6 +2504,9 @@ pub fn run() -> Result<(), tauri::Error> {
             let window = app.get_webview_window("main").ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "main window was not created")
             })?;
+            if let Some(icon) = app.default_window_icon().cloned() {
+                let _ = window.set_icon(icon);
+            }
             let app_handle = app.app_handle().clone();
             #[cfg(target_os = "macos")]
             let event_window = window.clone();
@@ -2606,9 +2618,10 @@ mod tests {
 
     use super::{
         DesktopInner, DesktopState, connect_verified, dialog_output, ensure_expected_extension,
-        linux_clipboard_candidates, list_items_impl, optional_text, path, raw_qr_text,
-        required_text, save_recovery_png_impl, secret, single_line_text, suggested_vault_path,
-        validate_item_shape, validate_private_key_path, validate_rich_details,
+        extracted_recovery_code, linux_clipboard_candidates, list_items_impl, optional_text, path,
+        raw_qr_text, required_text, save_recovery_png_impl, secret, single_line_text,
+        suggested_vault_path, validate_item_shape, validate_private_key_path,
+        validate_rich_details,
     };
     use coyote_vault_daemon::protocol::{
         CardDetailsInput, CustomFieldInput, ItemDetailsInput, ItemType, SensitiveString,
@@ -2960,6 +2973,16 @@ mod tests {
         let state_key = state_handle.state_dir.join("coyote.key");
         fs::write(&state_key, b"state secret").unwrap();
         assert!(validate_private_key_path(&state_handle, state_key).is_err());
+        let runtime_file = state_handle.runtime_dir.join("socket.bin");
+        fs::write(&runtime_file, b"runtime").unwrap();
+        assert!(validate_private_key_path(&state_handle, runtime_file).is_err());
+        let active_vault = state_handle.active_vault_path().unwrap();
+        fs::write(&active_vault, b"active vault").unwrap();
+        assert!(validate_private_key_path(&state_handle, active_vault).is_err());
+        let active_keyfile = directory.path().join("active-keyfile.txt");
+        fs::write(&active_keyfile, b"active keyfile").unwrap();
+        *state_handle.active_keyfile_path.lock().unwrap() = Some(active_keyfile.clone());
+        assert!(validate_private_key_path(&state_handle, active_keyfile).is_err());
 
         let public_path = directory.path().join("team.pub");
         fs::write(&public_path, "ssh-ed25519 first\nssh-ed25519 second\n").unwrap();
@@ -3002,5 +3025,28 @@ mod tests {
             decoded.as_str(),
             "otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP"
         );
+    }
+
+    #[test]
+    fn recovery_extraction_rejects_non_cyq1_and_preserves_valid_codes() {
+        let bundle = coyote_vault_daemon::recovery_qr::seal_keyfile_bytes_to_recovery_qr(
+            &[&[0x24; 64]],
+            &coyote_vault_daemon::secrecy::SecretString::from("desktop recovery test"),
+            coyote_vault_daemon::recovery_qr::RecoveryPassphraseMode::MasterPassword,
+            &coyote_vault_daemon::crypto::KdfParams::new_for_testing().unwrap(),
+        )
+        .unwrap();
+        let input = format!("BACKUP CODE {}", bundle.grouped_code);
+        let extracted = extracted_recovery_code(&input).unwrap();
+        assert_eq!(extracted.as_str(), bundle.compact_code.as_str());
+        for invalid in [
+            "ordinary text",
+            "coyoted.auth",
+            "{\"token\":\"not-recovery\"}",
+            "otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+        ] {
+            assert!(extracted_recovery_code(invalid).is_none());
+        }
     }
 }

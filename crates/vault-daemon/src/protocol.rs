@@ -3,14 +3,17 @@
 
 use std::path::PathBuf;
 
-use coyote_vault_core::storage::FORMAT_VERSION;
 pub use coyote_vault_core::{
     envelope::{CustomFieldKind, ItemType},
     pqc::RecipientKeyBundle,
 };
+use coyote_vault_core::{
+    recovery_qr::{RECOVERY_QR_CODE_CHARS, inspect_recovery_qr},
+    storage::FORMAT_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const DAEMON_PROTOCOL_REVISION: u32 = 6;
 
@@ -108,6 +111,71 @@ impl std::fmt::Debug for SensitiveString {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("SensitiveString([REDACTED])")
     }
+}
+
+pub fn extract_valid_recovery_qr(text: &str) -> Option<SensitiveString> {
+    if inspect_recovery_qr(text.trim()).is_ok() {
+        let uppercase = Zeroizing::new(text.trim().to_ascii_uppercase());
+        let without_prefix =
+            if uppercase.len() > RECOVERY_QR_CODE_CHARS && uppercase.starts_with("CYQ1") {
+                uppercase.get(4..).unwrap_or_default()
+            } else {
+                uppercase.as_str()
+            };
+        let normalized = Zeroizing::new(
+            without_prefix
+                .chars()
+                .filter(|character| {
+                    !character.is_ascii_whitespace() && *character != '-' && *character != ':'
+                })
+                .collect::<String>(),
+        );
+        if normalized.len() == RECOVERY_QR_CODE_CHARS {
+            return Some(SensitiveString::new(normalized.as_str()));
+        }
+    }
+
+    let mut tokens = Vec::<Zeroizing<String>>::new();
+    let mut current = Zeroizing::new(String::new());
+    for character in text.chars() {
+        if character.is_ascii_alphanumeric() {
+            current.push(character.to_ascii_uppercase());
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(std::mem::take(&mut current));
+    }
+    for start in 0..tokens.len() {
+        let mut buffer = Zeroizing::new(String::new());
+        for token in tokens.iter().skip(start) {
+            if buffer.is_empty() && token.as_str() == "CYQ1" {
+                continue;
+            }
+            let component = if buffer.is_empty() && token.starts_with("CYQ1") && token.len() > 4 {
+                token.get(4..).unwrap_or_default()
+            } else {
+                token.as_str()
+            };
+            if !component
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || (b'2'..=b'7').contains(&byte))
+            {
+                break;
+            }
+            buffer.push_str(component);
+            if buffer.len() == RECOVERY_QR_CODE_CHARS
+                && inspect_recovery_qr(buffer.as_str()).is_ok()
+            {
+                return Some(SensitiveString::new(buffer.as_str()));
+            }
+            if buffer.len() >= RECOVERY_QR_CODE_CHARS {
+                break;
+            }
+        }
+    }
+    None
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -1061,6 +1129,53 @@ impl Drop for DaemonResponse {
             | Self::PathWritten { .. }
             | Self::Ack
             | Self::Shutdown => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use coyote_vault_core::{
+        crypto::KdfParams,
+        recovery_qr::{RecoveryPassphraseMode, seal_keyfile_bytes_to_recovery_qr},
+    };
+    use secrecy::SecretString;
+
+    use super::extract_valid_recovery_qr;
+
+    #[test]
+    fn recovery_qr_extraction_is_crc_verified_and_ignores_unrelated_text() {
+        let passphrase = SecretString::from("recovery parser test passphrase");
+        let bundle = seal_keyfile_bytes_to_recovery_qr(
+            &[&[0x42; 64]],
+            &passphrase,
+            RecoveryPassphraseMode::MasterPassword,
+            &KdfParams::new_for_testing().unwrap(),
+        )
+        .unwrap();
+        let expected = bundle.compact_code.as_str();
+        for input in [
+            bundle.grouped_code.clone(),
+            format!(
+                "Coyote Password-Encrypted Recovery QR (CYQ1)\n{}",
+                bundle.grouped_code
+            ),
+            format!("CYQ1:{}", bundle.grouped_code),
+            format!("BACKUP CODE {}", bundle.grouped_code),
+        ] {
+            let extracted = extract_valid_recovery_qr(&input).unwrap();
+            assert_eq!(extracted.as_str(), expected);
+        }
+        let key_base64 = STANDARD_NO_PAD.encode([0x24; 64]);
+        for invalid in [
+            "ordinary text",
+            "coyoted.auth",
+            "{\"token\":\"not-recovery\"}",
+            "otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP",
+            key_base64.as_str(),
+        ] {
+            assert!(extract_valid_recovery_qr(invalid).is_none());
         }
     }
 }

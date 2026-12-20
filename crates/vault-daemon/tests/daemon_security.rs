@@ -2532,3 +2532,103 @@ fn test_soft_locked_sync_directory_has_no_filesystem_side_effects() {
     }));
     assert!(!directory.path().join("state/sync-outbox-id").exists());
 }
+
+#[test]
+fn test_custom_field_explicit_index_never_cross_wires_hidden_secrets() {
+    use coyote_vault_core::envelope::{CustomFieldKind, ItemType};
+    use coyote_vault_daemon::protocol::CustomFieldInput;
+
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let field = |index, value: Option<&str>| CustomFieldInput {
+        label: "Shared label".into(),
+        kind: CustomFieldKind::Hidden,
+        value: value.map(SensitiveString::new),
+        existing_index: index,
+    };
+    let public_field = || {
+        let mut field = field(Some(0), Some("PUBLIC-NOT-HIDDEN"));
+        field.kind = CustomFieldKind::Text;
+        field
+    };
+    let id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Custom field identity".into(),
+            username: String::new(),
+            password: SensitiveString::new(""),
+            item_type: ItemType::SecureNote,
+            totp: None,
+            details: None,
+            custom_fields: vec![
+                field(Some(0), Some("FIRST-HIDDEN-SECRET")),
+                field(Some(1), Some("SECOND-HIDDEN-SECRET")),
+            ],
+            url: None,
+            notes: None,
+            folder_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let update = |fields| {
+        client
+            .request(&DaemonRequest::UpdateItem {
+                id,
+                title: "Custom field identity".into(),
+                username: String::new(),
+                password: None,
+                item_type: ItemType::SecureNote,
+                totp: None,
+                details: None,
+                custom_fields: Some(fields),
+                url: None,
+                notes: None,
+                folder_id: None,
+            })
+            .unwrap();
+    };
+    let values = || match client
+        .request(&DaemonRequest::GetItem { id, reveal: true })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item
+            .custom_fields
+            .iter()
+            .map(|field| {
+                field
+                    .value
+                    .as_ref()
+                    .map(|value| value.as_str().to_owned())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+
+    update(vec![field(Some(0), None), field(Some(99), None)]);
+    assert_eq!(values(), vec!["FIRST-HIDDEN-SECRET", ""]);
+    update(vec![
+        field(Some(0), None),
+        field(Some(1), Some("SECOND-HIDDEN-SECRET")),
+    ]);
+    update(vec![public_field(), field(Some(1), None)]);
+    assert_eq!(values(), vec!["PUBLIC-NOT-HIDDEN", "SECOND-HIDDEN-SECRET"]);
+    update(vec![public_field(), field(Some(0), None)]);
+    assert_eq!(values(), vec!["PUBLIC-NOT-HIDDEN", ""]);
+    update(vec![
+        public_field(),
+        field(Some(1), Some("SECOND-HIDDEN-SECRET")),
+    ]);
+    update(vec![public_field(), field(None, None)]);
+    assert_eq!(values(), vec!["PUBLIC-NOT-HIDDEN", "SECOND-HIDDEN-SECRET"]);
+    update(vec![public_field(), field(Some(1), None)]);
+    assert_eq!(values(), vec!["PUBLIC-NOT-HIDDEN", "SECOND-HIDDEN-SECRET"]);
+}

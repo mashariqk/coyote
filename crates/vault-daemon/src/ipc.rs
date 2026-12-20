@@ -2554,19 +2554,17 @@ fn custom_fields_from_input(
     input
         .iter()
         .map(|field| {
-            let previous = if field.value.is_none() {
-                field
-                    .existing_index
-                    .and_then(|index| existing.get(index))
+            let previous = if field.value.is_some() {
+                None
+            } else if let Some(index) = field.existing_index {
+                existing
+                    .get(index)
                     .filter(|candidate| candidate.kind == field.kind)
             } else {
-                None
-            }
-            .or_else(|| {
                 existing.iter().find(|candidate| {
                     candidate.label == field.label && candidate.kind == field.kind
                 })
-            });
+            };
             CustomField {
                 label: field.label.clone(),
                 kind: field.kind,

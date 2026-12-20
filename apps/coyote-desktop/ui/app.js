@@ -30,6 +30,7 @@ let manualCurrentKeyfileOverride = false;
 let activeItemFilter = "all";
 let totpTimer = null;
 let totpSnapshot = null;
+let totpExpiresAtMs = 0;
 let totpRefreshing = false;
 let historyLoaded = false;
 
@@ -359,8 +360,16 @@ function scrubAllSecrets() {
   stopRecoveryCamera();
   scrubRecoveryQr();
   scrubDetail();
+  const hadFallbackTimer = Boolean(copyTimer);
   copyGeneration += 1;
-  if (copyTimer) clearTimeout(copyTimer);
+  if (copyTimer) {
+    clearTimeout(copyTimer);
+    copyTimer = null;
+  }
+  if (hadFallbackTimer && navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText("").catch(() => {});
+  }
+  invoke("clear_clipboard").catch(() => {});
 }
 
 function showView(name, preserveNotices = false) {
@@ -684,6 +693,7 @@ function stopTotp() {
   if (totpTimer) clearInterval(totpTimer);
   totpTimer = null;
   totpSnapshot = null;
+  totpExpiresAtMs = 0;
   totpRefreshing = false;
   if (byId("live-totp")) byId("live-totp").hidden = true;
   if (byId("totp-code")) byId("totp-code").textContent = "••• •••";
@@ -708,6 +718,7 @@ async function refreshTotpCode() {
     const snapshot = await invoke("generate_totp", { id });
     if (!currentItem || currentItem.id !== id || sessionState !== "unlocked") return;
     totpSnapshot = snapshot;
+    totpExpiresAtMs = Date.now() + snapshot.seconds_remaining * 1000;
     renderTotpSnapshot();
   } catch (error) {
     notify(friendlyError(error), true);
@@ -724,9 +735,10 @@ function startTotp() {
   refreshTotpCode();
   totpTimer = setInterval(() => {
     if (!totpSnapshot || !currentItem?.has_totp || sessionState !== "unlocked") return;
-    if (totpSnapshot.seconds_remaining <= 1) refreshTotpCode();
+    const remaining = Math.ceil((totpExpiresAtMs - Date.now()) / 1000);
+    if (remaining <= 0) refreshTotpCode();
     else {
-      totpSnapshot.seconds_remaining -= 1;
+      totpSnapshot.seconds_remaining = remaining;
       renderTotpSnapshot();
     }
   }, 1000);
@@ -1418,8 +1430,8 @@ function revealedDetailValue(field) {
   return invoke("get_item", { id: currentItem.id, reveal: true }).then((response) => response.item.details?.[field] || "");
 }
 
-for (const [inputId, field, label] of [["card-number", "card_number", "Card number"], ["card-cvv", "cvv", "CVV"], ["identity-id", "id_number", "Identity document number"]]) {
-  byId(inputId === "card-number" ? "copy-card-number" : inputId === "card-cvv" ? "copy-card-cvv" : "copy-identity-id").addEventListener("click", () => copyFieldSecret(inputId, () => revealedDetailValue(field), `${label} copied; clipboard clears in 20 seconds.`));
+for (const [inputId, field, label] of [["card-number", "card_number", "Card number"], ["card-cvv", "cvv", "CVV"], ["card-pin", "pin", "PIN"], ["identity-id", "id_number", "Identity document number"]]) {
+  byId(`copy-${inputId}`).addEventListener("click", () => copyFieldSecret(inputId, () => revealedDetailValue(field), `${label} copied; clipboard clears in 20 seconds.`));
 }
 byId("copy-ssh-private").addEventListener("click", () => copyFieldSecret("ssh-private-key", () => revealedDetailValue("private_key"), "Private key copied; clipboard clears in 20 seconds."));
 byId("copy-ssh-public").addEventListener("click", () => copyPublicText(byId("ssh-public-key").value, "Public key copied."));
@@ -1538,15 +1550,17 @@ byId("item-form").addEventListener("submit", async (event) => {
       byId(id).value = byId(id).value.replace(/\r\n?/g, "\n");
     }
     const id = byId("item-id").value;
+    const type = byId("item-type").value;
+    const typeChanged = Boolean(currentItem && currentItem.item_type !== type);
     const args = {
       title: byId("item-title").value,
-      username: byId("item-username").value,
-      password: id ? secretArgument("item-password") : byId("item-password").value,
-      itemType: byId("item-type").value,
+      username: typeChanged && type !== "login" ? "" : byId("item-username").value,
+      password: typeChanged && !["login", "ssh_key", "api_credential"].includes(type) ? "" : id ? secretArgument("item-password") : byId("item-password").value,
+      itemType: type,
       totp: id ? secretArgument("item-totp") : byId("item-totp").value,
       details: detailsInput(),
       customFields: customFieldsInput(),
-      url: optional(byId("item-url").value),
+      url: typeChanged && !["login", "api_credential"].includes(type) ? null : optional(byId("item-url").value),
       notes: optional(byId("item-notes").value),
       folderId: byId("item-folder").value || null
     };
@@ -2258,4 +2272,11 @@ async function start() {
   setInterval(refreshStatus, 5000);
 }
 
+function syncForegroundState() {
+  refreshStatus();
+  if (sessionState === "unlocked" && currentItem?.has_totp && Date.now() >= totpExpiresAtMs - 1000) refreshTotpCode();
+}
+
 start();
+window.addEventListener("focus", syncForegroundState);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) syncForegroundState(); });

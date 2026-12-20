@@ -2,25 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 fn main() {
+    println!("cargo:rerun-if-changed=icons/icon.png");
+    println!("cargo:rerun-if-changed=icons/icon.ico");
+
     let icon = std::path::Path::new("icons/icon.png");
     let bytes = std::fs::read(icon).expect("icons/icon.png must be present");
     let valid_signature = bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n");
+    let width = bytes
+        .get(16..20)
+        .and_then(|value| <[u8; 4]>::try_from(value).ok())
+        .map(u32::from_be_bytes);
+    let height = bytes
+        .get(20..24)
+        .and_then(|value| <[u8; 4]>::try_from(value).ok())
+        .map(u32::from_be_bytes);
     let valid_header = bytes.get(12..16) == Some(b"IHDR")
-        && bytes
-            .get(16..20)
-            .and_then(|value| <[u8; 4]>::try_from(value).ok())
-            .map(u32::from_be_bytes)
-            == Some(32)
-        && bytes
-            .get(20..24)
-            .and_then(|value| <[u8; 4]>::try_from(value).ok())
-            .map(u32::from_be_bytes)
-            == Some(32)
+        && matches!((width, height), (Some(w), Some(h)) if w == h && (32..=1024).contains(&w))
         && bytes.get(24) == Some(&8)
         && bytes.get(25) == Some(&6);
     assert!(
         valid_signature && valid_header,
-        "icons/icon.png must be 32x32, 8-bit RGBA"
+        "icons/icon.png must be a square 32..=1024px, 8-bit RGBA PNG"
     );
     let ico = std::fs::read("icons/icon.ico").expect("icons/icon.ico must be present");
     assert!(

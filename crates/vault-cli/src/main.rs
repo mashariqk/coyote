@@ -2816,7 +2816,11 @@ fn build_details(
                     .unwrap_or_default()
             } else {
                 prompted_or_existing(
-                    "CVV (blank keeps current): ",
+                    if updating {
+                        "CVV (blank keeps current): "
+                    } else {
+                        "CVV (optional): "
+                    },
                     current.and_then(|card| card.cvv.as_ref()),
                     true,
                 )?
@@ -2827,7 +2831,11 @@ fn build_details(
                     .unwrap_or_default()
             } else {
                 prompted_or_existing(
-                    "PIN (blank keeps current): ",
+                    if updating {
+                        "PIN (blank keeps current): "
+                    } else {
+                        "PIN (optional): "
+                    },
                     current.and_then(|card| card.pin.as_ref()),
                     true,
                 )?
@@ -2868,7 +2876,11 @@ fn build_details(
                     .unwrap_or_default()
             } else {
                 prompted_or_existing(
-                    "ID / Passport / SSN (blank keeps current): ",
+                    if updating {
+                        "ID / Passport / SSN (blank keeps current): "
+                    } else {
+                        "ID / Passport / SSN (optional): "
+                    },
                     current.and_then(|identity| identity.id_number.as_ref()),
                     true,
                 )?
@@ -3053,8 +3065,13 @@ fn add_cli_item(
     notes: &Option<String>,
     folder: Option<Uuid>,
 ) -> anyhow::Result<()> {
+    let mut session = unlock_session(cli)?;
     let item_type = item_type.core();
-    let password = if item_type == ItemType::SecureNote && !options.prompt_password {
+    let password = if !options.prompt_password
+        && matches!(
+            item_type,
+            ItemType::SecureNote | ItemType::PaymentCard | ItemType::Identity
+        ) {
         SecretString::from(String::new())
     } else {
         read_password("Entry Password / Secret: ")?
@@ -3082,7 +3099,6 @@ fn add_cli_item(
     record.details = details;
     record.custom_fields = custom_fields;
     record.folder_id = folder;
-    let mut session = unlock_session(cli)?;
     let id = session.vault.add_item(&record)?;
     println!("{id}");
     Ok(())
@@ -3233,8 +3249,10 @@ fn print_daemon_item_details(
                 print_optional("Card Number", Some(number.as_str()));
             } else if let Some(last4) = &card.card_last4 {
                 println!("Card Number: •••• {last4}");
-            } else {
+            } else if card.has_card_number {
                 println!("Card Number: [REDACTED]");
+            } else {
+                println!("Card Number: [NOT SET]");
             }
             print_optional_secret(
                 "CVV",
@@ -3290,8 +3308,10 @@ fn print_daemon_item_details(
                     "Private key: {}",
                     sanitize_terminal_multiline(private_key.as_str())
                 );
-            } else {
+            } else if ssh.has_private_key {
                 println!("Private key: [REDACTED]");
+            } else {
+                println!("Private key: [NOT SET]");
             }
         }
         Some(ItemDetailsView::ApiCredential(api)) => {
@@ -3316,6 +3336,8 @@ fn print_record_details(
     print_optional("Username", Some(&record.username));
     if reveal {
         print_optional("Password / Secret", Some(&record.password));
+    } else if record.password.is_empty() {
+        println!("Password / Secret: [NOT SET]");
     } else {
         println!("Password / Secret: [REDACTED — pass --reveal or --password-only]");
     }
@@ -3325,6 +3347,8 @@ fn print_record_details(
             print_optional("Brand", card.brand.as_deref());
             if reveal {
                 print_optional("Card Number", Some(&card.card_number));
+            } else if card.card_number.is_empty() {
+                println!("Card Number: [NOT SET]");
             } else if let Some(last4) = card_last4(&card.card_number) {
                 println!("Card Number: •••• {last4}");
             } else {
@@ -3362,6 +3386,8 @@ fn print_record_details(
                     "Private key: {}",
                     sanitize_terminal_multiline(&ssh.private_key)
                 );
+            } else if ssh.private_key.is_empty() {
+                println!("Private key: [NOT SET]");
             } else {
                 println!("Private key: [REDACTED]");
             }
