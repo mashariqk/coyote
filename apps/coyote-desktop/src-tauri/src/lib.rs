@@ -23,6 +23,8 @@ use coyote_vault_daemon::{
         SensitiveString,
     },
 };
+#[cfg(target_os = "macos")]
+use tauri::Emitter;
 use tauri::{Manager, State};
 use uuid::Uuid;
 
@@ -221,6 +223,29 @@ fn connect_verified(runtime_dir: &Path) -> Result<DaemonClient, ConnectFailure> 
     Err(ConnectFailure::IncompatibleOrStale)
 }
 
+fn workspace_daemon_candidate(
+    current_exe: &Path,
+    workspace_root: &Path,
+    prefer_debug: bool,
+    binary_name: &str,
+) -> Option<PathBuf> {
+    let resolved_exe = std::fs::canonicalize(current_exe).ok()?;
+    let resolved_root = std::fs::canonicalize(workspace_root).ok()?;
+    if !resolved_exe.starts_with(&resolved_root) {
+        return None;
+    }
+    let target = resolved_root.join("target");
+    let profiles = if prefer_debug {
+        ["debug", "release"]
+    } else {
+        ["release", "debug"]
+    };
+    profiles
+        .into_iter()
+        .map(|profile| target.join(profile).join(binary_name))
+        .find(|candidate| candidate.is_file())
+}
+
 fn locate_daemon() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("COYOTED_BIN").map(PathBuf::from) {
         if path.is_file() {
@@ -241,30 +266,10 @@ fn locate_daemon() -> Result<PathBuf, String> {
     {
         return Ok(sibling);
     }
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target");
-    let profiles: [&str; 2] = if cfg!(debug_assertions) {
-        ["debug", "release"]
-    } else {
-        ["release", "debug"]
-    };
-    let mut candidates = profiles
-        .iter()
-        .map(|profile| target.join(profile).join(name))
-        .filter(|path| path.is_file())
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| {
-        std::fs::metadata(right)
-            .and_then(|metadata| metadata.modified())
-            .and_then(|right_time| {
-                std::fs::metadata(left)
-                    .and_then(|metadata| metadata.modified())
-                    .map(|left_time| right_time.cmp(&left_time))
-            })
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    candidates.into_iter().next().ok_or_else(|| {
-        "coyoted was not found beside the app or in workspace build directories".into()
-    })
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    workspace_daemon_candidate(&current, &workspace_root, cfg!(debug_assertions), name).ok_or_else(
+        || "coyoted was not found beside the app or in workspace build directories".into(),
+    )
 }
 
 fn pipe_clipboard_command(mut command: Command, input: &[u8]) -> Result<(), String> {
@@ -734,7 +739,7 @@ async fn load_public_key(
 ) -> Result<RecipientKeyBundle, String> {
     let state = state.inner().clone();
     run_blocking(move || {
-        let path = validate_external_read_path(&state, path)?;
+        let path = validate_external_read_path(&state, path, "public-key input")?;
         let metadata = std::fs::metadata(&path).map_err(command_error)?;
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 4 * 1024 * 1024 {
             return Err(
@@ -756,32 +761,7 @@ async fn save_public_key(
     out_path: PathBuf,
 ) -> Result<PathBuf, String> {
     desktop_command!(state, {
-        let out_path = path(out_path)?;
-        if out_path.symlink_metadata().is_ok() {
-            return Err("refusing to overwrite an existing public-key output".into());
-        }
-        if out_path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|extension| {
-                [
-                    "vault",
-                    "vault-wal",
-                    "vault-shm",
-                    "vault-journal",
-                    "key",
-                    "bio",
-                    "dpapi",
-                    "kdbx",
-                    "auth",
-                    "sock",
-                ]
-                .iter()
-                .any(|protected| extension.eq_ignore_ascii_case(protected))
-            })
-        {
-            return Err("public-key output uses a protected file extension".into());
-        }
+        let out_path = validate_external_write_path(&state, out_path, false)?;
         let response = send(&state, DaemonRequest::ExportPubkey)?;
         let public_key = match &response {
             DaemonResponse::PublicKey { public_key } => public_key,
@@ -803,48 +783,72 @@ async fn save_public_key(
     })
 }
 
+fn backup_keyfile_impl(
+    state: &DesktopState,
+    source_path: PathBuf,
+    dest_path: PathBuf,
+) -> Result<PathBuf, String> {
+    let source_path = path(source_path)?;
+    let raw_meta = std::fs::symlink_metadata(&source_path).map_err(command_error)?;
+    if raw_meta.file_type().is_symlink() {
+        return Err("the emergency source cannot be a symbolic link".into());
+    }
+    let resolved_source = std::fs::canonicalize(&source_path).map_err(command_error)?;
+    if resolved_source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
+    {
+        return Err("the emergency source must be a .key file".into());
+    }
+    for root in [
+        state.runtime_dir.clone(),
+        state.state_dir.join("biometrics"),
+        state.state_dir.join("keychain"),
+    ] {
+        if let Ok(root) = std::fs::canonicalize(root)
+            && resolved_source.starts_with(root)
+        {
+            return Err("the emergency source overlaps protected daemon state".into());
+        }
+    }
+    let metadata = std::fs::metadata(&resolved_source).map_err(command_error)?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 64 * 1024 * 1024 {
+        return Err("the emergency keyfile is empty, too large, or not a file".into());
+    }
+    let resolved_dest = validate_external_write_path(
+        state,
+        ensure_expected_extension(path(dest_path)?, Some("coyote-backup.key")),
+        true,
+    )?;
+    if resolved_dest == resolved_source {
+        return Err("the backup destination already exists or matches the source".into());
+    }
+    let bytes = coyote_vault_daemon::Zeroizing::new(
+        std::fs::read(&resolved_source).map_err(command_error)?,
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&resolved_dest).map_err(command_error)?;
+    file.write_all(bytes.as_slice()).map_err(command_error)?;
+    file.sync_all().map_err(command_error)?;
+    Ok(resolved_dest)
+}
+
 #[tauri::command]
-async fn backup_keyfile(source_path: PathBuf, dest_path: PathBuf) -> Result<PathBuf, String> {
-    run_blocking(move || {
-        let source_path = path(source_path)?;
-        let dest_path = ensure_expected_extension(path(dest_path)?, Some("coyote-backup.key"));
-        if source_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
-        {
-            return Err("the emergency source must be a .key file".into());
-        }
-        let metadata = std::fs::metadata(&source_path).map_err(command_error)?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 64 * 1024 * 1024 {
-            return Err("the emergency keyfile is empty, too large, or not a file".into());
-        }
-        if dest_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
-        {
-            return Err("the backup destination must use the .key extension".into());
-        }
-        if dest_path.symlink_metadata().is_ok() || dest_path == source_path {
-            return Err("the backup destination already exists or matches the source".into());
-        }
-        let bytes = coyote_vault_daemon::Zeroizing::new(
-            std::fs::read(&source_path).map_err(command_error)?,
-        );
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&dest_path).map_err(command_error)?;
-        file.write_all(bytes.as_slice()).map_err(command_error)?;
-        file.sync_all().map_err(command_error)?;
-        Ok(dest_path)
+async fn backup_keyfile(
+    state: State<'_, DesktopState>,
+    source_path: PathBuf,
+    dest_path: PathBuf,
+) -> Result<PathBuf, String> {
+    desktop_command!(state, {
+        backup_keyfile_impl(&state, source_path, dest_path)
     })
-    .await
 }
 
 #[tauri::command]
@@ -930,6 +934,21 @@ fn single_line_text(
 ) -> Result<String, String> {
     text_boundary(&value, field, maximum, allow_empty, false)?;
     Ok(value)
+}
+
+fn optional_single_line_text(
+    value: Option<String>,
+    maximum: usize,
+) -> Result<Option<String>, String> {
+    value
+        .map(|value| {
+            if value.chars().count() > maximum || value.chars().any(char::is_control) {
+                Err("URL is too large or contains control characters".to_owned())
+            } else {
+                Ok(value)
+            }
+        })
+        .transpose()
 }
 
 fn required_text(value: String, field: &str, maximum: usize) -> Result<String, String> {
@@ -1076,11 +1095,15 @@ fn path(value: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
-fn validate_external_read_path(state: &DesktopState, value: PathBuf) -> Result<PathBuf, String> {
+fn validate_external_read_path(
+    state: &DesktopState,
+    value: PathBuf,
+    label: &str,
+) -> Result<PathBuf, String> {
     let candidate = path(value)?;
     let raw_metadata = std::fs::symlink_metadata(&candidate).map_err(command_error)?;
     if raw_metadata.file_type().is_symlink() {
-        return Err("private key input cannot be a symbolic link".into());
+        return Err(format!("{label} cannot be a symbolic link"));
     }
     let resolved = std::fs::canonicalize(&candidate).map_err(command_error)?;
     for path in [&candidate, &resolved] {
@@ -1103,7 +1126,7 @@ fn validate_external_read_path(state: &DesktopState, value: PathBuf) -> Result<P
         .iter()
         .any(|protected| extension.eq_ignore_ascii_case(protected))
         {
-            return Err("private key input uses a protected extension".into());
+            return Err(format!("{label} uses a protected extension"));
         }
     }
     let mut protected_roots = Vec::new();
@@ -1116,12 +1139,12 @@ fn validate_external_read_path(state: &DesktopState, value: PathBuf) -> Result<P
         .iter()
         .any(|root| candidate.starts_with(root) || resolved.starts_with(root))
     {
-        return Err("private key input overlaps protected daemon state".into());
+        return Err(format!("{label} overlaps protected daemon state"));
     }
     let active_vault = state.active_vault_path()?;
     let active_vault = std::fs::canonicalize(&active_vault).unwrap_or(active_vault);
     if resolved == active_vault {
-        return Err("private key input cannot be the active vault".into());
+        return Err(format!("{label} cannot be the active vault"));
     }
     if let Some(active_keyfile) = state
         .active_keyfile_path
@@ -1131,14 +1154,111 @@ fn validate_external_read_path(state: &DesktopState, value: PathBuf) -> Result<P
     {
         let active_keyfile = std::fs::canonicalize(&active_keyfile).unwrap_or(active_keyfile);
         if resolved == active_keyfile {
-            return Err("private key input cannot be the active keyfile".into());
+            return Err(format!("{label} cannot be the active keyfile"));
         }
     }
     Ok(resolved)
 }
 
 fn validate_private_key_path(state: &DesktopState, value: PathBuf) -> Result<PathBuf, String> {
-    validate_external_read_path(state, value)
+    validate_external_read_path(state, value, "private key input")
+}
+
+fn canonicalize_target(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(file_name)) => std::fs::canonicalize(parent)
+            .map(|parent| parent.join(file_name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn validate_external_write_path(
+    state: &DesktopState,
+    value: PathBuf,
+    allow_key_extension: bool,
+) -> Result<PathBuf, String> {
+    let candidate = path(value)?;
+    if candidate.symlink_metadata().is_ok() {
+        return Err("refusing to overwrite an existing file".into());
+    }
+    let file_name = candidate
+        .file_name()
+        .ok_or_else(|| "output path must include a file name".to_owned())?;
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| "output path must include a parent directory".to_owned())?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(command_error)?;
+    if !canonical_parent.is_dir() {
+        return Err("output parent must be a directory".into());
+    }
+    let resolved = canonical_parent.join(file_name);
+    if resolved.symlink_metadata().is_ok() {
+        return Err("refusing to overwrite an existing file".into());
+    }
+    if allow_key_extension {
+        if resolved
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
+        {
+            return Err("the backup destination must use the .key extension".into());
+        }
+    } else {
+        for output in [&candidate, &resolved] {
+            let extension = output
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default();
+            if [
+                "vault",
+                "vault-wal",
+                "vault-shm",
+                "vault-journal",
+                "key",
+                "bio",
+                "dpapi",
+                "kdbx",
+                "auth",
+                "sock",
+            ]
+            .iter()
+            .any(|protected| extension.eq_ignore_ascii_case(protected))
+            {
+                return Err("output uses a protected file extension".into());
+            }
+        }
+    }
+    for root in [
+        state.runtime_dir.clone(),
+        state.state_dir.join("biometrics"),
+        state.state_dir.join("keychain"),
+    ] {
+        if let Ok(root) = std::fs::canonicalize(root)
+            && resolved.starts_with(root)
+        {
+            return Err("output overlaps protected daemon state".into());
+        }
+    }
+    let active_vault = state.active_vault_path()?;
+    let mut protected_files = vec![
+        state.state_dir.join("desktop-prefs.json"),
+        state.state_dir.join("sync-outbox-id"),
+    ];
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = active_vault.as_os_str().to_os_string();
+        name.push(suffix);
+        protected_files.push(PathBuf::from(name));
+    }
+    for protected in protected_files {
+        if resolved == canonicalize_target(&protected) {
+            return Err("output overlaps protected daemon state".into());
+        }
+    }
+    Ok(resolved)
 }
 
 fn credentials(
@@ -1523,7 +1643,7 @@ async fn add_item(
                 totp,
                 details,
                 custom_fields,
-                url: optional_text(url, MAX_TEXT_CHARS)?,
+                url: optional_single_line_text(url, MAX_TEXT_CHARS)?,
                 notes: optional_text(notes, MAX_TEXT_CHARS)?,
                 folder_id,
             },
@@ -1569,7 +1689,7 @@ async fn update_item(
                 totp,
                 details,
                 custom_fields,
-                url: optional_text(url, MAX_TEXT_CHARS)?,
+                url: optional_single_line_text(url, MAX_TEXT_CHARS)?,
                 notes: optional_text(notes, MAX_TEXT_CHARS)?,
                 folder_id,
             },
@@ -2099,16 +2219,17 @@ fn save_recovery_png_impl(
 ) -> Result<PathBuf, String> {
     use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD};
 
-    let out_path = ensure_expected_extension(path(out_path)?, Some("coyote-recovery-qr.png"));
+    let out_path = validate_external_write_path(
+        state,
+        ensure_expected_extension(path(out_path)?, Some("coyote-recovery-qr.png")),
+        false,
+    )?;
     if out_path
         .extension()
         .and_then(|extension| extension.to_str())
         .is_none_or(|extension| !extension.eq_ignore_ascii_case("png"))
     {
         return Err("Recovery QR export must use the .png extension".into());
-    }
-    if out_path.symlink_metadata().is_ok() {
-        return Err("refusing to overwrite an existing Recovery QR image".into());
     }
     if png_base64.as_str().is_empty() || png_base64.as_str().len() > 8 * 1024 * 1024 {
         return Err("Recovery QR PNG exceeds the 8 MiB size boundary".into());
@@ -2334,7 +2455,7 @@ async fn decode_raw_qr_image_file(
 ) -> Result<SensitiveString, String> {
     let state = state.inner().clone();
     run_blocking(move || {
-        let image_path = validate_external_read_path(&state, image_path)?;
+        let image_path = validate_external_read_path(&state, image_path, "QR image input")?;
         let metadata = std::fs::metadata(&image_path).map_err(command_error)?;
         if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
             return Err("QR image must be a regular file no larger than 16 MiB".into());
@@ -2444,7 +2565,7 @@ async fn read_qr_image_data_url(
 ) -> Result<SensitiveString, String> {
     let state = state.inner().clone();
     run_blocking(move || {
-        let image_path = validate_external_read_path(&state, image_path)?;
+        let image_path = validate_external_read_path(&state, image_path, "QR image input")?;
         let metadata = std::fs::metadata(&image_path).map_err(command_error)?;
         let extension = image_path
             .extension()
@@ -2515,6 +2636,7 @@ pub fn run() -> Result<(), tauri::Error> {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     app_handle.state::<DesktopState>().lock_and_scrub_on_close();
                     api.prevent_close();
+                    let _ = event_window.emit("coyote-window-hidden", ());
                     let _ = event_window.hide();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -2616,12 +2738,15 @@ mod tests {
     use coyote_vault_daemon::{DaemonServer, ServerConfig, biometrics::SimulatedBiometricProvider};
     use tempfile::TempDir;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::raw_qr_text;
     use super::{
-        DesktopInner, DesktopState, connect_verified, dialog_output, ensure_expected_extension,
-        extracted_recovery_code, linux_clipboard_candidates, list_items_impl, optional_text, path,
-        raw_qr_text, required_text, save_recovery_png_impl, secret, single_line_text,
-        suggested_vault_path, validate_item_shape, validate_private_key_path,
-        validate_rich_details,
+        DesktopInner, DesktopState, backup_keyfile_impl, connect_verified, dialog_output,
+        ensure_expected_extension, extracted_recovery_code, linux_clipboard_candidates,
+        list_items_impl, optional_single_line_text, optional_text, path, required_text,
+        save_recovery_png_impl, secret, single_line_text, suggested_vault_path,
+        validate_external_write_path, validate_item_shape, validate_private_key_path,
+        validate_rich_details, workspace_daemon_candidate,
     };
     use coyote_vault_daemon::protocol::{
         CardDetailsInput, CustomFieldInput, ItemDetailsInput, ItemType, SensitiveString,
@@ -2656,6 +2781,9 @@ mod tests {
         assert!(required_text("x".repeat(101), "title", 100).is_err());
         assert!(optional_text(Some("line one\nline two".into()), 100).is_ok());
         assert!(optional_text(Some("bad\u{0}".into()), 100).is_err());
+        assert!(optional_single_line_text(Some("valid.example".into()), 100).is_ok());
+        assert!(optional_single_line_text(Some("bad\nurl".into()), 100).is_err());
+        assert!(optional_single_line_text(Some("bad\turl".into()), 100).is_err());
         assert!(secret(SensitiveString::new(""), false).is_err());
         assert!(secret(SensitiveString::new("x".repeat(1_048_577)), true).is_err());
         let resolved = path(std::path::PathBuf::from("relative.vault")).unwrap();
@@ -2766,6 +2894,100 @@ mod tests {
                 std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+        }
+    }
+
+    #[test]
+    fn workspace_daemon_discovery_is_contained_and_profile_deterministic() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().join("workspace");
+        let release = root.join("target/release");
+        let debug = root.join("target/debug");
+        fs::create_dir_all(&release).unwrap();
+        fs::create_dir_all(&debug).unwrap();
+        let current_exe = release.join("coyote-desktop");
+        fs::write(&current_exe, b"app").unwrap();
+        let release_daemon = release.join("coyoted");
+        let debug_daemon = debug.join("coyoted");
+        fs::write(&release_daemon, b"release").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&debug_daemon, b"debug").unwrap();
+        assert_eq!(
+            workspace_daemon_candidate(&current_exe, &root, false, "coyoted"),
+            Some(fs::canonicalize(release_daemon).unwrap())
+        );
+        assert_eq!(
+            workspace_daemon_candidate(&current_exe, &root, true, "coyoted"),
+            Some(fs::canonicalize(debug_daemon).unwrap())
+        );
+        let outside = directory.path().join("outside-app");
+        fs::write(&outside, b"app").unwrap();
+        assert_eq!(
+            workspace_daemon_candidate(&outside, &root, false, "coyoted"),
+            None
+        );
+    }
+
+    #[test]
+    fn external_writers_and_keyfile_backups_resist_path_escape() {
+        let directory = TempDir::new().unwrap();
+        let runtime = directory.path().join("runtime");
+        let state_dir = directory.path().join("state");
+        let biometrics = state_dir.join("biometrics");
+        let keychain = state_dir.join("keychain");
+        let separate = directory.path().join("separate");
+        for path in [&runtime, &biometrics, &keychain, &separate] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let active_vault = directory.path().join("active.vault");
+        fs::write(&active_vault, b"vault").unwrap();
+        let state = desktop_state(runtime.clone(), state_dir.clone(), active_vault.clone());
+        for protected in [
+            runtime.join("escape.json"),
+            biometrics.join("escape.json"),
+            keychain.join("escape.json"),
+            state_dir.join("desktop-prefs.json"),
+            directory.path().join("active.vault-wal"),
+        ] {
+            assert!(validate_external_write_path(&state, protected, false).is_err());
+        }
+        assert!(validate_external_write_path(&state, separate.join("public.json"), false).is_ok());
+        assert!(validate_external_write_path(&state, separate.join("bad.key"), false).is_err());
+
+        let source = directory.path().join("source.key");
+        fs::write(&source, b"key material").unwrap();
+        let destination =
+            backup_keyfile_impl(&state, source.clone(), separate.join("backup.key")).unwrap();
+        assert_eq!(fs::read(destination).unwrap(), b"key material");
+        assert!(backup_keyfile_impl(&state, source.clone(), separate.join("backup.key")).is_err());
+        let protected_source = keychain.join("protected.key");
+        fs::write(&protected_source, b"protected").unwrap();
+        assert!(backup_keyfile_impl(&state, protected_source, separate.join("other.key")).is_err());
+
+        #[cfg(unix)]
+        {
+            let links = directory.path().join("links");
+            fs::create_dir(&links).unwrap();
+            for (name, target) in [
+                ("runtime", &runtime),
+                ("biometrics", &biometrics),
+                ("keychain", &keychain),
+            ] {
+                let link = links.join(name);
+                std::os::unix::fs::symlink(target, &link).unwrap();
+                assert!(
+                    validate_external_write_path(&state, link.join("escape.json"), false).is_err()
+                );
+            }
+            let source_link = directory.path().join("source-link.key");
+            std::os::unix::fs::symlink(&source, &source_link).unwrap();
+            assert!(
+                backup_keyfile_impl(&state, source_link, separate.join("link-source.key")).is_err()
+            );
+            let destination_link = separate.join("existing.key");
+            std::os::unix::fs::symlink(directory.path().join("missing.key"), &destination_link)
+                .unwrap();
+            assert!(backup_keyfile_impl(&state, source, destination_link).is_err());
         }
     }
 

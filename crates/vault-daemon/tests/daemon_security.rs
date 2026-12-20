@@ -1384,6 +1384,128 @@ fn test_keychain_backed_init_unlock_qr_pairing_and_zero_disk_keyfile() {
 }
 
 #[test]
+fn test_biometric_security_operations_prefer_keychain_human_slot_over_disk_backup() {
+    let directory = TempDir::new().unwrap();
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let _server = DaemonServer::start_with_all_providers(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let primary = match client
+        .request(&DaemonRequest::InitVault {
+            vault_path: directory.path().join("test.vault"),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            generate_keyfile: false,
+            store_in_keychain: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Initialized { slot_id, .. } => slot_id,
+        _ => unreachable!(),
+    };
+    let backup = match client
+        .request(&DaemonRequest::AddUnlockSlot {
+            label: "disk backup".into(),
+            current: keychain_credentials(HUMAN_PASSWORD),
+            new_password: Some(SensitiveString::new(HUMAN_PASSWORD)),
+            new_keyfile_path: Some(directory.path().join("backup.key")),
+            generate_keyfile: true,
+            reuse_current_keyfiles: false,
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::SlotAdded { slot_id, .. } => slot_id,
+        _ => unreachable!(),
+    };
+    client
+        .request(&DaemonRequest::EnrollBiometricSlot {
+            device_label: "this-device".into(),
+            current: keychain_credentials(HUMAN_PASSWORD),
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithBiometric {
+                vault_path: directory.path().join("test.vault"),
+                slot_id: None,
+                yubikey_serial: None,
+                fido2_pin: None,
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { .. }
+    ));
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::GenerateRecoveryQr {
+                current: keychain_credentials(HUMAN_PASSWORD),
+                qr_passphrase: Some(SensitiveString::new("recovery passphrase")),
+            })
+            .unwrap(),
+        DaemonResponse::RecoveryQrGenerated { .. }
+    ));
+    let rotated_password = "rotated keychain human password";
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::RotateMasterPassword {
+                current: keychain_credentials(HUMAN_PASSWORD),
+                new_password: SensitiveString::new(rotated_password),
+            })
+            .unwrap(),
+        DaemonResponse::PasswordRotated { slot_id } if slot_id == primary
+    ));
+
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                vault_path: directory.path().join("test.vault"),
+                credentials: keychain_credentials(rotated_password),
+                target_slot_id: Some(primary),
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked {
+            slot_id,
+            used_keychain: true,
+            ..
+        } if slot_id == primary
+    ));
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    let backup_credentials = FactorCredentials {
+        master_password: SensitiveString::new(HUMAN_PASSWORD),
+        keyfile_paths: vec![directory.path().join("backup.key")],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                vault_path: directory.path().join("test.vault"),
+                credentials: backup_credentials,
+                target_slot_id: Some(backup),
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { slot_id, .. } if slot_id == backup
+    ));
+}
+
+#[test]
 fn test_migrate_legacy_disk_keyfile_to_keychain_and_shred_disk_copy() {
     let directory = TempDir::new().unwrap();
     let keychain = Arc::new(SimulatedKeychainProvider::new());
@@ -2356,6 +2478,63 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             _ => unreachable!(),
         }
     }
+
+    let invalid_conversion = client.request_detailed(&DaemonRequest::UpdateItem {
+        id: identity_id,
+        title: "Identity to card".into(),
+        username: String::new(),
+        password: None,
+        item_type: ItemType::PaymentCard,
+        totp: None,
+        details: None,
+        custom_fields: None,
+        url: None,
+        notes: None,
+        folder_id: None,
+    });
+    assert!(matches!(
+        invalid_conversion,
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::InvalidInput,
+            ..
+        })
+    ));
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::GetItem {
+                id: identity_id,
+                reveal: false,
+            })
+            .unwrap(),
+        DaemonResponse::Item { ref item }
+            if item.item_type == ItemType::Identity
+    ));
+    client
+        .request(&DaemonRequest::UpdateItem {
+            id: identity_id,
+            title: "Identity to card".into(),
+            username: String::new(),
+            password: None,
+            item_type: ItemType::PaymentCard,
+            totp: None,
+            details: Some(card_details()),
+            custom_fields: None,
+            url: None,
+            notes: None,
+            folder_id: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::GetItem {
+                id: identity_id,
+                reveal: true,
+            })
+            .unwrap(),
+        DaemonResponse::Item { ref item }
+            if item.item_type == ItemType::PaymentCard
+                && matches!(item.details, Some(coyote_vault_daemon::protocol::ItemDetailsView::PaymentCard(_)))
+    ));
 
     let totp = match client
         .request(&DaemonRequest::GenerateTotp { id: card_id })

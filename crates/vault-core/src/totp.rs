@@ -106,7 +106,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode(input: &str) -> Result<String, VaultError> {
+fn percent_decode(input: &str) -> Result<Zeroizing<String>, VaultError> {
     let mut output = Zeroizing::new(Vec::with_capacity(input.len()));
     let mut bytes = input.bytes();
     while let Some(byte) = bytes.next() {
@@ -118,7 +118,10 @@ fn percent_decode(input: &str) -> Result<String, VaultError> {
             output.push(byte);
         }
     }
-    String::from_utf8(std::mem::take(&mut *output)).map_err(|_| invalid_totp())
+    let decoded = std::str::from_utf8(output.as_slice())
+        .map_err(|_| invalid_totp())?
+        .to_owned();
+    Ok(Zeroizing::new(decoded))
 }
 
 fn decode_base32(input: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -251,7 +254,7 @@ impl TotpConfig {
         for pair in query.split('&').filter(|pair| !pair.is_empty()) {
             let (key, value) = pair.split_once('=').ok_or_else(invalid_totp)?;
             let key = percent_decode(key)?.to_ascii_lowercase();
-            let value = Zeroizing::new(percent_decode(value)?);
+            let value = percent_decode(value)?;
             if parameters.insert(key, value).is_some() {
                 return Err(invalid_totp());
             }
@@ -264,7 +267,7 @@ impl TotpConfig {
         let mut issuer = None;
         let mut account_name = None;
         if let Some(raw_label) = raw_label.filter(|label| !label.is_empty()) {
-            let label = Zeroizing::new(percent_decode(raw_label)?);
+            let label = percent_decode(raw_label)?;
             if let Some((label_issuer, account)) = label.split_once(':') {
                 issuer = Some(label_issuer.trim().to_owned());
                 account_name = Some(account.trim().to_owned());

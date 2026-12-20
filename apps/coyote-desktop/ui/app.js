@@ -33,6 +33,7 @@ let totpSnapshot = null;
 let totpExpiresAtMs = 0;
 let totpRefreshing = false;
 let historyLoaded = false;
+let startupComplete = false;
 
 function clearNotices() {
   if (noticeTimer) clearTimeout(noticeTimer);
@@ -332,6 +333,8 @@ function scrubDetail() {
   resetDeleteButton(byId("delete-item"));
   resetDeleteButton(byId("clear-password-history"));
   currentItem = null;
+  byId("item-folder").disabled = false;
+  byId("item-folder").title = "";
   for (const id of ["item-id", "item-title", "item-username", "item-password", "item-totp", "item-url", "item-notes", "card-holder", "card-brand", "card-exp-month", "card-exp-year", "card-number", "card-cvv", "card-pin", "card-billing-zip", "identity-full-name", "identity-email", "identity-phone", "identity-company", "identity-address1", "identity-address2", "identity-city", "identity-region", "identity-postal", "identity-country", "identity-id", "ssh-public-key", "ssh-private-key", "ssh-fingerprint", "ssh-key-type", "api-access-key-id", "api-scope", "api-expires"]) {
     byId(id).value = "";
     byId(id).dataset.present = "false";
@@ -471,6 +474,7 @@ async function refreshStatusOnce() {
     byId("daemon-error").hidden = true;
     const nextState = stateName(currentStatus);
     const stateChanged = prevState !== nextState;
+    sessionState = nextState;
     if (currentStatus.vault_path && (nextState === "unlocked" || (!userSwitchedVault && stateChanged))) {
       setPathInput("unlock-vault-path", currentStatus.vault_path);
     }
@@ -498,7 +502,6 @@ async function refreshStatusOnce() {
         await refreshAll();
       }
     }
-    sessionState = nextState;
     byId("public-fingerprint").textContent = currentStatus.public_key_fingerprint || "Unlock to view your fingerprint.";
   } catch (error) {
     if (sessionState === "unlocked" || currentItem) scrubAllSecrets();
@@ -599,6 +602,11 @@ function fillCurrentItemForm() {
   byId("item-url").value = currentItem.url || "";
   byId("item-notes").value = currentItem.notes || "";
   byId("item-folder").value = currentItem.folder_id || "";
+  const lockedToSharedFolder = Boolean(currentItem.folder_id);
+  byId("item-folder").disabled = lockedToSharedFolder;
+  byId("item-folder").title = lockedToSharedFolder
+    ? "Shared-folder items stay in their folder; delete and re-add to move out."
+    : "";
   setSecretField("item-password", currentItem.password, currentItem.has_password);
   if (currentItem.password === null) byId("item-password").placeholder = "•••••••••••• (stored — click the eye icon or type to replace)";
   setSecretField("item-totp", currentItem.totp, currentItem.has_totp);
@@ -994,13 +1002,13 @@ function preferredHumanSlot() {
 function configureCurrentAuth() {
   const slot = preferredHumanSlot();
   const keychainBacked = Boolean(slot?.keychain_backed && !manualCurrentKeyfileOverride);
-  const known = keychainBacked ? "" : (pathValue("current-keyfile") || pathValue("unlock-keyfile"));
+  const known = manualCurrentKeyfileOverride ? pathValue("current-keyfile") : (pathValue("current-keyfile") || pathValue("unlock-keyfile"));
   const needsKeyfile = Boolean(slot?.requires_keyfile);
   const needsPicker = Boolean(needsKeyfile && !keychainBacked && !known);
   byId("current-keyfield-required").hidden = !needsPicker;
   byId("current-keyfile-note").hidden = !needsKeyfile || needsPicker;
   byId("current-keyfile-note-text").textContent = keychainBacked ? `Using device key from ${keychainName()}.` : `Using keyfile: ${filename(known)}.`;
-  byId("change-current-keyfile").hidden = keychainBacked;
+  byId("change-current-keyfile").hidden = !needsKeyfile;
   byId("current-yubikey-fields").hidden = !slot?.has_yubikey;
 }
 
@@ -1298,6 +1306,7 @@ document.querySelectorAll("[data-picker]").forEach((button) => {
       const selected = await invoke(save ? "choose_save_file" : "choose_file", args);
       if (selected) {
         setPathInput(button.dataset.target, selected);
+        if (button.dataset.target === "current-keyfile") configureCurrentAuth();
         if (button.dataset.target === "file-input" && byId("file-name").value.trim() === "") byId("file-name").value = filename(selected);
         if (button.dataset.target === "unlock-keyfile") setPathInput("current-keyfile", selected);
         if (button.dataset.target === "init-keyfile") {
@@ -1551,18 +1560,18 @@ byId("item-form").addEventListener("submit", async (event) => {
     }
     const id = byId("item-id").value;
     const type = byId("item-type").value;
-    const typeChanged = Boolean(currentItem && currentItem.item_type !== type);
+    const stripHiddenTypeFields = !currentItem || currentItem.item_type !== type;
     const args = {
       title: byId("item-title").value,
-      username: typeChanged && type !== "login" ? "" : byId("item-username").value,
-      password: typeChanged && !["login", "ssh_key", "api_credential"].includes(type) ? "" : id ? secretArgument("item-password") : byId("item-password").value,
+      username: stripHiddenTypeFields && type !== "login" ? "" : byId("item-username").value,
+      password: stripHiddenTypeFields && !["login", "ssh_key", "api_credential"].includes(type) ? "" : id ? secretArgument("item-password") : byId("item-password").value,
       itemType: type,
       totp: id ? secretArgument("item-totp") : byId("item-totp").value,
       details: detailsInput(),
       customFields: customFieldsInput(),
-      url: typeChanged && !["login", "api_credential"].includes(type) ? null : optional(byId("item-url").value),
+      url: stripHiddenTypeFields && !["login", "api_credential"].includes(type) ? null : optional(byId("item-url").value),
       notes: optional(byId("item-notes").value),
-      folderId: byId("item-folder").value || null
+      folderId: (byId("item-folder").disabled ? currentItem?.folder_id : byId("item-folder").value) || null
     };
     let savedId = id;
     if (id) await invoke("update_item", { id, ...args });
@@ -1655,7 +1664,7 @@ byId("folder-sync-in-action").addEventListener("click", async () => {
 function currentAuthArgs() {
   const slot = preferredHumanSlot();
   const useKeychain = Boolean(slot?.keychain_backed && !manualCurrentKeyfileOverride);
-  const selected = useKeychain ? "" : (pathValue("current-keyfile") || pathValue("unlock-keyfile"));
+  const selected = manualCurrentKeyfileOverride ? pathValue("current-keyfile") : (pathValue("current-keyfile") || pathValue("unlock-keyfile"));
   const needsKeyfile = Boolean(slot?.requires_keyfile);
   const needsYubikey = Boolean(slot?.has_yubikey);
   return {
@@ -2262,20 +2271,42 @@ async function start() {
     setPathInput("init-keyfile", "");
     await refreshStatus();
     await inspectSelectedVault();
-    if (!inspection.vault_exists && sessionState === "cold_locked") selectAuthMode("init");
-    else selectAuthMode("unlock");
-    renderAuth();
+    if (sessionState !== "unlocked") {
+      if (!inspection.vault_exists && sessionState === "cold_locked") selectAuthMode("init");
+      else selectAuthMode("unlock");
+      renderAuth();
+    }
   } catch (error) {
     byId("daemon-error").hidden = false;
     byId("daemon-error-detail").textContent = friendlyError(error);
+  } finally {
+    startupComplete = true;
+    setInterval(refreshStatus, 5000);
   }
-  setInterval(refreshStatus, 5000);
 }
 
 function syncForegroundState() {
+  if (!startupComplete) return;
   refreshStatus();
   if (sessionState === "unlocked" && currentItem?.has_totp && Date.now() >= totpExpiresAtMs - 1000) refreshTotpCode();
 }
+
+window.__TAURI__?.event?.listen?.("coyote-window-hidden", () => {
+  scrubAllSecrets();
+  closeAllModals();
+  sessionState = "soft_locked";
+  showMasterPassword = false;
+  byId("navigation").hidden = true;
+  byId("state-label").textContent = "Locked · quick resume";
+  byId("state-dot").style.background = "#edb163";
+  byId("lock-button").hidden = false;
+  byId("lock-button").textContent = "Cold lock";
+  selectAuthMode("unlock");
+  showView("auth");
+  byId("auth-tabs").hidden = false;
+  renderAuth();
+  refreshStatus();
+});
 
 start();
 window.addEventListener("focus", syncForegroundState);

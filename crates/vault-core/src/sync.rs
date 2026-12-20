@@ -7,6 +7,7 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use hkdf::Hkdf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha384;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -465,33 +466,97 @@ pub fn merge_crdt_records(
             merge_real_tombstone(remote, local)
         }
         (RecordKind::SharedFolder, RecordKind::SharedFolder) => {
-            match local
-                .shared_folder
-                .as_ref()
-                .map(|meta| meta.key_epoch)
-                .cmp(&remote.shared_folder.as_ref().map(|meta| meta.key_epoch))
-            {
-                std::cmp::Ordering::Greater => Ok(local.clone()),
-                std::cmp::Ordering::Less => Ok(remote.clone()),
-                std::cmp::Ordering::Equal => match local.hlc.cmp(&remote.hlc) {
-                    std::cmp::Ordering::Greater => Ok(local.clone()),
-                    std::cmp::Ordering::Less => Ok(remote.clone()),
-                    std::cmp::Ordering::Equal => {
-                        let left =
-                            serde_json::to_vec(local).map_err(|_| VaultError::Serialization)?;
-                        let right =
-                            serde_json::to_vec(remote).map_err(|_| VaultError::Serialization)?;
-                        if left >= right {
-                            Ok(local.clone())
-                        } else {
-                            Ok(remote.clone())
-                        }
-                    }
-                },
-            }
+            merge_shared_folder_records(local, remote)
         }
         _ => Err(VaultError::AuthenticationFailed),
     }
+}
+
+fn merge_shared_folder_records(
+    local: &VaultRecord,
+    remote: &VaultRecord,
+) -> Result<VaultRecord, VaultError> {
+    let local_meta = local
+        .shared_folder
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let remote_meta = remote
+        .shared_folder
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    if local_meta.key_epoch > remote_meta.key_epoch {
+        return Ok(local.clone());
+    }
+    if local_meta.key_epoch < remote_meta.key_epoch {
+        return Ok(remote.clone());
+    }
+    let ordering = local
+        .hlc
+        .cmp(&remote.hlc)
+        .then_with(|| local.revision.cmp(&remote.revision));
+    let primary_is_local = match ordering {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            let left =
+                Zeroizing::new(serde_json::to_vec(local).map_err(|_| VaultError::Serialization)?);
+            let right =
+                Zeroizing::new(serde_json::to_vec(remote).map_err(|_| VaultError::Serialization)?);
+            left.as_slice() >= right.as_slice()
+        }
+    };
+    let (primary, primary_meta, secondary_meta) = if primary_is_local {
+        (local, local_meta, remote_meta)
+    } else {
+        (remote, remote_meta, local_meta)
+    };
+    let same_epoch_secret = primary_meta.owner_fingerprint == secondary_meta.owner_fingerprint
+        && primary_meta.epoch_anchor == secondary_meta.epoch_anchor
+        && bool::from(
+            primary_meta
+                .fek_base64
+                .as_bytes()
+                .ct_eq(secondary_meta.fek_base64.as_bytes()),
+        );
+    if !same_epoch_secret {
+        return Ok(primary.clone());
+    }
+    let has_new_members = secondary_meta.members.iter().any(|secondary_member| {
+        primary_meta
+            .members
+            .iter()
+            .all(|primary_member| primary_member.fingerprint != secondary_member.fingerprint)
+    });
+    if !has_new_members {
+        return Ok(primary.clone());
+    }
+    let mut by_fingerprint =
+        std::collections::BTreeMap::<String, crate::sharing::FolderMember>::new();
+    for member in secondary_meta.members.iter().chain(&primary_meta.members) {
+        by_fingerprint.insert(member.fingerprint.clone(), member.clone());
+    }
+    if by_fingerprint.len() > crate::sharing::MAX_FOLDER_MEMBERS {
+        return Err(VaultError::Crypto("folder member limit reached"));
+    }
+    let mut combined_members = Vec::with_capacity(by_fingerprint.len());
+    if let Some(owner) = by_fingerprint.remove(&primary_meta.owner_fingerprint) {
+        combined_members.push(owner);
+    }
+    combined_members.extend(by_fingerprint.into_values());
+    let mut merged = primary.clone();
+    merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
+    merged.revision = local
+        .revision
+        .max(remote.revision)
+        .checked_add(1)
+        .ok_or(VaultError::Crypto("item revision overflow"))?;
+    let mut meta = merged
+        .shared_folder
+        .take()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    meta.members = combined_members;
+    merged.shared_folder = Some(meta);
+    Ok(merged)
 }
 
 fn merge_real_tombstone(

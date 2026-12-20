@@ -285,14 +285,15 @@ fn visit_group(
         stats.skipped_recycle_bin += count_entries(group);
         return Ok(());
     }
+    let group_name = sanitize_imported_single_line(&group.name);
     let path = if is_root {
         String::new()
     } else if parent_path.is_empty() {
-        group.name.trim().to_owned()
-    } else if group.name.trim().is_empty() {
+        group_name
+    } else if group_name.is_empty() {
         parent_path.to_owned()
     } else {
-        format!("{parent_path} / {}", group.name.trim())
+        format!("{parent_path} / {group_name}")
     };
     for entry in group.entries() {
         stats
@@ -414,19 +415,65 @@ fn extract_totp(entry: &keepass::db::Entry) -> (Option<String>, Vec<&'static str
     }
 }
 
+fn sanitize_imported_single_line(raw: &str) -> String {
+    raw.chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn sanitize_imported_username(raw: &str) -> String {
+    raw.chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn normalize_imported_multiline(raw: &str, out: &mut String) {
+    let mut characters = raw.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(character),
+            character if character.is_control() => out.push(' '),
+            character => out.push(character),
+        }
+    }
+}
+
 fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64) -> VaultRecord {
-    let title = entry.get_title().unwrap_or("").trim();
-    let title = if title.is_empty() { "Untitled" } else { title };
+    let title = sanitize_imported_single_line(entry.get_title().unwrap_or(""));
+    let title = if title.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        title
+    };
     let title = if group_path.is_empty() {
-        title.to_owned()
+        title
     } else {
         format!("{group_path} / {title}")
     };
     let url = entry
         .get_url()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned);
+        .map(sanitize_imported_single_line)
+        .filter(|url| !url.is_empty());
     let base_notes = entry.get(keepass::db::fields::NOTES).unwrap_or("").trim();
     let (totp, consumed_otp_fields) = extract_totp(entry);
     let mut custom: Vec<(&String, &str)> = entry
@@ -459,21 +506,21 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
             .saturating_add(value.len());
     }
     let mut notes = Zeroizing::new(String::with_capacity(total_notes_len));
-    notes.push_str(base_notes);
+    normalize_imported_multiline(base_notes, &mut notes);
     for (key, value) in custom {
         if !notes.is_empty() {
             notes.push_str("\n\n");
         }
-        notes.push_str(key);
+        notes.push_str(&sanitize_imported_single_line(key));
         notes.push_str(": ");
-        notes.push_str(value);
+        normalize_imported_multiline(value, &mut notes);
     }
 
     VaultRecord {
         kind: RecordKind::Real,
         revision: 1,
         title,
-        username: entry.get_username().unwrap_or("").to_owned(),
+        username: sanitize_imported_username(entry.get_username().unwrap_or("")),
         password: entry.get_password().unwrap_or("").to_owned(),
         item_type: coyote_vault_core::envelope::ItemType::Login,
         totp,
@@ -510,6 +557,44 @@ mod tests {
     const ENTRY_PASSWORD: &str = "AWS-SECRET-9941";
     const OTP: &str = "otpauth://totp/AWS?secret=JBSWY3DPEHPK3PXP";
     const RECOVERY_PIN: &str = "RECOVERY-PIN-SECRET-7F3A9C2E-9941";
+
+    #[test]
+    fn windows_line_endings_and_controls_are_normalized_without_changing_passwords() {
+        let mut database = Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Title\tWith\r\nControls");
+            entry.set_unprotected(fields::USERNAME, "user\r\nname");
+            entry.set_protected(fields::PASSWORD, "exact\r\npassword\x07");
+            entry.set_unprotected(fields::URL, "https://example.test/login\r\n");
+            entry.set_unprotected(fields::NOTES, "Line 1\r\nLine 2\rOld Mac\x07");
+            entry.set_unprotected("Custom\r\nLabel", "Custom\r\nValue");
+        });
+        let root = database.root();
+        let entry = root.entries().next().unwrap();
+        let record = map_entry(&entry, "", 1_700_000_000);
+
+        assert_eq!(record.title, "Title With  Controls");
+        assert_eq!(record.username, "user  name");
+        assert_eq!(record.password, "exact\r\npassword\x07");
+        assert_eq!(record.url.as_deref(), Some("https://example.test/login"));
+        let notes = record.notes.as_deref().unwrap();
+        assert!(notes.contains("Line 1\nLine 2\nOld Mac "));
+        assert!(notes.contains("Custom  Label: Custom\nValue"));
+        assert!(!notes.contains('\r'));
+        assert!(!notes.contains('\x07'));
+        for value in [
+            record.title.as_str(),
+            record.username.as_str(),
+            record.url.as_deref().unwrap_or(""),
+        ] {
+            assert!(!value.chars().any(char::is_control));
+        }
+        assert!(
+            !notes
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+        );
+    }
 
     #[test]
     fn keepass_timeotp_hmac_aliases_migrate_without_leaking_into_notes() {

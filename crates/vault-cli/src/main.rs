@@ -2353,6 +2353,9 @@ fn export_recovery_qr(
     out: Option<&Path>,
     acknowledge_tradeoff: bool,
 ) -> anyhow::Result<()> {
+    if let Some(path) = out {
+        validate_json_output(cli, path)?;
+    }
     let session = unlock_session(cli)?;
     if session.keyfile_factor.is_none() {
         bail!("this unlock method does not use a keyfile");
@@ -2396,9 +2399,6 @@ fn export_recovery_qr(
     };
     let qr = render_qr_unicode(&bundle.qr_modules, bundle.qr_size)?;
     if let Some(path) = out {
-        if path.symlink_metadata().is_ok() {
-            bail!("refusing to overwrite existing file: {}", path.display());
-        }
         let sheet = Zeroizing::new(format!(
             "Coyote Password-Encrypted Recovery QR (CYQ1)\n\n{qr}\n{}\n\nEncryption: {}\nStore separately from your .vault file. Anyone with only this sheet gets no plaintext key or password-verification oracle.\n",
             bundle.grouped_code,
@@ -3054,6 +3054,37 @@ fn build_custom_fields(
     Ok(fields)
 }
 
+fn validate_rich_item_inputs(cli: &Cli, options: &RichItemOptions) -> anyhow::Result<()> {
+    for input in &options.fields {
+        let (label, _) = input
+            .split_once('=')
+            .context("--field requires LABEL=VALUE")?;
+        if label.trim().is_empty() {
+            bail!("custom field labels cannot be empty");
+        }
+    }
+    for input in &options.url_fields {
+        let (label, _) = input
+            .split_once('=')
+            .context("--url-field requires LABEL=VALUE")?;
+        if label.trim().is_empty() {
+            bail!("custom field labels cannot be empty");
+        }
+    }
+    for label in &options.secret_fields {
+        if label.trim().is_empty() {
+            bail!("custom field labels cannot be empty");
+        }
+    }
+    if let Some(path) = &options.public_key_file {
+        let _ = read_text_file(cli, path)?;
+    }
+    if let Some(path) = &options.private_key_file {
+        let _ = read_text_file(cli, path)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_cli_item(
     cli: &Cli,
@@ -3065,6 +3096,7 @@ fn add_cli_item(
     notes: &Option<String>,
     folder: Option<Uuid>,
 ) -> anyhow::Result<()> {
+    validate_rich_item_inputs(cli, options)?;
     let mut session = unlock_session(cli)?;
     let item_type = item_type.core();
     let password = if !options.prompt_password
@@ -3119,6 +3151,7 @@ fn update_cli_item(
     folder: Option<Uuid>,
     clear_folder: bool,
 ) -> anyhow::Result<()> {
+    validate_rich_item_inputs(cli, options)?;
     let mut session = unlock_session(cli)?;
     let existing = session.vault.get_item(id)?;
     let item_type_supplied = item_type.is_some();
@@ -3129,7 +3162,7 @@ fn update_cli_item(
         || (existing.password.is_empty()
             && !options.prompt_password
             && matches!(
-                existing.item_type,
+                item_type,
                 ItemType::SecureNote | ItemType::PaymentCard | ItemType::Identity
             )) {
         SecretString::from(existing.password.clone())

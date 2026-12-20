@@ -2220,6 +2220,141 @@ fn test_sync_bundle_rejects_wrong_vault_tampering_and_24h_hlc_drift() {
 }
 
 #[test]
+fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants() {
+    let directory = TempDir::new().unwrap();
+    let device_a_path = directory.path().join("owner-a.vault");
+    let device_b_path = directory.path().join("owner-b.vault");
+    let bob_path = directory.path().join("bob.vault");
+    let carol_path = directory.path().join("carol.vault");
+    let (mut device_a, owner_key) = init_vault(&device_a_path, OLD_PASSWORD);
+    let folder_id = device_a.create_shared_folder("Concurrent invites").unwrap();
+    fs::copy(&device_a_path, &device_b_path).unwrap();
+    let mut device_b = open_vault(&device_b_path, OLD_PASSWORD, &owner_key).unwrap();
+    let (bob, _bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+    let (carol, _carol_key) = init_vault(&carol_path, OLD_PASSWORD);
+
+    let bob_invite = device_a
+        .invite_folder_member(
+            &folder_id,
+            "Bob",
+            &RecipientKeyBundle::from_public_key(bob.public_key()),
+        )
+        .unwrap();
+    let carol_invite = device_b
+        .invite_folder_member(
+            &folder_id,
+            "Carol",
+            &RecipientKeyBundle::from_public_key(carol.public_key()),
+        )
+        .unwrap();
+    let a_bundle = device_a.export_sync_bundle().unwrap();
+    let b_bundle = device_b.export_sync_bundle().unwrap();
+    device_a.merge_sync_bundle(&b_bundle).unwrap();
+    device_b.merge_sync_bundle(&a_bundle).unwrap();
+
+    let bob_padded = bob
+        .open_shared_payload(
+            &bob_invite.sealed_grant,
+            b"coyote:v1:cnsa2:folder-invite-v1",
+        )
+        .unwrap();
+    let bob_grant: FolderKeyGrant =
+        serde_json::from_slice(unpad_payload(&bob_padded).unwrap()).unwrap();
+    let carol_padded = carol
+        .open_shared_payload(
+            &carol_invite.sealed_grant,
+            b"coyote:v1:cnsa2:folder-invite-v1",
+        )
+        .unwrap();
+    let carol_grant: FolderKeyGrant =
+        serde_json::from_slice(unpad_payload(&carol_padded).unwrap()).unwrap();
+    let folder_record = |grant: &FolderKeyGrant, node_id| VaultRecord {
+        kind: RecordKind::SharedFolder,
+        revision: 2,
+        title: grant.name.clone(),
+        username: String::new(),
+        password: String::new(),
+        item_type: ItemType::Login,
+        totp: None,
+        details: None,
+        custom_fields: Vec::new(),
+        password_history: Vec::new(),
+        history_cleared_hlc: HlcTimestamp::default(),
+        url: None,
+        notes: None,
+        updated_at_unix: 1_700_000_000,
+        folder_id: Some(folder_id),
+        hlc: HlcTimestamp {
+            wall_ms: 1_700_000_000_000,
+            logical: 0,
+            node_id,
+        },
+        clocks: None,
+        shared_folder: Some(coyote_vault_core::sharing::SharedFolderMeta {
+            key_epoch: grant.key_epoch,
+            owner_fingerprint: grant.owner_fingerprint.clone(),
+            fek_base64: grant.fek_base64.clone(),
+            epoch_anchor: grant.epoch_token,
+            members: grant.members.clone(),
+        }),
+        file: None,
+    };
+    let a_record = folder_record(&bob_grant, 1);
+    let b_record = folder_record(&carol_grant, 2);
+    let ab = merge_crdt_records(&a_record, &b_record).unwrap();
+    let ba = merge_crdt_records(&b_record, &a_record).unwrap();
+    assert_eq!(ab, ba);
+    assert_eq!(ab.revision, 3);
+    let meta = ab.shared_folder.as_ref().unwrap();
+    assert_eq!(meta.key_epoch, 1);
+    assert_eq!(meta.members.len(), 3);
+    assert_eq!(meta.members.first().unwrap().label, "owner");
+    let mut labels = meta
+        .members
+        .iter()
+        .map(|member| member.label.as_str())
+        .collect::<Vec<_>>();
+    labels.sort_unstable();
+    assert_eq!(labels, ["Bob", "Carol", "owner"]);
+    for vault in [&device_a, &device_b] {
+        assert!(vault.list_shared_folders().unwrap().iter().any(|folder| {
+            folder.folder_id == folder_id && folder.key_epoch == 1 && folder.member_count == 3
+        }));
+    }
+
+    let a_merged = device_a.export_sync_bundle().unwrap();
+    let b_merged = device_b.export_sync_bundle().unwrap();
+    assert_eq!(device_a.merge_sync_bundle(&b_merged).unwrap().merged, 0);
+    assert_eq!(device_b.merge_sync_bundle(&a_merged).unwrap().merged, 0);
+    assert_eq!(
+        device_a.list_shared_folders().unwrap(),
+        device_b.list_shared_folders().unwrap()
+    );
+
+    let shared = device_a.export_shared_folder_bundle(&folder_id).unwrap();
+    assert_eq!(shared.key_epoch, 1);
+    for recipient in [&bob, &carol] {
+        assert!(
+            shared
+                .recipient_grants
+                .iter()
+                .any(|grant| { open_folder_grant(recipient, grant, folder_id, 1).is_ok() })
+        );
+    }
+}
+
+#[test]
+fn test_totp_rejects_invalid_percent_encoded_utf8() {
+    for uri in [
+        "otpauth://totp/Test?secret=%FF%FE",
+        "otpauth://totp/%FF%FE?secret=JBSWY3DPEHPK3PXP",
+        "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&issuer=%FF%FE",
+    ] {
+        assert!(TotpConfig::parse(uri).is_err(), "accepted {uri}");
+    }
+}
+
+#[test]
 fn test_pqc_shared_folder_invite_backup_slot_unlock_sync_and_epoch_revocation() {
     let directory = TempDir::new().unwrap();
     let alice_path = directory.path().join("folder-alice.vault");

@@ -3413,6 +3413,9 @@ fn adjust_block_pool(
         .checked_mul(BLOCK_BUCKET_QUANTUM)
         .ok_or(VaultError::Crypto("block count overflow"))?
         .max(previous_block_total);
+    if target > MAX_VAULT_BLOCKS {
+        return Err(VaultError::Crypto("vault file storage capacity reached"));
+    }
     let target_chaff = target
         .checked_sub(real)
         .ok_or(VaultError::Crypto("block count overflow"))?;

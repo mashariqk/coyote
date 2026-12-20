@@ -12,7 +12,7 @@ use coyote_vault_core::{
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig, YubiKeyOtpSlot},
 };
 use rpassword as _;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub trait HardwareProviderFactory: Send + Sync {
     fn create(
@@ -163,7 +163,7 @@ impl SystemHardwareProvider {
                 slot.number()
             );
         }
-        let output = command.output().map_err(|error| {
+        let mut output = command.output().map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
                 VaultError::HardwareKey(
                     "ykman CLI not found in PATH (install yubikey-manager for OTP slot challenge-response)".into(),
@@ -172,18 +172,16 @@ impl SystemHardwareProvider {
                 VaultError::HardwareKey("failed to invoke ykman".into())
             }
         })?;
+        output.stderr.zeroize();
         if !output.status.success() {
+            output.stdout.zeroize();
             return Err(VaultError::HardwareKey(
                 "ykman OTP challenge failed or timed out".into(),
             ));
         }
         let stdout = Zeroizing::new(output.stdout);
-        let text = Zeroizing::new(
-            String::from_utf8(stdout.to_vec())
-                .map_err(|_| VaultError::HardwareKey("invalid ykman response".into()))?,
-        );
         let decoded = Zeroizing::new(
-            hex::decode(text.trim_ascii())
+            hex::decode(stdout.as_slice().trim_ascii())
                 .map_err(|_| VaultError::HardwareKey("invalid ykman response".into()))?,
         );
         if decoded.len() != 20 {

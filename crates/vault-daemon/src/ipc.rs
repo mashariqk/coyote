@@ -1140,8 +1140,15 @@ fn process_request(
                 };
                 record.details = if matches!(item_type, ItemType::Login | ItemType::SecureNote) {
                     None
+                } else if details.is_none() && existing.item_type != item_type {
+                    return Err(VaultError::Crypto(
+                        "changing item type to a rich credential requires matching type details",
+                    ));
                 } else {
-                    details_from_input(details.as_ref(), existing.details.as_ref())
+                    let matching_existing = (existing.item_type == item_type)
+                        .then_some(existing.details.as_ref())
+                        .flatten();
+                    details_from_input(details.as_ref(), matching_existing)
                 };
                 record.custom_fields = match custom_fields.as_ref() {
                     Some(fields) => custom_fields_from_input(fields, &existing.custom_fields),
@@ -1665,11 +1672,15 @@ fn verify_human_credentials_for_security_op(
             })
             .collect::<Vec<_>>();
         let requested_hardware = current.use_yubikey || current.yubikey_serial.is_some();
+        let prefer_keychain = current.keyfile_paths.is_empty() && inner.keychain.is_available();
         candidates.sort_by_key(|slot| {
             (
                 slot.slot_id != active,
                 slot.yubikey_config.is_some() != requested_hardware,
+                prefer_keychain
+                    && !(slot.requires_keyfile && inner.keychain.has_slot_key(&slot.slot_id)),
                 !slot.requires_keyfile,
+                slot.created_at_unix,
                 slot.slot_id,
             )
         });

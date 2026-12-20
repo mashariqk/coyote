@@ -208,6 +208,39 @@ fn export_pubkey_rejects_dangling_symlink_before_prompting() {
 }
 
 #[test]
+fn recovery_qr_and_rich_item_inputs_fail_before_password_prompts() {
+    let directory = TempDir::new().unwrap();
+    let existing_path = directory.path().join("existing.txt");
+    fs::write(&existing_path, b"preserve").unwrap();
+    for (name, output) in [
+        ("existing output", "existing.txt"),
+        ("protected extension", "bad.vault"),
+    ] {
+        let result = Command::new(binary())
+            .current_dir(directory.path())
+            .args(["keyfile", "qr-export", "--out", output])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{name}");
+        assert!(
+            !String::from_utf8_lossy(&result.stderr).contains("Master Password"),
+            "{name}"
+        );
+    }
+    assert_eq!(fs::read(existing_path).unwrap(), b"preserve");
+
+    let malformed = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["add", "--title", "Bad", "--field", "missing_equals"])
+        .output()
+        .unwrap();
+    assert!(!malformed.status.success());
+    let stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert!(stderr.contains("--field requires LABEL=VALUE"));
+    assert!(!stderr.contains("Master Password"));
+}
+
+#[test]
 fn file_inputs_and_outputs_fail_before_password_prompts() {
     let directory = TempDir::new().unwrap();
     let missing = Command::new(binary())
