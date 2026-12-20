@@ -42,17 +42,16 @@ fn validate_daemon_binary(path: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return false;
-    }
+    let regular_file = !metadata.file_type().is_symlink() && metadata.is_file();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o022 != 0 {
-            return false;
-        }
+        regular_file && metadata.permissions().mode() & 0o022 == 0
     }
-    true
+    #[cfg(not(unix))]
+    {
+        regular_file
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -982,12 +981,6 @@ async fn reveal_in_folder(target_path: PathBuf) -> Result<(), String> {
             command = Command::new(explorer);
             let sanitized = target_path.to_string_lossy().replace('"', "");
             command.raw_arg(format!("/select,\"{sanitized}\""));
-            let status = command.status().map_err(command_error)?;
-            return if status.success() || status.code() == Some(1) {
-                Ok(())
-            } else {
-                Err("the operating system could not reveal the file".into())
-            };
         }
         #[cfg(target_os = "linux")]
         {
@@ -1000,7 +993,7 @@ async fn reveal_in_folder(target_path: PathBuf) -> Result<(), String> {
             return Err("revealing files is unsupported on this platform".into());
         }
         let status = command.status().map_err(command_error)?;
-        if status.success() {
+        if status.success() || (cfg!(windows) && status.code() == Some(1)) {
             Ok(())
         } else {
             Err("the operating system could not reveal the file".into())

@@ -909,7 +909,7 @@ mod platform {
 
     const SERVICE: &str = "coyote.vault.biometric.v1";
 
-    fn trusted_linux_tool(candidates: &[&str]) -> Option<&'static str> {
+    fn trusted_linux_tool(candidates: &[&'static str]) -> Option<&'static str> {
         use std::os::unix::fs::PermissionsExt;
         candidates.iter().copied().find(|path| {
             fs::symlink_metadata(path).is_ok_and(|meta| {
