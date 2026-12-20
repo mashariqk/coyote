@@ -138,6 +138,8 @@ struct ServerInner {
 pub struct DaemonServer {
     inner: Arc<ServerInner>,
     runtime_dir: PathBuf,
+    ipc_key: Arc<LockedKey>,
+    cleaned_up: AtomicBool,
     accept_thread: Option<JoinHandle<()>>,
     timer_thread: Option<JoinHandle<()>>,
 }
@@ -213,9 +215,10 @@ impl DaemonServer {
             kdf_params: config.kdf_params,
         });
         let accept_inner = Arc::clone(&inner);
+        let accept_key = Arc::clone(&ipc_key);
         let accept_thread = thread::Builder::new()
             .name("coyoted-ipc".into())
-            .spawn(move || accept_loop(listener, accept_inner, ipc_key))
+            .spawn(move || accept_loop(listener, accept_inner, accept_key))
             .map_err(VaultError::Io)?;
         let timer_inner = Arc::clone(&inner);
         let timer_thread = thread::Builder::new()
@@ -237,6 +240,8 @@ impl DaemonServer {
         Ok(Self {
             inner,
             runtime_dir: config.runtime_dir,
+            ipc_key,
+            cleaned_up: AtomicBool::new(false),
             accept_thread: Some(accept_thread),
             timer_thread: Some(timer_thread),
         })
@@ -272,7 +277,9 @@ impl DaemonServer {
         if let Some(thread) = self.timer_thread.take() {
             let _ = thread.join();
         }
-        cleanup_endpoint(&self.runtime_dir);
+        if !self.cleaned_up.swap(true, Ordering::SeqCst) {
+            cleanup_endpoint_if_owned(&self.runtime_dir, &self.ipc_key);
+        }
     }
 }
 
@@ -944,7 +951,14 @@ fn prepare_stale_endpoint(runtime_dir: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn cleanup_endpoint(runtime_dir: &Path) {
+fn cleanup_endpoint_if_owned(runtime_dir: &Path, ipc_key: &LockedKey) {
+    let Ok(auth) = read_auth(runtime_dir) else {
+        return;
+    };
+    let expected = Zeroizing::new(STANDARD_NO_PAD.encode(ipc_key.expose()));
+    if !bool::from(auth.ipc_key_base64.as_bytes().ct_eq(expected.as_bytes())) {
+        return;
+    }
     let _ = zero_wipe_and_remove_file(&auth_file_path(runtime_dir));
     #[cfg(unix)]
     let _ = fs::remove_file(socket_path(runtime_dir));
@@ -2466,20 +2480,23 @@ fn revoke_slot(
     allow_active: bool,
     current: &FactorCredentials,
     now: Instant,
-    biometric_slot: bool,
+    biometric_request: bool,
 ) -> Result<(), VaultError> {
-    let biometric_slot = biometric_slot || biometric_file(&inner.state_dir, &slot_id).is_file();
-    if !biometric_slot {
-        lock_session(inner)?.with_vault(now, |vault| {
-            let active = vault.unlocked_via_slot_id();
-            let slots = vault.list_slots()?;
-            let target = slots
-                .iter()
-                .find(|slot| slot.slot_id == slot_id)
-                .ok_or(VaultError::SlotNotFound(slot_id))?;
-            if target.label.starts_with("biometric:") {
-                return Ok(());
-            }
+    let target_is_biometric = lock_session(inner)?.with_vault(now, |vault| {
+        let active = vault.unlocked_via_slot_id();
+        let slots = vault.list_slots()?;
+        let target = slots
+            .iter()
+            .find(|slot| slot.slot_id == slot_id)
+            .ok_or(VaultError::SlotNotFound(slot_id))?;
+        let is_biometric = target.label.starts_with("biometric:")
+            || biometric_file(&inner.state_dir, &slot_id).is_file();
+        if biometric_request && !is_biometric {
+            return Err(VaultError::Crypto(
+                "target slot is not a biometric unlock slot",
+            ));
+        }
+        if !is_biometric {
             let remaining_human = slots
                 .iter()
                 .filter(|slot| {
@@ -2505,9 +2522,9 @@ fn revoke_slot(
                     "this slot holds the only OS Keychain device key usable for local Master Password unlock",
                 ));
             }
-            Ok(())
-        })?;
-    }
+        }
+        Ok(is_biometric)
+    })?;
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let prepared = verified.prepared;
     let human_slot_id = verified.slot.slot_id;
@@ -2523,7 +2540,7 @@ fn revoke_slot(
             ));
         }
         let factors = prepared.factors(Some(human_slot_id));
-        if biometric_slot {
+        if target_is_biometric {
             revoke_biometric_slot(
                 vault,
                 factors,
@@ -2540,7 +2557,9 @@ fn revoke_slot(
         session.clear_soft_capsule();
     }
     result?;
-    let _ = inner.keychain.delete_slot_key(&slot_id);
+    if !target_is_biometric {
+        let _ = inner.keychain.delete_slot_key(&slot_id);
+    }
     Ok(())
 }
 
@@ -3157,6 +3176,9 @@ fn validate_new_output(
         ));
     }
     let candidate = resolve_path_preserving_leaf(path)?;
+    if candidate.symlink_metadata().is_ok() {
+        return Err(VaultError::Crypto("refusing to overwrite an existing path"));
+    }
     validate_new_output_path(path)?;
     reject_protected_extension(
         &candidate,
@@ -3292,8 +3314,11 @@ pub(crate) fn validate_parent_directory(path: &Path) -> Result<(), VaultError> {
 }
 
 fn read_file_bounded(path: &Path, maximum: u64) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let pre_metadata = fs::metadata(path)?;
-    if !pre_metadata.is_file() || pre_metadata.len() > maximum {
+    let pre_metadata = fs::symlink_metadata(path)?;
+    if pre_metadata.file_type().is_symlink()
+        || !pre_metadata.is_file()
+        || pre_metadata.len() > maximum
+    {
         return Err(VaultError::Crypto("input exceeds the file size boundary"));
     }
     let file = fs::File::open(path)?;

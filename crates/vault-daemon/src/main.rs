@@ -51,7 +51,7 @@ fn main() -> anyhow::Result<()> {
     let mut server =
         DaemonServer::start_system(config, state_dir).context("failed to start coyoted")?;
     while !server.is_shutdown() {
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(25));
     }
     server.stop();
     Ok(())

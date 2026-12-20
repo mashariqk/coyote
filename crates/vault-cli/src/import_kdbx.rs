@@ -557,6 +557,9 @@ fn visit_group(
             bail!("KDBX database exceeds maximum importable entry count ({MAX_KDBX_ENTRIES})");
         }
         let record = map_entry(&entry, &path, updated_at_unix, &mut stats.truncated_fields);
+        if record.password.len() > coyote_vault_core::envelope::MAX_ITEM_PASSWORD_BYTES {
+            bail!("KDBX entry password exceeds Coyote's 1 MiB storage limit");
+        }
         stats.records.push(record);
         let mut entry_attachments = Vec::new();
         for (name, attachment) in entry.attachments_named() {
@@ -1238,6 +1241,35 @@ mod tests {
         haystack
             .windows(needle.len())
             .any(|window| window == needle)
+    }
+
+    #[test]
+    fn kdbx_password_over_one_mib_is_rejected_during_extraction() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("oversized-password.kdbx");
+        let password = "x".repeat(coyote_vault_core::envelope::MAX_ITEM_PASSWORD_BYTES + 1);
+        let mut database = Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Oversized password");
+            entry.set_protected(fields::PASSWORD, password.as_str());
+        });
+        let mut encoded = Vec::new();
+        database
+            .save(
+                &mut encoded,
+                DatabaseKey::new().with_password(KDBX_PASSWORD),
+            )
+            .unwrap();
+        fs_write(&path, &encoded);
+        assert!(
+            extract_kdbx_with_credentials(
+                &path,
+                Some(&SecretString::from(KDBX_PASSWORD)),
+                None,
+                false,
+            )
+            .is_err()
+        );
     }
 
     #[test]

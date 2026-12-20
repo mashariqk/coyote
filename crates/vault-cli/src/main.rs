@@ -809,24 +809,7 @@ fn main() -> anyhow::Result<()> {
         Command::RotatePassword => rotate_password(&cli),
         Command::ExportPubkey { out } => {
             if let Some(path) = out {
-                validate_parent_dir(path)?;
-                if path.symlink_metadata().is_ok() {
-                    bail!("refusing to overwrite existing file: {}", path.display());
-                }
-                if path == &cli.vault
-                    || path.as_path() == Path::new(DEFAULT_KEYFILE)
-                    || cli.key_file.contains(path)
-                    || path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("vault")
-                                || ext.eq_ignore_ascii_case("key")
-                                || ext.eq_ignore_ascii_case("kdbx")
-                        })
-                {
-                    bail!("public key export path overlaps vault or keyfile material");
-                }
+                validate_json_output(&cli, path)?;
             }
             let session = unlock_session(&cli)?;
             let bundle = RecipientKeyBundle::from_public_key(session.vault.public_key());
@@ -923,9 +906,7 @@ fn main() -> anyhow::Result<()> {
                     .map(|provider| provider as &dyn HardwareKeyProvider),
                 target_slot_id: Some(active),
             };
-            if state_dir.as_ref().is_some_and(|dir| {
-                coyote_vault_daemon::biometrics::biometric_file(dir, slot_id).is_file()
-            }) {
+            if target_is_biometric && state_dir.is_some() {
                 let dir = state_dir.as_ref().ok_or_else(|| {
                     anyhow!("biometric state directory is unavailable for slot revocation")
                 })?;
@@ -934,7 +915,7 @@ fn main() -> anyhow::Result<()> {
             } else {
                 session.vault.revoke_slot(factors, slot_id)?;
             }
-            if let Ok(keychain) = system_keychain(&cli) {
+            if !target_is_biometric && let Ok(keychain) = system_keychain(&cli) {
                 let _ = keychain.delete_slot_key(slot_id);
             }
             println!("Revoked unlock slot {slot_id}");
@@ -1107,7 +1088,8 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             .stderr(Stdio::null())
             .spawn()
             .context("failed to start coyoted")?;
-        for _ in 0..30 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
             if let Ok((_client, status)) =
                 DaemonClient::probe_status(&runtime_dir, Duration::from_millis(500))
             {
@@ -1119,7 +1101,9 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        bail!("coyoted did not create its runtime capability within 15 seconds");
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("coyoted did not create its runtime capability within 5 seconds");
     }
 
     let client = DaemonClient::connect(&runtime_dir)
@@ -1383,6 +1367,9 @@ fn absolute_path(path: &Path) -> PathBuf {
 }
 
 fn resolve_with_existing_ancestor(path: &Path) -> anyhow::Result<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Ok(canonical);
+    }
     let absolute = absolute_path(path);
     let mut ancestor = absolute.as_path();
     let mut trailing = Vec::new();
@@ -2618,19 +2605,69 @@ fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
     if path.symlink_metadata().is_ok() {
         bail!("refusing to overwrite existing file: {}", path.display());
     }
-    if path == cli.vault
-        || path == Path::new(DEFAULT_KEYFILE)
-        || cli.key_file.iter().any(|key| key == path)
-        || path
+    let resolved = resolve_with_existing_ancestor(path)?;
+    if resolved.symlink_metadata().is_ok() {
+        bail!("refusing to overwrite existing file: {}", path.display());
+    }
+    for candidate in [path, resolved.as_path()] {
+        if candidate
             .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("vault")
-                    || ext.eq_ignore_ascii_case("key")
-                    || ext.eq_ignore_ascii_case("kdbx")
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                [
+                    "vault",
+                    "vault-wal",
+                    "vault-shm",
+                    "vault-journal",
+                    "key",
+                    "bio",
+                    "dpapi",
+                    "kdbx",
+                    "auth",
+                    "sock",
+                ]
+                .iter()
+                .any(|protected| extension.eq_ignore_ascii_case(protected))
             })
-    {
-        bail!("output path overlaps vault or keyfile material");
+        {
+            bail!("output path overlaps vault or keyfile material");
+        }
+    }
+    let state_dir = cli
+        .state_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_state_dir)?;
+    let runtime_dir = cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)?;
+    let mut protected_files = vec![cli.vault.clone(), PathBuf::from(DEFAULT_KEYFILE)];
+    protected_files.extend(cli.key_file.iter().cloned());
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = cli.vault.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        protected_files.push(PathBuf::from(sidecar));
+    }
+    protected_files.extend(
+        ["sync-outbox-id", "desktop-prefs.json", "coyote.key"]
+            .iter()
+            .map(|name| state_dir.join(name)),
+    );
+    for protected in protected_files {
+        if resolved == resolve_with_existing_ancestor(&protected)? {
+            bail!("output path overlaps vault or keyfile material");
+        }
+    }
+    for directory in [
+        runtime_dir,
+        coyote_vault_daemon::biometrics::biometric_directory(&state_dir),
+        keychain_directory(&state_dir),
+    ] {
+        if resolved.starts_with(resolve_with_existing_ancestor(&directory)?) {
+            bail!("output path overlaps vault or keyfile material");
+        }
     }
     Ok(())
 }
@@ -2663,7 +2700,10 @@ fn reject_protected_extension(path: &Path) -> anyhow::Result<()> {
 fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let pre_metadata = fs::symlink_metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
-    if !pre_metadata.is_file() || pre_metadata.len() > MAX_FILE_BYTES as u64 {
+    if pre_metadata.file_type().is_symlink()
+        || !pre_metadata.is_file()
+        || pre_metadata.len() > MAX_FILE_BYTES as u64
+    {
         bail!("input must be a regular file no larger than 4 MiB");
     }
     reject_protected_extension(path)?;
@@ -2699,7 +2739,15 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
         || cli
             .key_file
             .iter()
-            .any(|key| fs::canonicalize(key).is_ok_and(|key| key == canonical_path));
+            .any(|key| fs::canonicalize(key).is_ok_and(|key| key == canonical_path))
+        || state_dir.as_ref().is_some_and(|directory| {
+            ["sync-outbox-id", "desktop-prefs.json", "coyote.key"]
+                .iter()
+                .any(|name| {
+                    resolve_with_existing_ancestor(&directory.join(name))
+                        .is_ok_and(|protected| protected == canonical_path)
+                })
+        });
     if overlaps || canonical_overlap {
         bail!("input file overlaps vault or keyfile material");
     }
@@ -3211,43 +3259,44 @@ fn build_custom_fields(
     Ok(fields)
 }
 
+fn valid_cli_text(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -> bool {
+    (allow_empty || !value.is_empty())
+        && value.chars().count() <= maximum
+        && value.chars().all(|character| {
+            !coyote_vault_core::envelope::is_bidi_control(character)
+                && (!character.is_control() || (multiline && matches!(character, '\n' | '\t')))
+        })
+}
+
 fn validate_cli_item_text(
     title: Option<&str>,
     username: Option<&str>,
     url: Option<&str>,
     notes: Option<&str>,
 ) -> anyhow::Result<()> {
-    fn valid(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -> bool {
-        (allow_empty || !value.is_empty())
-            && value.chars().count() <= maximum
-            && value.chars().all(|character| {
-                !coyote_vault_core::envelope::is_bidi_control(character)
-                    && (!character.is_control() || (multiline && matches!(character, '\n' | '\t')))
-            })
-    }
     if title.is_some_and(|value| {
-        !valid(
+        !valid_cli_text(
             value,
             coyote_vault_core::envelope::MAX_ITEM_TITLE_CHARS,
             false,
             false,
         )
     }) || username.is_some_and(|value| {
-        !valid(
+        !valid_cli_text(
             value,
             coyote_vault_core::envelope::MAX_ITEM_USERNAME_CHARS,
             true,
             false,
         )
     }) || url.is_some_and(|value| {
-        !valid(
+        !valid_cli_text(
             value,
             coyote_vault_core::envelope::MAX_ITEM_URL_CHARS,
             true,
             false,
         )
     }) || notes.is_some_and(|value| {
-        !valid(
+        !valid_cli_text(
             value,
             coyote_vault_core::envelope::MAX_ITEM_NOTES_CHARS,
             true,
@@ -3269,25 +3318,51 @@ fn validate_rich_item_inputs(cli: &Cli, options: &RichItemOptions) -> anyhow::Re
     {
         bail!("card expiry is outside the supported range");
     }
+    for (value, maximum, multiline) in [
+        (options.cardholder.as_ref(), 256, false),
+        (options.brand.as_ref(), 64, false),
+        (options.billing_zip.as_ref(), 32, false),
+        (options.full_name.as_ref(), 256, false),
+        (options.email.as_ref(), 320, false),
+        (options.phone.as_ref(), 64, false),
+        (options.company.as_ref(), 256, false),
+        (options.address.as_ref(), 512, false),
+        (options.city.as_ref(), 128, false),
+        (options.region.as_ref(), 128, false),
+        (options.postal_code.as_ref(), 32, false),
+        (options.country.as_ref(), 128, false),
+        (options.fingerprint.as_ref(), 256, false),
+        (options.key_type.as_ref(), 64, false),
+        (options.access_key_id.as_ref(), 512, false),
+        (options.scope.as_ref(), 1_024, true),
+    ] {
+        if value.is_some_and(|value| !valid_cli_text(value, maximum, true, multiline)) {
+            bail!("rich item text exceeds storage limits or contains invalid characters");
+        }
+    }
     for input in &options.fields {
-        let (label, _) = input
+        let (label, value) = input
             .split_once('=')
             .context("--field requires LABEL=VALUE")?;
-        if label.trim().is_empty() {
-            bail!("custom field labels cannot be empty");
+        if !valid_cli_text(label.trim(), 128, false, false)
+            || !valid_cli_text(value, 16_384, true, false)
+        {
+            bail!("invalid custom field label or value");
         }
     }
     for input in &options.url_fields {
-        let (label, _) = input
+        let (label, value) = input
             .split_once('=')
             .context("--url-field requires LABEL=VALUE")?;
-        if label.trim().is_empty() {
-            bail!("custom field labels cannot be empty");
+        if !valid_cli_text(label.trim(), 128, false, false)
+            || !valid_cli_text(value, 16_384, true, false)
+        {
+            bail!("invalid custom field label or value");
         }
     }
     for label in &options.secret_fields {
-        if label.trim().is_empty() {
-            bail!("custom field labels cannot be empty");
+        if !valid_cli_text(label.trim(), 128, false, false) {
+            bail!("invalid custom field label");
         }
     }
     if let Some(path) = &options.public_key_file {

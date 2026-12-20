@@ -539,20 +539,19 @@ impl Session {
             .as_ref()
             .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
         let provider = self.hardware_factory.create(yubikey_serial, pin);
-        let (vault, password, keyfile, keyfile_path) = unlock_with_biometric_slot_for_session(
+        let (vault, password, keyfile, _keyfile_path) = unlock_with_biometric_slot_for_session(
             &vault_path,
             &self.state_dir,
             self.biometric.as_ref(),
             slot_id,
             Some(provider.as_ref()),
         )?;
-        let active_keyfile_paths = vec![resolve_path_preserving_leaf(&keyfile_path)?];
         self.adopt_vault(
             vault,
             vault_path,
             password,
             Some(keyfile),
-            active_keyfile_paths,
+            Vec::new(),
             fido2_pin,
             yubikey_serial,
             now,

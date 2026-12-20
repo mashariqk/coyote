@@ -220,11 +220,21 @@ impl DesktopState {
         }
     }
 
-    fn scrub_active_clipboard(&self) {
+    fn clear_active_clipboard_with(
+        &self,
+        clear_fn: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
         if self.clipboard_active.swap(false, Ordering::SeqCst) {
             self.clipboard_generation.fetch_add(1, Ordering::SeqCst);
-            let _ = native_clipboard_write(None, true);
+            clear_fn()?;
+            Ok(true)
+        } else {
+            Ok(false)
         }
+    }
+
+    fn scrub_active_clipboard(&self) {
+        let _ = self.clear_active_clipboard_with(|| native_clipboard_write(None, true));
     }
 
     fn lock_and_scrub_on_close(&self) {
@@ -257,10 +267,21 @@ fn connect_verified(runtime_dir: &Path) -> Result<DaemonClient, ConnectFailure> 
         client.open_channel_with_timeout(Duration::from_secs(2), Duration::from_secs(2))
     {
         let _ = channel.send_request(0, &DaemonRequest::Shutdown);
+        let _ = channel.read_response_detailed(0);
     }
-    let deadline = std::time::Instant::now() + Duration::from_millis(200);
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
     while std::time::Instant::now() < deadline {
-        if DaemonClient::connect(runtime_dir).is_err() {
+        let auth_removed = coyote_vault_daemon::ipc::auth_file_path(runtime_dir)
+            .symlink_metadata()
+            .is_err();
+        #[cfg(unix)]
+        let endpoint_removed = auth_removed
+            && coyote_vault_daemon::ipc::socket_path(runtime_dir)
+                .symlink_metadata()
+                .is_err();
+        #[cfg(not(unix))]
+        let endpoint_removed = auth_removed;
+        if endpoint_removed {
             break;
         }
         thread::sleep(Duration::from_millis(20));
@@ -513,9 +534,9 @@ fn print_window(window: tauri::WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 async fn clear_clipboard(state: State<'_, DesktopState>) -> Result<(), String> {
     desktop_command!(state, {
-        state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
-        state.clipboard_active.store(false, Ordering::SeqCst);
-        native_clipboard_write(None, true)
+        state
+            .clear_active_clipboard_with(|| native_clipboard_write(None, true))
+            .map(|_| ())
     })
 }
 
@@ -2400,6 +2421,27 @@ async fn save_recovery_png(
     })
 }
 
+fn is_cloud_component(name: &str) -> bool {
+    let normalized = name.to_lowercase();
+    [
+        "mobile documents",
+        "icloud",
+        "dropbox",
+        "onedrive",
+        "google drive",
+    ]
+    .iter()
+    .any(|prefix| {
+        normalized == *prefix
+            || normalized.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix
+                    .chars()
+                    .next()
+                    .is_some_and(|character| matches!(character, ' ' | '-' | '_' | '('))
+            })
+    })
+}
+
 #[tauri::command]
 async fn check_risky_keyfile_path(
     vault_path: PathBuf,
@@ -2425,18 +2467,11 @@ async fn check_risky_keyfile_path(
             "This keyfile is next to your vault. Keep them in separate locations so one stolen folder does not contain both factors.".into(),
         ));
     }
-    let cloud_components = [
-        "Mobile Documents",
-        "iCloud",
-        "Dropbox",
-        "OneDrive",
-        "Google Drive",
-    ];
     if keyfile_path.components().any(|component| {
         component
             .as_os_str()
             .to_str()
-            .is_some_and(|name| cloud_components.contains(&name))
+            .is_some_and(is_cloud_component)
     }) {
         return Ok(Some(
             "This location appears to sync to cloud storage. A raw keyfile there could be exposed by a cloud-account breach; choose a separate local folder or USB drive.".into(),
@@ -2547,9 +2582,16 @@ ObjC.import('CoreImage');
 const raw = $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_QR_IMAGE_PATH');
 const path = ObjC.unwrap(raw);
 const image = $.CIImage.imageWithContentsOfURL($.NSURL.fileURLWithPath(path));
+if (image.isNil()) { ''; } else {
 const detector = $.CIDetector.detectorOfTypeContextOptions($.CIDetectorTypeQRCode, $(), $.NSDictionary.dictionaryWithObjectForKey($.CIDetectorAccuracyHigh, $.CIDetectorAccuracy));
 const features = detector.featuresInImage(image);
-features.count > 0 ? ObjC.unwrap(features.firstObject.messageString) : '';
+const messages = [];
+for (let index = 0; index < features.count; index += 1) {
+    const value = features.objectAtIndex(index).messageString;
+    if (!value.isNil()) messages.push(ObjC.unwrap(value));
+}
+messages.join('\n');
+}
 "#;
 
 #[cfg(target_os = "macos")]
@@ -2561,9 +2603,16 @@ if (input.isNil() || input.length === 0) { ''; } else {
 const text = $.NSString.alloc.initWithDataEncoding(input, $.NSUTF8StringEncoding);
 const data = $.NSData.alloc.initWithBase64EncodedStringOptions(text, 0);
 const image = $.CIImage.imageWithData(data);
+if (image.isNil()) { ''; } else {
 const detector = $.CIDetector.detectorOfTypeContextOptions($.CIDetectorTypeQRCode, $(), $.NSDictionary.dictionaryWithObjectForKey($.CIDetectorAccuracyHigh, $.CIDetectorAccuracy));
 const features = detector.featuresInImage(image);
-features.count > 0 ? ObjC.unwrap(features.firstObject.messageString) : '';
+const messages = [];
+for (let index = 0; index < features.count; index += 1) {
+    const value = features.objectAtIndex(index).messageString;
+    if (!value.isNil()) messages.push(ObjC.unwrap(value));
+}
+messages.join('\n');
+}
 }
 "#;
 
@@ -2575,8 +2624,8 @@ async fn decode_raw_qr_image_file(
     run_blocking(move || {
         let image_path = validate_external_read_path(&state, image_path, "QR image input")?;
         let metadata = std::fs::metadata(&image_path).map_err(command_error)?;
-        if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
-            return Err("QR image must be a regular file no larger than 16 MiB".into());
+        if metadata.len() == 0 || !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+            return Err("QR image must be a non-empty regular file no larger than 16 MiB".into());
         }
         #[cfg(target_os = "macos")]
         {
@@ -2632,8 +2681,10 @@ async fn read_private_key_file(
     run_blocking(move || {
         let key_path = validate_private_key_path(&state, key_path)?;
         let metadata = std::fs::metadata(&key_path).map_err(command_error)?;
-        if !metadata.is_file() || metadata.len() > 131_072 {
-            return Err("private key must be a regular UTF-8 file no larger than 128 KiB".into());
+        if metadata.len() == 0 || !metadata.is_file() || metadata.len() > 131_072 {
+            return Err(
+                "private key must be a non-empty regular UTF-8 file no larger than 128 KiB".into(),
+            );
         }
         let bytes = Zeroizing::new(std::fs::read(&key_path).map_err(command_error)?);
         let text = Zeroizing::new(
@@ -2665,15 +2716,16 @@ async fn decode_totp_qr_image_file(
     image_path: PathBuf,
 ) -> Result<SensitiveString, String> {
     let decoded = decode_raw_qr_image_file(state, image_path).await?;
-    if decoded
+    decoded
         .as_str()
-        .get(..14)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("otpauth://totp"))
-    {
-        Ok(decoded)
-    } else {
-        Err("no TOTP authenticator URI was found in this image".into())
-    }
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            line.get(..14)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("otpauth://totp"))
+        })
+        .map(SensitiveString::new)
+        .ok_or_else(|| "no TOTP authenticator URI was found in this image".into())
 }
 
 #[tauri::command]
@@ -2695,8 +2747,8 @@ async fn read_qr_image_data_url(
             Some("webp") => "image/webp",
             _ => return Err("choose a PNG, JPEG, or WebP QR image".into()),
         };
-        if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
-            return Err("QR image must be a regular file no larger than 8 MiB".into());
+        if metadata.len() == 0 || !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
+            return Err("QR image must be a non-empty regular file no larger than 8 MiB".into());
         }
         let bytes = Zeroizing::new(std::fs::read(&image_path).map_err(command_error)?);
         use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD};
@@ -2894,6 +2946,61 @@ mod tests {
                 active_keyfile_path: std::sync::Mutex::new(None),
             }),
         }
+    }
+
+    #[test]
+    fn cloud_components_match_known_names_and_delimited_suffixes() {
+        for name in [
+            "Mobile Documents",
+            "iCloud",
+            "Dropbox (Personal)",
+            "OneDrive - Company",
+            "Google Drive_Encrypted",
+            "onedrive",
+        ] {
+            assert!(super::is_cloud_component(name), "missed {name}");
+        }
+        for name in [
+            "Dropboxer",
+            "OneDriveCompany",
+            "Google Driveplex",
+            "Documents",
+        ] {
+            assert!(!super::is_cloud_component(name), "false positive {name}");
+        }
+    }
+
+    #[test]
+    fn clipboard_clearing_is_scoped_to_active_coyote_secrets() {
+        use std::sync::atomic::Ordering;
+        let state = desktop_state(
+            PathBuf::from("runtime"),
+            PathBuf::from("state"),
+            PathBuf::from("vault"),
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_count = Arc::clone(&calls);
+        assert!(
+            !state
+                .clear_active_clipboard_with(|| {
+                    call_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        state.clipboard_active.store(true, Ordering::SeqCst);
+        assert!(
+            state
+                .clear_active_clipboard_with(|| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.clipboard_generation.load(Ordering::SeqCst), 1);
+        assert!(!state.clipboard_active.load(Ordering::SeqCst));
     }
 
     #[test]

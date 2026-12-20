@@ -413,6 +413,16 @@ pub fn revoke_biometric_slot(
 ) -> Result<(), VaultError> {
     let bio_path = biometric_file(state_dir, slot_id);
     let had_local_file = bio_path.is_file();
+    let slots = vault.list_slots()?;
+    let target = slots
+        .iter()
+        .find(|slot| &slot.slot_id == slot_id)
+        .ok_or(VaultError::SlotNotFound(*slot_id))?;
+    if !target.label.starts_with("biometric:") && !had_local_file {
+        return Err(VaultError::Crypto(
+            "target slot is not a biometric unlock slot",
+        ));
+    }
     vault.revoke_slot(current_factors, slot_id)?;
     let file_result = match zero_wipe_and_remove_file(&bio_path) {
         Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -502,6 +512,20 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+fn verify_stored_biometric_secret(
+    loaded: Result<LockedKey, VaultError>,
+    expected: &[u8; 32],
+) -> Result<(), VaultError> {
+    use subtle::ConstantTimeEq;
+    let loaded = loaded?;
+    if bool::from(loaded.expose().ct_eq(expected)) {
+        Ok(())
+    } else {
+        Err(VaultError::AuthenticationFailed)
+    }
+}
+
 fn decode_locked_key(encoded: &[u8]) -> Result<LockedKey, VaultError> {
     let text = Zeroizing::new(
         std::str::from_utf8(encoded)
@@ -567,7 +591,7 @@ mod platform {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use coyote_vault_core::VaultError;
     use uuid::Uuid;
-    use zeroize::Zeroizing;
+    use zeroize::{Zeroize, Zeroizing};
 
     use super::{LockedKey, decode_locked_key};
 
@@ -666,22 +690,25 @@ completed && accepted ? 'ok' : 'denied';
         let mut stdin = child.stdin.take().ok_or(VaultError::AuthenticationFailed)?;
         stdin.write_all(command.as_bytes())?;
         drop(stdin);
-        let output = child.wait_with_output()?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(VaultError::AuthenticationFailed)
+        let mut output = child.wait_with_output()?;
+        output.stdout.zeroize();
+        output.stderr.zeroize();
+        if !output.status.success() {
+            return Err(VaultError::AuthenticationFailed);
         }
+        super::verify_stored_biometric_secret(load_biometric_secret(slot_id), secret)
     }
 
     pub fn load_biometric_secret(slot_id: &Uuid) -> Result<LockedKey, VaultError> {
-        let output = Command::new("/usr/bin/security")
+        let mut output = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", SERVICE, "-a"])
             .arg(slot_id.to_string())
             .arg("-w")
             .output()
             .map_err(|_| VaultError::AuthenticationFailed)?;
+        output.stderr.zeroize();
         if !output.status.success() {
+            output.stdout.zeroize();
             return Err(VaultError::AuthenticationFailed);
         }
         decode_locked_key(&Zeroizing::new(output.stdout))
@@ -870,7 +897,8 @@ $protectedBytes = [System.Security.Cryptography.ProtectedData]::Protect($secretB
         if output.is_empty() {
             return Err(VaultError::AuthenticationFailed);
         }
-        super::write_new_private_file(&blob_path(state_dir, slot_id), &output)
+        super::write_new_private_file(&blob_path(state_dir, slot_id), &output)?;
+        super::verify_stored_biometric_secret(load_biometric_secret_at(state_dir, slot_id), secret)
     }
 
     pub fn load_biometric_secret_at(
@@ -903,7 +931,7 @@ mod platform {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use coyote_vault_core::VaultError;
     use uuid::Uuid;
-    use zeroize::Zeroizing;
+    use zeroize::{Zeroize, Zeroizing};
 
     use super::{LockedKey, decode_locked_key};
 
@@ -1019,20 +1047,24 @@ mod platform {
         let mut stdin = child.stdin.take().ok_or(VaultError::AuthenticationFailed)?;
         stdin.write_all(encoded.as_bytes())?;
         drop(stdin);
-        if child.wait_with_output()?.status.success() {
-            Ok(())
-        } else {
-            Err(VaultError::AuthenticationFailed)
+        let mut output = child.wait_with_output()?;
+        output.stdout.zeroize();
+        output.stderr.zeroize();
+        if !output.status.success() {
+            return Err(VaultError::AuthenticationFailed);
         }
+        super::verify_stored_biometric_secret(load_biometric_secret(slot_id), secret)
     }
 
     pub fn load_biometric_secret(slot_id: &Uuid) -> Result<LockedKey, VaultError> {
-        let output = Command::new(secret_tool_bin()?)
+        let mut output = Command::new(secret_tool_bin()?)
             .args(["lookup", "service", SERVICE, "slot_id"])
             .arg(slot_id.to_string())
             .output()
             .map_err(|_| VaultError::AuthenticationFailed)?;
+        output.stderr.zeroize();
         if !output.status.success() {
+            output.stdout.zeroize();
             return Err(VaultError::AuthenticationFailed);
         }
         decode_locked_key(&Zeroizing::new(output.stdout))
@@ -1083,7 +1115,25 @@ mod platform {
 mod tests {
     use coyote_vault_core::VaultError;
 
-    use super::{classify_fprintd_result, classify_pkcheck_status};
+    use super::{classify_fprintd_result, classify_pkcheck_status, verify_stored_biometric_secret};
+
+    #[test]
+    fn biometric_secret_readback_requires_constant_time_exact_match() {
+        let expected = [0x42; 32];
+        let mut copied = zeroize::Zeroizing::new(expected);
+        let loaded = coyote_vault_core::memory::LockedKey::from_mut_array(&mut copied).unwrap();
+        assert!(verify_stored_biometric_secret(Ok(loaded), &expected).is_ok());
+        let mut different = zeroize::Zeroizing::new([0x24; 32]);
+        let loaded = coyote_vault_core::memory::LockedKey::from_mut_array(&mut different).unwrap();
+        assert!(matches!(
+            verify_stored_biometric_secret(Ok(loaded), &expected),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            verify_stored_biometric_secret(Err(VaultError::AuthenticationFailed), &expected),
+            Err(VaultError::AuthenticationFailed)
+        ));
+    }
 
     #[test]
     fn fprintd_only_falls_through_for_absent_or_unenrolled_devices() {

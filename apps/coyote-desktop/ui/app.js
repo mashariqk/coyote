@@ -33,6 +33,7 @@ let totpSnapshot = null;
 let totpExpiresAtMs = 0;
 let totpRefreshing = false;
 let historyLoaded = false;
+let detailGeneration = 0;
 let startupComplete = false;
 
 function clearNotices() {
@@ -341,6 +342,7 @@ function scrubDynamicFieldInputs(container) {
 }
 
 function scrubDetail() {
+  detailGeneration += 1;
   stopTotp();
   resetDeleteButton(byId("delete-item"));
   resetDeleteButton(byId("clear-password-history"));
@@ -372,6 +374,8 @@ function scrubDetail() {
 }
 
 function scrubAllSecrets() {
+  byId("recovery-code-input").value = "";
+  recoveryInspection = null;
   document.querySelectorAll("[data-secret]").forEach((element) => { element.value = ""; });
   resetAllPasswordVisibility();
   stopRecoveryCamera();
@@ -565,11 +569,19 @@ function fillSelect(id, entries, selected = null) {
   if (entries.some((entry) => entry.value === previous)) select.value = previous;
 }
 
+function syncFileFolderLock() {
+  const parentId = byId("file-parent").value;
+  const parent = allItems.find((item) => item.id === parentId);
+  if (parent) byId("file-folder").value = parent.folder_id || "";
+  byId("file-folder").disabled = parentId !== "";
+}
+
 function populateLocationSelects() {
   const folders = allFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }));
   for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal (Not shared)" }, ...folders]);
   for (const id of ["invite-folder", "folder-sync-id"]) fillSelect(id, folders);
   fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...allItems.map((item) => ({ value: item.id, label: `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}` }))]);
+  syncFileFolderLock();
 }
 
 async function refreshItems() {
@@ -667,9 +679,11 @@ function fillCurrentItemForm() {
 
 async function selectItem(id) {
   scrubDetail();
+  const generation = detailGeneration;
   clearNotices();
   try {
     const response = await invoke("get_item", { id, reveal: false });
+    if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
     currentItem = response.item;
     fillCurrentItemForm();
     byId("delete-item").hidden = false;
@@ -690,7 +704,10 @@ function revealCleanInput(id, value) {
 
 async function revealSelected() {
   if (!currentItem) return;
-  const response = await invoke("get_item", { id: currentItem.id, reveal: true });
+  const targetId = currentItem.id;
+  const generation = detailGeneration;
+  const response = await invoke("get_item", { id: targetId, reveal: true });
+  if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault" || currentItem?.id !== targetId) return;
   currentItem = response.item;
   revealCleanInput("item-password", currentItem.password);
   revealCleanInput("item-totp", currentItem.totp);
@@ -776,9 +793,11 @@ byId("copy-totp").addEventListener("click", async () => {
 
 async function loadPasswordHistory() {
   if (!currentItem || historyLoaded || !byId("password-history-panel").open) return;
+  const targetId = currentItem.id;
+  const generation = detailGeneration;
   try {
-    const response = await invoke("get_password_history", { id: currentItem.id });
-    if (!currentItem || !byId("password-history-panel").open) return;
+    const response = await invoke("get_password_history", { id: targetId });
+    if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault" || currentItem?.id !== targetId || !byId("password-history-panel").open) return;
     const list = byId("password-history-list");
     scrubDynamicFieldInputs(list);
     clearChildren(list);
@@ -1306,10 +1325,12 @@ function resetAllPasswordVisibility() {
 function bindEyeToggle(button) {
   button.addEventListener("mousedown", (event) => event.preventDefault());
   button.addEventListener("click", async () => {
+    const generation = detailGeneration;
     const input = byId(button.dataset.togglePassword);
     const visible = input instanceof HTMLTextAreaElement ? input.classList.contains("concealed") : input.type === "password";
     if (visible && currentItem && input.dataset.present === "true" && input.dataset.dirty !== "true" && !input.value) {
       try { await revealSelected(); } catch (error) { notify(friendlyError(error), true); return; }
+      if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
     }
     setPasswordVisibility(input, visible);
   });
@@ -1484,13 +1505,16 @@ async function detectTotpDataUrl(dataUrl) {
   if (!window.BarcodeDetector) throw new Error("QR detection is unavailable in this WebView.");
   const detector = new BarcodeDetector({ formats: ["qr_code"] });
   const image = new Image();
-  image.src = dataUrl;
-  await image.decode();
-  const codes = await detector.detect(image);
-  const value = codes.map((code) => code.rawValue).find((value) => value.toLocaleLowerCase().startsWith("otpauth://totp"));
-  if (!value) throw new Error("No TOTP authenticator QR code was found.");
-  image.src = "";
-  return value;
+  try {
+    image.src = dataUrl;
+    await image.decode();
+    const codes = await detector.detect(image);
+    const value = codes.map((code) => code.rawValue).find((value) => value.toLocaleLowerCase().startsWith("otpauth://totp"));
+    if (!value) throw new Error("No TOTP authenticator QR code was found.");
+    return value;
+  } finally {
+    image.src = "";
+  }
 }
 
 byId("scan-totp-qr").addEventListener("click", async () => {
@@ -1613,10 +1637,7 @@ byId("delete-item").addEventListener("click", () => {
   });
 });
 
-byId("file-parent").addEventListener("change", () => {
-  const parent = allItems.find((item) => item.id === byId("file-parent").value);
-  if (parent) byId("file-folder").value = parent.folder_id || "";
-});
+byId("file-parent").addEventListener("change", syncFileFolderLock);
 byId("file-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!pathValue("file-input")) {
@@ -1626,6 +1647,7 @@ byId("file-form").addEventListener("submit", async (event) => {
   await runForm(event.target, "Encrypting…", async () => {
     await invoke("add_file", { inputPath: pathValue("file-input"), filename: byId("file-name").value, mimeType: byId("file-mime").value, notes: optional(byId("file-notes").value), folderId: byId("file-folder").value || null, parentId: byId("file-parent").value || null });
     event.target.reset();
+    syncFileFolderLock();
     byId("file-mime").value = "application/octet-stream";
     delete byId("file-input").dataset.path;
     await refreshFiles();
@@ -1688,6 +1710,7 @@ function currentAuthArgs() {
   const selected = manualCurrentKeyfileOverride ? pathValue("current-keyfile") : (pathValue("current-keyfile") || pathValue("unlock-keyfile"));
   const needsKeyfile = Boolean(slot?.requires_keyfile);
   const needsYubikey = Boolean(slot?.has_yubikey);
+  if (needsKeyfile && !useKeychain && !selected) throw new Error("Choose your active .key Keyfile first.");
   return {
     currentPassword: byId("current-password").value,
     keyfilePaths: !useKeychain && needsKeyfile && selected ? [selected] : [],
@@ -2127,6 +2150,7 @@ document.querySelectorAll('input[name="recovery-save-mode"]').forEach((radio) =>
 async function acceptScannedCode(code) {
   byId("recovery-code-input").value = code;
   await validateRecoveryCode();
+  if (!recoveryInspection) byId("recovery-code-input").value = "";
   if (recoveryInspection) {
     stopRecoveryCamera();
     notify("Recovery QR code scanned and verified.");
@@ -2138,13 +2162,18 @@ async function acceptScannedCode(code) {
 async function decodeWithBarcodeDetector(dataUrl) {
   if (!window.BarcodeDetector) throw new Error("BarcodeDetector is unavailable; enter the printed backup code instead.");
   const image = new Image();
-  image.src = dataUrl;
-  await image.decode();
-  const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
-  const results = await detector.detect(image);
-  const value = results.find((result) => result.rawValue)?.rawValue;
-  if (!value) throw new Error("No QR code was found in this image.");
-  return value;
+  try {
+    image.src = dataUrl;
+    await image.decode();
+    const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+    const results = await detector.detect(image);
+    const values = results.map((result) => result.rawValue).filter((value) => typeof value === "string");
+    const value = values.find((entry) => normalizedRecoveryCode(entry).length === 152 || entry.toUpperCase().includes("CYQ1")) || values[0];
+    if (!value) throw new Error("No QR code was found in this image.");
+    return value;
+  } finally {
+    image.src = "";
+  }
 }
 
 byId("scan-recovery-photo").addEventListener("click", async () => {

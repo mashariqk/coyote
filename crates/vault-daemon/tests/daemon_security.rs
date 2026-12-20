@@ -255,6 +255,40 @@ fn test_ipc_channel_supports_sequential_requests_after_idle_pauses() {
 }
 
 #[test]
+fn test_stopped_old_daemon_cannot_remove_replacement_endpoint() {
+    let directory = TempDir::new().unwrap();
+    let mut first = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    fs::remove_file(coyote_vault_daemon::ipc::auth_file_path(
+        &directory.path().join("runtime"),
+    ))
+    .unwrap();
+    #[cfg(unix)]
+    fs::remove_file(coyote_vault_daemon::ipc::socket_path(
+        &directory.path().join("runtime"),
+    ))
+    .unwrap();
+    let second = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    first.stop();
+    drop(first);
+    assert!(coyote_vault_daemon::ipc::auth_file_path(&directory.path().join("runtime")).is_file());
+    assert!(matches!(
+        client(directory.path())
+            .request(&DaemonRequest::Status)
+            .unwrap(),
+        DaemonResponse::Status { .. }
+    ));
+    drop(second);
+}
+
+#[test]
 fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometric_failures() {
     let directory = TempDir::new().unwrap();
     let biometric = Arc::new(SimulatedBiometricProvider::new());
@@ -1678,6 +1712,18 @@ fn test_cannot_revoke_last_human_password_slot_when_biometric_is_enrolled() {
     });
     assert!(matches!(
         revoked,
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::InvalidInput,
+            ..
+        })
+    ));
+    let biometric_revoke = client.request_detailed(&DaemonRequest::RevokeBiometricSlot {
+        slot_id: primary,
+        allow_active: true,
+        current: keychain_credentials(HUMAN_PASSWORD),
+    });
+    assert!(matches!(
+        biometric_revoke,
         Err(DaemonClientError::Remote {
             kind: DaemonErrorKind::InvalidInput,
             ..

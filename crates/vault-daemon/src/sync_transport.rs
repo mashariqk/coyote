@@ -200,6 +200,15 @@ impl SyncTransport for DirectorySyncTransport {
         paths.truncate(MAX_DIRECTORY_OUTBOX_FILES);
         let mut bundles = Vec::new();
         for path in paths {
+            let Ok(pre_metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if pre_metadata.file_type().is_symlink()
+                || !pre_metadata.is_file()
+                || pre_metadata.len() > MAX_RELAY_FRAME_BYTES as u64
+            {
+                continue;
+            }
             let Ok(file) = fs::File::open(&path) else {
                 continue;
             };
@@ -208,6 +217,13 @@ impl SyncTransport for DirectorySyncTransport {
             };
             if !metadata.is_file() || metadata.len() > MAX_RELAY_FRAME_BYTES as u64 {
                 continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if pre_metadata.dev() != metadata.dev() || pre_metadata.ino() != metadata.ino() {
+                    continue;
+                }
             }
             let Ok(capacity) = usize::try_from(metadata.len()) else {
                 continue;

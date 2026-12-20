@@ -278,6 +278,47 @@ fn file_inputs_and_outputs_fail_before_password_prompts() {
 }
 
 #[test]
+fn protected_auth_output_fails_before_password_prompt() {
+    let directory = TempDir::new().unwrap();
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .args(["sync", "export", "--out", "bad.auth"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("overlaps vault or keyfile material"));
+    assert!(!stderr.contains("Master Password"));
+}
+
+#[cfg(unix)]
+#[test]
+fn export_pubkey_rejects_symlinked_runtime_parent_before_prompting() {
+    let directory = TempDir::new().unwrap();
+    let runtime = directory.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    let linked = directory.path().join("linked-runtime");
+    std::os::unix::fs::symlink(&runtime, &linked).unwrap();
+    let output = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .arg("export-pubkey")
+        .arg("--out")
+        .arg(linked.join("pub.json"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("overlaps vault or keyfile material"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(!stderr.contains("Master Password"));
+    assert!(!runtime.join("pub.json").exists());
+}
+
+#[test]
 fn sync_and_folder_paths_fail_before_password_prompts() {
     let directory = TempDir::new().unwrap();
     let missing_output = directory.path().join("missing/sync.json");
