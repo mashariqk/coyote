@@ -3,7 +3,7 @@
 
 use std::{
     fs::File,
-    io::{Cursor, Read},
+    io::{Cursor, IsTerminal, Read},
     path::{Path, PathBuf},
 };
 
@@ -23,6 +23,25 @@ use zeroize::Zeroizing;
 use keepass::{Database, DatabaseKey};
 
 pub const MAX_KDBX_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_KDBX_GROUP_DEPTH: usize = 64;
+const MAX_KDBX_ENTRIES: usize = 32_768;
+const MAX_KDBX_TOTAL_ATTACHMENT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_KDBX_ARGON2_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_KDBX_ARGON2_ITERATIONS: u64 = 64;
+const MAX_KDBX_ARGON2_PARALLELISM: u64 = 64;
+const MAX_KDBX_ARGON2_WORK_FACTOR_KIB: u64 = 8 * 1_048_576;
+const MAX_KDBX_AES_ROUNDS: u64 = 100_000_000;
+const KDBX_SIG_PRIMARY: [u8; 4] = [0x03, 0xD9, 0xA2, 0x9A];
+const KDBX_SIG_SECONDARY: [u8; 4] = [0x67, 0xFB, 0x4B, 0xB5];
+const KDF_UUID_ARGON2D: [u8; 16] = [
+    0xEF, 0x63, 0x6D, 0xDF, 0x8C, 0x29, 0x44, 0x4B, 0x91, 0xF7, 0xA9, 0xA4, 0x03, 0xE3, 0x0A, 0x0C,
+];
+const KDF_UUID_ARGON2ID: [u8; 16] = [
+    0x9E, 0x29, 0x8B, 0x19, 0x56, 0xDB, 0x47, 0x73, 0xB2, 0x3D, 0xFC, 0x3E, 0xC6, 0xF0, 0xA1, 0xE6,
+];
+const KDF_UUID_AES: [u8; 16] = [
+    0xC9, 0xD9, 0xF3, 0x9A, 0x62, 0x8A, 0x44, 0x60, 0xBF, 0x74, 0x0D, 0x08, 0xC1, 0x8A, 0x4F, 0xEA,
+];
 
 #[cfg(test)]
 pub struct KdbxImportOptions {
@@ -55,6 +74,7 @@ pub type ImportedAttachments = Vec<(String, Zeroizing<Vec<u8>>)>;
 struct ImportStats {
     records: Vec<VaultRecord>,
     attachments: Vec<ImportedAttachments>,
+    total_attachment_bytes: usize,
     skipped_recycle_bin: usize,
     skipped_oversized_attachments: usize,
     skipped_excess_attachments: usize,
@@ -102,6 +122,7 @@ pub fn extract_kdbx_with_credentials(
 ) -> anyhow::Result<ExtractedKdbxBatch> {
     let keyfile_bytes = kdbx_keyfile.map(read_bounded_file).transpose()?;
     let source_bytes = read_bounded_file(kdbx_path)?;
+    validate_kdbx_outer_header(source_bytes.as_slice())?;
     let supplied_password = kdbx_password.map(ExposeSecret::expose_secret).unwrap_or("");
     let db = if !supplied_password.is_empty() {
         let mut key = DatabaseKey::new().with_password(supplied_password);
@@ -149,6 +170,7 @@ pub fn extract_kdbx_with_credentials(
         &db.root(),
         "",
         true,
+        0,
         recycle_bin,
         updated_at_unix,
         &mut stats,
@@ -170,6 +192,9 @@ pub fn extract_kdbx_interactive(
     include_recycle_bin: bool,
 ) -> anyhow::Result<ExtractedKdbxBatch> {
     validate_input_file(kdbx_path)?;
+    let preview_bytes = read_bounded_file(kdbx_path)?;
+    validate_kdbx_outer_header(preview_bytes.as_slice())?;
+    drop(preview_bytes);
     if let Some(keyfile) = kdbx_keyfile {
         validate_input_file(keyfile)?;
         if !check_keyfile_permissions(keyfile)? {
@@ -178,6 +203,9 @@ pub fn extract_kdbx_interactive(
                 keyfile.display()
             );
         }
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("failed to read KDBX password from TTY: standard input is not a terminal");
     }
     let password = SecretString::from(rpassword::prompt_password(
         "KeePassXC (.kdbx) Password (leave empty if none): ",
@@ -224,10 +252,20 @@ pub fn import_kdbx_with_credentials(
 }
 
 fn read_bounded_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let pre_metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("cannot access input file {}", path.display()))?;
+    validate_file_metadata(&pre_metadata, path)?;
     let file =
         File::open(path).with_context(|| format!("cannot access input file {}", path.display()))?;
     let metadata = file.metadata()?;
     validate_file_metadata(&metadata, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_metadata.dev() != metadata.dev() || pre_metadata.ino() != metadata.ino() {
+            bail!("input file changed during open: {}", path.display());
+        }
+    }
     let capacity = usize::try_from(metadata.len())
         .context("input file exceeds address space")?
         .saturating_add(1);
@@ -237,6 +275,211 @@ fn read_bounded_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
         bail!("input file is empty or exceeds 128 MiB: {}", path.display());
     }
     Ok(bytes)
+}
+
+fn validate_kdbx_outer_header(bytes: &[u8]) -> anyhow::Result<()> {
+    if bytes.len() < 12 || bytes[..4] != KDBX_SIG_PRIMARY || bytes[4..8] != KDBX_SIG_SECONDARY {
+        bail!("KDBX authentication or parsing failed");
+    }
+    let major = u16::from_le_bytes([bytes[10], bytes[11]]);
+    let mut cursor = 12usize;
+    match major {
+        3 => {
+            let mut saw_rounds = false;
+            for _ in 0..64 {
+                let field_id = *bytes
+                    .get(cursor)
+                    .ok_or_else(|| anyhow!("truncated KDBX v3 header"))?;
+                let len_bytes = bytes
+                    .get(cursor + 1..cursor + 3)
+                    .ok_or_else(|| anyhow!("truncated KDBX v3 header field length"))?;
+                let field_len = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
+                let field_start = cursor + 3;
+                let field_end = field_start
+                    .checked_add(field_len)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or_else(|| anyhow!("truncated KDBX v3 header field payload"))?;
+                let payload = &bytes[field_start..field_end];
+                cursor = field_end;
+                if field_id == 0 {
+                    if !saw_rounds {
+                        bail!("KDBX v3 header is missing transform rounds");
+                    }
+                    return Ok(());
+                }
+                if field_id == 6 {
+                    if payload.len() != 8 {
+                        bail!("invalid KDBX v3 transform rounds field");
+                    }
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(payload);
+                    let rounds = u64::from_le_bytes(raw);
+                    if !(1..=MAX_KDBX_AES_ROUNDS).contains(&rounds) {
+                        bail!(
+                            "KDBX AES-KDF transform rounds ({rounds}) exceed the safety ceiling ({MAX_KDBX_AES_ROUNDS})"
+                        );
+                    }
+                    saw_rounds = true;
+                }
+            }
+            bail!("KDBX v3 outer header exceeds field count limit")
+        }
+        4 => {
+            let mut saw_kdf = false;
+            for _ in 0..64 {
+                let field_id = *bytes
+                    .get(cursor)
+                    .ok_or_else(|| anyhow!("truncated KDBX v4 header"))?;
+                let len_bytes = bytes
+                    .get(cursor + 1..cursor + 5)
+                    .ok_or_else(|| anyhow!("truncated KDBX v4 header field length"))?;
+                let mut raw_len = [0u8; 4];
+                raw_len.copy_from_slice(len_bytes);
+                let field_len = usize::try_from(u32::from_le_bytes(raw_len))
+                    .context("KDBX header field exceeds address space")?;
+                if field_len > 1024 * 1024 {
+                    bail!("KDBX outer header field exceeds 1 MiB safety limit");
+                }
+                let field_start = cursor + 5;
+                let field_end = field_start
+                    .checked_add(field_len)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or_else(|| anyhow!("truncated KDBX v4 header field payload"))?;
+                let payload = &bytes[field_start..field_end];
+                cursor = field_end;
+                if field_id == 0 {
+                    if !saw_kdf {
+                        bail!("KDBX v4 header is missing KDF parameters");
+                    }
+                    return Ok(());
+                }
+                if field_id == 11 {
+                    validate_kdbx4_kdf_parameters(payload)?;
+                    saw_kdf = true;
+                }
+            }
+            bail!("KDBX v4 outer header exceeds field count limit")
+        }
+        _ => bail!("unsupported KDBX major format version: {major}"),
+    }
+}
+
+fn validate_kdbx4_kdf_parameters(dict: &[u8]) -> anyhow::Result<()> {
+    if dict.len() < 3 {
+        bail!("truncated KDBX v4 KDF VariantDictionary");
+    }
+    let version = u16::from_le_bytes([dict[0], dict[1]]);
+    if version & 0xFF00 != 0x0100 {
+        bail!("unsupported KDBX VariantDictionary version");
+    }
+    let mut cursor = 2usize;
+    let mut kdf_uuid: Option<[u8; 16]> = None;
+    let mut argon_memory: Option<u64> = None;
+    let mut argon_iterations: Option<u64> = None;
+    let mut argon_parallelism: Option<u64> = None;
+    let mut aes_rounds: Option<u64> = None;
+
+    for _ in 0..32 {
+        let value_type = *dict
+            .get(cursor)
+            .ok_or_else(|| anyhow!("unterminated KDBX KDF VariantDictionary"))?;
+        cursor += 1;
+        if value_type == 0 {
+            let uuid = kdf_uuid.ok_or_else(|| anyhow!("KDBX KDF parameters missing $UUID"))?;
+            if uuid == KDF_UUID_ARGON2D || uuid == KDF_UUID_ARGON2ID {
+                let memory = argon_memory
+                    .ok_or_else(|| anyhow!("KDBX Argon2 parameters missing memory cost"))?;
+                let iterations = argon_iterations
+                    .ok_or_else(|| anyhow!("KDBX Argon2 parameters missing iteration count"))?;
+                let parallelism = argon_parallelism
+                    .ok_or_else(|| anyhow!("KDBX Argon2 parameters missing parallelism"))?;
+                if !(8_192..=MAX_KDBX_ARGON2_MEMORY_BYTES).contains(&memory)
+                    || !(1..=MAX_KDBX_ARGON2_ITERATIONS).contains(&iterations)
+                    || !(1..=MAX_KDBX_ARGON2_PARALLELISM).contains(&parallelism)
+                    || (memory / 1024).saturating_mul(iterations) > MAX_KDBX_ARGON2_WORK_FACTOR_KIB
+                {
+                    bail!(
+                        "KDBX Argon2 parameters exceed safe DoS ceilings (M={memory} bytes, I={iterations}, P={parallelism})"
+                    );
+                }
+                return Ok(());
+            } else if uuid == KDF_UUID_AES {
+                let rounds =
+                    aes_rounds.ok_or_else(|| anyhow!("KDBX AES-KDF parameters missing rounds"))?;
+                if !(1..=MAX_KDBX_AES_ROUNDS).contains(&rounds) {
+                    bail!(
+                        "KDBX AES-KDF rounds ({rounds}) exceed the safety ceiling ({MAX_KDBX_AES_ROUNDS})"
+                    );
+                }
+                return Ok(());
+            } else {
+                bail!("unsupported KDBX KDF algorithm");
+            }
+        }
+        let key_len_bytes = dict
+            .get(cursor..cursor + 4)
+            .ok_or_else(|| anyhow!("truncated VariantDictionary key length"))?;
+        let mut raw_key_len = [0u8; 4];
+        raw_key_len.copy_from_slice(key_len_bytes);
+        let key_len = usize::try_from(u32::from_le_bytes(raw_key_len))
+            .context("VariantDictionary key length overflow")?;
+        let key_start = cursor + 4;
+        let key_end = key_start
+            .checked_add(key_len)
+            .filter(|end| *end <= dict.len())
+            .ok_or_else(|| anyhow!("truncated VariantDictionary key"))?;
+        let key = std::str::from_utf8(&dict[key_start..key_end])
+            .context("invalid UTF-8 in VariantDictionary key")?;
+        let val_len_bytes = dict
+            .get(key_end..key_end + 4)
+            .ok_or_else(|| anyhow!("truncated VariantDictionary value length"))?;
+        let mut raw_val_len = [0u8; 4];
+        raw_val_len.copy_from_slice(val_len_bytes);
+        let val_len = usize::try_from(u32::from_le_bytes(raw_val_len))
+            .context("VariantDictionary value length overflow")?;
+        let val_start = key_end + 4;
+        let val_end = val_start
+            .checked_add(val_len)
+            .filter(|end| *end <= dict.len())
+            .ok_or_else(|| anyhow!("truncated VariantDictionary value"))?;
+        let val = &dict[val_start..val_end];
+        cursor = val_end;
+
+        match (key, value_type) {
+            ("$UUID", 0x42) if val.len() == 16 => {
+                let mut uuid = [0u8; 16];
+                uuid.copy_from_slice(val);
+                kdf_uuid = Some(uuid);
+            }
+            ("M", 0x05 | 0x0D) if val.len() == 8 => {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(val);
+                argon_memory = Some(u64::from_le_bytes(raw));
+            }
+            ("I", 0x05 | 0x0D) if val.len() == 8 => {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(val);
+                argon_iterations = Some(u64::from_le_bytes(raw));
+            }
+            ("P", 0x04 | 0x0C) if val.len() == 4 => {
+                let mut raw = [0u8; 4];
+                raw.copy_from_slice(val);
+                argon_parallelism = Some(u64::from(u32::from_le_bytes(raw)));
+            }
+            ("P", 0x05 | 0x0D) if val.len() == 8 => {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(val);
+                argon_parallelism = Some(u64::from_le_bytes(raw));
+            }
+            ("R", 0x05 | 0x0D) if val.len() == 8 => {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(val);
+                aes_rounds = Some(u64::from_le_bytes(raw));
+            }
+            _ => {}
+        }
+    }
+    bail!("KDBX KDF VariantDictionary exceeds entry count limit")
 }
 
 fn validate_input_file(path: &Path) -> anyhow::Result<()> {
@@ -277,12 +520,18 @@ fn visit_group(
     group: &keepass::db::GroupRef<'_>,
     parent_path: &str,
     is_root: bool,
+    depth: usize,
     recycle_bin: Option<uuid::Uuid>,
     updated_at_unix: i64,
     stats: &mut ImportStats,
 ) -> anyhow::Result<()> {
+    if depth > MAX_KDBX_GROUP_DEPTH {
+        bail!("KDBX group hierarchy exceeds maximum nesting depth ({MAX_KDBX_GROUP_DEPTH})");
+    }
     if recycle_bin == Some(group.id().uuid()) {
-        stats.skipped_recycle_bin += count_entries(group);
+        stats.skipped_recycle_bin = stats
+            .skipped_recycle_bin
+            .saturating_add(count_entries(group, depth)?);
         return Ok(());
     }
     let group_name = sanitize_imported_single_line(&group.name);
@@ -296,6 +545,9 @@ fn visit_group(
         format!("{parent_path} / {group_name}")
     };
     for entry in group.entries() {
+        if stats.records.len() >= MAX_KDBX_ENTRIES {
+            bail!("KDBX database exceeds maximum importable entry count ({MAX_KDBX_ENTRIES})");
+        }
         stats
             .records
             .push(map_entry(&entry, &path, updated_at_unix));
@@ -307,6 +559,16 @@ fn visit_group(
             } else if entry_attachments.len() >= MAX_ATTACHMENTS_PER_ITEM {
                 stats.skipped_excess_attachments += 1;
             } else {
+                let next_total = stats
+                    .total_attachment_bytes
+                    .checked_add(bytes.len())
+                    .filter(|total| *total <= MAX_KDBX_TOTAL_ATTACHMENT_BYTES)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "KDBX attachments exceed the 256 MiB single-import memory safety limit"
+                        )
+                    })?;
+                stats.total_attachment_bytes = next_total;
                 entry_attachments.push((
                     sanitize_imported_filename(name),
                     Zeroizing::new(bytes.to_vec()),
@@ -316,17 +578,28 @@ fn visit_group(
         stats.attachments.push(entry_attachments);
     }
     for child in group.groups() {
-        visit_group(&child, &path, false, recycle_bin, updated_at_unix, stats)?;
+        visit_group(
+            &child,
+            &path,
+            false,
+            depth + 1,
+            recycle_bin,
+            updated_at_unix,
+            stats,
+        )?;
     }
     Ok(())
 }
 
-fn count_entries(group: &keepass::db::GroupRef<'_>) -> usize {
-    group.entries().count()
-        + group
-            .groups()
-            .map(|child| count_entries(&child))
-            .sum::<usize>()
+fn count_entries(group: &keepass::db::GroupRef<'_>, depth: usize) -> anyhow::Result<usize> {
+    if depth > MAX_KDBX_GROUP_DEPTH {
+        bail!("KDBX group hierarchy exceeds maximum nesting depth ({MAX_KDBX_GROUP_DEPTH})");
+    }
+    let mut total = group.entries().count();
+    for child in group.groups() {
+        total = total.saturating_add(count_entries(&child, depth + 1)?);
+    }
+    Ok(total)
 }
 
 fn extract_totp(entry: &keepass::db::Entry) -> (Option<String>, Vec<&'static str>) {
@@ -369,13 +642,22 @@ fn extract_totp(entry: &keepass::db::Entry) -> (Option<String>, Vec<&'static str
         .then(|| entry.get("TimeOtp-Algorithm"))
         .flatten();
     if settings.is_none() && period.is_none() && digits.is_none() && algorithm.is_none() {
-        return if coyote_vault_core::totp::TotpConfig::parse(seed.as_str()).is_ok() {
+        let is_uri = seed
+            .as_str()
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("otpauth://"));
+        let has_min_base32_entropy = is_uri || seed.trim_end_matches('=').len() >= 16;
+        return if has_min_base32_entropy
+            && coyote_vault_core::totp::TotpConfig::parse(seed.as_str()).is_ok()
+        {
             (Some(seed.as_str().to_owned()), vec![settings_key])
         } else {
             (None, Vec::new())
         };
     }
-    let mut candidate = Zeroizing::new(format!("otpauth://totp/?secret={}", seed.as_str()));
+    let mut candidate = Zeroizing::new(String::with_capacity(seed.len().saturating_add(128)));
+    candidate.push_str("otpauth://totp/?secret=");
+    candidate.push_str(seed.as_str());
     if let Some(settings) = settings {
         let mut parts = settings.split(';');
         if let (Some(period), Some(digits), None) = (parts.next(), parts.next(), parts.next()) {
@@ -418,7 +700,7 @@ fn extract_totp(entry: &keepass::db::Entry) -> (Option<String>, Vec<&'static str
 fn sanitize_imported_single_line(raw: &str) -> String {
     raw.chars()
         .map(|character| {
-            if character.is_control() {
+            if character.is_control() || coyote_vault_core::envelope::is_bidi_control(character) {
                 ' '
             } else {
                 character
@@ -432,12 +714,13 @@ fn sanitize_imported_single_line(raw: &str) -> String {
 fn sanitize_imported_username(raw: &str) -> String {
     raw.chars()
         .map(|character| {
-            if character.is_control() {
+            if character.is_control() || coyote_vault_core::envelope::is_bidi_control(character) {
                 ' '
             } else {
                 character
             }
         })
+        .take(4_096)
         .collect()
 }
 
@@ -452,9 +735,22 @@ fn normalize_imported_multiline(raw: &str, out: &mut String) {
                 out.push('\n');
             }
             '\n' | '\t' => out.push(character),
-            character if character.is_control() => out.push(' '),
+            character
+                if character.is_control()
+                    || coyote_vault_core::envelope::is_bidi_control(character) =>
+            {
+                out.push(' ');
+            }
             character => out.push(character),
         }
+    }
+}
+
+fn clamp_chars(value: String, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value
+    } else {
+        value.chars().take(max_chars).collect()
     }
 }
 
@@ -465,15 +761,19 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
     } else {
         title
     };
-    let title = if group_path.is_empty() {
-        title
-    } else {
-        format!("{group_path} / {title}")
-    };
+    let title = clamp_chars(
+        if group_path.is_empty() {
+            title
+        } else {
+            format!("{group_path} / {title}")
+        },
+        4_096,
+    );
     let url = entry
         .get_url()
         .map(sanitize_imported_single_line)
-        .filter(|url| !url.is_empty());
+        .filter(|url| !url.is_empty())
+        .map(|url| clamp_chars(url, 65_536));
     let base_notes = entry.get(keepass::db::fields::NOTES).unwrap_or("").trim();
     let (totp, consumed_otp_fields) = extract_totp(entry);
     let mut custom: Vec<(&String, &str)> = entry
@@ -531,8 +831,10 @@ fn map_entry(entry: &keepass::db::Entry, group_path: &str, updated_at_unix: i64)
         url,
         notes: if notes.is_empty() {
             None
-        } else {
+        } else if notes.chars().count() <= 65_536 {
             Some(std::mem::take(&mut *notes))
+        } else {
+            Some(notes.chars().take(65_536).collect())
         },
         updated_at_unix,
         folder_id: None,
@@ -911,5 +1213,46 @@ mod tests {
         haystack
             .windows(needle.len())
             .any(|window| window == needle)
+    }
+
+    #[test]
+    fn kdbx_extreme_argon2_and_aes_kdf_headers_are_rejected_pre_auth() {
+        let mut db = Database::new();
+        db.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "DoS check");
+            entry.set_protected(fields::PASSWORD, ENTRY_PASSWORD);
+        });
+        let mut encoded = Vec::new();
+        db.save(
+            &mut encoded,
+            DatabaseKey::new().with_password(KDBX_PASSWORD),
+        )
+        .unwrap();
+        validate_kdbx_outer_header(&encoded).unwrap();
+
+        // Patch Argon2 memory parameter ("M", UInt64 = 0x05, len = 1, val_len = 8) to 8 GiB.
+        let needle = [0x05u8, 1, 0, 0, 0, b'M', 8, 0, 0, 0];
+        let pos = encoded
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("KDBX4 Argon2 M parameter present");
+        let mut oversized_mem = encoded.clone();
+        let eight_gib = (8u64 * 1024 * 1024 * 1024).to_le_bytes();
+        oversized_mem[pos + needle.len()..pos + needle.len() + 8].copy_from_slice(&eight_gib);
+        assert!(validate_kdbx_outer_header(&oversized_mem).is_err());
+
+        // Craft a KDBX3 outer header claiming 500,000,000 AES-KDF rounds.
+        let mut kdbx3 = Vec::new();
+        kdbx3.extend_from_slice(&KDBX_SIG_PRIMARY);
+        kdbx3.extend_from_slice(&KDBX_SIG_SECONDARY);
+        kdbx3.extend_from_slice(&1u16.to_le_bytes());
+        kdbx3.extend_from_slice(&3u16.to_le_bytes());
+        kdbx3.push(6u8); // TransformRounds
+        kdbx3.extend_from_slice(&8u16.to_le_bytes());
+        kdbx3.extend_from_slice(&500_000_000u64.to_le_bytes());
+        kdbx3.push(0u8); // EndOfHeader
+        kdbx3.extend_from_slice(&4u16.to_le_bytes());
+        kdbx3.extend_from_slice(b"\r\n\r\n");
+        assert!(validate_kdbx_outer_header(&kdbx3).is_err());
     }
 }

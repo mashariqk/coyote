@@ -4411,3 +4411,367 @@ fn test_rich_field_clock_deletion_history_fast_forward_and_clear_regressions() {
         .unwrap();
     assert_eq!(local.get_item(&id).unwrap().title, "concurrent peer edit");
 }
+
+#[test]
+fn test_hlc_boundary_65535_steps_wall_clock_and_rejects_nested_subfield_logical_dos() {
+    let mut clock = HlcClock::new().unwrap();
+    let now_ms = 1_800_000_000_000u64;
+    let boundary_remote = HlcTimestamp {
+        wall_ms: now_ms + 60_000,
+        logical: MAX_REMOTE_HLC_LOGICAL,
+        node_id: 77,
+    };
+    clock
+        .validate_and_observe_remote(&boundary_remote, now_ms)
+        .unwrap();
+    let local_tick = clock.tick(now_ms).unwrap();
+    assert_eq!(local_tick.wall_ms, boundary_remote.wall_ms + 1);
+    assert_eq!(local_tick.logical, 0);
+    assert!(local_tick > boundary_remote);
+
+    let mut receiver_clock = HlcClock::new().unwrap();
+    receiver_clock
+        .validate_and_observe_remote(&local_tick, now_ms)
+        .unwrap();
+
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("hlc-sub-alice.vault");
+    let bob_path = directory.path().join("hlc-sub-bob.vault");
+    let (mut alice, key) = init_vault(&alice_path, OLD_PASSWORD);
+    fs::copy(&alice_path, &bob_path).unwrap();
+    let mut bob = open_vault(&bob_path, OLD_PASSWORD, &key).unwrap();
+    let id = alice.add_item(&record("sub-hlc", "user", "pw1")).unwrap();
+    let valid_bundle = alice.export_sync_bundle().unwrap();
+    bob.merge_sync_bundle(&valid_bundle).unwrap();
+
+    let now_wall_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut poisoned = alice.get_item(&id).unwrap();
+    let mut clocks = FieldClocks::baseline_for_record(&poisoned, poisoned.hlc);
+    clocks.password = HlcTimestamp {
+        wall_ms: now_wall_ms,
+        logical: MAX_REMOTE_HLC_LOGICAL + 1,
+        node_id: 99,
+    };
+    poisoned.hlc = HlcTimestamp {
+        wall_ms: now_wall_ms + 1_000,
+        logical: 0,
+        node_id: 99,
+    };
+    poisoned.clocks = Some(clocks);
+    assert_authentication_failed(coyote_vault_core::sync::validate_and_observe_record_hlcs(
+        &poisoned,
+        &mut receiver_clock,
+        now_wall_ms,
+    ));
+}
+
+#[test]
+fn test_shared_folder_peer_clock_drift_is_isolated_from_personal_hlc_items() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("drift-alice.vault");
+    let bob_path = directory.path().join("drift-bob.vault");
+    let (mut alice, _alice_key) = init_vault(&alice_path, OLD_PASSWORD);
+    let (mut bob, _bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+
+    let folder_id = alice.create_shared_folder("Drift Isolation").unwrap();
+    let invite = alice
+        .invite_folder_member(
+            &folder_id,
+            "Bob",
+            &RecipientKeyBundle::from_public_key(bob.public_key()),
+        )
+        .unwrap();
+    bob.accept_folder_invite(&invite).unwrap();
+    let initial = alice.export_shared_folder_bundle(&folder_id).unwrap();
+    bob.merge_shared_folder_bundle(&initial).unwrap();
+
+    let (_, fek) = open_folder_grant(
+        &alice,
+        initial.recipient_grants.first().unwrap(),
+        folder_id,
+        1,
+    )
+    .unwrap();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let drifted_peer_hlc = HlcTimestamp {
+        wall_ms: now_ms + 23 * 3_600_000,
+        logical: 0,
+        node_id: 4242,
+    };
+    let mut shared_item = record("drifted-shared", "peer", "pw");
+    shared_item.folder_id = Some(folder_id);
+    shared_item.hlc = drifted_peer_hlc;
+    let drifted_bundle = forge_shared_bundle(
+        folder_id,
+        1,
+        Vec::new(),
+        SyncWirePayload {
+            records: vec![(Uuid::new_v4(), shared_item)],
+            files: Vec::new(),
+        },
+        &fek,
+    );
+    bob.merge_shared_folder_bundle(&drifted_bundle).unwrap();
+
+    let personal_id = bob
+        .add_item(&record("bob-personal-after-drift", "bob", "secret"))
+        .unwrap();
+    let personal_hlc = bob.get_item(&personal_id).unwrap().hlc;
+    assert!(
+        personal_hlc.wall_ms < now_ms + 60_000,
+        "shared-folder peer HLC leaked into personal HLC: {} vs now {}",
+        personal_hlc.wall_ms,
+        now_ms
+    );
+}
+
+#[test]
+fn test_shared_folder_same_epoch_grant_strip_subset_replay_and_reinvite_after_revocation() {
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("reinvite-alice.vault");
+    let bob_path = directory.path().join("reinvite-bob.vault");
+    let carol_path = directory.path().join("reinvite-carol.vault");
+    let (mut alice, _alice_key) = init_vault(&alice_path, OLD_PASSWORD);
+    let (mut bob, _bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+    let (mut carol, _carol_key) = init_vault(&carol_path, OLD_PASSWORD);
+
+    let folder_id = alice.create_shared_folder("Epoch Guard").unwrap();
+    let bob_invite = alice
+        .invite_folder_member(
+            &folder_id,
+            "Bob",
+            &RecipientKeyBundle::from_public_key(bob.public_key()),
+        )
+        .unwrap();
+    bob.accept_folder_invite(&bob_invite).unwrap();
+    let stale_two_member_bundle = alice.export_shared_folder_bundle(&folder_id).unwrap();
+
+    let carol_invite = alice
+        .invite_folder_member(
+            &folder_id,
+            "Carol",
+            &RecipientKeyBundle::from_public_key(carol.public_key()),
+        )
+        .unwrap();
+    carol.accept_folder_invite(&carol_invite).unwrap();
+    let three_member_bundle = alice.export_shared_folder_bundle(&folder_id).unwrap();
+    assert_eq!(three_member_bundle.recipient_grants.len(), 3);
+
+    // Stripped grant attack: remove Carol's grant and recompute AAD over the 2 remaining grants.
+    let (_, fek) = open_folder_grant(
+        &alice,
+        three_member_bundle.recipient_grants.first().unwrap(),
+        folder_id,
+        1,
+    )
+    .unwrap();
+    let mut stripped_grants = three_member_bundle.recipient_grants.clone();
+    stripped_grants.pop();
+    let stripped_bundle = forge_shared_bundle(
+        folder_id,
+        1,
+        stripped_grants.clone(),
+        SyncWirePayload {
+            records: Vec::new(),
+            files: Vec::new(),
+        },
+        &fek,
+    );
+    assert_authentication_failed(bob.merge_shared_folder_bundle(&stripped_bundle));
+
+    // Duplicate grant padding attack: duplicate grant[0] so len == 3.
+    let mut duplicated_grants = stripped_grants;
+    duplicated_grants.push(duplicated_grants[0].clone());
+    let duplicated_bundle = forge_shared_bundle(
+        folder_id,
+        1,
+        duplicated_grants,
+        SyncWirePayload {
+            records: Vec::new(),
+            files: Vec::new(),
+        },
+        &fek,
+    );
+    assert_authentication_failed(bob.merge_shared_folder_bundle(&duplicated_bundle));
+
+    // Valid 3-member bundle succeeds, then replaying stale 2-member same-epoch bundle is rejected.
+    bob.merge_shared_folder_bundle(&three_member_bundle)
+        .unwrap();
+    carol
+        .merge_shared_folder_bundle(&three_member_bundle)
+        .unwrap();
+    assert_authentication_failed(bob.merge_shared_folder_bundle(&stale_two_member_bundle));
+
+    // Revoke Carol (epoch 2), then re-invite Carol on her existing vault (which still holds epoch 1).
+    let epoch_two_bundle = alice
+        .revoke_folder_member(&folder_id, &carol.public_key().short_fingerprint())
+        .unwrap();
+    assert_eq!(epoch_two_bundle.key_epoch, 2);
+    assert_authentication_failed(carol.merge_shared_folder_bundle(&epoch_two_bundle));
+
+    let carol_reinvite = alice
+        .invite_folder_member(
+            &folder_id,
+            "Carol Rejoined",
+            &RecipientKeyBundle::from_public_key(carol.public_key()),
+        )
+        .unwrap();
+    assert_eq!(
+        carol.accept_folder_invite(&carol_reinvite).unwrap(),
+        folder_id
+    );
+    let rejoined_bundle = alice.export_shared_folder_bundle(&folder_id).unwrap();
+    carol.merge_shared_folder_bundle(&rejoined_bundle).unwrap();
+    assert_eq!(
+        carol
+            .list_shared_folders()
+            .unwrap()
+            .iter()
+            .find(|f| f.folder_id == folder_id)
+            .unwrap()
+            .key_epoch,
+        2
+    );
+}
+
+#[test]
+fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_brain() {
+    let ts = |wall_ms, node_id| HlcTimestamp {
+        wall_ms,
+        logical: 0,
+        node_id,
+    };
+    let shared_folder = Uuid::new_v4();
+    let personal_login = Uuid::new_v4();
+    let base_sha = [0x33u8; 48];
+    let make_file = |folder_id, folder_clock, parent_id, parent_hlc, hlc| {
+        let mut clocks = FieldClocks {
+            title: ts(1, 1),
+            username: ts(1, 1),
+            password: ts(1, 1),
+            totp: ts(1, 1),
+            details: ts(1, 1),
+            custom_fields: ts(1, 1),
+            url: ts(1, 1),
+            notes: ts(1, 1),
+            folder: folder_clock,
+        };
+        let _ = &mut clocks;
+        VaultRecord {
+            kind: RecordKind::File,
+            revision: 2,
+            title: "report.pdf".into(),
+            username: DEFAULT_MIME_TYPE.into(),
+            password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: None,
+            notes: None,
+            updated_at_unix: 1_700_000_000,
+            folder_id,
+            hlc,
+            clocks: Some(clocks),
+            shared_folder: None,
+            file: Some(FileMeta {
+                parent_id,
+                parent_hlc,
+                byte_len: 128,
+                sha384: base_sha,
+                content_hlc: ts(1, 1),
+                local_storage: None,
+            }),
+        }
+    };
+
+    // Device A attaches file to a personal login at t=2; Device B moves standalone file into shared folder at t=3.
+    let attached_personal = make_file(None, ts(2, 1), Some(personal_login), ts(2, 1), ts(2, 1));
+    let moved_standalone_shared =
+        make_file(Some(shared_folder), ts(3, 2), None, ts(1, 1), ts(3, 2));
+    let ab = merge_crdt_records(&attached_personal, &moved_standalone_shared).unwrap();
+    let ba = merge_crdt_records(&moved_standalone_shared, &attached_personal).unwrap();
+    assert_eq!(ab, ba);
+    assert_eq!(ab.folder_id, Some(shared_folder));
+    assert_eq!(ab.file.as_ref().unwrap().parent_id, None);
+
+    // Conversely, if personal login attach happens later at t=4, both folder_id and parent_id converge to personal login.
+    let later_attached_personal =
+        make_file(None, ts(1, 1), Some(personal_login), ts(4, 1), ts(4, 1));
+    let cd = merge_crdt_records(&later_attached_personal, &moved_standalone_shared).unwrap();
+    let dc = merge_crdt_records(&moved_standalone_shared, &later_attached_personal).unwrap();
+    assert_eq!(cd, dc);
+    assert_eq!(cd.folder_id, None);
+    assert_eq!(cd.file.as_ref().unwrap().parent_id, Some(personal_login));
+}
+
+#[test]
+fn test_non_canonical_uuid_low_order_x25519_and_recovery_qr_invariants() {
+    use coyote_vault_core::recovery_qr::{
+        RecoveryPassphraseMode, encode_qr_v6_m, seal_keyfile_bytes_to_recovery_qr,
+    };
+
+    // 1. Curve25519 non-zero order-4 low-order point ([1, 0, ..., 0]) must be rejected on public key import.
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("pk-check.vault");
+    let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
+    let mut low_order_bundle = RecipientKeyBundle::from_public_key(vault.public_key());
+    let mut order_four = [0u8; 32];
+    order_four[0] = 1;
+    low_order_bundle.x25519_public_key = STANDARD_NO_PAD.encode(order_four);
+    assert!(matches!(
+        low_order_bundle.to_public_key(),
+        Err(VaultError::InvalidPublicKey)
+    ));
+
+    // 2. QR V6-M encoder rejects 155-character alphanumeric strings without panicking, and fresh salts prevent two-time pad reuse.
+    assert!(encode_qr_v6_m(&"A".repeat(155)).is_err());
+    let params = fast_params();
+    let qr_one = seal_keyfile_bytes_to_recovery_qr(
+        &[key.as_bytes()],
+        &password(OLD_PASSWORD),
+        RecoveryPassphraseMode::MasterPassword,
+        &params,
+    )
+    .unwrap();
+    let qr_two = seal_keyfile_bytes_to_recovery_qr(
+        &[key.as_bytes()],
+        &password(OLD_PASSWORD),
+        RecoveryPassphraseMode::MasterPassword,
+        &params,
+    )
+    .unwrap();
+    assert_ne!(qr_one.compact_code, qr_two.compact_code);
+
+    // 3. Non-canonical uppercase UUID in vault_items is rejected with AuthenticationFailed.
+    let _ = vault
+        .add_item(&record("canonical-uuid", "user", "secret"))
+        .unwrap();
+    drop(vault);
+    let conn = Connection::open(&path).unwrap();
+    let candidate_id: String = conn
+        .query_row(
+            "SELECT id FROM vault_items WHERE id GLOB '*[a-f]*' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let upper = candidate_id.to_ascii_uppercase();
+    assert_ne!(upper, candidate_id);
+    conn.execute(
+        "UPDATE vault_items SET id = ?1 WHERE id = ?2",
+        params![upper, candidate_id],
+    )
+    .unwrap();
+    drop(conn);
+    let reopened = open_vault(&path, OLD_PASSWORD, &key).unwrap();
+    assert_authentication_failed(reopened.list_summaries());
+}

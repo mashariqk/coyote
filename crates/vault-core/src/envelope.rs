@@ -71,14 +71,14 @@ impl std::fmt::Debug for CardDetails {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CardDetails")
-            .field("cardholder_name", &self.cardholder_name)
-            .field("brand", &self.brand)
+            .field("cardholder_name", &"[REDACTED]")
+            .field("brand", &"[REDACTED]")
             .field("card_number", &"[REDACTED]")
-            .field("expiry_month", &self.expiry_month)
-            .field("expiry_year", &self.expiry_year)
+            .field("expiry_month", &"[REDACTED]")
+            .field("expiry_year", &"[REDACTED]")
             .field("cvv", &self.cvv.as_ref().map(|_| "[REDACTED]"))
             .field("pin", &self.pin.as_ref().map(|_| "[REDACTED]"))
-            .field("billing_zip", &self.billing_zip)
+            .field("billing_zip", &"[REDACTED]")
             .finish()
     }
 }
@@ -103,16 +103,28 @@ impl std::fmt::Debug for IdentityDetails {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("IdentityDetails")
-            .field("full_name", &self.full_name)
-            .field("email", &self.email)
-            .field("phone", &self.phone)
-            .field("company", &self.company)
-            .field("address_line1", &self.address_line1)
-            .field("address_line2", &self.address_line2)
-            .field("city", &self.city)
-            .field("state_or_region", &self.state_or_region)
-            .field("postal_code", &self.postal_code)
-            .field("country", &self.country)
+            .field("full_name", &"[REDACTED]")
+            .field("email", &self.email.as_ref().map(|_| "[REDACTED]"))
+            .field("phone", &self.phone.as_ref().map(|_| "[REDACTED]"))
+            .field("company", &self.company.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "address_line1",
+                &self.address_line1.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "address_line2",
+                &self.address_line2.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("city", &self.city.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "state_or_region",
+                &self.state_or_region.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "postal_code",
+                &self.postal_code.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("country", &self.country.as_ref().map(|_| "[REDACTED]"))
             .field("id_number", &self.id_number.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
@@ -139,12 +151,23 @@ impl std::fmt::Debug for SshKeyDetails {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ApiCredentialDetails {
     pub access_key_id: String,
     pub scope: Option<String>,
     pub expires_at_unix: Option<i64>,
+}
+
+impl std::fmt::Debug for ApiCredentialDetails {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ApiCredentialDetails")
+            .field("access_key_id", &"[REDACTED]")
+            .field("scope", &self.scope.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
@@ -177,16 +200,9 @@ impl std::fmt::Debug for CustomField {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CustomField")
-            .field("label", &self.label)
+            .field("label", &"[REDACTED]")
             .field("kind", &self.kind)
-            .field(
-                "value",
-                &if self.kind == CustomFieldKind::Hidden {
-                    "[REDACTED]"
-                } else {
-                    self.value.as_str()
-                },
-            )
+            .field("value", &"[REDACTED]")
             .finish()
     }
 }
@@ -257,18 +273,18 @@ impl std::fmt::Debug for VaultRecord {
             .debug_struct("VaultRecord")
             .field("kind", &self.kind)
             .field("revision", &self.revision)
-            .field("title", &self.title)
-            .field("username", &self.username)
+            .field("title", &"[REDACTED]")
+            .field("username", &"[REDACTED]")
             .field("password", &"[REDACTED]")
             .field("item_type", &self.item_type)
             .field("totp", &self.totp.as_ref().map(|_| "[REDACTED]"))
             .field("details", &self.details)
-            .field("custom_fields", &self.custom_fields)
+            .field("custom_fields_count", &self.custom_fields.len())
             .field("password_history_count", &self.password_history.len())
             .field("history_cleared_hlc", &self.history_cleared_hlc)
-            .field("url", &self.url)
+            .field("url", &self.url.as_ref().map(|_| "[REDACTED]"))
             .field("notes", &"[REDACTED]")
-            .field("updated_at_unix", &self.updated_at_unix)
+            .field("updated_at_unix", &"[REDACTED]")
             .field("folder_id", &self.folder_id)
             .field("hlc", &self.hlc)
             .field("clocks", &self.clocks)
@@ -278,12 +294,36 @@ impl std::fmt::Debug for VaultRecord {
     }
 }
 
+pub const MAX_ITEM_TITLE_CHARS: usize = 4096;
+pub const MAX_ITEM_USERNAME_CHARS: usize = 4096;
+pub const MAX_ITEM_URL_CHARS: usize = 65_536;
+pub const MAX_ITEM_NOTES_CHARS: usize = 65_536;
+pub const MAX_ITEM_PASSWORD_BYTES: usize = 1024 * 1024;
+
+pub fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn valid_text(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -> bool {
     (allow_empty || !value.is_empty())
         && value.chars().count() <= maximum
-        && value
-            .chars()
-            .all(|character| !character.is_control() || (multiline && character == '\n'))
+        && value.chars().all(|character| {
+            !is_bidi_control(character)
+                && (!character.is_control() || (multiline && character == '\n'))
+        })
+}
+
+pub(crate) fn valid_notes_text(value: Option<&String>, maximum: usize) -> bool {
+    value.is_none_or(|value| {
+        value.chars().count() <= maximum
+            && value.chars().all(|character| {
+                !is_bidi_control(character)
+                    && (!character.is_control() || matches!(character, '\n' | '\t'))
+            })
+    })
 }
 
 fn valid_optional_text(value: Option<&String>, maximum: usize, multiline: bool) -> bool {
@@ -425,8 +465,19 @@ impl VaultRecord {
             return Ok(());
         }
         if !details_match
+            || self.shared_folder.is_some()
+            || self.file.is_some()
+            || !valid_text(&self.title, MAX_ITEM_TITLE_CHARS, false, false)
+            || !valid_text(&self.username, MAX_ITEM_USERNAME_CHARS, true, false)
+            || self.password.len() > MAX_ITEM_PASSWORD_BYTES
+            || !valid_optional_text(self.url.as_ref(), MAX_ITEM_URL_CHARS, false)
+            || !valid_notes_text(self.notes.as_ref(), MAX_ITEM_NOTES_CHARS)
             || self.custom_fields.len() > MAX_CUSTOM_FIELDS
             || self.password_history.len() > MAX_PASSWORD_HISTORY
+            || self
+                .password_history
+                .iter()
+                .any(|entry| entry.password.len() > MAX_ITEM_PASSWORD_BYTES)
         {
             return Err(invalid_real_payload());
         }
@@ -615,8 +666,13 @@ pub fn encrypt_record(
     if record.revision == 0 {
         return Err(VaultError::Serialization);
     }
-    let serialized =
-        Zeroizing::new(serde_json::to_vec(record).map_err(|_| VaultError::Serialization)?);
+    let approx = PAD_BLOCK_SIZE
+        .saturating_add(record.title.len())
+        .saturating_add(record.username.len())
+        .saturating_add(record.password.len())
+        .saturating_add(record.notes.as_ref().map_or(0, String::len));
+    let mut serialized = Zeroizing::new(Vec::with_capacity(approx));
+    serde_json::to_writer(&mut *serialized, record).map_err(|_| VaultError::Serialization)?;
     let padded = pad_payload(&serialized)?;
     aead_seal_with_subkey(dek.expose(), &item_domain_info(id), &padded, &item_aad(id))
 }

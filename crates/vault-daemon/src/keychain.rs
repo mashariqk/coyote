@@ -12,9 +12,6 @@ use std::{
     },
 };
 
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
-
 use coyote_vault_core::{VaultError, keyfile::derive_keyfile_slices_factor, memory::LockedKey};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -58,9 +55,9 @@ pub fn canonicalize_slot_key_material(
     if trimmed.is_empty()
         || trimmed.len() > 256
         || !trimmed.is_ascii()
-        || trimmed
-            .chars()
-            .any(|character| character.is_control() || character == '"' || character == '\'')
+        || trimmed.chars().any(|character| {
+            character.is_control() || character == '"' || character == '\'' || character == '\\'
+        })
     {
         return Err(VaultError::InvalidKeyfile(
             "keychain device key must be canonical printable ASCII".into(),
@@ -84,7 +81,7 @@ pub struct SystemKeychainProvider {
     #[cfg(target_os = "windows")]
     state_dir: PathBuf,
     #[cfg(target_os = "linux")]
-    available: OnceLock<bool>,
+    verified_available: AtomicBool,
 }
 
 impl SystemKeychainProvider {
@@ -95,7 +92,7 @@ impl SystemKeychainProvider {
             #[cfg(target_os = "windows")]
             state_dir,
             #[cfg(target_os = "linux")]
-            available: OnceLock::new(),
+            verified_available: AtomicBool::new(false),
         }
     }
 }
@@ -288,6 +285,26 @@ fn relay_token_path(state_dir: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
+fn system_powershell_exe() -> Result<PathBuf, VaultError> {
+    let root = std::env::var_os("SYSTEMROOT")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .ok_or_else(|| VaultError::InvalidKeyfile("Windows system root is unavailable".into()))?;
+    let candidate = root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(VaultError::InvalidKeyfile(
+            "Windows PowerShell executable is unavailable".into(),
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn dpapi_protect(input: &[u8], entropy: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let script = r#"
 Add-Type -AssemblyName System.Security;
@@ -300,7 +317,7 @@ $protected = [Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, [S
 [Array]::Clear($protected, 0, $protected.Length);
 "#;
     command_output(
-        Command::new("powershell.exe")
+        Command::new(system_powershell_exe()?)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("COYOTE_SLOT_ENTROPY", entropy),
         Some(input),
@@ -320,7 +337,7 @@ $stdout.Write($bytes, 0, $bytes.Length);
 [Array]::Clear($protected, 0, $protected.Length);
 "#;
     command_output(
-        Command::new("powershell.exe")
+        Command::new(system_powershell_exe()?)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("COYOTE_SLOT_ENTROPY", entropy),
         Some(input),
@@ -407,29 +424,52 @@ impl KeychainProvider for SystemKeychainProvider {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_secret_tool_bin() -> Result<&'static str, VaultError> {
+    use std::os::unix::fs::PermissionsExt;
+    ["/usr/bin/secret-tool", "/bin/secret-tool"]
+        .into_iter()
+        .find(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && meta.permissions().mode() & 0o022 == 0
+            })
+        })
+        .ok_or_else(|| VaultError::InvalidKeyfile("secret-tool is unavailable".into()))
+}
+
+#[cfg(target_os = "linux")]
 impl KeychainProvider for SystemKeychainProvider {
     fn backend_name(&self) -> &'static str {
         "linux-secret-service"
     }
 
     fn is_available(&self) -> bool {
-        *self.available.get_or_init(|| {
-            let bus_present =
-                std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
-            bus_present
-                && Command::new("secret-tool")
-                    .args([
-                        "lookup",
-                        "service",
-                        SLOT_KEY_SERVICE,
-                        "slot_id",
-                        MISSING_SLOT,
-                    ])
-                    .output()
-                    .is_ok_and(|output| {
-                        output.status.success() || output.stderr.trim_ascii().is_empty()
-                    })
-        })
+        if self.verified_available.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Ok(secret_tool) = linux_secret_tool_bin() else {
+            return false;
+        };
+        let bus_present =
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
+        let ok = bus_present
+            && Command::new(secret_tool)
+                .args([
+                    "lookup",
+                    "service",
+                    SLOT_KEY_SERVICE,
+                    "slot_id",
+                    MISSING_SLOT,
+                ])
+                .output()
+                .is_ok_and(|output| {
+                    output.status.success() || output.stderr.trim_ascii().is_empty()
+                });
+        if ok {
+            self.verified_available.store(true, Ordering::SeqCst);
+        }
+        ok
     }
 
     fn has_slot_key(&self, slot_id: &Uuid) -> bool {
@@ -439,7 +479,7 @@ impl KeychainProvider for SystemKeychainProvider {
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
         let canonical = canonicalize_slot_key_material(keyfile_material)?;
         let _ = command_output(
-            Command::new("secret-tool")
+            Command::new(linux_secret_tool_bin()?)
                 .args([
                     "store",
                     "--label=Coyote Vault Device Key",
@@ -455,7 +495,7 @@ impl KeychainProvider for SystemKeychainProvider {
 
     fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
         let output = command_output(
-            Command::new("secret-tool")
+            Command::new(linux_secret_tool_bin()?)
                 .args(["lookup", "service", SLOT_KEY_SERVICE, "slot_id"])
                 .arg(slot_id.to_string()),
             None,
@@ -470,7 +510,7 @@ impl KeychainProvider for SystemKeychainProvider {
             return Ok(());
         }
         let _ = command_output(
-            Command::new("secret-tool")
+            Command::new(linux_secret_tool_bin()?)
                 .args(["clear", "service", SLOT_KEY_SERVICE, "slot_id"])
                 .arg(slot_id.to_string()),
             None,
@@ -481,7 +521,7 @@ impl KeychainProvider for SystemKeychainProvider {
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
         let canonical = validate_relay_token(token)?;
         let _ = command_output(
-            Command::new("secret-tool").args([
+            Command::new(linux_secret_tool_bin()?).args([
                 "store",
                 "--label=Coyote Sync Relay Token",
                 "service",
@@ -496,7 +536,7 @@ impl KeychainProvider for SystemKeychainProvider {
 
     fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
         let output = command_output(
-            Command::new("secret-tool").args([
+            Command::new(linux_secret_tool_bin()?).args([
                 "lookup",
                 "service",
                 RELAY_TOKEN_SERVICE,
@@ -515,7 +555,7 @@ impl KeychainProvider for SystemKeychainProvider {
             return Ok(());
         }
         let _ = command_output(
-            Command::new("secret-tool").args([
+            Command::new(linux_secret_tool_bin()?).args([
                 "clear",
                 "service",
                 RELAY_TOKEN_SERVICE,

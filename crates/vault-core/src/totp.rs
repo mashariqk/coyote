@@ -59,8 +59,11 @@ impl std::fmt::Debug for TotpConfig {
             .field("algorithm", &self.algorithm)
             .field("digits", &self.digits)
             .field("period", &self.period)
-            .field("issuer", &self.issuer)
-            .field("account_name", &self.account_name)
+            .field("issuer", &self.issuer.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "account_name",
+                &self.account_name.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -84,7 +87,7 @@ impl std::fmt::Debug for TotpSnapshot {
             .field("seconds_remaining", &self.seconds_remaining)
             .field("digits", &self.digits)
             .field("algorithm", &self.algorithm)
-            .field("issuer", &self.issuer)
+            .field("issuer", &self.issuer.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -94,7 +97,9 @@ fn invalid_totp() -> VaultError {
 }
 
 fn valid_metadata(value: &str) -> bool {
-    !value.chars().any(char::is_control)
+    !value
+        .chars()
+        .any(|character| character.is_control() || crate::envelope::is_bidi_control(character))
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -133,7 +138,12 @@ fn decode_base32(input: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         normalized.push(character);
     }
     let without_padding = normalized.trim_end_matches('=');
-    if without_padding.is_empty() {
+    let padding_len = normalized.len().saturating_sub(without_padding.len());
+    if without_padding.is_empty()
+        || padding_len > 6
+        || (padding_len > 0 && !normalized.len().is_multiple_of(8))
+        || matches!(without_padding.len() % 8, 1 | 3 | 6)
+    {
         return Err(invalid_totp());
     }
     let mut decoded = Zeroizing::new(Vec::with_capacity(
@@ -236,6 +246,9 @@ impl TotpConfig {
 
     fn parse_uri(input: &str) -> Result<Self, VaultError> {
         let remainder = input.get(10..).ok_or_else(invalid_totp)?;
+        if remainder.contains('#') {
+            return Err(invalid_totp());
+        }
         let (path, query) = remainder
             .split_once('?')
             .map_or((remainder, ""), |(path, query)| (path, query));
@@ -276,7 +289,11 @@ impl TotpConfig {
             }
         }
         if let Some(value) = parameters.get("issuer") {
-            issuer = Some(value.as_str().to_owned());
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(invalid_totp());
+            }
+            issuer = Some(trimmed.to_owned());
         }
         if issuer
             .as_deref()
@@ -325,24 +342,33 @@ impl TotpConfig {
             .ok_or(VaultError::Crypto("invalid TOTP period"))?;
         let seconds_remaining = u16::try_from(u64::from(self.period).saturating_sub(rem))
             .map_err(|_| VaultError::Crypto("invalid TOTP period"))?;
-        let digest = match self.algorithm {
+        let digest: Zeroizing<Vec<u8>> = match self.algorithm {
             TotpAlgorithm::Sha1 => {
                 let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(self.secret.as_slice())
                     .map_err(|_| invalid_totp())?;
                 Mac::update(&mut mac, &counter.to_be_bytes());
-                Zeroizing::new(Mac::finalize(mac).into_bytes().to_vec())
+                let mut raw = Mac::finalize(mac).into_bytes();
+                let out = Zeroizing::new(raw.as_slice().to_vec());
+                raw.as_mut_slice().zeroize();
+                out
             }
             TotpAlgorithm::Sha256 => {
                 let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(self.secret.as_slice())
                     .map_err(|_| invalid_totp())?;
                 Mac::update(&mut mac, &counter.to_be_bytes());
-                Zeroizing::new(Mac::finalize(mac).into_bytes().to_vec())
+                let mut raw = Mac::finalize(mac).into_bytes();
+                let out = Zeroizing::new(raw.as_slice().to_vec());
+                raw.as_mut_slice().zeroize();
+                out
             }
             TotpAlgorithm::Sha512 => {
                 let mut mac = <Hmac<Sha512> as KeyInit>::new_from_slice(self.secret.as_slice())
                     .map_err(|_| invalid_totp())?;
                 Mac::update(&mut mac, &counter.to_be_bytes());
-                Zeroizing::new(Mac::finalize(mac).into_bytes().to_vec())
+                let mut raw = Mac::finalize(mac).into_bytes();
+                let out = Zeroizing::new(raw.as_slice().to_vec());
+                raw.as_mut_slice().zeroize();
+                out
             }
         };
         let offset = usize::from(digest.last().ok_or_else(invalid_totp)? & 0x0f);
@@ -350,9 +376,9 @@ impl TotpConfig {
             .get(offset..offset.saturating_add(4))
             .filter(|selected| selected.len() == 4)
             .ok_or_else(invalid_totp)?;
-        let mut bytes = [0u8; 4];
+        let mut bytes = Zeroizing::new([0u8; 4]);
         bytes.copy_from_slice(selected);
-        let binary = u32::from_be_bytes(bytes) & 0x7fff_ffff;
+        let binary = u32::from_be_bytes(*bytes) & 0x7fff_ffff;
         let modulus = 10u32
             .checked_pow(u32::from(self.digits))
             .ok_or_else(invalid_totp)?;

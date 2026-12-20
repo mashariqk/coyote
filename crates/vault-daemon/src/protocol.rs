@@ -79,7 +79,6 @@ pub struct RecoveryQrExportView {
     pub can_restore_keyfile: bool,
     #[zeroize(skip)]
     pub qr_size: usize,
-    #[zeroize(skip)]
     pub qr_modules: Vec<bool>,
 }
 

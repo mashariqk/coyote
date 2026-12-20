@@ -36,6 +36,11 @@ pub fn generate_keyfile_bytes() -> Result<Zeroizing<String>, VaultError> {
 
 pub fn check_keyfile_permissions(path: &Path) -> Result<bool, VaultError> {
     let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(VaultError::InvalidKeyfile(
+            "keyfile must be a regular file".into(),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -43,34 +48,60 @@ pub fn check_keyfile_permissions(path: &Path) -> Result<bool, VaultError> {
     }
     #[cfg(not(unix))]
     {
-        let _ = metadata;
         Ok(true)
     }
 }
 
 pub fn derive_keyfiles_factor(paths: &[&Path]) -> Result<LockedKey, VaultError> {
+    let (factor, _) = derive_keyfiles_factor_with_candidate(paths, false)?;
+    Ok(factor)
+}
+
+pub(crate) type CandidateKeyfileBytes = Option<Zeroizing<Vec<u8>>>;
+
+pub(crate) fn derive_keyfiles_factor_with_candidate(
+    paths: &[&Path],
+    capture_single_small_candidate: bool,
+) -> Result<(LockedKey, CandidateKeyfileBytes), VaultError> {
     validate_keyfile_count(paths.len())?;
     #[cfg(unix)]
     let mut file_identities = BTreeSet::new();
     #[cfg(not(unix))]
     let mut canonical_paths = BTreeSet::new();
 
+    let capture = capture_single_small_candidate && paths.len() == 1;
+    let mut candidate = None;
     let mut digests = Vec::with_capacity(paths.len());
     for path in paths {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(_) if path.is_dir() => {
-                return Err(VaultError::InvalidKeyfile(
-                    "keyfile must be a regular file".into(),
-                ));
-            }
+        let pre_metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
             Err(error) => return Err(VaultError::Io(error)),
         };
+        if !pre_metadata.is_file() {
+            return Err(VaultError::InvalidKeyfile(
+                "keyfile must be a regular file".into(),
+            ));
+        }
+        let file = File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(VaultError::InvalidKeyfile(
                 "keyfile must be a regular file".into(),
             ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (metadata.dev(), metadata.ino()) != (pre_metadata.dev(), pre_metadata.ino()) {
+                return Err(VaultError::InvalidKeyfile(
+                    "keyfile changed while opening".into(),
+                ));
+            }
+            if !file_identities.insert((metadata.dev(), metadata.ino())) {
+                return Err(VaultError::InvalidKeyfile(
+                    "duplicate keyfile paths supplied".into(),
+                ));
+            }
         }
         if metadata.len() == 0 {
             return Err(VaultError::InvalidKeyfile("keyfile cannot be empty".into()));
@@ -80,24 +111,19 @@ pub fn derive_keyfiles_factor(paths: &[&Path]) -> Result<LockedKey, VaultError> 
                 "keyfile exceeds 64 MiB limit".into(),
             ));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if !file_identities.insert((metadata.dev(), metadata.ino())) {
-                return Err(VaultError::InvalidKeyfile(
-                    "duplicate keyfile paths supplied".into(),
-                ));
-            }
-        }
         #[cfg(not(unix))]
         if !canonical_paths.insert(std::fs::canonicalize(path)?) {
             return Err(VaultError::InvalidKeyfile(
                 "duplicate keyfile paths supplied".into(),
             ));
         }
-        digests.push(digest_reader(file)?);
+        let (digest, captured) = digest_reader_with_candidate(file, capture)?;
+        if captured.is_some() {
+            candidate = captured;
+        }
+        digests.push(digest);
     }
-    combine_digests(&digests)
+    Ok((combine_digests(&digests)?, candidate))
 }
 
 pub fn derive_keyfile_slices_factor(blobs: &[&[u8]]) -> Result<LockedKey, VaultError> {
@@ -127,10 +153,19 @@ fn validate_keyfile_count(count: usize) -> Result<(), VaultError> {
 }
 
 fn digest_reader(reader: impl Read) -> Result<Zeroizing<[u8; 48]>, VaultError> {
+    let (digest, _) = digest_reader_with_candidate(reader, false)?;
+    Ok(digest)
+}
+
+fn digest_reader_with_candidate(
+    reader: impl Read,
+    capture_small: bool,
+) -> Result<(Zeroizing<[u8; 48]>, CandidateKeyfileBytes), VaultError> {
     let mut reader = reader.take(MAX_KEYFILE_BYTES + 1);
     let mut hasher = Sha384::new();
     hasher.update(STREAM_DOMAIN);
     let mut buffer = Zeroizing::new([0u8; READ_BUFFER_BYTES]);
+    let mut small_candidate = capture_small.then(|| Zeroizing::new(Vec::with_capacity(128)));
     let mut total_read = 0u64;
     loop {
         let count = reader.read(buffer.as_mut_slice())?;
@@ -144,6 +179,13 @@ fn digest_reader(reader: impl Read) -> Result<Zeroizing<[u8; 48]>, VaultError> {
             .get(..count)
             .ok_or_else(|| VaultError::InvalidKeyfile("invalid keyfile read length".into()))?;
         hasher.update(chunk);
+        if let Some(candidate_buf) = &mut small_candidate {
+            if candidate_buf.len().saturating_add(chunk.len()) <= 128 {
+                candidate_buf.extend_from_slice(chunk);
+            } else {
+                small_candidate = None;
+            }
+        }
     }
     if total_read == 0 {
         return Err(VaultError::InvalidKeyfile("keyfile cannot be empty".into()));
@@ -156,7 +198,7 @@ fn digest_reader(reader: impl Read) -> Result<Zeroizing<[u8; 48]>, VaultError> {
     hasher.update(total_read.to_le_bytes());
     let mut digest = Zeroizing::new([0u8; 48]);
     digest.copy_from_slice(&hasher.finalize());
-    Ok(digest)
+    Ok((digest, small_candidate))
 }
 
 fn combine_digests(digests: &[Zeroizing<[u8; 48]>]) -> Result<LockedKey, VaultError> {

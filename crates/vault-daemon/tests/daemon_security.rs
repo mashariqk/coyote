@@ -2811,3 +2811,146 @@ fn test_custom_field_explicit_index_never_cross_wires_hidden_secrets() {
     update(vec![public_field(), field(Some(1), None)]);
     assert_eq!(values(), vec!["PUBLIC-NOT-HIDDEN", "SECOND-HIDDEN-SECRET"]);
 }
+
+#[test]
+fn test_session_timeouts_enforce_wall_clock_across_os_sleep_and_clock_rollback() {
+    use coyote_vault_core::{
+        crypto::KdfParams, keyfile::derive_keyfile_slices_factor, storage::NewSlotEnrollment,
+    };
+    use coyote_vault_daemon::session::Session;
+    use std::time::{Instant, SystemTime};
+
+    let directory = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let mut session = Session::new(
+        directory.path().join("state"),
+        biometric,
+        Duration::from_secs(300),
+        Duration::from_secs(3_600),
+        true,
+    );
+    let vault_path = directory.path().join("sleep.vault");
+    let keyfile_path = directory.path().join("sleep.key");
+    fs::write(&keyfile_path, b"sleep-test-keyfile").unwrap();
+    let factor = derive_keyfile_slices_factor(&[b"sleep-test-keyfile"]).unwrap();
+    let vault = coyote_vault_core::storage::Vault::init_with_enrollment(
+        &vault_path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &secrecy::SecretString::from(HUMAN_PASSWORD),
+            keyfile_factor: Some(&factor),
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing().unwrap(),
+        },
+    )
+    .unwrap();
+    drop(vault);
+
+    let t0 = Instant::now();
+    let wall0 = SystemTime::now();
+    session
+        .unlock_with_factors(
+            vault_path.clone(),
+            secrecy::SecretString::from(HUMAN_PASSWORD),
+            vec![keyfile_path.clone()],
+            None,
+            false,
+            None,
+            None,
+            None,
+            t0,
+        )
+        .unwrap();
+    assert_eq!(session.state(), SessionState::Unlocked);
+
+    // Simulate OS suspend/hibernation: Instant stands still at `t0`, while wall clock advances 301s.
+    session.enforce_timeouts_with_wall(t0, wall0 + Duration::from_secs(301));
+    assert_eq!(session.state(), SessionState::SoftLocked);
+
+    // Redundant soft lock (`hard: false`) while already SoftLocked must preserve SoftLocked capsule.
+    assert_eq!(session.lock(false, t0), SessionState::SoftLocked);
+
+    // Simulate hard lifetime expiry across OS sleep (wall clock advances 3601s while Instant is frozen).
+    session.enforce_timeouts_with_wall(t0, wall0 + Duration::from_secs(3_601));
+    assert_eq!(session.state(), SessionState::ColdLocked);
+
+    // Unlock again and verify >60s backward wall-clock jump fails closed instead of extending lifetime.
+    let t1 = Instant::now();
+    let wall1 = SystemTime::now();
+    session
+        .unlock_with_factors(
+            vault_path,
+            secrecy::SecretString::from(HUMAN_PASSWORD),
+            vec![keyfile_path],
+            None,
+            false,
+            None,
+            None,
+            None,
+            t1,
+        )
+        .unwrap();
+    assert_eq!(session.state(), SessionState::Unlocked);
+    session.enforce_timeouts_with_wall(t1, wall1 - Duration::from_secs(120));
+    assert_eq!(session.state(), SessionState::ColdLocked);
+}
+
+#[test]
+fn test_human_slot_labels_reject_biometric_prefix_and_oversized_biometric_labels_fail_closed() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+
+    // Spoofed `biometric:` prefix on human InitVault must be rejected before creating files.
+    let spoofed_vault = directory.path().join("spoofed.vault");
+    assert!(
+        client
+            .request(&DaemonRequest::InitVault {
+                vault_path: spoofed_vault.clone(),
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                label: "biometric:spoofed".into(),
+                keyfile_path: Some(directory.path().join("spoofed.key")),
+                generate_keyfile: true,
+                store_in_keychain: false,
+            })
+            .is_err()
+    );
+    assert!(!spoofed_vault.exists());
+
+    // Initialize legitimately, then verify AddUnlockSlot rejects `BIOMETRIC:` prefix and EnrollBiometricSlot rejects >54 chars.
+    initialize(&client, directory.path());
+    assert!(
+        client
+            .request(&DaemonRequest::AddUnlockSlot {
+                label: "BIOMETRIC:spoofed".into(),
+                current: credentials(directory.path()),
+                new_password: None,
+                new_keyfile_path: Some(directory.path().join("backup-spoof.key")),
+                generate_keyfile: true,
+                reuse_current_keyfiles: false,
+                yubikey_slot: None,
+                yubikey_fido2: false,
+                new_yubikey_serial: None,
+                new_fido2_pin: None,
+            })
+            .is_err()
+    );
+    assert!(!directory.path().join("backup-spoof.key").exists());
+
+    assert!(
+        client
+            .request(&DaemonRequest::EnrollBiometricSlot {
+                device_label: "x".repeat(55),
+                current: credentials(directory.path()),
+                yubikey_slot: None,
+                yubikey_fido2: false,
+                new_yubikey_serial: None,
+                new_fido2_pin: None,
+            })
+            .is_err()
+    );
+}

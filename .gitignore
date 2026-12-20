@@ -12,7 +12,12 @@
 *.pfx
 *.bio
 *.dpapi
+.env
+.env.*
+*.sock
+*.auth
 coyoted.sock
 coyoted.auth
+.git-sha1-backup/
 /apps/coyote-desktop/src-tauri/target/
 /apps/coyote-desktop/src-tauri/gen/

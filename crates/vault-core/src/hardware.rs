@@ -38,20 +38,44 @@ pub enum YubiKeyConfig {
     },
 }
 
+fn valid_fido2_rp_id(rp_id: &str) -> bool {
+    if rp_id.is_empty() || rp_id.len() > 253 {
+        return false;
+    }
+    if !(rp_id == "coyote.local" || rp_id.ends_with(".coyote.local")) {
+        return false;
+    }
+    rp_id.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    })
+}
+
 impl YubiKeyConfig {
     pub fn validate(&self) -> Result<(), VaultError> {
-        if let Self::Fido2HmacSecret {
-            rp_id,
-            credential_id,
-        } = self
-            && (rp_id.is_empty()
-                || rp_id.len() > 253
-                || !rp_id.is_ascii()
-                || !(16..=512).contains(&credential_id.len()))
-        {
-            return Err(VaultError::HardwareKey(
-                "invalid FIDO2 relying party or credential ID".into(),
-            ));
+        match self {
+            Self::OtpHmacSha1 {
+                serial: Some(0), ..
+            } => {
+                return Err(VaultError::HardwareKey(
+                    "invalid YubiKey serial number".into(),
+                ));
+            }
+            Self::OtpHmacSha1 { .. } => {}
+            Self::Fido2HmacSecret {
+                rp_id,
+                credential_id,
+            } if !valid_fido2_rp_id(rp_id) || !(16..=512).contains(&credential_id.len()) => {
+                return Err(VaultError::HardwareKey(
+                    "invalid FIDO2 relying party or credential ID".into(),
+                ));
+            }
+            Self::Fido2HmacSecret { .. } => {}
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
@@ -9,18 +9,20 @@ use hkdf::Hkdf;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha384;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
-    crypto::KdfParams,
-    keyfile::{derive_keyfile_slices_factor, derive_keyfiles_factor},
+    crypto::{KdfParams, argon2_hash_into_zeroized},
+    keyfile::{derive_keyfile_slices_factor, derive_keyfiles_factor_with_candidate},
     memory::LockedKey,
 };
 
 pub const RECOVERY_QR_PACKET_BYTES: usize = 95;
 pub const RECOVERY_QR_CODE_CHARS: usize = 152;
 pub const QR_V6_MODULES: usize = 41;
+const QR_V6_M_MAX_ALPHANUMERIC_CHARS: usize = 154;
+const MAX_RAW_RECOVERY_CODE_BYTES: usize = 1024;
 const MAGIC: [u8; 4] = *b"CYQ1";
 const KIND_GENERATED_KEYFILE_SEED: u8 = 0x01;
 const KIND_DERIVED_FACTOR_KEY: u8 = 0x02;
@@ -49,10 +51,13 @@ pub struct RecoveryQrHeader {
     pub p_cost: u32,
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct RecoveryQrBundle {
     pub compact_code: String,
     pub grouped_code: String,
+    #[zeroize(skip)]
     pub header: RecoveryQrHeader,
+    #[zeroize(skip)]
     pub qr_size: usize,
     pub qr_modules: Vec<bool>,
 }
@@ -121,19 +126,24 @@ fn base32_encode(bytes: &[u8]) -> Result<String, VaultError> {
     Ok(encoded)
 }
 
-fn normalize_code(raw_code: &str) -> Result<String, VaultError> {
-    let upper = raw_code.trim().to_ascii_uppercase();
+fn normalize_code(raw_code: &str) -> Result<Zeroizing<String>, VaultError> {
+    if raw_code.len() > MAX_RAW_RECOVERY_CODE_BYTES {
+        return Err(invalid_recovery_code(
+            "invalid Recovery QR code length or Base32 characters",
+        ));
+    }
+    let upper = Zeroizing::new(raw_code.trim().to_ascii_uppercase());
     let without_prefix = if upper.len() > RECOVERY_QR_CODE_CHARS && upper.starts_with("CYQ1") {
         upper.get(4..).unwrap_or_default()
     } else {
         upper.as_str()
     };
-    let normalized = without_prefix
-        .chars()
-        .filter(|character| {
-            !character.is_ascii_whitespace() && *character != '-' && *character != ':'
-        })
-        .collect::<String>();
+    let mut normalized = Zeroizing::new(String::with_capacity(RECOVERY_QR_CODE_CHARS));
+    for character in without_prefix.chars() {
+        if !character.is_ascii_whitespace() && character != '-' && character != ':' {
+            normalized.push(character);
+        }
+    }
     if normalized.len() != RECOVERY_QR_CODE_CHARS
         || !normalized
             .bytes()
@@ -258,13 +268,12 @@ fn derive_mask(
             .map_err(|_| VaultError::Crypto("invalid recovery QR Argon2id parameters"))?,
     );
     let mut muk = Zeroizing::new([0u8; 48]);
-    argon
-        .hash_password_into(
-            passphrase.expose_secret().as_bytes(),
-            &params.salt,
-            muk.as_mut_slice(),
-        )
-        .map_err(|_| VaultError::Crypto("recovery QR Argon2id derivation failed"))?;
+    argon2_hash_into_zeroized(
+        &argon,
+        passphrase.expose_secret().as_bytes(),
+        &params.salt,
+        muk.as_mut_slice(),
+    )?;
     let mut info = Zeroizing::new(Vec::with_capacity(MASK_HKDF_PREFIX.len() + header.len()));
     info.extend_from_slice(MASK_HKDF_PREFIX);
     info.extend_from_slice(header);
@@ -282,21 +291,26 @@ fn seal_material(
     mode: RecoveryPassphraseMode,
     kdf_params: &KdfParams,
 ) -> Result<RecoveryQrBundle, VaultError> {
-    if passphrase.expose_secret().is_empty() {
+    let passphrase_bytes = passphrase.expose_secret().as_bytes();
+    if passphrase_bytes.is_empty()
+        || passphrase_bytes.len() > crate::crypto::MAX_MASTER_PASSWORD_BYTES
+    {
         return Err(VaultError::Crypto("recovery QR passphrase cannot be empty"));
     }
     kdf_params.validate()?;
+    let fresh_params =
+        KdfParams::with_costs(kdf_params.m_cost_kib, kdf_params.t_cost, kdf_params.p_cost)?;
     let mut material = Zeroizing::new([0u8; 64]);
     let mut kind = KIND_DERIVED_FACTOR_KEY;
     if let Some(bytes) = candidate
         && let Ok(text) = std::str::from_utf8(bytes)
-        && let Ok(decoded) = crate::pqc::decode_base64_flexible(text.trim())
+        && let Ok(decoded) = crate::pqc::decode_base64_bounded(text.trim(), 64)
         && decoded.len() == 64
     {
         let reconstructed =
             Zeroizing::new(format!("{}\n", STANDARD_NO_PAD.encode(decoded.as_slice())));
         let reconstructed_factor = derive_keyfile_slices_factor(&[reconstructed.as_bytes()])?;
-        if reconstructed.as_bytes() == bytes
+        if bool::from(reconstructed.as_bytes().ct_eq(bytes))
             && bool::from(
                 reconstructed_factor
                     .expose()
@@ -324,17 +338,17 @@ fn seal_material(
     let mut header = Zeroizing::new(Vec::with_capacity(27));
     header.extend_from_slice(&MAGIC);
     header.push(flags);
-    header.extend_from_slice(&kdf_params.m_cost_kib.to_le_bytes());
+    header.extend_from_slice(&fresh_params.m_cost_kib.to_le_bytes());
     header.push(
-        u8::try_from(kdf_params.t_cost)
+        u8::try_from(fresh_params.t_cost)
             .map_err(|_| VaultError::Crypto("invalid recovery QR time cost"))?,
     );
     header.push(
-        u8::try_from(kdf_params.p_cost)
+        u8::try_from(fresh_params.p_cost)
             .map_err(|_| VaultError::Crypto("invalid recovery QR parallelism"))?,
     );
-    header.extend_from_slice(&kdf_params.salt);
-    let mask = derive_mask(passphrase, kdf_params, header.as_slice())?;
+    header.extend_from_slice(&fresh_params.salt);
+    let mask = derive_mask(passphrase, &fresh_params, header.as_slice())?;
     let mut packet = Zeroizing::new([0u8; RECOVERY_QR_PACKET_BYTES]);
     copy_bytes(
         packet.get_mut(..27).ok_or(VaultError::Serialization)?,
@@ -354,13 +368,13 @@ fn seal_material(
         &checksum.to_le_bytes(),
     )?;
     let compact_code = base32_encode(packet.as_slice())?;
-    let grouped_code = compact_code
-        .chars()
-        .collect::<Vec<_>>()
-        .chunks(4)
-        .map(|chunk| chunk.iter().collect::<String>())
-        .collect::<Vec<_>>()
-        .join("-");
+    let mut grouped_code = String::with_capacity(RECOVERY_QR_CODE_CHARS + 38);
+    for (index, character) in compact_code.chars().enumerate() {
+        if index > 0 && index.is_multiple_of(4) {
+            grouped_code.push('-');
+        }
+        grouped_code.push(character);
+    }
     let qr_modules = encode_qr_v6_m(&compact_code)?;
     Ok(RecoveryQrBundle {
         compact_code,
@@ -368,9 +382,9 @@ fn seal_material(
         header: RecoveryQrHeader {
             passphrase_mode: mode,
             can_restore_keyfile: kind == KIND_GENERATED_KEYFILE_SEED,
-            m_cost_kib: kdf_params.m_cost_kib,
-            t_cost: kdf_params.t_cost,
-            p_cost: kdf_params.p_cost,
+            m_cost_kib: fresh_params.m_cost_kib,
+            t_cost: fresh_params.t_cost,
+            p_cost: fresh_params.p_cost,
         },
         qr_size: QR_V6_MODULES,
         qr_modules,
@@ -387,15 +401,7 @@ pub fn seal_keyfiles_to_recovery_qr(
         return Err(VaultError::Crypto("recovery QR passphrase cannot be empty"));
     }
     kdf_params.validate()?;
-    let expected_factor = derive_keyfiles_factor(paths)?;
-    let candidate = if paths.len() == 1
-        && let Some(path) = paths.first()
-        && fs::metadata(path).is_ok_and(|metadata| metadata.len() <= 128)
-    {
-        Some(Zeroizing::new(fs::read(path)?))
-    } else {
-        None
-    };
+    let (expected_factor, candidate) = derive_keyfiles_factor_with_candidate(paths, true)?;
     seal_material(
         &expected_factor,
         candidate.as_ref().map(|bytes| bytes.as_slice()),
@@ -496,11 +502,11 @@ fn alphanumeric_value(character: u8) -> Option<u32> {
         .and_then(|value| u32::try_from(value).ok())
 }
 
-fn alphanumeric_data(code: &str) -> Result<Vec<u8>, VaultError> {
-    if code.len() > u16::MAX as usize {
+fn alphanumeric_data(code: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    if code.is_empty() || code.len() > QR_V6_M_MAX_ALPHANUMERIC_CHARS {
         return Err(invalid_recovery_code("QR alphanumeric payload is too long"));
     }
-    let mut bits = Vec::new();
+    let mut bits = Zeroizing::new(Vec::with_capacity(QR_DATA_CODEWORDS * 8));
     append_bits(&mut bits, 0b0010, 4);
     append_bits(
         &mut bits,
@@ -520,12 +526,15 @@ fn alphanumeric_data(code: &str) -> Result<Vec<u8>, VaultError> {
             append_bits(&mut bits, first, 6);
         }
     }
-    let terminator = 4.min(QR_DATA_CODEWORDS * 8 - bits.len());
+    let remaining_bits = (QR_DATA_CODEWORDS * 8)
+        .checked_sub(bits.len())
+        .ok_or_else(|| invalid_recovery_code("QR alphanumeric payload exceeds capacity"))?;
+    let terminator = 4.min(remaining_bits);
     append_bits(&mut bits, 0, terminator);
     while !bits.len().is_multiple_of(8) {
         bits.push(false);
     }
-    let mut data = Vec::with_capacity(QR_DATA_CODEWORDS);
+    let mut data = Zeroizing::new(Vec::with_capacity(QR_DATA_CODEWORDS));
     for chunk in bits.chunks(8) {
         let mut byte = 0u8;
         for bit in chunk {

@@ -92,16 +92,55 @@ pub struct SharedFolderSyncBundle {
     pub version: u32,
     pub folder_id: Uuid,
     pub key_epoch: u64,
+    #[serde(deserialize_with = "deserialize_bounded_grants")]
     pub recipient_grants: Vec<SealedShareEnvelope>,
     pub encrypted_items: DerivedAeadEnvelope,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn deserialize_bounded_grants<'de, D>(deserializer: D) -> Result<Vec<SealedShareEnvelope>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedGrantsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoundedGrantsVisitor {
+        type Value = Vec<SealedShareEnvelope>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a bounded array of sealed folder grants")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let max_grants = MAX_FOLDER_MEMBERS + 1;
+            let mut grants = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(max_grants));
+            while let Some(grant) = seq.next_element()? {
+                if grants.len() >= max_grants {
+                    return Err(serde::de::Error::custom(
+                        "shared folder recipient grants exceed maximum",
+                    ));
+                }
+                grants.push(grant);
+            }
+            Ok(grants)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedGrantsVisitor)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct SharedFolderSummary {
+    #[zeroize(skip)]
     pub folder_id: Uuid,
     pub name: String,
+    #[zeroize(skip)]
     pub key_epoch: u64,
+    #[zeroize(skip)]
     pub member_count: usize,
+    #[zeroize(skip)]
     pub is_owner: bool,
 }
 
@@ -138,10 +177,30 @@ pub fn locked_fek(meta: &SharedFolderMeta) -> Result<LockedKey, VaultError> {
 }
 
 pub fn locked_fek_base64(encoded: &str) -> Result<LockedKey, VaultError> {
-    let decoded = crate::pqc::decode_base64_flexible(encoded)
+    let decoded = crate::pqc::decode_base64_bounded(encoded, 32)
         .map_err(|_| VaultError::AuthenticationFailed)?;
     let mut bytes = Zeroizing::new(bytes_to_array::<32>(&decoded)?);
     LockedKey::from_mut_array(&mut bytes)
+}
+
+pub fn merge_same_epoch_members(
+    owner_fingerprint: &str,
+    primary_members: &[FolderMember],
+    secondary_members: &[FolderMember],
+) -> Result<Vec<FolderMember>, VaultError> {
+    let mut by_fingerprint = std::collections::BTreeMap::<String, FolderMember>::new();
+    for member in secondary_members.iter().chain(primary_members) {
+        by_fingerprint.insert(member.fingerprint.clone(), member.clone());
+    }
+    if by_fingerprint.len() > MAX_FOLDER_MEMBERS {
+        return Err(VaultError::Crypto("folder member limit reached"));
+    }
+    let mut combined = Vec::with_capacity(by_fingerprint.len());
+    if let Some(owner) = by_fingerprint.remove(owner_fingerprint) {
+        combined.push(owner);
+    }
+    combined.extend(by_fingerprint.into_values());
+    Ok(combined)
 }
 
 pub fn grants_sha384(grants: &[SealedShareEnvelope]) -> Result<[u8; 48], VaultError> {
@@ -226,7 +285,10 @@ pub fn validate_folder_grant(
         || !(1..=MAX_FOLDER_EPOCHS).contains(&grant.key_epoch)
         || grant.name.is_empty()
         || grant.name.chars().count() > 256
-        || grant.name.chars().any(char::is_control)
+        || grant
+            .name
+            .chars()
+            .any(|character| character.is_control() || crate::envelope::is_bidi_control(character))
         || grant.members.is_empty()
         || grant.members.len() > MAX_FOLDER_MEMBERS
     {

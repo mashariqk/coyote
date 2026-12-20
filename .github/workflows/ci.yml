@@ -44,13 +44,16 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_PATH: ${{ github.event_path }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           commits="$RUNNER_TEMP/commits-to-verify"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '.[].sha' > "$commits"
+            {
+              git rev-list "$BASE_SHA..$HEAD_SHA"
+              printf '%s\n' "$HEAD_SHA"
+            } | awk 'NF' | sort -u > "$commits"
           else
             before="$(jq -r '.before // empty' "$EVENT_PATH")"
             default_branch="$(jq -r '.repository.default_branch // "main"' "$EVENT_PATH")"
@@ -123,6 +126,8 @@ jobs:
           tool: cargo-deny
       - name: cargo-deny
         run: cargo deny check
+      - name: cargo-deny (desktop sub-workspace)
+        run: cargo deny --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml check
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # taiki-e/install-action@v2
         with:
           tool: cargo-audit
@@ -130,7 +135,7 @@ jobs:
         run: cargo audit
       - name: cargo-audit (desktop sub-workspace)
         working-directory: apps/coyote-desktop/src-tauri
-        run: cargo audit --no-yanked --deny unsound
+        run: cargo audit
 
   test-matrix:
     strategy:

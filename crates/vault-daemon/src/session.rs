@@ -4,7 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use coyote_vault_core::{
@@ -53,6 +53,23 @@ struct SoftCapsule {
     active_keyfile_paths: Vec<PathBuf>,
 }
 
+const MAX_CLOCK_BACKWARD_SKEW: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct SessionStamp {
+    mono: Instant,
+    wall: SystemTime,
+}
+
+impl SessionStamp {
+    fn capture(mono: Instant) -> Self {
+        Self {
+            mono,
+            wall: SystemTime::now(),
+        }
+    }
+}
+
 enum State {
     ColdLocked,
     SoftLocked {
@@ -63,7 +80,7 @@ enum State {
         seal_key: LockedKey,
         sealed_material: DerivedAeadEnvelope,
         active_keyfile_paths: Vec<PathBuf>,
-        unlocked_at: Instant,
+        unlocked_at: SessionStamp,
         hard_max_lifetime: Duration,
         failed_biometric_attempts: u8,
     },
@@ -71,8 +88,8 @@ enum State {
         vault: Box<Vault>,
         vault_path: PathBuf,
         active_keyfile_paths: Vec<PathBuf>,
-        unlocked_at: Instant,
-        last_activity: Instant,
+        unlocked_at: SessionStamp,
+        last_activity: SessionStamp,
         idle_timeout: Duration,
         hard_max_lifetime: Duration,
         soft_capsule: Option<SoftCapsule>,
@@ -150,6 +167,10 @@ impl Session {
     }
 
     pub fn enforce_timeouts(&mut self, now: Instant) {
+        self.enforce_timeouts_with_wall(now, SystemTime::now());
+    }
+
+    pub fn enforce_timeouts_with_wall(&mut self, now: Instant, now_wall: SystemTime) {
         let expired = match &self.state {
             State::ColdLocked => false,
             State::SoftLocked {
@@ -161,7 +182,7 @@ impl Session {
                 unlocked_at,
                 hard_max_lifetime,
                 ..
-            } => elapsed(now, *unlocked_at) >= *hard_max_lifetime,
+            } => stamp_expired(now, now_wall, *unlocked_at, *hard_max_lifetime),
         };
         if expired {
             self.state = State::ColdLocked;
@@ -174,7 +195,8 @@ impl Session {
                 idle_timeout,
                 soft_capsule: Some(_),
                 ..
-            } if elapsed(now, *last_activity) >= *idle_timeout && self.biometric.is_available()
+            } if stamp_expired(now, now_wall, *last_activity, *idle_timeout)
+                && self.biometric.is_available()
         );
         let should_cold_lock = matches!(
             &self.state,
@@ -183,14 +205,15 @@ impl Session {
                 idle_timeout,
                 soft_capsule: None,
                 ..
-            } if elapsed(now, *last_activity) >= *idle_timeout
+            } if stamp_expired(now, now_wall, *last_activity, *idle_timeout)
         ) || matches!(
             &self.state,
             State::Unlocked {
                 last_activity,
                 idle_timeout,
                 ..
-            } if elapsed(now, *last_activity) >= *idle_timeout && !self.biometric.is_available()
+            } if stamp_expired(now, now_wall, *last_activity, *idle_timeout)
+                && !self.biometric.is_available()
         );
         if should_soft_lock {
             self.transition_to_soft_lock();
@@ -237,7 +260,7 @@ impl Session {
         Ok(status)
     }
 
-    fn state(&self) -> SessionState {
+    pub fn state(&self) -> SessionState {
         match self.state {
             State::ColdLocked => SessionState::ColdLocked,
             State::SoftLocked { .. } => SessionState::SoftLocked,
@@ -577,12 +600,13 @@ impl Session {
         } else {
             None
         };
+        let stamp = SessionStamp::capture(now);
         self.state = State::Unlocked {
             vault: Box::new(vault),
             vault_path,
             active_keyfile_paths,
-            unlocked_at: now,
-            last_activity: now,
+            unlocked_at: stamp,
+            last_activity: stamp,
             idle_timeout: self.idle_timeout,
             hard_max_lifetime: self.hard_max_lifetime,
             soft_capsule,
@@ -694,7 +718,7 @@ impl Session {
                 vault_path,
                 active_keyfile_paths,
                 unlocked_at,
-                last_activity: now,
+                last_activity: SessionStamp::capture(now),
                 idle_timeout: self.idle_timeout,
                 hard_max_lifetime,
                 soft_capsule: Some(new_capsule),
@@ -716,26 +740,31 @@ impl Session {
     pub fn clear_active_keyfile_paths(&mut self) {
         if let State::Unlocked {
             active_keyfile_paths,
+            soft_capsule,
             ..
         } = &mut self.state
         {
             active_keyfile_paths.clear();
+            if let Some(capsule) = soft_capsule {
+                capsule.active_keyfile_paths.clear();
+            }
         }
     }
 
     pub fn lock(&mut self, hard: bool, now: Instant) -> SessionState {
         self.enforce_timeouts(now);
-        if !hard
-            && matches!(
+        if !hard && self.biometric.is_available() {
+            if matches!(
                 &self.state,
                 State::Unlocked {
                     soft_capsule: Some(_),
                     ..
                 }
-            )
-            && self.biometric.is_available()
-        {
-            self.transition_to_soft_lock();
+            ) {
+                self.transition_to_soft_lock();
+            } else if !matches!(&self.state, State::SoftLocked { .. }) {
+                self.state = State::ColdLocked;
+            }
         } else {
             self.state = State::ColdLocked;
         }
@@ -793,7 +822,7 @@ impl Session {
 
     fn touch(&mut self, now: Instant) {
         if let State::Unlocked { last_activity, .. } = &mut self.state {
-            *last_activity = now;
+            *last_activity = SessionStamp::capture(now);
         }
     }
 
@@ -821,7 +850,7 @@ impl SoftCapsule {
     fn into_soft_locked(
         self,
         vault_path: PathBuf,
-        unlocked_at: Instant,
+        unlocked_at: SessionStamp,
         hard_max_lifetime: Duration,
     ) -> State {
         State::SoftLocked {
@@ -881,8 +910,23 @@ fn softlock_aad(slot_id: Uuid) -> Vec<u8> {
     aad
 }
 
-fn elapsed(now: Instant, earlier: Instant) -> Duration {
-    now.checked_duration_since(earlier).unwrap_or_default()
+fn stamp_expired(
+    now_mono: Instant,
+    now_wall: SystemTime,
+    earlier: SessionStamp,
+    limit: Duration,
+) -> bool {
+    if now_mono
+        .checked_duration_since(earlier.mono)
+        .unwrap_or_default()
+        >= limit
+    {
+        return true;
+    }
+    match now_wall.duration_since(earlier.wall) {
+        Ok(wall_elapsed) => wall_elapsed >= limit,
+        Err(skew) => skew.duration() > MAX_CLOCK_BACKWARD_SKEW,
+    }
 }
 
 #[cfg(test)]

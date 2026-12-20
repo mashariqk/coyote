@@ -11,11 +11,11 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
-    envelope::{pad_payload, unpad_payload},
+    envelope::{MAX_RECORD_CIPHERTEXT_BYTES, PAD_BLOCK_SIZE, pad_payload, unpad_payload},
     hardware::YubiKeyConfig,
     memory::{LockedHybridSeed, LockedKey},
 };
@@ -27,19 +27,33 @@ pub const MIN_TEST_M_COST_KIB: u32 = 19_456;
 pub const MAX_M_COST_KIB: u32 = 1_048_576;
 pub const MAX_T_COST: u32 = 16;
 pub const MAX_P_COST: u32 = 16;
+pub const MAX_KDF_WORK_FACTOR_KIB: u64 = 8 * 1_048_576;
+pub const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
 pub const FACTOR_KEYFILE: u8 = 0b0000_0001;
 pub const FACTOR_YUBIKEY: u8 = 0b0000_0010;
 
 const IDENTITY_WRAP_INFO: &[u8] = b"coyote:v1:cnsa2:identity-wrap-subkey";
 const IDENTITY_SEED_AAD_PREFIX: &[u8] = b"coyote:v1:cnsa2:identity-seed-aad:";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KdfParams {
     pub m_cost_kib: u32,
     pub t_cost: u32,
     pub p_cost: u32,
     pub salt: [u8; 16],
+}
+
+impl std::fmt::Debug for KdfParams {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KdfParams")
+            .field("m_cost_kib", &self.m_cost_kib)
+            .field("t_cost", &self.t_cost)
+            .field("p_cost", &self.p_cost)
+            .field("salt", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl KdfParams {
@@ -65,9 +79,11 @@ impl KdfParams {
     }
 
     pub fn validate(&self) -> Result<(), VaultError> {
+        let work_factor = u64::from(self.m_cost_kib).saturating_mul(u64::from(self.t_cost));
         if !(MIN_TEST_M_COST_KIB..=MAX_M_COST_KIB).contains(&self.m_cost_kib)
             || !(1..=MAX_T_COST).contains(&self.t_cost)
             || !(1..=MAX_P_COST).contains(&self.p_cost)
+            || work_factor > MAX_KDF_WORK_FACTOR_KIB
             || Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(48)).is_err()
         {
             return Err(VaultError::Crypto("invalid Argon2id cost parameters"));
@@ -107,7 +123,7 @@ impl KdfParams {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DerivedAeadEnvelope {
     #[serde(with = "array_base64")]
@@ -118,9 +134,76 @@ pub struct DerivedAeadEnvelope {
     pub ciphertext: Vec<u8>,
 }
 
+impl std::fmt::Debug for DerivedAeadEnvelope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DerivedAeadEnvelope")
+            .field("salt", &"[REDACTED]")
+            .field("nonce", &"[REDACTED]")
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish()
+    }
+}
+
+pub(crate) mod record_envelope_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{DerivedAeadEnvelope, array_base64};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawRecordEnvelope {
+        #[serde(with = "array_base64")]
+        salt: [u8; 32],
+        #[serde(with = "array_base64")]
+        nonce: [u8; 12],
+        #[serde(with = "record_vec_base64")]
+        ciphertext: Vec<u8>,
+    }
+
+    mod record_vec_base64 {
+        use serde::Deserializer;
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let encoded = crate::pqc::deserialize_bounded_base64_str(
+                deserializer,
+                crate::envelope::MAX_RECORD_CIPHERTEXT_BYTES,
+            )?;
+            let mut decoded = crate::pqc::decode_base64_bounded(
+                &encoded,
+                crate::envelope::MAX_RECORD_CIPHERTEXT_BYTES,
+            )
+            .map_err(|_| serde::de::Error::custom("invalid or oversized Base64 ciphertext"))?;
+            Ok(std::mem::take(&mut *decoded))
+        }
+    }
+
+    pub fn serialize<S>(envelope: &DerivedAeadEnvelope, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        envelope.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<DerivedAeadEnvelope, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawRecordEnvelope::deserialize(deserializer)?;
+        Ok(DerivedAeadEnvelope {
+            salt: raw.salt,
+            nonce: raw.nonce,
+            ciphertext: raw.ciphertext,
+        })
+    }
+}
+
 mod array_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
 
     pub fn serialize<S, const N: usize>(bytes: &[u8; N], serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -133,8 +216,8 @@ mod array_base64 {
     where
         D: Deserializer<'de>,
     {
-        let encoded = String::deserialize(deserializer)?;
-        let decoded = crate::pqc::decode_base64_flexible(&encoded)
+        let encoded = crate::pqc::deserialize_bounded_base64_str(deserializer, N)?;
+        let decoded = crate::pqc::decode_base64_bounded(&encoded, N)
             .map_err(|_| serde::de::Error::custom("invalid Base64 value"))?;
         <[u8; N]>::try_from(decoded.as_slice()).map_err(serde::de::Error::custom)
     }
@@ -142,7 +225,7 @@ mod array_base64 {
 
 mod bounded_vec_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
 
     pub fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -155,13 +238,16 @@ mod bounded_vec_base64 {
     where
         D: Deserializer<'de>,
     {
-        let encoded = String::deserialize(deserializer)?;
-        let decoded = crate::pqc::decode_base64_flexible(&encoded)
-            .map_err(|_| serde::de::Error::custom("invalid Base64 value"))?;
-        if decoded.len() > crate::sync::MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES {
-            return Err(serde::de::Error::custom("ciphertext exceeds size bound"));
-        }
-        Ok(decoded.to_vec())
+        let encoded = crate::pqc::deserialize_bounded_base64_str(
+            deserializer,
+            crate::sync::MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES,
+        )?;
+        let mut decoded = crate::pqc::decode_base64_bounded(
+            &encoded,
+            crate::sync::MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES,
+        )
+        .map_err(|_| serde::de::Error::custom("invalid or oversized Base64 value"))?;
+        Ok(std::mem::take(&mut *decoded))
     }
 }
 
@@ -281,6 +367,9 @@ pub fn unwrap_hybrid_seed(
     envelope: &DerivedAeadEnvelope,
     version: u32,
 ) -> Result<LockedHybridSeed, VaultError> {
+    if envelope.ciphertext.len() != 96 + 16 {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let plaintext = aead_open_with_subkey(
         dek.expose(),
         IDENTITY_WRAP_INFO,
@@ -332,11 +421,28 @@ pub fn derive_composite_pepper(
     Ok((factor_mask, LockedKey::from_mut_array(&mut pepper)?))
 }
 
+pub(crate) fn argon2_hash_into_zeroized(
+    argon2: &Argon2<'_>,
+    password: &[u8],
+    salt: &[u8; 16],
+    out: &mut [u8],
+) -> Result<(), VaultError> {
+    let block_count = argon2.params().block_count();
+    let mut blocks = Zeroizing::new(vec![argon2::Block::default(); block_count]);
+    argon2
+        .hash_password_into_with_memory(password, salt, out, blocks.as_mut_slice())
+        .map_err(|_| VaultError::Crypto("Argon2id derivation failed"))
+}
+
 pub fn derive_slot_kek(
     master_password: &SecretString,
     composite_pepper: &LockedKey,
     params: &KdfParams,
 ) -> Result<LockedKey, VaultError> {
+    let password_bytes = master_password.expose_secret().as_bytes();
+    if password_bytes.is_empty() || password_bytes.len() > MAX_MASTER_PASSWORD_BYTES {
+        return Err(VaultError::Crypto("invalid master password length"));
+    }
     params.validate()?;
     let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(48))
         .map_err(|_| VaultError::Crypto("invalid Argon2id parameters"))?;
@@ -348,13 +454,7 @@ pub fn derive_slot_kek(
     )
     .map_err(|_| VaultError::Crypto("invalid Argon2id secret configuration"))?;
     let mut muk = Zeroizing::new([0u8; 48]);
-    argon2
-        .hash_password_into(
-            master_password.expose_secret().as_bytes(),
-            &params.salt,
-            muk.as_mut_slice(),
-        )
-        .map_err(|_| VaultError::Crypto("Argon2id derivation failed"))?;
+    argon2_hash_into_zeroized(&argon2, password_bytes, &params.salt, muk.as_mut_slice())?;
     let hkdf = Hkdf::<Sha384>::new(Some(&params.salt), muk.as_slice());
     let mut kek = Zeroizing::new([0u8; 32]);
     hkdf.expand(b"coyote:v1:cnsa2:slot-kek", kek.as_mut_slice())
@@ -419,6 +519,9 @@ pub fn unwrap_slot_dek(
     envelope: &DerivedAeadEnvelope,
     binding: &SlotBinding<'_>,
 ) -> Result<LockedKey, VaultError> {
+    if envelope.ciphertext.len() != 32 + 16 {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let aad = slot_dek_aad(binding).map_err(|_| VaultError::AuthenticationFailed)?;
     let plaintext = aead_open_with_subkey(
         kek.expose(),
@@ -434,7 +537,7 @@ pub fn unwrap_slot_dek(
     LockedKey::from_mut_array(&mut dek)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SlotMetadata {
     #[zeroize(skip)]
@@ -443,11 +546,32 @@ pub struct SlotMetadata {
     pub created_at_unix: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+impl std::fmt::Debug for SlotMetadata {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SlotMetadata")
+            .field("slot_id", &self.slot_id)
+            .field("label", &"[REDACTED]")
+            .field("created_at_unix", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SlotsManifest {
     pub version: u32,
     pub slots: Vec<SlotMetadata>,
+}
+
+impl std::fmt::Debug for SlotsManifest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SlotsManifest")
+            .field("version", &self.version)
+            .field("slot_count", &self.slots.len())
+            .finish()
+    }
 }
 
 pub fn slots_manifest_aad(
@@ -488,6 +612,15 @@ pub fn unwrap_slots_manifest(
     identity_commitment: &[u8; 48],
     all_slots_sha384: &[u8; 48],
 ) -> Result<SlotsManifest, VaultError> {
+    let valid_len = envelope.ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES
+        && envelope
+            .ciphertext
+            .len()
+            .checked_sub(16)
+            .is_some_and(|len| len >= PAD_BLOCK_SIZE && len.is_multiple_of(PAD_BLOCK_SIZE));
+    if !valid_len {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let plaintext = aead_open_with_subkey(
         dek.expose(),
         b"coyote:v1:cnsa2:slots-manifest-subkey",

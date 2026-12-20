@@ -117,7 +117,9 @@ pub struct SealedFileChunks {
 
 pub fn validate_filename(name: &str) -> Result<(), VaultError> {
     if !(1..=MAX_FILENAME_CHARS).contains(&name.chars().count())
-        || name.chars().any(char::is_control)
+        || name
+            .chars()
+            .any(|character| character.is_control() || crate::envelope::is_bidi_control(character))
         || name.contains('/')
         || name.contains('\\')
         || name == "."
@@ -133,7 +135,11 @@ pub fn sanitize_imported_filename(raw: &str) -> String {
         .trim()
         .chars()
         .map(|character| {
-            if char::is_control(character) || character == '/' || character == '\\' {
+            if char::is_control(character)
+                || crate::envelope::is_bidi_control(character)
+                || character == '/'
+                || character == '\\'
+            {
                 '_'
             } else {
                 character
@@ -167,9 +173,7 @@ pub fn encode_block_ids(ids: &[Uuid]) -> String {
     STANDARD_NO_PAD.encode(bytes)
 }
 
-fn decode_packed_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
-    let decoded = crate::pqc::decode_base64_flexible(encoded)
-        .map_err(|_| VaultError::AuthenticationFailed)?;
+fn decode_packed_ids_slice(decoded: &[u8]) -> Result<Vec<Uuid>, VaultError> {
     decoded
         .chunks(16)
         .map(|chunk| {
@@ -180,7 +184,7 @@ fn decode_packed_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
 }
 
 pub fn decode_file_block_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
-    let decoded = crate::pqc::decode_base64_flexible(encoded)
+    let decoded = crate::pqc::decode_base64_bounded(encoded, MAX_BLOCKS_PER_FILE * 16)
         .map_err(|_| VaultError::AuthenticationFailed)?;
     if decoded.is_empty()
         || !decoded.len().is_multiple_of(16)
@@ -188,11 +192,11 @@ pub fn decode_file_block_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
     {
         return Err(VaultError::AuthenticationFailed);
     }
-    decode_packed_ids(encoded)
+    decode_packed_ids_slice(&decoded)
 }
 
 pub fn decode_manifest_block_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError> {
-    let decoded = crate::pqc::decode_base64_flexible(encoded)
+    let decoded = crate::pqc::decode_base64_bounded(encoded, MAX_VAULT_BLOCKS * 16)
         .map_err(|_| VaultError::AuthenticationFailed)?;
     if decoded.len() < MIN_BLOCK_CHAFF_RESERVE * 16
         || !decoded.len().is_multiple_of(16)
@@ -200,11 +204,11 @@ pub fn decode_manifest_block_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError>
     {
         return Err(VaultError::AuthenticationFailed);
     }
-    decode_packed_ids(encoded)
+    decode_packed_ids_slice(&decoded)
 }
 
 pub fn locked_file_key(encoded: &str) -> Result<LockedKey, VaultError> {
-    let decoded = crate::pqc::decode_base64_flexible(encoded)
+    let decoded = crate::pqc::decode_base64_bounded(encoded, 32)
         .map_err(|_| VaultError::AuthenticationFailed)?;
     let mut key = Zeroizing::new(bytes_to_array::<32>(&decoded)?);
     LockedKey::from_mut_array(&mut key)
@@ -370,6 +374,18 @@ pub fn unwrap_blocks_manifest(
     identity_commitment: &[u8; 48],
     all_blocks_sha384: &[u8; 48],
 ) -> Result<BlocksManifest, VaultError> {
+    if !envelope
+        .ciphertext
+        .len()
+        .checked_sub(16)
+        .is_some_and(|len| {
+            len >= crate::envelope::PAD_BLOCK_SIZE
+                && len.is_multiple_of(crate::envelope::PAD_BLOCK_SIZE)
+                && envelope.ciphertext.len() <= crate::envelope::MAX_RECORD_CIPHERTEXT_BYTES
+        })
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let mut aad = Vec::new();
     aad.extend_from_slice(b"coyote:v1:cnsa2:blocks-manifest-aad:");
     aad.extend_from_slice(&crate::storage::FORMAT_VERSION.to_le_bytes());
@@ -415,7 +431,7 @@ fn new_uuid() -> Result<Uuid, VaultError> {
 
 pub mod sha384_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
 
     pub fn serialize<S>(bytes: &[u8; 48], serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -428,8 +444,8 @@ pub mod sha384_base64 {
     where
         D: Deserializer<'de>,
     {
-        let encoded = String::deserialize(deserializer)?;
-        let decoded = crate::pqc::decode_base64_flexible(&encoded)
+        let encoded = crate::pqc::deserialize_bounded_base64_str(deserializer, 48)?;
+        let decoded = crate::pqc::decode_base64_bounded(&encoded, 48)
             .map_err(|_| serde::de::Error::custom("invalid SHA-384 Base64"))?;
         <[u8; 48]>::try_from(decoded.as_slice()).map_err(serde::de::Error::custom)
     }

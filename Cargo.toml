@@ -11,10 +11,10 @@ repository = "https://github.com/mashariqk/coyote"
 rust-version = "1.89"
 
 [workspace.dependencies]
-argon2 = "0.6"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 hkdf = "0.13"
-sha2 = "0.11"
+sha2 = { version = "0.11", features = ["zeroize"] }
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem1024"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets", "zeroize"] }
 subtle = "2.6"
@@ -31,8 +31,8 @@ thiserror = "2.0"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 rpassword = "7.5"
-hmac = "0.13"
-sha1 = "0.11"
+hmac = { version = "0.13", features = ["zeroize"] }
+sha1 = { version = "0.11", features = ["zeroize"] }
 hex = "0.4"
 
 [profile.release]

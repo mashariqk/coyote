@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 
 const BIOMETRIC_DIRECTORY: &str = "biometrics";
 const BIOMETRIC_SUFFIX: &str = "bio";
+const MAX_BIOMETRIC_DEVICE_LABEL_CHARS: usize = 54;
 
 pub trait BiometricProvider: Send + Sync {
     fn backend_name(&self) -> &'static str;
@@ -248,8 +249,10 @@ pub fn enroll_biometric_slot(
     kdf_params: KdfParams,
 ) -> Result<Uuid, VaultError> {
     if device_label.is_empty()
-        || device_label.chars().count() > 64
-        || device_label.chars().any(char::is_control)
+        || device_label.chars().count() > MAX_BIOMETRIC_DEVICE_LABEL_CHARS
+        || device_label
+            .chars()
+            .any(|ch| ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch))
     {
         return Err(VaultError::Crypto("invalid biometric device label"));
     }
@@ -350,6 +353,7 @@ pub(crate) fn unlock_with_biometric_slot_for_session(
     }
     candidates.sort_by_key(|(slot_id, _)| *slot_id);
     let mut saw_missing_hardware = false;
+    let mut last_hardware_error = None;
     for (slot_id, path) in candidates {
         let Some(requires_yubikey) = Vault::slot_requires_yubikey(vault_path, &slot_id)? else {
             continue;
@@ -377,14 +381,25 @@ pub(crate) fn unlock_with_biometric_slot_for_session(
             )
             .map(|vault| (vault, password, keyfile_factor, path.clone()))
         })();
-        if let Ok((vault, password, keyfile_factor, path)) = attempt {
-            return Ok((vault, password, keyfile_factor, path));
+        match attempt {
+            Ok((vault, password, keyfile_factor, path)) => {
+                return Ok((vault, password, keyfile_factor, path));
+            }
+            Err(VaultError::HardwareKey(message)) => {
+                last_hardware_error = Some(message);
+            }
+            Err(VaultError::MemoryLock(message)) => return Err(VaultError::MemoryLock(message)),
+            Err(VaultError::Rng) => return Err(VaultError::Rng),
+            Err(_) => {}
         }
     }
     if saw_missing_hardware {
         return Err(VaultError::HardwareKey(
             "biometric slot requires a YubiKey hardware provider".into(),
         ));
+    }
+    if let Some(message) = last_hardware_error {
+        return Err(VaultError::HardwareKey(message));
     }
     Err(VaultError::AuthenticationFailed)
 }
@@ -396,13 +411,19 @@ pub fn revoke_biometric_slot(
     biometric: &dyn BiometricProvider,
     slot_id: &Uuid,
 ) -> Result<(), VaultError> {
+    let bio_path = biometric_file(state_dir, slot_id);
+    let had_local_file = bio_path.is_file();
     vault.revoke_slot(current_factors, slot_id)?;
-    let file_result = match zero_wipe_and_remove_file(&biometric_file(state_dir, slot_id)) {
+    let file_result = match zero_wipe_and_remove_file(&bio_path) {
         Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result,
     };
     let bio_result = biometric.delete_biometric_secret(slot_id);
-    file_result.and(bio_result)
+    if had_local_file {
+        file_result.and(bio_result)
+    } else {
+        file_result
+    }
 }
 
 pub fn biometric_file(state_dir: &Path, slot_id: &Uuid) -> PathBuf {
@@ -443,6 +464,13 @@ pub(crate) fn create_private_directory(path: &Path) -> Result<(), VaultError> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        let verified = fs::symlink_metadata(path)?;
+        if verified.file_type().is_symlink()
+            || !verified.is_dir()
+            || verified.permissions().mode() & 0o777 != 0o700
+        {
+            return Err(VaultError::Crypto("private directory permissions mismatch"));
+        }
     }
     Ok(())
 }
@@ -697,7 +725,7 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
 function Await-WinRt($WinRtOp, [Type]$ResultType) {
     $asTask = $asTaskGeneric.MakeGenericMethod($ResultType);
     $netTask = $asTask.Invoke($null, @($WinRtOp));
-    $netTask.Wait(-1) | Out-Null;
+    if (-not $netTask.Wait(60000)) { throw 'WinRT operation timed out'; }
     return $netTask.Result;
 }
 "#;
@@ -706,8 +734,25 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
         "windows-hello"
     }
 
+    pub(crate) fn system_powershell_path() -> Result<PathBuf, VaultError> {
+        let root = std::env::var_os("SYSTEMROOT")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let candidate = root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            Ok(candidate)
+        } else {
+            Err(VaultError::AuthenticationFailed)
+        }
+    }
+
     fn powershell(script: &str, input: Option<&[u8]>) -> Result<Vec<u8>, VaultError> {
-        let mut child = Command::new("powershell.exe")
+        let mut child = Command::new(system_powershell_path()?)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -732,7 +777,8 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
         environment_name: &str,
         environment_value: &str,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        let output = Command::new("powershell.exe")
+        use zeroize::Zeroize;
+        let mut output = Command::new(system_powershell_path()?)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env(environment_name, environment_value)
             .stdin(Stdio::piped())
@@ -746,7 +792,9 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
                 child.wait_with_output()
             })
             .map_err(|_| VaultError::AuthenticationFailed)?;
+        output.stderr.zeroize();
         if !output.status.success() {
+            output.stdout.zeroize();
             return Err(VaultError::AuthenticationFailed);
         }
         Ok(Zeroizing::new(output.stdout))
@@ -861,45 +909,74 @@ mod platform {
 
     const SERVICE: &str = "coyote.vault.biometric.v1";
 
+    fn trusted_linux_tool(candidates: &[&str]) -> Option<&'static str> {
+        use std::os::unix::fs::PermissionsExt;
+        candidates.iter().copied().find(|path| {
+            fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && meta.permissions().mode() & 0o022 == 0
+            })
+        })
+    }
+
+    fn secret_tool_bin() -> Result<&'static str, VaultError> {
+        trusted_linux_tool(&["/usr/bin/secret-tool", "/bin/secret-tool"])
+            .ok_or(VaultError::AuthenticationFailed)
+    }
+
     pub fn backend_name() -> &'static str {
         "linux-secret-service"
     }
 
     pub fn is_available() -> bool {
+        let Some(secret_tool) = trusted_linux_tool(&["/usr/bin/secret-tool", "/bin/secret-tool"])
+        else {
+            return false;
+        };
         let secret_service = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
             .is_some_and(|value| !value.is_empty())
-            && Command::new("secret-tool")
+            && Command::new(secret_tool)
                 .arg("--version")
                 .output()
                 .is_ok_and(|output| output.status.success());
         if !secret_service {
             return false;
         }
-        let polkit = Command::new("pkcheck")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success());
-        let fingerprint = match Command::new("fprintd-verify").arg("--help").output() {
-            Ok(_) => true,
-            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-        };
+        let polkit = trusted_linux_tool(&["/usr/bin/pkcheck", "/bin/pkcheck"]).is_some_and(|bin| {
+            Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        });
+        let fingerprint = trusted_linux_tool(&["/usr/bin/fprintd-verify", "/bin/fprintd-verify"])
+            .is_some_and(|bin| match Command::new(bin).arg("--help").output() {
+                Ok(_) => true,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            });
         polkit || fingerprint
     }
 
     pub fn verify_presence(_reason: &str) -> Result<(), VaultError> {
-        match Command::new("fprintd-verify").env("LC_ALL", "C").output() {
-            Ok(output) => {
-                if let Some(result) = super::classify_fprintd_result(
-                    output.status.success(),
-                    &output.stdout,
-                    &output.stderr,
-                ) {
-                    return result;
+        if let Some(fprintd) =
+            trusted_linux_tool(&["/usr/bin/fprintd-verify", "/bin/fprintd-verify"])
+        {
+            match Command::new(fprintd).env("LC_ALL", "C").output() {
+                Ok(output) => {
+                    if let Some(result) = super::classify_fprintd_result(
+                        output.status.success(),
+                        &output.stdout,
+                        &output.stderr,
+                    ) {
+                        return result;
+                    }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(VaultError::AuthenticationFailed),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(VaultError::AuthenticationFailed),
         }
+        let pkcheck = trusted_linux_tool(&["/usr/bin/pkcheck", "/bin/pkcheck"])
+            .ok_or(VaultError::AuthenticationFailed)?;
         let stat = fs::read_to_string("/proc/self/stat")?;
         let closing = stat.rfind(')').ok_or(VaultError::AuthenticationFailed)?;
         let remainder = stat
@@ -912,7 +989,7 @@ mod platform {
         use std::os::unix::fs::MetadataExt;
         let uid = fs::metadata("/proc/self")?.uid();
         let process = format!("{},{},{}", std::process::id(), start_time, uid);
-        match Command::new("pkcheck")
+        match Command::new(pkcheck)
             .args(["--action-id", "org.freedesktop.policykit.exec", "--process"])
             .arg(process)
             .arg("--allow-user-interaction")
@@ -925,7 +1002,7 @@ mod platform {
 
     pub fn store_biometric_secret(slot_id: &Uuid, secret: &[u8; 32]) -> Result<(), VaultError> {
         let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(secret));
-        let mut child = Command::new("secret-tool")
+        let mut child = Command::new(secret_tool_bin()?)
             .args([
                 "store",
                 "--label=Coyote Biometric Slot",
@@ -950,7 +1027,7 @@ mod platform {
     }
 
     pub fn load_biometric_secret(slot_id: &Uuid) -> Result<LockedKey, VaultError> {
-        let output = Command::new("secret-tool")
+        let output = Command::new(secret_tool_bin()?)
             .args(["lookup", "service", SERVICE, "slot_id"])
             .arg(slot_id.to_string())
             .output()
@@ -962,7 +1039,7 @@ mod platform {
     }
 
     pub fn delete_biometric_secret(slot_id: &Uuid) -> Result<(), VaultError> {
-        let status = Command::new("secret-tool")
+        let status = Command::new(secret_tool_bin()?)
             .args(["clear", "service", SERVICE, "slot_id"])
             .arg(slot_id.to_string())
             .status()

@@ -323,7 +323,7 @@ enum KeyfileCommand {
     },
     QrRecover {
         #[arg(long)]
-        code: Option<String>,
+        code_file: Option<PathBuf>,
         #[arg(long, default_value = DEFAULT_KEYFILE, conflicts_with = "keychain")]
         restore_out: Option<PathBuf>,
         #[arg(long)]
@@ -593,11 +593,16 @@ fn main() -> anyhow::Result<()> {
         Command::Keyfile {
             command:
                 KeyfileCommand::QrRecover {
-                    code,
+                    code_file,
                     restore_out,
                     keychain,
                 },
-        } => recover_recovery_qr(&cli, code.as_deref(), restore_out.as_deref(), *keychain),
+        } => recover_recovery_qr(
+            &cli,
+            code_file.as_deref(),
+            restore_out.as_deref(),
+            *keychain,
+        ),
         Command::ImportKdbx {
             kdbx_path,
             kdbx_key_file,
@@ -772,6 +777,15 @@ fn main() -> anyhow::Result<()> {
             let record = session.vault.get_item(id)?;
             if *password_only {
                 let mut stdout = std::io::stdout();
+                if stdout.is_terminal()
+                    && record.password.chars().any(|ch| {
+                        ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch)
+                    })
+                {
+                    bail!(
+                        "refusing to write raw control or bidirectional characters to an interactive terminal with --password-only; pipe stdout or use --reveal"
+                    );
+                }
                 stdout.write_all(record.password.as_bytes())?;
                 stdout.flush()?;
                 return Ok(());
@@ -812,13 +826,7 @@ fn main() -> anyhow::Result<()> {
             let bundle = RecipientKeyBundle::from_public_key(session.vault.public_key());
             let json = serde_json::to_string_pretty(&bundle)?;
             if let Some(path) = out {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                    .with_context(|| format!("failed to create {}", path.display()))?;
-                file.write_all(format!("{json}\n").as_bytes())?;
-                file.sync_all()?;
+                write_json_output(path, &json)?;
                 println!("Exported authenticated public key to {}", path.display());
             } else {
                 println!("{json}");
@@ -951,15 +959,19 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
             yubikey_slot,
             yubikey_fido2,
         } => {
-            if label.is_empty() || label.chars().count() > 64 || label.chars().any(char::is_control)
+            if label.is_empty()
+                || label.chars().count() > 54
+                || label
+                    .chars()
+                    .any(|ch| ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch))
             {
                 bail!("invalid biometric device label");
             }
             let mut session = unlock_session(cli)?;
             let new_pin = if *yubikey_fido2 {
-                Some(Zeroizing::new(rpassword::prompt_password(
+                Some(read_tty_line_hidden(
                     "New YubiKey FIDO2 PIN (leave empty if none): ",
-                )?))
+                )?)
             } else {
                 None
             };
@@ -1115,19 +1127,28 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 client.request_detailed(&DaemonRequest::Status)?
             {
                 println!("State: {:?}", status.state);
-                println!("Biometric backend: {}", status.biometric_backend);
+                println!(
+                    "Biometric backend: {}",
+                    sanitize_terminal_line(&status.biometric_backend)
+                );
                 println!("Biometric available: {}", status.biometric_available);
                 if let Some(slot) = status.unlocked_slot_id {
                     println!("Slot: {slot}");
                 }
                 if let Some(path) = &status.vault_path {
-                    println!("Vault: {}", path.display());
+                    println!(
+                        "Vault: {}",
+                        sanitize_terminal_line(&path.display().to_string())
+                    );
                 }
                 if let Some(count) = status.item_count {
                     println!("Items: {count}");
                 }
                 if let Some(fingerprint) = &status.public_key_fingerprint {
-                    println!("Public key fingerprint: {fingerprint}");
+                    println!(
+                        "Public key fingerprint: {}",
+                        sanitize_terminal_line(fingerprint)
+                    );
                 }
             }
             Ok(())
@@ -1137,8 +1158,9 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             yubikey_fido2,
         } => {
             let pin = if *yubikey_fido2 {
+                let raw_pin = read_tty_line_hidden("YubiKey FIDO2 PIN (leave empty if none): ")?;
                 Some(coyote_vault_daemon::protocol::SensitiveString::new(
-                    rpassword::prompt_password("YubiKey FIDO2 PIN (leave empty if none): ")?,
+                    raw_pin.as_str(),
                 ))
             } else {
                 None
@@ -1230,6 +1252,15 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 if *password_only {
                     let mut stdout = std::io::stdout();
                     if let Some(password) = &item.password {
+                        if stdout.is_terminal()
+                            && password.as_str().chars().any(|ch| {
+                                ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch)
+                            })
+                        {
+                            bail!(
+                                "refusing to write raw control or bidirectional characters to an interactive terminal with --password-only; pipe stdout or use --reveal"
+                            );
+                        }
                         stdout.write_all(password.as_str().as_bytes())?;
                         stdout.flush()?;
                     }
@@ -1363,12 +1394,32 @@ fn resolve_with_existing_parent(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(fs::canonicalize(parent)?.join(leaf))
 }
 
+fn validate_daemon_executable(path: &Path) -> anyhow::Result<()> {
+    let link_meta = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect coyoted binary {}", path.display()))?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        bail!(
+            "coyoted path must be a regular non-symlink file: {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if link_meta.permissions().mode() & 0o022 != 0 {
+            bail!(
+                "refusing to execute group- or world-writable coyoted binary: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn locate_coyoted() -> anyhow::Result<PathBuf> {
     if let Some(path) = std::env::var_os("COYOTED_BIN").map(PathBuf::from) {
-        if path.is_file() {
-            return Ok(path);
-        }
-        bail!("COYOTED_BIN does not identify a regular file");
+        validate_daemon_executable(&path)?;
+        return Ok(path);
     }
     let executable = std::env::current_exe().context("cannot locate current executable")?;
     let name = if cfg!(windows) {
@@ -1380,7 +1431,8 @@ fn locate_coyoted() -> anyhow::Result<PathBuf> {
         .parent()
         .map(|parent| parent.join(name))
         .context("cannot locate executable directory")?;
-    if sibling.is_file() {
+    if sibling.symlink_metadata().is_ok() {
+        validate_daemon_executable(&sibling)?;
         Ok(sibling)
     } else {
         bail!("coyoted binary not found next to coyote; set COYOTED_BIN for development")
@@ -1717,7 +1769,8 @@ fn sync_command(cli: &Cli, command: &SyncCommand) -> anyhow::Result<()> {
             validate_json_output(cli, out)?;
             let session = unlock_session(cli)?;
             let bundle = session.vault.export_sync_bundle()?;
-            write_json_output(out, &serde_json::to_string_pretty(&bundle)?)?;
+            let json = Zeroizing::new(serde_json::to_string_pretty(&bundle)?);
+            write_json_output(out, &json)?;
             println!("Exported encrypted sync bundle: {}", out.display());
             Ok(())
         }
@@ -1782,7 +1835,8 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             let invite = session
                 .vault
                 .invite_folder_member(folder_id, label, &recipient)?;
-            write_json_output(out, &serde_json::to_string_pretty(&invite)?)?;
+            let json = Zeroizing::new(serde_json::to_string_pretty(&invite)?);
+            write_json_output(out, &json)?;
             println!("Wrote encrypted folder invite: {}", out.display());
             Ok(())
         }
@@ -1802,7 +1856,8 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             validate_json_output(cli, out)?;
             let mut session = unlock_session(cli)?;
             let bundle = session.vault.revoke_folder_member(folder_id, fingerprint)?;
-            write_json_output(out, &serde_json::to_string_pretty(&bundle)?)?;
+            let json = Zeroizing::new(serde_json::to_string_pretty(&bundle)?);
+            write_json_output(out, &json)?;
             println!(
                 "Rotated folder key and wrote sync bundle: {}",
                 out.display()
@@ -1813,7 +1868,8 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             validate_json_output(cli, out)?;
             let session = unlock_session(cli)?;
             let bundle = session.vault.export_shared_folder_bundle(folder_id)?;
-            write_json_output(out, &serde_json::to_string_pretty(&bundle)?)?;
+            let json = Zeroizing::new(serde_json::to_string_pretty(&bundle)?);
+            write_json_output(out, &json)?;
             println!("Exported shared folder bundle: {}", out.display());
             Ok(())
         }
@@ -1832,6 +1888,17 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
     }
 }
 
+fn validate_human_slot_label(label: &str) -> anyhow::Result<()> {
+    validate_slot_label(label)?;
+    if label
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("biometric:"))
+    {
+        bail!("human unlock slot labels cannot start with 'biometric:'");
+    }
+    Ok(())
+}
+
 fn init(
     cli: &Cli,
     label: &str,
@@ -1840,7 +1907,7 @@ fn init(
     yubikey_slot: Option<u8>,
     yubikey_fido2: bool,
 ) -> anyhow::Result<()> {
-    validate_slot_label(label)?;
+    validate_human_slot_label(label)?;
     validate_parent_dir(&cli.vault)?;
     if cli.key_file.is_empty() && !cli.no_key_file && !use_keychain {
         validate_parent_dir(Path::new(DEFAULT_KEYFILE))?;
@@ -1983,23 +2050,12 @@ fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
         }
         Some(derive_keyfiles_factor(&path_refs)?)
     };
-    let default_path = Path::new(DEFAULT_KEYFILE);
-    let auto_keyfile = if cli.key_file.is_empty()
-        && !cli.no_key_file
-        && default_path.symlink_metadata().is_ok()
-        && fs::metadata(default_path).is_ok_and(|metadata| {
-            metadata.is_file() && (1..=MAX_KEYFILE_BYTES).contains(&metadata.len())
-        }) {
-        derive_keyfiles_factor(&[default_path]).ok()
-    } else {
-        None
-    };
     let hardware_provider = if cli.yubikey || cli.yubikey_serial.is_some() {
         Some(SystemHardwareProvider::new(cli.yubikey_serial))
     } else {
         None
     };
-    if explicit_keyfile.is_none() && auto_keyfile.is_none() && !cli.no_key_file {
+    if explicit_keyfile.is_none() && !cli.no_key_file {
         let keychain = system_keychain(cli)?;
         if keychain.is_available() {
             for slot in Vault::inspect_preauth_slots(&cli.vault)?
@@ -2038,6 +2094,16 @@ fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
             }
         }
     }
+    let default_path = Path::new(DEFAULT_KEYFILE);
+    let auto_keyfile = if cli.key_file.is_empty()
+        && !cli.no_key_file
+        && default_path.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_file() && (1..=MAX_KEYFILE_BYTES).contains(&metadata.len())
+        }) {
+        derive_keyfiles_factor(&[default_path]).ok()
+    } else {
+        None
+    };
     let used_auto_keyfile = explicit_keyfile.is_none() && auto_keyfile.is_some();
     let vault = Vault::open_with_default_keyfile_fallback(
         &cli.vault,
@@ -2073,7 +2139,7 @@ fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
 }
 
 fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
-    validate_slot_label(options.label)?;
+    validate_human_slot_label(options.label)?;
     let has_explicit_factor = !options.new_key_files.is_empty()
         || options.generate_key_file.is_some()
         || options.reuse_current_keyfiles
@@ -2133,7 +2199,7 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
             if (options.yubikey_slot.is_some() || options.yubikey_fido2)
                 && session.hardware_provider.is_some()
             {
-                let _ = rpassword::prompt_password(format!(
+                let _ = read_tty_line_hidden(&format!(
                     "Current key verified. Insert YubiKey for new slot '{}' and press Enter: ",
                     sanitize_terminal_line(options.label)
                 ))
@@ -2182,7 +2248,7 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
         && created_generated_keyfile
         && let Some(path) = options.generate_key_file
     {
-        let _ = fs::remove_file(path);
+        zero_wipe_and_remove(path);
     }
     let slot_id = result?;
     if options.reuse_current_keyfiles
@@ -2272,7 +2338,13 @@ fn hardware_config(
 fn sanitize_terminal_line(input: &str) -> String {
     input
         .chars()
-        .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
+        .map(|ch| {
+            if ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch) {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
         .collect()
 }
 
@@ -2280,7 +2352,9 @@ fn sanitize_terminal_multiline(input: &str) -> String {
     input
         .chars()
         .map(|ch| {
-            if ch.is_control() && ch != '\n' && ch != '\t' {
+            if (ch.is_control() && ch != '\n' && ch != '\t')
+                || coyote_vault_core::envelope::is_bidi_control(ch)
+            {
                 '\u{FFFD}'
             } else {
                 ch
@@ -2315,6 +2389,15 @@ fn print_slot(slot: &KeySlotSummary, active: Uuid) {
         slot.created_at_unix,
         active_marker
     );
+}
+
+fn read_tty_line_hidden(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
+    if !std::io::stdin().is_terminal() {
+        bail!("failed to read input from TTY: standard input is not a terminal");
+    }
+    rpassword::prompt_password(prompt)
+        .map(Zeroizing::new)
+        .map_err(|error| anyhow!("failed to read input from TTY: {error}"))
 }
 
 fn read_password(prompt: &str) -> anyhow::Result<SecretString> {
@@ -2365,10 +2448,9 @@ fn export_recovery_qr(
     }
     print_recovery_tradeoffs();
     if !acknowledge_tradeoff {
-        let answer = rpassword::prompt_password(
-            "Type YES to confirm separate storage of the Recovery QR: ",
-        )?;
-        if answer != "YES" {
+        let answer =
+            read_tty_line_hidden("Type YES to confirm separate storage of the Recovery QR: ")?;
+        if answer.as_str() != "YES" {
             bail!("Recovery QR export was not acknowledged");
         }
     }
@@ -2422,7 +2504,7 @@ fn export_recovery_qr(
 
 fn recover_recovery_qr(
     cli: &Cli,
-    code: Option<&str>,
+    code_file: Option<&Path>,
     restore_out: Option<&Path>,
     enroll_in_keychain: bool,
 ) -> anyhow::Result<()> {
@@ -2444,9 +2526,16 @@ fn recover_recovery_qr(
             bail!("recovery destination must use the .key extension");
         }
     }
-    let code = match code {
-        Some(code) => Zeroizing::new(code.to_owned()),
-        None => Zeroizing::new(rpassword::prompt_password("Recovery QR code: ")?),
+    let code = match code_file {
+        Some(path) => {
+            let text = read_text_file(cli, path)?;
+            let extracted = coyote_vault_daemon::extract_valid_recovery_qr(text.as_str())
+                .ok_or_else(|| {
+                    anyhow!("no valid CYQ1 recovery code found in {}", path.display())
+                })?;
+            Zeroizing::new(extracted.as_str().to_owned())
+        }
+        None => read_tty_line_hidden("Recovery QR code: ")?,
     };
     let header = inspect_recovery_qr(&code)?;
     let master_password = read_password("Master Password: ")?;
@@ -2559,9 +2648,9 @@ fn reject_protected_extension(path: &Path) -> anyhow::Result<()> {
 }
 
 fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let metadata = fs::metadata(path)
+    let pre_metadata = fs::symlink_metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
+    if !pre_metadata.is_file() || pre_metadata.len() > MAX_FILE_BYTES as u64 {
         bail!("input must be a regular file no larger than 4 MiB");
     }
     reject_protected_extension(path)?;
@@ -2601,9 +2690,20 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
     if overlaps || canonical_overlap {
         bail!("input file overlaps vault or keyfile material");
     }
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
+        bail!("input must be a regular file no larger than 4 MiB");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_metadata.dev() != metadata.dev() || pre_metadata.ino() != metadata.ino() {
+            bail!("input file changed during open");
+        }
+    }
     let mut bytes = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
-    fs::File::open(path)?
-        .take(MAX_FILE_BYTES as u64 + 1)
+    file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_FILE_BYTES {
         bail!("input exceeds 4 MiB after reading");
@@ -2637,16 +2737,28 @@ fn current_unix_seconds() -> anyhow::Result<i64> {
 }
 
 fn read_json_input(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let metadata = fs::metadata(path)
+    let pre_metadata = fs::symlink_metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
+    if !pre_metadata.is_file() || pre_metadata.len() == 0 || pre_metadata.len() > 128 * 1024 * 1024
+    {
+        bail!("input must be a non-empty regular file no larger than 128 MiB");
+    }
+    let file = fs::File::open(path)
+        .with_context(|| format!("cannot access input file {}", path.display()))?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 128 * 1024 * 1024 {
         bail!("input must be a non-empty regular file no larger than 128 MiB");
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_metadata.dev() != metadata.dev() || pre_metadata.ino() != metadata.ino() {
+            bail!("input file changed during open");
+        }
+    }
     let capacity = usize::try_from(metadata.len()).context("input exceeds address space")?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-    fs::File::open(path)?
-        .take(128 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(128 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.len() > 128 * 1024 * 1024 {
         bail!("input is empty or exceeds 128 MiB after reading");
     }
@@ -2705,9 +2817,30 @@ fn warn_if_insecure(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn zero_wipe_and_remove(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.is_file()
+        && let Ok(len) = usize::try_from(meta.len())
+        && len <= 64 * 1024 * 1024
+        && let Ok(mut file) = OpenOptions::new().write(true).open(path)
+    {
+        let zeros = vec![0u8; len.min(65_536)];
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len());
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
+            }
+            remaining -= chunk;
+        }
+        let _ = file.sync_all();
+    }
+    let _ = fs::remove_file(path);
+}
+
 fn cleanup_files(paths: &[PathBuf]) {
     for path in paths {
-        let _ = fs::remove_file(path);
+        zero_wipe_and_remove(path);
     }
 }
 
@@ -2779,12 +2912,12 @@ fn prompted_or_existing(
     prompt: &str,
     existing: Option<&String>,
     preserve_empty: bool,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Zeroizing<String>> {
     let value = read_password(prompt)?;
     if preserve_empty && value.expose_secret().is_empty() {
-        return Ok(existing.cloned().unwrap_or_default());
+        return Ok(Zeroizing::new(existing.cloned().unwrap_or_default()));
     }
-    Ok(value.expose_secret().to_owned())
+    Ok(Zeroizing::new(value.expose_secret().to_owned()))
 }
 
 fn build_details(
@@ -2802,10 +2935,12 @@ fn build_details(
                 Some(ItemDetails::PaymentCard(card)) => Some(card),
                 _ => None,
             });
-            let card_number = if updating && !prompt_rich_secrets {
-                current
-                    .map(|card| card.card_number.clone())
-                    .unwrap_or_default()
+            let mut card_number = if updating && !prompt_rich_secrets {
+                Zeroizing::new(
+                    current
+                        .map(|card| card.card_number.clone())
+                        .unwrap_or_default(),
+                )
             } else {
                 prompted_or_existing(
                     "Card Number: ",
@@ -2813,10 +2948,12 @@ fn build_details(
                     updating,
                 )?
             };
-            let cvv = if updating && !prompt_rich_secrets {
-                current
-                    .and_then(|card| card.cvv.clone())
-                    .unwrap_or_default()
+            let mut cvv = if updating && !prompt_rich_secrets {
+                Zeroizing::new(
+                    current
+                        .and_then(|card| card.cvv.clone())
+                        .unwrap_or_default(),
+                )
             } else {
                 prompted_or_existing(
                     if updating {
@@ -2828,10 +2965,12 @@ fn build_details(
                     true,
                 )?
             };
-            let pin = if updating && !prompt_rich_secrets {
-                current
-                    .and_then(|card| card.pin.clone())
-                    .unwrap_or_default()
+            let mut pin = if updating && !prompt_rich_secrets {
+                Zeroizing::new(
+                    current
+                        .and_then(|card| card.pin.clone())
+                        .unwrap_or_default(),
+                )
             } else {
                 prompted_or_existing(
                     if updating {
@@ -2853,15 +2992,15 @@ fn build_details(
                     .brand
                     .clone()
                     .or_else(|| current.and_then(|card| card.brand.clone())),
-                card_number,
+                card_number: std::mem::take(&mut *card_number),
                 expiry_month: options
                     .exp_month
                     .or_else(|| current.and_then(|card| card.expiry_month)),
                 expiry_year: options
                     .exp_year
                     .or_else(|| current.and_then(|card| card.expiry_year)),
-                cvv: (!cvv.is_empty()).then_some(cvv),
-                pin: (!pin.is_empty()).then_some(pin),
+                cvv: (!cvv.is_empty()).then(|| std::mem::take(&mut *cvv)),
+                pin: (!pin.is_empty()).then(|| std::mem::take(&mut *pin)),
                 billing_zip: options
                     .billing_zip
                     .clone()
@@ -2873,10 +3012,12 @@ fn build_details(
                 Some(ItemDetails::Identity(identity)) => Some(identity),
                 _ => None,
             });
-            let id_number = if updating && !prompt_rich_secrets {
-                current
-                    .and_then(|identity| identity.id_number.clone())
-                    .unwrap_or_default()
+            let mut id_number = if updating && !prompt_rich_secrets {
+                Zeroizing::new(
+                    current
+                        .and_then(|identity| identity.id_number.clone())
+                        .unwrap_or_default(),
+                )
             } else {
                 prompted_or_existing(
                     if updating {
@@ -2927,7 +3068,7 @@ fn build_details(
                     .country
                     .clone()
                     .or_else(|| current.and_then(|identity| identity.country.clone())),
-                id_number: (!id_number.is_empty()).then_some(id_number),
+                id_number: (!id_number.is_empty()).then(|| std::mem::take(&mut *id_number)),
             })))
         }
         ItemType::SshKey => {
@@ -3111,12 +3252,12 @@ fn add_cli_item(
     } else {
         read_password("Entry Password / Secret: ")?
     };
-    let totp = if options.totp {
-        Some(
+    let mut totp = if options.totp {
+        Some(Zeroizing::new(
             read_password("TOTP Secret or otpauth:// URI: ")?
                 .expose_secret()
                 .to_owned(),
-        )
+        ))
     } else {
         None
     };
@@ -3130,7 +3271,7 @@ fn add_cli_item(
         notes.clone(),
     )?;
     record.item_type = item_type;
-    record.totp = totp;
+    record.totp = totp.as_mut().map(|secret| std::mem::take(&mut **secret));
     record.details = details;
     record.custom_fields = custom_fields;
     record.folder_id = folder;
@@ -3187,16 +3328,16 @@ fn update_cli_item(
         existing.details.clone()
     };
     let custom_fields = build_custom_fields(options, &existing.custom_fields)?;
-    let totp = if clear_totp {
+    let mut totp = if clear_totp {
         None
     } else if options.totp {
-        Some(
+        Some(Zeroizing::new(
             read_password("TOTP Secret or otpauth:// URI: ")?
                 .expose_secret()
                 .to_owned(),
-        )
+        ))
     } else {
-        existing.totp.clone()
+        existing.totp.clone().map(Zeroizing::new)
     };
     let mut record = make_record(
         title.unwrap_or(&existing.title).to_owned(),
@@ -3206,7 +3347,7 @@ fn update_cli_item(
         notes.clone().or_else(|| existing.notes.clone()),
     )?;
     record.item_type = item_type;
-    record.totp = totp;
+    record.totp = totp.as_mut().map(|secret| std::mem::take(&mut **secret));
     record.details = details;
     record.custom_fields = custom_fields;
     record.folder_id = if clear_folder {
@@ -3261,13 +3402,17 @@ fn history_cli_item(cli: &Cli, id: &Uuid, reveal: bool, clear: bool) -> anyhow::
 }
 
 fn print_optional(label: &str, value: Option<&str>) {
-    println!("{label}: {}", sanitize_terminal_line(value.unwrap_or("")));
+    println!(
+        "{}: {}",
+        sanitize_terminal_line(label),
+        sanitize_terminal_line(value.unwrap_or(""))
+    );
 }
 
 fn print_optional_secret(label: &str, value: Option<&str>, reveal: bool) {
     match value {
         Some(value) if reveal => print_optional(label, Some(value)),
-        Some(_) => println!("{label}: [REDACTED]"),
+        Some(_) => println!("{}: [REDACTED]", sanitize_terminal_line(label)),
         None => print_optional(label, None),
     }
 }

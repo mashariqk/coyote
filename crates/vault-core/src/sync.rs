@@ -247,8 +247,8 @@ impl<'de> Deserialize<'de> for HlcTimestamp {
     where
         D: Deserializer<'de>,
     {
-        let encoded = String::deserialize(deserializer)?;
-        let decoded = crate::pqc::decode_base64_flexible(&encoded)
+        let encoded = crate::pqc::deserialize_bounded_base64_str(deserializer, 20)?;
+        let decoded = crate::pqc::decode_base64_bounded(&encoded, 20)
             .map_err(|_| serde::de::Error::custom("invalid HLC Base64"))?;
         let bytes = <[u8; 20]>::try_from(decoded.as_slice())
             .map_err(|_| serde::de::Error::custom("invalid HLC length"))?;
@@ -277,17 +277,40 @@ impl HlcClock {
         }
     }
 
+    pub fn fork_with_same_node_id(&self) -> Self {
+        Self {
+            node_id: self.node_id,
+            last: HlcTimestamp::default(),
+        }
+    }
+
+    pub fn last(&self) -> HlcTimestamp {
+        self.last
+    }
+
     pub fn observe_local(&mut self, ts: &HlcTimestamp) {
         self.last = self.last.max(*ts);
     }
 
     pub fn tick(&mut self, now_wall_ms: u64) -> Result<HlcTimestamp, VaultError> {
-        let wall_ms = now_wall_ms.max(self.last.wall_ms);
+        let mut wall_ms = now_wall_ms.max(self.last.wall_ms);
         let logical = if wall_ms == self.last.wall_ms {
-            self.last
-                .logical
-                .checked_add(1)
-                .ok_or(VaultError::Crypto("HLC logical counter overflow"))?
+            if self.last.logical >= MAX_REMOTE_HLC_LOGICAL {
+                wall_ms = self
+                    .last
+                    .wall_ms
+                    .checked_add(1)
+                    .ok_or(VaultError::Crypto("HLC timestamp overflow"))?;
+                if wall_ms > now_wall_ms.saturating_add(MAX_HLC_DRIFT_MS) {
+                    return Err(VaultError::Crypto("HLC clock drift ceiling reached"));
+                }
+                0
+            } else {
+                self.last
+                    .logical
+                    .checked_add(1)
+                    .ok_or(VaultError::Crypto("HLC logical counter overflow"))?
+            }
         } else {
             0
         };
@@ -305,14 +328,48 @@ impl HlcClock {
         remote: &HlcTimestamp,
         now_wall_ms: u64,
     ) -> Result<(), VaultError> {
-        if remote.wall_ms > now_wall_ms.saturating_add(MAX_HLC_DRIFT_MS)
+        let max_wall_ms = now_wall_ms.saturating_add(MAX_HLC_DRIFT_MS);
+        if remote.wall_ms > max_wall_ms
             || remote.logical > MAX_REMOTE_HLC_LOGICAL
+            || (remote.wall_ms == max_wall_ms && remote.logical >= MAX_REMOTE_HLC_LOGICAL)
         {
             return Err(VaultError::AuthenticationFailed);
         }
         self.observe_local(remote);
         Ok(())
     }
+}
+
+pub fn validate_and_observe_record_hlcs(
+    record: &VaultRecord,
+    clock: &mut HlcClock,
+    now_wall_ms: u64,
+) -> Result<(), VaultError> {
+    clock.validate_and_observe_remote(&record.hlc, now_wall_ms)?;
+    if let Some(clocks) = &record.clocks {
+        for ts in [
+            &clocks.title,
+            &clocks.username,
+            &clocks.password,
+            &clocks.url,
+            &clocks.notes,
+            &clocks.folder,
+            &clocks.totp,
+            &clocks.details,
+            &clocks.custom_fields,
+        ] {
+            clock.validate_and_observe_remote(ts, now_wall_ms)?;
+        }
+    }
+    clock.validate_and_observe_remote(&record.history_cleared_hlc, now_wall_ms)?;
+    for entry in &record.password_history {
+        clock.validate_and_observe_remote(&entry.replaced_hlc, now_wall_ms)?;
+    }
+    if let Some(file) = &record.file {
+        clock.validate_and_observe_remote(&file.parent_hlc, now_wall_ms)?;
+        clock.validate_and_observe_remote(&file.content_hlc, now_wall_ms)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -329,7 +386,17 @@ pub struct SyncedFilePayload {
     pub file_id: uuid::Uuid,
     #[serde(with = "crate::files::sha384_base64")]
     pub sha384: [u8; 48],
+    #[serde(deserialize_with = "deserialize_file_data_base64")]
     pub data_base64: String,
+}
+
+fn deserialize_file_data_base64<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut encoded =
+        crate::pqc::deserialize_bounded_base64_str(deserializer, crate::files::MAX_FILE_BYTES)?;
+    Ok(std::mem::take(&mut *encoded))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -421,15 +488,20 @@ fn choose_field<T>(
     remote_clock: HlcTimestamp,
 ) -> Result<(bool, T, HlcTimestamp), VaultError>
 where
-    T: Clone + Serialize,
+    T: Clone + PartialEq + Serialize,
 {
     match local_clock.cmp(&remote_clock) {
         std::cmp::Ordering::Greater => Ok((true, local.clone(), local_clock)),
         std::cmp::Ordering::Less => Ok((false, remote.clone(), remote_clock)),
         std::cmp::Ordering::Equal => {
-            let local_bytes = serde_json::to_vec(local).map_err(|_| VaultError::Serialization)?;
-            let remote_bytes = serde_json::to_vec(remote).map_err(|_| VaultError::Serialization)?;
-            if local_bytes >= remote_bytes {
+            if local == remote {
+                return Ok((true, local.clone(), local_clock));
+            }
+            let local_bytes =
+                Zeroizing::new(serde_json::to_vec(local).map_err(|_| VaultError::Serialization)?);
+            let remote_bytes =
+                Zeroizing::new(serde_json::to_vec(remote).map_err(|_| VaultError::Serialization)?);
+            if local_bytes.as_slice() >= remote_bytes.as_slice() {
                 Ok((true, local.clone(), local_clock))
             } else {
                 Ok((false, remote.clone(), remote_clock))
@@ -733,12 +805,23 @@ fn merge_file_records(
         local_clocks.notes,
         remote_clocks.notes,
     )?;
-    let (_, folder_id, folder_clock) = choose_field(
-        &local.folder_id,
-        &remote.folder_id,
-        local_clocks.folder,
-        remote_clocks.folder,
+    let local_container_clock = local_clocks.folder.max(local_file.parent_hlc);
+    let remote_container_clock = remote_clocks.folder.max(remote_file.parent_hlc);
+    let (_, (folder_id, parent_id), container_clock) = choose_field(
+        &(local.folder_id, local_file.parent_id),
+        &(remote.folder_id, remote_file.parent_id),
+        local_container_clock,
+        remote_container_clock,
     )?;
+    let (folder_clock, parent_hlc) =
+        if local.folder_id == remote.folder_id && local_file.parent_id == remote_file.parent_id {
+            (
+                local_clocks.folder.max(remote_clocks.folder),
+                local_file.parent_hlc.max(remote_file.parent_hlc),
+            )
+        } else {
+            (container_clock, container_clock)
+        };
     let winning_clocks = FieldClocks {
         title: title_clock,
         username: username_clock,
@@ -756,12 +839,6 @@ fn merge_file_records(
         details: local_clocks.details.max(remote_clocks.details),
         custom_fields: local_clocks.custom_fields.max(remote_clocks.custom_fields),
     };
-    let (_, parent_id, parent_hlc) = choose_field(
-        &local_file.parent_id,
-        &remote_file.parent_id,
-        local_file.parent_hlc,
-        remote_file.parent_hlc,
-    )?;
     let (byte_len, sha384, content_hlc) = match local_file.content_hlc.cmp(&remote_file.content_hlc)
     {
         std::cmp::Ordering::Greater => (

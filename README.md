@@ -18,10 +18,10 @@ The desktop app runs in an isolated Cargo workspace (`apps/coyote-desktop/src-ta
 
 ### Prerequisites
 - **Rust `1.92+`** (Edition 2024). SQLite is bundled statically.
-- **Linux only:** install WebKitGTK/Tauri system headers and `zenity` (or `kdialog`) for native file dialogs:
+- **Linux only:** install WebKitGTK/Tauri system headers, `zenity` (or `kdialog`) for native file dialogs, and `wl-clipboard` (Wayland) or `xclip` (X11) for clipboard scrubbing:
   ```bash
   sudo apt-get update && sudo apt-get install -y \
-    libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libudev-dev zenity
+    libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libudev-dev zenity wl-clipboard xclip
   ```
 
 ### Build & Launch
@@ -110,6 +110,7 @@ Pre-built CLI + daemon archives are published on GitHub Releases (`Standard` sta
 ```bash
 cargo install coyote-vault-cli --locked
 cargo install coyote-vault-daemon --locked
+# Add --features fido2-hid on both commands if using direct USB HID --yubikey-fido2
 ```
 
 Verify downloaded release archives before running:
@@ -148,7 +149,7 @@ coyote slot add --label "Emergency Key" --generate-key-file emergency.key
 coyote slot revoke <SLOT_UUID> [--allow-active]
 coyote keyfile generate emergency.key
 coyote keyfile qr-export [--separate-passphrase] [--out recovery.txt]
-coyote keyfile qr-recover [--keychain | --restore-out coyote.key]
+coyote keyfile qr-recover [--code-file recovery.txt] [--keychain | --restore-out coyote.key]
 
 # Sync, PQC shared folders & encrypted files
 coyote sync dir /path/to/icloud-or-syncthing-folder

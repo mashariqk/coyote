@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    io::ErrorKind,
+    path::PathBuf,
     process::Command,
     sync::{Arc, Mutex},
 };
@@ -57,6 +57,8 @@ pub struct SystemHardwareProvider {
     interactive_tty: bool,
     cached_otp_serials: Mutex<Option<Option<Vec<u32>>>>,
     #[cfg(feature = "fido2-hid")]
+    caller_supplied_pin: bool,
+    #[cfg(feature = "fido2-hid")]
     cached_fido2_pin: Mutex<Option<Zeroizing<String>>>,
 }
 
@@ -66,6 +68,8 @@ impl SystemHardwareProvider {
             serial_override,
             interactive_tty: true,
             cached_otp_serials: Mutex::new(None),
+            #[cfg(feature = "fido2-hid")]
+            caller_supplied_pin: false,
             #[cfg(feature = "fido2-hid")]
             cached_fido2_pin: Mutex::new(None),
         }
@@ -80,14 +84,68 @@ impl SystemHardwareProvider {
     }
 
     pub fn with_fido2_pin(serial_override: Option<u32>, pin: Option<Zeroizing<String>>) -> Self {
-        let provider = Self::new(serial_override);
         #[cfg(feature = "fido2-hid")]
-        if let Ok(mut cached) = provider.cached_fido2_pin.lock() {
-            *cached = pin;
+        {
+            let has_caller_pin = pin.is_some();
+            let mut provider = Self::new(serial_override);
+            provider.caller_supplied_pin = has_caller_pin;
+            if let Ok(mut cached) = provider.cached_fido2_pin.lock() {
+                *cached = pin;
+            }
+            provider
         }
         #[cfg(not(feature = "fido2-hid"))]
-        drop(pin);
-        provider
+        {
+            drop(pin);
+            Self::new(serial_override)
+        }
+    }
+
+    fn locate_trusted_ykman() -> Option<PathBuf> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let candidates = [
+                PathBuf::from("/opt/homebrew/bin/ykman"),
+                PathBuf::from("/usr/local/bin/ykman"),
+                PathBuf::from("/usr/bin/ykman"),
+                PathBuf::from("/snap/bin/ykman"),
+            ];
+            for path in candidates {
+                if let Ok(meta) = std::fs::metadata(&path)
+                    && meta.is_file()
+                    && meta.permissions().mode() & 0o022 == 0
+                    && path
+                        .parent()
+                        .and_then(|parent| std::fs::metadata(parent).ok())
+                        .is_some_and(|dir_meta| dir_meta.permissions().mode() & 0o022 == 0)
+                {
+                    return Some(path);
+                }
+            }
+            None
+        }
+        #[cfg(windows)]
+        {
+            let mut candidates = Vec::new();
+            if let Some(pf) = std::env::var_os("ProgramFiles") {
+                candidates.push(
+                    PathBuf::from(pf)
+                        .join("Yubico")
+                        .join("YubiKey Manager")
+                        .join("ykman.exe"),
+                );
+            }
+            if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+                candidates.push(
+                    PathBuf::from(pf86)
+                        .join("Yubico")
+                        .join("YubiKey Manager")
+                        .join("ykman.exe"),
+                );
+            }
+            candidates.into_iter().find(|path| path.is_file())
+        }
     }
 
     fn connected_otp_serials(&self) -> Option<Vec<u32>> {
@@ -95,7 +153,8 @@ impl SystemHardwareProvider {
         if let Some(serials) = cached.as_ref() {
             return serials.clone();
         }
-        let serials = Command::new("ykman")
+        let ykman = Self::locate_trusted_ykman()?;
+        let serials = Command::new(ykman)
             .args(["list", "--serials"])
             .output()
             .ok()
@@ -145,7 +204,12 @@ impl SystemHardwareProvider {
                 )));
             }
         }
-        let mut command = Command::new("ykman");
+        let ykman = Self::locate_trusted_ykman().ok_or_else(|| {
+            VaultError::HardwareKey(
+                "ykman CLI not found in trusted system path (install yubikey-manager for OTP slot challenge-response)".into(),
+            )
+        })?;
+        let mut command = Command::new(ykman);
         if let Some(serial) = effective_serial {
             command.arg("--device").arg(serial.to_string());
         }
@@ -163,15 +227,9 @@ impl SystemHardwareProvider {
                 slot.number()
             );
         }
-        let mut output = command.output().map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                VaultError::HardwareKey(
-                    "ykman CLI not found in PATH (install yubikey-manager for OTP slot challenge-response)".into(),
-                )
-            } else {
-                VaultError::HardwareKey("failed to invoke ykman".into())
-            }
-        })?;
+        let mut output = command
+            .output()
+            .map_err(|_| VaultError::HardwareKey("failed to invoke ykman".into()))?;
         output.stderr.zeroize();
         if !output.status.success() {
             output.stdout.zeroize();
@@ -203,6 +261,12 @@ impl SystemHardwareProvider {
         }
         if !self.interactive_tty {
             return Ok(Zeroizing::new(String::new()));
+        }
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() && !std::io::stderr().is_terminal() {
+            return Err(VaultError::HardwareKey(
+                "interactive TTY is required to prompt for FIDO2 PIN".into(),
+            ));
         }
         let pin = Zeroizing::new(
             rpassword::prompt_password("YubiKey FIDO2 PIN (leave empty if none): ")
@@ -241,7 +305,9 @@ impl SystemHardwareProvider {
         ) {
             Ok(assertion) => assertion,
             Err(_) => {
-                if let Ok(mut cached) = self.cached_fido2_pin.lock() {
+                if !self.caller_supplied_pin
+                    && let Ok(mut cached) = self.cached_fido2_pin.lock()
+                {
                     *cached = None;
                 }
                 return Err(VaultError::HardwareKey(

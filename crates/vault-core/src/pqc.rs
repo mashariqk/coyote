@@ -47,7 +47,7 @@ impl HybridPublicKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HybridEncapsulation {
     #[serde(with = "ephemeral_x25519_base64")]
@@ -56,9 +56,19 @@ pub struct HybridEncapsulation {
     pub mlkem1024_ciphertext: Box<[u8; MLKEM1024_CT_LEN]>,
 }
 
+impl std::fmt::Debug for HybridEncapsulation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HybridEncapsulation")
+            .field("ephemeral_x25519_pk", &"[REDACTED]")
+            .field("mlkem1024_ciphertext", &"[REDACTED]")
+            .finish()
+    }
+}
+
 mod ephemeral_x25519_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
 
     pub fn serialize<S>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -71,8 +81,8 @@ mod ephemeral_x25519_base64 {
     where
         D: Deserializer<'de>,
     {
-        let encoded = String::deserialize(deserializer)?;
-        let decoded = super::decode_base64_flexible(&encoded)
+        let encoded = super::deserialize_bounded_base64_str(deserializer, 32)?;
+        let decoded = super::decode_base64_bounded(&encoded, 32)
             .map_err(|_| serde::de::Error::custom("invalid Base64 public key"))?;
         <[u8; 32]>::try_from(decoded.as_slice()).map_err(serde::de::Error::custom)
     }
@@ -80,7 +90,7 @@ mod ephemeral_x25519_base64 {
 
 mod mlkem_ciphertext_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
 
     use super::MLKEM1024_CT_LEN;
 
@@ -95,8 +105,8 @@ mod mlkem_ciphertext_base64 {
     where
         D: Deserializer<'de>,
     {
-        let encoded = String::deserialize(deserializer)?;
-        let decoded = super::decode_base64_flexible(&encoded)
+        let encoded = super::deserialize_bounded_base64_str(deserializer, MLKEM1024_CT_LEN)?;
+        let decoded = super::decode_base64_bounded(&encoded, MLKEM1024_CT_LEN)
             .map_err(|_| serde::de::Error::custom("invalid Base64 ciphertext"))?;
         let bytes = <[u8; MLKEM1024_CT_LEN]>::try_from(decoded.as_slice())
             .map_err(serde::de::Error::custom)?;
@@ -104,11 +114,22 @@ mod mlkem_ciphertext_base64 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealedShareEnvelope {
     pub encapsulation: HybridEncapsulation,
+    #[serde(with = "crate::crypto::record_envelope_serde")]
     pub payload: DerivedAeadEnvelope,
+}
+
+impl std::fmt::Debug for SealedShareEnvelope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SealedShareEnvelope")
+            .field("encapsulation", &self.encapsulation)
+            .field("payload", &self.payload)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
@@ -134,9 +155,9 @@ impl RecipientKeyBundle {
         if self.version != 1 || self.suite != HYBRID_SUITE {
             return Err(VaultError::InvalidPublicKey);
         }
-        let x25519_bytes = decode_base64_flexible(&self.x25519_public_key)
+        let x25519_bytes = decode_base64_bounded(&self.x25519_public_key, X25519_PK_LEN)
             .map_err(|_| VaultError::InvalidPublicKey)?;
-        let mlkem_bytes = decode_base64_flexible(&self.mlkem1024_public_key)
+        let mlkem_bytes = decode_base64_bounded(&self.mlkem1024_public_key, MLKEM1024_PK_LEN)
             .map_err(|_| VaultError::InvalidPublicKey)?;
         let public_key = HybridPublicKey {
             x25519_pk: bytes_to_array(&x25519_bytes).map_err(|_| VaultError::InvalidPublicKey)?,
@@ -145,7 +166,10 @@ impl RecipientKeyBundle {
             ),
         };
         let mlkem_pk = MlKem1024PublicKey::from(public_key.mlkem1024_pk.as_ref());
+        let probe_secret = StaticSecret::from([9u8; X25519_PK_LEN]);
+        let probe_shared = probe_secret.diffie_hellman(&PublicKey::from(public_key.x25519_pk));
         if bool::from(public_key.x25519_pk.ct_eq(&[0u8; X25519_PK_LEN]))
+            || !probe_shared.was_contributory()
             || !mlkem1024::validate_public_key(&mlkem_pk)
         {
             return Err(VaultError::InvalidPublicKey);
@@ -170,9 +194,8 @@ fn mlkem_key_pair(seed: &LockedHybridSeed) -> MlKem1024KeyPair {
 
 #[inline(always)]
 fn wipe_mlkem_private_key(key_pair: MlKem1024KeyPair) {
-    let (private_key, _) = key_pair.into_parts();
-    let private_bytes = <[u8; MLKEM1024_SK_LEN]>::from(private_key);
-    drop(Zeroizing::new(private_bytes));
+    let (mut private_key, _) = key_pair.into_parts();
+    core::ops::IndexMut::index_mut(&mut private_key, 0..MLKEM1024_SK_LEN).zeroize();
 }
 
 pub fn derive_public_key_from_seed(seed: &LockedHybridSeed) -> HybridPublicKey {
@@ -348,6 +371,74 @@ pub fn open_share_payload(
     )
 }
 
+pub(crate) fn max_base64_encoded_chars(max_decoded_bytes: usize) -> usize {
+    max_decoded_bytes
+        .saturating_div(3)
+        .saturating_add(1)
+        .saturating_mul(4)
+        .saturating_add(64)
+}
+
+pub(crate) fn deserialize_bounded_base64_str<'de, D>(
+    deserializer: D,
+    max_decoded_bytes: usize,
+) -> Result<Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedStrVisitor {
+        max_len: usize,
+    }
+
+    impl serde::de::Visitor<'_> for BoundedStrVisitor {
+        type Value = Zeroizing<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a bounded Base64 string")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if value.len() > self.max_len {
+                return Err(E::custom("Base64 string exceeds size bound"));
+            }
+            Ok(Zeroizing::new(value.to_owned()))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let wrapped = Zeroizing::new(value);
+            if wrapped.len() > self.max_len {
+                return Err(E::custom("Base64 string exceeds size bound"));
+            }
+            Ok(wrapped)
+        }
+    }
+
+    deserializer.deserialize_string(BoundedStrVisitor {
+        max_len: max_base64_encoded_chars(max_decoded_bytes),
+    })
+}
+
+pub(crate) fn decode_base64_bounded(
+    encoded: &str,
+    max_decoded_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, ()> {
+    let trimmed = encoded.trim_ascii();
+    if trimmed.is_empty() || trimmed.len() > max_base64_encoded_chars(max_decoded_bytes) {
+        return Err(());
+    }
+    let decoded = decode_base64_flexible(trimmed)?;
+    if decoded.len() > max_decoded_bytes {
+        return Err(());
+    }
+    Ok(decoded)
+}
+
 pub(crate) fn decode_base64_flexible(encoded: &str) -> Result<Zeroizing<Vec<u8>>, ()> {
     let trimmed = encoded.trim_ascii();
     if trimmed.is_empty() {
@@ -374,7 +465,7 @@ pub(crate) fn decode_base64_flexible(encoded: &str) -> Result<Zeroizing<Vec<u8>>
 
 pub mod vec_base64_flexible {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
 
     pub fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -387,13 +478,10 @@ pub mod vec_base64_flexible {
     where
         D: Deserializer<'de>,
     {
-        let encoded = String::deserialize(deserializer)?;
-        let decoded = super::decode_base64_flexible(&encoded)
-            .map_err(|_| serde::de::Error::custom("invalid Base64 value"))?;
-        if decoded.len() > 1024 {
-            return Err(serde::de::Error::custom("decoded value exceeds 1024 bytes"));
-        }
-        Ok(decoded.to_vec())
+        let encoded = super::deserialize_bounded_base64_str(deserializer, 1024)?;
+        let mut decoded = super::decode_base64_bounded(&encoded, 1024)
+            .map_err(|_| serde::de::Error::custom("invalid or oversized Base64 value"))?;
+        Ok(std::mem::take(&mut *decoded))
     }
 }
 
@@ -409,14 +497,14 @@ pub fn folder_epoch_root(
 }
 
 pub fn advance_epoch_token(token: &[u8; 48], steps: u64) -> [u8; 48] {
-    let mut current = *token;
+    let mut current = Zeroizing::new(*token);
     for _ in 0..steps {
         let mut hasher = Sha384::new();
         hasher.update(b"coyote:v1:cnsa2:folder-epoch-step:");
-        hasher.update(current);
+        hasher.update(current.as_slice());
         current.copy_from_slice(&hasher.finalize());
     }
-    current
+    *current
 }
 
 fn seed_matches_public_key(seed: &LockedHybridSeed, public_key: &HybridPublicKey) -> bool {
@@ -436,6 +524,7 @@ fn owner_grant_tag(
     owner_pk: &HybridPublicKey,
     recipient_pk: &HybridPublicKey,
     grant_transcript: &[u8],
+    is_owner_role: bool,
 ) -> Result<[u8; 48], VaultError> {
     if !seed_matches_public_key(my_seed, my_pk) {
         return Err(VaultError::AuthenticationFailed);
@@ -443,7 +532,7 @@ fn owner_grant_tag(
     let my_static = x25519_static_secret(my_seed);
     let owner_x25519 = PublicKey::from(owner_pk.x25519_pk);
     let recipient_x25519 = PublicKey::from(recipient_pk.x25519_pk);
-    let dh = if my_pk.x25519_pk == owner_pk.x25519_pk {
+    let dh = if is_owner_role {
         my_static.diffie_hellman(&recipient_x25519)
     } else {
         my_static.diffie_hellman(&owner_x25519)
@@ -451,12 +540,14 @@ fn owner_grant_tag(
     if bool::from(dh.as_bytes().ct_eq(&[0u8; 32])) {
         return Err(VaultError::AuthenticationFailed);
     }
-    let mut transcript = Vec::new();
-    transcript.extend_from_slice(owner_pk.mlkem1024_pk.as_slice());
-    transcript.extend_from_slice(recipient_pk.mlkem1024_pk.as_slice());
-    transcript.extend_from_slice(grant_transcript);
-    let transcript_hash = Sha384::digest(&transcript);
-    let mut info = Vec::new();
+    let mut transcript_hasher = Sha384::new();
+    transcript_hasher.update(owner_pk.mlkem1024_pk.as_slice());
+    transcript_hasher.update(recipient_pk.mlkem1024_pk.as_slice());
+    transcript_hasher.update(grant_transcript);
+    let transcript_hash = transcript_hasher.finalize();
+    let mut info = Zeroizing::new(Vec::with_capacity(
+        40 + X25519_PK_LEN + transcript_hash.len(),
+    ));
     info.extend_from_slice(b"coyote:v1:cnsa2:folder-owner-grant-mac:");
     info.extend_from_slice(&recipient_pk.x25519_pk);
     info.extend_from_slice(&transcript_hash);
@@ -479,6 +570,7 @@ pub fn compute_owner_grant_tag(
         owner_pk,
         recipient_pk,
         grant_transcript,
+        true,
     )
 }
 
@@ -489,13 +581,14 @@ pub fn verify_owner_grant_tag(
     grant_transcript: &[u8],
     expected_tag: &[u8; 48],
 ) -> Result<(), VaultError> {
-    let actual = owner_grant_tag(
+    let actual = Zeroizing::new(owner_grant_tag(
         recipient_seed,
         recipient_pk,
         owner_pk,
         recipient_pk,
         grant_transcript,
-    )?;
+        false,
+    )?);
     if !bool::from(actual.ct_eq(expected_tag)) {
         return Err(VaultError::AuthenticationFailed);
     }

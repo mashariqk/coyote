@@ -50,17 +50,19 @@ impl<const N: usize> LockedBuffer<N> {
         const {
             assert!(N > 0 && N <= ISOLATED_PAGE_ALIGN);
         }
+        let mut staged = zeroize::Zeroizing::new(*source);
+        source.zeroize();
         let mut page = Box::new(IsolatedPage { data: [0u8; N] });
         let guard = match region::lock(page.data.as_ptr(), N) {
             Ok(guard) => guard,
             Err(error) => {
                 page.data.zeroize();
-                source.zeroize();
+                staged.zeroize();
                 return Err(VaultError::MemoryLock(error.to_string()));
             }
         };
-        page.data.copy_from_slice(source);
-        source.zeroize();
+        page.data.copy_from_slice(staged.as_slice());
+        staged.zeroize();
         Ok(Self {
             page,
             _guard: Some(guard),

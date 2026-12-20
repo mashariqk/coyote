@@ -15,10 +15,9 @@ version = 2
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
-unused-ignored-advisory = "allow"
+unused-ignored-advisory = "warn"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "Transitive via optional keepass KDBX import; Coyote uses SystemTime directly and excludes keepass from minimal builds." },
-    { id = "RUSTSEC-2026-0173", reason = "Compile-time proc-macro transitive via libcrux -> hax-lib-macros and optional ctap-hid-fido2 -> x509-parser -> asn1-rs; not linked into runtime vault operations." },
 ]
 
 [licenses]

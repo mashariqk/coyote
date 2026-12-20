@@ -77,6 +77,7 @@ use crate::{
 };
 
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
 const MAX_INPUT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
@@ -315,6 +316,15 @@ impl Listener {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let dir_meta = fs::symlink_metadata(runtime_dir)?;
+            if dir_meta.file_type().is_symlink()
+                || !dir_meta.is_dir()
+                || dir_meta.permissions().mode() & 0o077 != 0
+            {
+                return Err(VaultError::Crypto(
+                    "runtime directory must be a private 0700 directory",
+                ));
+            }
             let listener = UnixListener::bind(socket_path(runtime_dir))?;
             fs::set_permissions(socket_path(runtime_dir), fs::Permissions::from_mode(0o600))?;
             listener.set_nonblocking(true)?;
@@ -417,30 +427,31 @@ fn serve_connection(
     }
     let mut expected_sequence = 0u64;
     loop {
-        let envelope = match read_frame(&mut stream) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return,
-            Err(_) => return,
+        let frame_timeout = if expected_sequence == 0 {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(60)
         };
-        let received = receive_request(&ipc_key, &connection_id, expected_sequence, &envelope);
-        if expected_sequence == 0
-            && received.is_ok()
-            && stream.set_timeouts(Duration::from_secs(60)).is_err()
-        {
+        let envelope =
+            match read_frame_bounded(&mut stream, MAX_REQUEST_FRAME_BYTES, Some(frame_timeout)) {
+                Ok(Some(frame)) => frame,
+                Ok(None) | Err(_) => return,
+            };
+        let Ok(request) = receive_request(&ipc_key, &connection_id, expected_sequence, &envelope)
+        else {
+            return;
+        };
+        if expected_sequence == 0 && stream.set_timeouts(Duration::from_secs(60)).is_err() {
             return;
         }
-        let response = received.and_then(|request| {
-            let shutdown = matches!(request, DaemonRequest::Shutdown);
-            let response = process_request(&inner, request);
-            if shutdown {
-                inner.shutdown.store(true, Ordering::SeqCst);
-            }
-            response
-        });
-        let response = match response {
+        let shutdown = matches!(request, DaemonRequest::Shutdown);
+        let response = match process_request(&inner, request) {
             Ok(response) => response,
             Err(error) => error_response(error),
         };
+        if shutdown {
+            inner.shutdown.store(true, Ordering::SeqCst);
+        }
         if send_response(
             &mut stream,
             &ipc_key,
@@ -681,18 +692,78 @@ fn write_frame(
 }
 
 fn read_frame(stream: &mut Box<dyn IoStream>) -> Result<Option<DerivedAeadEnvelope>, VaultError> {
+    read_frame_bounded(stream, MAX_IPC_FRAME_BYTES, None)
+}
+
+fn read_exact_with_deadline(
+    stream: &mut Box<dyn IoStream>,
+    buffer: &mut [u8],
+    deadline: Option<Instant>,
+    initial_prefix: bool,
+) -> Result<bool, VaultError> {
+    let mut offset = 0usize;
+    while offset < buffer.len() {
+        if let Some(limit) = deadline {
+            let now = Instant::now();
+            if now >= limit {
+                return Err(VaultError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "IPC frame read exceeded deadline",
+                )));
+            }
+            let remaining = limit.saturating_duration_since(now);
+            let _ = stream.set_timeouts(remaining.max(Duration::from_millis(20)));
+        }
+        let Some(target) = buffer.get_mut(offset..) else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        match stream.read(target) {
+            Ok(0) => {
+                if initial_prefix && offset == 0 {
+                    return Ok(false);
+                }
+                return Err(VaultError::AuthenticationFailed);
+            }
+            Ok(read_count) => {
+                offset = offset.saturating_add(read_count);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if initial_prefix
+                    && offset == 0
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(VaultError::Io(error)),
+        }
+    }
+    Ok(true)
+}
+
+fn read_frame_bounded(
+    stream: &mut Box<dyn IoStream>,
+    max_bytes: usize,
+    total_timeout: Option<Duration>,
+) -> Result<Option<DerivedAeadEnvelope>, VaultError> {
+    let deadline = total_timeout.map(|timeout| Instant::now() + timeout);
     let mut length = [0u8; 4];
-    match stream.read_exact(&mut length) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(VaultError::Io(error)),
+    if !read_exact_with_deadline(stream, &mut length, deadline, true)? {
+        return Ok(None);
     }
     let length = u32::from_le_bytes(length) as usize;
-    if length == 0 || length > MAX_IPC_FRAME_BYTES {
+    if length == 0 || length > max_bytes {
         return Err(VaultError::AuthenticationFailed);
     }
     let mut serialized = Zeroizing::new(vec![0u8; length]);
-    stream.read_exact(&mut serialized)?;
+    if !read_exact_with_deadline(stream, &mut serialized, deadline, false)? {
+        return Err(VaultError::AuthenticationFailed);
+    }
     serde_json::from_slice(&serialized)
         .map(Some)
         .map_err(|_| VaultError::AuthenticationFailed)
@@ -777,8 +848,10 @@ fn prepare_stale_endpoint(runtime_dir: &Path) -> Result<(), VaultError> {
     }
     #[cfg(windows)]
     if auth_file_path(runtime_dir).symlink_metadata().is_ok()
-        && let Ok(client) = DaemonClient::connect(runtime_dir)
-        && client.request_detailed(&DaemonRequest::Status).is_ok()
+        && let Ok(auth) = read_auth(runtime_dir)
+        && let Ok(address) = auth.endpoint.parse::<std::net::SocketAddr>()
+        && address.ip().is_loopback()
+        && TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok()
     {
         return Err(VaultError::Crypto("coyoted is already running"));
     }
@@ -1427,7 +1500,7 @@ fn process_request(
                     .into_iter()
                     .map(|folder| SharedFolderView {
                         folder_id: folder.folder_id,
-                        name: folder.name,
+                        name: folder.name.clone(),
                         key_epoch: folder.key_epoch,
                         member_count: folder.member_count,
                         is_owner: folder.is_owner,
@@ -1818,13 +1891,13 @@ fn generate_recovery_qr(
     };
     Ok(DaemonResponse::RecoveryQrGenerated {
         qr: RecoveryQrExportView {
-            compact_code: SensitiveString::new(bundle.compact_code),
-            grouped_code: SensitiveString::new(bundle.grouped_code),
+            compact_code: SensitiveString::new(bundle.compact_code.as_str()),
+            grouped_code: SensitiveString::new(bundle.grouped_code.as_str()),
             uses_separate_passphrase: bundle.header.passphrase_mode
                 == RecoveryPassphraseMode::SeparatePassphrase,
             can_restore_keyfile: bundle.header.can_restore_keyfile,
             qr_size: bundle.qr_size,
-            qr_modules: bundle.qr_modules,
+            qr_modules: bundle.qr_modules.clone(),
         },
     })
 }
@@ -1931,6 +2004,7 @@ fn init_vault(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     validate_slot_label(&label)?;
+    reject_reserved_biometric_label(&label)?;
     validate_master_password(&master_password)?;
     if store_in_keychain && keyfile_path.is_some() {
         return Err(VaultError::InvalidKeyfile(
@@ -2143,6 +2217,7 @@ fn add_unlock_slot(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     validate_slot_label(label)?;
+    reject_reserved_biometric_label(label)?;
     if new_keyfile_path.is_none()
         && !reuse_current_keyfiles
         && yubikey_slot.is_none()
@@ -2458,6 +2533,19 @@ fn hardware_config(
     Ok(None)
 }
 
+fn reject_reserved_biometric_label(label: &str) -> Result<(), VaultError> {
+    if label
+        .trim()
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("biometric:"))
+    {
+        return Err(VaultError::Crypto(
+            "human unlock slot labels cannot start with biometric:",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_master_password(password: &SensitiveString) -> Result<(), VaultError> {
     if password.as_str().is_empty() || password.as_str().len() > MAX_MASTER_PASSWORD_BYTES {
         return Err(VaultError::Crypto("invalid master password length"));
@@ -2663,8 +2751,12 @@ fn new_record(
     if title.is_empty()
         || title.chars().count() > 4096
         || username.chars().count() > 4096
-        || title.chars().any(char::is_control)
-        || username.chars().any(char::is_control)
+        || title
+            .chars()
+            .any(|ch| ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch))
+        || username
+            .chars()
+            .any(|ch| ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch))
     {
         return Err(VaultError::Crypto("invalid item title or username"));
     }
@@ -2673,17 +2765,20 @@ fn new_record(
             "entry password exceeds the size boundary",
         ));
     }
-    if url
-        .as_ref()
-        .is_some_and(|url| url.chars().count() > 64 * 1024 || url.chars().any(char::is_control))
-    {
+    if url.as_ref().is_some_and(|url| {
+        url.chars().count() > 64 * 1024
+            || url
+                .chars()
+                .any(|ch| ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch))
+    }) {
         return Err(VaultError::Crypto("invalid item URL"));
     }
     if notes.as_ref().is_some_and(|notes| {
         notes.chars().count() > 64 * 1024
-            || notes
-                .chars()
-                .any(|character| character.is_control() && character != '\n' && character != '\t')
+            || notes.chars().any(|character| {
+                coyote_vault_core::envelope::is_bidi_control(character)
+                    || (character.is_control() && character != '\n' && character != '\t')
+            })
     }) {
         return Err(VaultError::Crypto("invalid item notes"));
     }
@@ -3114,14 +3209,25 @@ pub(crate) fn validate_parent_directory(path: &Path) -> Result<(), VaultError> {
 }
 
 fn read_file_bounded(path: &Path, maximum: u64) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_file() || metadata.len() > maximum {
+    let pre_metadata = fs::metadata(path)?;
+    if !pre_metadata.is_file() || pre_metadata.len() > maximum {
         return Err(VaultError::Crypto("input exceeds the file size boundary"));
     }
-    let capacity = usize::try_from(metadata.len()).map_err(|_| VaultError::Serialization)?;
+    let file = fs::File::open(path)?;
+    let post_metadata = file.metadata()?;
+    if !post_metadata.is_file() || post_metadata.len() > maximum {
+        return Err(VaultError::Crypto("input exceeds the file size boundary"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_metadata.dev() != post_metadata.dev() || pre_metadata.ino() != post_metadata.ino() {
+            return Err(VaultError::Crypto("input file changed during bounded read"));
+        }
+    }
+    let capacity = usize::try_from(post_metadata.len()).map_err(|_| VaultError::Serialization)?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-    fs::File::open(path)?
-        .take(maximum.saturating_add(1))
+    file.take(maximum.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > maximum {
         return Err(VaultError::Crypto("input exceeds the file size boundary"));

@@ -154,8 +154,27 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         "panic = \"abort\"",
         "strip = true",
     ] {
-        assert!(root_manifest.contains(setting));
+        assert!(root_manifest.contains(setting), "root missing {setting}");
+        assert!(
+            desktop_manifest.contains(setting),
+            "desktop missing {setting}"
+        );
     }
+    for zeroize_dep in [
+        "argon2 = { version = \"0.6\", default-features = false, features = [\"alloc\", \"zeroize\"] }",
+        "sha2 = { version = \"0.11\", features = [\"zeroize\"] }",
+        "hmac = { version = \"0.13\", features = [\"zeroize\"] }",
+        "sha1 = { version = \"0.11\", features = [\"zeroize\"] }",
+    ] {
+        assert!(
+            root_manifest.contains(zeroize_dep),
+            "missing zeroize feature in root Cargo.toml: {zeroize_dep}"
+        );
+    }
+    assert!(
+        root.join("apps/coyote-desktop/src-tauri/deny.toml")
+            .is_file()
+    );
 }
 
 #[test]
@@ -320,6 +339,9 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             assert!(source.contains("RLIMIT_CORE"));
         } else {
             assert_eq!(source.matches("unsafe {").count(), 0);
+            if path.ends_with("lib.rs") {
+                assert!(source.contains("#![forbid(unsafe_code)]"));
+            }
         }
     }
     for relative in ["src/lib.rs", "src/main.rs"] {
@@ -427,9 +449,23 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let desktop_manifest =
         fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
     assert!(desktop_manifest.contains(&format!("version = \"{workspace_version}\"")));
+    assert!(desktop_manifest.contains(&format!(
+        "coyote-vault-daemon = {{ path = \"../../../crates/vault-daemon\", version = \"{workspace_version}\" }}"
+    )));
     let desktop_config =
         fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/tauri.conf.json")).unwrap();
     assert!(desktop_config.contains(&format!("\"version\": \"{workspace_version}\"")));
+    for csp_directive in [
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+        "object-src 'none'",
+    ] {
+        assert!(
+            desktop_config.contains(csp_directive),
+            "missing CSP directive: {csp_directive}"
+        );
+    }
     for workflow in ["ci.yml", "release.yml"] {
         let path = root.join(".github/workflows").join(workflow);
         assert!(path.exists());

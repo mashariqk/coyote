@@ -21,7 +21,8 @@ use crate::{keychain::KeychainProvider, protocol::SensitiveString};
 pub const RELAY_HELPER_PROTOCOL_VERSION: u32 = 1;
 pub const RELAY_TOKEN_SERVICE: &str = "coyote.vault.relay-token.v1";
 pub const MAX_RELAY_FRAME_BYTES: usize =
-    coyote_vault_core::sync::MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES + 65_536;
+    (coyote_vault_core::sync::MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES / 3) * 4 + 131_072;
+const MAX_DIRECTORY_OUTBOX_FILES: usize = 128;
 const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn validate_relay_token(token: &str) -> Result<Zeroizing<String>, VaultError> {
@@ -33,6 +34,7 @@ pub fn validate_relay_token(token: &str) -> Result<Zeroizing<String>, VaultError
                 || character.is_whitespace()
                 || character == '"'
                 || character == '\''
+                || character == '\\'
         })
     {
         return Err(VaultError::Crypto("invalid relay token"));
@@ -185,9 +187,30 @@ impl SyncTransport for DirectorySyncTransport {
             })
             .collect::<Vec<_>>();
         paths.sort();
+        paths.truncate(MAX_DIRECTORY_OUTBOX_FILES);
         let mut bundles = Vec::new();
         for path in paths {
-            let bytes = Zeroizing::new(fs::read(&path)?);
+            let Ok(file) = fs::File::open(&path) else {
+                continue;
+            };
+            let Ok(metadata) = file.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.len() > MAX_RELAY_FRAME_BYTES as u64 {
+                continue;
+            }
+            let Ok(capacity) = usize::try_from(metadata.len()) else {
+                continue;
+            };
+            let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+            if file
+                .take((MAX_RELAY_FRAME_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() > MAX_RELAY_FRAME_BYTES
+            {
+                continue;
+            }
             let Ok(envelope) = serde_json::from_slice::<TransportBundleEnvelope>(&bytes) else {
                 continue;
             };
@@ -263,6 +286,12 @@ pub fn locate_verified_relay_helper(override_path: Option<&Path>) -> Option<Path
         if metadata.permissions().mode() & 0o022 != 0 {
             return None;
         }
+        if let Some(parent) = candidate.parent()
+            && let Ok(parent_meta) = fs::symlink_metadata(parent)
+            && parent_meta.permissions().mode() & 0o022 != 0
+        {
+            return None;
+        }
     }
     Some(candidate)
 }
@@ -313,7 +342,7 @@ pub fn invoke_relay_helper(
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .env_clear();
     for name in [
         "PATH",
@@ -329,30 +358,38 @@ pub fn invoke_relay_helper(
             command.env(name, value);
         }
     }
-    let mut child = command.spawn().map_err(VaultError::Io)?;
     let frame = encode_frame(request)?;
-    let write_result = child
-        .stdin
-        .take()
-        .ok_or(VaultError::Serialization)
-        .and_then(|mut stdin| {
-            stdin.write_all(frame.as_slice())?;
-            drop(stdin);
-            Ok(())
-        });
-    if let Err(error) = write_result {
+    let mut child = command.spawn().map_err(VaultError::Io)?;
+    let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(error);
-    }
-    let mut stdout = child.stdout.take().ok_or(VaultError::Serialization)?;
+        return Err(VaultError::Serialization);
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(VaultError::Serialization);
+    };
     let (sender, receiver) = mpsc::sync_channel(1);
-    thread::Builder::new()
-        .name("coyote-relay-read".into())
+    let io_thread = thread::Builder::new()
+        .name("coyote-relay-io".into())
         .spawn(move || {
+            let write_outcome: Result<(), VaultError> = stdin
+                .write_all(frame.as_slice())
+                .and_then(|()| stdin.flush())
+                .map_err(VaultError::Io);
+            drop(stdin);
+            if let Err(error) = write_outcome {
+                let _ = sender.send(Err(error));
+                return;
+            }
             let _ = sender.send(decode_frame::<RelayHelperResponse>(&mut stdout));
-        })
-        .map_err(VaultError::Io)?;
+        });
+    if let Err(error) = io_thread {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(VaultError::Io(error));
+    }
     let deadline = Instant::now() + RELAY_TIMEOUT;
     let response = loop {
         match receiver.recv_timeout(Duration::from_millis(25)) {

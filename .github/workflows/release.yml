@@ -58,8 +58,10 @@ jobs:
           set -euo pipefail
           if [[ "$REF_TYPE" == "tag" ]]; then
             cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-            if [[ "v$cargo_version" != "$TAG_NAME" ]]; then
-              printf 'Tag %s does not match Cargo.toml version v%s.\n' "$TAG_NAME" "$cargo_version" >&2
+            desktop_cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("apps/coyote-desktop/src-tauri/Cargo.toml", "rb"))["package"]["version"])')"
+            desktop_tauri_version="$(python3 -c 'import json; print(json.load(open("apps/coyote-desktop/src-tauri/tauri.conf.json", "rb"))["version"])')"
+            if [[ "v$cargo_version" != "$TAG_NAME" || "$desktop_cargo_version" != "$cargo_version" || "$desktop_tauri_version" != "$cargo_version" ]]; then
+              printf 'Tag %s does not match workspace/desktop versions (Cargo=%s, DesktopCargo=%s, Tauri=%s).\n' "$TAG_NAME" "$cargo_version" "$desktop_cargo_version" "$desktop_tauri_version" >&2
               exit 1
             fi
 
@@ -94,10 +96,14 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny check
+      - run: cargo deny --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml check
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # taiki-e/install-action@v2
         with:
           tool: cargo-audit
       - run: cargo audit
+      - name: cargo-audit (desktop sub-workspace)
+        working-directory: apps/coyote-desktop/src-tauri
+        run: cargo audit
 
   build-archives:
     needs: verify-release
@@ -377,17 +383,16 @@ jobs:
         run: |
           set -euo pipefail
           notes_file="$RUNNER_TEMP/release-header.md"
-          cat <<EOF> "$notes_file"
-          ### Choosing Your Binary
-          - **Standard (\`coyote-${TAG_NAME}-<target>\`)**: Recommended default. Includes keyfile/multi-keyfile unlock, YubiKey OTP (\`ykman\`), and KeePassXC \`.kdbx\` import. Linux archives are static \`musl\` binaries with no external shared-library dependencies.
-          - **Full Hardware (\`coyote-${TAG_NAME}-<target>-fido2\`)**: Adds direct USB HID CTAP2 FIDO2 \`hmac-secret\` (\`--yubikey-fido2\`). Links \`libudev\` dynamically on Linux (\`gnu\`) and typically requires Linux FIDO \`udev\` rules or an elevated Administrator shell on Windows.
-
-          ### Verify Checksums & Build Provenance
-          \`\`\`bash
-          sha256sum -c SHA256SUMS.txt --ignore-missing
-          gh attestation verify <ARCHIVE_FILE> -R ${REPO}
-          \`\`\`
-          EOF
+          {
+            printf '### Choosing Your Binary\n'
+            printf -- '- **Standard (`coyote-%s-<target>`)**: Recommended default. Includes keyfile/multi-keyfile unlock, YubiKey OTP (`ykman`), and KeePassXC `.kdbx` import. Linux archives are static `musl` binaries with no external shared-library dependencies.\n' "$TAG_NAME"
+            printf -- '- **Full Hardware (`coyote-%s-<target>-fido2`)**: Adds direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links `libudev` dynamically on Linux (`gnu`) and typically requires Linux FIDO `udev` rules or an elevated Administrator shell on Windows.\n\n' "$TAG_NAME"
+            printf '### Verify Checksums & Build Provenance\n'
+            printf '```bash\n'
+            printf 'sha256sum -c SHA256SUMS.txt --ignore-missing\n'
+            printf 'gh attestation verify <ARCHIVE_FILE> -R %s\n' "$REPO"
+            printf '```\n'
+          } > "$notes_file"
 
           gh release create "$TAG_NAME" \
             release-assets/* \

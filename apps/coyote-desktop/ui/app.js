@@ -299,8 +299,9 @@ function addCustomField(field = null, existingIndex = null) {
   kind.addEventListener("change", () => {
     const hidden = kind.value === "hidden";
     if (!hidden && value.dataset.itemSecret === "true" && value.dataset.present === "true" && !value.value) {
-      value.dataset.present = "false";
-      value.dataset.dirty = "true";
+      kind.value = "hidden";
+      notify("Click the eye icon to reveal a hidden field before changing its type, or click Remove.", true);
+      return;
     }
     value.type = hidden ? "password" : "text";
     if (hidden) {
@@ -328,6 +329,13 @@ function detailsInput() {
   }
 }
 
+function scrubDynamicFieldInputs(container) {
+  if (!container) return;
+  container.querySelectorAll("input, textarea").forEach((element) => {
+    element.value = "";
+  });
+}
+
 function scrubDetail() {
   stopTotp();
   resetDeleteButton(byId("delete-item"));
@@ -346,7 +354,9 @@ function scrubDetail() {
   });
   byId("item-folder").value = "";
   byId("item-type").value = "login";
+  scrubDynamicFieldInputs(byId("custom-field-list"));
   clearChildren(byId("custom-field-list"));
+  scrubDynamicFieldInputs(byId("password-history-list"));
   clearChildren(byId("password-history-list"));
   byId("password-history-panel").open = false;
   byId("password-history-panel").hidden = true;
@@ -610,6 +620,7 @@ function fillCurrentItemForm() {
   setSecretField("item-password", currentItem.password, currentItem.has_password);
   if (currentItem.password === null) byId("item-password").placeholder = "•••••••••••• (stored — click the eye icon or type to replace)";
   setSecretField("item-totp", currentItem.totp, currentItem.has_totp);
+  scrubDynamicFieldInputs(byId("custom-field-list"));
   clearChildren(byId("custom-field-list"));
   for (const [index, field] of (currentItem.custom_fields || []).entries()) addCustomField(field, index);
   const details = currentItem.details;
@@ -641,6 +652,7 @@ function fillCurrentItemForm() {
   byId("api-expires").value = details?.expires_at_unix || "";
   byId("password-history-panel").hidden = !(currentItem.id && currentItem.password_history_count > 0);
   byId("password-history-panel").querySelector("summary").textContent = `Password history (${currentItem.password_history_count || 0})`;
+  scrubDynamicFieldInputs(byId("password-history-list"));
   clearChildren(byId("password-history-list"));
   byId("password-history-panel").open = false;
   historyLoaded = false;
@@ -764,6 +776,7 @@ async function loadPasswordHistory() {
     const response = await invoke("get_password_history", { id: currentItem.id });
     if (!currentItem || !byId("password-history-panel").open) return;
     const list = byId("password-history-list");
+    scrubDynamicFieldInputs(list);
     clearChildren(list);
     for (const entry of response.entries) {
       const container = document.createElement("div");
@@ -801,6 +814,7 @@ async function loadPasswordHistory() {
 byId("password-history-panel").addEventListener("toggle", () => {
   if (byId("password-history-panel").open) loadPasswordHistory();
   else {
+    scrubDynamicFieldInputs(byId("password-history-list"));
     clearChildren(byId("password-history-list"));
     historyLoaded = false;
   }
@@ -811,6 +825,7 @@ byId("clear-password-history").addEventListener("click", () => {
     try {
       await invoke("clear_password_history", { id: currentItem.id });
       currentItem.password_history_count = 0;
+      scrubDynamicFieldInputs(byId("password-history-list"));
       clearChildren(byId("password-history-list"));
       byId("password-history-panel").open = false;
       byId("password-history-panel").hidden = true;
@@ -839,7 +854,7 @@ async function refreshFiles() {
     buttons.className = "row";
     buttons.append(
       makeButton("Save", async () => {
-        const destPath = await invoke("choose_save_file", { defaultName: file.filename, prompt: "Save a verified copy" });
+        const destPath = await invoke("choose_save_file", { defaultName: file.filename, prompt: "Save a verified copy", enforceDefaultExtension: false });
         if (!destPath) return;
         try { await invoke("save_file", { fileId: file.id, destPath }); notify("Verified file saved."); } catch (error) { notify(friendlyError(error), true); }
       }),
@@ -1302,7 +1317,7 @@ document.querySelectorAll("[data-picker]").forEach((button) => {
     button.disabled = true;
     try {
       const save = button.dataset.picker === "save";
-      const args = save ? { defaultName: button.dataset.defaultName || null, prompt: button.dataset.prompt || null } : { prompt: button.dataset.prompt || null };
+      const args = save ? { defaultName: button.dataset.defaultName || null, prompt: button.dataset.prompt || null, enforceDefaultExtension: true } : { prompt: button.dataset.prompt || null };
       const selected = await invoke(save ? "choose_save_file" : "choose_file", args);
       if (selected) {
         setPathInput(button.dataset.target, selected);
@@ -1350,7 +1365,7 @@ document.querySelectorAll("[data-public-key-picker]").forEach((button) => {
 byId("emergency-ack").addEventListener("change", () => { byId("emergency-continue").disabled = !byId("emergency-ack").checked; });
 byId("emergency-continue").addEventListener("click", closeEmergency);
 byId("emergency-backup").addEventListener("click", async () => {
-  const destPath = await invoke("choose_save_file", { defaultName: "coyote-backup.key", prompt: "Save a backup copy of your Emergency Keyfile (.key)" });
+  const destPath = await invoke("choose_save_file", { defaultName: "coyote-backup.key", prompt: "Save a backup copy of your Emergency Keyfile (.key)", enforceDefaultExtension: true });
   if (!destPath) return;
   try {
     await invoke("backup_keyfile", { sourcePath: pathValue("emergency-keyfile-path"), destPath });
@@ -1651,7 +1666,7 @@ byId("accept-invite-action").addEventListener("click", async () => {
 byId("folder-sync-out-action").addEventListener("click", async () => {
   const folderId = byId("folder-sync-id").value;
   if (!folderId) { notify("Create or select a shared folder first.", true); return; }
-  const outPath = await invoke("choose_save_file", { defaultName: "coyote.folder.json", prompt: "Export encrypted folder sync" });
+  const outPath = await invoke("choose_save_file", { defaultName: "coyote.folder.json", prompt: "Export encrypted folder sync", enforceDefaultExtension: true });
   if (!outPath) return;
   try { await invoke("sync_out_folder", { folderId, outPath }); notify("Folder sync exported."); } catch (error) { notify(friendlyError(error), true); }
 });
@@ -1804,7 +1819,7 @@ byId("change-current-keyfile").addEventListener("click", () => {
 });
 
 byId("sync-export-action").addEventListener("click", async () => {
-  const outPath = await invoke("choose_save_file", { defaultName: "coyote.sync.json", prompt: "Export personal encrypted sync" });
+  const outPath = await invoke("choose_save_file", { defaultName: "coyote.sync.json", prompt: "Export personal encrypted sync", enforceDefaultExtension: true });
   if (!outPath) return;
   try { await invoke("sync_export", { outPath }); notify("Encrypted sync file exported."); } catch (error) { notify(friendlyError(error), true); }
 });
@@ -1837,7 +1852,7 @@ byId("copy-fingerprint").addEventListener("click", async () => {
   if (currentStatus?.public_key_fingerprint) await copyPublicText(currentStatus.public_key_fingerprint, "Public-key fingerprint copied.");
 });
 byId("save-public-key-action").addEventListener("click", async () => {
-  const outPath = await invoke("choose_save_file", { defaultName: "coyote-public-key.json", prompt: "Save your sharing public key" });
+  const outPath = await invoke("choose_save_file", { defaultName: "coyote-public-key.json", prompt: "Save your sharing public key", enforceDefaultExtension: true });
   if (!outPath) return;
   try { await invoke("save_public_key", { outPath }); notify("Public key saved. Share it with someone you trust."); } catch (error) { notify(friendlyError(error), true); }
 });
@@ -2007,7 +2022,7 @@ byId("save-recovery-png").addEventListener("click", async () => {
     context.font = "14px sans-serif";
     context.fillText("Store separately from your .vault file. The QR alone has no password-verification oracle.", 400, 1000);
     pngBase64 = sheet.toDataURL("image/png").split(",").pop() || "";
-    const outPath = await invoke("choose_save_file", { defaultName: "coyote-recovery-qr.png", prompt: "Save Recovery QR Sheet (.png) — store separately from your .vault file" });
+    const outPath = await invoke("choose_save_file", { defaultName: "coyote-recovery-qr.png", prompt: "Save Recovery QR Sheet (.png) — store separately from your .vault file", enforceDefaultExtension: true });
     if (outPath) {
       await invoke("save_recovery_png", { outPath, pngBase64 });
       notify("Recovery QR image saved. Move it off this computer or print and delete it.");
@@ -2047,7 +2062,7 @@ function resetRecoveryUnlock() {
   if (keychainMode) keychainMode.checked = Boolean(bootstrap.keychain_available);
   const sessionMode = document.querySelector('input[name="recovery-save-mode"][value="none"]');
   if (sessionMode && !bootstrap.keychain_available) sessionMode.checked = true;
-  const defaultPath = bootstrap.default_keyfile_path || bootstrap.default_vault_path;
+  const defaultPath = bootstrap.default_keyfile_path || "";
   setPathInput("recovery-restore-path", defaultPath);
   byId("recovery-unlock-error").hidden = true;
 }
@@ -2151,7 +2166,7 @@ async function scanRecoveryFrame() {
         const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
         const results = await detector.detect(video);
         decoded = results.find((result) => result.rawValue)?.rawValue || null;
-      } else {
+      } else if (navigator.userAgent.includes("Macintosh") || navigator.platform?.startsWith("Mac")) {
         const canvas = document.createElement("canvas");
         const scale = Math.min(1, 640 / video.videoWidth);
         canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
@@ -2161,6 +2176,11 @@ async function scanRecoveryFrame() {
         const png = canvas.toDataURL("image/png").split(",").pop() || "";
         decoded = await invoke("decode_qr_png_base64", { pngBase64: png });
         context?.clearRect(0, 0, canvas.width, canvas.height);
+      } else {
+        stopRecoveryCamera();
+        byId("recovery-camera-status").textContent = "Live camera QR decoding is unavailable in this WebView. Use Scan QR Photo or enter the printed code.";
+        byId("recovery-camera-status").hidden = false;
+        return;
       }
       if (decoded) {
         await acceptScannedCode(decoded);
