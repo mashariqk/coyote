@@ -12,6 +12,12 @@ Coyote is an open-source, local-first password manager written in Rust. It pairs
 
 ---
 
+## How Coyote Protects Your Vault
+
+![How Coyote Protects Your Vault & Items](docs/architecture.webp)
+
+---
+
 ## Launch the Desktop App (Quickstart)
 
 The desktop app runs in an isolated Cargo workspace (`apps/coyote-desktop/src-tauri`) with **zero `npm` or Node.js dependencies** and automatically launches `coyoted` in the background.
@@ -49,12 +55,6 @@ cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --
 - **Rich Vault Items & Live 2FA:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, live RFC 6238 TOTP codes, and 20-entry CRDT password history.
 - **Encrypted Files & Cloud-Folder Sync:** Store standalone files or login attachments (up to 4 MiB each) and sync personal or shared folders through iCloud Drive, Dropbox, Syncthing, or a NAS using blind channel IDs.
 - **Zero-Knowledge UI Boundary:** The desktop WebView never holds the Master Vault Key or a SQLite handle; secrets are decrypted on demand by `coyoted` and scrubbed on lock, close, or 20-second clipboard timeout.
-
----
-
-## How Coyote Protects Your Vault
-
-![How Coyote Protects Your Vault & Items](docs/architecture.webp)
 
 ---
 
