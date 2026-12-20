@@ -2296,7 +2296,7 @@ fn raw_qr_text(mut output: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, Stri
     Ok(Zeroizing::new(text.trim().to_owned()))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn decoded_output(output: Zeroizing<Vec<u8>>) -> Result<SensitiveString, String> {
     let text = raw_qr_text(output)?;
     extracted_recovery_code(text.as_str())
