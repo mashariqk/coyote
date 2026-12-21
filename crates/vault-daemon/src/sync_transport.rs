@@ -306,8 +306,19 @@ impl Coy2Directory {
             }
             return Err(VaultError::Crypto("invalid existing CAS blob"));
         }
-        Self::write_atomic(&path, bytes, false)?;
-        Ok(true)
+        match Self::write_atomic(&path, bytes, false) {
+            Ok(()) => Ok(true),
+            Err(_)
+                if fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                    metadata.is_file()
+                        && !metadata.file_type().is_symlink()
+                        && metadata.len() == coyote_vault_core::sync::CAS_BLOB_BYTES as u64
+                }) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn read_capsule(&self, recovery_key: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -625,11 +636,23 @@ fn unlink_ciphertext(path: &Path) -> Result<bool, VaultError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(VaultError::Io(error)),
     }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(VaultError::Io(error)),
+    let attempts = if cfg!(windows) { 20 } else { 1 };
+    for attempt in 0..attempts {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt + 1 < attempts =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(VaultError::Io(error)),
+        }
     }
+    Err(VaultError::Crypto(
+        "cloud ciphertext removal did not complete",
+    ))
 }
 
 pub fn read_coy2_file(path: &Path, maximum: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> {
