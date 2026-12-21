@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { PASSPHRASE_WORDS } from "./wordlist.js";
+import { COYOTE_ICON_DATA } from "./coyote-icon.js";
 
 const invoke = window.__TAURI__.core.invoke;
 const byId = (id) => document.getElementById(id);
+byId("coyote-logo-image").setAttribute("href", COYOTE_ICON_DATA);
+document.querySelectorAll("[data-coyote-artwork]").forEach((image) => { image.src = COYOTE_ICON_DATA; });
 const views = ["auth", "vault", "watchtower", "files", "folders", "security"];
 const titles = { auth: "Welcome to Coyote", vault: "Your vault", watchtower: "Watchtower", files: "Encrypted files", folders: "Shared folders", security: "Security & sync" };
 let bootstrap = { platform: "other" };
@@ -41,6 +44,9 @@ let lastVaultGeneration = null;
 let autoSyncView = null;
 let largeTypeState = null;
 let currentTags = [];
+let syncRecoveryKit = null;
+let syncRecoveryKitRequiresAck = false;
+let recoveryValidationGeneration = 0;
 
 function clearNotices() {
   if (noticeTimer) clearTimeout(noticeTimer);
@@ -395,6 +401,11 @@ function scrubAllSecrets() {
   resetAllPasswordVisibility();
   stopRecoveryCamera();
   scrubRecoveryQr();
+  scrubSyncRecoveryKit();
+  byId("bootstrap-recovery-key").value = "";
+  byId("bootstrap-master-password").value = "";
+  byId("setup-master-password").value = "";
+  byId("rotate-sync-password").value = "";
   scrubDetail();
   const hadFallbackTimer = Boolean(copyTimer);
   copyGeneration += 1;
@@ -424,6 +435,7 @@ function showView(name, preserveNotices = false) {
   const changed = name !== currentView;
   if (changed && !preserveNotices) clearNotices();
   if (changed) {
+    if (activeModal === "sync-recovery-kit-modal") closeModal(false, true);
     clearLargeType();
     closeInspectorMenu();
     scrubDetail();
@@ -1128,7 +1140,12 @@ function openModal(id, formId) {
   if (target) target.focus();
 }
 
-function closeModal(transitioningToAnotherModal = false) {
+function closeModal(transitioningToAnotherModal = false, force = false) {
+  if (!force && activeModal === "sync-recovery-kit-modal" && syncRecoveryKitRequiresAck && !byId("sync-recovery-ack").checked) {
+    notify("Confirm that you saved the Sync Recovery Key before closing.");
+    return;
+  }
+  if (activeModal === "sync-recovery-kit-modal") scrubSyncRecoveryKit();
   if (activeModal === "generator-modal") clearGenerator();
   if (activeModal === "quick-access-modal") {
     byId("quick-access-search").value = "";
@@ -1174,7 +1191,7 @@ function closeModal(transitioningToAnotherModal = false) {
 
 function closeAllModals() {
   recoveryReturnEmergency = false;
-  if (activeModal) closeModal();
+  if (activeModal) closeModal(false, true);
   byId("emergency-keyfile-modal").hidden = true;
   byId("modal-backdrop").hidden = true;
 }
@@ -1903,22 +1920,6 @@ byId("change-current-keyfile").addEventListener("click", () => {
   configureCurrentAuth();
 });
 
-byId("sync-export-action").addEventListener("click", async () => {
-  const outPath = await invoke("choose_save_file", { defaultName: "coyote.sync.json", prompt: "Export personal encrypted sync", enforceDefaultExtension: true });
-  if (!outPath) return;
-  try { await invoke("sync_export", { outPath }); notify("Encrypted sync file exported."); } catch (error) { notify(friendlyError(error), true); }
-});
-byId("sync-merge-action").addEventListener("click", async () => {
-  const inputPath = await invoke("choose_file", { prompt: "Import a personal encrypted sync file" });
-  if (!inputPath) return;
-  try {
-    const response = await invoke("sync_merge", { inputPath });
-    const report = response.report;
-    await refreshAll();
-    const skipped = report.skipped_invalid > 0 ? ` Skipped ${report.skipped_invalid} invalid or stale peer bundle(s).` : "";
-    notify(`Merged ${report.inserted} new, ${report.merged} updated items. ${report.unchanged} unchanged.${skipped}`);
-  } catch (error) { notify(friendlyError(error), true); }
-});
 async function syncWithDirectory(folderId) {
   const syncDir = await invoke("choose_directory", { prompt: "Choose a shared sync folder on iCloud, Drive, Syncthing, or a NAS" });
   if (!syncDir) return;
@@ -1929,7 +1930,6 @@ async function syncWithDirectory(folderId) {
     notify(`Directory sync complete: ${response.report.inserted} new, ${response.report.merged} merged, ${response.report.unchanged} unchanged.${skipped}`);
   } catch (error) { notify(friendlyError(error), true); }
 }
-byId("directory-sync-action").addEventListener("click", () => syncWithDirectory(null));
 byId("folder-sync-dir-action").addEventListener("click", () => {
   if (!byId("folder-sync-id").value) { notify("Create a shared folder first.", true); return; }
   syncWithDirectory(byId("folder-sync-id").value);
@@ -3751,16 +3751,122 @@ async function run1PuxImport(dryRun) {
   }
 }
 
+function openSyncBootstrap() {
+  clearNotices();
+  setPathInput("bootstrap-sync-dir", "");
+  setPathInput("bootstrap-vault-path", bootstrap.suggested_init_vault_path || bootstrap.default_vault_path || "coyote.vault");
+  byId("bootstrap-recovery-key").value = "";
+  byId("bootstrap-master-password").value = "";
+  byId("bootstrap-key-validity").textContent = "Enter or load your CYT2 key.";
+  delete byId("bootstrap-key-validity").dataset.valid;
+  byId("bootstrap-use-keychain").checked = bootstrap.keychain_available !== false;
+  byId("bootstrap-use-keychain").disabled = bootstrap.keychain_available === false;
+  byId("bootstrap-biometric-row").hidden = !inspection?.biometric_available;
+  byId("bootstrap-biometric-label").textContent = `Enable ${biometricName()} on this device`;
+  byId("bootstrap-enable-biometric").checked = false;
+  openModal("sync-bootstrap-modal");
+}
+
+function openSyncSetup() {
+  setPathInput("setup-sync-dir", pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir || "");
+  byId("setup-master-password").value = "";
+  byId("setup-auto-sync").checked = true;
+  openModal("sync-setup-modal");
+}
+
+async function validateBootstrapRecoveryKey() {
+  const input = byId("bootstrap-recovery-key");
+  const cleaned = input.value.toUpperCase().replace(/[\t\r\n ]/g, "");
+  if (cleaned !== input.value) input.value = cleaned;
+  const generation = ++recoveryValidationGeneration;
+  const compactLength = cleaned.replace(/^CYT2-/, "").replaceAll("-", "").length;
+  const badge = byId("bootstrap-key-validity");
+  if (compactLength !== 60) {
+    badge.textContent = compactLength ? "Recovery key is incomplete." : "Enter or load your CYT2 key.";
+    badge.dataset.valid = "false";
+    return false;
+  }
+  badge.textContent = "Checking public CRC…";
+  badge.dataset.valid = "false";
+  try {
+    const valid = await invoke("inspect_sync_recovery_key", { recoveryKey: cleaned });
+    if (generation !== recoveryValidationGeneration || input.value !== cleaned) return false;
+    badge.textContent = valid ? "Recovery key checksum verified." : "Recovery key checksum does not match.";
+    badge.dataset.valid = String(valid);
+    return valid;
+  } catch (error) {
+    if (generation === recoveryValidationGeneration) badge.textContent = friendlyError(error);
+    return false;
+  }
+}
+
+function drawSyncRecoveryQr(kit) {
+  const canvas = byId("sync-recovery-qr-canvas");
+  const size = Number(kit.qr_size);
+  if (!Number.isInteger(size) || size < 1 || size > 177 || kit.qr_modules.length !== size * size) throw new Error("Invalid recovery QR matrix");
+  const ratio = Math.min(window.devicePixelRatio || 1, 3);
+  const scale = 8;
+  const logical = (size + 8) * scale;
+  canvas.width = Math.round(logical * ratio);
+  canvas.height = Math.round(logical * ratio);
+  const context = canvas.getContext("2d");
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, logical, logical);
+  context.fillStyle = "#111b2a";
+  for (let row = 0; row < size; row += 1) {
+    for (let column = 0; column < size; column += 1) {
+      if (kit.qr_modules[row * size + column]) context.fillRect((column + 4) * scale, (row + 4) * scale, scale, scale);
+    }
+  }
+}
+
+function scrubSyncRecoveryKit() {
+  syncRecoveryKit = null;
+  syncRecoveryKitRequiresAck = false;
+  byId("sync-recovery-key-text").textContent = "";
+  byId("sync-recovery-ack").checked = false;
+  const canvas = byId("sync-recovery-qr-canvas");
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function showSyncRecoveryKit(response, initialSetup) {
+  syncRecoveryKit = {
+    key: response.sync_recovery_key,
+    qr_modules: response.qr_modules,
+    qr_size: response.qr_size,
+  };
+  drawSyncRecoveryQr(syncRecoveryKit);
+  byId("sync-recovery-key-text").textContent = syncRecoveryKit.key;
+  syncRecoveryKitRequiresAck = Boolean(initialSetup);
+  byId("sync-recovery-ack-row").hidden = !initialSetup;
+  byId("sync-recovery-ack").checked = false;
+  byId("close-sync-recovery-kit").disabled = Boolean(initialSetup);
+  openModal("sync-recovery-kit-modal");
+}
+
+function activeSyncDirectory() {
+  return pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir || null;
+}
+
 function renderAutoSyncFromStatus() {
-  const path = pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir;
+  const path = activeSyncDirectory();
   const enabled = Boolean(currentStatus?.auto_sync_enabled ?? autoSyncView?.enabled);
+  const initialized = Boolean(currentStatus?.sync_initialized);
+  byId("sync-v2-setup").hidden = initialized;
+  byId("sync-v2-active").hidden = !initialized;
+  byId("sync-v2-status-pill").textContent = enabled
+    ? "Automatic Sync Active · Deduplicated COY2 Binary"
+    : "Sync Ready · Deduplicated COY2 Binary";
   byId("auto-sync-enabled").checked = enabled;
   byId("auto-sync-path").textContent = path ? formatFriendlyPath(path) : "No watched folder selected.";
   const lastSynced = autoSyncView?.last_synced_unix ?? currentStatus?.last_synced_unix;
   byId("auto-sync-status").textContent = enabled
     ? `Watching folder automatically${lastSynced ? ` · Last synced ${new Date(lastSynced * 1000).toLocaleString()}` : ""}`
-    : "Background sync is off.";
+    : initialized ? "Automatic sync is off. Use Sync Now whenever you choose." : "Set up Cloud Folder Sync to begin.";
   if (autoSyncView?.last_error) byId("auto-sync-status").textContent += ` · ${autoSyncView.last_error}`;
+  if (currentStatus?.sync_capsule_rekey_pending) byId("auto-sync-status").textContent += " · Recovery capsule update is pending while the folder is unavailable";
 }
 
 async function chooseAutoSyncDirectory() {
@@ -3774,10 +3880,14 @@ async function chooseAutoSyncDirectory() {
 }
 
 async function configureAutoSync(enabled) {
-  const syncDir = pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir || null;
+  const syncDir = activeSyncDirectory();
   if (enabled && !syncDir) {
     byId("auto-sync-enabled").checked = false;
     notify("Choose a sync folder before enabling automatic sync.", true);
+    return;
+  }
+  if (enabled && !currentStatus?.sync_initialized) {
+    openSyncSetup();
     return;
   }
   try {
@@ -3796,7 +3906,7 @@ async function configureAutoSync(enabled) {
 }
 
 async function syncNowAutomatic() {
-  const syncDir = pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir;
+  const syncDir = activeSyncDirectory();
   if (!syncDir) { notify("Choose a sync folder first.", true); return; }
   try {
     const response = await invoke("sync_directory", { syncDir, folderId: null });
@@ -3862,6 +3972,152 @@ byId("import-1pux-submit").addEventListener("click", () => run1PuxImport(false))
 for (const id of ["import-create-folders", "import-include-archived", "import-include-trashed"]) {
   byId(id).addEventListener("change", () => { if (pathValue("import-1pux-path")) run1PuxImport(true); });
 }
+byId("open-sync-bootstrap").addEventListener("click", openSyncBootstrap);
+byId("choose-bootstrap-sync-dir").addEventListener("click", async () => {
+  const selected = await invoke("choose_directory", { prompt: "Choose the Coyote cloud sync folder" });
+  if (selected) setPathInput("bootstrap-sync-dir", selected);
+});
+byId("choose-bootstrap-vault-path").addEventListener("click", async () => {
+  const selected = await invoke("choose_save_file", { defaultName: "coyote.vault", prompt: "Choose the new local vault destination", enforceDefaultExtension: true });
+  if (selected) setPathInput("bootstrap-vault-path", selected);
+});
+byId("bootstrap-recovery-key").addEventListener("input", validateBootstrapRecoveryKey);
+byId("load-bootstrap-recovery-kit").addEventListener("click", async () => {
+  const selected = await invoke("choose_file", { prompt: "Load a Coyote Sync Recovery Kit (.txt)" });
+  if (!selected) return;
+  try {
+    const recoveryKey = await invoke("load_sync_recovery_kit", { path: selected });
+    byId("bootstrap-recovery-key").value = recoveryKey;
+    await validateBootstrapRecoveryKey();
+  } catch (error) { formError("bootstrap-error", friendlyError(error)); }
+});
+byId("sync-bootstrap-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  clearNotices();
+  const submit = byId("bootstrap-submit");
+  if (submit.disabled) return;
+  try {
+    const valid = await validateBootstrapRecoveryKey();
+    if (!valid) {
+      formError("bootstrap-error", "Check the CYT2 recovery key. Its format or public CRC checksum is invalid.");
+      return;
+    }
+    const syncDir = pathValue("bootstrap-sync-dir");
+    const targetVaultPath = pathValue("bootstrap-vault-path");
+    if (!syncDir || !targetVaultPath) {
+      formError("bootstrap-error", "Choose both the cloud sync folder and a new local vault destination.");
+      return;
+    }
+    submit.disabled = true;
+    submit.textContent = "Verifying recovery capsule & syncing encrypted blocks…";
+    const response = await invoke("bootstrap_vault_from_sync_dir", {
+      syncDir,
+      targetVaultPath,
+      syncRecoveryKey: byId("bootstrap-recovery-key").value,
+      masterPassword: byId("bootstrap-master-password").value,
+      rememberInKeychain: byId("bootstrap-use-keychain").checked,
+      enrollBiometric: byId("bootstrap-enable-biometric").checked,
+      enableAutoSync: true,
+    });
+    closeModal();
+    userSwitchedVault = false;
+    setPathInput("unlock-vault-path", response.vault_path);
+    await refreshStatus();
+    await inspectSelectedVault();
+    notify(`Vault synchronized: ${response.imported_items} item(s) and ${response.imported_files} encrypted file(s).`);
+  } catch (error) {
+    formError("bootstrap-error", friendlyError(error));
+  } finally {
+    byId("bootstrap-master-password").value = "";
+    submit.disabled = false;
+    submit.textContent = "Bootstrap & Sync Vault";
+  }
+});
+byId("open-sync-setup").addEventListener("click", openSyncSetup);
+byId("choose-setup-sync-dir").addEventListener("click", async () => {
+  const selected = await invoke("choose_directory", { prompt: "Choose a folder for encrypted COY2 sync" });
+  if (selected) setPathInput("setup-sync-dir", selected);
+});
+byId("sync-setup-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const syncDir = pathValue("setup-sync-dir");
+  if (!syncDir) { notify("Choose a sync folder first.", true); return; }
+  await runForm(event.target, "Creating encrypted channel…", async () => {
+    const response = await invoke("init_sync_v2", {
+      syncDir,
+      masterPassword: byId("setup-master-password").value,
+      enableAutoSync: byId("setup-auto-sync").checked,
+    });
+    pendingAutoSyncDir = response.sync_dir;
+    if (currentStatus) {
+      currentStatus.sync_initialized = true;
+      currentStatus.auto_sync_dir = response.sync_dir;
+    }
+    closeModal();
+    await refreshStatus();
+    showSyncRecoveryKit(response, true);
+  });
+});
+byId("copy-sync-recovery-key").addEventListener("click", async () => {
+  if (syncRecoveryKit) await copy_secret(syncRecoveryKit.key, "Sync Recovery Key copied.");
+});
+byId("save-sync-recovery-kit").addEventListener("click", async () => {
+  if (!syncRecoveryKit) return;
+  const path = await invoke("choose_save_file", { defaultName: "coyote-sync-recovery.txt", prompt: "Save Sync Recovery Kit separately from your vault", enforceDefaultExtension: true });
+  if (!path) return;
+  try {
+    await invoke("save_sync_recovery_kit", {
+      path,
+      syncRecoveryKey: syncRecoveryKit.key,
+      qrModules: syncRecoveryKit.qr_modules,
+      qrSize: syncRecoveryKit.qr_size,
+    });
+    notify("Recovery Kit saved with private file permissions. Store it separately from your vault.");
+  } catch (error) { notify(friendlyError(error), true); }
+});
+byId("sync-recovery-ack").addEventListener("change", () => {
+  byId("close-sync-recovery-kit").disabled = syncRecoveryKitRequiresAck && !byId("sync-recovery-ack").checked;
+});
+byId("close-sync-recovery-kit").addEventListener("click", () => closeModal());
+byId("view-sync-recovery-kit").addEventListener("click", () => {
+  byId("sync-recovery-auth-password").value = "";
+  openModal("sync-recovery-auth-modal");
+});
+byId("sync-recovery-auth-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await runForm(event.target, "Verifying…", async () => {
+    const response = await invoke("export_sync_recovery_kit", { masterPassword: byId("sync-recovery-auth-password").value });
+    closeModal();
+    showSyncRecoveryKit(response, false);
+  });
+});
+byId("rotate-sync-keys").addEventListener("click", () => {
+  byId("rotate-sync-password").value = "";
+  byId("rotate-purge-old-channel").checked = false;
+  openModal("sync-rotate-modal");
+});
+byId("sync-rotate-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const syncDir = activeSyncDirectory();
+  if (!syncDir) { notify("Choose the active sync folder first.", true); return; }
+  await runForm(event.target, "Rotating encrypted channel…", async () => {
+    const response = await invoke("rotate_sync_channel", {
+      syncDir,
+      masterPassword: byId("rotate-sync-password").value,
+      purgeOldChannel: byId("rotate-purge-old-channel").checked,
+    });
+    closeModal();
+    await refreshStatus();
+    showSyncRecoveryKit(response, true);
+  });
+});
+byId("compact-sync-history").addEventListener("click", async () => {
+  const syncDir = activeSyncDirectory();
+  try {
+    const response = await invoke("compact_sync_directory", { syncDir });
+    notify(`Compacted ${response.compacted_ops} operation(s); reclaimed ${response.reclaimed_blobs} unreferenced CAS blob(s).`);
+  } catch (error) { notify(friendlyError(error), true); }
+});
 byId("choose-auto-sync-dir").addEventListener("click", chooseAutoSyncDirectory);
 byId("auto-sync-enabled").addEventListener("change", () => configureAutoSync(byId("auto-sync-enabled").checked));
 byId("sync-now-auto").addEventListener("click", syncNowAutomatic);

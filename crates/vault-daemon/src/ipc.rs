@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -19,7 +20,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::sync_transport::{
-    AutoSyncSettings, DirectorySyncTransport, ObservedPeers, RelayHelperTransport, SyncChannelKind,
+    AutoSyncSettings, Coy2Directory, ObservedPeers, RelayHelperTransport, SyncChannelKind,
     SyncTransport, TransportBundleEnvelope, is_invalid_peer_bundle_error, load_auto_sync_settings,
     locate_verified_relay_helper, sender_outbox_id, store_auto_sync_settings,
 };
@@ -47,7 +48,10 @@ use coyote_vault_core::{
         FORMAT_VERSION, KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors,
         Vault, validate_folder_name, validate_slot_label,
     },
-    sync::{EncryptedSyncBundle, HlcTimestamp, SyncMergeReport},
+    sync::{
+        BootstrapKdfProfile, EncryptedSyncBundle, HlcTimestamp, SyncMergeReport, SyncV2MergeReport,
+        decode_sync_recovery_key,
+    },
 };
 use secrecy::SecretString;
 use subtle::ConstantTimeEq;
@@ -96,6 +100,7 @@ pub struct ServerConfig {
     pub allow_soft_biometric: bool,
     pub kdf_params: KdfParams,
     pub relay_helper_path: Option<PathBuf>,
+    pub sync_blob_gc_grace: Duration,
 }
 
 impl ServerConfig {
@@ -108,6 +113,7 @@ impl ServerConfig {
             allow_soft_biometric: true,
             kdf_params: KdfParams::new_default()?,
             relay_helper_path: None,
+            sync_blob_gc_grace: Duration::from_secs(86_400),
         })
     }
 
@@ -133,6 +139,7 @@ struct ServerInner {
     keychain: Arc<dyn KeychainProvider>,
     relay_helper_path: Option<PathBuf>,
     kdf_params: KdfParams,
+    sync_blob_gc_grace: Duration,
     auto_sync: Mutex<AutoSyncSettings>,
     outbound_dirty: AtomicBool,
     last_local_mutation_ms: AtomicU64,
@@ -221,6 +228,7 @@ impl DaemonServer {
             keychain,
             relay_helper_path: config.relay_helper_path,
             kdf_params: config.kdf_params,
+            sync_blob_gc_grace: config.sync_blob_gc_grace,
             auto_sync: Mutex::new(auto_sync),
             outbound_dirty: AtomicBool::new(false),
             last_local_mutation_ms: AtomicU64::new(0),
@@ -1031,6 +1039,7 @@ fn process_request(
         DaemonRequest::UnlockWithFactors { .. }
             | DaemonRequest::UnlockWithRecoveryQr { .. }
             | DaemonRequest::UnlockWithBiometric { .. }
+            | DaemonRequest::BootstrapVaultFromSyncDir { .. }
     );
     let response = match request {
         DaemonRequest::Status => {
@@ -1049,6 +1058,12 @@ fn process_request(
             status.auto_sync_dir = auto_sync.sync_dir;
             let last_synced = inner.last_synced_unix.load(Ordering::SeqCst);
             status.last_synced_unix = (last_synced != 0).then_some(last_synced);
+            if status.state == SessionState::Unlocked {
+                let (initialized, rekey_pending) =
+                    lock_session(inner)?.with_vault_background(now, Vault::sync_status)?;
+                status.sync_initialized = initialized;
+                status.sync_capsule_rekey_pending = rekey_pending;
+            }
             Ok(DaemonResponse::Status { status })
         }
         DaemonRequest::InspectVault { ref vault_path } => inspect_vault(inner, vault_path),
@@ -1739,9 +1754,14 @@ fn process_request(
         } => {
             lock_session(inner)?.with_vault(now, |_| Ok(()))?;
             let sync_dir = validate_sync_directory(inner, sync_dir, now)?;
-            let transport = DirectorySyncTransport::new(sync_dir, &inner.state_dir)?;
-            let report = sync_with_transport(inner, &transport, folder_id, now, false, None)?;
-            Ok(DaemonResponse::SyncReport { report })
+            if let Some(folder_id) = folder_id {
+                let report =
+                    sync_shared_coy2_directory(inner, &sync_dir, folder_id, false, None, true)?;
+                Ok(DaemonResponse::SyncReport { report })
+            } else {
+                let report = sync_coy2_directory(inner, &sync_dir, false, None)?;
+                Ok(DaemonResponse::SyncReport { report })
+            }
         }
         DaemonRequest::RelaySync { folder_id } => {
             lock_session(inner)?.with_vault(now, |_| Ok(()))?;
@@ -1940,6 +1960,43 @@ fn process_request(
             enabled,
         } => configure_auto_sync(inner, sync_dir.as_ref(), enabled, now),
         DaemonRequest::GetAutoSyncStatus => Ok(auto_sync_response(inner)),
+        DaemonRequest::InitSyncV2 {
+            ref sync_dir,
+            ref master_password,
+            enable_auto_sync,
+        } => init_sync_v2(inner, sync_dir, master_password, enable_auto_sync, now),
+        DaemonRequest::BootstrapVaultFromSyncDir {
+            ref sync_dir,
+            ref target_vault_path,
+            ref sync_recovery_key,
+            ref master_password,
+            remember_in_keychain,
+            enroll_biometric,
+            enable_auto_sync,
+        } => bootstrap_vault_from_sync_dir(
+            inner,
+            BootstrapSyncOptions {
+                sync_dir,
+                target_vault_path,
+                recovery_key: sync_recovery_key,
+                master_password,
+                remember_in_keychain,
+                enroll_biometric_requested: enroll_biometric,
+                enable_auto_sync,
+            },
+            now,
+        ),
+        DaemonRequest::ExportSyncRecoveryKit {
+            ref master_password,
+        } => export_sync_recovery_kit(inner, master_password, now),
+        DaemonRequest::RotateSyncChannel {
+            ref sync_dir,
+            ref master_password,
+            purge_old_channel,
+        } => rotate_sync_channel(inner, sync_dir, master_password, purge_old_channel, now),
+        DaemonRequest::CompactSyncDirectory { ref sync_dir } => {
+            compact_sync_directory(inner, sync_dir.as_ref(), now)
+        }
         DaemonRequest::CompactTombstones { max_age_ms } => {
             let count = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.compact_tombstones(max_age_ms))?;
@@ -2706,7 +2763,14 @@ fn rotate_master_password(
     if result.is_ok() {
         session.clear_soft_capsule();
     }
-    Ok(DaemonResponse::PasswordRotated { slot_id: result? })
+    let slot_id = result?;
+    drop(session);
+    if let Err(error) = flush_sync_capsule(inner, now, false)
+        && let Ok(mut slot) = inner.last_sync_error.lock()
+    {
+        *slot = Some(error.to_string());
+    }
+    Ok(DaemonResponse::PasswordRotated { slot_id })
 }
 
 fn revoke_slot(
@@ -3231,6 +3295,11 @@ fn configure_auto_sync(
         (None, true) => return Err(VaultError::Crypto("automatic sync requires a directory")),
         (_, false) => None,
     };
+    if enabled && !lock_session(inner)?.with_vault(now, |vault| Ok(vault.sync_status()?.0))? {
+        return Err(VaultError::Crypto(
+            "initialize cloud sync before enabling automatic sync",
+        ));
+    }
     let settings = AutoSyncSettings { enabled, sync_dir };
     store_auto_sync_settings(&inner.state_dir, &settings)?;
     let mut current = inner
@@ -3260,6 +3329,8 @@ fn request_mutates_vault(request: &DaemonRequest) -> bool {
     matches!(
         request,
         DaemonRequest::InitVault { .. }
+            | DaemonRequest::InitSyncV2 { .. }
+            | DaemonRequest::RotateSyncChannel { .. }
             | DaemonRequest::AddItem { .. }
             | DaemonRequest::UpdateItem { .. }
             | DaemonRequest::DeleteItem { .. }
@@ -3317,6 +3388,673 @@ fn note_sync_report(inner: &ServerInner, report: &SyncReportView) {
     }
 }
 
+fn sync_bootstrap_profile(inner: &ServerInner) -> BootstrapKdfProfile {
+    if inner.kdf_params.m_cost_kib == coyote_vault_core::crypto::MIN_TEST_M_COST_KIB {
+        BootstrapKdfProfile::Testing
+    } else {
+        BootstrapKdfProfile::Production
+    }
+}
+
+fn sync_recovery_qr(recovery_key: &str) -> Result<(Vec<bool>, u16), VaultError> {
+    let modules = coyote_vault_core::recovery_qr::encode_qr_v6_m(recovery_key)?;
+    let size = u16::try_from(coyote_vault_core::recovery_qr::QR_V6_MODULES)
+        .map_err(|_| VaultError::Serialization)?;
+    Ok((modules, size))
+}
+
+fn human_password_credentials(master_password: &SensitiveString) -> FactorCredentials {
+    FactorCredentials {
+        master_password: SensitiveString::new(master_password.as_str()),
+        keyfile_paths: Vec::new(),
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    }
+}
+
+fn init_sync_v2(
+    inner: &Arc<ServerInner>,
+    sync_dir: &Path,
+    master_password: &SensitiveString,
+    enable_auto_sync: bool,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    validate_master_password(master_password)?;
+    let sync_dir = validate_sync_directory(inner, sync_dir, now)?;
+    let credentials = human_password_credentials(master_password);
+    let verified = verify_human_credentials_for_security_op(inner, &credentials, now)?;
+    let prepared = verified.prepared;
+    let profile = sync_bootstrap_profile(inner);
+    let (recovery_key, capsule) = lock_session(inner)?.with_vault_mut(now, |vault| {
+        vault.init_sync_with_keyfile_and_profile(
+            master_password.as_str().as_bytes(),
+            prepared.keyfile.as_ref(),
+            profile,
+        )
+    })?;
+    let recovery = decode_sync_recovery_key(&recovery_key)?;
+    let transport = Coy2Directory::new(sync_dir.clone())?;
+    transport.write_capsule(&recovery, &capsule)?;
+    let checkpoint =
+        lock_session(inner)?.with_vault_mut(now, |vault| vault.export_sync_checkpoint(&[]))?;
+    let channel = lock_session(inner)?.with_vault(now, Vault::sync_channel_id_hex)?;
+    for blob in &checkpoint.blobs {
+        transport.write_blob(&channel, &blob.blob_id, &blob.bytes)?;
+    }
+    transport.write_operation(&channel, &checkpoint.token.frame_id, &checkpoint.frame)?;
+    lock_session(inner)?.with_vault_mut(now, |vault| vault.commit_sync_checkpoint(&checkpoint))?;
+    let settings = AutoSyncSettings {
+        enabled: enable_auto_sync,
+        sync_dir: Some(sync_dir.clone()),
+    };
+    store_auto_sync_settings(&inner.state_dir, &settings)?;
+    if let Ok(mut current) = inner.auto_sync.lock() {
+        *current = settings;
+    }
+    inner.outbound_dirty.store(false, Ordering::SeqCst);
+    inner
+        .last_synced_unix
+        .store(current_unix_seconds()?, Ordering::SeqCst);
+    let (qr_modules, qr_size) = sync_recovery_qr(&recovery_key)?;
+    Ok(DaemonResponse::SyncV2Initialized {
+        sync_dir,
+        blind_channel_id: channel,
+        sync_recovery_key: SensitiveString::new(recovery_key),
+        qr_modules,
+        qr_size,
+    })
+}
+
+fn export_sync_recovery_kit(
+    inner: &Arc<ServerInner>,
+    master_password: &SensitiveString,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    validate_master_password(master_password)?;
+    let credentials = human_password_credentials(master_password);
+    let verified = verify_human_credentials_for_security_op(inner, &credentials, now)?;
+    let (recovery_key, sync_epoch) = lock_session(inner)?.with_vault(now, |vault| {
+        vault.export_sync_recovery_key_with_keyfile(
+            master_password.as_str().as_bytes(),
+            verified.prepared.keyfile.as_ref(),
+        )
+    })?;
+    let (qr_modules, qr_size) = sync_recovery_qr(&recovery_key)?;
+    Ok(DaemonResponse::SyncRecoveryKitExported {
+        sync_recovery_key: SensitiveString::new(recovery_key),
+        qr_modules,
+        qr_size,
+        sync_epoch,
+    })
+}
+
+fn rotate_sync_channel(
+    inner: &Arc<ServerInner>,
+    sync_dir: &Path,
+    master_password: &SensitiveString,
+    purge_old_channel: bool,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    validate_master_password(master_password)?;
+    let sync_dir = validate_sync_directory(inner, sync_dir, now)?;
+    let credentials = human_password_credentials(master_password);
+    let verified = verify_human_credentials_for_security_op(inner, &credentials, now)?;
+    let old_channel = lock_session(inner)?.with_vault(now, Vault::sync_channel_id_hex)?;
+    let profile = sync_bootstrap_profile(inner);
+    let (recovery_key, capsule) = lock_session(inner)?.with_vault_mut(now, |vault| {
+        vault.rotate_sync_channel_with_keyfile(
+            master_password.as_str().as_bytes(),
+            verified.prepared.keyfile.as_ref(),
+            profile,
+        )
+    })?;
+    let recovery = decode_sync_recovery_key(&recovery_key)?;
+    let transport = Coy2Directory::new(sync_dir.clone())?;
+    transport.write_capsule(&recovery, &capsule)?;
+    let new_channel = lock_session(inner)?.with_vault(now, Vault::sync_channel_id_hex)?;
+    let checkpoint =
+        lock_session(inner)?.with_vault_mut(now, |vault| vault.export_sync_checkpoint(&[]))?;
+    for blob in &checkpoint.blobs {
+        transport.write_blob(&new_channel, &blob.blob_id, &blob.bytes)?;
+    }
+    transport.write_operation(&new_channel, &checkpoint.token.frame_id, &checkpoint.frame)?;
+    lock_session(inner)?.with_vault_mut(now, |vault| vault.commit_sync_checkpoint(&checkpoint))?;
+    if purge_old_channel && old_channel != new_channel {
+        transport.purge_channel(&old_channel)?;
+    }
+    let enabled = inner
+        .auto_sync
+        .lock()
+        .is_ok_and(|settings| settings.enabled);
+    let settings = AutoSyncSettings {
+        enabled,
+        sync_dir: Some(sync_dir.clone()),
+    };
+    store_auto_sync_settings(&inner.state_dir, &settings)?;
+    if let Ok(mut current) = inner.auto_sync.lock() {
+        *current = settings;
+    }
+    inner.outbound_dirty.store(false, Ordering::SeqCst);
+    let (qr_modules, qr_size) = sync_recovery_qr(&recovery_key)?;
+    Ok(DaemonResponse::SyncV2Initialized {
+        sync_dir,
+        blind_channel_id: new_channel,
+        sync_recovery_key: SensitiveString::new(recovery_key),
+        qr_modules,
+        qr_size,
+    })
+}
+
+fn validate_bootstrap_paths(
+    inner: &Arc<ServerInner>,
+    sync_dir: &Path,
+    target: &Path,
+) -> Result<(PathBuf, PathBuf), VaultError> {
+    let root = resolve_path_preserving_leaf(sync_dir)?;
+    let metadata = fs::symlink_metadata(&root)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(VaultError::Crypto("sync root must be a real directory"));
+    }
+    let root = fs::canonicalize(root)?;
+    let target = resolve_path_preserving_leaf(target)?;
+    validate_parent_directory(&target)?;
+    if target.symlink_metadata().is_ok() {
+        return Err(VaultError::Crypto("vault path already exists"));
+    }
+    let state = resolve_path_preserving_leaf(&inner.state_dir)?;
+    let runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
+    if target.starts_with(&state)
+        || target.starts_with(&runtime)
+        || target.starts_with(&root)
+        || root.starts_with(&state)
+        || root.starts_with(&runtime)
+    {
+        return Err(VaultError::Crypto(
+            "bootstrap paths overlap protected daemon state",
+        ));
+    }
+    Ok((root, target))
+}
+
+struct BootstrapSyncOptions<'a> {
+    sync_dir: &'a Path,
+    target_vault_path: &'a Path,
+    recovery_key: &'a SensitiveString,
+    master_password: &'a SensitiveString,
+    remember_in_keychain: bool,
+    enroll_biometric_requested: bool,
+    enable_auto_sync: bool,
+}
+
+fn bootstrap_vault_from_sync_dir(
+    inner: &Arc<ServerInner>,
+    options: BootstrapSyncOptions<'_>,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    let BootstrapSyncOptions {
+        sync_dir,
+        target_vault_path,
+        recovery_key,
+        master_password,
+        remember_in_keychain,
+        enroll_biometric_requested,
+        enable_auto_sync,
+    } = options;
+    validate_master_password(master_password)?;
+    if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
+        return Err(VaultError::Crypto("lock the active vault before bootstrap"));
+    }
+    if remember_in_keychain && !inner.keychain.is_available() {
+        return Err(VaultError::InvalidKeyfile(
+            "system keychain is unavailable".into(),
+        ));
+    }
+    let (sync_dir, target) = validate_bootstrap_paths(inner, sync_dir, target_vault_path)?;
+    let recovery = decode_sync_recovery_key(recovery_key.as_str())?;
+    let transport = Coy2Directory::new(sync_dir.clone())?;
+    let capsule = transport.read_capsule(&recovery)?;
+    let profile = sync_bootstrap_profile(inner);
+    let params = fresh_kdf_params(inner)?;
+    let generated_material = generate_keyfile_bytes()?;
+    let generated_factor =
+        coyote_vault_core::keyfile::derive_keyfile_slices_factor(&[generated_material.as_bytes()])?;
+    let keyfile_path = target.with_extension("key");
+    let mut vault = if remember_in_keychain {
+        Vault::create_from_bootstrap_capsule_with_keyfile(
+            &target,
+            master_password.as_str().as_bytes(),
+            recovery_key.as_str(),
+            &capsule,
+            params,
+            profile,
+            Some(&generated_factor),
+        )?
+    } else {
+        Vault::create_from_bootstrap_capsule_with_profile(
+            &target,
+            master_password.as_str().as_bytes(),
+            recovery_key.as_str(),
+            &capsule,
+            params,
+            profile,
+        )?
+    };
+    let state = vault.sync_state()?;
+    let channel = state
+        .channel
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let frames =
+        transport.all_operations(&channel.blind_channel_id_hex(), &channel.capsule_file_id())?;
+    let valid_frames = frames
+        .into_iter()
+        .filter(|frame| {
+            coyote_vault_core::sync::open_checkpoint(channel, &frame.id, &frame.bytes).is_ok()
+                || coyote_vault_core::sync::open_delta_op(channel, &frame.id, &frame.bytes).is_ok()
+        })
+        .collect::<Vec<_>>();
+    let blobs = BTreeMap::new();
+    vault.merge_sync_frames(&valid_frames, &blobs)?;
+    let pending = vault.sync_pending_blob_ids()?;
+    let blobs = transport.read_blobs(&channel.blind_channel_id_hex(), &pending)?;
+    vault.retry_pending_files(&blobs)?;
+    let imported_items = vault.list_summaries()?.len();
+    let imported_files = vault.list_files()?.len();
+    let slot_id = vault.unlocked_via_slot_id();
+    if remember_in_keychain
+        && let Err(error) = inner
+            .keychain
+            .store_slot_key(&slot_id, generated_material.as_str())
+    {
+        let _ = zero_wipe_and_remove_file(&target);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = target.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = zero_wipe_and_remove_file(&PathBuf::from(sidecar));
+        }
+        return Err(error);
+    }
+    let active_paths = if remember_in_keychain {
+        Vec::new()
+    } else {
+        vec![keyfile_path.clone()]
+    };
+    let active_factor = if remember_in_keychain {
+        generated_factor
+    } else {
+        derive_keyfiles_factor(&[keyfile_path.as_path()])?
+    };
+    let password = SecretString::from(master_password.as_str().to_owned());
+    lock_session(inner)?.adopt_vault(
+        vault,
+        target.clone(),
+        password,
+        Some(active_factor),
+        active_paths,
+        None,
+        None,
+        now,
+    )?;
+    if enroll_biometric_requested {
+        let current = FactorCredentials {
+            master_password: SensitiveString::new(master_password.as_str()),
+            keyfile_paths: if remember_in_keychain {
+                Vec::new()
+            } else {
+                vec![keyfile_path]
+            },
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        };
+        enroll_biometric(
+            inner,
+            "This device",
+            &current,
+            None,
+            false,
+            None,
+            &None,
+            now,
+        )?;
+    }
+    let settings = AutoSyncSettings {
+        enabled: enable_auto_sync,
+        sync_dir: Some(sync_dir),
+    };
+    store_auto_sync_settings(&inner.state_dir, &settings)?;
+    if let Ok(mut current) = inner.auto_sync.lock() {
+        *current = settings;
+    }
+    inner.outbound_dirty.store(false, Ordering::SeqCst);
+    inner
+        .last_synced_unix
+        .store(current_unix_seconds()?, Ordering::SeqCst);
+    Ok(DaemonResponse::VaultBootstrappedFromSync {
+        vault_path: target,
+        imported_items,
+        imported_files,
+        used_keychain: remember_in_keychain,
+        biometric_enrolled: enroll_biometric_requested,
+    })
+}
+
+fn sync_shared_coy2_directory(
+    inner: &Arc<ServerInner>,
+    sync_dir: &Path,
+    folder_id: Uuid,
+    background: bool,
+    mut observed: Option<&mut ObservedPeers>,
+    push: bool,
+) -> Result<SyncReportView, VaultError> {
+    let now = Instant::now();
+    let transport = Coy2Directory::new(sync_dir.to_path_buf())?;
+    let (channel, discovery) = sync_read(inner, now, background, |vault| {
+        Ok((
+            vault.shared_folder_sync_channel_id(&folder_id)?.to_hex(),
+            vault.shared_folder_discovery_key(&folder_id)?,
+        ))
+    })?;
+    let incoming = if let Some(observed) = observed.as_deref_mut() {
+        transport.stable_operations(
+            &channel,
+            &[0u8; 16],
+            &std::collections::BTreeSet::new(),
+            Some(folder_id),
+            observed,
+        )?
+    } else {
+        transport
+            .all_operations(&channel, &[0u8; 16])?
+            .into_iter()
+            .map(|frame| (frame, PathBuf::new()))
+            .collect()
+    };
+    let mut bundles = Vec::new();
+    let mut total = SyncReportView::default();
+    for (frame, path) in incoming {
+        match coyote_vault_core::sync::open_shared_folder_frame(
+            &discovery,
+            &frame.id,
+            &frame.bytes,
+            false,
+        )
+        .or_else(|_| {
+            coyote_vault_core::sync::open_shared_folder_frame(
+                &discovery,
+                &frame.id,
+                &frame.bytes,
+                true,
+            )
+        }) {
+            Ok(bundle) => bundles.push((bundle, path)),
+            Err(_) => {
+                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                if let Some(observed) = observed.as_deref_mut() {
+                    transport.mark_operation_observed(observed, Some(folder_id), &path);
+                }
+            }
+        }
+    }
+    bundles.sort_by_key(|(bundle, _)| (bundle.recipient_grants.is_empty(), bundle.key_epoch));
+    for (bundle, path) in bundles {
+        let result = sync_write(inner, now, background, |vault| {
+            Ok(vault.merge_shared_folder_bundle(&bundle))
+        })?;
+        if let Some(observed) = observed.as_deref_mut() {
+            transport.mark_operation_observed(observed, Some(folder_id), &path);
+        }
+        match result {
+            Ok(report) => accumulate_sync_report(&mut total, report),
+            Err(error) if is_invalid_peer_bundle_error(&error) => {
+                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if total.inserted > 0 || total.merged > 0 {
+        inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+    }
+    if push {
+        let bundle = sync_read(inner, now, background, |vault| {
+            vault.export_shared_folder_bundle(&folder_id)
+        })?;
+        let frame_id = *Uuid::new_v4().as_bytes();
+        let frame = coyote_vault_core::sync::seal_shared_folder_frame(
+            &discovery, &frame_id, &bundle, false,
+        )?;
+        let path = transport.write_operation(&channel, &frame_id, &frame)?;
+        if let Some(observed) = observed
+            && let Ok(metadata) = fs::symlink_metadata(&path)
+        {
+            observed.insert(
+                (Some(folder_id), path),
+                (metadata.len(), metadata.modified().ok(), true),
+            );
+        }
+    }
+    inner
+        .last_synced_unix
+        .store(current_unix_seconds()?, Ordering::SeqCst);
+    Ok(total)
+}
+
+fn flush_sync_capsule(
+    inner: &Arc<ServerInner>,
+    now: Instant,
+    background: bool,
+) -> Result<bool, VaultError> {
+    let Some(sync_dir) = inner
+        .auto_sync
+        .lock()
+        .ok()
+        .and_then(|settings| settings.sync_dir.clone())
+    else {
+        return Ok(false);
+    };
+    let pending = sync_read(inner, now, background, |vault| {
+        let state = vault.sync_state()?;
+        Ok((
+            state.capsule_rekey_pending,
+            state.pending_capsule.clone(),
+            state.channel.clone(),
+        ))
+    })?;
+    let (true, Some(capsule), Some(channel)) = pending else {
+        return Ok(false);
+    };
+    let transport = Coy2Directory::new(sync_dir)?;
+    transport.write_capsule(&channel.sync_recovery_key, &capsule)?;
+    sync_write(inner, now, background, |vault| {
+        vault.set_sync_capsule_rekey_pending(false)
+    })?;
+    inner
+        .last_synced_unix
+        .store(current_unix_seconds()?, Ordering::SeqCst);
+    Ok(true)
+}
+
+fn accumulate_binary_report(total: &mut SyncV2MergeReport, report: SyncV2MergeReport) {
+    total.inserted = total.inserted.saturating_add(report.inserted);
+    total.merged = total.merged.saturating_add(report.merged);
+    total.unchanged = total.unchanged.saturating_add(report.unchanged);
+    total.imported_files = total.imported_files.saturating_add(report.imported_files);
+    total.pending_files = total.pending_files.saturating_add(report.pending_files);
+    total.applied_frames = total.applied_frames.saturating_add(report.applied_frames);
+}
+
+fn binary_report_view(report: &SyncV2MergeReport) -> SyncReportView {
+    SyncReportView {
+        inserted: report.inserted,
+        merged: report.merged,
+        unchanged: report.unchanged,
+        skipped_invalid: 0,
+    }
+}
+
+fn sync_coy2_directory(
+    inner: &Arc<ServerInner>,
+    sync_dir: &Path,
+    background: bool,
+    mut observed: Option<&mut ObservedPeers>,
+) -> Result<SyncReportView, VaultError> {
+    let now = Instant::now();
+    flush_sync_capsule(inner, now, background)?;
+    let transport = Coy2Directory::new(sync_dir.to_path_buf())?;
+    let generation_at_start = inner.vault_generation.load(Ordering::SeqCst);
+    let (channel_id, capsule_id, applied, channel) = sync_read(inner, now, background, |vault| {
+        let state = vault.sync_state()?;
+        let channel = state
+            .channel
+            .clone()
+            .ok_or(VaultError::Crypto("cloud sync has not been initialized"))?;
+        Ok((
+            channel.blind_channel_id_hex(),
+            channel.capsule_file_id(),
+            state.applied_op_ids.clone(),
+            channel,
+        ))
+    })?;
+    let pending = sync_read(inner, now, background, Vault::sync_pending_blob_ids)?;
+    let blob_frames = transport.read_blobs(&channel_id, &pending)?;
+    let incoming = if let Some(observed) = observed.as_deref_mut() {
+        transport.stable_operations(&channel_id, &capsule_id, &applied, None, observed)?
+    } else {
+        transport
+            .all_operations(&channel_id, &capsule_id)?
+            .into_iter()
+            .map(|frame| (frame, PathBuf::new()))
+            .collect()
+    };
+    let mut valid = Vec::new();
+    let mut skipped_invalid = 0usize;
+    for (frame, path) in incoming {
+        let valid_frame =
+            coyote_vault_core::sync::open_checkpoint(&channel, &frame.id, &frame.bytes).is_ok()
+                || coyote_vault_core::sync::open_delta_op(&channel, &frame.id, &frame.bytes)
+                    .is_ok();
+        if valid_frame {
+            valid.push(frame);
+        } else {
+            skipped_invalid = skipped_invalid.saturating_add(1);
+            if let Some(observed) = observed.as_deref_mut() {
+                transport.mark_operation_observed(observed, None, &path);
+            }
+        }
+    }
+    let mut total = sync_write(inner, now, background, |vault| {
+        vault.merge_sync_frames(&valid, &blob_frames)
+    })?;
+    let pending = sync_read(inner, now, background, Vault::sync_pending_blob_ids)?;
+    let blob_frames = transport.read_blobs(&channel_id, &pending)?;
+    if !pending.is_empty() && pending.iter().all(|id| blob_frames.contains_key(id)) {
+        let retried = sync_write(inner, now, background, |vault| {
+            vault.retry_pending_files(&blob_frames)
+        })?;
+        accumulate_binary_report(&mut total, retried);
+    }
+    if total.inserted > 0 || total.merged > 0 {
+        inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+    }
+    if !background || inner.outbound_dirty.load(Ordering::SeqCst) {
+        let export = sync_write(inner, now, background, Vault::export_sync_delta)?;
+        if let Some(export) = export {
+            for blob in &export.blobs {
+                transport.write_blob(&channel_id, &blob.blob_id, &blob.bytes)?;
+            }
+            transport.write_operation(&channel_id, &export.token.frame_id, &export.frame)?;
+            sync_write(inner, now, background, |vault| {
+                vault.commit_sync_delta(&export.token)
+            })?;
+        }
+    }
+    if background && inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+        inner.outbound_dirty.store(false, Ordering::SeqCst);
+    }
+    inner
+        .last_synced_unix
+        .store(current_unix_seconds()?, Ordering::SeqCst);
+    if background && transport.operation_ids(&channel_id, &capsule_id)?.len() > 32 {
+        compact_coy2(inner, &transport, true)?;
+    }
+    let mut view = binary_report_view(&total);
+    view.skipped_invalid = skipped_invalid;
+    Ok(view)
+}
+
+fn compact_coy2(
+    inner: &Arc<ServerInner>,
+    transport: &Coy2Directory,
+    background: bool,
+) -> Result<(usize, usize), VaultError> {
+    let now = Instant::now();
+    let (channel, capsule, applied) = sync_read(inner, now, background, |vault| {
+        let state = vault.sync_state()?;
+        Ok((
+            vault.sync_channel_id_hex()?,
+            vault.sync_capsule_file_id_hex()?,
+            state.applied_op_ids.clone(),
+        ))
+    })?;
+    let capsule_id = coyote_vault_core::sync::parse_hex_array::<16>(&capsule)?;
+    let candidates = transport
+        .operation_ids(&channel, &capsule_id)?
+        .into_iter()
+        .filter(|id| applied.contains(id))
+        .collect::<Vec<_>>();
+    let export = sync_write(inner, now, background, |vault| {
+        vault.export_sync_checkpoint(&candidates)
+    })?;
+    let referenced = export
+        .blobs
+        .iter()
+        .map(|blob| blob.blob_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    for blob in &export.blobs {
+        transport.write_blob(&channel, &blob.blob_id, &blob.bytes)?;
+    }
+    transport.write_operation(&channel, &export.token.frame_id, &export.frame)?;
+    sync_write(inner, now, background, |vault| {
+        vault.commit_sync_checkpoint(&export)
+    })?;
+    let compacted = transport.delete_operations(&channel, &candidates)?;
+    let reclaimed =
+        transport.garbage_collect_blobs(&channel, &referenced, inner.sync_blob_gc_grace)?;
+    inner.outbound_dirty.store(false, Ordering::SeqCst);
+    inner
+        .last_synced_unix
+        .store(current_unix_seconds()?, Ordering::SeqCst);
+    Ok((compacted, reclaimed))
+}
+
+fn compact_sync_directory(
+    inner: &Arc<ServerInner>,
+    sync_dir: Option<&PathBuf>,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    lock_session(inner)?.with_vault(now, |_| Ok(()))?;
+    let configured = inner
+        .auto_sync
+        .lock()
+        .ok()
+        .and_then(|settings| settings.sync_dir.clone());
+    let path = sync_dir
+        .cloned()
+        .or(configured)
+        .ok_or(VaultError::Crypto("compact requires a sync directory"))?;
+    let root = validate_sync_directory(inner, &path, now)?;
+    let _ = sync_coy2_directory(inner, &root, false, None)?;
+    let transport = Coy2Directory::new(root)?;
+    let (compacted_ops, reclaimed_blobs) = compact_coy2(inner, &transport, false)?;
+    Ok(DaemonResponse::SyncDirectoryCompacted {
+        compacted_ops,
+        reclaimed_blobs,
+    })
+}
+
 fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Result<(), VaultError> {
     let settings = inner
         .auto_sync
@@ -3329,14 +4067,20 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
     let sync_dir = settings
         .sync_dir
         .ok_or(VaultError::Crypto("automatic sync requires a directory"))?;
-    let transport = DirectorySyncTransport::new(sync_dir, &inner.state_dir)?;
-    let now = Instant::now();
-    let folders = lock_session(inner)?.with_vault_background(now, Vault::list_shared_folders)?;
-    for folder_id in
-        std::iter::once(None).chain(folders.into_iter().map(|folder| Some(folder.folder_id)))
-    {
-        let report = sync_with_transport(inner, &transport, folder_id, now, true, Some(observed))?;
-        note_sync_report(inner, &report);
+    let sync_dir = validate_sync_directory(inner, &sync_dir, Instant::now())?;
+    let outbound_pending = inner.outbound_dirty.load(Ordering::SeqCst);
+    let _report = sync_coy2_directory(inner, &sync_dir, true, Some(observed))?;
+    let folders =
+        lock_session(inner)?.with_vault_background(Instant::now(), Vault::list_shared_folders)?;
+    for folder in folders {
+        let _ = sync_shared_coy2_directory(
+            inner,
+            &sync_dir,
+            folder.folder_id,
+            true,
+            Some(observed),
+            outbound_pending,
+        )?;
     }
     Ok(())
 }
@@ -3588,6 +4332,7 @@ fn error_response(error: VaultError) -> DaemonResponse {
         | VaultError::ItemNotFound(_)
         | VaultError::FileNotFound(_)
         | VaultError::FolderNotFound(_) => DaemonErrorKind::Authentication,
+        VaultError::InvalidSyncRecoveryKey => DaemonErrorKind::InvalidInput,
         VaultError::Io(_) | VaultError::MemoryLock(_) | VaultError::Rng => {
             DaemonErrorKind::Unavailable
         }

@@ -28,6 +28,8 @@ pub enum VaultError {
     Storage(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("invalid Sync v2 recovery key format or checksum")]
+    InvalidSyncRecoveryKey,
     #[error("invalid keyfile: {0}")]
     InvalidKeyfile(String),
     #[error("hardware security key error: {0}")]

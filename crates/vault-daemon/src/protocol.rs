@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub const DAEMON_PROTOCOL_REVISION: u32 = 8;
+pub const DAEMON_PROTOCOL_REVISION: u32 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +51,8 @@ pub struct DaemonStatus {
     pub auto_sync_enabled: bool,
     pub auto_sync_dir: Option<PathBuf>,
     pub last_synced_unix: Option<i64>,
+    pub sync_initialized: bool,
+    pub sync_capsule_rekey_pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +118,21 @@ impl std::fmt::Debug for SensitiveString {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("SensitiveString([REDACTED])")
     }
+}
+
+pub fn extract_valid_sync_recovery_key(text: &str) -> Option<SensitiveString> {
+    for (start, _) in text.match_indices("CYT2") {
+        let Some(end) = start.checked_add(76) else {
+            continue;
+        };
+        let Some(candidate) = text.get(start..end) else {
+            continue;
+        };
+        if coyote_vault_core::sync::decode_sync_recovery_key(candidate).is_ok() {
+            return Some(SensitiveString::new(candidate));
+        }
+    }
+    None
 }
 
 pub fn extract_valid_recovery_qr(text: &str) -> Option<SensitiveString> {
@@ -820,6 +837,31 @@ pub enum DaemonRequest {
         enabled: bool,
     },
     GetAutoSyncStatus,
+    InitSyncV2 {
+        sync_dir: PathBuf,
+        master_password: SensitiveString,
+        enable_auto_sync: bool,
+    },
+    BootstrapVaultFromSyncDir {
+        sync_dir: PathBuf,
+        target_vault_path: PathBuf,
+        sync_recovery_key: SensitiveString,
+        master_password: SensitiveString,
+        remember_in_keychain: bool,
+        enroll_biometric: bool,
+        enable_auto_sync: bool,
+    },
+    ExportSyncRecoveryKit {
+        master_password: SensitiveString,
+    },
+    RotateSyncChannel {
+        sync_dir: PathBuf,
+        master_password: SensitiveString,
+        purge_old_channel: bool,
+    },
+    CompactSyncDirectory {
+        sync_dir: Option<PathBuf>,
+    },
     CompactTombstones {
         max_age_ms: u64,
     },
@@ -974,6 +1016,30 @@ pub enum DaemonResponse {
         sync_dir: Option<PathBuf>,
         last_synced_unix: Option<i64>,
         last_error: Option<String>,
+    },
+    SyncV2Initialized {
+        sync_dir: PathBuf,
+        blind_channel_id: String,
+        sync_recovery_key: SensitiveString,
+        qr_modules: Vec<bool>,
+        qr_size: u16,
+    },
+    VaultBootstrappedFromSync {
+        vault_path: PathBuf,
+        imported_items: usize,
+        imported_files: usize,
+        used_keychain: bool,
+        biometric_enrolled: bool,
+    },
+    SyncRecoveryKitExported {
+        sync_recovery_key: SensitiveString,
+        qr_modules: Vec<bool>,
+        qr_size: u16,
+        sync_epoch: u64,
+    },
+    SyncDirectoryCompacted {
+        compacted_ops: usize,
+        reclaimed_blobs: usize,
     },
     Ack,
     Shutdown,
@@ -1174,6 +1240,21 @@ impl Drop for DaemonRequest {
                 new_fido2_pin.zeroize();
             }
             Self::SetRelayToken { token } => token.zeroize(),
+            Self::InitSyncV2 {
+                master_password, ..
+            }
+            | Self::RotateSyncChannel {
+                master_password, ..
+            }
+            | Self::ExportSyncRecoveryKit { master_password } => master_password.zeroize(),
+            Self::BootstrapVaultFromSyncDir {
+                sync_recovery_key,
+                master_password,
+                ..
+            } => {
+                sync_recovery_key.zeroize();
+                master_password.zeroize();
+            }
             Self::CreatePersonalFolder { name } | Self::RenamePersonalFolder { name, .. } => {
                 name.zeroize();
             }
@@ -1236,6 +1317,7 @@ impl Drop for DaemonRequest {
             | Self::Import1PuxFromPath { .. }
             | Self::ConfigureAutoSync { .. }
             | Self::GetAutoSyncStatus
+            | Self::CompactSyncDirectory { .. }
             | Self::CompactTombstones { .. } => {}
         }
     }
@@ -1313,6 +1395,17 @@ impl Drop for DaemonResponse {
             Self::Watchtower { report } => report.zeroize(),
             Self::SecretValue { value } => value.zeroize(),
             Self::AutoSyncConfigured { last_error, .. } => last_error.zeroize(),
+            Self::SyncV2Initialized {
+                sync_recovery_key,
+                blind_channel_id,
+                ..
+            } => {
+                sync_recovery_key.zeroize();
+                blind_channel_id.zeroize();
+            }
+            Self::SyncRecoveryKitExported {
+                sync_recovery_key, ..
+            } => sync_recovery_key.zeroize(),
             Self::Error { message, .. } => message.zeroize(),
             Self::Unlocked { .. }
             | Self::RecoveryQrInspection { .. }
@@ -1335,6 +1428,8 @@ impl Drop for DaemonResponse {
             | Self::PersonalFolderUpdated { .. }
             | Self::TrashEmptied { .. }
             | Self::OnePuxImported { .. }
+            | Self::VaultBootstrappedFromSync { .. }
+            | Self::SyncDirectoryCompacted { .. }
             | Self::Ack
             | Self::Shutdown => {}
         }

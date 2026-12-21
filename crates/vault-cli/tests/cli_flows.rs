@@ -282,7 +282,7 @@ fn protected_auth_output_fails_before_password_prompt() {
     let directory = TempDir::new().unwrap();
     let output = Command::new(binary())
         .current_dir(directory.path())
-        .args(["sync", "export", "--out", "bad.auth"])
+        .args(["sync", "init", "--dir", ".", "--save-kit", "bad.auth"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -324,7 +324,7 @@ fn sync_and_folder_paths_fail_before_password_prompts() {
     let missing_output = directory.path().join("missing/sync.json");
     let sync_export = Command::new(binary())
         .current_dir(directory.path())
-        .args(["sync", "export", "--out"])
+        .args(["sync", "init", "--dir", ".", "--save-kit"])
         .arg(&missing_output)
         .output()
         .unwrap();
@@ -334,11 +334,13 @@ fn sync_and_folder_paths_fail_before_password_prompts() {
 
     let sync_merge = Command::new(binary())
         .current_dir(directory.path())
-        .args(["sync", "merge", "missing.json"])
+        .args(["sync", "bootstrap", "--dir", ".", "--stdin"])
         .output()
         .unwrap();
     assert!(!sync_merge.status.success());
-    assert!(String::from_utf8_lossy(&sync_merge.stderr).contains("cannot access input file"));
+    assert!(
+        String::from_utf8_lossy(&sync_merge.stderr).contains("expected 2 non-empty secret line")
+    );
     assert!(!String::from_utf8_lossy(&sync_merge.stderr).contains("Master Password"));
 
     let folder_invite = Command::new(binary())

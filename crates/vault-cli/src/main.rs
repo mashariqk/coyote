@@ -5,7 +5,7 @@
 mod import_kdbx;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
@@ -41,10 +41,9 @@ use coyote_vault_core::{
     },
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
-        FORMAT_VERSION, KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors,
-        Vault, validate_folder_name, validate_slot_label,
+        KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
+        validate_folder_name, validate_slot_label,
     },
-    sync::EncryptedSyncBundle,
 };
 use coyote_vault_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse,
@@ -57,10 +56,10 @@ use coyote_vault_daemon::{
     keychain::{
         KeychainProvider, SystemKeychainProvider, keychain_directory, load_slot_locked_key,
     },
-    protocol::{FactorCredentials, SyncReportView},
+    protocol::FactorCredentials,
     sync_transport::{
-        DirectorySyncTransport, SyncChannelKind, SyncTransport, TransportBundleEnvelope,
-        is_invalid_peer_bundle_error,
+        Coy2Directory, is_invalid_peer_bundle_error, load_auto_sync_settings,
+        store_auto_sync_settings,
     },
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -419,19 +418,39 @@ enum SlotCommand {
 
 #[derive(Debug, Subcommand)]
 enum SyncCommand {
-    Export {
+    Init {
         #[arg(long)]
-        out: PathBuf,
+        dir: PathBuf,
+        #[arg(long)]
+        save_kit: Option<PathBuf>,
+        #[arg(long)]
+        no_auto_sync: bool,
+        #[arg(long)]
+        password_stdin: bool,
     },
-    Merge {
-        path: PathBuf,
+    Bootstrap {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        no_keychain: bool,
+        #[arg(long)]
+        no_auto_sync: bool,
+        #[arg(long)]
+        stdin: bool,
     },
     Dir {
         dir: PathBuf,
     },
     Compact {
-        #[arg(long, default_value_t = 30)]
-        older_than_days: u64,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    RecoveryKit,
+    Rotate {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        purge_old: bool,
     },
 }
 
@@ -1744,7 +1763,7 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
     }
 }
 
-fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyhow::Result<()> {
+fn validate_sync_root_cli(cli: &Cli, directory: &Path) -> anyhow::Result<PathBuf> {
     let metadata = fs::symlink_metadata(directory)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         bail!("sync root must be a real existing directory");
@@ -1774,141 +1793,407 @@ fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyho
     if root == vault {
         bail!("sync directory cannot be the active vault file");
     }
-    let mut session = unlock_session(cli)?;
-    let (channel_id_hex, kind) = match folder_id {
-        Some(folder_id) => (
-            session
-                .vault
-                .shared_folder_sync_channel_id(&folder_id)?
-                .to_hex(),
-            SyncChannelKind::SharedFolder,
-        ),
-        None => (
-            session.vault.personal_sync_channel_id()?.to_hex(),
-            SyncChannelKind::Personal,
-        ),
-    };
-    let transport = DirectorySyncTransport::new(root, &state_dir)?;
-    let local_outbox_id = transport.sender_outbox_id();
-    let envelopes = transport.pull_bundles(&channel_id_hex)?;
-    let mut total = SyncReportView::default();
-    if folder_id.is_some() {
-        let mut bundles = Vec::new();
-        for envelope in envelopes {
-            if envelope.sender_outbox_id == local_outbox_id {
-                continue;
-            }
-            if envelope.channel_kind != SyncChannelKind::SharedFolder {
-                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                continue;
-            }
-            match serde_json::from_str::<SharedFolderSyncBundle>(&envelope.payload_json) {
-                Ok(bundle) => bundles.push(bundle),
-                Err(_) => total.skipped_invalid = total.skipped_invalid.saturating_add(1),
-            }
-        }
-        bundles.sort_by_key(|bundle| (bundle.recipient_grants.is_empty(), bundle.key_epoch));
-        for bundle in bundles {
-            match session.vault.merge_shared_folder_bundle(&bundle) {
-                Ok(report) => {
-                    total.inserted = total.inserted.saturating_add(report.inserted);
-                    total.merged = total.merged.saturating_add(report.merged);
-                    total.unchanged = total.unchanged.saturating_add(report.unchanged);
-                }
-                Err(error) if is_invalid_peer_bundle_error(&error) => {
-                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-    } else {
-        for envelope in envelopes {
-            if envelope.sender_outbox_id == local_outbox_id {
-                continue;
-            }
-            if envelope.channel_kind != SyncChannelKind::Personal {
-                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                continue;
-            }
-            let bundle = match serde_json::from_str::<EncryptedSyncBundle>(&envelope.payload_json) {
-                Ok(bundle) => bundle,
-                Err(_) => {
-                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                    continue;
-                }
-            };
-            match session.vault.merge_sync_bundle(&bundle) {
-                Ok(report) => {
-                    total.inserted = total.inserted.saturating_add(report.inserted);
-                    total.merged = total.merged.saturating_add(report.merged);
-                    total.unchanged = total.unchanged.saturating_add(report.unchanged);
-                }
-                Err(error) if is_invalid_peer_bundle_error(&error) => {
-                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                }
-                Err(error) => return Err(error.into()),
-            }
+    Ok(root)
+}
+
+fn sync_shared_coy2_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> anyhow::Result<()> {
+    let transport = Coy2Directory::new(root.to_path_buf())?;
+    let channel = session
+        .vault
+        .shared_folder_sync_channel_id(&folder_id)?
+        .to_hex();
+    let discovery = session.vault.shared_folder_discovery_key(&folder_id)?;
+    let frames = transport.all_operations(&channel, &[0u8; 16])?;
+    let mut bundles = Vec::new();
+    let mut skipped = 0usize;
+    for frame in frames {
+        match coyote_vault_core::sync::open_shared_folder_frame(
+            &discovery,
+            &frame.id,
+            &frame.bytes,
+            false,
+        )
+        .or_else(|_| {
+            coyote_vault_core::sync::open_shared_folder_frame(
+                &discovery,
+                &frame.id,
+                &frame.bytes,
+                true,
+            )
+        }) {
+            Ok(bundle) => bundles.push(bundle),
+            Err(_) => skipped = skipped.saturating_add(1),
         }
     }
-    let payload_json = match folder_id {
-        Some(folder_id) => {
-            serde_json::to_string(&session.vault.export_shared_folder_bundle(&folder_id)?)?
+    bundles.sort_by_key(|bundle| (bundle.recipient_grants.is_empty(), bundle.key_epoch));
+    let mut inserted = 0usize;
+    let mut merged = 0usize;
+    let mut unchanged = 0usize;
+    for bundle in bundles {
+        match session.vault.merge_shared_folder_bundle(&bundle) {
+            Ok(report) => {
+                inserted = inserted.saturating_add(report.inserted);
+                merged = merged.saturating_add(report.merged);
+                unchanged = unchanged.saturating_add(report.unchanged);
+            }
+            Err(error) if is_invalid_peer_bundle_error(&error) => {
+                skipped = skipped.saturating_add(1);
+            }
+            Err(error) => return Err(error.into()),
         }
-        None => serde_json::to_string(&session.vault.export_sync_bundle()?)?,
-    };
-    transport.push_bundle(&TransportBundleEnvelope {
-        version: FORMAT_VERSION,
-        channel_id_hex,
-        channel_kind: kind,
-        sender_outbox_id: local_outbox_id,
-        bundle_id: Uuid::new_v4(),
-        payload_json,
-    })?;
+    }
+    let bundle = session.vault.export_shared_folder_bundle(&folder_id)?;
+    let frame_id = *Uuid::new_v4().as_bytes();
+    let frame =
+        coyote_vault_core::sync::seal_shared_folder_frame(&discovery, &frame_id, &bundle, false)?;
+    transport.write_operation(&channel, &frame_id, &frame)?;
+    println!("Directory sync: {inserted} inserted, {merged} merged, {unchanged} unchanged");
+    if skipped > 0 {
+        println!("Skipped {skipped} invalid or stale peer frame(s)");
+    }
+    Ok(())
+}
+
+fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyhow::Result<()> {
+    let root = validate_sync_root_cli(cli, directory)?;
+    let mut session = unlock_session(cli)?;
+    match folder_id {
+        Some(folder_id) => sync_shared_coy2_cli(&mut session, &root, folder_id),
+        None => sync_coy2_cli(&mut session, &root),
+    }
+}
+
+fn cli_sync_state_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
+    Ok(cli
+        .state_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_state_dir)?)
+}
+
+fn sync_coy2_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
+    let transport = Coy2Directory::new(root.to_path_buf())?;
+    let state = session.vault.sync_state()?;
+    let channel = state
+        .channel
+        .as_ref()
+        .ok_or_else(|| anyhow!("cloud sync has not been initialized"))?;
+    let channel_id = channel.blind_channel_id_hex();
+    let frames = transport.all_operations(&channel_id, &channel.capsule_file_id())?;
+    let valid = frames
+        .into_iter()
+        .filter(|frame| {
+            coyote_vault_core::sync::open_checkpoint(channel, &frame.id, &frame.bytes).is_ok()
+                || coyote_vault_core::sync::open_delta_op(channel, &frame.id, &frame.bytes).is_ok()
+        })
+        .collect::<Vec<_>>();
+    let blobs = BTreeMap::new();
+    let report = session.vault.merge_sync_frames(&valid, &blobs)?;
+    let pending = session.vault.sync_pending_blob_ids()?;
+    let blobs = transport.read_blobs(&channel_id, &pending)?;
+    if !pending.is_empty() && pending.iter().all(|id| blobs.contains_key(id)) {
+        session.vault.retry_pending_files(&blobs)?;
+    }
+    if let Some(export) = session.vault.export_sync_delta()? {
+        for blob in &export.blobs {
+            transport.write_blob(&channel_id, &blob.blob_id, &blob.bytes)?;
+        }
+        transport.write_operation(&channel_id, &export.token.frame_id, &export.frame)?;
+        session.vault.commit_sync_delta(&export.token)?;
+    }
     println!(
         "Directory sync: {} inserted, {} merged, {} unchanged",
-        total.inserted, total.merged, total.unchanged
+        report.inserted, report.merged, report.unchanged
     );
-    if total.skipped_invalid > 0 {
+    Ok(())
+}
+
+fn write_cli_checkpoint(
+    vault: &mut Vault,
+    transport: &Coy2Directory,
+    channel: &str,
+    superseded: &[[u8; 16]],
+) -> anyhow::Result<coyote_vault_core::sync::SyncCheckpointExport> {
+    let export = vault.export_sync_checkpoint(superseded)?;
+    for blob in &export.blobs {
+        transport.write_blob(channel, &blob.blob_id, &blob.bytes)?;
+    }
+    transport.write_operation(channel, &export.token.frame_id, &export.frame)?;
+    vault.commit_sync_checkpoint(&export)?;
+    Ok(export)
+}
+
+fn display_sync_recovery_kit(recovery_key: &str, save_kit: Option<&Path>) -> anyhow::Result<()> {
+    let modules = coyote_vault_core::recovery_qr::encode_qr_v6_m(recovery_key)?;
+    let qr = Zeroizing::new(render_qr_unicode(
+        &modules,
+        coyote_vault_core::recovery_qr::QR_V6_MODULES,
+    )?);
+    if let Some(path) = save_kit {
+        validate_json_output_path_for_sync(path)?;
+        let kit = Zeroizing::new(format!(
+            "Coyote Sync Recovery Kit\n\n{recovery_key}\n\n{}\nKeep this file separate from your vault and cloud sync folder.\n",
+            qr.as_str()
+        ));
+        write_bytes_new(path, kit.as_bytes())?;
+        println!("Saved Sync Recovery Kit: {}", path.display());
+    } else {
+        println!("Sync Recovery Key: {recovery_key}");
+        println!("{}", qr.as_str());
+    }
+    Ok(())
+}
+
+fn validate_json_output_path_for_sync(path: &Path) -> anyhow::Result<()> {
+    validate_parent_dir(path)?;
+    if path.symlink_metadata().is_ok() {
+        bail!("refusing to overwrite existing recovery kit");
+    }
+    Ok(())
+}
+
+fn read_sync_stdin(expected_lines: usize) -> anyhow::Result<Vec<Zeroizing<String>>> {
+    let mut input = Zeroizing::new(String::new());
+    std::io::stdin()
+        .take(1024 * 1024 + 1)
+        .read_to_string(&mut input)?;
+    if input.len() > 1024 * 1024 {
+        bail!("sync secrets exceed the input size limit");
+    }
+    let lines = input
+        .lines()
+        .map(|line| Zeroizing::new(line.strip_suffix('\r').unwrap_or(line).to_owned()))
+        .collect::<Vec<_>>();
+    if lines.len() != expected_lines || lines.iter().any(|line| line.is_empty()) {
+        bail!("expected {expected_lines} non-empty secret line(s) on standard input");
+    }
+    Ok(lines)
+}
+
+fn sync_init_cli(
+    cli: &Cli,
+    dir: &Path,
+    save_kit: Option<&Path>,
+    no_auto_sync: bool,
+    password_stdin: bool,
+) -> anyhow::Result<()> {
+    if let Some(path) = save_kit {
+        validate_json_output(cli, path)?;
+    }
+    let root = validate_sync_root_cli(cli, dir)?;
+    let mut session = if password_stdin {
+        let lines = read_sync_stdin(1)?;
+        let password = lines.first().ok_or_else(|| anyhow!("missing password"))?;
+        unlock_session_with_password(cli, SecretString::from(password.as_str().to_owned()))?
+    } else {
+        unlock_session(cli)?
+    };
+    let (recovery, capsule) = session
+        .vault
+        .init_sync(session.master_password.expose_secret().as_bytes())?;
+    let recovery_bytes = coyote_vault_core::sync::decode_sync_recovery_key(&recovery)?;
+    let transport = Coy2Directory::new(root)?;
+    transport.write_capsule(&recovery_bytes, &capsule)?;
+    let channel = session.vault.sync_channel_id_hex()?;
+    write_cli_checkpoint(&mut session.vault, &transport, &channel, &[])?;
+    let settings = coyote_vault_daemon::sync_transport::AutoSyncSettings {
+        enabled: !no_auto_sync,
+        sync_dir: Some(transport.root().to_path_buf()),
+    };
+    store_auto_sync_settings(&cli_sync_state_dir(cli)?, &settings)?;
+    display_sync_recovery_kit(&recovery, save_kit)?;
+    println!("Initialized binary cloud sync: {channel}");
+    Ok(())
+}
+
+fn sync_bootstrap_cli(
+    cli: &Cli,
+    dir: &Path,
+    no_keychain: bool,
+    no_auto_sync: bool,
+    use_stdin: bool,
+) -> anyhow::Result<()> {
+    let root = validate_sync_root_cli(cli, dir)?;
+    validate_parent_dir(&cli.vault)?;
+    if cli.vault.symlink_metadata().is_ok() {
+        bail!("vault path already exists");
+    }
+    let (recovery, password) = if use_stdin {
+        let lines = read_sync_stdin(2)?;
+        let recovery = lines
+            .first()
+            .ok_or_else(|| anyhow!("missing recovery key"))?;
+        let password = lines.get(1).ok_or_else(|| anyhow!("missing password"))?;
+        (
+            Zeroizing::new(recovery.as_str().to_owned()),
+            SecretString::from(password.as_str().to_owned()),
+        )
+    } else {
+        (
+            read_tty_line_hidden("Sync Recovery Key: ")?,
+            read_password("Master Password: ")?,
+        )
+    };
+    let recovery_bytes = coyote_vault_core::sync::decode_sync_recovery_key(&recovery)?;
+    let transport = Coy2Directory::new(root)?;
+    let capsule = transport.read_capsule(&recovery_bytes)?;
+    let params = coyote_vault_core::crypto::KdfParams::new_default()?;
+    let keychain = (!no_keychain).then(|| system_keychain(cli)).transpose()?;
+    if keychain
+        .as_ref()
+        .is_some_and(|provider| !provider.is_available())
+    {
+        bail!("OS keychain is unavailable; retry with --no-keychain");
+    }
+    let generated = generate_keyfile_bytes()?;
+    let factor = coyote_vault_core::keyfile::derive_keyfile_slices_factor(&[generated.as_bytes()])?;
+    let mut vault = if let Some(keychain) = &keychain {
+        let vault = Vault::create_from_bootstrap_capsule_with_keyfile(
+            &cli.vault,
+            password.expose_secret().as_bytes(),
+            &recovery,
+            &capsule,
+            params,
+            coyote_vault_core::sync::BootstrapKdfProfile::Production,
+            Some(&factor),
+        )?;
+        keychain.store_slot_key(&vault.unlocked_via_slot_id(), generated.as_str())?;
+        vault
+    } else {
+        Vault::create_from_bootstrap_capsule(
+            &cli.vault,
+            password.expose_secret().as_bytes(),
+            &recovery,
+            &capsule,
+            params,
+        )?
+    };
+    let state = vault.sync_state()?;
+    let channel = state
+        .channel
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let frames =
+        transport.all_operations(&channel.blind_channel_id_hex(), &channel.capsule_file_id())?;
+    let valid = frames
+        .into_iter()
+        .filter(|frame| {
+            coyote_vault_core::sync::open_checkpoint(channel, &frame.id, &frame.bytes).is_ok()
+                || coyote_vault_core::sync::open_delta_op(channel, &frame.id, &frame.bytes).is_ok()
+        })
+        .collect::<Vec<_>>();
+    let blobs = BTreeMap::new();
+    let report = vault.merge_sync_frames(&valid, &blobs)?;
+    let pending = vault.sync_pending_blob_ids()?;
+    let blobs = transport.read_blobs(&channel.blind_channel_id_hex(), &pending)?;
+    vault.retry_pending_files(&blobs)?;
+    let files = vault.list_files()?.len();
+    let items = vault.list_summaries()?.len();
+    let settings = coyote_vault_daemon::sync_transport::AutoSyncSettings {
+        enabled: !no_auto_sync,
+        sync_dir: Some(transport.root().to_path_buf()),
+    };
+    store_auto_sync_settings(&cli_sync_state_dir(cli)?, &settings)?;
+    println!(
+        "Bootstrapped {} item(s) and {} file(s); merged {} encrypted record(s)",
+        items,
+        files,
+        report.inserted.saturating_add(report.merged)
+    );
+    if no_keychain {
         println!(
-            "Skipped {} invalid or stale peer bundle(s)",
-            total.skipped_invalid
+            "Device keyfile: {}",
+            cli.vault.with_extension("key").display()
         );
     }
     Ok(())
 }
 
+fn sync_compact_cli(cli: &Cli, dir: Option<&Path>) -> anyhow::Result<()> {
+    let configured = load_auto_sync_settings(&cli_sync_state_dir(cli)?)?.sync_dir;
+    let path = dir
+        .map(Path::to_path_buf)
+        .or(configured)
+        .ok_or_else(|| anyhow!("compact requires --dir or a configured automatic sync folder"))?;
+    let root = validate_sync_root_cli(cli, &path)?;
+    let mut session = unlock_session(cli)?;
+    sync_coy2_cli(&mut session, &root)?;
+    let transport = Coy2Directory::new(root)?;
+    let channel = session.vault.sync_channel_id_hex()?;
+    let capsule = session.vault.sync_capsule_file_id_hex()?;
+    let capsule = coyote_vault_core::sync::parse_hex_array::<16>(&capsule)?;
+    let applied = session.vault.sync_applied_op_ids()?;
+    let candidates = transport
+        .operation_ids(&channel, &capsule)?
+        .into_iter()
+        .filter(|id| applied.contains(id))
+        .collect::<Vec<_>>();
+    let export = write_cli_checkpoint(&mut session.vault, &transport, &channel, &candidates)?;
+    let compacted = transport.delete_operations(&channel, &candidates)?;
+    let referenced = export
+        .blobs
+        .iter()
+        .map(|blob| blob.blob_id)
+        .collect::<BTreeSet<_>>();
+    let reclaimed =
+        transport.garbage_collect_blobs(&channel, &referenced, Duration::from_secs(86_400))?;
+    println!("Compacted {compacted} operation(s); reclaimed {reclaimed} CAS blob(s)");
+    Ok(())
+}
+
+fn sync_rotate_cli(cli: &Cli, dir: &Path, purge_old: bool) -> anyhow::Result<()> {
+    let root = validate_sync_root_cli(cli, dir)?;
+    let mut session = unlock_session(cli)?;
+    let old_channel = session.vault.sync_channel_id_hex()?;
+    let (recovery, capsule) = session.vault.rotate_sync_channel(
+        session.master_password.expose_secret().as_bytes(),
+        coyote_vault_core::sync::BootstrapKdfProfile::Production,
+    )?;
+    let recovery_bytes = coyote_vault_core::sync::decode_sync_recovery_key(&recovery)?;
+    let transport = Coy2Directory::new(root)?;
+    transport.write_capsule(&recovery_bytes, &capsule)?;
+    let new_channel = session.vault.sync_channel_id_hex()?;
+    write_cli_checkpoint(&mut session.vault, &transport, &new_channel, &[])?;
+    if purge_old && old_channel != new_channel {
+        transport.purge_channel(&old_channel)?;
+    }
+    display_sync_recovery_kit(&recovery, None)?;
+    println!("Rotated sync channel: {new_channel}");
+    Ok(())
+}
+
 fn sync_command(cli: &Cli, command: &SyncCommand) -> anyhow::Result<()> {
     match command {
-        SyncCommand::Export { out } => {
-            validate_json_output(cli, out)?;
-            let session = unlock_session(cli)?;
-            let bundle = session.vault.export_sync_bundle()?;
-            let json = Zeroizing::new(serde_json::to_string_pretty(&bundle)?);
-            write_json_output(out, &json)?;
-            println!("Exported encrypted sync bundle: {}", out.display());
-            Ok(())
-        }
-        SyncCommand::Merge { path } => {
-            let bytes = read_json_input(path)?;
-            let bundle: EncryptedSyncBundle = serde_json::from_slice(&bytes)?;
-            let mut session = unlock_session(cli)?;
-            let report = session.vault.merge_sync_bundle(&bundle)?;
-            println!(
-                "Merged sync bundle: {} inserted, {} updated, {} unchanged",
-                report.inserted, report.merged, report.unchanged
-            );
-            Ok(())
-        }
+        SyncCommand::Init {
+            dir,
+            save_kit,
+            no_auto_sync,
+            password_stdin,
+        } => sync_init_cli(
+            cli,
+            dir,
+            save_kit.as_deref(),
+            *no_auto_sync,
+            *password_stdin,
+        ),
+        SyncCommand::Bootstrap {
+            dir,
+            no_keychain,
+            no_auto_sync,
+            stdin,
+        } => sync_bootstrap_cli(cli, dir, *no_keychain, *no_auto_sync, *stdin),
         SyncCommand::Dir { dir } => sync_directory(cli, dir, None),
-        SyncCommand::Compact { older_than_days } => {
-            let max_age_ms = older_than_days
-                .checked_mul(86_400_000)
-                .context("tombstone age exceeds supported range")?;
-            let mut session = unlock_session(cli)?;
-            let compacted = session.vault.compact_tombstones(max_age_ms)?;
-            println!("Compacted {compacted} tombstone(s)");
+        SyncCommand::Compact { dir } => sync_compact_cli(cli, dir.as_deref()),
+        SyncCommand::RecoveryKit => {
+            let session = unlock_session(cli)?;
+            let (recovery, epoch) = session
+                .vault
+                .export_sync_recovery_key(session.master_password.expose_secret().as_bytes())?;
+            display_sync_recovery_kit(&recovery, None)?;
+            println!("Sync epoch: {epoch}");
             Ok(())
         }
+        SyncCommand::Rotate { dir, purge_old } => sync_rotate_cli(cli, dir, *purge_old),
     }
 }
 
@@ -2183,7 +2468,13 @@ fn init(
 }
 
 fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
-    let master_password = read_password("Master Password: ")?;
+    unlock_session_with_password(cli, read_password("Master Password: ")?)
+}
+
+fn unlock_session_with_password(
+    cli: &Cli,
+    master_password: SecretString,
+) -> anyhow::Result<Session> {
     let explicit_keyfile = if cli.key_file.is_empty() {
         None
     } else {

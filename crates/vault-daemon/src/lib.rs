@@ -13,7 +13,7 @@ pub mod session;
 pub mod sync_transport;
 
 pub use base64;
-pub use coyote_vault_core::{crypto, recovery_qr};
+pub use coyote_vault_core::{crypto, recovery_qr, sync};
 pub use ipc::{DaemonClient, DaemonClientError, DaemonServer, ServerConfig};
 pub use protocol::{
     DaemonRequest, DaemonResponse, DaemonStatus, SessionState, extract_valid_recovery_qr,

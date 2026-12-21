@@ -277,9 +277,34 @@ pub fn aead_seal_with_subkey(
     plaintext: &[u8],
     caller_aad: &[u8],
 ) -> Result<DerivedAeadEnvelope, VaultError> {
-    let mut salt = [0u8; 32];
+    aead_seal_with_subkey_internal(parent_key, domain_info, plaintext, caller_aad, None)
+}
+
+pub(crate) fn aead_seal_with_subkey_and_salt(
+    parent_key: &[u8; 32],
+    domain_info: &[u8],
+    plaintext: &[u8],
+    caller_aad: &[u8],
+    salt: &[u8; 32],
+) -> Result<DerivedAeadEnvelope, VaultError> {
+    aead_seal_with_subkey_internal(parent_key, domain_info, plaintext, caller_aad, Some(*salt))
+}
+
+fn aead_seal_with_subkey_internal(
+    parent_key: &[u8; 32],
+    domain_info: &[u8],
+    plaintext: &[u8],
+    caller_aad: &[u8],
+    salt_override: Option<[u8; 32]>,
+) -> Result<DerivedAeadEnvelope, VaultError> {
+    let salt = if let Some(salt) = salt_override {
+        salt
+    } else {
+        let mut salt = [0u8; 32];
+        getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
+        salt
+    };
     let mut nonce = [0u8; 12];
-    getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
     getrandom::fill(&mut nonce).map_err(|_| VaultError::Rng)?;
 
     let subkey = derive_aead_subkey(parent_key, &salt, domain_info)?;
@@ -557,11 +582,13 @@ impl std::fmt::Debug for SlotMetadata {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SlotsManifest {
     pub version: u32,
     pub slots: Vec<SlotMetadata>,
+    #[zeroize(skip)]
+    pub sync_state: Option<Box<crate::sync::SyncV2LocalState>>,
 }
 
 impl std::fmt::Debug for SlotsManifest {

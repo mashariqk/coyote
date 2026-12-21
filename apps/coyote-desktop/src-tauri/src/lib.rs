@@ -2302,6 +2302,192 @@ async fn configure_auto_sync(
 }
 
 #[tauri::command]
+async fn init_sync_v2(
+    state: State<'_, DesktopState>,
+    sync_dir: PathBuf,
+    master_password: SensitiveString,
+    enable_auto_sync: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::InitSyncV2 {
+                sync_dir: path(sync_dir)?,
+                master_password: secret(master_password, false)?,
+                enable_auto_sync,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn bootstrap_vault_from_sync_dir(
+    state: State<'_, DesktopState>,
+    sync_dir: PathBuf,
+    target_vault_path: Option<PathBuf>,
+    sync_recovery_key: SensitiveString,
+    master_password: SensitiveString,
+    remember_in_keychain: bool,
+    enroll_biometric: bool,
+    enable_auto_sync: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let target_vault_path = target_vault_path
+            .map(path)
+            .transpose()?
+            .unwrap_or_else(|| state.default_vault_path.clone());
+        let response = send(
+            &state,
+            DaemonRequest::BootstrapVaultFromSyncDir {
+                sync_dir: path(sync_dir)?,
+                target_vault_path: target_vault_path.clone(),
+                sync_recovery_key: secret(sync_recovery_key, false)?,
+                master_password: secret(master_password, false)?,
+                remember_in_keychain,
+                enroll_biometric,
+                enable_auto_sync,
+            },
+        )?;
+        if matches!(response, DaemonResponse::VaultBootstrappedFromSync { .. }) {
+            set_active_keyfile(&state, None);
+            remember_vault(&state, &target_vault_path)?;
+        }
+        Ok(response)
+    })
+}
+
+#[tauri::command]
+async fn export_sync_recovery_kit(
+    state: State<'_, DesktopState>,
+    master_password: SensitiveString,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::ExportSyncRecoveryKit {
+                master_password: secret(master_password, false)?,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+async fn rotate_sync_channel(
+    state: State<'_, DesktopState>,
+    sync_dir: PathBuf,
+    master_password: SensitiveString,
+    purge_old_channel: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::RotateSyncChannel {
+                sync_dir: path(sync_dir)?,
+                master_password: secret(master_password, false)?,
+                purge_old_channel,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+async fn compact_sync_directory(
+    state: State<'_, DesktopState>,
+    sync_dir: Option<PathBuf>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::CompactSyncDirectory {
+                sync_dir: sync_dir.map(path).transpose()?,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+async fn inspect_sync_recovery_key(recovery_key: SensitiveString) -> Result<bool, String> {
+    run_blocking(move || {
+        Ok(coyote_vault_daemon::sync::decode_sync_recovery_key(recovery_key.as_str()).is_ok())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn load_sync_recovery_kit(
+    state: State<'_, DesktopState>,
+    path: PathBuf,
+) -> Result<SensitiveString, String> {
+    let state = state.inner().clone();
+    run_blocking(move || {
+        let path = validate_external_read_path(&state, path, "sync recovery kit")?;
+        let metadata = std::fs::symlink_metadata(&path).map_err(command_error)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 65_536 {
+            return Err("recovery kit must be a regular text file no larger than 64 KiB".into());
+        }
+        let bytes = Zeroizing::new(std::fs::read(path).map_err(command_error)?);
+        let text = Zeroizing::new(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| "recovery kit must contain UTF-8 text")?
+                .to_owned(),
+        );
+        coyote_vault_daemon::protocol::extract_valid_sync_recovery_key(&text)
+            .ok_or_else(|| "no valid CYT2 recovery key was found in this file".into())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_sync_recovery_kit(
+    state: State<'_, DesktopState>,
+    path: PathBuf,
+    sync_recovery_key: SensitiveString,
+    qr_modules: Vec<bool>,
+    qr_size: u16,
+) -> Result<PathBuf, String> {
+    desktop_command!(state, {
+        coyote_vault_daemon::sync::decode_sync_recovery_key(sync_recovery_key.as_str())
+            .map_err(|_| "invalid sync recovery key".to_owned())?;
+        let path = validate_external_write_path(&state, path, false)?;
+        let qr = Zeroizing::new(
+            coyote_vault_daemon::recovery_qr::render_qr_unicode(&qr_modules, qr_size as usize)
+                .map_err(command_error)?,
+        );
+        let text = Zeroizing::new(format!(
+            "Coyote Sync Recovery Kit\n\n{}\n\n{}\nKeep this file separate from your vault and cloud sync folder.\n",
+            sync_recovery_key.as_str(),
+            qr.as_str()
+        ));
+        let temporary = path.with_file_name(format!(".sync-kit-{}.tmp", Uuid::new_v4()));
+        let result = (|| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary).map_err(command_error)?;
+            file.write_all(text.as_bytes()).map_err(command_error)?;
+            file.sync_all().map_err(command_error)?;
+            std::fs::rename(&temporary, &path).map_err(command_error)?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                std::fs::File::open(parent)
+                    .and_then(|directory| directory.sync_all())
+                    .map_err(command_error)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        result.map(|()| path)
+    })
+}
+
+#[tauri::command]
 async fn get_auto_sync_status(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
     desktop_command!(state, { send(&state, DaemonRequest::GetAutoSyncStatus) })
 }
@@ -3375,6 +3561,14 @@ pub fn run() -> Result<(), tauri::Error> {
             set_item_favorite,
             import_1pux,
             configure_auto_sync,
+            init_sync_v2,
+            bootstrap_vault_from_sync_dir,
+            export_sync_recovery_kit,
+            rotate_sync_channel,
+            compact_sync_directory,
+            inspect_sync_recovery_key,
+            load_sync_recovery_kit,
+            save_sync_recovery_kit,
             get_auto_sync_status,
             list_files,
             add_file,

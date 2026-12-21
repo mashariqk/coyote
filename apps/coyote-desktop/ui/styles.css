@@ -42,7 +42,8 @@ kbd { border: var(--border-hairline); border-radius: 4px; padding: 1px 4px; colo
 #sidebar { height: 100vh; display: flex; flex-direction: column; min-width: 0; background: var(--bg-sidebar); border-right: var(--border-hairline); padding: 18px 12px 12px; }
 .brand { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 5px; }
 .brand-mark { width: 34px; height: 36px; display: grid; place-items: center; color: #a9d2ff; background: linear-gradient(145deg, #233d59, #14253a); border: 1px solid #365575; border-radius: 10px; box-shadow: inset 0 1px #ffffff14, 0 4px 15px #0003; flex-shrink: 0; }
-.brand-mark svg { width: 25px; height: 25px; }
+.brand-mark svg, .brand-mark img { width: 34px; height: 34px; }
+.auth-brand-mark svg, .auth-brand-mark img, .empty-shield svg, .empty-shield img { width: 100%; height: 100%; }
 .brand strong { font-size: 17px; letter-spacing: -.025em; }
 .brand small { display: block; font-size: 10px; color: #7f91a7; margin-top: 2px; }
 .brand #collapse-sidebar { margin-left: auto; opacity: 0; transition: opacity .15s; }
@@ -416,6 +417,16 @@ tbody tr:hover { background: #1c2b3e; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+.sync-bootstrap-entry { margin: 0 0 16px; }
+#sync-recovery-qr-canvas { display: block; width: min(100%, 420px); height: auto; margin: 16px auto; background: #fff; border-radius: 12px; }
+#sync-recovery-key-text { overflow-wrap: anywhere; text-align: center; }
+#bootstrap-recovery-key { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: 0.02em; }
+#bootstrap-key-validity[data-valid="true"] { color: #63d6ad; }
+#bootstrap-key-validity[data-valid="false"] { color: #edb163; }
+#sync-v2-status-pill { display: block; margin: 12px 0; }
+.brand-mark, .auth-brand-mark, .empty-shield { background: transparent; border-color: transparent; box-shadow: none; }
+#sync-v2-setup, #sync-v2-active { margin: 12px 0; }
+
 @media print {
   html, body { height: auto !important; overflow: visible !important; background: #fff !important; color: #000 !important; }
   #app, #notice, #emergency-keyfile-modal, .no-print, .modal-close { display: none !important; }

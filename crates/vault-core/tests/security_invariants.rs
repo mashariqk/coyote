@@ -5309,3 +5309,393 @@ fn test_item_links_validate_and_preassigned_graph_import_preserves_links() {
     non_item.trashed_at_unix = Some(1);
     assert!(non_item.validate_real_payload().is_err());
 }
+
+fn test_bootstrap_payload() -> coyote_vault_core::sync::BootstrapPayloadV2 {
+    coyote_vault_core::sync::BootstrapPayloadV2 {
+        format_revision: 2,
+        sync_epoch: 1,
+        channel_root_secret: [0x51; 32],
+        epoch_key: [0x52; 32],
+        hybrid_identity_seed: [0x53; 32],
+        channel_created_at_unix: 1_700_000_000,
+        capsule_updated_at_unix: 1_700_000_001,
+    }
+}
+
+fn decode_test_base32(input: &str) -> Vec<u8> {
+    let alphabet = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut output = Vec::new();
+    let mut accumulator = 0u32;
+    let mut bits = 0u8;
+    for character in input.chars() {
+        let value = alphabet
+            .iter()
+            .position(|candidate| *candidate as char == character)
+            .unwrap() as u32;
+        accumulator = (accumulator << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((accumulator >> bits) & 255) as u8);
+        }
+        accumulator &= (1u32 << bits).saturating_sub(1);
+    }
+    output
+}
+
+#[test]
+fn test_sync_recovery_key_is_crc_only_and_binary_frames_hide_metadata() {
+    use coyote_vault_core::sync::{
+        BootstrapKdfProfile, CAS_BLOB_BYTES, CAS_CHUNK_BYTES, SyncChannelSecrets,
+        SyncDeltaPayloadV2, SyncRecordV2, decode_sync_recovery_key, encode_sync_recovery_key,
+        open_cas_blob, seal_bootstrap_capsule_with_profile, seal_cas_blob, seal_cas_chunks,
+        seal_delta_op,
+    };
+
+    let key = [0x42; 32];
+    let encoded = encode_sync_recovery_key(&key);
+    assert!(encoded.starts_with("CYT2-"));
+    assert_eq!(encoded.len(), 76);
+    assert_eq!(encoded.matches('-').count(), 12);
+    assert_eq!(decode_sync_recovery_key(&encoded).unwrap().as_slice(), &key);
+    let compact = encoded
+        .strip_prefix("CYT2-")
+        .unwrap()
+        .chars()
+        .filter(|character| *character != '-')
+        .collect::<String>();
+    let payload = decode_test_base32(&compact);
+    assert_eq!(payload.len(), 37);
+    assert_eq!(payload[0], 2);
+    assert_eq!(&payload[1..33], &key);
+    assert_eq!(
+        u32::from_le_bytes(payload[33..37].try_into().unwrap()),
+        test_crc32(&payload[..33])
+    );
+    assert_eq!(test_crc32(b"123456789"), 0xCBF4_3926);
+
+    let mut typo = compact.clone().into_bytes();
+    typo[9] = if typo[9] == b'0' { b'1' } else { b'0' };
+    let typo = String::from_utf8(typo).unwrap();
+    assert!(matches!(
+        decode_sync_recovery_key(&format!("CYT2-{typo}")),
+        Err(VaultError::InvalidSyncRecoveryKey)
+    ));
+    let mut transposed = compact.into_bytes();
+    transposed.swap(8, 9);
+    let transposed = String::from_utf8(transposed).unwrap();
+    assert!(matches!(
+        decode_sync_recovery_key(&format!("CYT2-{transposed}")),
+        Err(VaultError::InvalidSyncRecoveryKey)
+    ));
+    assert!(matches!(
+        decode_sync_recovery_key("CYT2-AAAA"),
+        Err(VaultError::InvalidSyncRecoveryKey)
+    ));
+
+    let capsule = seal_bootstrap_capsule_with_profile(
+        b"correct horse battery staple",
+        &key,
+        &test_bootstrap_payload(),
+        BootstrapKdfProfile::Testing,
+    )
+    .unwrap();
+    assert_eq!(capsule.len(), 4096);
+    assert_eq!(capsule.get(..4), Some(b"COY2".as_slice()));
+
+    let channel = SyncChannelSecrets {
+        sync_recovery_key: Zeroizing::new(key),
+        channel_root_secret: Zeroizing::new([0x61; 32]),
+        sync_epoch: 1,
+        epoch_key: Zeroizing::new([0x62; 32]),
+    };
+    let id = Uuid::new_v4();
+    let delta = seal_delta_op(
+        &channel,
+        &SyncDeltaPayloadV2 {
+            op_id: *id.as_bytes(),
+            sync_epoch: 1,
+            emitted_hlc: HlcTimestamp::default(),
+            records: vec![SyncRecordV2 {
+                id,
+                record: record("binary-delta", "alice", "secret"),
+            }],
+            files: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(delta.len(), 4096);
+    assert_eq!(delta.get(..4), Some(b"COY2".as_slice()));
+    for frame in [capsule.as_slice(), delta.as_slice()] {
+        for needle in [
+            b"\"personal\"".as_slice(),
+            b"\"sender\"".as_slice(),
+            b"\"grants\"".as_slice(),
+            b"\"epoch\"".as_slice(),
+            b"\"bootstrap\"".as_slice(),
+        ] {
+            assert!(!frame.windows(needle.len()).any(|window| window == needle));
+        }
+    }
+
+    for length in [1usize, 4_000, CAS_CHUNK_BYTES] {
+        let bytes = vec![0xA5; length];
+        let blob = seal_cas_blob(&channel, &bytes).unwrap();
+        assert_eq!(blob.bytes.len(), CAS_BLOB_BYTES);
+        assert_eq!(
+            open_cas_blob(&channel, &blob.blob_id, &blob.bytes)
+                .unwrap()
+                .as_slice(),
+            bytes
+        );
+        let duplicate = seal_cas_blob(&channel, &bytes).unwrap();
+        assert_eq!(duplicate.blob_id, blob.blob_id);
+        assert_ne!(duplicate.bytes, blob.bytes);
+    }
+    assert!(seal_cas_chunks(&channel, b"").unwrap().is_empty());
+}
+
+#[test]
+fn test_production_bootstrap_capsule_full_cost_and_opaque_tamper_boundary() {
+    use coyote_vault_core::sync::{
+        BootstrapKdfProfile, blind_channel_id, open_bootstrap_capsule,
+        open_bootstrap_capsule_at_channel, open_bootstrap_capsule_with_profile,
+        seal_bootstrap_capsule,
+    };
+
+    let recovery = [0x73; 32];
+    let wrong_recovery = [0x74; 32];
+    let capsule = seal_bootstrap_capsule(
+        OLD_PASSWORD.as_bytes(),
+        &recovery,
+        &test_bootstrap_payload(),
+    )
+    .unwrap();
+    assert_eq!(capsule.len(), 4096);
+    let opened = open_bootstrap_capsule(OLD_PASSWORD.as_bytes(), &recovery, &capsule).unwrap();
+    assert_eq!(opened.channel_root_secret, [0x51; 32]);
+    assert_authentication_failed(open_bootstrap_capsule_with_profile(
+        NEW_PASSWORD.as_bytes(),
+        &recovery,
+        &capsule,
+        BootstrapKdfProfile::Production,
+    ));
+    assert_authentication_failed(open_bootstrap_capsule_with_profile(
+        OLD_PASSWORD.as_bytes(),
+        &wrong_recovery,
+        &capsule,
+        BootstrapKdfProfile::Production,
+    ));
+    assert_authentication_failed(open_bootstrap_capsule_at_channel(
+        OLD_PASSWORD.as_bytes(),
+        &recovery,
+        &[0x75; 32],
+        &capsule,
+        BootstrapKdfProfile::Production,
+    ));
+    let mut tampered = capsule.clone();
+    tampered[100] ^= 1;
+    assert_authentication_failed(open_bootstrap_capsule_with_profile(
+        OLD_PASSWORD.as_bytes(),
+        &recovery,
+        &tampered,
+        BootstrapKdfProfile::Production,
+    ));
+    assert_ne!(
+        blind_channel_id(&recovery),
+        blind_channel_id(&wrong_recovery)
+    );
+}
+
+#[test]
+fn test_sync_binary_cross_device_independent_dek_and_cas_graph() {
+    use std::collections::BTreeMap;
+
+    use coyote_vault_core::{
+        files::NewFileInput,
+        sync::{BootstrapKdfProfile, SyncV2Frame, decode_sync_recovery_key},
+    };
+
+    let directory = TempDir::new().unwrap();
+    let path_a = directory.path().join("a.vault");
+    let path_b = directory.path().join("b.vault");
+    let (mut alice, _alice_key) = init_vault(&path_a, OLD_PASSWORD);
+    let personal = alice.create_personal_folder("Personal Sync").unwrap();
+    let shared = alice.create_shared_folder("Shared Sync").unwrap();
+    let target = alice
+        .add_item(&record("Link Target", "target", "target-secret"))
+        .unwrap();
+    let mut linked = record("Linked Login", "alice", "linked-secret");
+    linked.personal_folder_id = Some(personal);
+    linked.custom_fields.push(CustomField {
+        label: "Target".into(),
+        kind: CustomFieldKind::ItemLink,
+        value: target.to_string(),
+    });
+    let linked_id = alice.add_item(&linked).unwrap();
+    let trashed = alice
+        .add_item(&record("Trashed Login", "trash", "trash-secret"))
+        .unwrap();
+    alice.trash_item(&trashed).unwrap();
+    let mut shared_record = record("Shared Login", "shared", "shared-secret");
+    shared_record.folder_id = Some(shared);
+    alice.add_item(&shared_record).unwrap();
+    let bytes = (0..(200 * 1024))
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    let file_a = alice
+        .add_file(NewFileInput {
+            filename: "graph-a.bin".into(),
+            mime_type: DEFAULT_MIME_TYPE.into(),
+            notes: None,
+            updated_at_unix: 1_700_000_000,
+            folder_id: None,
+            parent_id: Some(linked_id),
+            bytes: &bytes,
+        })
+        .unwrap();
+    let file_b = alice
+        .add_file(NewFileInput {
+            filename: "graph-b.bin".into(),
+            mime_type: DEFAULT_MIME_TYPE.into(),
+            notes: None,
+            updated_at_unix: 1_700_000_000,
+            folder_id: None,
+            parent_id: Some(target),
+            bytes: &bytes,
+        })
+        .unwrap();
+    let (recovery_key, capsule) = alice
+        .init_sync_with_profile(OLD_PASSWORD.as_bytes(), BootstrapKdfProfile::Testing)
+        .unwrap();
+    assert_eq!(capsule.len(), 4096);
+    let resumed = alice
+        .init_sync_with_profile(OLD_PASSWORD.as_bytes(), BootstrapKdfProfile::Testing)
+        .unwrap();
+    assert_eq!(resumed.0, recovery_key);
+    assert_eq!(resumed.1.len(), 4096);
+    let checkpoint = alice.export_sync_checkpoint(&[]).unwrap();
+    assert_eq!(checkpoint.frame.len() % 16_384, 0);
+    let unique_blobs = checkpoint
+        .blobs
+        .iter()
+        .map(|blob| blob.blob_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(unique_blobs.len(), 4);
+    assert_eq!(checkpoint.blobs.len(), 8);
+    assert!(
+        checkpoint
+            .blobs
+            .iter()
+            .all(|blob| blob.bytes.len() == 65_600)
+    );
+    let frame = SyncV2Frame {
+        id: checkpoint.token.frame_id,
+        bytes: checkpoint.frame.clone(),
+    };
+    let blob_frames = checkpoint
+        .blobs
+        .iter()
+        .map(|blob| (blob.blob_id, blob.bytes.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let alice_fingerprint = alice.local_dek_fingerprint();
+    let alice_public = alice.public_key().clone();
+    let alice_shared = alice.shared_folder_record(&shared).unwrap();
+    let ciphertext_len: i64 = Connection::open(&path_a)
+        .unwrap()
+        .query_row(
+            "SELECT length(ciphertext) FROM vault_items WHERE id = ?1",
+            params![linked_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ciphertext_len, 528);
+
+    let bob_key_bytes = generate_keyfile_bytes().unwrap();
+    let bob_key = derive_keyfile_slices_factor(&[bob_key_bytes.as_bytes()]).unwrap();
+    let mut bob = Vault::create_from_bootstrap_capsule_with_keyfile(
+        &path_b,
+        OLD_PASSWORD.as_bytes(),
+        &recovery_key,
+        &capsule,
+        fast_params(),
+        BootstrapKdfProfile::Testing,
+        Some(&bob_key),
+    )
+    .unwrap();
+    assert_ne!(bob.local_dek_fingerprint(), alice_fingerprint);
+    assert_eq!(bob.public_key(), &alice_public);
+    assert_eq!(
+        bob.sync_channel_id_hex().unwrap(),
+        alice.sync_channel_id_hex().unwrap()
+    );
+    let report = bob.merge_sync_frames(&[frame], &blob_frames).unwrap();
+    assert!(report.inserted >= 6);
+    assert_eq!(report.imported_files, 2);
+    assert_eq!(
+        bob.get_item(&linked_id).unwrap().custom_fields,
+        linked.custom_fields
+    );
+    assert_eq!(
+        bob.get_item(&trashed).unwrap().trashed_at_unix,
+        alice.get_item(&trashed).unwrap().trashed_at_unix
+    );
+    assert_eq!(bob.get_file(&file_a).unwrap().bytes.as_slice(), bytes);
+    assert_eq!(bob.get_file(&file_b).unwrap().bytes.as_slice(), bytes);
+    assert_eq!(bob.shared_folder_record(&shared).unwrap(), alice_shared);
+    assert_eq!(
+        decode_sync_recovery_key(&recovery_key).unwrap().as_slice(),
+        decode_sync_recovery_key(&recovery_key).unwrap().as_slice()
+    );
+    assert_eq!(FORMAT_VERSION, 1);
+}
+
+#[test]
+fn test_shared_folder_coy2_hides_grants_and_authenticates_frame_context() {
+    use coyote_vault_core::sync::{
+        open_shared_folder_frame, seal_shared_folder_frame, shared_channel_discovery_key,
+    };
+
+    let directory = TempDir::new().unwrap();
+    let (mut vault, _key) = init_vault(&directory.path().join("shared-coy2.vault"), OLD_PASSWORD);
+    let folder = vault.create_shared_folder("COY2 Shared").unwrap();
+    let mut item = record("Shared binary", "shared-user", "shared-secret");
+    item.folder_id = Some(folder);
+    vault.add_item(&item).unwrap();
+    let bundle = vault.export_shared_folder_bundle(&folder).unwrap();
+    let metadata = vault.shared_folder_record(&folder).unwrap();
+    let anchor = metadata.shared_folder.as_ref().unwrap().epoch_anchor;
+    let discovery = shared_channel_discovery_key(&folder, &anchor).unwrap();
+    let frame_id = *Uuid::new_v4().as_bytes();
+    let frame = seal_shared_folder_frame(&discovery, &frame_id, &bundle, false).unwrap();
+    assert_eq!(frame.len() % 4096, 0);
+    assert_eq!(frame.get(..4), Some(b"COY2".as_slice()));
+    for needle in [
+        b"\"grants\"".as_slice(),
+        b"\"recipient_grants\"".as_slice(),
+        b"COY2 Shared".as_slice(),
+    ] {
+        assert!(!frame.windows(needle.len()).any(|window| window == needle));
+    }
+    assert_eq!(
+        open_shared_folder_frame(&discovery, &frame_id, &frame, false).unwrap(),
+        bundle
+    );
+    let checkpoint = seal_shared_folder_frame(&discovery, &frame_id, &bundle, true).unwrap();
+    assert_eq!(checkpoint.len() % 16_384, 0);
+    assert_eq!(
+        open_shared_folder_frame(&discovery, &frame_id, &checkpoint, true).unwrap(),
+        bundle
+    );
+    let mut tampered = frame.clone();
+    tampered[100] ^= 1;
+    assert_authentication_failed(open_shared_folder_frame(
+        &discovery, &frame_id, &tampered, false,
+    ));
+    assert_authentication_failed(open_shared_folder_frame(
+        &[0xA4; 32],
+        &frame_id,
+        &frame,
+        false,
+    ));
+}

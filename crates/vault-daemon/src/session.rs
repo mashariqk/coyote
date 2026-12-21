@@ -241,6 +241,8 @@ impl Session {
             auto_sync_enabled: false,
             auto_sync_dir: None,
             last_synced_unix: None,
+            sync_initialized: false,
+            sync_capsule_rekey_pending: false,
         };
         match &self.state {
             State::ColdLocked => {}

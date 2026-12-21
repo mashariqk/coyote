@@ -1,6 +1,9 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+mod binary;
+pub use binary::*;
+
 use std::fmt::Write;
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
@@ -451,6 +454,9 @@ impl Drop for SyncWirePayload {
     fn drop(&mut self) {
         for (_, record) in &mut self.records {
             record.zeroize();
+        }
+        for file in &mut self.files {
+            file.data_base64.zeroize();
         }
     }
 }

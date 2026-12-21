@@ -11,11 +11,13 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha384};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+mod sync_engine;
 
 use crate::{
     VaultError,
@@ -220,6 +222,7 @@ pub struct Vault {
     public_key: HybridPublicKey,
     unlocked_via_slot_id: Uuid,
     unlocked_slot_requires_keyfile: bool,
+    active_keyfile_factor: Option<LockedKey>,
     chaff_entries: Option<Vec<(Uuid, u64)>>,
     last_data_version: Option<i64>,
     verified_data_version: std::cell::Cell<Option<i64>>,
@@ -311,6 +314,15 @@ impl Vault {
         let hybrid_seed = unwrap_hybrid_seed(&dek, &header.wrapped_identity, FORMAT_VERSION)?;
         let public_key = derive_public_key_from_seed(&hybrid_seed);
         verify_blocks_manifest(&conn, &dek, &header)?;
+        let active_keyfile_factor = if unlocked_slot_requires_keyfile {
+            factors
+                .keyfile_factor
+                .or(default_keyfile)
+                .map(clone_locked_key)
+                .transpose()?
+        } else {
+            None
+        };
         Ok(Self {
             conn,
             dek,
@@ -318,6 +330,7 @@ impl Vault {
             public_key,
             unlocked_via_slot_id: slot_id,
             unlocked_slot_requires_keyfile,
+            active_keyfile_factor,
             chaff_entries: None,
             last_data_version: None,
             verified_data_version: std::cell::Cell::new(None),
@@ -1205,6 +1218,20 @@ impl Vault {
             ));
         }
         let slot_id = self.reverify_current_slot(current_factors)?;
+        let profile = sync_engine::rotation_profile(&updated_enrollment.kdf_params);
+        let sync_capsule = sync_engine::seal_rotation_capsule(
+            self,
+            updated_enrollment
+                .master_password
+                .expose_secret()
+                .as_bytes(),
+            profile,
+        )?;
+        let mut rotation_sync_state = if sync_capsule.is_some() {
+            Some(self.sync_state()?)
+        } else {
+            None
+        };
         let header = read_header(&self.conn)?;
         let prepared = prepare_slot(
             &slot_id,
@@ -1227,6 +1254,11 @@ impl Vault {
         {
             metadata.label = updated_enrollment.label.clone();
         }
+        if let Some(state) = &mut rotation_sync_state {
+            state.capsule_rekey_pending = true;
+            state.pending_capsule = sync_capsule.clone();
+            manifest.sync_state = Some(Box::new(state.clone()));
+        }
         refresh_slots_manifest(
             &transaction,
             &self.dek,
@@ -1236,6 +1268,10 @@ impl Vault {
         transaction.commit()?;
         if slot_id == self.unlocked_via_slot_id {
             self.unlocked_slot_requires_keyfile = new_requires_keyfile;
+            self.active_keyfile_factor = updated_enrollment
+                .keyfile_factor
+                .map(clone_locked_key)
+                .transpose()?;
         }
         checkpoint(&self.conn)?;
         Ok(slot_id)
@@ -1244,6 +1280,23 @@ impl Vault {
     pub fn personal_sync_channel_id(&self) -> Result<SyncChannelId, VaultError> {
         let header = read_header(&self.conn)?;
         derive_personal_sync_channel_id(&self.dek, &header.identity_commitment())
+    }
+
+    pub fn shared_folder_discovery_key(
+        &self,
+        folder_id: &Uuid,
+    ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let (_, folder) = self.folder_record(folder_id)?;
+        let meta = folder
+            .shared_folder
+            .as_ref()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let steps = meta
+            .key_epoch
+            .checked_sub(1)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let epoch_one_anchor = crate::pqc::advance_epoch_token(&meta.epoch_anchor, steps);
+        crate::sync::shared_channel_discovery_key(folder_id, &epoch_one_anchor)
     }
 
     pub fn shared_folder_sync_channel_id(
@@ -1512,6 +1565,7 @@ impl Vault {
             None,
             candidate_personal_clock,
             candidate_folder_clocks,
+            false,
         )
     }
 
@@ -1559,8 +1613,9 @@ impl Vault {
         folder_scope: Option<Uuid>,
         mut candidate_personal_clock: HlcClock,
         mut candidate_folder_clocks: std::collections::BTreeMap<Uuid, HlcClock>,
+        allow_pending_files: bool,
     ) -> Result<SyncMergeReport, VaultError> {
-        let decoded_files = decode_wire_files(&incoming)?;
+        let decoded_files = decode_wire_files(&incoming, allow_pending_files)?;
         let mut report = SyncMergeReport::default();
         let mut blocks_mutated = false;
         self.verified_data_version.set(None);
@@ -2842,7 +2897,7 @@ impl Vault {
         let serialized = unpad_sync_bytes(&padded)?;
         let wire: SyncWirePayload =
             serde_json::from_slice(serialized).map_err(|_| VaultError::AuthenticationFailed)?;
-        let decoded_files = decode_wire_files(&wire)?;
+        let decoded_files = decode_wire_files(&wire, false)?;
         let mut candidate_personal_clock = self.clock.clone();
         let mut candidate_folder_clocks = self.folder_clocks.clone();
         let now = current_wall_ms()?;
@@ -2925,7 +2980,7 @@ impl Vault {
                 .revision
                 .checked_add(1)
                 .ok_or(VaultError::Crypto("item revision overflow"))?;
-            insert_or_update_record_row(
+            insert_or_update_remote_record_row(
                 &transaction,
                 &self.dek,
                 &local_folder_id,
@@ -2958,6 +3013,10 @@ impl Vault {
         checkpoint(&self.conn)?;
         self.set_chaff_snapshot(next_chaff)?;
         Ok(report)
+    }
+
+    pub fn shared_folder_record(&self, folder_id: &Uuid) -> Result<VaultRecord, VaultError> {
+        self.folder_record(folder_id).map(|(_, record)| record)
     }
 
     fn folder_record(&self, folder_id: &Uuid) -> Result<(Uuid, VaultRecord), VaultError> {
@@ -3100,10 +3159,9 @@ fn collect_and_verify_live_file_blocks(
         .file
         .as_ref()
         .ok_or(VaultError::AuthenticationFailed)?;
-    let storage = meta
-        .local_storage
-        .as_ref()
-        .ok_or(VaultError::AuthenticationFailed)?;
+    let Some(storage) = meta.local_storage.as_ref() else {
+        return Ok(());
+    };
     let block_ids = decode_file_block_ids(&storage.block_ids_base64)?;
     let expected = (meta.byte_len as usize)
         .max(1)
@@ -3431,7 +3489,7 @@ fn insert_record_row(
     id: &Uuid,
     record: &VaultRecord,
 ) -> Result<(), VaultError> {
-    insert_or_update_record_row(conn, dek, id, record, false)
+    write_record_row(conn, dek, id, record, false, true)
 }
 
 fn insert_or_update_record_row(
@@ -3440,6 +3498,27 @@ fn insert_or_update_record_row(
     id: &Uuid,
     record: &VaultRecord,
     update: bool,
+) -> Result<(), VaultError> {
+    write_record_row(conn, dek, id, record, update, true)
+}
+
+fn insert_or_update_remote_record_row(
+    conn: &Connection,
+    dek: &LockedKey,
+    id: &Uuid,
+    record: &VaultRecord,
+    update: bool,
+) -> Result<(), VaultError> {
+    write_record_row(conn, dek, id, record, update, false)
+}
+
+fn write_record_row(
+    conn: &Connection,
+    dek: &LockedKey,
+    id: &Uuid,
+    record: &VaultRecord,
+    update: bool,
+    track_dirty: bool,
 ) -> Result<(), VaultError> {
     let envelope = encrypt_record(dek, id, record)?;
     let changed = if update {
@@ -3465,6 +3544,9 @@ fn insert_or_update_record_row(
     };
     if changed != 1 {
         return Err(VaultError::ItemNotFound(*id));
+    }
+    if track_dirty && record.kind != RecordKind::Chaff {
+        sync_engine::mark_dirty(conn, dek, id)?;
     }
     Ok(())
 }
@@ -3852,15 +3934,15 @@ fn verify_slots_manifest(
 }
 
 fn refresh_slots_manifest(
-    transaction: &Transaction<'_>,
+    conn: &Connection,
     dek: &LockedKey,
     identity_commitment: &[u8; 48],
     manifest: &SlotsManifest,
 ) -> Result<(), VaultError> {
-    let slots = read_slots(transaction)?;
+    let slots = read_slots(conn)?;
     let hash = slots_sha384(&slots);
     let manifest = wrap_slots_manifest(dek, FORMAT_VERSION, manifest, identity_commitment, &hash)?;
-    let updated = transaction.execute(
+    let updated = conn.execute(
         "UPDATE vault_header
          SET slots_manifest_salt = ?1, slots_manifest_nonce = ?2, wrapped_slots_manifest = ?3
          WHERE id = 1",
@@ -3956,8 +4038,18 @@ fn initialize_with_enrollment(
     path: &Path,
     enrollment: &NewSlotEnrollment<'_>,
 ) -> Result<Vault, VaultError> {
+    let identity_root = LockedKey::generate()?;
+    let hybrid_seed = crate::sync::identity_seed_from_recovery(identity_root.expose())?;
+    initialize_with_identity(path, enrollment, hybrid_seed, None)
+}
+
+fn initialize_with_identity(
+    path: &Path,
+    enrollment: &NewSlotEnrollment<'_>,
+    hybrid_seed: LockedHybridSeed,
+    sync_state: Option<crate::sync::SyncV2LocalState>,
+) -> Result<Vault, VaultError> {
     let dek = LockedKey::generate()?;
-    let hybrid_seed = LockedHybridSeed::generate()?;
     let public_key = derive_public_key_from_seed(&hybrid_seed);
     let slot_id = generate_uuid()?;
     let created_at_unix = current_unix_time()?;
@@ -3974,6 +4066,7 @@ fn initialize_with_enrollment(
             label: enrollment.label.clone(),
             created_at_unix,
         }],
+        sync_state: sync_state.map(Box::new),
     };
     let slots_manifest = wrap_slots_manifest(&dek, FORMAT_VERSION, &manifest, &commitment, &hash)?;
     let mut block_ids = Vec::with_capacity(BLOCK_BUCKET_QUANTUM);
@@ -4023,6 +4116,10 @@ fn initialize_with_enrollment(
         public_key,
         unlocked_via_slot_id: slot_id,
         unlocked_slot_requires_keyfile,
+        active_keyfile_factor: enrollment
+            .keyfile_factor
+            .map(clone_locked_key)
+            .transpose()?,
         chaff_entries: Some(chaff_entries),
         last_data_version: Some(data_version),
         verified_data_version: std::cell::Cell::new(Some(data_version)),
@@ -4175,6 +4272,11 @@ fn current_wall_ms() -> Result<u64, VaultError> {
         .map_err(|_| VaultError::Crypto("system clock is before the Unix epoch"))?
         .as_millis();
     u64::try_from(millis).map_err(|_| VaultError::Crypto("system timestamp overflow"))
+}
+
+fn clone_locked_key(key: &LockedKey) -> Result<LockedKey, VaultError> {
+    let mut copied = Zeroizing::new(*key.expose());
+    LockedKey::from_mut_array(&mut copied)
 }
 
 fn generate_uuid() -> Result<Uuid, VaultError> {
@@ -4890,6 +4992,7 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
 
 fn decode_wire_files(
     wire: &SyncWirePayload,
+    allow_pending_files: bool,
 ) -> Result<std::collections::BTreeMap<Uuid, Zeroizing<Vec<u8>>>, VaultError> {
     let mut ids = std::collections::BTreeSet::new();
     for (id, record) in &wire.records {
@@ -4940,7 +5043,7 @@ fn decode_wire_files(
                 .ok_or(VaultError::AuthenticationFailed)?;
             if meta.local_storage.is_some()
                 || meta.byte_len as usize > MAX_FILE_BYTES
-                || !decoded.contains_key(id)
+                || (!allow_pending_files && !decoded.contains_key(id))
             {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -5000,24 +5103,23 @@ fn merge_record_row(
             inserted.password_history = normalize_password_history(history);
         }
         if inserted.kind == RecordKind::File {
-            let bytes = decoded_files
-                .get(id)
-                .ok_or(VaultError::AuthenticationFailed)?;
             let meta = inserted
                 .file
                 .as_mut()
                 .ok_or(VaultError::AuthenticationFailed)?;
-            meta.local_storage = Some(materialize_synced_file(conn, id, meta, bytes)?);
-            blocks_mutated = true;
+            if let Some(bytes) = decoded_files.get(id) {
+                meta.local_storage = Some(materialize_synced_file(conn, id, meta, bytes)?);
+                blocks_mutated = true;
+            }
         }
-        insert_record_row(conn, dek, id, &inserted)?;
+        write_record_row(conn, dek, id, &inserted, false, false)?;
         return Ok((MergeOutcome::Inserted, blocks_mutated));
     };
     if local.kind == RecordKind::Chaff {
         return Err(VaultError::AuthenticationFailed);
     }
     let mut merged = merge_crdt_records(&local, remote)?;
-    let mut wrote_remote_blocks = false;
+    let mut replace_local_blocks = false;
     if merged.kind == RecordKind::File {
         let merged_meta = merged
             .file
@@ -5030,17 +5132,21 @@ fn merge_record_row(
         {
             merged_meta.local_storage = local_meta.local_storage.clone();
         }
-        if merged_meta.local_storage.is_none() {
-            let bytes = decoded_files
-                .get(id)
-                .ok_or(VaultError::AuthenticationFailed)?;
+        if merged_meta.local_storage.is_none()
+            && let Some(bytes) = decoded_files.get(id)
+        {
             merged_meta.local_storage =
                 Some(materialize_synced_file(conn, id, merged_meta, bytes)?);
-            wrote_remote_blocks = true;
+            replace_local_blocks = true;
             blocks_mutated = true;
         }
     }
-    if wrote_remote_blocks
+    if merged.kind == RecordKind::File
+        && (replace_local_blocks
+            || merged
+                .file
+                .as_ref()
+                .is_some_and(|meta| meta.local_storage.is_none()))
         && let Some(storage) = local
             .file
             .as_ref()
@@ -5049,6 +5155,7 @@ fn merge_record_row(
         for block_id in decode_file_block_ids(&storage.block_ids_base64)? {
             delete_block_row(conn, &block_id)?;
         }
+        blocks_mutated = true;
     }
     if merged.kind == RecordKind::Tombstone
         && local.kind == RecordKind::File
@@ -5065,7 +5172,7 @@ fn merge_record_row(
     if merged == local {
         return Ok((MergeOutcome::Unchanged, blocks_mutated));
     }
-    insert_or_update_record_row(conn, dek, id, &merged, true)?;
+    insert_or_update_remote_record_row(conn, dek, id, &merged, true)?;
     Ok((MergeOutcome::Merged, blocks_mutated))
 }
 
@@ -5217,7 +5324,7 @@ fn reconcile_post_merge_attachments(
             .ok_or(VaultError::Crypto("file revision overflow"))?;
         file_record.clocks =
             clocks.into_normalized_option_for_record(&file_record, file_record.hlc);
-        insert_or_update_record_row(conn, dek, &file_id, &file_record, true)?;
+        insert_or_update_remote_record_row(conn, dek, &file_id, &file_record, true)?;
     }
     Ok(())
 }

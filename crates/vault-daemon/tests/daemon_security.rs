@@ -1950,7 +1950,7 @@ fn assert_sync_directory_is_blind(root: &Path, sentinels: &[&str]) {
             if path
                 .extension()
                 .and_then(|value| value.to_str())
-                .is_none_or(|extension| extension != "coyotesync")
+                .is_none_or(|extension| extension != "coyotesync" && extension != "cys")
             {
                 continue;
             }
@@ -2010,13 +2010,38 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
         DaemonResponse::ItemAdded { id } => id,
         _ => unreachable!(),
     };
+    let clone_recovery = match alice_client
+        .request(&DaemonRequest::InitSyncV2 {
+            sync_dir: sync.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            enable_auto_sync: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::SyncV2Initialized {
+            ref sync_recovery_key,
+            ..
+        } => SensitiveString::new(sync_recovery_key.as_str()),
+        _ => unreachable!(),
+    };
     fs::create_dir_all(&clone).unwrap();
-    fs::copy(alice.join("test.vault"), clone.join("test.vault")).unwrap();
-    fs::copy(alice.join("vault.key"), clone.join("vault.key")).unwrap();
     let _clone_server =
         DaemonServer::start(config(&clone), Arc::new(SimulatedBiometricProvider::new())).unwrap();
     let clone_client = client(&clone);
-    unlock_human(&clone_client, &clone);
+    assert!(matches!(
+        clone_client
+            .request(&DaemonRequest::BootstrapVaultFromSyncDir {
+                sync_dir: sync.clone(),
+                target_vault_path: clone.join("test.vault"),
+                sync_recovery_key: clone_recovery,
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                remember_in_keychain: false,
+                enroll_biometric: false,
+                enable_auto_sync: false,
+            })
+            .unwrap(),
+        DaemonResponse::VaultBootstrappedFromSync { .. }
+    ));
 
     let folder_id = match alice_client
         .request(&DaemonRequest::CreateSharedFolder {
@@ -2227,35 +2252,17 @@ fn test_shared_folder_directory_sync_survives_member_revocation_epoch_rotation_a
     sync_dir(&carol_client, &carol, &sync, Some(folder_id));
 
     let channel_dir = fs::read_dir(&sync).unwrap().next().unwrap().unwrap().path();
-    let channel_id_hex = channel_dir
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    fs::write(channel_dir.join("corrupt.coyotesync"), b"not json").unwrap();
-    let malformed = TransportBundleEnvelope {
-        version: 1,
-        channel_id_hex: channel_id_hex.clone(),
-        channel_kind: SyncChannelKind::SharedFolder,
-        sender_outbox_id: Uuid::new_v4(),
-        bundle_id: Uuid::new_v4(),
-        payload_json: "not a bundle".into(),
-    };
-    fs::write(
-        channel_dir.join("malformed.coyotesync"),
-        serde_json::to_vec(&malformed).unwrap(),
-    )
-    .unwrap();
-    let wrong_kind = TransportBundleEnvelope {
-        channel_kind: SyncChannelKind::Personal,
-        payload_json: "null".into(),
-        ..malformed
-    };
-    fs::write(
-        channel_dir.join("wrong-kind.coyotesync"),
-        serde_json::to_vec(&wrong_kind).unwrap(),
-    )
-    .unwrap();
+    for (id, fill) in [("00", 0x10), ("11", 0x20), ("22", 0x30)] {
+        let mut bytes = vec![fill; 4096];
+        bytes[..4].copy_from_slice(b"COY2");
+        fs::write(
+            channel_dir
+                .join("ops")
+                .join(format!("{}.cys", id.repeat(16))),
+            bytes,
+        )
+        .unwrap();
+    }
 
     alice_client
         .request(&DaemonRequest::RevokeFolderMemberToPath {
@@ -2265,7 +2272,7 @@ fn test_shared_folder_directory_sync_survives_member_revocation_epoch_rotation_a
         })
         .unwrap();
     let alice_report = sync_dir(&alice_client, &alice, &sync, Some(folder_id));
-    assert!(alice_report.skipped_invalid >= 4);
+    assert!(alice_report.skipped_invalid >= 3);
 
     update_item_fields(&bob_client, item_id, Some("epoch-two-from-bob"), None);
     let bob_report = sync_dir(&bob_client, &bob, &sync, Some(folder_id));
@@ -3831,27 +3838,42 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
         DaemonServer::start(config(&first), Arc::new(SimulatedBiometricProvider::new())).unwrap();
     let client_a = client(&first);
     initialize(&client_a, &first);
+    let sync_recovery_key = match client_a
+        .request(&DaemonRequest::InitSyncV2 {
+            sync_dir: shared.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            enable_auto_sync: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::SyncV2Initialized {
+            ref sync_recovery_key,
+            ..
+        } => SensitiveString::new(sync_recovery_key.as_str()),
+        _ => unreachable!(),
+    };
     fs::create_dir_all(&second).unwrap();
-    fs::copy(first.join("test.vault"), second.join("test.vault")).unwrap();
-    fs::copy(first.join("vault.key"), second.join("vault.key")).unwrap();
     let mut second_config = config(&second);
     second_config.idle_timeout = Duration::from_secs(1);
     let _server_b =
         DaemonServer::start(second_config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
     let client_b = client(&second);
-    unlock_human(&client_b, &second);
-    for (client, root) in [(&client_a, &first), (&client_b, &second)] {
-        assert!(matches!(
-            client
-                .request(&DaemonRequest::ConfigureAutoSync {
-                    sync_dir: Some(shared.clone()),
-                    enabled: true
-                })
-                .unwrap(),
-            DaemonResponse::AutoSyncConfigured { enabled: true, .. }
-        ));
-        assert!(root.join("state/auto-sync.json").is_file());
-    }
+    assert!(matches!(
+        client_b
+            .request(&DaemonRequest::BootstrapVaultFromSyncDir {
+                sync_dir: shared.clone(),
+                target_vault_path: second.join("test.vault"),
+                sync_recovery_key,
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                remember_in_keychain: false,
+                enroll_biometric: false,
+                enable_auto_sync: true,
+            })
+            .unwrap(),
+        DaemonResponse::VaultBootstrappedFromSync { .. }
+    ));
+    assert!(first.join("state/auto-sync.json").is_file());
+    assert!(second.join("state/auto-sync.json").is_file());
     let generation_before = match client_b.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => status.vault_generation,
         _ => unreachable!(),
@@ -3963,4 +3985,483 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
         SessionState::Unlocked,
         "background sync prevented idle auto-lock"
     );
+}
+
+fn init_coy2(client: &DaemonClient, sync_dir: &Path, automatic: bool) -> (String, String) {
+    match client
+        .request(&DaemonRequest::InitSyncV2 {
+            sync_dir: sync_dir.to_path_buf(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            enable_auto_sync: automatic,
+        })
+        .unwrap()
+    {
+        DaemonResponse::SyncV2Initialized {
+            ref sync_recovery_key,
+            ref blind_channel_id,
+            ..
+        } => (
+            sync_recovery_key.as_str().to_owned(),
+            blind_channel_id.clone(),
+        ),
+        _ => unreachable!(),
+    }
+}
+
+fn bootstrap_coy2(
+    client: &DaemonClient,
+    root: &Path,
+    sync_dir: &Path,
+    recovery_key: &str,
+    master_password: &str,
+    automatic: bool,
+) -> (usize, usize) {
+    match client
+        .request(&DaemonRequest::BootstrapVaultFromSyncDir {
+            sync_dir: sync_dir.to_path_buf(),
+            target_vault_path: root.join("test.vault"),
+            sync_recovery_key: SensitiveString::new(recovery_key),
+            master_password: SensitiveString::new(master_password),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+            enable_auto_sync: automatic,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultBootstrappedFromSync {
+            imported_items,
+            imported_files,
+            ..
+        } => (imported_items, imported_files),
+        _ => unreachable!(),
+    }
+}
+
+fn add_coy2_item(client: &DaemonClient, title: &str) -> Uuid {
+    match client
+        .request(&DaemonRequest::AddItem {
+            title: title.into(),
+            username: "binary-user".into(),
+            password: SensitiveString::new("binary-password"),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    }
+}
+
+fn update_coy2_password(client: &DaemonClient, id: Uuid, password: &str) {
+    let current = match client
+        .request(&DaemonRequest::GetItem { id, reveal: false })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UpdateItem {
+                id,
+                title: current.title.clone(),
+                username: current.username.clone(),
+                password: Some(SensitiveString::new(password)),
+                item_type: current.item_type,
+                totp: None,
+                details: None,
+                custom_fields: None,
+                url: current.url.clone(),
+                notes: current.notes.clone(),
+                folder_id: current.folder_id,
+                favorite: current.favorite,
+                personal_folder_id: current.personal_folder_id,
+                tags: current.tags.clone(),
+            })
+            .unwrap(),
+        DaemonResponse::ItemUpdated { revision: 2 }
+    ));
+}
+
+fn coy2_operation_paths(sync_dir: &Path, channel: &str) -> Vec<std::path::PathBuf> {
+    let mut paths = fs::read_dir(sync_dir.join(channel).join("ops"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn test_coy2_single_password_edit_does_not_rewrite_cas_blobs() {
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let bob = directory.path().join("bob");
+    let shared = directory.path().join("cloud");
+    fs::create_dir_all(&shared).unwrap();
+    let _server_a =
+        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client_a = client(&alice);
+    initialize(&client_a, &alice);
+    let id = add_coy2_item(&client_a, "Binary Delta");
+    let input = alice.join("attachment.bin");
+    let attachment = (0..1_572_864)
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    fs::write(&input, attachment).unwrap();
+    let file_id = match client_a
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: input,
+            filename: "attachment.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let (recovery, channel) = init_coy2(&client_a, &shared, true);
+    let blob_dir = shared.join(&channel).join("blobs");
+    let before = fs::read_dir(&blob_dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let metadata = fs::metadata(&path).unwrap();
+            (path, metadata.len(), metadata.modified().unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(before.len(), 25);
+    let ops_before = coy2_operation_paths(&shared, &channel);
+    assert_eq!(ops_before.len(), 2);
+
+    let _server_b =
+        DaemonServer::start(config(&bob), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client_b = client(&bob);
+    assert_eq!(
+        bootstrap_coy2(&client_b, &bob, &shared, &recovery, HUMAN_PASSWORD, true),
+        (1, 1)
+    );
+    update_coy2_password(&client_a, id, "one-field-only");
+    let mut new_ops = Vec::new();
+    for _ in 0..200 {
+        let before_ids = ops_before
+            .iter()
+            .filter_map(|path| path.file_name().map(|name| name.to_owned()))
+            .collect::<std::collections::BTreeSet<_>>();
+        new_ops = coy2_operation_paths(&shared, &channel)
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| !before_ids.contains(name))
+            })
+            .collect();
+        if new_ops.len() == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(new_ops.len(), 1);
+    assert_eq!(fs::metadata(&new_ops[0]).unwrap().len(), 4096);
+    let after = fs::read_dir(&blob_dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let metadata = fs::metadata(&path).unwrap();
+            (path, metadata.len(), metadata.modified().unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+
+    let mut synchronized = false;
+    for _ in 0..200 {
+        if let DaemonResponse::Item { ref item } = client_b
+            .request(&DaemonRequest::GetItem { id, reveal: true })
+            .unwrap()
+        {
+            synchronized = item.revision == 2
+                && item.password.as_ref().map(|value| value.as_str()) == Some("one-field-only");
+        }
+        if synchronized {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(synchronized, "peer did not merge the one-field delta");
+    assert!(matches!(
+        client_b
+            .request(&DaemonRequest::GetFileBytes { file_id })
+            .unwrap(),
+        DaemonResponse::FileBytes { .. }
+    ));
+}
+
+#[test]
+fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let bob = directory.path().join("bob");
+    let shared = directory.path().join("cloud");
+    let holding = directory.path().join("holding");
+    fs::create_dir_all(&shared).unwrap();
+    fs::create_dir(&holding).unwrap();
+    let _server_a =
+        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client_a = client(&alice);
+    initialize(&client_a, &alice);
+    let text_id = add_coy2_item(&client_a, "Text arrives first");
+    let (recovery, channel) = init_coy2(&client_a, &shared, false);
+    let input = alice.join("later.bin");
+    fs::write(&input, b"blob-arrives-later").unwrap();
+    let file_id = match client_a
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: input,
+            filename: "later.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(text_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+    sync_dir(&client_a, &alice, &shared, None);
+    let blobs = shared.join(&channel).join("blobs");
+    let mut held = Vec::new();
+    for entry in fs::read_dir(&blobs).unwrap() {
+        let path = entry.unwrap().path();
+        let target = holding.join(path.file_name().unwrap());
+        fs::rename(&path, &target).unwrap();
+        held.push(target);
+    }
+    assert_eq!(held.len(), 1);
+
+    let _server_b =
+        DaemonServer::start(config(&bob), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client_b = client(&bob);
+    bootstrap_coy2(&client_b, &bob, &shared, &recovery, HUMAN_PASSWORD, true);
+    assert!(matches!(
+        client_b.request(&DaemonRequest::ListItems { folder_id: None }).unwrap(),
+        DaemonResponse::Items { ref items }
+            if items.iter().any(|item| item.id == text_id && item.title == "Text arrives first")
+    ));
+    assert!(
+        client_b
+            .request(&DaemonRequest::GetFileBytes { file_id })
+            .is_err()
+    );
+    for path in held {
+        fs::rename(&path, blobs.join(path.file_name().unwrap())).unwrap();
+    }
+    let mut completed = false;
+    for _ in 0..200 {
+        if let Ok(DaemonResponse::FileBytes {
+            ref data_base64, ..
+        }) = client_b.request(&DaemonRequest::GetFileBytes { file_id })
+        {
+            use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+            completed =
+                STANDARD_NO_PAD.decode(data_base64.as_str()).unwrap() == b"blob-arrives-later";
+        }
+        if completed {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        completed,
+        "pending file did not complete after its CAS blob arrived"
+    );
+}
+
+#[test]
+fn test_coy2_password_rotation_rekeys_capsule_and_bad_bootstrap_writes_nothing() {
+    use coyote_vault_core::sync::{
+        BootstrapKdfProfile, decode_sync_recovery_key, open_bootstrap_capsule_with_profile,
+    };
+    use coyote_vault_daemon::sync_transport::Coy2Directory;
+
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let carol = directory.path().join("carol");
+    let shared = directory.path().join("cloud");
+    fs::create_dir_all(&shared).unwrap();
+    let _server_a =
+        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client_a = client(&alice);
+    initialize(&client_a, &alice);
+    let id = add_coy2_item(&client_a, "Capsule rotation");
+    let (recovery, _) = init_coy2(&client_a, &shared, true);
+    let new_password = "new human password after rotation";
+    client_a
+        .request(&DaemonRequest::RotateMasterPassword {
+            current: credentials(&alice),
+            new_password: SensitiveString::new(new_password),
+        })
+        .unwrap();
+    let recovery_bytes = decode_sync_recovery_key(&recovery).unwrap();
+    let capsule = Coy2Directory::new(shared.clone())
+        .unwrap()
+        .read_capsule(&recovery_bytes)
+        .unwrap();
+    assert_authentication_failed(open_bootstrap_capsule_with_profile(
+        HUMAN_PASSWORD.as_bytes(),
+        &recovery_bytes,
+        &capsule,
+        BootstrapKdfProfile::Testing,
+    ));
+    assert!(
+        open_bootstrap_capsule_with_profile(
+            new_password.as_bytes(),
+            &recovery_bytes,
+            &capsule,
+            BootstrapKdfProfile::Testing,
+        )
+        .is_ok()
+    );
+
+    let _server_c =
+        DaemonServer::start(config(&carol), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client_c = client(&carol);
+    let bad_target = carol.join("bad.vault");
+    assert_authentication_failed(client_c.request(&DaemonRequest::BootstrapVaultFromSyncDir {
+        sync_dir: shared.clone(),
+        target_vault_path: bad_target.clone(),
+        sync_recovery_key: SensitiveString::new(recovery.as_str()),
+        master_password: SensitiveString::new("definitely wrong"),
+        remember_in_keychain: false,
+        enroll_biometric: false,
+        enable_auto_sync: false,
+    }));
+    assert!(!bad_target.exists());
+    assert!(!bad_target.with_extension("key").exists());
+    assert_eq!(
+        bootstrap_coy2(&client_c, &carol, &shared, &recovery, new_password, false),
+        (1, 0)
+    );
+    assert!(matches!(
+        client_c.request(&DaemonRequest::GetItem { id, reveal: false }).unwrap(),
+        DaemonResponse::Item { ref item } if item.title == "Capsule rotation"
+    ));
+}
+
+#[test]
+fn test_coy2_compaction_preserves_unmerged_ops_and_rotation_separates_channels() {
+    use coyote_vault_core::sync::{
+        BootstrapKdfProfile, SyncChannelSecrets, decode_sync_recovery_key, open_delta_op,
+    };
+    use coyote_vault_daemon::sync_transport::Coy2Directory;
+
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let shared = directory.path().join("cloud");
+    fs::create_dir_all(&shared).unwrap();
+    let _server =
+        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = client(&alice);
+    initialize(&client, &alice);
+    let first = add_coy2_item(&client, "compact-00");
+    let (old_recovery, old_channel) = init_coy2(&client, &shared, false);
+    for index in 0..33 {
+        add_coy2_item(&client, &format!("compact-{index:02}"));
+        sync_dir(&client, &alice, &shared, None);
+    }
+    let orphan_id = Uuid::new_v4().simple().to_string();
+    let orphan = shared
+        .join(&old_channel)
+        .join("ops")
+        .join(format!("{orphan_id}.cys"));
+    let mut orphan_bytes = vec![0u8; 4096];
+    orphan_bytes[..4].copy_from_slice(b"COY2");
+    fs::write(&orphan, orphan_bytes).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::CompactSyncDirectory {
+                sync_dir: Some(shared.clone()),
+            })
+            .unwrap(),
+        DaemonResponse::SyncDirectoryCompacted {
+            compacted_ops: 34,
+            ..
+        }
+    ));
+    assert!(orphan.exists());
+    let compacted = coy2_operation_paths(&shared, &old_channel);
+    assert_eq!(compacted.len(), 3);
+    assert!(
+        compacted
+            .iter()
+            .any(|path| { path != &orphan && fs::metadata(path).unwrap().len() % 16_384 == 0 })
+    );
+
+    let (new_recovery, new_channel) = match client
+        .request(&DaemonRequest::RotateSyncChannel {
+            sync_dir: shared.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            purge_old_channel: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::SyncV2Initialized {
+            ref sync_recovery_key,
+            ref blind_channel_id,
+            ..
+        } => (
+            sync_recovery_key.as_str().to_owned(),
+            blind_channel_id.clone(),
+        ),
+        _ => unreachable!(),
+    };
+    assert_ne!(new_recovery, old_recovery);
+    assert_ne!(new_channel, old_channel);
+    update_coy2_password(&client, first, "post-revocation-secret");
+    sync_dir(&client, &alice, &shared, None);
+
+    let transport = Coy2Directory::new(shared.clone()).unwrap();
+    let old_key = decode_sync_recovery_key(&old_recovery).unwrap();
+    let old_capsule = transport.read_capsule(&old_key).unwrap();
+    let old_payload = coyote_vault_core::sync::open_bootstrap_capsule_with_profile(
+        HUMAN_PASSWORD.as_bytes(),
+        &old_key,
+        &old_capsule,
+        BootstrapKdfProfile::Testing,
+    )
+    .unwrap();
+    let old_secrets = SyncChannelSecrets {
+        sync_recovery_key: old_key,
+        channel_root_secret: Zeroizing::new(old_payload.channel_root_secret),
+        sync_epoch: old_payload.sync_epoch,
+        epoch_key: Zeroizing::new(old_payload.epoch_key),
+    };
+    let new_key = decode_sync_recovery_key(&new_recovery).unwrap();
+    let capsule_name = format!(
+        "{}.cys",
+        coyote_vault_core::sync::hex_lower(&coyote_vault_core::sync::capsule_file_id(&new_key))
+    );
+    let new_delta = coy2_operation_paths(&shared, &new_channel)
+        .into_iter()
+        .find(|path| {
+            path.file_name().and_then(|name| name.to_str()) != Some(capsule_name.as_str())
+                && fs::metadata(path).unwrap().len() == 4096
+        })
+        .unwrap();
+    let bytes = fs::read(&new_delta).unwrap();
+    let id = coyote_vault_core::sync::parse_hex_array::<16>(
+        new_delta.file_stem().unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    assert_authentication_failed(open_delta_op(&old_secrets, &id, &bytes));
 }

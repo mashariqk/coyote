@@ -434,6 +434,447 @@ impl SyncTransport for DirectorySyncTransport {
     }
 }
 
+#[derive(Clone)]
+pub struct Coy2Directory {
+    root: PathBuf,
+}
+
+impl Coy2Directory {
+    pub fn new(root: PathBuf) -> Result<Self, VaultError> {
+        let metadata = fs::symlink_metadata(&root)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(VaultError::Crypto("sync root must be a real directory"));
+        }
+        Ok(Self {
+            root: fs::canonicalize(root)?,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn channel_path(&self, blind_channel_id: &str) -> Result<PathBuf, VaultError> {
+        let _: [u8; 32] = coyote_vault_core::sync::parse_hex_array(blind_channel_id)?;
+        if blind_channel_id
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase())
+        {
+            return Err(VaultError::Serialization);
+        }
+        Ok(self.root.join(blind_channel_id))
+    }
+
+    fn channel_path_for_key(&self, recovery_key: &[u8; 32]) -> PathBuf {
+        self.root.join(coyote_vault_core::sync::hex_lower(
+            &coyote_vault_core::sync::blind_channel_id(recovery_key),
+        ))
+    }
+
+    fn prepare_directory(&self, path: &Path) -> Result<(), VaultError> {
+        if let Some(parent) = path.parent() {
+            crate::biometrics::create_private_directory(parent)?;
+        }
+        crate::biometrics::create_private_directory(path)
+    }
+
+    fn prepare_channel(&self, channel: &str) -> Result<(PathBuf, PathBuf), VaultError> {
+        let directory = self.channel_path(channel)?;
+        let ops = directory.join("ops");
+        let blobs = directory.join("blobs");
+        self.prepare_directory(&directory)?;
+        self.prepare_directory(&ops)?;
+        self.prepare_directory(&blobs)?;
+        Ok((ops, blobs))
+    }
+
+    fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> Result<(), VaultError> {
+        let parent = path
+            .parent()
+            .ok_or(VaultError::Crypto("invalid sync output path"))?;
+        Self::prepare_file_parent(parent)?;
+        if !replace && path.symlink_metadata().is_ok() {
+            return Err(VaultError::Crypto("sync frame already exists"));
+        }
+        if path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_file())
+        {
+            return Err(VaultError::Crypto("invalid sync destination"));
+        }
+        let temporary = parent.join(format!(".tmp-{}.part", Uuid::new_v4()));
+        let result = (|| {
+            crate::ipc::write_new_private_file(&temporary, bytes)?;
+            fs::rename(&temporary, path)?;
+            #[cfg(unix)]
+            fs::File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
+    }
+
+    fn prepare_file_parent(parent: &Path) -> Result<(), VaultError> {
+        let metadata = fs::symlink_metadata(parent)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(VaultError::Crypto("invalid sync parent directory"));
+        }
+        Ok(())
+    }
+
+    pub fn write_capsule(
+        &self,
+        recovery_key: &[u8; 32],
+        bytes: &[u8],
+    ) -> Result<PathBuf, VaultError> {
+        if bytes.len() != coyote_vault_core::sync::BOOTSTRAP_CAPSULE_BYTES {
+            return Err(VaultError::Serialization);
+        }
+        let channel = coyote_vault_core::sync::hex_lower(
+            &coyote_vault_core::sync::blind_channel_id(recovery_key),
+        );
+        let (ops, _) = self.prepare_channel(&channel)?;
+        let id = coyote_vault_core::sync::hex_lower(&coyote_vault_core::sync::capsule_file_id(
+            recovery_key,
+        ));
+        let path = ops.join(format!("{id}.cys"));
+        Self::write_atomic(&path, bytes, true)?;
+        Ok(path)
+    }
+
+    pub fn write_operation(
+        &self,
+        channel: &str,
+        id: &[u8; 16],
+        bytes: &[u8],
+    ) -> Result<PathBuf, VaultError> {
+        let (ops, _) = self.prepare_channel(channel)?;
+        let path = ops.join(format!("{}.cys", coyote_vault_core::sync::hex_lower(id)));
+        Self::write_atomic(&path, bytes, false)?;
+        Ok(path)
+    }
+
+    pub fn write_blob(
+        &self,
+        channel: &str,
+        id: &[u8; 32],
+        bytes: &[u8],
+    ) -> Result<bool, VaultError> {
+        if bytes.len() != coyote_vault_core::sync::CAS_BLOB_BYTES {
+            return Err(VaultError::Serialization);
+        }
+        let (_, blobs) = self.prepare_channel(channel)?;
+        let path = blobs.join(format!("{}.cys", coyote_vault_core::sync::hex_lower(id)));
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
+            if metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.len() == coyote_vault_core::sync::CAS_BLOB_BYTES as u64
+            {
+                return Ok(false);
+            }
+            return Err(VaultError::Crypto("invalid existing CAS blob"));
+        }
+        Self::write_atomic(&path, bytes, false)?;
+        Ok(true)
+    }
+
+    pub fn read_capsule(&self, recovery_key: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let path = self
+            .channel_path_for_key(recovery_key)
+            .join("ops")
+            .join(format!(
+                "{}.cys",
+                coyote_vault_core::sync::hex_lower(&coyote_vault_core::sync::capsule_file_id(
+                    recovery_key
+                ),)
+            ));
+        read_coy2_file(&path, coyote_vault_core::sync::BOOTSTRAP_CAPSULE_BYTES)
+    }
+
+    fn operation_paths(&self, channel: &str) -> Result<Vec<PathBuf>, VaultError> {
+        let directory = self.channel_path(channel)?.join("ops");
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(VaultError::Crypto(
+                    "sync operations path must be a real directory",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(VaultError::Io(error)),
+        }
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(VaultError::Io(error)),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let valid_name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    coyote_vault_core::sync::parse_hex_array::<16>(stem).is_ok()
+                        && !stem.bytes().any(|byte| byte.is_ascii_uppercase())
+                });
+            if path.extension().and_then(|extension| extension.to_str()) == Some("cys")
+                && valid_name
+                && fs::symlink_metadata(&path)
+                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        if paths.len() > coyote_vault_core::sync::MAX_SYNC_RECORDS_PER_FRAME {
+            return Err(VaultError::Crypto(
+                "sync operation directory exceeds its capacity",
+            ));
+        }
+        Ok(paths)
+    }
+
+    pub fn all_operations(
+        &self,
+        channel: &str,
+        capsule_id: &[u8; 16],
+    ) -> Result<Vec<coyote_vault_core::sync::SyncV2Frame>, VaultError> {
+        let mut frames = Vec::new();
+        for path in self.operation_paths(channel)? {
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(coyote_vault_core::sync::parse_hex_array::<16>)
+                .transpose()?
+                .ok_or(VaultError::Serialization)?;
+            if id == *capsule_id {
+                continue;
+            }
+            let bytes = read_coy2_file(&path, coyote_vault_core::sync::MAX_CHECKPOINT_BYTES)?;
+            frames.push(coyote_vault_core::sync::SyncV2Frame { id, bytes });
+        }
+        Ok(frames)
+    }
+
+    pub fn stable_operations(
+        &self,
+        channel: &str,
+        capsule_id: &[u8; 16],
+        applied: &BTreeSet<[u8; 16]>,
+        scope: Option<Uuid>,
+        observed: &mut ObservedPeers,
+    ) -> Result<Vec<(coyote_vault_core::sync::SyncV2Frame, PathBuf)>, VaultError> {
+        let mut output = Vec::new();
+        let mut seen = BTreeSet::new();
+        for path in self.operation_paths(channel)? {
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(coyote_vault_core::sync::parse_hex_array::<16>)
+                .transpose()?
+                .ok_or(VaultError::Serialization)?;
+            if id == *capsule_id || applied.contains(&id) {
+                continue;
+            }
+            let key = (scope, path.clone());
+            seen.insert(key.clone());
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let signature = (metadata.len(), metadata.modified().ok());
+            let stable = observed
+                .get(&key)
+                .is_some_and(|previous| previous.0 == signature.0 && previous.1 == signature.1);
+            let state = observed
+                .entry(key)
+                .or_insert((signature.0, signature.1, false));
+            if state.0 != signature.0 || state.1 != signature.1 {
+                *state = (signature.0, signature.1, false);
+                continue;
+            }
+            if state.2 || !stable {
+                continue;
+            }
+            match read_coy2_file(&path, coyote_vault_core::sync::MAX_CHECKPOINT_BYTES) {
+                Ok(bytes) => {
+                    output.push((coyote_vault_core::sync::SyncV2Frame { id, bytes }, path))
+                }
+                Err(_) => state.2 = true,
+            }
+        }
+        observed.retain(|key, _| key.0 != scope || seen.contains(key));
+        Ok(output)
+    }
+
+    pub fn mark_operation_observed(
+        &self,
+        observed: &mut ObservedPeers,
+        scope: Option<Uuid>,
+        path: &Path,
+    ) {
+        if let Some(state) = observed.get_mut(&(scope, path.to_path_buf())) {
+            state.2 = true;
+        }
+    }
+
+    pub fn read_blobs(
+        &self,
+        channel: &str,
+        ids: &BTreeSet<[u8; 32]>,
+    ) -> Result<BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>, VaultError> {
+        let directory = self.channel_path(channel)?.join("blobs");
+        let mut output = BTreeMap::new();
+        for id in ids {
+            let path = directory.join(format!("{}.cys", coyote_vault_core::sync::hex_lower(id)));
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink()
+                || !metadata.is_file()
+                || metadata.len() != coyote_vault_core::sync::CAS_BLOB_BYTES as u64
+            {
+                continue;
+            }
+            let bytes = read_coy2_file(&path, coyote_vault_core::sync::CAS_BLOB_BYTES)?;
+            output.insert(*id, bytes);
+        }
+        Ok(output)
+    }
+
+    pub fn operation_ids(
+        &self,
+        channel: &str,
+        capsule_id: &[u8; 16],
+    ) -> Result<Vec<[u8; 16]>, VaultError> {
+        let mut ids = Vec::new();
+        for path in self.operation_paths(channel)? {
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(coyote_vault_core::sync::parse_hex_array::<16>)
+                .transpose()?
+                .ok_or(VaultError::Serialization)?;
+            if id != *capsule_id {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn delete_operations(&self, channel: &str, ids: &[[u8; 16]]) -> Result<usize, VaultError> {
+        let directory = self.channel_path(channel)?.join("ops");
+        let mut deleted = 0usize;
+        for id in ids {
+            let path = directory.join(format!("{}.cys", coyote_vault_core::sync::hex_lower(id)));
+            if fs::symlink_metadata(&path)
+                .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            {
+                crate::biometrics::zero_wipe_and_remove_file(&path)?;
+                deleted = deleted.saturating_add(1);
+            }
+        }
+        Ok(deleted)
+    }
+
+    pub fn garbage_collect_blobs(
+        &self,
+        channel: &str,
+        referenced: &BTreeSet<[u8; 32]>,
+        grace: Duration,
+    ) -> Result<usize, VaultError> {
+        let directory = self.channel_path(channel)?.join("blobs");
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(VaultError::Io(error)),
+        };
+        let mut reclaimed = 0usize;
+        for entry in entries {
+            let path = entry?.path();
+            let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| coyote_vault_core::sync::parse_hex_array::<32>(stem).ok())
+            else {
+                continue;
+            };
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if referenced.contains(&id)
+                || metadata.file_type().is_symlink()
+                || !metadata.is_file()
+                || metadata.len() != coyote_vault_core::sync::CAS_BLOB_BYTES as u64
+                || metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_none_or(|age| age < grace)
+            {
+                continue;
+            }
+            crate::biometrics::zero_wipe_and_remove_file(&path)?;
+            reclaimed = reclaimed.saturating_add(1);
+        }
+        Ok(reclaimed)
+    }
+
+    pub fn purge_channel(&self, channel: &str) -> Result<(), VaultError> {
+        let directory = self.channel_path(channel)?;
+        for name in ["ops", "blobs"] {
+            let child = directory.join(name);
+            let metadata = fs::symlink_metadata(&child)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(VaultError::Crypto("invalid channel directory"));
+            }
+            for entry in fs::read_dir(&child)? {
+                let path = entry?.path();
+                if fs::symlink_metadata(&path)
+                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+                {
+                    crate::biometrics::zero_wipe_and_remove_file(&path)?;
+                }
+            }
+            fs::remove_dir(child)?;
+        }
+        fs::remove_dir(directory)?;
+        Ok(())
+    }
+}
+
+pub fn read_coy2_file(path: &Path, maximum: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let before = fs::symlink_metadata(path)?;
+    if before.file_type().is_symlink()
+        || !before.is_file()
+        || before.len() < coyote_vault_core::sync::COY2_FRAMING_OVERHEAD as u64
+        || before.len() > maximum as u64
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != before.len() {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != metadata.dev() || before.ino() != metadata.ino() {
+            return Err(VaultError::AuthenticationFailed);
+        }
+    }
+    let capacity = usize::try_from(metadata.len()).map_err(|_| VaultError::Serialization)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+    file.take(maximum as u64).read_to_end(&mut bytes)?;
+    if bytes.len() != capacity {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(bytes)
+}
+
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RelayHelperRequest {
