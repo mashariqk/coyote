@@ -222,7 +222,6 @@ pub struct Vault {
     public_key: HybridPublicKey,
     unlocked_via_slot_id: Uuid,
     unlocked_slot_requires_keyfile: bool,
-    active_keyfile_factor: Option<LockedKey>,
     chaff_entries: Option<Vec<(Uuid, u64)>>,
     last_data_version: Option<i64>,
     verified_data_version: std::cell::Cell<Option<i64>>,
@@ -314,15 +313,6 @@ impl Vault {
         let hybrid_seed = unwrap_hybrid_seed(&dek, &header.wrapped_identity, FORMAT_VERSION)?;
         let public_key = derive_public_key_from_seed(&hybrid_seed);
         verify_blocks_manifest(&conn, &dek, &header)?;
-        let active_keyfile_factor = if unlocked_slot_requires_keyfile {
-            factors
-                .keyfile_factor
-                .or(default_keyfile)
-                .map(clone_locked_key)
-                .transpose()?
-        } else {
-            None
-        };
         Ok(Self {
             conn,
             dek,
@@ -330,7 +320,6 @@ impl Vault {
             public_key,
             unlocked_via_slot_id: slot_id,
             unlocked_slot_requires_keyfile,
-            active_keyfile_factor,
             chaff_entries: None,
             last_data_version: None,
             verified_data_version: std::cell::Cell::new(None),
@@ -1268,10 +1257,6 @@ impl Vault {
         transaction.commit()?;
         if slot_id == self.unlocked_via_slot_id {
             self.unlocked_slot_requires_keyfile = new_requires_keyfile;
-            self.active_keyfile_factor = updated_enrollment
-                .keyfile_factor
-                .map(clone_locked_key)
-                .transpose()?;
         }
         checkpoint(&self.conn)?;
         Ok(slot_id)
@@ -4116,10 +4101,6 @@ fn initialize_with_identity(
         public_key,
         unlocked_via_slot_id: slot_id,
         unlocked_slot_requires_keyfile,
-        active_keyfile_factor: enrollment
-            .keyfile_factor
-            .map(clone_locked_key)
-            .transpose()?,
         chaff_entries: Some(chaff_entries),
         last_data_version: Some(data_version),
         verified_data_version: std::cell::Cell::new(Some(data_version)),
@@ -4272,11 +4253,6 @@ fn current_wall_ms() -> Result<u64, VaultError> {
         .map_err(|_| VaultError::Crypto("system clock is before the Unix epoch"))?
         .as_millis();
     u64::try_from(millis).map_err(|_| VaultError::Crypto("system timestamp overflow"))
-}
-
-fn clone_locked_key(key: &LockedKey) -> Result<LockedKey, VaultError> {
-    let mut copied = Zeroizing::new(*key.expose());
-    LockedKey::from_mut_array(&mut copied)
 }
 
 fn generate_uuid() -> Result<Uuid, VaultError> {

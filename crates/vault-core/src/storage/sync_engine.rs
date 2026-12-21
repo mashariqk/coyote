@@ -15,10 +15,9 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    UnlockFactors, Vault, checkpoint, cleanup_vault_files, clone_locked_key, create_vault_file,
-    current_unix_time, generate_uuid, local_file_blocks, read_header, read_record_optional,
-    read_slots, refresh_slots_manifest, scan_items_filtered, try_unlock_slots,
-    verify_slots_manifest,
+    UnlockFactors, Vault, checkpoint, cleanup_vault_files, create_vault_file, current_unix_time,
+    generate_uuid, local_file_blocks, read_header, read_record_optional, read_slots,
+    refresh_slots_manifest, scan_items_filtered, try_unlock_slots, verify_slots_manifest,
 };
 use crate::{
     VaultError,
@@ -244,12 +243,7 @@ impl Vault {
         master_password: &[u8],
         profile: BootstrapKdfProfile,
     ) -> Result<(String, Vec<u8>), VaultError> {
-        let keyfile = self
-            .active_keyfile_factor
-            .as_ref()
-            .map(clone_locked_key)
-            .transpose()?;
-        self.init_sync_with_keyfile_and_profile(master_password, keyfile.as_ref(), profile)
+        self.init_sync_with_keyfile_and_profile(master_password, None, profile)
     }
 
     pub fn init_sync_with_keyfile_and_profile(
@@ -301,12 +295,7 @@ impl Vault {
         &self,
         master_password: &[u8],
     ) -> Result<(String, u64), VaultError> {
-        let keyfile = self
-            .active_keyfile_factor
-            .as_ref()
-            .map(clone_locked_key)
-            .transpose()?;
-        self.export_sync_recovery_key_with_keyfile(master_password, keyfile.as_ref())
+        self.export_sync_recovery_key_with_keyfile(master_password, None)
     }
 
     pub fn export_sync_recovery_key_with_keyfile(
@@ -905,12 +894,7 @@ impl Vault {
         master_password: &[u8],
         profile: BootstrapKdfProfile,
     ) -> Result<(String, Vec<u8>), VaultError> {
-        let keyfile = self
-            .active_keyfile_factor
-            .as_ref()
-            .map(clone_locked_key)
-            .transpose()?;
-        self.rotate_sync_channel_with_keyfile(master_password, keyfile.as_ref(), profile)
+        self.rotate_sync_channel_with_keyfile(master_password, None, profile)
     }
 
     pub fn rotate_sync_channel_with_keyfile(

@@ -1988,9 +1988,11 @@ fn sync_init_cli(
     } else {
         unlock_session(cli)?
     };
-    let (recovery, capsule) = session
-        .vault
-        .init_sync(session.master_password.expose_secret().as_bytes())?;
+    let (recovery, capsule) = session.vault.init_sync_with_keyfile_and_profile(
+        session.master_password.expose_secret().as_bytes(),
+        session.keyfile_factor.as_ref(),
+        coyote_vault_core::sync::BootstrapKdfProfile::Production,
+    )?;
     let recovery_bytes = coyote_vault_core::sync::decode_sync_recovery_key(&recovery)?;
     let transport = Coy2Directory::new(root)?;
     transport.write_capsule(&recovery_bytes, &capsule)?;
@@ -2145,8 +2147,9 @@ fn sync_rotate_cli(cli: &Cli, dir: &Path, purge_old: bool) -> anyhow::Result<()>
     let root = validate_sync_root_cli(cli, dir)?;
     let mut session = unlock_session(cli)?;
     let old_channel = session.vault.sync_channel_id_hex()?;
-    let (recovery, capsule) = session.vault.rotate_sync_channel(
+    let (recovery, capsule) = session.vault.rotate_sync_channel_with_keyfile(
         session.master_password.expose_secret().as_bytes(),
+        session.keyfile_factor.as_ref(),
         coyote_vault_core::sync::BootstrapKdfProfile::Production,
     )?;
     let recovery_bytes = coyote_vault_core::sync::decode_sync_recovery_key(&recovery)?;
@@ -2186,9 +2189,10 @@ fn sync_command(cli: &Cli, command: &SyncCommand) -> anyhow::Result<()> {
         SyncCommand::Compact { dir } => sync_compact_cli(cli, dir.as_deref()),
         SyncCommand::RecoveryKit => {
             let session = unlock_session(cli)?;
-            let (recovery, epoch) = session
-                .vault
-                .export_sync_recovery_key(session.master_password.expose_secret().as_bytes())?;
+            let (recovery, epoch) = session.vault.export_sync_recovery_key_with_keyfile(
+                session.master_password.expose_secret().as_bytes(),
+                session.keyfile_factor.as_ref(),
+            )?;
             display_sync_recovery_kit(&recovery, None)?;
             println!("Sync epoch: {epoch}");
             Ok(())

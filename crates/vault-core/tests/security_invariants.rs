@@ -5565,12 +5565,21 @@ fn test_sync_binary_cross_device_independent_dek_and_cas_graph() {
             bytes: &bytes,
         })
         .unwrap();
+    let alice_factor = derive_keyfile_slices_factor(&[_alice_key.as_bytes()]).unwrap();
     let (recovery_key, capsule) = alice
-        .init_sync_with_profile(OLD_PASSWORD.as_bytes(), BootstrapKdfProfile::Testing)
+        .init_sync_with_keyfile_and_profile(
+            OLD_PASSWORD.as_bytes(),
+            Some(&alice_factor),
+            BootstrapKdfProfile::Testing,
+        )
         .unwrap();
     assert_eq!(capsule.len(), 4096);
     let resumed = alice
-        .init_sync_with_profile(OLD_PASSWORD.as_bytes(), BootstrapKdfProfile::Testing)
+        .init_sync_with_keyfile_and_profile(
+            OLD_PASSWORD.as_bytes(),
+            Some(&alice_factor),
+            BootstrapKdfProfile::Testing,
+        )
         .unwrap();
     assert_eq!(resumed.0, recovery_key);
     assert_eq!(resumed.1.len(), 4096);
