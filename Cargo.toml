@@ -35,6 +35,7 @@ rpassword = "7.5"
 hmac = { version = "0.13", features = ["zeroize"] }
 sha1 = { version = "0.11", features = ["zeroize"] }
 hex = "0.4"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 lto = true

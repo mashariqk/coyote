@@ -26,8 +26,9 @@ use coyote_vault_core::{
     envelope::{
         ApiCredentialDetails, CardDetails, CustomField, CustomFieldKind, IdentityDetails,
         ItemDetails, ItemType, MAX_PASSWORD_HISTORY, MAX_RECORD_CIPHERTEXT_BYTES,
-        MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, RecordKind, SshKeyDetails, VaultRecord,
-        decrypt_record, encrypt_record, generate_chaff_record, unpad_payload,
+        MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, PasswordHistoryEntry, RecordKind,
+        SshKeyDetails, VaultRecord, decrypt_record, encrypt_record, generate_chaff_record,
+        unpad_payload,
     },
     files::{
         DEFAULT_MIME_TYPE, FileMeta, FileMetadataPatch, LocalFileStorage, MAX_FILE_BYTES,
@@ -91,6 +92,7 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         favorite: false,
         personal_folder_id: None,
         tags: Vec::new(),
+        trashed_at_unix: None,
         hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
@@ -2290,6 +2292,7 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
         favorite: false,
         personal_folder_id: None,
         tags: Vec::new(),
+        trashed_at_unix: None,
         hlc: HlcTimestamp {
             wall_ms: 1_700_000_000_000,
             logical: 0,
@@ -2567,6 +2570,7 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
         favorite: false,
         personal_folder_id: None,
         tags: Vec::new(),
+        trashed_at_unix: None,
         hlc: attack_hlc,
         clocks: None,
         shared_folder: None,
@@ -4749,6 +4753,7 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
             notes: ts(1, 1),
             folder: folder_clock,
             organization: HlcTimestamp::default(),
+            trash: HlcTimestamp::default(),
         };
         let _ = &mut clocks;
         VaultRecord {
@@ -4770,6 +4775,7 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            trashed_at_unix: None,
             hlc,
             clocks: Some(clocks),
             shared_folder: None,
@@ -5142,4 +5148,164 @@ fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
             );
         }
     }
+}
+
+#[test]
+fn test_encrypted_trash_cascades_converges_and_purges_without_plaintext_leakage() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("trash.vault");
+    let peer_path = directory.path().join("trash-peer.vault");
+    let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
+    let item_id = vault
+        .add_item(&record("TRASH_SENTINEL_TITLE", "trash-user", "short"))
+        .unwrap();
+    let file_id = vault
+        .add_file(NewFileInput {
+            filename: "TRASH_SENTINEL_FILE.pdf".into(),
+            mime_type: DEFAULT_MIME_TYPE.into(),
+            notes: Some("TRASH_SENTINEL_NOTES".into()),
+            updated_at_unix: 1_700_000_000,
+            folder_id: None,
+            parent_id: Some(item_id),
+            bytes: b"TRASH_SENTINEL_FILE_BYTES",
+        })
+        .unwrap();
+    let plain_len = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT length(ciphertext) FROM vault_items WHERE id = ?1",
+            params![item_id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(plain_len, 528);
+    assert!(vault.get_item(&item_id).unwrap().clocks.is_none());
+    let trashed_revision = vault.trash_item(&item_id).unwrap();
+    assert!(trashed_revision > 1);
+    assert!(vault.get_item(&item_id).unwrap().trashed_at_unix.is_some());
+    assert!(
+        vault
+            .list_files()
+            .unwrap()
+            .iter()
+            .find(|file| file.id == file_id)
+            .unwrap()
+            .trashed_at_unix
+            .is_some()
+    );
+    assert!(
+        vault
+            .audit_watchtower(1_800_000_000)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    drop(vault);
+    fs::copy(&path, &peer_path).unwrap();
+    let mut vault = open_vault(&path, OLD_PASSWORD, &key).unwrap();
+    let mut peer = open_vault(&peer_path, OLD_PASSWORD, &key).unwrap();
+    vault.restore_item(&item_id).unwrap();
+    peer.restore_item(&item_id).unwrap();
+    peer.trash_item(&item_id).unwrap();
+    vault
+        .merge_sync_bundle(&peer.export_sync_bundle().unwrap())
+        .unwrap();
+    peer.merge_sync_bundle(&vault.export_sync_bundle().unwrap())
+        .unwrap();
+    assert!(vault.get_item(&item_id).unwrap().trashed_at_unix.is_some());
+    assert_eq!(
+        vault.get_item(&item_id).unwrap(),
+        peer.get_item(&item_id).unwrap()
+    );
+    assert!(peer.list_files().unwrap()[0].trashed_at_unix.is_some());
+
+    assert_eq!(vault.empty_trash().unwrap(), 2);
+    assert!(vault.get_item(&item_id).is_err());
+    assert!(vault.get_file(&file_id).is_err());
+    assert_eq!(vault.empty_trash().unwrap(), 0);
+    drop(peer);
+    drop(vault);
+    for suffix in ["", "-wal"] {
+        let artifact = directory.path().join(format!("trash.vault{suffix}"));
+        if !artifact.exists() {
+            continue;
+        }
+        let raw = fs::read(artifact).unwrap();
+        for sentinel in [
+            "TRASH_SENTINEL_TITLE",
+            "TRASH_SENTINEL_FILE.pdf",
+            "TRASH_SENTINEL_NOTES",
+            "TRASH_SENTINEL_FILE_BYTES",
+        ] {
+            assert!(
+                !raw.windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes())
+            );
+        }
+    }
+}
+
+#[test]
+fn test_item_links_validate_and_preassigned_graph_import_preserves_links() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("graph-import.vault");
+    let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let first_id = Uuid::new_v4();
+    let second_id = Uuid::new_v4();
+    let mut first = record("graph-first", "alice", "first-strong-password");
+    first.favorite = true;
+    first.tags = vec!["graph".into()];
+    first.password_history = vec![PasswordHistoryEntry {
+        password: "prior-password".into(),
+        replaced_at_unix: 1_600_000_000,
+        replaced_hlc: HlcTimestamp::default(),
+    }];
+    let mut second = record("graph-second", "bob", "second-strong-password");
+    second.custom_fields = vec![CustomField {
+        label: "Related login".into(),
+        kind: CustomFieldKind::ItemLink,
+        value: first_id.to_string(),
+    }];
+    let imported = vault
+        .import_prepared_entries(&[
+            (first_id, first, Vec::new()),
+            (second_id, second, Vec::new()),
+        ])
+        .unwrap();
+    assert_eq!(imported.0, [first_id, second_id]);
+    let summary = vault
+        .list_summaries()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == second_id)
+        .unwrap();
+    assert_eq!(summary.linked_item_ids, [first_id]);
+    assert_eq!(vault.get_item(&first_id).unwrap().password_history.len(), 1);
+    assert_eq!(
+        vault.get_item(&second_id).unwrap().custom_fields[0].kind,
+        CustomFieldKind::ItemLink
+    );
+
+    let before = vault.list_summaries().unwrap().len();
+    assert!(matches!(
+        vault.import_prepared_entries(&[
+            (first_id, record("duplicate-a", "", ""), Vec::new()),
+            (first_id, record("duplicate-b", "", ""), Vec::new()),
+        ]),
+        Err(VaultError::Crypto("imported item UUID collision"))
+    ));
+    assert_eq!(vault.list_summaries().unwrap().len(), before);
+
+    let mut malformed = record("bad-link", "", "");
+    malformed.custom_fields = vec![CustomField {
+        label: "Broken".into(),
+        kind: CustomFieldKind::ItemLink,
+        value: first_id.to_string().to_ascii_uppercase(),
+    }];
+    assert!(malformed.validate_real_payload().is_err());
+    let mut non_item = record("bad-trash", "", "");
+    non_item.kind = RecordKind::PersonalFolder;
+    non_item.trashed_at_unix = Some(1);
+    assert!(non_item.validate_real_payload().is_err());
 }

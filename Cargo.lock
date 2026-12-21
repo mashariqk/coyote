@@ -528,6 +528,7 @@ dependencies = [
  "clap",
  "coyote-vault-core",
  "ctap-hid-fido2",
+ "flate2",
  "getrandom 0.4.4",
  "hex",
  "libc",

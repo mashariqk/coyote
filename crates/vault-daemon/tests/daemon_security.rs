@@ -845,6 +845,7 @@ fn test_file_summary_view_and_item_view_redact_notes_in_debug() {
         updated_at_unix: 1,
         folder_id: None,
         parent_id: None,
+        trashed_at_unix: None,
     };
     let debug = format!("{file:?}");
     assert!(!debug.contains("FILE_PRIVATE_NOTES"));
@@ -871,6 +872,7 @@ fn test_file_summary_view_and_item_view_redact_notes_in_debug() {
         favorite: false,
         personal_folder_id: None,
         tags: Vec::new(),
+        trashed_at_unix: None,
     };
     let debug = format!("{item:?}");
     assert!(!debug.contains("ITEM_PRIVATE_PASSWORD"));
@@ -3319,4 +3321,646 @@ fn test_personal_folder_ssh_watchtower_and_targeted_secret_ipc() {
         id: item_id,
         field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,
     }));
+}
+
+struct ZipTestEntry {
+    name: String,
+    data: Zeroizing<Vec<u8>>,
+    deflate: bool,
+}
+
+fn build_test_zip(entries: &[ZipTestEntry], zip64: bool) -> Zeroizing<Vec<u8>> {
+    use std::io::Write;
+    let mut output = Zeroizing::new(Vec::new());
+    let mut central = Zeroizing::new(Vec::new());
+    for entry in entries {
+        let offset = output.len() as u64;
+        let mut crc = flate2::Crc::new();
+        crc.update(entry.data.as_slice());
+        let crc = crc.sum();
+        let method = if entry.deflate { 8u16 } else { 0u16 };
+        let compressed = if entry.deflate {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(entry.data.as_slice()).unwrap();
+            Zeroizing::new(encoder.finish().unwrap())
+        } else {
+            entry.data.clone()
+        };
+        let name = entry.name.as_bytes();
+        output.extend_from_slice(b"PK\x03\x04");
+        output.extend_from_slice(&20u16.to_le_bytes());
+        output.extend_from_slice(&0u16.to_le_bytes());
+        output.extend_from_slice(&method.to_le_bytes());
+        output.extend_from_slice(&[0; 4]);
+        output.extend_from_slice(&crc.to_le_bytes());
+        output.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        output.extend_from_slice(&(entry.data.len() as u32).to_le_bytes());
+        output.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        output.extend_from_slice(&0u16.to_le_bytes());
+        output.extend_from_slice(name);
+        output.extend_from_slice(compressed.as_slice());
+
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&[0; 4]);
+        central.extend_from_slice(&crc.to_le_bytes());
+        if zip64 {
+            central.extend_from_slice(&u32::MAX.to_le_bytes());
+            central.extend_from_slice(&u32::MAX.to_le_bytes());
+        } else {
+            central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(entry.data.len() as u32).to_le_bytes());
+        }
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&(if zip64 { 28u16 } else { 0u16 }).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&(0o100000u32 << 16).to_le_bytes());
+        central.extend_from_slice(&(if zip64 { u32::MAX } else { offset as u32 }).to_le_bytes());
+        central.extend_from_slice(name);
+        if zip64 {
+            central.extend_from_slice(&1u16.to_le_bytes());
+            central.extend_from_slice(&24u16.to_le_bytes());
+            central.extend_from_slice(&(entry.data.len() as u64).to_le_bytes());
+            central.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+        }
+    }
+    let central_offset = output.len() as u64;
+    let central_size = central.len() as u64;
+    output.extend_from_slice(central.as_slice());
+    if zip64 {
+        let zip64_offset = output.len() as u64;
+        output.extend_from_slice(b"PK\x06\x06");
+        output.extend_from_slice(&44u64.to_le_bytes());
+        output.extend_from_slice(&45u16.to_le_bytes());
+        output.extend_from_slice(&45u16.to_le_bytes());
+        output.extend_from_slice(&0u32.to_le_bytes());
+        output.extend_from_slice(&0u32.to_le_bytes());
+        output.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        output.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        output.extend_from_slice(&central_size.to_le_bytes());
+        output.extend_from_slice(&central_offset.to_le_bytes());
+        output.extend_from_slice(b"PK\x06\x07");
+        output.extend_from_slice(&0u32.to_le_bytes());
+        output.extend_from_slice(&zip64_offset.to_le_bytes());
+        output.extend_from_slice(&1u32.to_le_bytes());
+    }
+    output.extend_from_slice(b"PK\x05\x06");
+    output.extend_from_slice(&0u16.to_le_bytes());
+    output.extend_from_slice(&0u16.to_le_bytes());
+    output.extend_from_slice(
+        &(if zip64 {
+            u16::MAX
+        } else {
+            entries.len() as u16
+        })
+        .to_le_bytes(),
+    );
+    output.extend_from_slice(
+        &(if zip64 {
+            u16::MAX
+        } else {
+            entries.len() as u16
+        })
+        .to_le_bytes(),
+    );
+    output.extend_from_slice(&(if zip64 { u32::MAX } else { central_size as u32 }).to_le_bytes());
+    output.extend_from_slice(
+        &(if zip64 {
+            u32::MAX
+        } else {
+            central_offset as u32
+        })
+        .to_le_bytes(),
+    );
+    output.extend_from_slice(&0u16.to_le_bytes());
+    output
+}
+
+fn graph_archive_entries() -> Vec<ZipTestEntry> {
+    let ssh =
+        coyote_vault_core::ssh::generate_ed25519_openssh_keypair(Some("import-test")).unwrap();
+    let ssh_private = Zeroizing::new(ssh.private_key.as_str().to_owned());
+    let login = serde_json::json!({
+        "uuid": "login-one", "categoryUuid": "001", "state": "active",
+        "overview": { "title": "Imported Login", "tags": ["work"], "url": "example.test", "urls": [{"label":"Docs","url":"docs.example.test"}], "favIndex": 1, "updatedAt": 1_700_000_000 },
+        "details": {
+            "loginFields": [{"designation":"username","value":"import-user"},{"designation":"password","value":"import-password"}],
+            "passwordHistory": [{"value":"old-password","time":1_600_000_000}],
+            "sections": [{"title":"Authentication","fields":[
+                {"id":"TOTP_1","value":{"totp":"JBSWY3DPEHPK3PXP"}},
+                {"id":"related","title":"Related card","value":{"reference":"card-two"}},
+                {"id":"file","title":"Attachment","value":{"file":{"documentId":"doc-one","fileName":"secret.txt"}}}
+            ]}],
+            "passkey": {"relyingParty":"example.test","username":"import-user"}
+        }
+    });
+    let card = serde_json::json!({
+        "uuid":"card-two", "categoryUuid":"002", "state":"active", "overview":{"title":"Imported Card","updatedAt":1_700_000_001},
+        "details":{"cardholder":"Ada Example","creditCardType":"Visa","creditCardNumber":"4111111111111111","cvv":"123","monthYear":"203012","sections":[{"fields":[{"id":"backlink","title":"Login","value":{"reference":"login-one"}}]}]}
+    });
+    let identity = serde_json::json!({"uuid":"identity-one","categoryUuid":"004","overview":{"title":"Imported Identity","updatedAt":1_700_000_002},"details":{"firstname":"Ada","lastname":"Lovelace","email":"ada@example.test","address":{"street":"1 Main","city":"London","state":"London","zip":"1000","country":"UK"},"ssn":"identity-number"}});
+    let ssh_item = serde_json::json!({"uuid":"ssh-one","categoryUuid":"114","overview":{"title":"Imported SSH","updatedAt":1_700_000_003},"details":{"privateKey":ssh_private.as_str()}});
+    let api = serde_json::json!({"uuid":"api-one","categoryUuid":"112","overview":{"title":"Imported API","updatedAt":1_700_000_004},"details":{"username":"client-id","credential":"api-secret","hostname":"api.example.test","expires":1_893_456_000}});
+    let document = serde_json::json!({"uuid":"document-one","categoryUuid":"006","overview":{"title":"Imported Document","updatedAt":1_700_000_005},"details":{"notesPlain":"document notes","documentAttributes":{"documentId":"doc-two","fileName":"oversized.bin"}}});
+    let trashed = serde_json::json!({"uuid":"trash-one","categoryUuid":"003","state":"trashed","overview":{"title":"Imported Trash","updatedAt":1_700_000_006},"details":{"notesPlain":"trashed note"}});
+    let unknown = serde_json::json!({"uuid":"unknown-one","categoryUuid":"115","overview":{"title":"Imported Membership","updatedAt":1_700_000_007},"details":{"sections":[{"title":"Plan","fields":[{"id":"plan","value":{"string":"Premium"}}]}]}});
+    let data = serde_json::json!({"accounts":[{"vaults":[
+        {"attrs":{"uuid":"vault-work","name":"Work"},"items":[login,card,identity,ssh_item,api]},
+        {"attrs":{"uuid":"vault-personal","name":"Personal"},"items":[document,trashed,unknown]}
+    ]}]});
+    vec![
+        ZipTestEntry {
+            name: "export.attributes".into(),
+            data: Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({"version":1,"exporter":"1Password"}))
+                    .unwrap(),
+            ),
+            deflate: true,
+        },
+        ZipTestEntry {
+            name: "export.data".into(),
+            data: Zeroizing::new(serde_json::to_vec(&data).unwrap()),
+            deflate: true,
+        },
+        ZipTestEntry {
+            name: "files/doc-one__secret.txt".into(),
+            data: Zeroizing::new(b"ATTACHMENT_SENTINEL".to_vec()),
+            deflate: false,
+        },
+        ZipTestEntry {
+            name: "files/doc-two__oversized.bin".into(),
+            data: Zeroizing::new(vec![0x41; 4 * 1024 * 1024 + 1]),
+            deflate: true,
+        },
+    ]
+}
+
+#[test]
+fn test_one_pux_full_graph_import_and_adversarial_archives() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let archive_path = directory.path().join("full.1pux");
+    fs::write(
+        &archive_path,
+        build_test_zip(&graph_archive_entries(), false).as_slice(),
+    )
+    .unwrap();
+    let request = |dry_run| DaemonRequest::Import1PuxFromPath {
+        input_path: archive_path.clone(),
+        include_archived: true,
+        include_trashed: true,
+        create_vault_folders: true,
+        dry_run,
+    };
+    let before = fs::read(directory.path().join("test.vault")).unwrap();
+    {
+        let password = coyote_vault_daemon::secrecy::SecretString::from(HUMAN_PASSWORD);
+        let key_path = directory.path().join("vault.key");
+        let mut direct = coyote_vault_core::storage::Vault::open_with_keyfiles(
+            &directory.path().join("test.vault"),
+            &password,
+            &[key_path.as_path()],
+        )
+        .unwrap();
+        let direct_result = coyote_vault_daemon::import_1pux::import_1pux_from_path(
+            &mut direct,
+            &archive_path,
+            coyote_vault_daemon::import_1pux::OnePuxImportOptions {
+                include_archived: true,
+                include_trashed: true,
+                create_vault_folders: true,
+                dry_run: true,
+            },
+        );
+        assert!(direct_result.is_ok(), "{direct_result:?}");
+    }
+    let preview = match client.request(&request(true)).unwrap() {
+        DaemonResponse::OnePuxImported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(preview.imported_items, 8);
+    assert_eq!(preview.created_folders, 2);
+    assert_eq!(preview.resolved_links, 2);
+    assert_eq!(preview.imported_attachments, 1);
+    assert_eq!(preview.imported_trashed, 1);
+    assert_eq!(preview.skipped_oversized_attachments, 1);
+    assert_eq!(preview.passkey_notes_count, 1);
+    assert_eq!(
+        fs::read(directory.path().join("test.vault")).unwrap(),
+        before
+    );
+    let imported = match client.request(&request(false)).unwrap() {
+        DaemonResponse::OnePuxImported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(imported, preview);
+    let folders = match client.request(&DaemonRequest::ListPersonalFolders).unwrap() {
+        DaemonResponse::PersonalFolders { ref folders } => folders.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(folders.len(), 2);
+    let items = match client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => items.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(items.len(), 8);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item.trashed_at_unix.is_some())
+            .count(),
+        1
+    );
+    let login_id = items
+        .iter()
+        .find(|item| item.title == "Imported Login")
+        .unwrap()
+        .id;
+    let card_id = items
+        .iter()
+        .find(|item| item.title == "Imported Card")
+        .unwrap()
+        .id;
+    for (id, target) in [(login_id, card_id), (card_id, login_id)] {
+        let item = match client
+            .request(&DaemonRequest::GetItem { id, reveal: false })
+            .unwrap()
+        {
+            DaemonResponse::Item { ref item } => item.clone(),
+            _ => unreachable!(),
+        };
+        assert!(item.custom_fields.iter().any(|field| field.kind
+            == coyote_vault_core::envelope::CustomFieldKind::ItemLink
+            && field.value.as_ref().unwrap().as_str() == target.to_string()));
+    }
+    let login = match client
+        .request(&DaemonRequest::GetItem {
+            id: login_id,
+            reveal: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert!(login.has_totp);
+    assert_eq!(login.password_history_count, 1);
+    let card = match client
+        .request(&DaemonRequest::GetItem {
+            id: card_id,
+            reveal: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert!(
+        matches!(card.details, Some(coyote_vault_daemon::protocol::ItemDetailsView::PaymentCard(ref card)) if card.expiry_year == Some(2030) && card.expiry_month == Some(12))
+    );
+    let files = match client
+        .request(&DaemonRequest::ListFiles {
+            folder_id: None,
+            attached_to: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Files { ref files } => files.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(files.len(), 1);
+    let file = match client
+        .request(&DaemonRequest::GetFileBytes {
+            file_id: files[0].id,
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileBytes {
+            ref data_base64, ..
+        } => data_base64.clone(),
+        _ => unreachable!(),
+    };
+    use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    assert_eq!(
+        STANDARD_NO_PAD.decode(file.as_str()).unwrap(),
+        b"ATTACHMENT_SENTINEL"
+    );
+    for suffix in ["", "-wal"] {
+        let path = directory.path().join(format!("test.vault{suffix}"));
+        if !path.exists() {
+            continue;
+        }
+        let raw = fs::read(path).unwrap();
+        for sentinel in [
+            "Imported Login",
+            "import-password",
+            "ATTACHMENT_SENTINEL",
+            "Imported Trash",
+        ] {
+            assert!(
+                !raw.windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes())
+            );
+        }
+    }
+
+    let mut slip = graph_archive_entries();
+    slip.push(ZipTestEntry {
+        name: "../escape".into(),
+        data: Zeroizing::new(b"bad".to_vec()),
+        deflate: false,
+    });
+    let slip_path = directory.path().join("slip.1pux");
+    fs::write(&slip_path, build_test_zip(&slip, false).as_slice()).unwrap();
+    assert!(
+        client
+            .request(&DaemonRequest::Import1PuxFromPath {
+                input_path: slip_path,
+                include_archived: true,
+                include_trashed: true,
+                create_vault_folders: true,
+                dry_run: true
+            })
+            .is_err()
+    );
+    let bomb_path = directory.path().join("bomb.1pux");
+    fs::write(
+        &bomb_path,
+        build_test_zip(
+            &[ZipTestEntry {
+                name: "export.data".into(),
+                data: Zeroizing::new(vec![0; 64 * 1024 * 1024 + 1]),
+                deflate: true,
+            }],
+            false,
+        )
+        .as_slice(),
+    )
+    .unwrap();
+    assert!(
+        client
+            .request(&DaemonRequest::Import1PuxFromPath {
+                input_path: bomb_path,
+                include_archived: true,
+                include_trashed: true,
+                create_vault_folders: true,
+                dry_run: true
+            })
+            .is_err()
+    );
+    let zip64_path = directory.path().join("valid64.1pux");
+    let minimal = vec![
+        ZipTestEntry {
+            name: "export.attributes".into(),
+            data: Zeroizing::new(serde_json::to_vec(&serde_json::json!({"version":1})).unwrap()),
+            deflate: false,
+        },
+        ZipTestEntry {
+            name: "export.data".into(),
+            data: Zeroizing::new(serde_json::to_vec(&serde_json::json!({"accounts":[]})).unwrap()),
+            deflate: false,
+        },
+    ];
+    fs::write(&zip64_path, build_test_zip(&minimal, true).as_slice()).unwrap();
+    assert!(
+        client
+            .request(&DaemonRequest::Import1PuxFromPath {
+                input_path: zip64_path,
+                include_archived: true,
+                include_trashed: true,
+                create_vault_folders: true,
+                dry_run: true
+            })
+            .is_ok()
+    );
+}
+
+#[test]
+fn test_trash_favorite_and_empty_trash_require_unlocked_ipc_sessions() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Trash IPC".into(),
+            username: "trash-user".into(),
+            password: SensitiveString::new("trash-secret"),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: Some("preserve-this-note".into()),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::SetItemFavorite { id, favorite: true })
+            .unwrap(),
+        DaemonResponse::ItemUpdated { revision: 2 }
+    ));
+    let item = match client
+        .request(&DaemonRequest::GetItem { id, reveal: false })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert!(item.favorite);
+    assert_eq!(item.notes.as_deref(), Some("preserve-this-note"));
+    assert!(client.request(&DaemonRequest::TrashItem { id }).is_ok());
+    assert!(client.request(&DaemonRequest::RestoreItem { id }).is_ok());
+    assert!(client.request(&DaemonRequest::TrashItem { id }).is_ok());
+    assert!(matches!(
+        client.request(&DaemonRequest::EmptyTrash).unwrap(),
+        DaemonResponse::TrashEmptied { purged: 1 }
+    ));
+    client
+        .request(&DaemonRequest::Lock { hard: false })
+        .unwrap();
+    for request in [
+        DaemonRequest::SetItemFavorite {
+            id,
+            favorite: false,
+        },
+        DaemonRequest::TrashItem { id },
+        DaemonRequest::RestoreItem { id },
+        DaemonRequest::EmptyTrash,
+    ] {
+        assert_authentication_failed(client.request(&request));
+    }
+}
+
+#[test]
+fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
+    let directory = TempDir::new().unwrap();
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    let shared = directory.path().join("shared-sync");
+    fs::create_dir_all(&shared).unwrap();
+    let _server_a =
+        DaemonServer::start(config(&first), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client_a = client(&first);
+    initialize(&client_a, &first);
+    fs::create_dir_all(&second).unwrap();
+    fs::copy(first.join("test.vault"), second.join("test.vault")).unwrap();
+    fs::copy(first.join("vault.key"), second.join("vault.key")).unwrap();
+    let mut second_config = config(&second);
+    second_config.idle_timeout = Duration::from_secs(1);
+    let _server_b =
+        DaemonServer::start(second_config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client_b = client(&second);
+    unlock_human(&client_b, &second);
+    for (client, root) in [(&client_a, &first), (&client_b, &second)] {
+        assert!(matches!(
+            client
+                .request(&DaemonRequest::ConfigureAutoSync {
+                    sync_dir: Some(shared.clone()),
+                    enabled: true
+                })
+                .unwrap(),
+            DaemonResponse::AutoSyncConfigured { enabled: true, .. }
+        ));
+        assert!(root.join("state/auto-sync.json").is_file());
+    }
+    let generation_before = match client_b.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.vault_generation,
+        _ => unreachable!(),
+    };
+    let id = match client_a
+        .request(&DaemonRequest::AddItem {
+            title: "Auto Sync Original".into(),
+            username: "watch-user".into(),
+            password: SensitiveString::new("watch-secret"),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let mut found = false;
+    for _ in 0..150 {
+        if let DaemonResponse::Items { ref items } = client_b
+            .request(&DaemonRequest::ListItems { folder_id: None })
+            .unwrap()
+            && items
+                .iter()
+                .any(|item| item.id == id && item.title == "Auto Sync Original")
+        {
+            found = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(found, "peer did not receive the automatic outbound bundle");
+    let original = match client_a
+        .request(&DaemonRequest::GetItem { id, reveal: false })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    client_a
+        .request(&DaemonRequest::UpdateItem {
+            id,
+            title: "Auto Sync Updated".into(),
+            username: original.username.clone(),
+            password: None,
+            item_type: original.item_type,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: original.url.clone(),
+            notes: original.notes.clone(),
+            folder_id: None,
+            favorite: original.favorite,
+            personal_folder_id: original.personal_folder_id,
+            tags: original.tags.clone(),
+        })
+        .unwrap();
+    let mut updated = false;
+    for _ in 0..150 {
+        if let DaemonResponse::Items { ref items } = client_b
+            .request(&DaemonRequest::ListItems { folder_id: None })
+            .unwrap()
+            && items
+                .iter()
+                .any(|item| item.id == id && item.title == "Auto Sync Updated")
+        {
+            updated = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(updated, "peer did not receive the edited item");
+    client_a.request(&DaemonRequest::TrashItem { id }).unwrap();
+    let mut trashed = false;
+    for _ in 0..150 {
+        if let DaemonResponse::Items { ref items } = client_b
+            .request(&DaemonRequest::ListItems { folder_id: None })
+            .unwrap()
+            && items
+                .iter()
+                .any(|item| item.id == id && item.trashed_at_unix.is_some())
+        {
+            trashed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(trashed, "peer did not receive the Trash transition");
+    let generation_after = match client_b.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.vault_generation,
+        _ => unreachable!(),
+    };
+    assert!(generation_after > generation_before);
+    thread::sleep(Duration::from_millis(4_200));
+    let state = match client_b.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.state,
+        _ => unreachable!(),
+    };
+    assert_ne!(
+        state,
+        SessionState::Unlocked,
+        "background sync prevented idle auto-lock"
+    );
 }

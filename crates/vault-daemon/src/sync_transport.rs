@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use coyote_vault_core::{VaultError, storage::FORMAT_VERSION, sync::SyncChannelId};
@@ -61,6 +62,20 @@ pub struct TransportBundleEnvelope {
 }
 
 pub trait SyncTransport: Send + Sync {
+    fn pull_stable_bundles(
+        &self,
+        folder_id: Option<Uuid>,
+        channel_id_hex: &str,
+        observed: &mut ObservedPeers,
+    ) -> Result<Vec<(TransportBundleEnvelope, Option<PathBuf>)>, VaultError> {
+        let _ = (folder_id, observed);
+        Ok(self
+            .pull_bundles(channel_id_hex)?
+            .into_iter()
+            .map(|envelope| (envelope, None))
+            .collect())
+    }
+
     fn transport_name(&self) -> &'static str;
     fn push_bundle(&self, envelope: &TransportBundleEnvelope) -> Result<(), VaultError>;
     fn pull_bundles(
@@ -101,6 +116,64 @@ pub fn sender_outbox_id(state_dir: &Path) -> Result<Uuid, VaultError> {
         Err(error) => Err(VaultError::Io(error)),
     }
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoSyncSettings {
+    pub enabled: bool,
+    pub sync_dir: Option<PathBuf>,
+}
+
+pub fn load_auto_sync_settings(state_dir: &Path) -> Result<AutoSyncSettings, VaultError> {
+    let path = state_dir.join("auto-sync.json");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata)
+            if !metadata.file_type().is_symlink()
+                && metadata.is_file()
+                && metadata.len() <= 8192 =>
+        {
+            let bytes = Zeroizing::new(fs::read(path)?);
+            Ok(serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+        Ok(_) => Ok(AutoSyncSettings::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(AutoSyncSettings::default())
+        }
+        Err(error) => Err(VaultError::Io(error)),
+    }
+}
+
+pub fn store_auto_sync_settings(
+    state_dir: &Path,
+    settings: &AutoSyncSettings,
+) -> Result<(), VaultError> {
+    crate::biometrics::create_private_directory(state_dir)?;
+    let destination = state_dir.join("auto-sync.json");
+    if destination
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_file())
+    {
+        return Err(VaultError::Crypto("invalid auto-sync settings path"));
+    }
+    let bytes =
+        Zeroizing::new(serde_json::to_vec(settings).map_err(|_| VaultError::Serialization)?);
+    let temporary = state_dir.join(format!(".auto-sync.{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        crate::ipc::write_new_private_file(&temporary, bytes.as_slice())?;
+        #[cfg(windows)]
+        if destination.exists() {
+            fs::remove_file(&destination)?;
+        }
+        fs::rename(&temporary, &destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+pub type ObservedPeers = BTreeMap<(Option<Uuid>, PathBuf), (u64, Option<SystemTime>, bool)>;
 
 pub struct DirectorySyncTransport {
     sync_root: PathBuf,
@@ -146,9 +219,122 @@ impl DirectorySyncTransport {
         }
         Ok(())
     }
+
+    pub fn pull_stable(
+        &self,
+        folder_id: Option<Uuid>,
+        channel_id_hex: &str,
+        observed: &mut ObservedPeers,
+    ) -> Result<Vec<(TransportBundleEnvelope, PathBuf)>, VaultError> {
+        let directory = self.channel_directory(channel_id_hex)?;
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(VaultError::Io(error)),
+        };
+        let mut paths = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("coyotesync"))
+                    && path
+                        .file_name()
+                        .is_some_and(|name| !name.to_string_lossy().contains(".tmp-"))
+            })
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.truncate(MAX_DIRECTORY_OUTBOX_FILES);
+        let mut seen = BTreeSet::new();
+        let mut bundles = Vec::new();
+        for path in paths {
+            let key = (folder_id, path.clone());
+            seen.insert(key.clone());
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink()
+                || !metadata.is_file()
+                || metadata.len() > MAX_RELAY_FRAME_BYTES as u64
+                || path
+                    .file_stem()
+                    .is_some_and(|stem| stem.to_string_lossy() == self.sender_outbox_id.to_string())
+            {
+                continue;
+            }
+            let signature = (metadata.len(), metadata.modified().ok());
+            let stable = observed
+                .get(&key)
+                .is_some_and(|previous| previous.0 == signature.0 && previous.1 == signature.1);
+            let state = observed
+                .entry(key)
+                .or_insert((signature.0, signature.1, false));
+            if state.0 != signature.0 || state.1 != signature.1 {
+                *state = (signature.0, signature.1, false);
+                continue;
+            }
+            if state.2 || !stable {
+                continue;
+            }
+            match read_directory_bundle(channel_id_hex, &path) {
+                Some(envelope) => bundles.push((envelope, path)),
+                None => state.2 = true,
+            }
+        }
+        observed.retain(|key, _| key.0 != folder_id || seen.contains(key));
+        Ok(bundles)
+    }
+}
+
+fn read_directory_bundle(channel_id_hex: &str, path: &Path) -> Option<TransportBundleEnvelope> {
+    let before = fs::symlink_metadata(path).ok()?;
+    if before.file_type().is_symlink()
+        || !before.is_file()
+        || before.len() > MAX_RELAY_FRAME_BYTES as u64
+    {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_RELAY_FRAME_BYTES as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != metadata.dev() || before.ino() != metadata.ino() {
+            return None;
+        }
+    }
+    let capacity = usize::try_from(metadata.len()).ok()?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+    if file
+        .take((MAX_RELAY_FRAME_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_RELAY_FRAME_BYTES
+    {
+        return None;
+    }
+    let envelope = serde_json::from_slice::<TransportBundleEnvelope>(&bytes).ok()?;
+    DirectorySyncTransport::validate_envelope(&envelope, Some(channel_id_hex)).ok()?;
+    Some(envelope)
 }
 
 impl SyncTransport for DirectorySyncTransport {
+    fn pull_stable_bundles(
+        &self,
+        folder_id: Option<Uuid>,
+        channel_id_hex: &str,
+        observed: &mut ObservedPeers,
+    ) -> Result<Vec<(TransportBundleEnvelope, Option<PathBuf>)>, VaultError> {
+        Ok(self
+            .pull_stable(folder_id, channel_id_hex, observed)?
+            .into_iter()
+            .map(|(envelope, path)| (envelope, Some(path)))
+            .collect())
+    }
+
     fn transport_name(&self) -> &'static str {
         "directory-outbox"
     }

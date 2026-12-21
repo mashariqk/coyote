@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub const DAEMON_PROTOCOL_REVISION: u32 = 7;
+pub const DAEMON_PROTOCOL_REVISION: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +45,12 @@ pub struct DaemonStatus {
     pub vault_path: Option<PathBuf>,
     pub item_count: Option<usize>,
     pub public_key_fingerprint: Option<String>,
+    #[serde(default)]
+    pub vault_generation: u64,
+    #[serde(default)]
+    pub auto_sync_enabled: bool,
+    pub auto_sync_dir: Option<PathBuf>,
+    pub last_synced_unix: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +375,9 @@ pub struct ItemSummaryView {
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
     pub attachment_count: usize,
+    pub trashed_at_unix: Option<i64>,
+    #[zeroize(skip)]
+    pub linked_item_ids: Vec<Uuid>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -397,6 +406,7 @@ pub struct ItemView {
     #[zeroize(skip)]
     pub personal_folder_id: Option<Uuid>,
     pub tags: Vec<String>,
+    pub trashed_at_unix: Option<i64>,
 }
 
 impl std::fmt::Debug for ItemView {
@@ -438,6 +448,7 @@ pub struct FileSummaryView {
     pub folder_id: Option<Uuid>,
     #[zeroize(skip)]
     pub parent_id: Option<Uuid>,
+    pub trashed_at_unix: Option<i64>,
 }
 
 impl std::fmt::Debug for FileSummaryView {
@@ -477,6 +488,7 @@ pub enum CopySecretField {
 }
 
 pub type WatchtowerReportView = coyote_vault_core::watchtower::WatchtowerReport;
+pub type OnePuxImportReportView = crate::import_1pux::OnePuxImportReport;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -779,6 +791,35 @@ pub enum DaemonRequest {
         id: Uuid,
         field: CopySecretField,
     },
+    TrashItem {
+        id: Uuid,
+    },
+    RestoreItem {
+        id: Uuid,
+    },
+    TrashFile {
+        file_id: Uuid,
+    },
+    RestoreFile {
+        file_id: Uuid,
+    },
+    EmptyTrash,
+    SetItemFavorite {
+        id: Uuid,
+        favorite: bool,
+    },
+    Import1PuxFromPath {
+        input_path: PathBuf,
+        include_archived: bool,
+        include_trashed: bool,
+        create_vault_folders: bool,
+        dry_run: bool,
+    },
+    ConfigureAutoSync {
+        sync_dir: Option<PathBuf>,
+        enabled: bool,
+    },
+    GetAutoSyncStatus,
     CompactTombstones {
         max_age_ms: u64,
     },
@@ -921,6 +962,18 @@ pub enum DaemonResponse {
     },
     SecretValue {
         value: SensitiveString,
+    },
+    TrashEmptied {
+        purged: usize,
+    },
+    OnePuxImported {
+        report: OnePuxImportReportView,
+    },
+    AutoSyncConfigured {
+        enabled: bool,
+        sync_dir: Option<PathBuf>,
+        last_synced_unix: Option<i64>,
+        last_error: Option<String>,
     },
     Ack,
     Shutdown,
@@ -1174,6 +1227,15 @@ impl Drop for DaemonRequest {
             | Self::AuditWatchtower
             | Self::CopyItemSecret { .. }
             | Self::RevealItemSecret { .. }
+            | Self::TrashItem { .. }
+            | Self::RestoreItem { .. }
+            | Self::TrashFile { .. }
+            | Self::RestoreFile { .. }
+            | Self::EmptyTrash
+            | Self::SetItemFavorite { .. }
+            | Self::Import1PuxFromPath { .. }
+            | Self::ConfigureAutoSync { .. }
+            | Self::GetAutoSyncStatus
             | Self::CompactTombstones { .. } => {}
         }
     }
@@ -1250,6 +1312,7 @@ impl Drop for DaemonResponse {
             }
             Self::Watchtower { report } => report.zeroize(),
             Self::SecretValue { value } => value.zeroize(),
+            Self::AutoSyncConfigured { last_error, .. } => last_error.zeroize(),
             Self::Error { message, .. } => message.zeroize(),
             Self::Unlocked { .. }
             | Self::RecoveryQrInspection { .. }
@@ -1270,6 +1333,8 @@ impl Drop for DaemonResponse {
             | Self::PathWritten { .. }
             | Self::PersonalFolderCreated { .. }
             | Self::PersonalFolderUpdated { .. }
+            | Self::TrashEmptied { .. }
+            | Self::OnePuxImported { .. }
             | Self::Ack
             | Self::Shutdown => {}
         }

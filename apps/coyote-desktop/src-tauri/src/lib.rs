@@ -84,6 +84,7 @@ pub struct DesktopPreferences {
     pub clipboard_clear_seconds: u64,
     pub sidebar_collapsed: bool,
     pub sort_by: String,
+    pub lock_requires_password: bool,
 }
 
 impl Default for DesktopPreferences {
@@ -94,6 +95,7 @@ impl Default for DesktopPreferences {
             clipboard_clear_seconds: 30,
             sidebar_collapsed: false,
             sort_by: "title_asc".into(),
+            lock_requires_password: false,
         }
     }
 }
@@ -210,6 +212,7 @@ pub struct DesktopInner {
     clipboard_condvar: Condvar,
     clipboard_worker_started: AtomicBool,
     active_keyfile_path: Mutex<Option<PathBuf>>,
+    hard_lock_on_close: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -241,6 +244,7 @@ impl DesktopState {
                 client_cache: Mutex::new(None),
                 clipboard_generation: Arc::new(AtomicU64::new(0)),
                 clipboard_active: Arc::new(AtomicBool::new(false)),
+                hard_lock_on_close: AtomicBool::new(preferences.lock_requires_password),
                 preferences: Mutex::new(preferences),
                 clipboard_signal: Mutex::new(()),
                 clipboard_condvar: Condvar::new(),
@@ -443,7 +447,9 @@ impl DesktopState {
             *active = None;
         }
         if let Some(client) = self.cached_client() {
-            let _ = client.request_detailed(&DaemonRequest::Lock { hard: false });
+            let _ = client.request_detailed(&DaemonRequest::Lock {
+                hard: self.hard_lock_on_close.load(Ordering::SeqCst),
+            });
         }
     }
 }
@@ -1480,6 +1486,26 @@ fn validate_rich_details(details: Option<&ItemDetailsInput>) -> Result<(), Strin
     Ok(())
 }
 
+fn validate_tags(tags: &[String]) -> Result<(), String> {
+    if tags.len() > 16 {
+        return Err("Use at most 16 tags per item.".into());
+    }
+    for tag in tags {
+        if tag.trim().is_empty()
+            || tag.chars().count() > 64
+            || tag
+                .chars()
+                .any(|character| character.is_control() || is_bidi_control(character))
+        {
+            return Err(
+                "Each tag must contain 1–64 characters without control or directional formatting."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_custom_fields(fields: &[CustomFieldInput]) -> Result<(), String> {
     if fields.len() > 32 {
         return Err("too many custom fields".into());
@@ -1487,6 +1513,14 @@ fn validate_custom_fields(fields: &[CustomFieldInput]) -> Result<(), String> {
     for field in fields {
         text_boundary(&field.label, "custom field label", 128, false, false)?;
         rich_secret(field.value.as_ref(), 16_384, false)?;
+        if field.kind == coyote_vault_daemon::protocol::CustomFieldKind::ItemLink
+            && !field.value.as_ref().is_some_and(|value| {
+                Uuid::parse_str(value.as_str())
+                    .is_ok_and(|target| target.to_string() == value.as_str())
+            })
+        {
+            return Err("Linked Item fields require a canonical target UUID.".into());
+        }
     }
     Ok(())
 }
@@ -1844,6 +1878,9 @@ async fn save_desktop_preferences(
             .map_err(|_| "desktop preferences are unavailable".to_owned())?;
         write_desktop_preferences(&state.state_dir, &preferences)?;
         *current = preferences.clone();
+        state
+            .hard_lock_on_close
+            .fetch_or(preferences.lock_requires_password, Ordering::SeqCst);
         state.clipboard_condvar.notify_all();
         Ok(preferences)
     })
@@ -1863,7 +1900,18 @@ async fn inspect_vault(
     desktop_command!(state, {
         let vault_path = path(vault_path)?;
         set_active_vault(&state, vault_path.clone())?;
-        send(&state, DaemonRequest::InspectVault { vault_path })
+        let response = send(&state, DaemonRequest::InspectVault { vault_path })?;
+        if let DaemonResponse::VaultInspection { inspection } = &response {
+            let required = state
+                .preferences
+                .lock()
+                .map(|preferences| preferences.lock_requires_password)
+                .unwrap_or(true);
+            state
+                .hard_lock_on_close
+                .store(!inspection.biometric_enrolled || required, Ordering::SeqCst);
+        }
+        Ok(response)
     })
 }
 
@@ -2061,6 +2109,7 @@ async fn add_item(
     desktop_command!(state, {
         validate_item_shape(item_type, details.as_ref())?;
         validate_custom_fields(&custom_fields)?;
+        validate_tags(&tags)?;
         rich_secret(totp.as_ref(), 2048, false)?;
         send(
             &state,
@@ -2111,6 +2160,7 @@ async fn update_item(
         if let Some(fields) = custom_fields.as_deref() {
             validate_custom_fields(fields)?;
         }
+        validate_tags(&tags)?;
         rich_secret(totp.as_ref(), 2048, false)?;
         let password = password.map(|value| secret(value, true)).transpose()?;
         send(
@@ -2163,6 +2213,97 @@ async fn clear_password_history(
 #[tauri::command]
 async fn delete_item(state: State<'_, DesktopState>, id: Uuid) -> Result<DaemonResponse, String> {
     desktop_command!(state, { send(&state, DaemonRequest::DeleteItem { id }) })
+}
+
+#[tauri::command]
+async fn trash_item(state: State<'_, DesktopState>, id: Uuid) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::TrashItem { id }) })
+}
+
+#[tauri::command]
+async fn restore_item(state: State<'_, DesktopState>, id: Uuid) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::RestoreItem { id }) })
+}
+
+#[tauri::command]
+async fn trash_file(
+    state: State<'_, DesktopState>,
+    file_id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::TrashFile { file_id })
+    })
+}
+
+#[tauri::command]
+async fn restore_file(
+    state: State<'_, DesktopState>,
+    file_id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::RestoreFile { file_id })
+    })
+}
+
+#[tauri::command]
+async fn empty_trash(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::EmptyTrash) })
+}
+
+#[tauri::command]
+async fn set_item_favorite(
+    state: State<'_, DesktopState>,
+    id: Uuid,
+    favorite: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::SetItemFavorite { id, favorite })
+    })
+}
+
+#[tauri::command]
+async fn import_1pux(
+    state: State<'_, DesktopState>,
+    input_path: PathBuf,
+    include_archived: bool,
+    include_trashed: bool,
+    create_vault_folders: bool,
+    dry_run: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::Import1PuxFromPath {
+                input_path: path(input_path)?,
+                include_archived,
+                include_trashed,
+                create_vault_folders,
+                dry_run,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+async fn configure_auto_sync(
+    state: State<'_, DesktopState>,
+    sync_dir: Option<PathBuf>,
+    enabled: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::ConfigureAutoSync {
+                sync_dir: sync_dir.map(path).transpose()?,
+                enabled,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+async fn get_auto_sync_status(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::GetAutoSyncStatus) })
 }
 
 #[tauri::command]
@@ -3226,6 +3367,15 @@ pub fn run() -> Result<(), tauri::Error> {
             get_password_history,
             clear_password_history,
             delete_item,
+            trash_item,
+            restore_item,
+            trash_file,
+            restore_file,
+            empty_trash,
+            set_item_favorite,
+            import_1pux,
+            configure_auto_sync,
+            get_auto_sync_status,
             list_files,
             add_file,
             save_file,
@@ -3331,6 +3481,7 @@ mod tests {
                 clipboard_condvar: std::sync::Condvar::new(),
                 clipboard_worker_started: std::sync::atomic::AtomicBool::new(false),
                 active_keyfile_path: std::sync::Mutex::new(None),
+                hard_lock_on_close: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -3353,6 +3504,7 @@ mod tests {
             preferences.clipboard_clear_seconds = 90;
             preferences.sidebar_collapsed = true;
             preferences.sort_by = "updated_desc".into();
+            preferences.lock_requires_password = true;
         }
         super::remember_vault(&state, &vault).unwrap();
         let stored: super::DesktopPreferences =
@@ -3361,6 +3513,7 @@ mod tests {
         assert_eq!(stored.clipboard_clear_seconds, 90);
         assert!(stored.sidebar_collapsed);
         assert_eq!(stored.sort_by, "updated_desc");
+        assert!(stored.lock_requires_password);
         assert_eq!(stored.last_vault_path, Some(vault.clone()));
         let loaded = super::load_desktop_preferences(&state_dir);
         assert_eq!(loaded, stored);
@@ -3387,6 +3540,7 @@ mod tests {
                 clipboard_clear_seconds: 7,
                 sidebar_collapsed: false,
                 sort_by: "unknown".into(),
+                lock_requires_password: true,
             })
             .unwrap(),
         )
@@ -3402,6 +3556,32 @@ mod tests {
         assert_eq!(second.clear_after_secs, 90);
         assert!(state.clear_active_clipboard_with(|| Ok(())).unwrap());
         assert!(!state.clipboard_active.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn tags_and_item_links_validate_boundaries_and_canonical_targets() {
+        assert!(super::validate_tags(&["work".into(), "#production".into()]).is_ok());
+        assert!(super::validate_tags(&vec!["tag".into(); 17]).is_err());
+        assert!(super::validate_tags(&["x".repeat(65)]).is_err());
+        assert!(super::validate_tags(&["bad\u{202e}tag".into()]).is_err());
+        assert!(super::validate_tags(&["bad\ntag".into()]).is_err());
+        let target = uuid::Uuid::new_v4();
+        let valid = coyote_vault_daemon::protocol::CustomFieldInput {
+            label: "Related item".into(),
+            kind: coyote_vault_daemon::protocol::CustomFieldKind::ItemLink,
+            value: Some(SensitiveString::new(target.to_string())),
+            existing_index: None,
+        };
+        assert!(super::validate_custom_fields(&[valid]).is_ok());
+        let invalid = coyote_vault_daemon::protocol::CustomFieldInput {
+            label: "Related item".into(),
+            kind: coyote_vault_daemon::protocol::CustomFieldKind::ItemLink,
+            value: Some(SensitiveString::new(
+                target.to_string().to_ascii_uppercase(),
+            )),
+            existing_index: None,
+        };
+        assert!(super::validate_custom_fields(&[invalid]).is_err());
     }
 
     #[test]

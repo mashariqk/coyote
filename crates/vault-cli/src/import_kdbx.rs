@@ -867,6 +867,7 @@ fn map_entry(
         favorite: false,
         personal_folder_id: None,
         tags: Vec::new(),
+        trashed_at_unix: None,
         hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,

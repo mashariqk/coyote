@@ -112,6 +112,8 @@ pub struct FieldClocks {
     pub custom_fields: HlcTimestamp,
     #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
     pub organization: HlcTimestamp,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub trash: HlcTimestamp,
 }
 
 impl FieldClocks {
@@ -127,6 +129,7 @@ impl FieldClocks {
             details: ts,
             custom_fields: ts,
             organization: ts,
+            trash: ts,
         }
     }
 
@@ -141,6 +144,7 @@ impl FieldClocks {
             .max(self.details)
             .max(self.custom_fields)
             .max(self.organization)
+            .max(self.trash)
     }
 
     pub fn baseline_for_record(record: &VaultRecord, ts: HlcTimestamp) -> Self {
@@ -175,6 +179,13 @@ impl FieldClocks {
             } else {
                 HlcTimestamp::default()
             },
+            trash: if matches!(record.kind, RecordKind::Real | RecordKind::File)
+                && record.trashed_at_unix.is_some()
+            {
+                ts
+            } else {
+                HlcTimestamp::default()
+            },
         }
     }
 
@@ -199,6 +210,12 @@ impl FieldClocks {
                 && clocks.organization.is_zero()
             {
                 clocks.organization = record.hlc;
+            }
+            if matches!(record.kind, RecordKind::Real | RecordKind::File)
+                && record.trashed_at_unix.is_some()
+                && clocks.trash.is_zero()
+            {
+                clocks.trash = record.hlc;
             }
             clocks
         } else {
@@ -380,6 +397,7 @@ pub fn validate_and_observe_record_hlcs(
             &clocks.details,
             &clocks.custom_fields,
             &clocks.organization,
+            &clocks.trash,
         ] {
             clock.validate_and_observe_remote(ts, now_wall_ms)?;
         }
@@ -774,6 +792,12 @@ fn merge_real_records(
     if folder_id.is_some() {
         personal_folder_id = None;
     }
+    let (_, trashed_at_unix, trash_clock) = choose_field(
+        &local.trashed_at_unix,
+        &remote.trashed_at_unix,
+        local_clocks.trash,
+        remote_clocks.trash,
+    )?;
     let winning = FieldClocks {
         title: title_clock,
         username: username_clock,
@@ -785,6 +809,7 @@ fn merge_real_records(
         details: details_clock,
         custom_fields: custom_fields_clock,
         organization: organization_clock,
+        trash: trash_clock,
     };
     let cleared_floor = local.history_cleared_hlc.max(remote.history_cleared_hlc);
     let mut history = local.password_history.clone();
@@ -827,6 +852,7 @@ fn merge_real_records(
     merged.favorite = favorite;
     merged.personal_folder_id = personal_folder_id;
     merged.tags = tags;
+    merged.trashed_at_unix = trashed_at_unix;
     merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
     merged.hlc = merged.max_hlc().max(hlc);
     merged.clocks = winning.into_normalized_option_for_record(&merged, merged.hlc);
@@ -892,6 +918,12 @@ fn merge_file_records(
         } else {
             (container_clock, container_clock)
         };
+    let (_, trashed_at_unix, trash_clock) = choose_field(
+        &local.trashed_at_unix,
+        &remote.trashed_at_unix,
+        local_clocks.trash,
+        remote_clocks.trash,
+    )?;
     let winning_clocks = FieldClocks {
         title: title_clock,
         username: username_clock,
@@ -909,6 +941,7 @@ fn merge_file_records(
         details: local_clocks.details.max(remote_clocks.details),
         custom_fields: local_clocks.custom_fields.max(remote_clocks.custom_fields),
         organization: HlcTimestamp::default(),
+        trash: trash_clock,
     };
     let (byte_len, sha384, content_hlc) = match local_file.content_hlc.cmp(&remote_file.content_hlc)
     {
@@ -944,6 +977,7 @@ fn merge_file_records(
     merged.username = username;
     merged.notes = notes;
     merged.folder_id = folder_id;
+    merged.trashed_at_unix = trashed_at_unix;
     merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
     merged.hlc = final_hlc;
     merged.clocks = winning_clocks.into_normalized_option_for_record(&merged, final_hlc);

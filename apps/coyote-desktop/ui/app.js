@@ -37,6 +37,10 @@ let totpRefreshing = false;
 let historyLoaded = false;
 let detailGeneration = 0;
 let startupComplete = false;
+let lastVaultGeneration = null;
+let autoSyncView = null;
+let largeTypeState = null;
+let currentTags = [];
 
 function clearNotices() {
   if (noticeTimer) clearTimeout(noticeTimer);
@@ -228,6 +232,7 @@ function renderTypeFields() {
   byId("item-url").placeholder = type === "api_credential" ? "api.example.com" : "example.com";
   byId("item-notes").rows = type === "secure_note" ? 10 : 5;
   byId("copy-note").hidden = type !== "secure_note";
+  renderOrganizationControls();
 }
 
 function secretArgument(id) {
@@ -266,7 +271,7 @@ function addCustomField(field = null, existingIndex = null) {
   const kind = document.createElement("select");
   kind.dataset.customKind = "true";
   kind.setAttribute("aria-label", "Custom field type");
-  for (const [value, text] of [["text", "Text"], ["hidden", "Hidden Password"], ["url", "Website"]]) {
+  for (const [value, text] of [["text", "Text"], ["hidden", "Hidden Password"], ["url", "Website"], ["item_link", "Linked Item"]]) {
     const option = document.createElement("option");
     option.value = value;
     option.textContent = text;
@@ -275,53 +280,51 @@ function addCustomField(field = null, existingIndex = null) {
   kind.value = field?.kind || "text";
   const valueWrap = document.createElement("div");
   valueWrap.className = "password-field";
-  const value = document.createElement("input");
+  let value = document.createElement("input");
   value.dataset.customValue = "true";
   value.setAttribute("aria-label", "Custom field value");
-  const hidden = kind.value === "hidden";
-  value.type = hidden ? "password" : "text";
+  value.type = kind.value === "hidden" ? "password" : "text";
   value.value = field?.value || "";
-  value.dataset.present = String(Boolean(field?.has_secret));
-  if (field?.has_secret && !field?.value) value.placeholder = "••••••••••••";
-  if (hidden) {
-    value.dataset.secret = "true";
-    value.dataset.itemSecret = "true";
-    valueWrap.append(value, makeEyeToggle(value));
-  } else {
-    valueWrap.append(value);
-  }
-  const copy = makeButton("Copy", async () => {
-    if (kind.value === "hidden") await copyFieldSecret(value.id, async () => {
-      if (existingIndex === null || !currentItem) return value.value;
-      const response = await invoke("get_item", { id: currentItem.id, reveal: true });
-      return response.item.custom_fields?.[existingIndex]?.value || "";
-    }, "Hidden field copied; clipboard clears in 20 seconds.");
-    else await copyPublicText(value.value, "Custom field copied.");
-  }, "icon");
-  copy.tabIndex = -1;
-  const remove = makeButton("Remove", () => row.remove(), "danger");
-  kind.addEventListener("change", () => {
-    const hidden = kind.value === "hidden";
-    const wasHidden = value.dataset.itemSecret === "true";
-    if (!hidden && value.dataset.itemSecret === "true" && value.dataset.present === "true" && !value.value) {
+  value.dataset.present = String(Boolean(field?.has_secret || field?.kind === "item_link"));
+  const syncKind = () => {
+    if (kind.value !== "hidden" && value.dataset.itemSecret === "true" && value.dataset.present === "true" && !value.value) {
       kind.value = "hidden";
       notify("Click the eye icon to reveal a hidden field before changing its type, or click Remove.", true);
       return;
     }
+    const previous = value;
+    const previousValue = previous.value;
+    if (kind.value === "item_link") {
+      value = document.createElement("select");
+      value.setAttribute("aria-label", "Linked vault item");
+      populateItemLinkSelect(value, previousValue);
+    } else {
+      value = document.createElement("input");
+      value.type = kind.value === "hidden" ? "password" : "text";
+      value.value = previousValue;
+      value.placeholder = kind.value === "hidden" && !previousValue ? "••••••••••••" : "";
+    }
+    value.dataset.customValue = "true";
+    value.dataset.present = String(kind.value === "item_link" || previous.dataset.present === "true");
     value.dataset.dirty = "true";
-    if (wasHidden && !hidden) value.dataset.present = "false";
-    value.type = hidden ? "password" : "text";
-    if (hidden) {
+    if (previous.id) value.id = previous.id;
+    if (previous.dataset.dirty !== "true") delete value.dataset.dirty;
+    clearChildren(valueWrap);
+    if (kind.value === "hidden") {
       value.dataset.secret = "true";
       value.dataset.itemSecret = "true";
-      if (!valueWrap.querySelector(".eye-toggle")) valueWrap.append(makeEyeToggle(value));
+      valueWrap.append(value, makeEyeToggle(value));
     } else {
-      delete value.dataset.secret;
-      delete value.dataset.itemSecret;
-      value.placeholder = "";
-      valueWrap.querySelector(".eye-toggle")?.remove();
+      valueWrap.append(value);
     }
-  });
+  };
+  syncKind();
+  const copy = makeButton("Copy", async () => {
+    if (kind.value === "hidden") await copyFieldSecret(value.id, null, "Hidden field copied.");
+    else await copyPublicText(value.value, "Custom field copied.");
+  }, "icon");
+  const remove = makeButton("Remove", () => { value.value = ""; row.remove(); }, "danger");
+  kind.addEventListener("change", syncKind);
   row.append(label, kind, valueWrap, copy, remove);
   list.append(row);
 }
@@ -351,7 +354,7 @@ function scrubDetail() {
   currentItem = null;
   byId("item-folder").disabled = false;
   byId("item-folder").title = "";
-  for (const id of ["item-id", "item-title", "item-username", "item-password", "item-totp", "item-url", "item-notes", "card-holder", "card-brand", "card-exp-month", "card-exp-year", "card-number", "card-cvv", "card-pin", "card-billing-zip", "identity-full-name", "identity-email", "identity-phone", "identity-company", "identity-address1", "identity-address2", "identity-city", "identity-region", "identity-postal", "identity-country", "identity-id", "ssh-public-key", "ssh-private-key", "ssh-fingerprint", "ssh-key-type", "api-access-key-id", "api-scope", "api-expires-date", "item-tags"]) {
+  for (const id of ["item-id", "item-title", "item-username", "item-password", "item-totp", "item-url", "item-notes", "card-holder", "card-brand", "card-exp-month", "card-exp-year", "card-number", "card-cvv", "card-pin", "card-billing-zip", "identity-full-name", "identity-email", "identity-phone", "identity-company", "identity-address1", "identity-address2", "identity-city", "identity-region", "identity-postal", "identity-country", "identity-id", "ssh-public-key", "ssh-private-key", "ssh-fingerprint", "ssh-key-type", "api-access-key-id", "api-scope", "api-expires-date", "item-tag-entry"]) {
     byId(id).value = "";
     byId(id).dataset.present = "false";
     byId(id).placeholder = "";
@@ -369,6 +372,16 @@ function scrubDetail() {
   byId("password-history-panel").open = false;
   byId("password-history-panel").hidden = true;
   historyLoaded = false;
+  revealedInspectorFields.clear();
+  clearChildren(byId("inspector-fields"));
+  clearChildren(byId("item-attachment-list"));
+  byId("inspector-content").hidden = true;
+  byId("item-favorite").checked = false;
+  byId("item-personal-folder").value = "";
+  byId("item-tech-details").hidden = false;
+  byId("inspector-export-public").hidden = true;
+  resetDeleteButton(byId("delete-item"));
+  setTagChips([]);
   renderTypeFields();
   resetAllPasswordVisibility();
   byId("item-form").hidden = true;
@@ -393,17 +406,33 @@ function scrubAllSecrets() {
     navigator.clipboard.writeText("").catch(() => {});
   }
   invoke("clear_clipboard").catch(() => {});
+  clearGenerator();
+  clearLargeType();
+  hideClipboardCountdown();
+  revealedInspectorFields.clear();
+  allItems = [];
+  allFiles = [];
+  allFolders = [];
+  allPersonalFolders = [];
+  currentTags = [];
+  quickAccessResults = [];
+  byId("item-search").value = "";
 }
 
 function showView(name, preserveNotices = false) {
   if (!views.includes(name)) return;
   const changed = name !== currentView;
   if (changed && !preserveNotices) clearNotices();
-  if (changed) scrubDetail();
+  if (changed) {
+    clearLargeType();
+    closeInspectorMenu();
+    scrubDetail();
+  }
   currentView = name;
   for (const view of views) byId(`${view}-view`).hidden = view !== name;
-  document.querySelectorAll("[data-view]").forEach((button) => button.classList.toggle("active", button.dataset.view === name));
-  if (changed) byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
+  byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
+  renderSidebar();
+  if (name === "watchtower" && sessionState === "unlocked") runWatchtower();
 }
 
 function selectAuthMode(mode) {
@@ -443,12 +472,11 @@ function renderAuth() {
   byId("unlock-vault-friendly").textContent = formatFriendlyPath(vaultPath);
   byId("init-vault-friendly").textContent = formatFriendlyPath(pathValue("init-vault-path"));
   const bioName = biometricName();
-  const soft = sessionState === "soft_locked";
-  const hero = soft || (inspection.biometric_available && inspection.biometric_enrolled);
+  const hero = inspection.biometric_available && inspection.biometric_enrolled && !desktopPreferences.lock_requires_password;
   byId("biometric-hero").hidden = !hero;
   byId("unlock-form").hidden = hero && !showMasterPassword;
-  byId("biometric-title").textContent = soft ? `Resume with ${bioName}` : `Unlock with ${bioName}`;
-  byId("biometric-unlock").textContent = soft ? `Resume with ${bioName}` : `Unlock with ${bioName}`;
+  byId("biometric-title").textContent = `Unlock with ${bioName}`;
+  byId("biometric-unlock").textContent = `Unlock with ${bioName}`;
   byId("biometric-subtitle").textContent = inspection.biometric_requires_yubikey ? `Plug in your YubiKey, then use ${bioName}` : "A quick, secure way back into your vault.";
   byId("biometric-fido-row").hidden = !inspection.biometric_requires_fido2;
   byId("biometric-tip").textContent = `${bioName} is available — unlock once with your Master Password to enable it in Security.`;
@@ -491,6 +519,9 @@ async function refreshStatusOnce() {
     const prevState = sessionState;
     const response = await invoke("daemon_status");
     currentStatus = response.status;
+    const generation = currentStatus.vault_generation || 0;
+    const generationChanged = lastVaultGeneration !== null && generation !== lastVaultGeneration;
+    lastVaultGeneration = generation;
     byId("daemon-error").hidden = true;
     const nextState = stateName(currentStatus);
     const stateChanged = prevState !== nextState;
@@ -498,10 +529,12 @@ async function refreshStatusOnce() {
     if (currentStatus.vault_path && (nextState === "unlocked" || (!userSwitchedVault && stateChanged))) {
       setPathInput("unlock-vault-path", currentStatus.vault_path);
     }
-    byId("state-label").textContent = nextState === "unlocked" ? "Unlocked" : nextState === "soft_locked" ? "Locked · quick resume" : "Locked";
+    byId("state-label").textContent = nextState === "unlocked" ? "Unlocked" : "Locked";
     byId("state-dot").style.background = nextState === "unlocked" ? "#63d6ad" : "#edb163";
-    byId("lock-button").hidden = nextState === "cold_locked";
-    byId("lock-button").textContent = nextState === "soft_locked" ? "Cold lock" : "Lock now";
+    byId("lock-button").hidden = nextState !== "unlocked";
+    byId("sidebar-lock").hidden = nextState !== "unlocked";
+    byId("lock-button").textContent = "Lock";
+    renderAutoSyncFromStatus();
     if (nextState !== "unlocked") {
       if (prevState === "unlocked") {
         scrubAllSecrets();
@@ -520,6 +553,8 @@ async function refreshStatusOnce() {
         selectAuthMode("unlock");
         showView("vault");
         await refreshAll();
+      } else if (generationChanged) {
+        await refreshWorkspaceFromBackground();
       }
     }
     byId("public-fingerprint").textContent = currentStatus.public_key_fingerprint || "Unlock to view your fingerprint.";
@@ -580,8 +615,9 @@ function syncFileFolderLock() {
 
 function populateLocationSelects() {
   const folders = allFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }));
-  for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal (Not shared)" }, ...folders]);
+  for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal · Not shared" }, ...folders]);
   for (const id of ["invite-folder", "folder-sync-id"]) fillSelect(id, folders);
+  fillSelect("item-personal-folder", [{ value: "", label: "All Items · Unfiled" }, ...allPersonalFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }))]);
   fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...allItems.map((item) => ({ value: item.id, label: `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}` }))]);
   syncFileFolderLock();
 }
@@ -594,31 +630,60 @@ async function refreshItems() {
 }
 
 function renderItems() {
-  const query = byId("item-search").value.toLocaleLowerCase();
+  filteredItems = filteredVaultItems();
   const list = byId("item-list");
   clearChildren(list);
-  const filtered = allItems.filter((entry) => {
-    const categoryMatch = activeItemFilter === "all" || entry.item_type === activeItemFilter || (activeItemFilter === "ssh_api" && ["ssh_key", "api_credential"].includes(entry.item_type));
-    return categoryMatch && `${entry.title} ${entry.subtitle} ${entry.username} ${itemTypeLabel(entry.item_type)}`.toLocaleLowerCase().includes(query);
-  });
-  for (const item of filtered) {
-    const row = document.createElement("tr");
-    const itemCell = makeCell(item.title);
-    if (item.item_type !== "login") itemCell.append(makeBadge(itemTypeLabel(item.item_type)));
-    if (item.has_totp) itemCell.append(makeBadge("2FA"));
-    const location = document.createElement("span");
-    location.textContent = item.folder_id ? folderName(item.folder_id) : "Personal";
-    const locationCell = document.createElement("td");
-    locationCell.append(location);
-    if (item.attachment_count > 0) locationCell.append(makeBadge(`${item.attachment_count} file${item.attachment_count === 1 ? "" : "s"}`));
-    row.append(itemCell, makeCell(item.subtitle), locationCell);
-    if (currentItem && currentItem.id === item.id) row.classList.add("selected");
+  for (const item of filteredItems) {
+    const row = document.createElement("div");
+    row.className = "item-row";
+    row.setAttribute("role", "option");
+    row.tabIndex = 0;
+    row.dataset.itemId = item.id;
+    row.setAttribute("aria-selected", String(currentItem?.id === item.id));
+    row.classList.toggle("selected", currentItem?.id === item.id);
+    row.append(itemAvatar(item.item_type));
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const title = document.createElement("div");
+    title.className = "item-row-title";
+    const name = document.createElement("span");
+    name.textContent = item.title;
+    title.append(name);
+    if (item.favorite) {
+      const star = document.createElement("span");
+      star.className = "favorite-mark";
+      star.textContent = "★";
+      star.title = "Favorite";
+      title.append(star);
+    }
+    const subtitle = document.createElement("div");
+    subtitle.className = "item-row-subtitle";
+    subtitle.textContent = item.subtitle || item.username || itemTypeLabel(item.item_type);
+    main.append(title, subtitle);
+    const badges = document.createElement("div");
+    badges.className = "item-row-badges";
+    if (item.has_totp) badges.append(makeBadge("2FA"));
+    if (item.attachment_count) badges.append(makeBadge(`${item.attachment_count} file${item.attachment_count === 1 ? "" : "s"}`));
+    if (item.personal_folder_id) badges.append(makeBadge(personalFolderName(item.personal_folder_id)));
+    if (item.folder_id) badges.append(makeBadge(folderName(item.folder_id)));
+    main.append(badges);
+    row.append(main, rowCopyActions(item));
     row.addEventListener("click", () => selectItem(item.id));
+    row.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectItem(item.id); } });
     list.append(row);
   }
   const showEmpty = allItems.length === 0 && byId("item-form").hidden;
   byId("vault-empty").hidden = !showEmpty;
   byId("vault-content").hidden = showEmpty;
+  byId("filtered-empty").hidden = !(allItems.length > 0 && filteredItems.length === 0);
+  byId("item-list").hidden = filteredItems.length === 0;
+  byId("item-count").textContent = `${filteredItems.length} item${filteredItems.length === 1 ? "" : "s"}`;
+  byId("active-scope-label").textContent = scopeLabel();
+  byId("reset-filters").hidden = !byId("item-search").value && activeScope.kind === "all" && quickFilters.size === 0;
+  byId("empty-trash").hidden = activeScope.kind !== "trash" || filteredItems.length === 0;
+  document.querySelectorAll("[data-quick-filter]").forEach((button) => button.classList.toggle("active", quickFilters.has(button.dataset.quickFilter)));
+  if (!byId("vault-empty").hidden) byId("vault-content").hidden = true;
+  else byId("vault-content").hidden = false;
 }
 
 function fillCurrentItemForm() {
@@ -630,8 +695,12 @@ function fillCurrentItemForm() {
   byId("item-url").value = currentItem.url || "";
   byId("item-notes").value = currentItem.notes || "";
   byId("item-folder").value = currentItem.folder_id || "";
+  byId("item-favorite").checked = Boolean(currentItem.favorite);
+  byId("item-personal-folder").value = currentItem.personal_folder_id || "";
+  setTagChips(currentItem.tags || []);
+  byId("item-folder").disabled = true;
   const lockedToSharedFolder = Boolean(currentItem.folder_id);
-  byId("item-folder").disabled = lockedToSharedFolder;
+  byId("item-folder").disabled = true;
   byId("item-folder").title = lockedToSharedFolder
     ? "Shared-folder items stay in their folder; delete and re-add to move out."
     : "";
@@ -688,10 +757,7 @@ async function selectItem(id) {
     if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
     currentItem = response.item;
     fillCurrentItemForm();
-    byId("delete-item").hidden = false;
-    byId("item-tech-details").hidden = false;
-    byId("item-form").hidden = false;
-    byId("empty-detail").hidden = true;
+    renderInspector();
     renderItems();
   } catch (error) { notify(friendlyError(error), true); }
 }
@@ -704,32 +770,18 @@ function revealCleanInput(id, value) {
   }
 }
 
-async function revealSelected() {
+async function revealSelected(inputId) {
   if (!currentItem) return;
+  const input = byId(inputId);
+  const field = copyFieldNameForInput(input);
+  if (!field) return;
   const targetId = currentItem.id;
   const generation = detailGeneration;
-  const response = await invoke("get_item", { id: targetId, reveal: true });
-  if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault" || currentItem?.id !== targetId) return;
-  currentItem = response.item;
-  revealCleanInput("item-password", currentItem.password);
-  revealCleanInput("item-totp", currentItem.totp);
-  const details = currentItem.details;
-  revealCleanInput("card-number", details?.card_number);
-  revealCleanInput("card-cvv", details?.cvv);
-  revealCleanInput("card-pin", details?.pin);
-  revealCleanInput("identity-id", details?.id_number);
-  revealCleanInput("ssh-private-key", details?.private_key);
-  for (const row of byId("custom-field-list").children) {
-    if (row.dataset.existingIndex === undefined) continue;
-    const input = row.querySelector("[data-custom-value]");
-    const value = currentItem.custom_fields?.[Number(row.dataset.existingIndex)]?.value;
-    if (input.dataset.dirty !== "true" && input.value === "" && value !== null && value !== undefined) {
-      input.value = value;
-      input.dataset.present = "true";
-    }
-  }
-  renderTypeFields();
-  startTotp();
+  try {
+    const value = await invoke("reveal_item_secret", { id: targetId, field });
+    if (generation !== detailGeneration || currentItem?.id !== targetId || sessionState !== "unlocked") return;
+    revealCleanInput(inputId, value);
+  } catch (error) { notify(friendlyError(error), true); }
 }
 
 function stopTotp() {
@@ -1010,9 +1062,11 @@ async function refreshSlots() {
 }
 
 async function refreshAll() {
-  await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshSlots()]);
+  await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshPersonalFolders(), refreshSlots()]);
   populateLocationSelects();
+  renderSidebar();
   renderItems();
+  byId("active-vault-name").textContent = filename(currentStatus?.vault_path || pathValue("unlock-vault-path"));
 }
 
 function friendlyError(error) {
@@ -1055,6 +1109,7 @@ function configureCurrentAuth() {
 }
 
 function openModal(id, formId) {
+  if (activeModal === "large-type-modal" && id !== "large-type-modal") clearLargeType();
   clearNotices();
   if (id.startsWith("recovery-qr-") && recoveryReturnEmergency) byId("emergency-keyfile-modal").hidden = true;
   activeModal = id;
@@ -1074,6 +1129,14 @@ function openModal(id, formId) {
 }
 
 function closeModal(transitioningToAnotherModal = false) {
+  if (activeModal === "generator-modal") clearGenerator();
+  if (activeModal === "quick-access-modal") {
+    byId("quick-access-search").value = "";
+    clearChildren(byId("quick-access-results"));
+    quickAccessResults = [];
+  }
+  if (activeModal === "large-type-modal") clearLargeType();
+  if (activeModal === "import-1pux-modal") importPreviewGeneration += 1;
   clearNotices();
   stopRecoveryCamera();
   manualCurrentKeyfileOverride = false;
@@ -1298,7 +1361,7 @@ byId("init-form").addEventListener("submit", async (event) => {
 
 byId("lock-button").addEventListener("click", async () => {
   try {
-    await invoke("lock_vault", { hard: sessionState === "soft_locked" });
+    await invoke("lock_vault", { hard: !inspection?.biometric_enrolled || Boolean(desktopPreferences.lock_requires_password) });
     scrubAllSecrets();
     await inspectSelectedVault();
     await refreshStatus();
@@ -1337,6 +1400,7 @@ function bindEyeToggle(button) {
       try { await revealSelected(input.id); } catch (error) { notify(friendlyError(error), true); return; }
       if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
     }
+    if (!visible && currentItem && input.dataset.dirty !== "true") input.value = "";
     setPasswordVisibility(input, visible);
   });
 }
@@ -1412,15 +1476,10 @@ byId("emergency-copy").addEventListener("click", async () => {
 });
 
 function newItem() {
-  scrubDetail();
-  byId("vault-empty").hidden = true;
-  byId("vault-content").hidden = false;
-  byId("delete-item").hidden = true;
-  byId("item-tech-details").hidden = true;
-  byId("item-password").placeholder = "Enter or generate a password";
-  byId("item-form").hidden = false;
-  byId("empty-detail").hidden = true;
-  byId("item-title").focus();
+  if (sessionState !== "unlocked") return;
+  typePickerIndex = 0;
+  openModal("item-type-picker");
+  highlightTypePicker();
 }
 byId("new-item").addEventListener("click", newItem);
 byId("first-item").addEventListener("click", newItem);
@@ -1431,37 +1490,33 @@ byId("copy-item-id").addEventListener("click", async () => {
   if (id) await copyPublicText(id, "Credential UUID copied.");
 });
 async function copy_secret(value, label) {
+  if (!value) { notify("There is no secret to copy."); return; }
   try {
     try {
-      await invoke("copy_secret", { secret: value });
+      const countdown = await invoke("copy_secret", { secret: value });
+      startClipboardCountdown(countdown);
     } catch (_nativeError) {
+      await invoke("clear_clipboard").catch(() => {});
       await navigator.clipboard.writeText(value);
       const generation = ++copyGeneration;
       if (copyTimer) clearTimeout(copyTimer);
-      copyTimer = setTimeout(async () => { if (generation === copyGeneration) await navigator.clipboard.writeText(""); }, 20000);
+      copyTimer = setTimeout(async () => { if (generation === copyGeneration) await navigator.clipboard.writeText(""); }, desktopPreferences.clipboard_clear_seconds * 1000);
+      startClipboardCountdown({ generation, clear_after_secs: desktopPreferences.clipboard_clear_seconds });
     }
     notify(label);
-  } catch (error) { notify(friendlyError(error), true); }
+    return true;
+  } catch (error) { notify(friendlyError(error), true); return false; }
 }
 
-async function copyFieldSecret(inputId, fetchRevealedFn, label) {
+async function copyFieldSecret(inputId, _fetchRevealedFn, label) {
   try {
     const input = byId(inputId);
-    if (input.value.length > 0) {
-      await copy_secret(input.value, label);
+    const field = copyFieldNameForInput(input);
+    if (currentItem && field && input.dataset.dirty !== "true" && input.dataset.present === "true") {
+      await copyItemSecret(currentItem.id, field, label.replace(/; clipboard clears in \d+ seconds\./, ""));
       return;
     }
-    if (input.dataset.dirty === "true") {
-      notify("No secret to copy.");
-      return;
-    }
-    if (!currentItem) return;
-    const value = await fetchRevealedFn();
-    if (!value) {
-      notify("No secret is stored for this field.");
-      return;
-    }
-    await copy_secret(value, label);
+    await copy_secret(input.value, label);
   } catch (error) { notify(friendlyError(error), true); }
 }
 
@@ -1574,13 +1629,15 @@ async function copyPublicText(value, label) {
       await navigator.clipboard.writeText(value);
     }
     notify(label);
-  } catch (error) { notify(friendlyError(error), true); }
+    return true;
+  } catch (error) { notify(friendlyError(error), true); return false; }
 }
 
 function randomIndex(size) {
-  const limit = Math.floor(256 / size) * size;
+  if (!Number.isSafeInteger(size) || size < 1) throw new Error("Random selection needs a non-empty alphabet.");
+  const limit = Math.floor(4294967296 / size) * size;
   for (;;) {
-    const values = new Uint8Array(1);
+    const values = new Uint32Array(1);
     window.crypto.getRandomValues(values);
     const value = values[0];
     if (value < limit) return value % size;
@@ -1909,6 +1966,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (event.key !== "Tab" || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.target === byId("item-tag-entry") && event.target.value.trim()) commitTagInput();
   event.preventDefault();
   event.stopPropagation();
   const visibleModals = document.querySelectorAll(".modal-backdrop:not([hidden]) .modal:not([hidden])");
@@ -2329,7 +2387,7 @@ const quickFilters = new Set();
 let filteredItems = [];
 let watchtowerReport = null;
 let watchtowerFilter = "all";
-let desktopPreferences = { clipboard_clear_seconds: 30, sidebar_collapsed: false, sort_by: "title_asc", recent_vault_paths: [] };
+let desktopPreferences = { clipboard_clear_seconds: 30, sidebar_collapsed: false, sort_by: "title_asc", recent_vault_paths: [], lock_requires_password: false };
 let clipboardGeneration = 0;
 let clipboardExpiresAt = 0;
 let clipboardUiTimer = null;
@@ -2368,6 +2426,7 @@ function itemAvatar(type, large = false) {
 }
 
 function scopeLabel() {
+  if (activeScope.kind === "trash") return "Trash";
   if (activeScope.kind === "favorites") return "Favorites";
   if (activeScope.kind === "category") return CATEGORY_VIEWS.find(([type]) => type === activeScope.id)?.[1] || "Items";
   if (activeScope.kind === "personal") return `Folder: ${personalFolderName(activeScope.id)}`;
@@ -2377,8 +2436,10 @@ function scopeLabel() {
 }
 
 function renderSidebar() {
-  byId("all-count").textContent = String(allItems.length);
-  byId("favorite-count").textContent = String(allItems.filter((item) => item.favorite).length);
+  const activeItems = allItems.filter((item) => item.trashed_at_unix == null);
+  byId("all-count").textContent = String(activeItems.length);
+  byId("favorite-count").textContent = String(activeItems.filter((item) => item.favorite).length);
+  byId("trash-count").textContent = String(allItems.length - activeItems.length);
   const categoryNav = byId("category-nav");
   clearChildren(categoryNav);
   for (const [type, label, symbol] of CATEGORY_VIEWS) {
@@ -2394,7 +2455,7 @@ function renderSidebar() {
     text.textContent = label;
     const count = document.createElement("span");
     count.className = "count-pill";
-    count.textContent = String(type === "files" ? allFiles.length : allItems.filter((item) => item.item_type === type).length);
+    count.textContent = String(type === "files" ? allFiles.filter((file) => file.trashed_at_unix == null).length : activeItems.filter((item) => item.item_type === type).length);
     button.append(text, count);
     categoryNav.append(button);
   }
@@ -2410,7 +2471,7 @@ function renderSidebar() {
     text.textContent = folder.name;
     const count = document.createElement("span");
     count.className = "count-pill";
-    count.textContent = String(allItems.filter((item) => item.personal_folder_id === folder.folder_id).length);
+    count.textContent = String(activeItems.filter((item) => item.personal_folder_id === folder.folder_id).length);
     button.append(text, count);
     personalNav.append(button);
     if (selected && !desktopPreferences.sidebar_collapsed) {
@@ -2448,7 +2509,7 @@ function renderSidebar() {
   }
   byId("manage-sharing").hidden = activeScope.kind !== "shared";
   const tagCounts = new Map();
-  for (const item of allItems) for (const tag of item.tags || []) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+  for (const item of activeItems) for (const tag of item.tags || []) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
   const tagNav = byId("tag-nav");
   clearChildren(tagNav);
   for (const [tag, countValue] of [...tagCounts.entries()].sort(([a], [b]) => a.localeCompare(b))) {
@@ -2465,7 +2526,7 @@ function renderSidebar() {
     tagNav.append(button);
   }
   document.querySelectorAll("#navigation [data-view]").forEach((button) => {
-    const selected = button.dataset.view === currentView && (currentView !== "vault" || (button.dataset.scope || "all") === (activeScope.kind === "favorites" ? "favorites" : activeScope.kind === "all" ? "all" : "none"));
+    const selected = button.dataset.view === currentView && (currentView !== "vault" || (button.dataset.scope || "all") === (activeScope.kind === "favorites" ? "favorites" : ["all", "trash"].includes(activeScope.kind) ? activeScope.kind : "none"));
     button.classList.toggle("active", selected);
   });
   document.querySelectorAll("[data-view=security]").forEach((button) => button.classList.toggle("active", currentView === "security"));
@@ -2483,7 +2544,8 @@ function setActiveScope(kind, id = null) {
 function filteredVaultItems() {
   const query = byId("item-search").value.trim().toLocaleLowerCase();
   return allItems.filter((item) => {
-    const scopeMatch = activeScope.kind === "all" ||
+    if ((activeScope.kind === "trash") !== (item.trashed_at_unix != null)) return false;
+    const scopeMatch = activeScope.kind === "all" || activeScope.kind === "trash" ||
       (activeScope.kind === "favorites" && item.favorite) ||
       (activeScope.kind === "category" && item.item_type === activeScope.id) ||
       (activeScope.kind === "personal" && item.personal_folder_id === activeScope.id) ||
@@ -2493,6 +2555,7 @@ function filteredVaultItems() {
     const haystack = `${item.title} ${item.subtitle} ${item.username || ""} ${(item.tags || []).join(" ")} ${itemTypeLabel(item.item_type)}`.toLocaleLowerCase();
     return scopeMatch && quickMatch && (!query || haystack.includes(query));
   }).sort((a, b) => {
+    if (activeScope.kind === "trash") return (b.trashed_at_unix || 0) - (a.trashed_at_unix || 0) || a.title.localeCompare(b.title);
     switch (desktopPreferences.sort_by) {
       case "title_desc": return b.title.localeCompare(a.title, undefined, { sensitivity: "base" }) || a.id.localeCompare(b.id);
       case "updated_desc": return b.updated_at_unix - a.updated_at_unix || a.title.localeCompare(b.title);
@@ -2539,61 +2602,7 @@ function rowCopyActions(item) {
   return actions;
 }
 
-renderItems = function renderRichItemList() {
-  filteredItems = filteredVaultItems();
-  const list = byId("item-list");
-  clearChildren(list);
-  for (const item of filteredItems) {
-    const row = document.createElement("div");
-    row.className = "item-row";
-    row.setAttribute("role", "option");
-    row.tabIndex = 0;
-    row.dataset.itemId = item.id;
-    row.setAttribute("aria-selected", String(currentItem?.id === item.id));
-    row.classList.toggle("selected", currentItem?.id === item.id);
-    row.append(itemAvatar(item.item_type));
-    const main = document.createElement("div");
-    main.className = "item-row-main";
-    const title = document.createElement("div");
-    title.className = "item-row-title";
-    const name = document.createElement("span");
-    name.textContent = item.title;
-    title.append(name);
-    if (item.favorite) {
-      const star = document.createElement("span");
-      star.className = "favorite-mark";
-      star.textContent = "★";
-      star.title = "Favorite";
-      title.append(star);
-    }
-    const subtitle = document.createElement("div");
-    subtitle.className = "item-row-subtitle";
-    subtitle.textContent = item.subtitle || item.username || itemTypeLabel(item.item_type);
-    main.append(title, subtitle);
-    const badges = document.createElement("div");
-    badges.className = "item-row-badges";
-    if (item.has_totp) badges.append(makeBadge("2FA"));
-    if (item.attachment_count) badges.append(makeBadge(`${item.attachment_count} file${item.attachment_count === 1 ? "" : "s"}`));
-    if (item.personal_folder_id) badges.append(makeBadge(personalFolderName(item.personal_folder_id)));
-    if (item.folder_id) badges.append(makeBadge(folderName(item.folder_id)));
-    main.append(badges);
-    row.append(main, rowCopyActions(item));
-    row.addEventListener("click", () => selectItem(item.id));
-    row.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectItem(item.id); } });
-    list.append(row);
-  }
-  const showEmpty = allItems.length === 0 && byId("item-form").hidden;
-  byId("vault-empty").hidden = !showEmpty;
-  byId("vault-content").hidden = showEmpty;
-  byId("filtered-empty").hidden = !(allItems.length > 0 && filteredItems.length === 0);
-  byId("item-list").hidden = filteredItems.length === 0;
-  byId("item-count").textContent = `${filteredItems.length} item${filteredItems.length === 1 ? "" : "s"}`;
-  byId("active-scope-label").textContent = scopeLabel();
-  byId("reset-filters").hidden = !byId("item-search").value && activeScope.kind === "all" && quickFilters.size === 0;
-  document.querySelectorAll("[data-quick-filter]").forEach((button) => button.classList.toggle("active", quickFilters.has(button.dataset.quickFilter)));
-  if (!byId("vault-empty").hidden) byId("vault-content").hidden = true;
-  else byId("vault-content").hidden = false;
-}
+
 
 function resetSearchAndFilters() {
   byId("item-search").value = "";
@@ -2609,22 +2618,9 @@ async function refreshPersonalFolders() {
   renderSidebar();
 }
 
-populateLocationSelects = function populateFolderChoices() {
-  const folders = allFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }));
-  for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal · Not shared" }, ...folders]);
-  for (const id of ["invite-folder", "folder-sync-id"]) fillSelect(id, folders);
-  fillSelect("item-personal-folder", [{ value: "", label: "All Items · Unfiled" }, ...allPersonalFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }))]);
-  fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...allItems.map((item) => ({ value: item.id, label: `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}` }))]);
-  syncFileFolderLock();
-}
 
-refreshAll = async function refreshUnlockedWorkspace() {
-  await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshPersonalFolders(), refreshSlots()]);
-  populateLocationSelects();
-  renderSidebar();
-  renderItems();
-  byId("active-vault-name").textContent = filename(currentStatus?.vault_path || pathValue("unlock-vault-path"));
-}
+
+
 
 function apiExpiryInput() {
   const value = byId("api-expires-date").value;
@@ -2640,7 +2636,8 @@ function setApiExpiry(timestamp) {
 }
 
 function tagsInput() {
-  return [...new Set(byId("item-tags").value.split(",").map((tag) => tag.trim().replace(/^#/, "")).filter(Boolean))];
+  commitTagInput();
+  return currentTags.slice();
 }
 
 function copyFieldNameForInput(input) {
@@ -2655,52 +2652,15 @@ async function copyItemSecret(id, field, label) {
     const countdown = await invoke("copy_item_secret", { id, field });
     startClipboardCountdown(countdown);
     notify(`${label}. Clipboard clears in ${countdown.clear_after_secs} seconds.`);
-  } catch (error) { notify(friendlyError(error), true); }
+    return true;
+  } catch (error) { notify(friendlyError(error), true); return false; }
 }
 
-copy_secret = async function copySecretWithCountdown(value, label) {
-  if (!value) { notify("There is no secret to copy."); return; }
-  try {
-    try {
-      const countdown = await invoke("copy_secret", { secret: value });
-      startClipboardCountdown(countdown);
-    } catch (_nativeError) {
-      await invoke("clear_clipboard").catch(() => {});
-      await navigator.clipboard.writeText(value);
-      const generation = ++copyGeneration;
-      if (copyTimer) clearTimeout(copyTimer);
-      copyTimer = setTimeout(async () => { if (generation === copyGeneration) await navigator.clipboard.writeText(""); }, desktopPreferences.clipboard_clear_seconds * 1000);
-      startClipboardCountdown({ generation, clear_after_secs: desktopPreferences.clipboard_clear_seconds });
-    }
-    notify(label);
-  } catch (error) { notify(friendlyError(error), true); }
-}
 
-copyFieldSecret = async function copyTargetedFieldSecret(inputId, _fetchRevealedFn, label) {
-  try {
-    const input = byId(inputId);
-    const field = copyFieldNameForInput(input);
-    if (currentItem && field && input.dataset.dirty !== "true" && input.dataset.present === "true") {
-      await copyItemSecret(currentItem.id, field, label.replace(/; clipboard clears in \d+ seconds\./, ""));
-      return;
-    }
-    await copy_secret(input.value, label);
-  } catch (error) { notify(friendlyError(error), true); }
-}
 
-revealSelected = async function revealTargetedField(inputId) {
-  if (!currentItem) return;
-  const input = byId(inputId);
-  const field = copyFieldNameForInput(input);
-  if (!field) return;
-  const targetId = currentItem.id;
-  const generation = detailGeneration;
-  try {
-    const value = await invoke("reveal_item_secret", { id: targetId, field });
-    if (generation !== detailGeneration || currentItem?.id !== targetId || sessionState !== "unlocked") return;
-    revealCleanInput(inputId, value);
-  } catch (error) { notify(friendlyError(error), true); }
-}
+
+
+
 
 function startClipboardCountdown(view) {
   if (clipboardUiTimer) clearInterval(clipboardUiTimer);
@@ -2736,37 +2696,11 @@ async function copyTotpFor(id) {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
-const legacyScrubDetail = scrubDetail;
-scrubDetail = function scrubInspectorAndComposer() {
-  legacyScrubDetail();
-  revealedInspectorFields.clear();
-  clearChildren(byId("inspector-fields"));
-  clearChildren(byId("item-attachment-list"));
-  byId("inspector-content").hidden = true;
-  byId("item-form").hidden = true;
-  byId("empty-detail").hidden = false;
-  byId("item-favorite").checked = false;
-  byId("item-personal-folder").value = "";
-  byId("item-tech-details").hidden = false;
-  byId("inspector-export-public").hidden = true;
-  resetDeleteButton(byId("delete-item"));
-}
 
-const legacyFillCurrentItemForm = fillCurrentItemForm;
-fillCurrentItemForm = function fillItemComposer() {
-  legacyFillCurrentItemForm();
-  byId("item-favorite").checked = Boolean(currentItem?.favorite);
-  byId("item-personal-folder").value = currentItem?.personal_folder_id || "";
-  byId("item-tags").value = (currentItem?.tags || []).join(", ");
-  byId("item-folder").disabled = Boolean(currentItem);
-  renderOrganizationControls();
-}
 
-const legacyRenderTypeFields = renderTypeFields;
-renderTypeFields = function renderTypedComposerFields() {
-  legacyRenderTypeFields();
-  renderOrganizationControls();
-}
+
+
+
 
 function renderOrganizationControls() {
   const shared = Boolean(currentItem?.folder_id) || (!currentItem && Boolean(byId("item-folder").value));
@@ -2794,12 +2728,7 @@ function openItemComposer(type = "login") {
   byId("item-title").focus();
 }
 
-newItem = function openNewItemPicker() {
-  if (sessionState !== "unlocked") return;
-  typePickerIndex = 0;
-  openModal("item-type-picker");
-  highlightTypePicker();
-}
+
 
 function highlightTypePicker() {
   const buttons = [...document.querySelectorAll("[data-new-type]")];
@@ -2837,36 +2766,48 @@ function inspectorField(label, options = {}) {
   indicator.textContent = "Copy";
   row.append(labelElement, value, indicator);
   const copy = async () => {
-    if (options.secret && !revealedInspectorFields.has(options.fieldKey)) await copyItemSecret(itemId, options.field, `${label} copied`);
-    else if (options.secret) await copy_secret(revealedInspectorFields.get(options.fieldKey), `${label} copied.`);
-    else await copyPublicText(options.value, `${label} copied.`);
+    const generation = detailGeneration;
+    let copied = false;
+    if (options.secret && !revealedInspectorFields.has(options.fieldKey)) copied = await copyItemSecret(itemId, options.field, `${label} copied`);
+    else if (options.secret) copied = await copy_secret(revealedInspectorFields.get(options.fieldKey), `${label} copied.`);
+    else copied = await copyPublicText(options.value, `${label} copied.`);
+    if (!copied || generation !== detailGeneration || currentItem?.id !== itemId || sessionState !== "unlocked") return;
     indicator.textContent = "✓ Copied";
     row.classList.add("copied");
     setTimeout(() => { indicator.textContent = "Copy"; row.classList.remove("copied"); }, 1500);
   };
   row.addEventListener("click", copy);
   row.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); copy(); } });
+  const largeType = makeButton("Aa", (event) => { event.stopPropagation(); showLargeType(label, options); }, "field-large-type");
+  largeType.title = "Show in Large Type";
+  largeType.setAttribute("aria-label", `${label} in Large Type`);
+  row.append(largeType);
   if (options.secret) {
     const eye = makeButton("", async (event) => {
       event.stopPropagation();
+      const use = eye.querySelector("use");
       if (revealedInspectorFields.has(options.fieldKey)) {
         revealedInspectorFields.delete(options.fieldKey);
-        value.textContent = "••••••••••••";
+        value.textContent = options.display || "••••••••••••";
+        value.classList.add("masked");
+        use?.setAttribute("href", "#eye-open-symbol");
         eye.setAttribute("aria-label", `Reveal ${label}`);
         eye.title = `Reveal ${label}`;
         return;
       }
+      const generation = detailGeneration;
       try {
         const secret = await invoke("reveal_item_secret", { id: itemId, field: options.field });
-        if (currentItem?.id !== itemId || sessionState !== "unlocked") return;
+        if (generation !== detailGeneration || currentItem?.id !== itemId || sessionState !== "unlocked") return;
         revealedInspectorFields.set(options.fieldKey, secret);
         value.textContent = secret;
         value.classList.remove("masked");
+        use?.setAttribute("href", "#eye-off-symbol");
         eye.setAttribute("aria-label", `Hide ${label}`);
         eye.title = `Hide ${label}`;
       } catch (error) { notify(friendlyError(error), true); }
     }, "field-eye");
-    eye.append(svgIcon("eye-open-symbol"));
+    eye.append(svgIcon(revealed ? "eye-off-symbol" : "eye-open-symbol"));
     eye.setAttribute("aria-label", revealed ? `Hide ${label}` : `Reveal ${label}`);
     eye.title = revealed ? `Hide ${label}` : `Reveal ${label}`;
     if (revealed) value.classList.remove("masked");
@@ -2930,6 +2871,7 @@ function renderInspectorFields() {
   if (item.url) add(item.item_type === "api_credential" ? "Endpoint / Host" : "Website", { value: item.url });
   if (item.notes && item.item_type !== "secure_note") add("Notes", { value: item.notes });
   for (const [index, field] of (item.custom_fields || []).entries()) {
+    if (field.kind === "item_link") continue;
     const fieldKey = `custom-${index}`;
     add(field.label, field.kind === "hidden" ? { secret: true, field: { custom_field: { index } }, fieldKey } : { value: field.value || "" });
   }
@@ -2983,43 +2925,28 @@ function renderInspector() {
   badges.append(makeBadge(itemTypeLabel(currentItem.item_type)));
   if (currentItem.personal_folder_id) badges.append(makeBadge(personalFolderName(currentItem.personal_folder_id)));
   if (currentItem.folder_id) badges.append(makeBadge(folderName(currentItem.folder_id)));
-  for (const tag of currentItem.tags || []) badges.append(makeBadge(`#${tag}`));
+  for (const tag of currentItem.tags || []) badges.append(makeButton(`#${tag}`, () => setActiveScope("tag", tag), "tag-pill-link"));
   byId("inspector-favorite").setAttribute("aria-pressed", String(Boolean(currentItem.favorite)));
   byId("inspector-favorite").title = currentItem.favorite ? "Remove from Favorites" : "Add to Favorites";
   byId("inspector-export-public").hidden = currentItem.item_type !== "ssh_key" || !currentItem.details?.public_key;
+  const isTrashed = currentItem.trashed_at_unix != null;
+  byId("inspector-trash-banner").hidden = !isTrashed;
+  byId("menu-move-trash").hidden = isTrashed;
+  byId("large-type-menu").hidden = !itemHasLargeTypeValue();
+  byId("inspector-trash-date").textContent = isTrashed ? `Moved to Trash on ${new Date(currentItem.trashed_at_unix * 1000).toLocaleString()}` : "";
+  closeInspectorMenu();
   clearChildren(byId("inspector-metadata"));
   const metadata = document.createElement("span");
   metadata.textContent = `Updated ${new Date(currentItem.updated_at_unix * 1000).toLocaleString()} · Revision ${currentItem.revision}`;
   byId("inspector-metadata").append(metadata);
   renderInspectorFields();
   renderInspectorAttachments();
+  renderLinkedItems();
 }
 
-selectItem = async function inspectSelectedItem(id) {
-  scrubDetail();
-  const generation = detailGeneration;
-  clearNotices();
-  try {
-    const response = await invoke("get_item", { id, reveal: false });
-    if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
-    currentItem = response.item;
-    fillCurrentItemForm();
-    renderInspector();
-    renderItems();
-  } catch (error) { notify(friendlyError(error), true); }
-}
 
-showView = function showWorkspaceView(name, preserveNotices = false) {
-  if (!views.includes(name)) return;
-  const changed = name !== currentView;
-  if (changed && !preserveNotices) clearNotices();
-  if (changed) scrubDetail();
-  currentView = name;
-  for (const view of views) byId(`${view}-view`).hidden = view !== name;
-  byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
-  renderSidebar();
-  if (name === "watchtower" && sessionState === "unlocked") runWatchtower();
-}
+
+
 
 async function refreshFoldersAndFilter() {
   await refreshFolders();
@@ -3042,6 +2969,7 @@ async function savePreferences(changes) {
   try {
     desktopPreferences = await invoke("save_desktop_preferences", { preferences: desktopPreferences });
     byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
+    byId("pref-lock-requires-password").checked = Boolean(desktopPreferences.lock_requires_password);
     byId("pref-sort").value = desktopPreferences.sort_by;
     byId("sort-items").value = desktopPreferences.sort_by;
     byId("app").classList.toggle("sidebar-collapsed", desktopPreferences.sidebar_collapsed);
@@ -3115,16 +3043,7 @@ async function runWatchtower() {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
-randomIndex = function unbiasedRandomIndex(size) {
-  if (!Number.isSafeInteger(size) || size < 1) throw new Error("Random selection needs a non-empty alphabet.");
-  const limit = Math.floor(4294967296 / size) * size;
-  for (;;) {
-    const values = new Uint32Array(1);
-    window.crypto.getRandomValues(values);
-    const value = values[0];
-    if (value < limit) return value % size;
-  }
-}
+
 
 function generateSecret() {
   generatorValue = "";
@@ -3135,9 +3054,16 @@ function generateSecret() {
     if (byId("generator-digits").checked) groups.push("0123456789");
     if (byId("generator-symbols").checked) groups.push("!@#$%^&*()-_=+");
     if (byId("generator-ambiguous").checked) groups = groups.map((group) => [...group].filter((character) => !"O0Il1".includes(character)).join(""));
-    const alphabet = groups.join("");
+    const excluded = new Set([...byId("generator-exclude").value].slice(0, 5));
+    groups = groups.map((group) => [...group].filter((character) => !excluded.has(character)).join("")).filter((group) => group.length > 0);
+    const alphabet = [...new Set([...groups.join("")])].join("");
     const length = Number(byId("generator-password-length").value);
-    if (!alphabet) { notify("Choose at least one character group.", true); return; }
+    if (!alphabet) {
+      clearChildren(byId("generator-preview"));
+      byId("generator-entropy").textContent = "No characters available";
+      notify("Choose at least one character group.", true);
+      return;
+    }
     generatorAlphabetSize = alphabet.length;
     const characters = groups.map((group) => group[randomIndex(group.length)]);
     while (characters.length < length) characters.push(alphabet[randomIndex(alphabet.length)]);
@@ -3235,6 +3161,7 @@ function quickAccessCommands(query) {
     ["new", "New Login", "Create an encrypted login", "login-symbol"],
     ["generator", "Generate Password", "Passwords, passphrases, and PINs", "refresh-symbol"],
     ["ssh", "Generate SSH Key", "Fresh Ed25519 keypair", "key-symbol"],
+    ["import", "Import from 1Password", "Preview a complete .1pux graph", "file-symbol"],
     ["watchtower", "Run Watchtower", "Audit this vault locally", "health-symbol"],
     ["mini", "Toggle Mini Window", "A compact always-on-top launcher", "window-symbol"],
     ["lock", "Lock Vault", "Clear secrets and lock immediately", "lock-symbol"]
@@ -3246,10 +3173,10 @@ function renderQuickAccess() {
   const query = (raw.startsWith(">") ? raw.slice(1) : raw).trim().toLocaleLowerCase();
   if (raw.startsWith(">")) quickAccessResults = quickAccessCommands(query);
   else {
-    const items = allItems.map((item) => ({ item, title: item.title, subtitle: item.subtitle || item.username || itemTypeLabel(item.item_type), symbol: "item" })).filter((entry) => `${entry.title} ${entry.subtitle} ${(entry.item.tags || []).join(" ")}`.toLocaleLowerCase().includes(query)).sort((a, b) => Number(b.title.toLocaleLowerCase().startsWith(query)) - Number(a.title.toLocaleLowerCase().startsWith(query)) || a.title.localeCompare(b.title));
+    const items = allItems.filter((item) => item.trashed_at_unix == null).map((item) => ({ item, title: item.title, subtitle: item.subtitle || item.username || itemTypeLabel(item.item_type), symbol: "item" })).filter((entry) => `${entry.title} ${entry.subtitle} ${(entry.item.tags || []).join(" ")}`.toLocaleLowerCase().includes(query)).sort((a, b) => Number(b.title.toLocaleLowerCase().startsWith(query)) - Number(a.title.toLocaleLowerCase().startsWith(query)) || a.title.localeCompare(b.title));
     const folders = allPersonalFolders.filter((folder) => folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ folder, title: folder.name, subtitle: "Personal Folder", symbol: "folder-symbol" }));
     const shared = allFolders.filter((folder) => folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ shared: folder, title: folder.name, subtitle: "Shared Folder", symbol: "shield-symbol" }));
-    const tags = [...new Set(allItems.flatMap((item) => item.tags || []))].filter((tag) => tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: `#${tag}`, subtitle: "Tag", symbol: "tag-symbol" }));
+    const tags = [...new Set(allItems.filter((item) => item.trashed_at_unix == null).flatMap((item) => item.tags || []))].filter((tag) => tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: `#${tag}`, subtitle: "Tag", symbol: "tag-symbol" }));
     quickAccessResults = [...items, ...folders, ...shared, ...tags].slice(0, 30);
   }
   quickAccessIndex = Math.min(quickAccessIndex, Math.max(0, quickAccessResults.length - 1));
@@ -3303,6 +3230,7 @@ async function executeQuickAccess(action) {
     if (result.command === "new") openItemComposer("login");
     if (result.command === "generator") openGenerator();
     if (result.command === "ssh") { openItemComposer("ssh_key"); await generateSshKey(); }
+    if (result.command === "import") open1PuxImport();
     if (result.command === "watchtower") showView("watchtower");
     if (result.command === "mini") await toggleCompactWindow();
     if (result.command === "lock") byId("lock-button").click();
@@ -3336,32 +3264,39 @@ async function toggleCompactWindow(force) {
 }
 
 function handleEscape() {
+  if (!byId("inspector-more-menu").hidden) { closeInspectorMenu(); return; }
   if (activeModal) { closeModal(); return; }
   if (!byId("emergency-keyfile-modal").hidden) { closeEmergency(); return; }
   if (!byId("item-form").hidden) { scrubDetail(); renderItems(); return; }
   if (byId("item-search").value || quickFilters.size || activeScope.kind !== "all") resetSearchAndFilters();
 }
 
-const legacyCloseModal = closeModal;
-closeModal = function closeActiveModal(transitioningToAnotherModal = false) {
-  if (activeModal === "generator-modal") clearGenerator();
-  if (activeModal === "quick-access-modal") { byId("quick-access-search").value = ""; clearChildren(byId("quick-access-results")); quickAccessResults = []; }
-  legacyCloseModal(transitioningToAnotherModal);
-}
 
-const legacyScrubAllSecrets = scrubAllSecrets;
-scrubAllSecrets = function scrubSessionSecrets() {
-  legacyScrubAllSecrets();
-  clearGenerator();
-  hideClipboardCountdown();
-  revealedInspectorFields.clear();
-}
 
-byId("edit-item").addEventListener("click", editCurrentItem);
-byId("inspector-favorite").addEventListener("click", () => {
+
+
+byId("edit-item").addEventListener("click", () => { closeInspectorMenu(); editCurrentItem(); });
+byId("inspector-favorite").addEventListener("click", async () => {
   if (!currentItem) return;
-  byId("item-favorite").checked = !currentItem.favorite;
-  byId("item-form").requestSubmit();
+  const id = currentItem.id;
+  const generation = detailGeneration;
+  const favorite = !currentItem.favorite;
+  closeInspectorMenu();
+  try {
+    const response = await invoke("set_item_favorite", { id, favorite });
+    if (generation !== detailGeneration || currentItem?.id !== id || sessionState !== "unlocked") return;
+    currentItem.favorite = favorite;
+    if (response.revision) currentItem.revision = response.revision;
+    if (allItems.find((item) => item.id === id)) {
+      const summary = allItems.find((item) => item.id === id);
+      summary.favorite = favorite;
+      summary.revision = currentItem.revision;
+    }
+    byId("inspector-favorite").setAttribute("aria-pressed", String(favorite));
+    byId("inspector-favorite").title = favorite ? "Remove from Favorites" : "Add to Favorites";
+    renderSidebar();
+    renderItems();
+  } catch (error) { notify(friendlyError(error), true); }
 });
 byId("clear-search").addEventListener("click", () => { byId("item-search").value = ""; renderItems(); byId("item-search").focus(); });
 byId("reset-filters").addEventListener("click", resetSearchAndFilters);
@@ -3374,7 +3309,7 @@ document.querySelectorAll("[data-quick-filter]").forEach((button) => button.addE
 byId("sort-items").addEventListener("change", async () => { await savePreferences({ sort_by: byId("sort-items").value }); renderItems(); });
 byId("collapse-sidebar").addEventListener("click", () => savePreferences({ sidebar_collapsed: !desktopPreferences.sidebar_collapsed }));
 byId("save-preferences").addEventListener("click", async () => {
-  await savePreferences({ clipboard_clear_seconds: Number(byId("pref-clipboard").value), sort_by: byId("pref-sort").value });
+  await savePreferences({ clipboard_clear_seconds: Number(byId("pref-clipboard").value), sort_by: byId("pref-sort").value, lock_requires_password: byId("pref-lock-requires-password").checked });
   renderItems();
   notify("Desktop preferences saved.");
 });
@@ -3388,7 +3323,7 @@ byId("clear-clipboard-now").addEventListener("click", async () => {
 });
 byId("sidebar-lock").addEventListener("click", () => byId("lock-button").click());
 byId("vault-switcher").addEventListener("click", async () => {
-  if (sessionState === "unlocked" || sessionState === "soft_locked") await invoke("lock_vault", { hard: false }).catch(() => {});
+  if (sessionState === "unlocked" || sessionState === "soft_locked") await invoke("lock_vault", { hard: !inspection?.biometric_enrolled || Boolean(desktopPreferences.lock_requires_password) }).catch(() => {});
   scrubAllSecrets();
   showView("auth");
   await refreshStatus();
@@ -3453,16 +3388,7 @@ byId("mini-pin-toggle").addEventListener("click", async () => {
   try { await invoke("set_quick_access_window", { compact: true, alwaysOnTop: miniAlwaysOnTop }); byId("mini-pin-toggle").textContent = miniAlwaysOnTop ? "Pinned on top" : "Pin on top"; } catch (error) { miniAlwaysOnTop = !miniAlwaysOnTop; notify(friendlyError(error), true); }
 });
 byId("run-watchtower").addEventListener("click", runWatchtower);
-byId("attach-current-file").addEventListener("click", () => {
-  const parentId = currentItem?.id;
-  if (!parentId) return;
-  const folderId = currentItem.folder_id;
-  showView("files");
-  byId("file-parent").value = parentId;
-  byId("file-folder").value = folderId || "";
-  syncFileFolderLock();
-  byId("file-input").focus();
-});
+
 byId("inspector-export-public").addEventListener("click", async () => {
   if (!currentItem?.details?.public_key) return;
   try {
@@ -3496,6 +3422,10 @@ document.addEventListener("keydown", async (event) => {
   else if (mod && event.key.toLocaleLowerCase() === "s" && !byId("item-form").hidden) { event.preventDefault(); byId("item-form").requestSubmit(); }
   else if (mod && event.key === "\\") { event.preventDefault(); await savePreferences({ sidebar_collapsed: !desktopPreferences.sidebar_collapsed }); }
   else if (mod && event.shiftKey && event.key.toLocaleLowerCase() === "m") { event.preventDefault(); await toggleCompactWindow(); }
+  else if (mod && event.shiftKey && event.key.toLocaleLowerCase() === "l") {
+    event.preventDefault();
+    if (itemHasLargeTypeValue()) byId("large-type-menu").click();
+  }
   else if (mod && event.key.toLocaleLowerCase() === "l") { event.preventDefault(); byId("lock-button").click(); }
   else if (["ArrowDown", "ArrowUp"].includes(event.key) && currentView === "vault" && !activeModal && !event.target.closest("textarea, select")) {
     event.preventDefault();
@@ -3506,6 +3436,453 @@ document.addEventListener("keydown", async (event) => {
   }
 });
 
+function renderTagChips() {
+  const list = byId("tag-chip-list");
+  clearChildren(list);
+  for (const tag of currentTags) {
+    const chip = document.createElement("span");
+    chip.className = "tag-chip";
+    const text = document.createElement("span");
+    text.textContent = `#${tag}`;
+    chip.append(text, makeButton("×", () => {
+      currentTags = currentTags.filter((entry) => entry !== tag);
+      renderTagChips();
+    }, "tag-chip-remove"));
+    chip.querySelector("button").setAttribute("aria-label", `Remove ${tag}`);
+    list.append(chip);
+  }
+  const known = byId("known-tags-list");
+  clearChildren(known);
+  const tags = [...new Set(allItems.filter((item) => item.trashed_at_unix == null).flatMap((item) => item.tags || []))].sort();
+  for (const tag of tags) {
+    const option = document.createElement("option");
+    option.value = tag;
+    known.append(option);
+  }
+}
+
+function setTagChips(tags) {
+  currentTags = [...new Set(tags)];
+  renderTagChips();
+}
+
+function commitTagInput() {
+  const input = byId("item-tag-entry");
+  const raw = input.value;
+  if (!raw.trim()) return;
+  for (const part of raw.split(/[\r\n,]+/)) {
+    const tag = part.trim().replace(/^#+/, "");
+    if (!tag) continue;
+    if ([...tag].length > 64) {
+      notify("Tags are limited to 64 characters.", true);
+      continue;
+    }
+    if (/[\p{Cc}\p{Cf}]/u.test(tag)) {
+      notify("Tags cannot contain control or directional formatting characters.", true);
+      continue;
+    }
+    if (currentTags.some((existing) => existing.toLocaleLowerCase() === tag.toLocaleLowerCase())) continue;
+    if (currentTags.length >= 16) {
+      notify("An item can have at most 16 tags.", true);
+      break;
+    }
+    currentTags.push(tag);
+  }
+  input.value = "";
+  renderTagChips();
+}
+
+function populateItemLinkSelect(select, selected = "") {
+  clearChildren(select);
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Select an item";
+  select.append(placeholder);
+  const items = allItems.filter((item) => item.id !== currentItem?.id).sort((a, b) => a.title.localeCompare(b.title));
+  for (const item of items) {
+    const option = document.createElement("option");
+    option.value = item.id;
+    option.textContent = `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}`;
+    select.append(option);
+  }
+  if (selected && !items.some((item) => item.id === selected)) {
+    const option = document.createElement("option");
+    option.value = selected;
+    option.textContent = "Previously linked item (unavailable)";
+    select.append(option);
+  }
+  select.value = selected;
+}
+
+async function openLinkedItem(targetId) {
+  const target = allItems.find((item) => item.id === targetId);
+  if (!target) { notify("The linked item is no longer in this vault.", true); return; }
+  setActiveScope(target.trashed_at_unix != null ? "trash" : "all");
+  await selectItem(targetId);
+}
+
+function renderLinkedItems() {
+  const section = byId("linked-items-section");
+  const list = byId("linked-items-list");
+  clearChildren(list);
+  if (!currentItem) { section.hidden = true; return; }
+  const links = [];
+  for (const field of currentItem.custom_fields || []) {
+    if (field.kind === "item_link" && field.value) links.push({ targetId: field.value, label: field.label });
+  }
+  for (const item of allItems) {
+    if ((item.linked_item_ids || []).includes(currentItem.id)) links.push({ targetId: item.id, label: "Linked from" });
+  }
+  section.hidden = links.length === 0;
+  for (const link of links) {
+    const target = allItems.find((item) => item.id === link.targetId);
+    if (!target) continue;
+    const row = makeButton("", () => openLinkedItem(target.id), "linked-item-row");
+    row.append(itemAvatar(target.item_type));
+    const text = document.createElement("span");
+    const title = document.createElement("strong");
+    title.textContent = target.title;
+    const subtitle = document.createElement("small");
+    subtitle.textContent = target.subtitle || target.username || itemTypeLabel(target.item_type);
+    text.append(title, subtitle);
+    const label = document.createElement("span");
+    label.className = "link-label";
+    label.textContent = link.label;
+    row.append(text, label);
+    list.append(row);
+  }
+}
+
+function closeInspectorMenu() {
+  byId("inspector-more-menu").hidden = true;
+  byId("inspector-more-button").setAttribute("aria-expanded", "false");
+}
+
+function toggleInspectorMenu() {
+  const menu = byId("inspector-more-menu");
+  menu.hidden = !menu.hidden;
+  byId("inspector-more-button").setAttribute("aria-expanded", String(!menu.hidden));
+  if (!menu.hidden) menu.querySelector("button:not([hidden])")?.focus();
+}
+
+async function attachToCurrentItem() {
+  const itemId = currentItem?.id;
+  if (!itemId) return;
+  const generation = detailGeneration;
+  closeInspectorMenu();
+  try {
+    const inputPath = await invoke("choose_file", { prompt: "Attach an encrypted file to this item" });
+    if (!inputPath) return;
+    await invoke("add_file", {
+      inputPath,
+      filename: filename(inputPath),
+      mimeType: "application/octet-stream",
+      notes: null,
+      folderId: currentItem.folder_id,
+      parentId: itemId
+    });
+    await Promise.all([refreshFiles(), refreshItems()]);
+    if (generation === detailGeneration && currentItem?.id === itemId && sessionState === "unlocked") renderInspectorAttachments();
+    notify("File encrypted and attached to this item.");
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+async function trashCurrentItem() {
+  const id = currentItem?.id;
+  if (!id) return;
+  closeInspectorMenu();
+  try {
+    await invoke("trash_item", { id });
+    setActiveScope("trash");
+    await refreshAll();
+    await selectItem(id);
+    notify("Item moved to Trash. Its attachments moved with it.");
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+async function restoreCurrentItem() {
+  const id = currentItem?.id;
+  if (!id) return;
+  try {
+    await invoke("restore_item", { id });
+    setActiveScope("all");
+    await refreshAll();
+    await selectItem(id);
+    notify("Item and its attachments restored.");
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+function emptyCurrentTrash() {
+  requestDelete(byId("empty-trash"), async () => {
+    try {
+      const response = await invoke("empty_trash");
+      scrubDetail();
+      await refreshAll();
+      notify(`Permanently purged ${response.purged} trashed record(s).`);
+    } catch (error) { notify(friendlyError(error), true); }
+  });
+}
+
+function itemHasLargeTypeValue() {
+  const details = currentItem?.details;
+  return Boolean(currentItem && (currentItem.has_password || currentItem.username || currentItem.notes || details?.has_private_key || details?.has_card_number || details?.has_id_number));
+}
+
+function clearLargeType() {
+  if (largeTypeState) largeTypeState.value = "";
+  largeTypeState = null;
+  clearChildren(byId("large-type-grid"));
+  byId("large-type-title").textContent = "";
+  byId("large-type-subtitle").textContent = "";
+}
+
+function renderLargeType() {
+  const grid = byId("large-type-grid");
+  clearChildren(grid);
+  if (!largeTypeState) return;
+  const grouped = byId("large-type-grouped").checked;
+  let group = null;
+  for (const [index, character] of [...largeTypeState.value].entries()) {
+    if (!group || (grouped && index % 4 === 0)) {
+      group = document.createElement("span");
+      group.className = "large-type-group";
+      grid.append(group);
+    }
+    const tile = document.createElement("span");
+    tile.className = `large-type-tile ${/[0-9]/.test(character) ? "digit" : /[a-zA-Z]/.test(character) ? "letter" : "symbol"}`;
+    const glyph = document.createElement("span");
+    glyph.className = "large-type-character";
+    glyph.textContent = /\s/.test(character) ? "␣" : character;
+    const number = document.createElement("small");
+    number.className = "large-type-index";
+    number.textContent = String(index + 1);
+    tile.append(glyph, number);
+    group.append(tile);
+  }
+}
+
+async function showLargeType(label, options = {}) {
+  if (!currentItem) return;
+  const itemId = currentItem.id;
+  const generation = detailGeneration;
+  try {
+    let value = options.value || "";
+    if (options.secret) {
+      value = revealedInspectorFields.get(options.fieldKey) || "";
+      if (!value) value = await invoke("reveal_item_secret", { id: itemId, field: options.field });
+    }
+    if (!value) { notify("This field has no value to show."); return; }
+    if (generation !== detailGeneration || currentItem?.id !== itemId || sessionState !== "unlocked") return;
+    largeTypeState = { value, secret: Boolean(options.secret), label };
+    byId("large-type-title").textContent = label;
+    byId("large-type-subtitle").textContent = currentItem.title;
+    byId("large-type-grouped").checked = true;
+    openModal("large-type-modal");
+    renderLargeType();
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+let importPreviewGeneration = 0;
+let pendingAutoSyncDir = null;
+
+function open1PuxImport() {
+  if (sessionState !== "unlocked") return;
+  setPathInput("import-1pux-path", "");
+  byId("import-preview").hidden = true;
+  byId("run-1pux-preview").disabled = true;
+  byId("import-1pux-submit").disabled = true;
+  openModal("import-1pux-modal");
+  byId("choose-1pux-file").focus();
+}
+
+function renderImportPreview(report) {
+  const preview = byId("import-preview");
+  clearChildren(preview);
+  for (const [label, value] of [
+    ["Items", report.imported_items],
+    ["Vault Folders", report.created_folders],
+    ["Linked Item Relationships", report.resolved_links],
+    ["Encrypted Attachments", report.imported_attachments],
+    ["Passkey reminders", report.passkey_notes_count],
+    ["Unresolved references retained as text", report.unresolved_links],
+    ["Oversized attachments skipped", report.skipped_oversized_attachments],
+    ["Excess attachments skipped", report.skipped_excess_attachments]
+  ]) {
+    const metric = document.createElement("div");
+    metric.className = "import-metric";
+    const number = document.createElement("strong");
+    number.textContent = String(value);
+    const text = document.createElement("span");
+    text.textContent = label;
+    metric.append(number, text);
+    preview.append(metric);
+  }
+  preview.hidden = false;
+  byId("import-1pux-submit").disabled = report.imported_items === 0;
+}
+
+async function run1PuxImport(dryRun) {
+  const inputPath = pathValue("import-1pux-path");
+  if (!inputPath) { notify("Choose a .1pux export first.", true); return; }
+  const generation = ++importPreviewGeneration;
+  const submit = byId("import-1pux-submit");
+  submit.disabled = true;
+  try {
+    const response = await invoke("import_1pux", {
+      inputPath,
+      includeArchived: byId("import-include-archived").checked,
+      includeTrashed: byId("import-include-trashed").checked,
+      createVaultFolders: byId("import-create-folders").checked,
+      dryRun
+    });
+    if (generation !== importPreviewGeneration || sessionState !== "unlocked") return;
+    if (dryRun) {
+      renderImportPreview(response.report);
+      byId("run-1pux-preview").disabled = false;
+      notify("Dry run complete. Nothing has been written to your vault.");
+    } else {
+      closeModal();
+      await refreshAll();
+      notify(`Imported ${response.report.imported_items} item(s). Securely delete the plaintext .1pux export from Downloads and your system Trash.`);
+    }
+  } catch (error) { notify(friendlyError(error), true); }
+  finally {
+    if (activeModal === "import-1pux-modal") submit.disabled = byId("import-preview").hidden;
+  }
+}
+
+function renderAutoSyncFromStatus() {
+  const path = pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir;
+  const enabled = Boolean(currentStatus?.auto_sync_enabled ?? autoSyncView?.enabled);
+  byId("auto-sync-enabled").checked = enabled;
+  byId("auto-sync-path").textContent = path ? formatFriendlyPath(path) : "No watched folder selected.";
+  const lastSynced = autoSyncView?.last_synced_unix ?? currentStatus?.last_synced_unix;
+  byId("auto-sync-status").textContent = enabled
+    ? `Watching folder automatically${lastSynced ? ` · Last synced ${new Date(lastSynced * 1000).toLocaleString()}` : ""}`
+    : "Background sync is off.";
+  if (autoSyncView?.last_error) byId("auto-sync-status").textContent += ` · ${autoSyncView.last_error}`;
+}
+
+async function chooseAutoSyncDirectory() {
+  try {
+    const selected = await invoke("choose_directory", { prompt: "Choose a folder for encrypted background sync" });
+    if (!selected) return;
+    pendingAutoSyncDir = selected;
+    renderAutoSyncFromStatus();
+    if (byId("auto-sync-enabled").checked) await configureAutoSync(true);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+async function configureAutoSync(enabled) {
+  const syncDir = pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir || null;
+  if (enabled && !syncDir) {
+    byId("auto-sync-enabled").checked = false;
+    notify("Choose a sync folder before enabling automatic sync.", true);
+    return;
+  }
+  try {
+    autoSyncView = await invoke("configure_auto_sync", { syncDir, enabled });
+    if (currentStatus) {
+      currentStatus.auto_sync_enabled = autoSyncView.enabled;
+      currentStatus.auto_sync_dir = autoSyncView.sync_dir;
+    }
+    pendingAutoSyncDir = null;
+    renderAutoSyncFromStatus();
+    notify(enabled ? "Automatic encrypted background sync enabled." : "Automatic background sync disabled.");
+  } catch (error) {
+    renderAutoSyncFromStatus();
+    notify(friendlyError(error), true);
+  }
+}
+
+async function syncNowAutomatic() {
+  const syncDir = pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir;
+  if (!syncDir) { notify("Choose a sync folder first.", true); return; }
+  try {
+    const response = await invoke("sync_directory", { syncDir, folderId: null });
+    await refreshAll();
+    autoSyncView = await invoke("get_auto_sync_status");
+    renderAutoSyncFromStatus();
+    notify(`Sync complete: ${response.report.inserted} new, ${response.report.merged} updated item(s).`);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+async function refreshWorkspaceFromBackground() {
+  if (sessionState !== "unlocked") return;
+  const editing = !byId("item-form").hidden;
+  const selectedId = currentItem?.id;
+  await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshPersonalFolders()]);
+  if (!editing && selectedId && !byId("inspector-content").hidden) {
+    const generation = detailGeneration;
+    try {
+      const response = await invoke("get_item", { id: selectedId, reveal: false });
+      if (generation !== detailGeneration || sessionState !== "unlocked" || currentItem?.id !== selectedId) return;
+      revealedInspectorFields.clear();
+      currentItem = response.item;
+      fillCurrentItemForm();
+      renderInspector();
+    } catch (_error) {
+      if (generation === detailGeneration) scrubDetail();
+    }
+  }
+  renderSidebar();
+  renderItems();
+  if (currentView === "watchtower") await runWatchtower();
+}
+
+byId("inspector-more-button").addEventListener("click", toggleInspectorMenu);
+byId("menu-attach-file").addEventListener("click", attachToCurrentItem);
+byId("attach-current-file").addEventListener("click", attachToCurrentItem);
+byId("menu-move-trash").addEventListener("click", trashCurrentItem);
+byId("restore-item-action").addEventListener("click", restoreCurrentItem);
+byId("empty-trash").addEventListener("click", emptyCurrentTrash);
+byId("large-type-menu").addEventListener("click", () => {
+  closeInspectorMenu();
+  if (!currentItem) return;
+  if (currentItem.username) showLargeType("Username", { value: currentItem.username });
+  else if (itemHasLargeTypeValue()) showLargeType("Primary secret", { secret: true, field: "primary_secret", fieldKey: "large-type-primary" });
+});
+byId("large-type-grouped").addEventListener("change", renderLargeType);
+byId("large-type-copy").addEventListener("click", async () => {
+  if (!largeTypeState) return;
+  if (largeTypeState.secret) await copy_secret(largeTypeState.value, "Large-type secret copied.");
+  else await copyPublicText(largeTypeState.value, "Field copied.");
+});
+byId("import-1pux-open").addEventListener("click", open1PuxImport);
+byId("choose-1pux-file").addEventListener("click", async () => {
+  const selected = await invoke("choose_file", { prompt: "Choose a 1Password .1pux export" });
+  if (!selected) return;
+  setPathInput("import-1pux-path", selected);
+  byId("run-1pux-preview").disabled = false;
+  byId("import-1pux-submit").disabled = true;
+  await run1PuxImport(true);
+});
+byId("run-1pux-preview").addEventListener("click", () => run1PuxImport(true));
+byId("import-1pux-submit").addEventListener("click", () => run1PuxImport(false));
+for (const id of ["import-create-folders", "import-include-archived", "import-include-trashed"]) {
+  byId(id).addEventListener("change", () => { if (pathValue("import-1pux-path")) run1PuxImport(true); });
+}
+byId("choose-auto-sync-dir").addEventListener("click", chooseAutoSyncDirectory);
+byId("auto-sync-enabled").addEventListener("change", () => configureAutoSync(byId("auto-sync-enabled").checked));
+byId("sync-now-auto").addEventListener("click", syncNowAutomatic);
+document.addEventListener("click", (event) => {
+  if (!(event.target instanceof Element)) return;
+  if (!event.target.closest("#inspector-more-menu") && !event.target.closest("#inspector-more-button")) closeInspectorMenu();
+});
+byId("item-tag-entry").addEventListener("keydown", (event) => {
+  if (["Enter", ",", "Tab"].includes(event.key) && event.target.value.trim()) {
+    event.preventDefault();
+    commitTagInput();
+  } else if (event.key === "Backspace" && !event.target.value && currentTags.length > 0) {
+    event.preventDefault();
+    currentTags.pop();
+    renderTagChips();
+  }
+});
+byId("item-tag-entry").addEventListener("blur", commitTagInput);
+byId("item-tag-entry").addEventListener("paste", () => setTimeout(commitTagInput, 0));
+byId("generator-exclude").addEventListener("input", generateSecret);
+
 async function start() {
   try {
     bootstrap = await invoke("desktop_bootstrap");
@@ -3513,6 +3890,7 @@ async function start() {
     byId("sort-items").value = desktopPreferences.sort_by;
     byId("pref-sort").value = desktopPreferences.sort_by;
     byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
+    byId("pref-lock-requires-password").checked = Boolean(desktopPreferences.lock_requires_password);
     byId("app").classList.toggle("sidebar-collapsed", Boolean(desktopPreferences.sidebar_collapsed));
     const selected = bootstrap.remembered_vault_path || bootstrap.default_vault_path;
     setPathInput("unlock-vault-path", selected);
@@ -3542,16 +3920,15 @@ function syncForegroundState() {
 }
 
 window.__TAURI__?.event?.listen?.("coyote-window-hidden", () => {
-  const canSoftLock = sessionState === "soft_locked" || (sessionState === "unlocked" && Boolean(inspection?.biometric_available));
   scrubAllSecrets();
   closeAllModals();
-  sessionState = canSoftLock ? "soft_locked" : "cold_locked";
+  sessionState = "cold_locked";
   showMasterPassword = false;
   byId("navigation").hidden = true;
-  byId("state-label").textContent = canSoftLock ? "Locked · quick resume" : "Locked";
+  byId("state-label").textContent = "Locked";
   byId("state-dot").style.background = "#edb163";
-  byId("lock-button").hidden = !canSoftLock;
-  byId("lock-button").textContent = canSoftLock ? "Cold lock" : "Lock now";
+  byId("lock-button").hidden = true;
+  byId("sidebar-lock").hidden = true;
   selectAuthMode("unlock");
   showView("auth");
   byId("auth-tabs").hidden = false;

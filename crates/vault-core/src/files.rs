@@ -77,6 +77,7 @@ pub struct FileSummary {
     pub byte_len: u32,
     pub notes: Option<String>,
     pub updated_at_unix: i64,
+    pub trashed_at_unix: Option<i64>,
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
     #[zeroize(skip)]

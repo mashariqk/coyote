@@ -444,6 +444,11 @@ fn test_frontend_module_structure_and_consumer_features() {
             "duplicate module declaration: {name}"
         );
     }
+    assert!(!app.contains("= function"));
+    assert!(!app.contains("= async function"));
+    for forbidden in ["Locked · quick resume", "Cold lock", "Resume with"] {
+        assert!(!app.contains(forbidden), "stale lock wording: {forbidden}");
+    }
     for feature in [
         "copy_item_secret",
         "reveal_item_secret",

@@ -652,6 +652,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "coyote-vault-core",
+ "flate2",
  "getrandom 0.4.4",
  "hex",
  "libc",

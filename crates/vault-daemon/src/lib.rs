@@ -5,6 +5,7 @@
 
 pub mod biometrics;
 pub mod hardware;
+pub mod import_1pux;
 pub mod ipc;
 pub mod keychain;
 pub mod protocol;

@@ -237,6 +237,10 @@ impl Session {
             vault_path: None,
             item_count: None,
             public_key_fingerprint: None,
+            vault_generation: 0,
+            auto_sync_enabled: false,
+            auto_sync_dir: None,
+            last_synced_unix: None,
         };
         match &self.state {
             State::ColdLocked => {}
@@ -796,6 +800,30 @@ impl Session {
         let result = operation(vault)?;
         self.touch(now);
         Ok(result)
+    }
+
+    pub fn with_vault_background<T>(
+        &mut self,
+        now: Instant,
+        operation: impl FnOnce(&Vault) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked { vault, .. } = &self.state else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        operation(vault)
+    }
+
+    pub fn with_vault_mut_background<T>(
+        &mut self,
+        now: Instant,
+        operation: impl FnOnce(&mut Vault) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked { vault, .. } = &mut self.state else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        operation(vault)
     }
 
     pub fn protected_paths(&mut self, now: Instant) -> Result<(PathBuf, Vec<PathBuf>), VaultError> {

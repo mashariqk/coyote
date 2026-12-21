@@ -210,6 +210,18 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    #[command(name = "import-1pux")]
+    Import1Pux {
+        input_path: PathBuf,
+        #[arg(long)]
+        no_vault_folders: bool,
+        #[arg(long)]
+        skip_archived: bool,
+        #[arg(long)]
+        skip_trashed: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
     Slot {
         #[command(subcommand)]
         command: SlotCommand,
@@ -290,6 +302,14 @@ enum Command {
         tags: Vec<String>,
         #[arg(long)]
         personal_folder: Option<Uuid>,
+        #[arg(long, conflicts_with = "favorite")]
+        unfavorite: bool,
+        #[arg(long, conflicts_with = "personal_folder")]
+        clear_personal_folder: bool,
+        #[arg(long, conflicts_with = "tags")]
+        clear_tags: bool,
+        #[arg(long = "link-field")]
+        link_fields: Vec<String>,
     },
     List {
         #[arg(long)]
@@ -319,11 +339,23 @@ enum Command {
     Delete {
         id: Uuid,
     },
+    Trash {
+        #[command(subcommand)]
+        command: TrashCommand,
+    },
     RotatePassword,
     ExportPubkey {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum TrashCommand {
+    List,
+    Item { id: Uuid },
+    Restore { id: Uuid },
+    Empty,
 }
 
 #[derive(Debug, Subcommand)]
@@ -537,6 +569,14 @@ enum DaemonCommand {
         no_soft_biometric: bool,
     },
     Status,
+    AutoSync {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        disable: bool,
+        #[command(subcommand)]
+        command: Option<AutoSyncCommand>,
+    },
     Unlock {
         #[arg(long)]
         biometric: bool,
@@ -566,6 +606,11 @@ enum DaemonCommand {
         #[arg(long)]
         code_only: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum AutoSyncCommand {
+    Status,
 }
 
 struct NewSlotOptions<'a> {
@@ -709,6 +754,20 @@ fn main() -> anyhow::Result<()> {
                 Ok(())
             }
         }
+        Command::Import1Pux {
+            input_path,
+            no_vault_folders,
+            skip_archived,
+            skip_trashed,
+            dry_run,
+        } => import_1pux_cli(
+            &cli,
+            input_path,
+            !*no_vault_folders,
+            !*skip_archived,
+            !*skip_trashed,
+            *dry_run,
+        ),
         Command::Biometric { command } => biometric_command(&cli, command),
         Command::Daemon { command } => daemon_command(&cli, command),
         Command::Sync { command } => sync_command(&cli, command),
@@ -770,6 +829,10 @@ fn main() -> anyhow::Result<()> {
             favorite,
             tags,
             personal_folder,
+            unfavorite,
+            clear_personal_folder,
+            clear_tags,
+            link_fields,
         } => update_cli_item(
             &cli,
             id,
@@ -786,6 +849,10 @@ fn main() -> anyhow::Result<()> {
             *favorite,
             tags,
             *personal_folder,
+            *unfavorite,
+            *clear_personal_folder,
+            *clear_tags,
+            link_fields,
         ),
         Command::List { folder, item_type } => {
             let session = unlock_session(&cli)?;
@@ -847,6 +914,7 @@ fn main() -> anyhow::Result<()> {
             println!("Deleted {id}");
             Ok(())
         }
+        Command::Trash { command } => trash_cli_command(&cli, command),
         Command::RotatePassword => rotate_password(&cli),
         Command::ExportPubkey { out } => {
             if let Some(path) = out {
@@ -1181,6 +1249,11 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        DaemonCommand::AutoSync {
+            dir,
+            disable,
+            command,
+        } => auto_sync_cli(cli, dir.as_ref(), *disable, command.as_ref()),
         DaemonCommand::Unlock {
             biometric,
             yubikey_fido2,
@@ -3460,6 +3533,7 @@ fn add_cli_item(
     generate_ssh_key: bool,
 ) -> anyhow::Result<()> {
     validate_rich_item_inputs(cli, options)?;
+    validate_tag_list(tags)?;
     validate_cli_item_text(Some(title), username, url.as_deref(), notes.as_deref())?;
     let item_type = item_type.core();
     if generate_ssh_key && item_type != ItemType::SshKey {
@@ -3540,8 +3614,14 @@ fn update_cli_item(
     favorite: bool,
     tags: &[String],
     personal_folder: Option<Uuid>,
+    unfavorite: bool,
+    clear_personal_folder: bool,
+    clear_tags: bool,
+    link_fields: &[String],
 ) -> anyhow::Result<()> {
     validate_rich_item_inputs(cli, options)?;
+    validate_tag_list(tags)?;
+    let links = parse_link_fields(link_fields)?;
     validate_cli_item_text(title, username, url.as_deref(), notes.as_deref())?;
     let mut session = unlock_session(cli)?;
     let existing = session.vault.get_item(id)?;
@@ -3574,7 +3654,11 @@ fn update_cli_item(
     } else {
         existing.details.clone()
     };
-    let custom_fields = build_custom_fields(options, &existing.custom_fields)?;
+    let mut custom_fields = build_custom_fields(options, &existing.custom_fields)?;
+    for link in links {
+        custom_fields.retain(|field| field.label != link.label);
+        custom_fields.push(link);
+    }
     let mut totp = if clear_totp {
         None
     } else if options.totp {
@@ -3602,15 +3686,264 @@ fn update_cli_item(
     } else {
         folder.or(existing.folder_id)
     };
-    record.favorite = favorite || existing.favorite;
-    record.personal_folder_id = personal_folder.or(existing.personal_folder_id);
-    record.tags = if tags.is_empty() {
+    record.favorite = if unfavorite {
+        false
+    } else {
+        favorite || existing.favorite
+    };
+    record.personal_folder_id = if clear_personal_folder {
+        None
+    } else {
+        personal_folder.or(existing.personal_folder_id)
+    };
+    record.tags = if clear_tags {
+        Vec::new()
+    } else if tags.is_empty() {
         existing.tags.clone()
     } else {
         tags.to_vec()
     };
+    record.trashed_at_unix = existing.trashed_at_unix;
     let revision = session.vault.update_item(id, &record)?;
     println!("Updated {id} to revision {revision}");
+    Ok(())
+}
+
+fn validate_tag_list(tags: &[String]) -> anyhow::Result<()> {
+    if tags.len() > 16 {
+        bail!("use at most 16 tags per item");
+    }
+    if tags.iter().any(|tag| {
+        !(1..=64).contains(&tag.chars().count())
+            || tag.chars().any(|character| {
+                character.is_control() || coyote_vault_core::envelope::is_bidi_control(character)
+            })
+    }) {
+        bail!("each tag must contain 1–64 characters without control or directional formatting");
+    }
+    Ok(())
+}
+
+fn parse_link_fields(inputs: &[String]) -> anyhow::Result<Vec<CustomField>> {
+    inputs
+        .iter()
+        .map(|input| {
+            let (label, raw_target) = input
+                .split_once('=')
+                .context("--link-field requires LABEL=TARGET_UUID")?;
+            let label = label.trim();
+            let target = raw_target.trim();
+            if !valid_cli_text(label, 128, false, false) {
+                bail!("invalid linked-item field label");
+            }
+            let target_id = Uuid::parse_str(target).context("linked target must be a UUID")?;
+            if target_id.to_string() != target {
+                bail!("linked target UUID must use canonical lowercase formatting");
+            }
+            Ok(CustomField {
+                label: label.to_owned(),
+                kind: CustomFieldKind::ItemLink,
+                value: target_id.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn trash_cli_command(cli: &Cli, command: &TrashCommand) -> anyhow::Result<()> {
+    let mut session = unlock_session(cli)?;
+    match command {
+        TrashCommand::List => {
+            for item in session
+                .vault
+                .list_summaries()?
+                .into_iter()
+                .filter(|item| item.trashed_at_unix.is_some())
+            {
+                println!(
+                    "{} | rev {} | {} | trashed {}",
+                    item.id,
+                    item.revision,
+                    sanitize_terminal_line(&item.title),
+                    item.trashed_at_unix.unwrap_or_default()
+                );
+            }
+            for file in session
+                .vault
+                .list_files()?
+                .into_iter()
+                .filter(|file| file.trashed_at_unix.is_some())
+            {
+                println!(
+                    "{} | rev {} | {} | trashed file",
+                    file.id,
+                    file.revision,
+                    sanitize_terminal_line(&file.filename)
+                );
+            }
+        }
+        TrashCommand::Item { id } => {
+            let revision = session.vault.trash_item(id)?;
+            println!("Moved {id} to Trash at revision {revision}");
+        }
+        TrashCommand::Restore { id } => {
+            let revision = session.vault.restore_item(id)?;
+            println!("Restored {id} at revision {revision}");
+        }
+        TrashCommand::Empty => {
+            let purged = session.vault.empty_trash()?;
+            println!("Permanently purged {purged} trashed record(s)");
+        }
+    }
+    Ok(())
+}
+
+fn connect_cli_daemon(cli: &Cli) -> anyhow::Result<DaemonClient> {
+    let runtime_dir = cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)?;
+    DaemonClient::connect(&runtime_dir)
+        .map_err(|_| anyhow!("coyoted is not running or its runtime capability is invalid"))
+}
+
+fn unlock_cli_daemon(cli: &Cli, client: &DaemonClient) -> anyhow::Result<()> {
+    let status = match client.request_detailed(&DaemonRequest::Status)? {
+        DaemonResponse::Status { ref status } => status.state,
+        _ => bail!("unexpected daemon status response"),
+    };
+    if status == coyote_vault_daemon::protocol::SessionState::Unlocked {
+        return Ok(());
+    }
+    let password = read_password("Master Password: ")?;
+    client.request_detailed(&DaemonRequest::UnlockWithFactors {
+        vault_path: absolute_path(&cli.vault),
+        credentials: FactorCredentials {
+            master_password: coyote_vault_daemon::protocol::SensitiveString::new(
+                password.expose_secret(),
+            ),
+            keyfile_paths: daemon_keyfile_paths(cli),
+            default_keyfile_path: daemon_default_keyfile_path(cli),
+            use_yubikey: cli.yubikey,
+            yubikey_serial: cli.yubikey_serial,
+            fido2_pin: None,
+        },
+        target_slot_id: cli.target_slot_id,
+    })?;
+    Ok(())
+}
+
+fn import_1pux_cli(
+    cli: &Cli,
+    input_path: &Path,
+    create_vault_folders: bool,
+    include_archived: bool,
+    include_trashed: bool,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let metadata = fs::symlink_metadata(input_path)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > coyote_vault_daemon::import_1pux::MAX_1PUX_ARCHIVE_BYTES as u64
+    {
+        bail!("input must be a regular .1pux file no larger than 256 MiB");
+    }
+    let client = connect_cli_daemon(cli)?;
+    unlock_cli_daemon(cli, &client)?;
+    let report = match client.request_detailed(&DaemonRequest::Import1PuxFromPath {
+        input_path: absolute_path(input_path),
+        include_archived,
+        include_trashed,
+        create_vault_folders,
+        dry_run,
+    })? {
+        DaemonResponse::OnePuxImported { ref report } => report.clone(),
+        _ => bail!("unexpected 1PUX import response"),
+    };
+    println!(
+        "{} {} item(s), {} folder(s), {} linked relationship(s), and {} attachment(s)",
+        if dry_run { "Preview:" } else { "Imported" },
+        report.imported_items,
+        report.created_folders,
+        report.resolved_links,
+        report.imported_attachments
+    );
+    if report.unresolved_links > 0 {
+        println!(
+            "Unresolved links retained as text: {}",
+            report.unresolved_links
+        );
+    }
+    if report.passkey_notes_count > 0 {
+        println!(
+            "Passkey re-enrollment reminders: {}",
+            report.passkey_notes_count
+        );
+    }
+    if report.skipped_oversized_attachments > 0
+        || report.skipped_excess_attachments > 0
+        || report.truncated_fields > 0
+    {
+        eprintln!(
+            "Skipped {} oversized and {} excess attachment(s); truncated {} field(s)",
+            report.skipped_oversized_attachments,
+            report.skipped_excess_attachments,
+            report.truncated_fields
+        );
+    }
+    println!("Security: securely delete the plaintext .1pux export after verifying the import.");
+    Ok(())
+}
+
+fn auto_sync_cli(
+    cli: &Cli,
+    dir: Option<&PathBuf>,
+    disable: bool,
+    command: Option<&AutoSyncCommand>,
+) -> anyhow::Result<()> {
+    let client = connect_cli_daemon(cli)?;
+    if command.is_some() {
+        if dir.is_some() || disable {
+            bail!("auto-sync status does not accept --dir or --disable");
+        }
+    } else {
+        if !disable && dir.is_none() {
+            bail!("enabling auto-sync requires --dir <DIR>");
+        }
+        unlock_cli_daemon(cli, &client)?;
+    }
+    let response = client.request_detailed(&if command.is_some() {
+        DaemonRequest::GetAutoSyncStatus
+    } else {
+        DaemonRequest::ConfigureAutoSync {
+            sync_dir: dir.cloned(),
+            enabled: !disable,
+        }
+    })?;
+    if let DaemonResponse::AutoSyncConfigured {
+        enabled,
+        ref sync_dir,
+        last_synced_unix,
+        ref last_error,
+    } = response
+    {
+        println!(
+            "Automatic background sync: {}",
+            if enabled { "enabled" } else { "disabled" }
+        );
+        if let Some(path) = sync_dir {
+            println!(
+                "Directory: {}",
+                sanitize_terminal_line(&path.display().to_string())
+            );
+        }
+        if let Some(timestamp) = last_synced_unix {
+            println!("Last synced: {timestamp}");
+        }
+        if let Some(error) = last_error {
+            println!("Last sync issue: {}", sanitize_terminal_line(error));
+        }
+    }
     Ok(())
 }
 
@@ -3902,6 +4235,7 @@ fn make_record(
         favorite: false,
         personal_folder_id: None,
         tags: Vec::new(),
+        trashed_at_unix: None,
         hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,

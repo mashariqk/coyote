@@ -38,6 +38,7 @@ subtle.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+flate2.workspace = true
 ctap-hid-fido2 = { version = "3.6", optional = true }
 
 [target.'cfg(unix)'.dependencies]

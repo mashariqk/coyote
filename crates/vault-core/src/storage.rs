@@ -26,9 +26,9 @@ use crate::{
         wrap_hybrid_seed, wrap_slot_dek, wrap_slots_manifest,
     },
     envelope::{
-        ItemType, MAX_RECORD_CIPHERTEXT_BYTES, PasswordHistoryEntry, RecordKind, VaultRecord,
-        decrypt_record, encrypt_record, generate_chaff_record, normalize_password_history,
-        unpad_payload,
+        CustomFieldKind, ItemType, MAX_RECORD_CIPHERTEXT_BYTES, PasswordHistoryEntry, RecordKind,
+        VaultRecord, decrypt_record, encrypt_record, generate_chaff_record,
+        normalize_password_history, unpad_payload,
     },
     files::{
         BLOCK_BUCKET_QUANTUM, BlocksManifest, DecryptedFile, FILE_BLOCK_CIPHERTEXT_BYTES, FileMeta,
@@ -133,6 +133,9 @@ pub struct ItemSummary {
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
     pub attachment_count: usize,
+    pub trashed_at_unix: Option<i64>,
+    #[zeroize(skip)]
+    pub linked_item_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +211,7 @@ struct KeySlot {
 }
 
 pub type EntryWithAttachments = (VaultRecord, Vec<(String, Zeroizing<Vec<u8>>)>);
+pub type PreparedImportEntry = (Uuid, VaultRecord, Vec<(String, Zeroizing<Vec<u8>>)>);
 
 pub struct Vault {
     conn: Connection,
@@ -421,6 +425,9 @@ impl Vault {
         {
             clocks.organization = tick;
         }
+        if existing.trashed_at_unix != record.trashed_at_unix {
+            clocks.trash = tick;
+        }
         let mut updated = record.clone();
         updated.password_history = normalize_password_history(history);
         updated.history_cleared_hlc = history_cleared_hlc;
@@ -568,7 +575,7 @@ impl Vault {
                     ciphertext,
                 },
             )?;
-            if record.kind != RecordKind::Real {
+            if record.kind != RecordKind::Real || record.trashed_at_unix.is_some() {
                 continue;
             }
             metadata.insert(item_id, (record.title.clone(), record.item_type));
@@ -681,6 +688,208 @@ impl Vault {
             u8::try_from(100usize.saturating_sub(penalty).min(100)).unwrap_or(100);
         drop(audit_mac_key);
         Ok(report)
+    }
+
+    pub fn trash_item(&mut self, id: &Uuid) -> Result<u64, VaultError> {
+        self.change_trash_state(id, RecordKind::Real, true, true)
+    }
+
+    pub fn restore_item(&mut self, id: &Uuid) -> Result<u64, VaultError> {
+        self.change_trash_state(id, RecordKind::Real, true, false)
+    }
+
+    pub fn trash_file(&mut self, file_id: &Uuid) -> Result<u64, VaultError> {
+        self.change_trash_state(file_id, RecordKind::File, false, true)
+    }
+
+    pub fn restore_file(&mut self, file_id: &Uuid) -> Result<u64, VaultError> {
+        self.change_trash_state(file_id, RecordKind::File, false, false)
+    }
+
+    fn change_trash_state(
+        &mut self,
+        id: &Uuid,
+        expected_kind: RecordKind,
+        cascade: bool,
+        trashed: bool,
+    ) -> Result<u64, VaultError> {
+        let existing = read_record_optional(&self.conn, &self.dek, id)?.ok_or_else(|| {
+            if expected_kind == RecordKind::File {
+                VaultError::FileNotFound(*id)
+            } else {
+                VaultError::ItemNotFound(*id)
+            }
+        })?;
+        if existing.kind != expected_kind {
+            return Err(if expected_kind == RecordKind::File {
+                VaultError::FileNotFound(*id)
+            } else {
+                VaultError::ItemNotFound(*id)
+            });
+        }
+        let desired = if trashed {
+            Some(current_unix_time()?)
+        } else {
+            None
+        };
+        let mut affected = Vec::new();
+        if existing.trashed_at_unix.is_some() != trashed {
+            affected.push((*id, existing.clone()));
+        }
+        if cascade {
+            let attachment_ids = self
+                .list_files()?
+                .into_iter()
+                .filter(|file| {
+                    file.parent_id == Some(*id) && file.trashed_at_unix.is_some() != trashed
+                })
+                .map(|file| file.id)
+                .collect::<Vec<_>>();
+            for attachment_id in attachment_ids {
+                let attachment = read_record_row(&self.conn, &self.dek, &attachment_id)?;
+                affected.push((attachment_id, attachment));
+            }
+        }
+        if affected.is_empty() {
+            return Ok(existing.revision);
+        }
+        let target_revision = existing
+            .revision
+            .checked_add(u64::from(existing.trashed_at_unix.is_some() != trashed))
+            .ok_or(VaultError::Crypto("item revision overflow"))?;
+        self.ensure_chaff_loaded()?;
+        self.verified_data_version.set(None);
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut next_chaff = load_transaction_chaff(
+            &transaction,
+            &self.dek,
+            &self.chaff_entries,
+            ChaffCacheSync {
+                last_data_version: &mut self.last_data_version,
+                personal_clock: &mut self.clock,
+                folder_clocks: &mut self.folder_clocks,
+                hlc_seeded: &mut self.hlc_seeded,
+            },
+        )?;
+        remove_random_chaff(&transaction, &mut next_chaff, 2)?;
+        let existing_chaff_count = next_chaff.len();
+        insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        for (record_id, mut record) in affected {
+            let tick = next_hlc_tick_from_clocks(
+                &mut self.clock,
+                &mut self.folder_clocks,
+                record.folder_id,
+            )?;
+            let mut clocks = FieldClocks::for_record(&record);
+            clocks.trash = tick;
+            record.trashed_at_unix = desired;
+            record.updated_at_unix = record.updated_at_unix.max(current_unix_time()?);
+            record.revision = record
+                .revision
+                .checked_add(1)
+                .ok_or(VaultError::Crypto("item revision overflow"))?;
+            record.hlc = record.max_hlc().max(tick);
+            record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
+            insert_or_update_record_row(&transaction, &self.dek, &record_id, &record, true)?;
+        }
+        churn_existing_chaff(
+            &transaction,
+            &self.dek,
+            &mut next_chaff,
+            existing_chaff_count,
+            1,
+        )?;
+        transaction.commit()?;
+        checkpoint(&self.conn)?;
+        self.set_chaff_snapshot(next_chaff)?;
+        Ok(target_revision)
+    }
+
+    pub fn empty_trash(&mut self) -> Result<usize, VaultError> {
+        self.ensure_chaff_loaded()?;
+        self.verified_data_version.set(None);
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scanned = scan_items_filtered(&transaction, &self.dek, None, false)?;
+        let records = scanned
+            .records
+            .into_iter()
+            .filter(|(_, record)| {
+                matches!(record.kind, RecordKind::Real | RecordKind::File)
+                    && record.trashed_at_unix.is_some()
+            })
+            .collect::<Vec<_>>();
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let purged = records.len();
+        let now = current_unix_time()?;
+        let mut next_chaff = load_transaction_chaff(
+            &transaction,
+            &self.dek,
+            &self.chaff_entries,
+            ChaffCacheSync {
+                last_data_version: &mut self.last_data_version,
+                personal_clock: &mut self.clock,
+                folder_clocks: &mut self.folder_clocks,
+                hlc_seeded: &mut self.hlc_seeded,
+            },
+        )?;
+        let block_snapshot = records
+            .iter()
+            .any(|(_, record)| record.kind == RecordKind::File)
+            .then(|| current_block_chaff(&transaction, &self.dek))
+            .transpose()?;
+        remove_random_chaff(&transaction, &mut next_chaff, 2)?;
+        let existing_chaff_count = next_chaff.len();
+        insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        for (id, record) in records {
+            let tick = next_hlc_tick_from_clocks(
+                &mut self.clock,
+                &mut self.folder_clocks,
+                record.folder_id,
+            )?;
+            if let Some(storage) = record
+                .file
+                .as_ref()
+                .and_then(|meta| meta.local_storage.as_ref())
+            {
+                for block_id in decode_file_block_ids(&storage.block_ids_base64)? {
+                    delete_block_row(&transaction, &block_id)?;
+                }
+            }
+            let mut tombstone = record.scrubbed_tombstone(tick);
+            tombstone.revision = record
+                .revision
+                .checked_add(1)
+                .ok_or(VaultError::Crypto("item revision overflow"))?;
+            tombstone.updated_at_unix = record.updated_at_unix.max(now);
+            insert_or_update_record_row(&transaction, &self.dek, &id, &tombstone, true)?;
+        }
+        churn_existing_chaff(
+            &transaction,
+            &self.dek,
+            &mut next_chaff,
+            existing_chaff_count,
+            1,
+        )?;
+        if let Some((header, pool_chaff, previous_block_total)) = block_snapshot {
+            adjust_block_pool(
+                &transaction,
+                &self.dek,
+                &header,
+                pool_chaff,
+                previous_block_total,
+                true,
+            )?;
+        }
+        transaction.commit()?;
+        checkpoint(&self.conn)?;
+        self.set_chaff_snapshot(next_chaff)?;
+        Ok(purged)
     }
 
     pub fn delete_item(&mut self, id: &Uuid) -> Result<(), VaultError> {
@@ -1523,6 +1732,7 @@ impl Vault {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            trashed_at_unix: None,
             hlc: tick,
             clocks: None,
             shared_folder: None,
@@ -1836,24 +2046,42 @@ impl Vault {
         &mut self,
         entries: &[EntryWithAttachments],
     ) -> Result<(Vec<Uuid>, Vec<Uuid>), VaultError> {
-        if entries.iter().any(|(record, attachments)| {
-            record.kind != RecordKind::Real || attachments.len() > MAX_ATTACHMENTS_PER_ITEM
-        }) {
-            return Err(VaultError::Serialization);
+        let mut prepared = Vec::with_capacity(entries.len());
+        for (record, attachments) in entries {
+            prepared.push((generate_uuid()?, record.clone(), attachments.clone()));
         }
-        for (record, _) in entries {
+        self.import_prepared_entries(&prepared)
+    }
+
+    pub fn import_prepared_entries(
+        &mut self,
+        entries: &[PreparedImportEntry],
+    ) -> Result<(Vec<Uuid>, Vec<Uuid>), VaultError> {
+        let mut unique_ids = std::collections::BTreeSet::new();
+        for (item_id, record, attachments) in entries {
+            let collision = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_items WHERE id = ?1)",
+                params![item_id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !unique_ids.insert(*item_id) || collision {
+                return Err(VaultError::Crypto("imported item UUID collision"));
+            }
+            if record.kind != RecordKind::Real || attachments.len() > MAX_ATTACHMENTS_PER_ITEM {
+                return Err(VaultError::Serialization);
+            }
             record.validate_real_payload()?;
             self.validate_folder_id(record.folder_id)?;
             self.validate_personal_folder_id(record.personal_folder_id)?;
         }
         let incoming_files: usize = entries
             .iter()
-            .map(|(_, attachments)| attachments.len())
+            .map(|(_, _, attachments)| attachments.len())
             .sum();
         let mut prepared_entries = Vec::with_capacity(entries.len());
         let mut prepared_files = Vec::new();
-        for (record, attachments) in entries {
-            let item_id = generate_uuid()?;
+        for (item_id, record, attachments) in entries {
+            let item_id = *item_id;
             let mut item = record.clone();
             item.revision = 1;
             item.hlc = self.next_hlc_tick_scoped(record.folder_id)?;
@@ -1888,6 +2116,7 @@ impl Vault {
                     favorite: false,
                     personal_folder_id: None,
                     tags: Vec::new(),
+                    trashed_at_unix: record.trashed_at_unix,
                     hlc: tick,
                     clocks: None,
                     shared_folder: None,
@@ -2071,6 +2300,7 @@ impl Vault {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            trashed_at_unix: None,
             hlc: self.next_hlc_tick_scoped(None)?,
             clocks: None,
             shared_folder: None,
@@ -2226,6 +2456,7 @@ impl Vault {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            trashed_at_unix: None,
             hlc: self.next_hlc_tick_scoped(Some(folder_id))?,
             clocks: None,
             shared_folder: Some(meta),
@@ -2378,6 +2609,7 @@ impl Vault {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            trashed_at_unix: None,
             hlc: self.next_hlc_tick_scoped(Some(folder_id))?,
             clocks: None,
             shared_folder: Some(meta),
@@ -2785,6 +3017,7 @@ fn file_summary(id: Uuid, record: &VaultRecord) -> Option<FileSummary> {
         byte_len: meta.byte_len,
         notes: record.notes.clone(),
         updated_at_unix: record.updated_at_unix,
+        trashed_at_unix: record.trashed_at_unix,
         folder_id: record.folder_id,
         parent_id: meta.parent_id,
     })
@@ -3000,6 +3233,13 @@ fn scan_metadata(
                 tags: record.tags.clone(),
                 url: record.url.clone(),
                 updated_at_unix: record.updated_at_unix,
+                trashed_at_unix: record.trashed_at_unix,
+                linked_item_ids: record
+                    .custom_fields
+                    .iter()
+                    .filter(|field| field.kind == CustomFieldKind::ItemLink)
+                    .filter_map(|field| Uuid::parse_str(&field.value).ok())
+                    .collect(),
                 folder_id: record.folder_id,
                 attachment_count: 0,
             });
@@ -4542,7 +4782,11 @@ fn folder_grant_aad(folder_id: Uuid, key_epoch: u64) -> Vec<u8> {
 }
 
 fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultError> {
-    if record.revision == 0 || record.kind == RecordKind::Chaff {
+    if record.revision == 0
+        || record.kind == RecordKind::Chaff
+        || (!matches!(record.kind, RecordKind::Real | RecordKind::File)
+            && record.trashed_at_unix.is_some())
+    {
         return Err(VaultError::AuthenticationFailed);
     }
     record

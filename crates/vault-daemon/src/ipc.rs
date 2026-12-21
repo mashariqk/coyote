@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -19,9 +19,9 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::sync_transport::{
-    DirectorySyncTransport, RelayHelperTransport, SyncChannelKind, SyncTransport,
-    TransportBundleEnvelope, is_invalid_peer_bundle_error, locate_verified_relay_helper,
-    sender_outbox_id,
+    AutoSyncSettings, DirectorySyncTransport, ObservedPeers, RelayHelperTransport, SyncChannelKind,
+    SyncTransport, TransportBundleEnvelope, is_invalid_peer_bundle_error, load_auto_sync_settings,
+    locate_verified_relay_helper, sender_outbox_id, store_auto_sync_settings,
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
@@ -133,6 +133,12 @@ struct ServerInner {
     keychain: Arc<dyn KeychainProvider>,
     relay_helper_path: Option<PathBuf>,
     kdf_params: KdfParams,
+    auto_sync: Mutex<AutoSyncSettings>,
+    outbound_dirty: AtomicBool,
+    last_local_mutation_ms: AtomicU64,
+    vault_generation: AtomicU64,
+    last_synced_unix: AtomicI64,
+    last_sync_error: Mutex<Option<String>>,
 }
 
 pub struct DaemonServer {
@@ -142,6 +148,7 @@ pub struct DaemonServer {
     cleaned_up: AtomicBool,
     accept_thread: Option<JoinHandle<()>>,
     timer_thread: Option<JoinHandle<()>>,
+    auto_sync_thread: Option<JoinHandle<()>>,
 }
 
 impl DaemonServer {
@@ -193,6 +200,7 @@ impl DaemonServer {
             Zeroizing::new(serde_json::to_vec(&auth).map_err(|_| VaultError::Serialization)?)
                 .as_slice(),
         )?;
+        let auto_sync = load_auto_sync_settings(&config.state_dir)?;
         let session = Session::with_all_providers(
             config.state_dir.clone(),
             Arc::clone(&biometric),
@@ -213,6 +221,12 @@ impl DaemonServer {
             keychain,
             relay_helper_path: config.relay_helper_path,
             kdf_params: config.kdf_params,
+            auto_sync: Mutex::new(auto_sync),
+            outbound_dirty: AtomicBool::new(false),
+            last_local_mutation_ms: AtomicU64::new(0),
+            vault_generation: AtomicU64::new(0),
+            last_synced_unix: AtomicI64::new(0),
+            last_sync_error: Mutex::new(None),
         });
         let accept_inner = Arc::clone(&inner);
         let accept_key = Arc::clone(&ipc_key);
@@ -237,6 +251,11 @@ impl DaemonServer {
                 }
             })
             .map_err(VaultError::Io)?;
+        let auto_sync_inner = Arc::clone(&inner);
+        let auto_sync_thread = thread::Builder::new()
+            .name("coyoted-autosync".into())
+            .spawn(move || auto_sync_loop(auto_sync_inner))
+            .map_err(VaultError::Io)?;
         Ok(Self {
             inner,
             runtime_dir: config.runtime_dir,
@@ -244,6 +263,7 @@ impl DaemonServer {
             cleaned_up: AtomicBool::new(false),
             accept_thread: Some(accept_thread),
             timer_thread: Some(timer_thread),
+            auto_sync_thread: Some(auto_sync_thread),
         })
     }
 
@@ -275,6 +295,9 @@ impl DaemonServer {
             let _ = thread.join();
         }
         if let Some(thread) = self.timer_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.auto_sync_thread.take() {
             let _ = thread.join();
         }
         if !self.cleaned_up.swap(true, Ordering::SeqCst) {
@@ -1002,13 +1025,30 @@ fn process_request(
     request: DaemonRequest,
 ) -> Result<DaemonResponse, VaultError> {
     let now = Instant::now();
-    match request {
+    let local_mutation = request_mutates_vault(&request);
+    let unlocks = matches!(
+        &request,
+        DaemonRequest::UnlockWithFactors { .. }
+            | DaemonRequest::UnlockWithRecoveryQr { .. }
+            | DaemonRequest::UnlockWithBiometric { .. }
+    );
+    let response = match request {
         DaemonRequest::Status => {
             let mut status = lock_session(inner)?.status(now)?;
             status.relay_helper_available = crate::sync_transport::locate_verified_relay_helper(
                 inner.relay_helper_path.as_deref(),
             )
             .is_some();
+            status.vault_generation = inner.vault_generation.load(Ordering::SeqCst);
+            let auto_sync = inner
+                .auto_sync
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_default();
+            status.auto_sync_enabled = auto_sync.enabled;
+            status.auto_sync_dir = auto_sync.sync_dir;
+            let last_synced = inner.last_synced_unix.load(Ordering::SeqCst);
+            status.last_synced_unix = (last_synced != 0).then_some(last_synced);
             Ok(DaemonResponse::Status { status })
         }
         DaemonRequest::InspectVault { ref vault_path } => inspect_vault(inner, vault_path),
@@ -1202,6 +1242,8 @@ fn process_request(
                         updated_at_unix: summary.updated_at_unix,
                         folder_id: summary.folder_id,
                         attachment_count: summary.attachment_count,
+                        trashed_at_unix: summary.trashed_at_unix,
+                        linked_item_ids: summary.linked_item_ids.clone(),
                     })
                     .collect())
             })?;
@@ -1246,6 +1288,7 @@ fn process_request(
                     favorite: record.favorite,
                     personal_folder_id: record.personal_folder_id,
                     tags: record.tags.clone(),
+                    trashed_at_unix: record.trashed_at_unix,
                 })
             })?;
             Ok(DaemonResponse::Item {
@@ -1697,7 +1740,7 @@ fn process_request(
             lock_session(inner)?.with_vault(now, |_| Ok(()))?;
             let sync_dir = validate_sync_directory(inner, sync_dir, now)?;
             let transport = DirectorySyncTransport::new(sync_dir, &inner.state_dir)?;
-            let report = sync_with_transport(inner, &transport, folder_id, now)?;
+            let report = sync_with_transport(inner, &transport, folder_id, now, false, None)?;
             Ok(DaemonResponse::SyncReport { report })
         }
         DaemonRequest::RelaySync { folder_id } => {
@@ -1710,7 +1753,7 @@ fn process_request(
             let token = crate::sync_transport::load_relay_token(inner.keychain.as_ref())?;
             let transport = RelayHelperTransport::new(helper, token)?;
             transport.capabilities()?;
-            let report = sync_with_transport(inner, &transport, folder_id, now)?;
+            let report = sync_with_transport(inner, &transport, folder_id, now, false, None)?;
             Ok(DaemonResponse::SyncReport { report })
         }
         DaemonRequest::SetRelayToken { ref token } => {
@@ -1837,12 +1880,81 @@ fn process_request(
                 value: SensitiveString::new(value),
             })
         }
+        DaemonRequest::TrashItem { id } => {
+            let revision =
+                lock_session(inner)?.with_vault_mut(now, |vault| vault.trash_item(&id))?;
+            Ok(DaemonResponse::ItemUpdated { revision })
+        }
+        DaemonRequest::RestoreItem { id } => {
+            let revision =
+                lock_session(inner)?.with_vault_mut(now, |vault| vault.restore_item(&id))?;
+            Ok(DaemonResponse::ItemUpdated { revision })
+        }
+        DaemonRequest::TrashFile { file_id } => {
+            let revision =
+                lock_session(inner)?.with_vault_mut(now, |vault| vault.trash_file(&file_id))?;
+            Ok(DaemonResponse::FileUpdated { revision })
+        }
+        DaemonRequest::RestoreFile { file_id } => {
+            let revision =
+                lock_session(inner)?.with_vault_mut(now, |vault| vault.restore_file(&file_id))?;
+            Ok(DaemonResponse::FileUpdated { revision })
+        }
+        DaemonRequest::EmptyTrash => {
+            let purged = lock_session(inner)?.with_vault_mut(now, Vault::empty_trash)?;
+            Ok(DaemonResponse::TrashEmptied { purged })
+        }
+        DaemonRequest::SetItemFavorite { id, favorite } => {
+            let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
+                let mut record = vault.get_item(&id)?;
+                record.favorite = favorite;
+                vault.update_item(&id, &record)
+            })?;
+            Ok(DaemonResponse::ItemUpdated { revision })
+        }
+        DaemonRequest::Import1PuxFromPath {
+            ref input_path,
+            include_archived,
+            include_trashed,
+            create_vault_folders,
+            dry_run,
+        } => {
+            lock_session(inner)?.with_vault(now, |_| Ok(()))?;
+            let input_path = validate_1pux_input(inner, input_path, now)?;
+            let report = lock_session(inner)?.with_vault_mut(now, |vault| {
+                crate::import_1pux::import_1pux_from_path(
+                    vault,
+                    &input_path,
+                    crate::import_1pux::OnePuxImportOptions {
+                        include_archived,
+                        include_trashed,
+                        create_vault_folders,
+                        dry_run,
+                    },
+                )
+            })?;
+            Ok(DaemonResponse::OnePuxImported { report })
+        }
+        DaemonRequest::ConfigureAutoSync {
+            ref sync_dir,
+            enabled,
+        } => configure_auto_sync(inner, sync_dir.as_ref(), enabled, now),
+        DaemonRequest::GetAutoSyncStatus => Ok(auto_sync_response(inner)),
         DaemonRequest::CompactTombstones { max_age_ms } => {
             let count = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.compact_tombstones(max_age_ms))?;
             Ok(DaemonResponse::Compacted { count })
         }
+    };
+    if response.is_ok() {
+        if local_mutation || unlocks {
+            note_local_mutation(inner);
+        }
+        if let Ok(DaemonResponse::SyncReport { report }) = &response {
+            note_sync_report(inner, report);
+        }
     }
+    response
 }
 
 fn inspect_vault(
@@ -3026,6 +3138,7 @@ fn new_record(
         favorite: false,
         personal_folder_id: None,
         tags: Vec::new(),
+        trashed_at_unix: None,
         hlc: HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
@@ -3044,6 +3157,7 @@ fn file_view(file: coyote_vault_core::files::FileSummary) -> FileSummaryView {
         updated_at_unix: file.updated_at_unix,
         folder_id: file.folder_id,
         parent_id: file.parent_id,
+        trashed_at_unix: file.trashed_at_unix,
     }
 }
 
@@ -3077,13 +3191,226 @@ fn validate_sync_directory(
     Ok(sync_root)
 }
 
+fn current_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn auto_sync_response(inner: &ServerInner) -> DaemonResponse {
+    let settings = inner
+        .auto_sync
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_default();
+    let last_synced = inner.last_synced_unix.load(Ordering::SeqCst);
+    let last_error = inner
+        .last_sync_error
+        .lock()
+        .ok()
+        .and_then(|value| value.clone());
+    DaemonResponse::AutoSyncConfigured {
+        enabled: settings.enabled,
+        sync_dir: settings.sync_dir,
+        last_synced_unix: (last_synced != 0).then_some(last_synced),
+        last_error,
+    }
+}
+
+fn configure_auto_sync(
+    inner: &Arc<ServerInner>,
+    sync_dir: Option<&PathBuf>,
+    enabled: bool,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    lock_session(inner)?.with_vault(now, |_| Ok(()))?;
+    let sync_dir = match (sync_dir, enabled) {
+        (Some(path), true) => Some(validate_sync_directory(inner, path, now)?),
+        (None, true) => return Err(VaultError::Crypto("automatic sync requires a directory")),
+        (_, false) => None,
+    };
+    let settings = AutoSyncSettings { enabled, sync_dir };
+    store_auto_sync_settings(&inner.state_dir, &settings)?;
+    let mut current = inner
+        .auto_sync
+        .lock()
+        .map_err(|_| VaultError::Crypto("auto-sync settings are unavailable"))?;
+    *current = settings.clone();
+    drop(current);
+    if let Ok(mut error) = inner.last_sync_error.lock() {
+        *error = None;
+    }
+    if enabled {
+        inner.outbound_dirty.store(true, Ordering::SeqCst);
+        inner
+            .last_local_mutation_ms
+            .store(current_millis(), Ordering::SeqCst);
+    } else {
+        inner.outbound_dirty.store(false, Ordering::SeqCst);
+    }
+    Ok(auto_sync_response(inner))
+}
+
+fn request_mutates_vault(request: &DaemonRequest) -> bool {
+    if let DaemonRequest::Import1PuxFromPath { dry_run, .. } = request {
+        return !*dry_run;
+    }
+    matches!(
+        request,
+        DaemonRequest::InitVault { .. }
+            | DaemonRequest::AddItem { .. }
+            | DaemonRequest::UpdateItem { .. }
+            | DaemonRequest::DeleteItem { .. }
+            | DaemonRequest::ClearPasswordHistory { .. }
+            | DaemonRequest::TrashItem { .. }
+            | DaemonRequest::RestoreItem { .. }
+            | DaemonRequest::TrashFile { .. }
+            | DaemonRequest::RestoreFile { .. }
+            | DaemonRequest::EmptyTrash
+            | DaemonRequest::SetItemFavorite { .. }
+            | DaemonRequest::AddFileFromPath { .. }
+            | DaemonRequest::DeleteFile { .. }
+            | DaemonRequest::UpdateFileMetadata { .. }
+            | DaemonRequest::ReplaceFileFromPath { .. }
+            | DaemonRequest::CreatePersonalFolder { .. }
+            | DaemonRequest::RenamePersonalFolder { .. }
+            | DaemonRequest::DeletePersonalFolder { .. }
+            | DaemonRequest::CreateSharedFolder { .. }
+            | DaemonRequest::InviteFolderMemberToPath { .. }
+            | DaemonRequest::RevokeFolderMemberToPath { .. }
+            | DaemonRequest::AcceptFolderInviteFromPath { .. }
+            | DaemonRequest::AddUnlockSlot { .. }
+            | DaemonRequest::RotateMasterPassword { .. }
+            | DaemonRequest::RevokeSlot { .. }
+            | DaemonRequest::EnrollBiometricSlot { .. }
+            | DaemonRequest::RevokeBiometricSlot { .. }
+            | DaemonRequest::CompactTombstones { .. }
+    )
+}
+
+fn note_local_mutation(inner: &ServerInner) {
+    inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+    if inner
+        .auto_sync
+        .lock()
+        .is_ok_and(|settings| settings.enabled)
+    {
+        inner.outbound_dirty.store(true, Ordering::SeqCst);
+        inner
+            .last_local_mutation_ms
+            .store(current_millis(), Ordering::SeqCst);
+    }
+}
+
+fn note_sync_report(inner: &ServerInner, report: &SyncReportView) {
+    if report.inserted > 0 || report.merged > 0 {
+        inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+        if inner
+            .auto_sync
+            .lock()
+            .is_ok_and(|settings| settings.enabled)
+        {
+            inner.outbound_dirty.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Result<(), VaultError> {
+    let settings = inner
+        .auto_sync
+        .lock()
+        .map_err(|_| VaultError::Crypto("auto-sync settings are unavailable"))?
+        .clone();
+    if !settings.enabled {
+        return Ok(());
+    }
+    let sync_dir = settings
+        .sync_dir
+        .ok_or(VaultError::Crypto("automatic sync requires a directory"))?;
+    let transport = DirectorySyncTransport::new(sync_dir, &inner.state_dir)?;
+    let now = Instant::now();
+    let folders = lock_session(inner)?.with_vault_background(now, Vault::list_shared_folders)?;
+    for folder_id in
+        std::iter::once(None).chain(folders.into_iter().map(|folder| Some(folder.folder_id)))
+    {
+        let report = sync_with_transport(inner, &transport, folder_id, now, true, Some(observed))?;
+        note_sync_report(inner, &report);
+    }
+    Ok(())
+}
+
+fn auto_sync_loop(inner: Arc<ServerInner>) {
+    let mut observed = ObservedPeers::new();
+    let mut last_run = Instant::now();
+    while !inner.shutdown.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(50));
+        if inner.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        if last_run.elapsed() < Duration::from_secs(3) {
+            continue;
+        }
+        if inner.outbound_dirty.load(Ordering::SeqCst)
+            && current_millis().saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst))
+                < 1_500
+        {
+            continue;
+        }
+        last_run = Instant::now();
+        match run_auto_sync(&inner, &mut observed) {
+            Ok(()) => {
+                if let Ok(mut error) = inner.last_sync_error.lock() {
+                    *error = None;
+                }
+            }
+            Err(VaultError::AuthenticationFailed) => {}
+            Err(error) => {
+                if let Ok(mut slot) = inner.last_sync_error.lock() {
+                    *slot = Some(error.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn sync_read<T>(
+    inner: &Arc<ServerInner>,
+    now: Instant,
+    background: bool,
+    operation: impl FnOnce(&Vault) -> Result<T, VaultError>,
+) -> Result<T, VaultError> {
+    if background {
+        lock_session(inner)?.with_vault_background(now, operation)
+    } else {
+        lock_session(inner)?.with_vault(now, operation)
+    }
+}
+
+fn sync_write<T>(
+    inner: &Arc<ServerInner>,
+    now: Instant,
+    background: bool,
+    operation: impl FnOnce(&mut Vault) -> Result<T, VaultError>,
+) -> Result<T, VaultError> {
+    if background {
+        lock_session(inner)?.with_vault_mut_background(now, operation)
+    } else {
+        lock_session(inner)?.with_vault_mut(now, operation)
+    }
+}
+
 fn sync_with_transport(
     inner: &Arc<ServerInner>,
     transport: &dyn SyncTransport,
     folder_id: Option<Uuid>,
     now: Instant,
+    background: bool,
+    mut observed: Option<&mut ObservedPeers>,
 ) -> Result<SyncReportView, VaultError> {
-    let (channel_id_hex, kind) = lock_session(inner)?.with_vault(now, |vault| {
+    let generation_at_start = inner.vault_generation.load(Ordering::SeqCst);
+    let (channel_id_hex, kind) = sync_read(inner, now, background, |vault| {
         Ok(match folder_id {
             Some(folder_id) => (
                 vault.shared_folder_sync_channel_id(&folder_id)?.to_hex(),
@@ -3096,11 +3423,25 @@ fn sync_with_transport(
         })
     })?;
     let local_outbox_id = sender_outbox_id(&inner.state_dir)?;
-    let envelopes = transport.pull_bundles(&channel_id_hex)?;
+    let envelopes = if background {
+        transport.pull_stable_bundles(
+            folder_id,
+            &channel_id_hex,
+            observed.as_deref_mut().ok_or(VaultError::Crypto(
+                "background sync requires peer observations",
+            ))?,
+        )?
+    } else {
+        transport
+            .pull_bundles(&channel_id_hex)?
+            .into_iter()
+            .map(|envelope| (envelope, None))
+            .collect()
+    };
     let mut total = SyncReportView::default();
     if folder_id.is_some() {
         let mut bundles = Vec::new();
-        for envelope in envelopes {
+        for (envelope, path) in envelopes {
             if envelope.sender_outbox_id == local_outbox_id {
                 continue;
             }
@@ -3109,14 +3450,16 @@ fn sync_with_transport(
                 continue;
             }
             match serde_json::from_str::<SharedFolderSyncBundle>(&envelope.payload_json) {
-                Ok(bundle) => bundles.push(bundle),
+                Ok(bundle) => bundles.push((bundle, path)),
                 Err(_) => total.skipped_invalid = total.skipped_invalid.saturating_add(1),
             }
         }
-        bundles.sort_by_key(|bundle| (bundle.recipient_grants.is_empty(), bundle.key_epoch));
-        for bundle in bundles {
-            let result = lock_session(inner)?
-                .with_vault_mut(now, |vault| Ok(vault.merge_shared_folder_bundle(&bundle)))?;
+        bundles.sort_by_key(|(bundle, _)| (bundle.recipient_grants.is_empty(), bundle.key_epoch));
+        for (bundle, path) in bundles {
+            let result = sync_write(inner, now, background, |vault| {
+                Ok(vault.merge_shared_folder_bundle(&bundle))
+            })?;
+            record_peer_observation(observed.as_deref_mut(), folder_id, path.as_deref(), &result);
             match result {
                 Ok(report) => accumulate_sync_report(&mut total, report),
                 Err(error) if is_invalid_peer_bundle_error(&error) => {
@@ -3126,7 +3469,7 @@ fn sync_with_transport(
             }
         }
     } else {
-        for envelope in envelopes {
+        for (envelope, path) in envelopes {
             if envelope.sender_outbox_id == local_outbox_id {
                 continue;
             }
@@ -3141,8 +3484,10 @@ fn sync_with_transport(
                     continue;
                 }
             };
-            let result = lock_session(inner)?
-                .with_vault_mut(now, |vault| Ok(vault.merge_sync_bundle(&bundle)))?;
+            let result = sync_write(inner, now, background, |vault| {
+                Ok(vault.merge_sync_bundle(&bundle))
+            })?;
+            record_peer_observation(observed.as_deref_mut(), folder_id, path.as_deref(), &result);
             match result {
                 Ok(report) => accumulate_sync_report(&mut total, report),
                 Err(error) if is_invalid_peer_bundle_error(&error) => {
@@ -3152,7 +3497,7 @@ fn sync_with_transport(
             }
         }
     }
-    let payload_json = lock_session(inner)?.with_vault(now, |vault| {
+    let payload_json = sync_read(inner, now, background, |vault| {
         match folder_id {
             Some(folder_id) => {
                 serde_json::to_string(&vault.export_shared_folder_bundle(&folder_id)?)
@@ -3169,8 +3514,30 @@ fn sync_with_transport(
         bundle_id: Uuid::new_v4(),
         payload_json,
     };
-    transport.push_bundle(&envelope)?;
+    if !background || inner.outbound_dirty.load(Ordering::SeqCst) {
+        transport.push_bundle(&envelope)?;
+    }
+    if background && inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+        inner.outbound_dirty.store(false, Ordering::SeqCst);
+    }
+    inner
+        .last_synced_unix
+        .store(current_unix_seconds()?, Ordering::SeqCst);
     Ok(total)
+}
+
+fn record_peer_observation(
+    observed: Option<&mut ObservedPeers>,
+    folder_id: Option<Uuid>,
+    path: Option<&Path>,
+    result: &Result<SyncMergeReport, VaultError>,
+) {
+    if let (Some(observed), Some(path)) = (observed, path)
+        && (result.is_ok() || result.as_ref().is_err_and(is_invalid_peer_bundle_error))
+        && let Some(state) = observed.get_mut(&(folder_id, path.to_path_buf()))
+    {
+        state.2 = true;
+    }
 }
 
 fn accumulate_sync_report(total: &mut SyncReportView, report: SyncMergeReport) {
@@ -3290,6 +3657,37 @@ fn validate_input(
     Ok(candidate)
 }
 
+fn validate_1pux_input(
+    inner: &Arc<ServerInner>,
+    path: &Path,
+    now: Instant,
+) -> Result<PathBuf, VaultError> {
+    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+    if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
+        return Err(VaultError::Crypto(
+            "input overlaps protected vault material",
+        ));
+    }
+    let candidate = resolve_path_preserving_leaf(path)?;
+    for input in [path, candidate.as_path()] {
+        let metadata = fs::symlink_metadata(input)?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() > crate::import_1pux::MAX_1PUX_ARCHIVE_BYTES as u64
+        {
+            return Err(VaultError::Crypto("invalid 1PUX input file"));
+        }
+    }
+    if candidate
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("1pux"))
+    {
+        return Err(VaultError::Crypto("input must be a .1pux file"));
+    }
+    Ok(candidate)
+}
+
 fn validate_new_output(
     inner: &Arc<ServerInner>,
     path: &Path,
@@ -3341,6 +3739,7 @@ fn is_protected_path(
         resolve_path_preserving_leaf(&inner.state_dir.join("sync-outbox-id"))?;
     let resolved_desktop_prefs =
         resolve_path_preserving_leaf(&inner.state_dir.join("desktop-prefs.json"))?;
+    let resolved_auto_sync = resolve_path_preserving_leaf(&inner.state_dir.join("auto-sync.json"))?;
     let resolved_vault_sibling_key = resolved_vault.parent().map(|dir| dir.join("coyote.key"));
     let vault_sidecars = ["-wal", "-shm", "-journal"]
         .iter()
@@ -3355,6 +3754,7 @@ fn is_protected_path(
         || candidate == resolved_default_key
         || candidate == resolved_sync_outbox
         || candidate == resolved_desktop_prefs
+        || candidate == resolved_auto_sync
         || resolved_vault_sibling_key
             .as_ref()
             .is_some_and(|path| candidate == *path)

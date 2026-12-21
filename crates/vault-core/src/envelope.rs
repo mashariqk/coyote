@@ -187,6 +187,7 @@ pub enum CustomFieldKind {
     Text,
     Hidden,
     Url,
+    ItemLink,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -265,6 +266,8 @@ pub struct VaultRecord {
     pub personal_folder_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_at_unix: Option<i64>,
     #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
     pub hlc: HlcTimestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -403,6 +406,7 @@ impl VaultRecord {
                 .max(clocks.totp)
                 .max(clocks.details)
                 .max(clocks.custom_fields)
+                .max(clocks.trash)
         });
         latest = latest.max(self.history_cleared_hlc);
         for entry in &self.password_history {
@@ -456,6 +460,11 @@ impl VaultRecord {
     }
 
     pub fn validate_real_payload(&self) -> Result<(), VaultError> {
+        if !matches!(self.kind, RecordKind::Real | RecordKind::File)
+            && self.trashed_at_unix.is_some()
+        {
+            return Err(invalid_real_payload());
+        }
         let details_match = match self.item_type {
             ItemType::Login | ItemType::SecureNote => self.details.is_none(),
             ItemType::PaymentCard => {
@@ -511,6 +520,9 @@ impl VaultRecord {
         for field in &self.custom_fields {
             if !valid_text(&field.label, 128, false, false)
                 || !valid_text(&field.value, 16_384, true, false)
+                || (field.kind == CustomFieldKind::ItemLink
+                    && !Uuid::parse_str(&field.value)
+                        .is_ok_and(|target| target.to_string() == field.value))
             {
                 return Err(invalid_real_payload());
             }
@@ -589,6 +601,7 @@ impl VaultRecord {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            trashed_at_unix: None,
             hlc,
             clocks: None,
             shared_folder: None,
@@ -634,6 +647,7 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
         favorite: false,
         personal_folder_id: None,
         tags: Vec::new(),
+        trashed_at_unix: None,
         hlc: HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
