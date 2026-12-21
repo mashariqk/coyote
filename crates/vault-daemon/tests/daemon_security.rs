@@ -4103,10 +4103,16 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
             },
         )
         .unwrap();
-        let pending = direct.sync_state().unwrap().pending_file_manifests.len();
+        let state = direct.sync_state().unwrap();
+        let pending_first = state.pending_file_manifests.contains_key(&file_id);
+        let pending_other = state.pending_file_manifests.contains_key(&other_file_id);
         let files = direct.list_files().unwrap().len();
+        let file_error = direct
+            .get_file(&file_id)
+            .err()
+            .map(|error| error.to_string());
         panic!(
-            "pending file did not complete; sync error: {sync_error:?}; pending manifests: {pending}; file records: {files}"
+            "pending file did not complete; sync error: {sync_error:?}; first pending: {pending_first}; other pending: {pending_other}; file records: {files}; ready-file error: {file_error:?}"
         );
     }
     assert!(
