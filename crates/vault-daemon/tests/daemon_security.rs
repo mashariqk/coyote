@@ -4088,10 +4088,27 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
         DaemonResponse::AutoSyncConfigured { last_error, .. } => last_error,
         _ => unreachable!(),
     };
-    assert!(
-        completed,
-        "pending file did not complete after its CAS blob arrived; sync error: {sync_error:?}"
-    );
+    if !completed {
+        let keyfile_path = bob.join("test.key");
+        let keyfile =
+            coyote_vault_core::keyfile::derive_keyfiles_factor(&[keyfile_path.as_path()]).unwrap();
+        let password = secrecy::SecretString::from(HUMAN_PASSWORD);
+        let direct = coyote_vault_core::storage::Vault::open_with_factors(
+            &bob.join("test.vault"),
+            coyote_vault_core::storage::UnlockFactors {
+                master_password: &password,
+                keyfile_factor: Some(&keyfile),
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let pending = direct.sync_state().unwrap().pending_file_manifests.len();
+        let files = direct.list_files().unwrap().len();
+        panic!(
+            "pending file did not complete; sync error: {sync_error:?}; pending manifests: {pending}; file records: {files}"
+        );
+    }
     assert!(
         client_b
             .request(&DaemonRequest::GetFileBytes {
