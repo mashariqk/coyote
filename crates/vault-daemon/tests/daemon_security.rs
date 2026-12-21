@@ -4462,7 +4462,7 @@ fn test_concurrent_compaction_and_readers_converge_without_rewriting_blobs() {
             workers.push(scope.spawn(move || {
                 let client = client(&root);
                 barrier.wait();
-                client.request(&DaemonRequest::CompactSyncDirectory {
+                client.request_detailed(&DaemonRequest::CompactSyncDirectory {
                     sync_dir: Some(shared),
                 })
             }));
@@ -4474,7 +4474,7 @@ fn test_concurrent_compaction_and_readers_converge_without_rewriting_blobs() {
             scope.spawn(move || {
                 let client = client(&reader_bob);
                 barrier.wait();
-                client.request(&DaemonRequest::SyncDirectory {
+                client.request_detailed(&DaemonRequest::SyncDirectory {
                     sync_dir: shared,
                     folder_id: None,
                 })
