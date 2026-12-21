@@ -1232,10 +1232,9 @@ mod platform {
 mod tests {
     use coyote_vault_core::VaultError;
 
-    use super::{
-        BiometricProvider, classify_fprintd_result, classify_pkcheck_status,
-        verify_stored_biometric_secret,
-    };
+    #[cfg(target_os = "macos")]
+    use super::BiometricProvider;
+    use super::{classify_fprintd_result, classify_pkcheck_status, verify_stored_biometric_secret};
 
     #[test]
     fn biometric_secret_readback_requires_constant_time_exact_match() {
