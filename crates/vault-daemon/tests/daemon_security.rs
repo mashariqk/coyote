@@ -78,6 +78,12 @@ fn config(root: &Path) -> ServerConfig {
     config
 }
 
+fn sync_config(root: &Path) -> ServerConfig {
+    let mut config = config(root);
+    config.allow_soft_biometric = false;
+    config
+}
+
 fn client(root: &Path) -> DaemonClient {
     DaemonClient::connect(&root.join("runtime")).unwrap()
 }
@@ -1980,10 +1986,16 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
     let clone = directory.path().join("clone");
     let sync = directory.path().join("sync");
     fs::create_dir_all(&sync).unwrap();
-    let _alice_server =
-        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
-    let _bob_server =
-        DaemonServer::start(config(&bob), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _alice_server = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let _bob_server = DaemonServer::start(
+        sync_config(&bob),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let alice_client = client(&alice);
     let bob_client = client(&bob);
     initialize(&alice_client, &alice);
@@ -2025,8 +2037,11 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
         _ => unreachable!(),
     };
     fs::create_dir_all(&clone).unwrap();
-    let _clone_server =
-        DaemonServer::start(config(&clone), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _clone_server = DaemonServer::start(
+        sync_config(&clone),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let clone_client = client(&clone);
     assert!(matches!(
         clone_client
@@ -2173,12 +2188,21 @@ fn test_shared_folder_directory_sync_survives_member_revocation_epoch_rotation_a
     let carol = directory.path().join("carol");
     let sync = directory.path().join("sync");
     fs::create_dir_all(&sync).unwrap();
-    let _alice_server =
-        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
-    let _bob_server =
-        DaemonServer::start(config(&bob), Arc::new(SimulatedBiometricProvider::new())).unwrap();
-    let _carol_server =
-        DaemonServer::start(config(&carol), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _alice_server = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let _bob_server = DaemonServer::start(
+        sync_config(&bob),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let _carol_server = DaemonServer::start(
+        sync_config(&carol),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let alice_client = client(&alice);
     let bob_client = client(&bob);
     let carol_client = client(&carol);
@@ -4108,8 +4132,11 @@ fn test_coy2_single_password_edit_does_not_rewrite_cas_blobs() {
     let bob = directory.path().join("bob");
     let shared = directory.path().join("cloud");
     fs::create_dir_all(&shared).unwrap();
-    let _server_a =
-        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _server_a = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let client_a = client(&alice);
     initialize(&client_a, &alice);
     let id = add_coy2_item(&client_a, "Binary Delta");
@@ -4146,8 +4173,11 @@ fn test_coy2_single_password_edit_does_not_rewrite_cas_blobs() {
     let ops_before = coy2_operation_paths(&shared, &channel);
     assert_eq!(ops_before.len(), 2);
 
-    let _server_b =
-        DaemonServer::start(config(&bob), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _server_b = DaemonServer::start(
+        sync_config(&bob),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let client_b = client(&bob);
     assert_eq!(
         bootstrap_coy2(&client_b, &bob, &shared, &recovery, HUMAN_PASSWORD, true),
@@ -4216,8 +4246,11 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
     let holding = directory.path().join("holding");
     fs::create_dir_all(&shared).unwrap();
     fs::create_dir(&holding).unwrap();
-    let _server_a =
-        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _server_a = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let client_a = client(&alice);
     initialize(&client_a, &alice);
     let text_id = add_coy2_item(&client_a, "Text arrives first");
@@ -4249,8 +4282,11 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
     }
     assert_eq!(held.len(), 1);
 
-    let _server_b =
-        DaemonServer::start(config(&bob), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _server_b = DaemonServer::start(
+        sync_config(&bob),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let client_b = client(&bob);
     bootstrap_coy2(&client_b, &bob, &shared, &recovery, HUMAN_PASSWORD, true);
     assert!(matches!(
@@ -4299,8 +4335,11 @@ fn test_coy2_password_rotation_rekeys_capsule_and_bad_bootstrap_writes_nothing()
     let carol = directory.path().join("carol");
     let shared = directory.path().join("cloud");
     fs::create_dir_all(&shared).unwrap();
-    let _server_a =
-        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _server_a = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let client_a = client(&alice);
     initialize(&client_a, &alice);
     let id = add_coy2_item(&client_a, "Capsule rotation");
@@ -4333,8 +4372,11 @@ fn test_coy2_password_rotation_rekeys_capsule_and_bad_bootstrap_writes_nothing()
         .is_ok()
     );
 
-    let _server_c =
-        DaemonServer::start(config(&carol), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _server_c = DaemonServer::start(
+        sync_config(&carol),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let client_c = client(&carol);
     let bad_target = carol.join("bad.vault");
     assert_authentication_failed(client_c.request(&DaemonRequest::BootstrapVaultFromSyncDir {
@@ -4369,8 +4411,11 @@ fn test_coy2_compaction_preserves_unmerged_ops_and_rotation_separates_channels()
     let alice = directory.path().join("alice");
     let shared = directory.path().join("cloud");
     fs::create_dir_all(&shared).unwrap();
-    let _server =
-        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _server = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
     let client = client(&alice);
     initialize(&client, &alice);
     let first = add_coy2_item(&client, "compact-00");
