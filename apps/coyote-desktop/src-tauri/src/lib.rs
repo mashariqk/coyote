@@ -1709,10 +1709,7 @@ fn validate_external_write_path(
         }
     }
     let active_vault = state.active_vault_path()?;
-    let mut protected_files = vec![
-        state.state_dir.join("desktop-prefs.json"),
-        state.state_dir.join("sync-outbox-id"),
-    ];
+    let mut protected_files = vec![state.state_dir.join("desktop-prefs.json")];
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = active_vault.as_os_str().to_os_string();
         name.push(suffix);
@@ -2302,7 +2299,7 @@ async fn configure_auto_sync(
 }
 
 #[tauri::command]
-async fn init_sync_v2(
+async fn init_cloud_sync(
     state: State<'_, DesktopState>,
     sync_dir: PathBuf,
     master_password: SensitiveString,
@@ -2311,7 +2308,7 @@ async fn init_sync_v2(
     desktop_command!(state, {
         send(
             &state,
-            DaemonRequest::InitSyncV2 {
+            DaemonRequest::InitCloudSync {
                 sync_dir: path(sync_dir)?,
                 master_password: secret(master_password, false)?,
                 enable_auto_sync,
@@ -2668,68 +2665,6 @@ async fn accept_folder_invite(
 }
 
 #[tauri::command]
-async fn sync_out_folder(
-    state: State<'_, DesktopState>,
-    folder_id: Uuid,
-    out_path: PathBuf,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        send(
-            &state,
-            DaemonRequest::SyncOutFolderToPath {
-                folder_id,
-                out_path: path(out_path)?,
-            },
-        )
-    })
-}
-
-#[tauri::command]
-async fn sync_in_folder(
-    state: State<'_, DesktopState>,
-    input_path: PathBuf,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        send(
-            &state,
-            DaemonRequest::SyncInFolderFromPath {
-                input_path: path(input_path)?,
-            },
-        )
-    })
-}
-
-#[tauri::command]
-async fn sync_export(
-    state: State<'_, DesktopState>,
-    out_path: PathBuf,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        send(
-            &state,
-            DaemonRequest::SyncExportToPath {
-                out_path: path(out_path)?,
-            },
-        )
-    })
-}
-
-#[tauri::command]
-async fn sync_merge(
-    state: State<'_, DesktopState>,
-    input_path: PathBuf,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        send(
-            &state,
-            DaemonRequest::SyncMergeFromPath {
-                input_path: path(input_path)?,
-            },
-        )
-    })
-}
-
-#[tauri::command]
 async fn list_slots(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
     desktop_command!(state, { send(&state, DaemonRequest::ListSlots) })
 }
@@ -2942,41 +2877,6 @@ async fn generate_recovery_qr(
     })
 }
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn migrate_keyfile_to_keychain(
-    state: State<'_, DesktopState>,
-    current_password: SensitiveString,
-    keyfile_paths: Vec<PathBuf>,
-    use_yubikey: bool,
-    yubikey_serial: Option<u32>,
-    fido2_pin: Option<SensitiveString>,
-    shred_source_files: bool,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        let vault_path = state.active_vault_path()?;
-        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
-        let response = send(
-            &state,
-            DaemonRequest::MigrateKeyfileToKeychain {
-                current: credentials(
-                    current_password,
-                    keyfile_paths,
-                    default_keyfile_path,
-                    use_yubikey,
-                    yubikey_serial,
-                    fido2_pin,
-                )?,
-                shred_source_files,
-            },
-        )?;
-        if matches!(response, DaemonResponse::KeyfileMigrated { .. }) && shred_source_files {
-            set_active_keyfile(&state, None);
-        }
-        Ok(response)
-    })
-}
-
 fn save_recovery_png_impl(
     state: &DesktopState,
     out_path: PathBuf,
@@ -3014,7 +2914,10 @@ fn save_recovery_png_impl(
         _ => false,
     };
     if same_directory {
-        return Err("Choose a folder separate from your .vault file (such as a USB drive) for your Recovery QR image.".into());
+        return Err(
+            "Store the Recovery QR image separately from this device and your shared sync folder."
+                .into(),
+        );
     }
     let bytes = Zeroizing::new(
         STANDARD
@@ -3366,8 +3269,8 @@ async fn inspect_ssh_key(
 }
 
 #[tauri::command]
-async fn audit_watchtower(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
-    desktop_command!(state, { send(&state, DaemonRequest::AuditWatchtower) })
+async fn audit_lookout(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::AuditLookout) })
 }
 
 #[tauri::command]
@@ -3561,7 +3464,7 @@ pub fn run() -> Result<(), tauri::Error> {
             set_item_favorite,
             import_1pux,
             configure_auto_sync,
-            init_sync_v2,
+            init_cloud_sync,
             bootstrap_vault_from_sync_dir,
             export_sync_recovery_kit,
             rotate_sync_channel,
@@ -3584,17 +3487,12 @@ pub fn run() -> Result<(), tauri::Error> {
             create_folder,
             invite_folder_member,
             accept_folder_invite,
-            sync_out_folder,
-            sync_in_folder,
-            sync_export,
-            sync_merge,
             list_slots,
             enroll_biometric,
             add_unlock_slot,
             rotate_master_password,
             inspect_recovery_qr,
             generate_recovery_qr,
-            migrate_keyfile_to_keychain,
             check_risky_keyfile_path,
             unlock_with_recovery_qr,
             decode_qr_image_file,
@@ -3604,7 +3502,7 @@ pub fn run() -> Result<(), tauri::Error> {
             decode_qr_png_base64,
             generate_ssh_key,
             inspect_ssh_key,
-            audit_watchtower,
+            audit_lookout,
             revoke_slot
         ])
         .build(tauri::generate_context!())?;

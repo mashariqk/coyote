@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -20,9 +20,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::sync_transport::{
-    AutoSyncSettings, Coy2Directory, ObservedPeers, RelayHelperTransport, SyncChannelKind,
-    SyncTransport, TransportBundleEnvelope, is_invalid_peer_bundle_error, load_auto_sync_settings,
-    locate_verified_relay_helper, sender_outbox_id, store_auto_sync_settings,
+    AutoSyncSettings, Coy2Directory, ObservedPeers, is_invalid_peer_bundle_error,
+    load_auto_sync_settings, store_auto_sync_settings,
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
@@ -43,13 +42,13 @@ use coyote_vault_core::{
         RecoveryPassphraseMode, inspect_recovery_qr, seal_keyfile_bytes_to_recovery_qr,
         seal_keyfiles_to_recovery_qr,
     },
-    sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
+    sharing::FolderInviteEnvelope,
     storage::{
         FORMAT_VERSION, KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors,
         Vault, validate_folder_name, validate_slot_label,
     },
     sync::{
-        BootstrapKdfProfile, EncryptedSyncBundle, HlcTimestamp, SyncMergeReport, SyncV2MergeReport,
+        BootstrapKdfProfile, CloudSyncMergeReport, HlcTimestamp, SyncMergeReport,
         decode_sync_recovery_key,
     },
 };
@@ -66,8 +65,8 @@ use crate::{
     },
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
     keychain::{
-        KeychainProvider, SimulatedKeychainProvider, SystemKeychainProvider,
-        canonicalize_slot_key_material, keychain_directory, load_slot_locked_key,
+        KeychainProvider, SimulatedKeychainProvider, SystemKeychainProvider, keychain_directory,
+        load_slot_locked_key,
     },
     protocol::{
         ApiCredentialDetailsView, AuthBootstrapFile, CardDetailsView, CustomFieldView,
@@ -142,6 +141,8 @@ struct ServerInner {
     sync_blob_gc_grace: Duration,
     auto_sync: Mutex<AutoSyncSettings>,
     outbound_dirty: AtomicBool,
+    dirty_shared_folders: Mutex<BTreeSet<Uuid>>,
+    auto_compact_threshold: usize,
     last_local_mutation_ms: AtomicU64,
     vault_generation: AtomicU64,
     last_synced_unix: AtomicI64,
@@ -231,6 +232,8 @@ impl DaemonServer {
             sync_blob_gc_grace: config.sync_blob_gc_grace,
             auto_sync: Mutex::new(auto_sync),
             outbound_dirty: AtomicBool::new(false),
+            dirty_shared_folders: Mutex::new(BTreeSet::new()),
+            auto_compact_threshold: 32 + (Uuid::new_v4().as_u128() as usize % 16),
             last_local_mutation_ms: AtomicU64::new(0),
             vault_generation: AtomicU64::new(0),
             last_synced_unix: AtomicI64::new(0),
@@ -1034,6 +1037,11 @@ fn process_request(
 ) -> Result<DaemonResponse, VaultError> {
     let now = Instant::now();
     let local_mutation = request_mutates_vault(&request);
+    let shared_mutation = if local_mutation {
+        shared_folder_mutation(inner, &request, now)?
+    } else {
+        SharedFolderMutation::None
+    };
     let unlocks = matches!(
         &request,
         DaemonRequest::UnlockWithFactors { .. }
@@ -1229,10 +1237,6 @@ fn process_request(
             store_in_keychain,
             now,
         ),
-        DaemonRequest::MigrateKeyfileToKeychain {
-            ref current,
-            shred_source_files,
-        } => migrate_keyfile_to_keychain(inner, current, shred_source_files, now),
         DaemonRequest::ListItems { folder_id } => {
             let items = lock_session(inner)?.with_vault(now, |vault| {
                 Ok(vault
@@ -1713,41 +1717,6 @@ fn process_request(
             write_json_new(&out_path, &bundle)?;
             Ok(DaemonResponse::PathWritten { path: out_path })
         }
-        DaemonRequest::SyncOutFolderToPath {
-            folder_id,
-            ref out_path,
-        } => {
-            let out_path = validate_new_output(inner, out_path, now)?;
-            let bundle = lock_session(inner)?
-                .with_vault(now, |vault| vault.export_shared_folder_bundle(&folder_id))?;
-            write_json_new(&out_path, &bundle)?;
-            Ok(DaemonResponse::PathWritten { path: out_path })
-        }
-        DaemonRequest::SyncInFolderFromPath { ref input_path } => {
-            let input_path = validate_input(inner, input_path, now)?;
-            let bundle: SharedFolderSyncBundle = read_json_bounded(&input_path)?;
-            let report = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.merge_shared_folder_bundle(&bundle))?;
-            Ok(DaemonResponse::SyncReport {
-                report: sync_report(report),
-            })
-        }
-        DaemonRequest::SyncExportToPath { ref out_path } => {
-            let out_path = validate_new_output(inner, out_path, now)?;
-            let bundle =
-                lock_session(inner)?.with_vault(now, |vault| vault.export_sync_bundle())?;
-            write_json_new(&out_path, &bundle)?;
-            Ok(DaemonResponse::PathWritten { path: out_path })
-        }
-        DaemonRequest::SyncMergeFromPath { ref input_path } => {
-            let input_path = validate_input(inner, input_path, now)?;
-            let bundle: EncryptedSyncBundle = read_json_bounded(&input_path)?;
-            let report = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.merge_sync_bundle(&bundle))?;
-            Ok(DaemonResponse::SyncReport {
-                report: sync_report(report),
-            })
-        }
         DaemonRequest::SyncDirectory {
             ref sync_dir,
             folder_id,
@@ -1762,19 +1731,6 @@ fn process_request(
                 let report = sync_coy2_directory(inner, &sync_dir, false, None)?;
                 Ok(DaemonResponse::SyncReport { report })
             }
-        }
-        DaemonRequest::RelaySync { folder_id } => {
-            lock_session(inner)?.with_vault(now, |_| Ok(()))?;
-            let helper = inner
-                .relay_helper_path
-                .clone()
-                .or_else(|| locate_verified_relay_helper(None))
-                .ok_or(VaultError::Crypto("relay helper is unavailable"))?;
-            let token = crate::sync_transport::load_relay_token(inner.keychain.as_ref())?;
-            let transport = RelayHelperTransport::new(helper, token)?;
-            transport.capabilities()?;
-            let report = sync_with_transport(inner, &transport, folder_id, now, false, None)?;
-            Ok(DaemonResponse::SyncReport { report })
         }
         DaemonRequest::SetRelayToken { ref token } => {
             lock_session(inner)?.with_vault(now, |_| Ok(()))?;
@@ -1845,10 +1801,10 @@ fn process_request(
                 fingerprint: metadata.fingerprint,
             })
         }
-        DaemonRequest::AuditWatchtower => {
+        DaemonRequest::AuditLookout => {
             let report = lock_session(inner)?
-                .with_vault(now, |vault| vault.audit_watchtower(current_unix_seconds()?))?;
-            Ok(DaemonResponse::Watchtower { report })
+                .with_vault(now, |vault| vault.audit_lookout(current_unix_seconds()?))?;
+            Ok(DaemonResponse::Lookout { report })
         }
         DaemonRequest::CopyItemSecret { id, field }
         | DaemonRequest::RevealItemSecret { id, field } => {
@@ -1960,11 +1916,11 @@ fn process_request(
             enabled,
         } => configure_auto_sync(inner, sync_dir.as_ref(), enabled, now),
         DaemonRequest::GetAutoSyncStatus => Ok(auto_sync_response(inner)),
-        DaemonRequest::InitSyncV2 {
+        DaemonRequest::InitCloudSync {
             ref sync_dir,
             ref master_password,
             enable_auto_sync,
-        } => init_sync_v2(inner, sync_dir, master_password, enable_auto_sync, now),
+        } => init_cloud_sync(inner, sync_dir, master_password, enable_auto_sync, now),
         DaemonRequest::BootstrapVaultFromSyncDir {
             ref sync_dir,
             ref target_vault_path,
@@ -2004,8 +1960,10 @@ fn process_request(
         }
     };
     if response.is_ok() {
-        if local_mutation || unlocks {
-            note_local_mutation(inner);
+        if (local_mutation || unlocks)
+            && let Ok(response) = &response
+        {
+            note_local_mutation(inner, &shared_mutation, response);
         }
         if let Ok(DaemonResponse::SyncReport { report }) = &response {
             note_sync_report(inner, report);
@@ -2288,96 +2246,6 @@ fn generate_recovery_qr(
             qr_size: bundle.qr_size,
             qr_modules: bundle.qr_modules.clone(),
         },
-    })
-}
-
-fn migrate_keyfile_to_keychain(
-    inner: &Arc<ServerInner>,
-    current: &FactorCredentials,
-    shred_source_files: bool,
-    now: Instant,
-) -> Result<DaemonResponse, VaultError> {
-    if !inner.keychain.is_available() {
-        return Err(VaultError::InvalidKeyfile(
-            "system keychain is unavailable".into(),
-        ));
-    }
-    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
-    let VerifiedKeyfileSource::Disk(paths) = verified.keyfile_source else {
-        return Err(VaultError::InvalidKeyfile(
-            "the active unlock method does not use a disk keyfile".into(),
-        ));
-    };
-    if paths.len() != 1 {
-        return Err(VaultError::InvalidKeyfile(
-            "migrate exactly one standard Coyote keyfile at a time".into(),
-        ));
-    }
-    let path = paths.first().ok_or_else(|| {
-        VaultError::InvalidKeyfile("a disk keyfile is required for migration".into())
-    })?;
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 128 {
-        return Err(VaultError::InvalidKeyfile(
-            "only standard Coyote .key files can be migrated directly".into(),
-        ));
-    }
-    let bytes = Zeroizing::new(fs::read(path)?);
-    let text = std::str::from_utf8(bytes.as_slice()).map_err(|_| {
-        VaultError::InvalidKeyfile(
-            "custom binary keyfiles cannot be migrated directly; create a standard Backup Keyfile first".into(),
-        )
-    })?;
-    let canonical = canonicalize_slot_key_material(text)?;
-    let compact = canonical.trim_ascii();
-    let seed = Zeroizing::new(STANDARD_NO_PAD.decode(compact).map_err(|_| {
-        VaultError::InvalidKeyfile(
-            "only standard Coyote .key files can be migrated directly".into(),
-        )
-    })?);
-    if seed.len() != 64
-        || format!("{}\n", STANDARD_NO_PAD.encode(seed.as_slice())) != canonical.as_str()
-    {
-        return Err(VaultError::InvalidKeyfile(
-            "only standard Coyote .key files can be migrated directly".into(),
-        ));
-    }
-    let slot_id = verified.slot.slot_id;
-    inner
-        .keychain
-        .store_slot_key(&slot_id, canonical.as_str())?;
-    let (stored_factor, _) = load_slot_locked_key(inner.keychain.as_ref(), &slot_id)?;
-    let expected = verified.prepared.keyfile.as_ref().ok_or_else(|| {
-        VaultError::InvalidKeyfile("the active human slot has no keyfile factor".into())
-    })?;
-    if !bool::from(stored_factor.expose().ct_eq(expected.expose())) {
-        return Err(VaultError::InvalidKeyfile(
-            "keychain read-back did not match the active keyfile".into(),
-        ));
-    }
-    let (active_slot_id, shared_disk_keyfile) = lock_session(inner)?.with_vault(now, |vault| {
-        let slots = vault.list_slots()?;
-        let shared = slots.iter().any(|other| {
-            other.slot_id != slot_id
-                && !other.label.starts_with("biometric:")
-                && !biometric_file(&inner.state_dir, &other.slot_id).is_file()
-                && other.requires_keyfile
-                && !inner.keychain.has_slot_key(&other.slot_id)
-        });
-        Ok((vault.unlocked_via_slot_id(), shared))
-    })?;
-    let shredded_paths = if shred_source_files && !shared_disk_keyfile {
-        zero_wipe_and_remove_file(path)?;
-        paths
-    } else {
-        Vec::new()
-    };
-    if active_slot_id == slot_id {
-        lock_session(inner)?.clear_active_keyfile_paths();
-    }
-    Ok(DaemonResponse::KeyfileMigrated {
-        slot_id,
-        shredded_paths,
     })
 }
 
@@ -3312,6 +3180,11 @@ fn configure_auto_sync(
         *error = None;
     }
     if enabled {
+        if let Ok(folders) = lock_session(inner)?.with_vault(now, Vault::list_shared_folders)
+            && let Ok(mut dirty) = inner.dirty_shared_folders.lock()
+        {
+            dirty.extend(folders.into_iter().map(|folder| folder.folder_id));
+        }
         inner.outbound_dirty.store(true, Ordering::SeqCst);
         inner
             .last_local_mutation_ms
@@ -3329,7 +3202,7 @@ fn request_mutates_vault(request: &DaemonRequest) -> bool {
     matches!(
         request,
         DaemonRequest::InitVault { .. }
-            | DaemonRequest::InitSyncV2 { .. }
+            | DaemonRequest::InitCloudSync { .. }
             | DaemonRequest::RotateSyncChannel { .. }
             | DaemonRequest::AddItem { .. }
             | DaemonRequest::UpdateItem { .. }
@@ -3361,8 +3234,115 @@ fn request_mutates_vault(request: &DaemonRequest) -> bool {
     )
 }
 
-fn note_local_mutation(inner: &ServerInner) {
+enum SharedFolderMutation {
+    None,
+    Folders(BTreeSet<Uuid>),
+    All,
+}
+
+fn shared_folder_mutation(
+    inner: &Arc<ServerInner>,
+    request: &DaemonRequest,
+    now: Instant,
+) -> Result<SharedFolderMutation, VaultError> {
+    let requested = match request {
+        DaemonRequest::AddItem { folder_id, .. }
+        | DaemonRequest::AddFileFromPath { folder_id, .. }
+        | DaemonRequest::UpdateFileMetadata { folder_id, .. } => Some(*folder_id),
+        _ => None,
+    };
+    let mut folders = BTreeSet::new();
+    if let Some(folder_id) = requested.flatten() {
+        folders.insert(folder_id);
+    }
+    let item_id = match request {
+        DaemonRequest::UpdateItem { id, .. }
+        | DaemonRequest::DeleteItem { id }
+        | DaemonRequest::ClearPasswordHistory { id }
+        | DaemonRequest::TrashItem { id }
+        | DaemonRequest::RestoreItem { id }
+        | DaemonRequest::SetItemFavorite { id, .. } => Some(*id),
+        _ => None,
+    };
+    if let Some(id) = item_id {
+        let previous = lock_session(inner)?.with_vault(now, |vault| {
+            Ok(vault.get_item(&id).ok().and_then(|record| record.folder_id))
+        })?;
+        folders.extend(previous);
+    }
+    let parent_id = match request {
+        DaemonRequest::AddFileFromPath { parent_id, .. }
+        | DaemonRequest::UpdateFileMetadata { parent_id, .. } => *parent_id,
+        _ => None,
+    };
+    if let Some(parent_id) = parent_id {
+        let folder_id = lock_session(inner)?.with_vault(now, |vault| {
+            Ok(vault
+                .get_item(&parent_id)
+                .ok()
+                .and_then(|record| record.folder_id))
+        })?;
+        folders.extend(folder_id);
+    }
+    let file_id = match request {
+        DaemonRequest::TrashFile { file_id }
+        | DaemonRequest::RestoreFile { file_id }
+        | DaemonRequest::DeleteFile { file_id }
+        | DaemonRequest::UpdateFileMetadata { file_id, .. } => Some(*file_id),
+        _ => None,
+    };
+    if let Some(file_id) = file_id {
+        let folder_id = lock_session(inner)?.with_vault(now, |vault| {
+            Ok(vault
+                .list_files()?
+                .into_iter()
+                .find(|file| file.id == file_id)
+                .and_then(|file| file.folder_id))
+        })?;
+        folders.extend(folder_id);
+    }
+    if let DaemonRequest::InviteFolderMemberToPath { folder_id, .. }
+    | DaemonRequest::RevokeFolderMemberToPath { folder_id, .. } = request
+    {
+        folders.insert(*folder_id);
+    }
+    if matches!(
+        request,
+        DaemonRequest::EmptyTrash | DaemonRequest::CompactTombstones { .. }
+    ) {
+        return Ok(SharedFolderMutation::All);
+    }
+    if folders.is_empty() {
+        Ok(SharedFolderMutation::None)
+    } else {
+        Ok(SharedFolderMutation::Folders(folders))
+    }
+}
+
+fn note_local_mutation(
+    inner: &Arc<ServerInner>,
+    shared: &SharedFolderMutation,
+    response: &DaemonResponse,
+) {
     inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
+        match shared {
+            SharedFolderMutation::None => {}
+            SharedFolderMutation::Folders(folders) => dirty.extend(folders.iter().copied()),
+            SharedFolderMutation::All => {
+                if let Ok(folders) = lock_session(inner).and_then(|mut session| {
+                    session.with_vault_background(Instant::now(), Vault::list_shared_folders)
+                }) {
+                    dirty.extend(folders.into_iter().map(|folder| folder.folder_id));
+                }
+            }
+        }
+        if let DaemonResponse::FolderCreated { folder_id }
+        | DaemonResponse::FolderAccepted { folder_id } = response
+        {
+            dirty.insert(*folder_id);
+        }
+    }
     if inner
         .auto_sync
         .lock()
@@ -3414,7 +3394,7 @@ fn human_password_credentials(master_password: &SensitiveString) -> FactorCreden
     }
 }
 
-fn init_sync_v2(
+fn init_cloud_sync(
     inner: &Arc<ServerInner>,
     sync_dir: &Path,
     master_password: &SensitiveString,
@@ -3458,7 +3438,7 @@ fn init_sync_v2(
         .last_synced_unix
         .store(current_unix_seconds()?, Ordering::SeqCst);
     let (qr_modules, qr_size) = sync_recovery_qr(&recovery_key)?;
-    Ok(DaemonResponse::SyncV2Initialized {
+    Ok(DaemonResponse::CloudSyncInitialized {
         sync_dir,
         blind_channel_id: channel,
         sync_recovery_key: SensitiveString::new(recovery_key),
@@ -3538,7 +3518,7 @@ fn rotate_sync_channel(
     }
     inner.outbound_dirty.store(false, Ordering::SeqCst);
     let (qr_modules, qr_size) = sync_recovery_qr(&recovery_key)?;
-    Ok(DaemonResponse::SyncV2Initialized {
+    Ok(DaemonResponse::CloudSyncInitialized {
         sync_dir,
         blind_channel_id: new_channel,
         sync_recovery_key: SensitiveString::new(recovery_key),
@@ -3775,6 +3755,7 @@ fn sync_shared_coy2_directory(
     };
     let mut bundles = Vec::new();
     let mut total = SyncReportView::default();
+    let mut merged_paths = Vec::new();
     for (frame, path) in incoming {
         match coyote_vault_core::sync::open_shared_folder_frame(
             &discovery,
@@ -3808,7 +3789,12 @@ fn sync_shared_coy2_directory(
             transport.mark_operation_observed(observed, Some(folder_id), &path);
         }
         match result {
-            Ok(report) => accumulate_sync_report(&mut total, report),
+            Ok(report) => {
+                accumulate_sync_report(&mut total, report);
+                if !path.as_os_str().is_empty() {
+                    merged_paths.push(path);
+                }
+            }
             Err(error) if is_invalid_peer_bundle_error(&error) => {
                 total.skipped_invalid = total.skipped_invalid.saturating_add(1);
             }
@@ -3817,6 +3803,9 @@ fn sync_shared_coy2_directory(
     }
     if total.inserted > 0 || total.merged > 0 {
         inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+        if !push && let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
+            dirty.insert(folder_id);
+        }
     }
     if push {
         let bundle = sync_read(inner, now, background, |vault| {
@@ -3824,9 +3813,20 @@ fn sync_shared_coy2_directory(
         })?;
         let frame_id = *Uuid::new_v4().as_bytes();
         let frame = coyote_vault_core::sync::seal_shared_folder_frame(
-            &discovery, &frame_id, &bundle, false,
+            &discovery, &frame_id, &bundle, true,
         )?;
         let path = transport.write_operation(&channel, &frame_id, &frame)?;
+        if !bundle.recipient_grants.is_empty() {
+            for path in merged_paths {
+                if let Some(id) = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| coyote_vault_core::sync::parse_hex_array::<16>(stem).ok())
+                {
+                    let _ = transport.delete_operations(&channel, &[id])?;
+                }
+            }
+        }
         if let Some(observed) = observed
             && let Ok(metadata) = fs::symlink_metadata(&path)
         {
@@ -3877,7 +3877,7 @@ fn flush_sync_capsule(
     Ok(true)
 }
 
-fn accumulate_binary_report(total: &mut SyncV2MergeReport, report: SyncV2MergeReport) {
+fn accumulate_binary_report(total: &mut CloudSyncMergeReport, report: CloudSyncMergeReport) {
     total.inserted = total.inserted.saturating_add(report.inserted);
     total.merged = total.merged.saturating_add(report.merged);
     total.unchanged = total.unchanged.saturating_add(report.unchanged);
@@ -3886,7 +3886,7 @@ fn accumulate_binary_report(total: &mut SyncV2MergeReport, report: SyncV2MergeRe
     total.applied_frames = total.applied_frames.saturating_add(report.applied_frames);
 }
 
-fn binary_report_view(report: &SyncV2MergeReport) -> SyncReportView {
+fn binary_report_view(report: &CloudSyncMergeReport) -> SyncReportView {
     SyncReportView {
         inserted: report.inserted,
         merged: report.merged,
@@ -3977,7 +3977,9 @@ fn sync_coy2_directory(
     inner
         .last_synced_unix
         .store(current_unix_seconds()?, Ordering::SeqCst);
-    if background && transport.operation_ids(&channel_id, &capsule_id)?.len() > 32 {
+    if background
+        && transport.operation_ids(&channel_id, &capsule_id)?.len() > inner.auto_compact_threshold
+    {
         compact_coy2(inner, &transport, true)?;
     }
     let mut view = binary_report_view(&total);
@@ -4005,14 +4007,10 @@ fn compact_coy2(
         .into_iter()
         .filter(|id| applied.contains(id))
         .collect::<Vec<_>>();
-    let export = sync_write(inner, now, background, |vault| {
-        vault.export_sync_checkpoint(&candidates)
+    let existing_blobs = transport.existing_blob_ids(&channel)?;
+    let (export, referenced) = sync_write(inner, now, background, |vault| {
+        vault.export_sync_checkpoint_skipping_blobs(&candidates, &existing_blobs)
     })?;
-    let referenced = export
-        .blobs
-        .iter()
-        .map(|blob| blob.blob_id)
-        .collect::<std::collections::BTreeSet<_>>();
     for blob in &export.blobs {
         transport.write_blob(&channel, &blob.blob_id, &blob.bytes)?;
     }
@@ -4068,19 +4066,28 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
         .sync_dir
         .ok_or(VaultError::Crypto("automatic sync requires a directory"))?;
     let sync_dir = validate_sync_directory(inner, &sync_dir, Instant::now())?;
-    let outbound_pending = inner.outbound_dirty.load(Ordering::SeqCst);
     let _report = sync_coy2_directory(inner, &sync_dir, true, Some(observed))?;
     let folders =
         lock_session(inner)?.with_vault_background(Instant::now(), Vault::list_shared_folders)?;
     for folder in folders {
-        let _ = sync_shared_coy2_directory(
+        let dirty = inner
+            .dirty_shared_folders
+            .lock()
+            .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
+            .remove(&folder.folder_id);
+        if let Err(error) = sync_shared_coy2_directory(
             inner,
             &sync_dir,
             folder.folder_id,
             true,
             Some(observed),
-            outbound_pending,
-        )?;
+            dirty,
+        ) {
+            if dirty && let Ok(mut pending) = inner.dirty_shared_folders.lock() {
+                pending.insert(folder.folder_id);
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -4145,158 +4152,10 @@ fn sync_write<T>(
     }
 }
 
-fn sync_with_transport(
-    inner: &Arc<ServerInner>,
-    transport: &dyn SyncTransport,
-    folder_id: Option<Uuid>,
-    now: Instant,
-    background: bool,
-    mut observed: Option<&mut ObservedPeers>,
-) -> Result<SyncReportView, VaultError> {
-    let generation_at_start = inner.vault_generation.load(Ordering::SeqCst);
-    let (channel_id_hex, kind) = sync_read(inner, now, background, |vault| {
-        Ok(match folder_id {
-            Some(folder_id) => (
-                vault.shared_folder_sync_channel_id(&folder_id)?.to_hex(),
-                SyncChannelKind::SharedFolder,
-            ),
-            None => (
-                vault.personal_sync_channel_id()?.to_hex(),
-                SyncChannelKind::Personal,
-            ),
-        })
-    })?;
-    let local_outbox_id = sender_outbox_id(&inner.state_dir)?;
-    let envelopes = if background {
-        transport.pull_stable_bundles(
-            folder_id,
-            &channel_id_hex,
-            observed.as_deref_mut().ok_or(VaultError::Crypto(
-                "background sync requires peer observations",
-            ))?,
-        )?
-    } else {
-        transport
-            .pull_bundles(&channel_id_hex)?
-            .into_iter()
-            .map(|envelope| (envelope, None))
-            .collect()
-    };
-    let mut total = SyncReportView::default();
-    if folder_id.is_some() {
-        let mut bundles = Vec::new();
-        for (envelope, path) in envelopes {
-            if envelope.sender_outbox_id == local_outbox_id {
-                continue;
-            }
-            if envelope.channel_kind != SyncChannelKind::SharedFolder {
-                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                continue;
-            }
-            match serde_json::from_str::<SharedFolderSyncBundle>(&envelope.payload_json) {
-                Ok(bundle) => bundles.push((bundle, path)),
-                Err(_) => total.skipped_invalid = total.skipped_invalid.saturating_add(1),
-            }
-        }
-        bundles.sort_by_key(|(bundle, _)| (bundle.recipient_grants.is_empty(), bundle.key_epoch));
-        for (bundle, path) in bundles {
-            let result = sync_write(inner, now, background, |vault| {
-                Ok(vault.merge_shared_folder_bundle(&bundle))
-            })?;
-            record_peer_observation(observed.as_deref_mut(), folder_id, path.as_deref(), &result);
-            match result {
-                Ok(report) => accumulate_sync_report(&mut total, report),
-                Err(error) if is_invalid_peer_bundle_error(&error) => {
-                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    } else {
-        for (envelope, path) in envelopes {
-            if envelope.sender_outbox_id == local_outbox_id {
-                continue;
-            }
-            if envelope.channel_kind != SyncChannelKind::Personal {
-                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                continue;
-            }
-            let bundle = match serde_json::from_str::<EncryptedSyncBundle>(&envelope.payload_json) {
-                Ok(bundle) => bundle,
-                Err(_) => {
-                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                    continue;
-                }
-            };
-            let result = sync_write(inner, now, background, |vault| {
-                Ok(vault.merge_sync_bundle(&bundle))
-            })?;
-            record_peer_observation(observed.as_deref_mut(), folder_id, path.as_deref(), &result);
-            match result {
-                Ok(report) => accumulate_sync_report(&mut total, report),
-                Err(error) if is_invalid_peer_bundle_error(&error) => {
-                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    let payload_json = sync_read(inner, now, background, |vault| {
-        match folder_id {
-            Some(folder_id) => {
-                serde_json::to_string(&vault.export_shared_folder_bundle(&folder_id)?)
-            }
-            None => serde_json::to_string(&vault.export_sync_bundle()?),
-        }
-        .map_err(|_| VaultError::Serialization)
-    })?;
-    let envelope = TransportBundleEnvelope {
-        version: FORMAT_VERSION,
-        channel_id_hex,
-        channel_kind: kind,
-        sender_outbox_id: local_outbox_id,
-        bundle_id: Uuid::new_v4(),
-        payload_json,
-    };
-    if !background || inner.outbound_dirty.load(Ordering::SeqCst) {
-        transport.push_bundle(&envelope)?;
-    }
-    if background && inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
-        inner.outbound_dirty.store(false, Ordering::SeqCst);
-    }
-    inner
-        .last_synced_unix
-        .store(current_unix_seconds()?, Ordering::SeqCst);
-    Ok(total)
-}
-
-fn record_peer_observation(
-    observed: Option<&mut ObservedPeers>,
-    folder_id: Option<Uuid>,
-    path: Option<&Path>,
-    result: &Result<SyncMergeReport, VaultError>,
-) {
-    if let (Some(observed), Some(path)) = (observed, path)
-        && (result.is_ok() || result.as_ref().is_err_and(is_invalid_peer_bundle_error))
-        && let Some(state) = observed.get_mut(&(folder_id, path.to_path_buf()))
-    {
-        state.2 = true;
-    }
-}
-
 fn accumulate_sync_report(total: &mut SyncReportView, report: SyncMergeReport) {
     total.inserted = total.inserted.saturating_add(report.inserted);
     total.merged = total.merged.saturating_add(report.merged);
     total.unchanged = total.unchanged.saturating_add(report.unchanged);
-}
-
-fn sync_report(report: SyncMergeReport) -> SyncReportView {
-    SyncReportView {
-        inserted: report.inserted,
-        merged: report.merged,
-        unchanged: report.unchanged,
-        skipped_invalid: 0,
-    }
 }
 
 fn fresh_kdf_params(inner: &ServerInner) -> Result<KdfParams, VaultError> {
@@ -4480,8 +4339,6 @@ fn is_protected_path(
     let resolved_runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
     let resolved_keychain = resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?;
     let resolved_default_key = resolve_path_preserving_leaf(&inner.state_dir.join("coyote.key"))?;
-    let resolved_sync_outbox =
-        resolve_path_preserving_leaf(&inner.state_dir.join("sync-outbox-id"))?;
     let resolved_desktop_prefs =
         resolve_path_preserving_leaf(&inner.state_dir.join("desktop-prefs.json"))?;
     let resolved_auto_sync = resolve_path_preserving_leaf(&inner.state_dir.join("auto-sync.json"))?;
@@ -4497,7 +4354,6 @@ fn is_protected_path(
     if candidate == resolved_vault
         || vault_sidecars.contains(&candidate)
         || candidate == resolved_default_key
-        || candidate == resolved_sync_outbox
         || candidate == resolved_desktop_prefs
         || candidate == resolved_auto_sync
         || resolved_vault_sibling_key

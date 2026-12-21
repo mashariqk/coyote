@@ -28,13 +28,13 @@ use crate::{
     memory::LockedKey,
     pqc::derive_public_key_from_seed,
     sync::{
-        BootstrapKdfProfile, BootstrapPayloadV2, CAS_CHUNK_BYTES, FileSyncManifestV2,
-        MAX_APPLIED_OP_IDS, SealedCasBlob, SyncChannelSecrets, SyncCheckpointExport,
-        SyncCheckpointPayloadV2, SyncCommitToken, SyncDeltaExport, SyncDeltaPayloadV2,
-        SyncRecordV2, SyncV2Frame, SyncV2LocalState, SyncV2MergeReport, SyncWirePayload,
-        SyncedFilePayload, decode_sync_recovery_key, encode_sync_recovery_key,
-        identity_recovery_seed, identity_seed_from_recovery, open_bootstrap_capsule_with_profile,
-        open_cas_blob, open_checkpoint, open_delta_op, seal_bootstrap_capsule_with_profile,
+        BootstrapKdfProfile, BootstrapPayload, CAS_CHUNK_BYTES, CloudSyncFrame,
+        CloudSyncMergeReport, CloudSyncState, FileSyncManifest, MAX_APPLIED_OP_IDS, SealedCasBlob,
+        SyncChannelSecrets, SyncCheckpointExport, SyncCheckpointPayload, SyncCommitToken,
+        SyncDeltaExport, SyncDeltaPayload, SyncRecord, SyncWirePayload, SyncedFilePayload,
+        decode_sync_recovery_key, encode_sync_recovery_key, identity_recovery_seed,
+        identity_seed_from_recovery, open_bootstrap_capsule_with_profile, open_cas_blob,
+        open_checkpoint, open_delta_op, seal_bootstrap_capsule_with_profile, seal_cas_blob,
         seal_cas_chunks, seal_checkpoint, seal_delta_op, validate_and_observe_record_hlcs,
         verify_cas_file_hmac,
     },
@@ -43,8 +43,8 @@ use crate::{
 const TOMBSTONE_RETENTION_SECS: i64 = 90 * 86_400;
 const MIN_TEST_M_COST_KIB: u32 = crate::crypto::MIN_TEST_M_COST_KIB;
 type ExportRecordParts = (
-    Vec<SyncRecordV2>,
-    Vec<FileSyncManifestV2>,
+    Vec<SyncRecord>,
+    Vec<FileSyncManifest>,
     Vec<SealedCasBlob>,
     BTreeMap<Uuid, crate::sync::HlcTimestamp>,
 );
@@ -52,7 +52,7 @@ type ExportRecordParts = (
 fn load_sync_state(
     conn: &Connection,
     dek: &LockedKey,
-) -> Result<Option<SyncV2LocalState>, VaultError> {
+) -> Result<Option<CloudSyncState>, VaultError> {
     let header = read_header(conn)?;
     let slots = read_slots(conn)?;
     let mut manifest = verify_slots_manifest(dek, &header, &slots)?;
@@ -74,7 +74,7 @@ fn load_sync_state(
 fn store_sync_state(
     conn: &Connection,
     dek: &LockedKey,
-    state: SyncV2LocalState,
+    state: CloudSyncState,
 ) -> Result<(), VaultError> {
     let header = read_header(conn)?;
     let slots = read_slots(conn)?;
@@ -97,7 +97,7 @@ fn random_frame_id() -> Result<[u8; 16], VaultError> {
     Ok(*generate_uuid()?.as_bytes())
 }
 
-fn prune_applied(state: &mut SyncV2LocalState) {
+fn prune_applied(state: &mut CloudSyncState) {
     while state.applied_op_ids.len() > MAX_APPLIED_OP_IDS {
         let Some(first) = state.applied_op_ids.first().copied() else {
             break;
@@ -108,7 +108,7 @@ fn prune_applied(state: &mut SyncV2LocalState) {
 
 fn capsule_for_state(
     vault: &Vault,
-    state: &SyncV2LocalState,
+    state: &CloudSyncState,
     master_password: &[u8],
     profile: BootstrapKdfProfile,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -117,7 +117,7 @@ fn capsule_for_state(
         .as_ref()
         .ok_or(VaultError::Crypto("cloud sync has not been initialized"))?;
     let identity = identity_recovery_seed(&vault.hybrid_seed)?;
-    let payload = BootstrapPayloadV2 {
+    let payload = BootstrapPayload {
         format_revision: 2,
         sync_epoch: channel.sync_epoch,
         channel_root_secret: *channel.channel_root_secret,
@@ -143,7 +143,7 @@ impl Vault {
         )
     }
 
-    pub fn sync_state(&self) -> Result<SyncV2LocalState, VaultError> {
+    pub fn sync_state(&self) -> Result<CloudSyncState, VaultError> {
         load_sync_state(&self.conn, &self.dek)?
             .ok_or(VaultError::Crypto("cloud sync has not been initialized"))
     }
@@ -260,7 +260,7 @@ impl Vault {
             let recovery_key = encode_sync_recovery_key(&channel.sync_recovery_key);
             return Ok((recovery_key, capsule.to_vec()));
         }
-        let mut state = SyncV2LocalState {
+        let mut state = CloudSyncState {
             channel: Some(SyncChannelSecrets::generate()?),
             dirty_record_ids: BTreeSet::new(),
             applied_op_ids: BTreeSet::new(),
@@ -407,7 +407,7 @@ impl Vault {
         vault_path: &Path,
         master_password: &[u8],
         recovery: &[u8; 32],
-        payload: &BootstrapPayloadV2,
+        payload: &BootstrapPayload,
         kdf_params: KdfParams,
         keyfile_factor: Option<&LockedKey>,
     ) -> Result<Vault, VaultError> {
@@ -419,7 +419,7 @@ impl Vault {
         let password = SecretString::from(password_text.to_owned());
         let hybrid_seed = identity_seed_from_recovery(&payload.hybrid_identity_seed)?;
         let expected_public = derive_public_key_from_seed(&hybrid_seed);
-        let state = SyncV2LocalState {
+        let state = CloudSyncState {
             channel: Some(SyncChannelSecrets {
                 sync_recovery_key: Zeroizing::new(*recovery),
                 channel_root_secret: Zeroizing::new(payload.channel_root_secret),
@@ -461,6 +461,7 @@ impl Vault {
         &mut self,
         selected: Option<&BTreeSet<Uuid>>,
         checkpoint: bool,
+        existing_blobs: Option<&BTreeSet<[u8; 32]>>,
     ) -> Result<ExportRecordParts, VaultError> {
         let state = self.sync_state()?;
         let channel = state
@@ -489,10 +490,26 @@ impl Vault {
                     .as_ref()
                     .ok_or(VaultError::AuthenticationFailed)?;
                 let bytes = local_file_blocks(&self.conn, &id, meta)?;
-                files.push(FileSyncManifestV2::from_bytes(id, record, channel, &bytes)?);
-                blobs.extend(seal_cas_chunks(channel, &bytes)?);
+                let manifest = FileSyncManifest::from_bytes(id, record, channel, &bytes)?;
+                if let Some(existing) = existing_blobs {
+                    for (chunk, expected_id) in
+                        bytes.chunks(CAS_CHUNK_BYTES).zip(&manifest.blob_ids)
+                    {
+                        if existing.contains(expected_id) {
+                            continue;
+                        }
+                        let blob = seal_cas_blob(channel, chunk)?;
+                        if !bool::from(blob.blob_id.ct_eq(expected_id)) {
+                            return Err(VaultError::AuthenticationFailed);
+                        }
+                        blobs.push(blob);
+                    }
+                } else {
+                    blobs.extend(seal_cas_chunks(channel, &bytes)?);
+                }
+                files.push(manifest);
             } else {
-                records.push(SyncRecordV2 { id, record });
+                records.push(SyncRecord { id, record });
             }
         }
         Ok((records, files, blobs, token_records))
@@ -504,7 +521,7 @@ impl Vault {
             return Ok(None);
         }
         let (records, files, blobs, record_hlcs) =
-            self.collect_export_records(Some(&state.dirty_record_ids), false)?;
+            self.collect_export_records(Some(&state.dirty_record_ids), false, None)?;
         if record_hlcs.is_empty() {
             return Ok(None);
         }
@@ -512,7 +529,7 @@ impl Vault {
             .channel
             .as_ref()
             .ok_or(VaultError::AuthenticationFailed)?;
-        let payload = SyncDeltaPayloadV2 {
+        let payload = SyncDeltaPayload {
             op_id: random_frame_id()?,
             sync_epoch: channel.sync_epoch,
             emitted_hlc: self.next_hlc_tick_scoped(None)?,
@@ -534,8 +551,22 @@ impl Vault {
         &mut self,
         superseded_op_ids: &[[u8; 16]],
     ) -> Result<SyncCheckpointExport, VaultError> {
+        self.export_sync_checkpoint_skipping_blobs(superseded_op_ids, &BTreeSet::new())
+            .map(|(export, _)| export)
+    }
+
+    pub fn export_sync_checkpoint_skipping_blobs(
+        &mut self,
+        superseded_op_ids: &[[u8; 16]],
+        existing_blobs: &BTreeSet<[u8; 32]>,
+    ) -> Result<(SyncCheckpointExport, BTreeSet<[u8; 32]>), VaultError> {
         let state = self.sync_state()?;
-        let (records, files, blobs, record_hlcs) = self.collect_export_records(None, true)?;
+        let (records, files, blobs, record_hlcs) =
+            self.collect_export_records(None, true, Some(existing_blobs))?;
+        let referenced_blob_ids = files
+            .iter()
+            .flat_map(|manifest| manifest.blob_ids.iter().copied())
+            .collect();
         let channel = state
             .channel
             .as_ref()
@@ -547,7 +578,7 @@ impl Vault {
             .max()
             .unwrap_or_default()
             .max(state.last_checkpoint_hlc);
-        let payload = SyncCheckpointPayloadV2 {
+        let payload = SyncCheckpointPayload {
             checkpoint_id: random_frame_id()?,
             sync_epoch: channel.sync_epoch,
             covered_up_to_hlc: covered,
@@ -556,7 +587,7 @@ impl Vault {
             files,
         };
         let frame = seal_checkpoint(channel, &payload)?;
-        Ok(SyncCheckpointExport {
+        let export = SyncCheckpointExport {
             token: SyncCommitToken {
                 frame_id: payload.checkpoint_id,
                 record_hlcs,
@@ -565,7 +596,8 @@ impl Vault {
             frame,
             blobs,
             superseded_op_ids: superseded_op_ids.to_vec(),
-        })
+        };
+        Ok((export, referenced_blob_ids))
     }
 
     fn commit_exported_state(
@@ -582,9 +614,7 @@ impl Vault {
                 state.dirty_record_ids.remove(id);
             }
         }
-        for id in superseded {
-            state.applied_op_ids.remove(id);
-        }
+        state.applied_op_ids.extend(superseded.iter().copied());
         state.applied_op_ids.insert(token.frame_id);
         if let Some(hlc) = checkpoint_hlc {
             state.last_checkpoint_hlc = state.last_checkpoint_hlc.max(hlc);
@@ -617,10 +647,10 @@ impl Vault {
     fn prepare_wire(
         &self,
         channel: &SyncChannelSecrets,
-        records: Vec<SyncRecordV2>,
-        files: Vec<FileSyncManifestV2>,
+        records: Vec<SyncRecord>,
+        files: Vec<FileSyncManifest>,
         blob_frames: &BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>,
-    ) -> Result<(SyncWirePayload, Vec<FileSyncManifestV2>, usize), VaultError> {
+    ) -> Result<(SyncWirePayload, Vec<FileSyncManifest>, usize), VaultError> {
         let mut unique = BTreeSet::new();
         for entry in &records {
             if entry.record.kind == RecordKind::File
@@ -721,10 +751,10 @@ impl Vault {
     fn merge_prepared_payload(
         &mut self,
         channel: &SyncChannelSecrets,
-        records: Vec<SyncRecordV2>,
-        files: Vec<FileSyncManifestV2>,
+        records: Vec<SyncRecord>,
+        files: Vec<FileSyncManifest>,
         blob_frames: &BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>,
-    ) -> Result<(SyncV2MergeReport, Vec<Uuid>, Vec<FileSyncManifestV2>), VaultError> {
+    ) -> Result<(CloudSyncMergeReport, Vec<Uuid>, Vec<FileSyncManifest>), VaultError> {
         let (wire, pending, imported_files) =
             self.prepare_wire(channel, records, files, blob_frames)?;
         let mut personal_clock = self.clock.clone();
@@ -750,7 +780,7 @@ impl Vault {
             .collect::<Vec<_>>();
         let report = self.merge_records_atomic(wire, None, personal_clock, folder_clocks, true)?;
         Ok((
-            SyncV2MergeReport {
+            CloudSyncMergeReport {
                 inserted: report.inserted,
                 merged: report.merged,
                 unchanged: report.unchanged,
@@ -766,11 +796,13 @@ impl Vault {
     fn record_pending_changes(
         &mut self,
         completed: &[Uuid],
-        pending: Vec<FileSyncManifestV2>,
+        pending: Vec<FileSyncManifest>,
         applied: Option<[u8; 16]>,
         checkpoint_hlc: Option<crate::sync::HlcTimestamp>,
+        superseded: &[[u8; 16]],
     ) -> Result<(), VaultError> {
         let mut state = self.sync_state()?;
+        state.applied_op_ids.extend(superseded.iter().copied());
         for id in completed {
             state.pending_file_manifests.remove(id);
         }
@@ -795,27 +827,11 @@ impl Vault {
         Ok(())
     }
 
-    fn merge_sync_frame_parts(
-        &mut self,
-        channel: &SyncChannelSecrets,
-        id: [u8; 16],
-        records: Vec<SyncRecordV2>,
-        files: Vec<FileSyncManifestV2>,
-        checkpoint_hlc: Option<crate::sync::HlcTimestamp>,
-        blob_frames: &BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>,
-    ) -> Result<SyncV2MergeReport, VaultError> {
-        let (mut report, completed, pending) =
-            self.merge_prepared_payload(channel, records, files, blob_frames)?;
-        report.applied_frames = 1;
-        self.record_pending_changes(&completed, pending, Some(id), checkpoint_hlc)?;
-        Ok(report)
-    }
-
     pub fn merge_sync_frames(
         &mut self,
-        frames: &[SyncV2Frame],
+        frames: &[CloudSyncFrame],
         blob_frames: &BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>,
-    ) -> Result<SyncV2MergeReport, VaultError> {
+    ) -> Result<CloudSyncMergeReport, VaultError> {
         let state = self.sync_state()?;
         let channel = state
             .channel
@@ -837,26 +853,25 @@ impl Vault {
         }
         checkpoints.sort_by_key(|(_, payload)| payload.covered_up_to_hlc);
         deltas.sort_by_key(|(_, payload)| payload.emitted_hlc);
-        let mut total = SyncV2MergeReport::default();
+        let mut total = CloudSyncMergeReport::default();
         for (id, mut payload) in checkpoints {
             let covered = payload.covered_up_to_hlc;
+            let superseded = std::mem::take(&mut payload.superseded_op_ids);
             let records = std::mem::take(&mut payload.records);
             let files = std::mem::take(&mut payload.files);
-            let report = self.merge_sync_frame_parts(
-                channel,
-                id,
-                records,
-                files,
-                Some(covered),
-                blob_frames,
-            )?;
+            let (mut report, completed, pending) =
+                self.merge_prepared_payload(channel, records, files, blob_frames)?;
+            report.applied_frames = 1;
+            self.record_pending_changes(&completed, pending, Some(id), Some(covered), &superseded)?;
             accumulate(&mut total, report);
         }
         for (id, mut payload) in deltas {
             let records = std::mem::take(&mut payload.records);
             let files = std::mem::take(&mut payload.files);
-            let report =
-                self.merge_sync_frame_parts(channel, id, records, files, None, blob_frames)?;
+            let (mut report, completed, pending) =
+                self.merge_prepared_payload(channel, records, files, blob_frames)?;
+            report.applied_frames = 1;
+            self.record_pending_changes(&completed, pending, Some(id), None, &[])?;
             accumulate(&mut total, report);
         }
         if total.applied_frames == 0 {
@@ -868,10 +883,10 @@ impl Vault {
     pub fn retry_pending_files(
         &mut self,
         blob_frames: &BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>,
-    ) -> Result<SyncV2MergeReport, VaultError> {
+    ) -> Result<CloudSyncMergeReport, VaultError> {
         let state = self.sync_state()?;
         if state.pending_file_manifests.is_empty() {
-            return Ok(SyncV2MergeReport::default());
+            return Ok(CloudSyncMergeReport::default());
         }
         let channel = state
             .channel
@@ -885,7 +900,7 @@ impl Vault {
         let records = Vec::new();
         let (report, completed, pending) =
             self.merge_prepared_payload(channel, records, files, blob_frames)?;
-        self.record_pending_changes(&completed, pending, None, None)?;
+        self.record_pending_changes(&completed, pending, None, None, &[])?;
         Ok(report)
     }
 
@@ -910,7 +925,7 @@ impl Vault {
                 "finish pending attachment sync before rotating the channel",
             ));
         }
-        let mut state = SyncV2LocalState {
+        let mut state = CloudSyncState {
             channel: Some(SyncChannelSecrets::generate()?),
             dirty_record_ids: BTreeSet::new(),
             applied_op_ids: BTreeSet::new(),
@@ -961,7 +976,7 @@ impl Vault {
     }
 }
 
-fn accumulate(total: &mut SyncV2MergeReport, report: SyncV2MergeReport) {
+fn accumulate(total: &mut CloudSyncMergeReport, report: CloudSyncMergeReport) {
     total.inserted = total.inserted.saturating_add(report.inserted);
     total.merged = total.merged.saturating_add(report.merged);
     total.unchanged = total.unchanged.saturating_add(report.unchanged);

@@ -4934,11 +4934,11 @@ fn test_ed25519_openssh_generation_inspection_and_system_interoperability() {
 }
 
 #[test]
-fn test_watchtower_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage() {
-    use coyote_vault_core::watchtower::WatchtowerIssue;
+fn test_lookout_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage() {
+    use coyote_vault_core::lookout::LookoutIssue;
 
     let directory = TempDir::new().unwrap();
-    let path = directory.path().join("watchtower.vault");
+    let path = directory.path().join("lookout.vault");
     let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
     let reused_password = "correct horse battery staple with adequate entropy";
     let first = vault
@@ -4977,7 +4977,7 @@ fn test_watchtower_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage(
     }));
     let api_id = vault.add_item(&api).unwrap();
 
-    let report = vault.audit_watchtower(1_800_000_000).unwrap();
+    let report = vault.audit_lookout(1_800_000_000).unwrap();
     assert_eq!(report.reused_passwords, 2);
     assert!(report.weak_passwords >= 2);
     assert!(report.missing_two_factor >= 2);
@@ -4985,22 +4985,27 @@ fn test_watchtower_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage(
     assert!(report.health_score < 100);
     for item_id in [first, second] {
         assert!(report.items.iter().any(|item| {
-            item.item_id == item_id && item.issues.contains(&WatchtowerIssue::ReusedPassword)
+            item.item_id == item_id && item.issues.contains(&LookoutIssue::ReusedPassword)
         }));
     }
+    assert!(
+        report.items.iter().any(|item| {
+            item.item_id == weak && item.issues.contains(&LookoutIssue::WeakPassword)
+        })
+    );
     assert!(report.items.iter().any(|item| {
-        item.item_id == weak && item.issues.contains(&WatchtowerIssue::WeakPassword)
-    }));
-    assert!(report.items.iter().any(|item| {
-        item.item_id == empty && item.issues.contains(&WatchtowerIssue::WeakPassword)
-    }));
-    assert!(report.items.iter().any(|item| {
-        item.item_id == card_id && item.issues.contains(&WatchtowerIssue::Expired)
+        item.item_id == empty && item.issues.contains(&LookoutIssue::WeakPassword)
     }));
     assert!(
         report.items.iter().any(|item| {
-            item.item_id == api_id && item.issues.contains(&WatchtowerIssue::Expired)
+            item.item_id == card_id && item.issues.contains(&LookoutIssue::Expired)
         })
+    );
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|item| { item.item_id == api_id && item.issues.contains(&LookoutIssue::Expired) })
     );
     let debug = format!("{report:?}");
     for secret in [reused_password, "short", "another-strong-api-secret-value"] {
@@ -5193,13 +5198,7 @@ fn test_encrypted_trash_cascades_converges_and_purges_without_plaintext_leakage(
             .trashed_at_unix
             .is_some()
     );
-    assert!(
-        vault
-            .audit_watchtower(1_800_000_000)
-            .unwrap()
-            .items
-            .is_empty()
-    );
+    assert!(vault.audit_lookout(1_800_000_000).unwrap().items.is_empty());
 
     drop(vault);
     fs::copy(&path, &peer_path).unwrap();
@@ -5310,8 +5309,8 @@ fn test_item_links_validate_and_preassigned_graph_import_preserves_links() {
     assert!(non_item.validate_real_payload().is_err());
 }
 
-fn test_bootstrap_payload() -> coyote_vault_core::sync::BootstrapPayloadV2 {
-    coyote_vault_core::sync::BootstrapPayloadV2 {
+fn test_bootstrap_payload() -> coyote_vault_core::sync::BootstrapPayload {
+    coyote_vault_core::sync::BootstrapPayload {
         format_revision: 2,
         sync_epoch: 1,
         channel_root_secret: [0x51; 32],
@@ -5346,10 +5345,9 @@ fn decode_test_base32(input: &str) -> Vec<u8> {
 #[test]
 fn test_sync_recovery_key_is_crc_only_and_binary_frames_hide_metadata() {
     use coyote_vault_core::sync::{
-        BootstrapKdfProfile, CAS_BLOB_BYTES, CAS_CHUNK_BYTES, SyncChannelSecrets,
-        SyncDeltaPayloadV2, SyncRecordV2, decode_sync_recovery_key, encode_sync_recovery_key,
-        open_cas_blob, seal_bootstrap_capsule_with_profile, seal_cas_blob, seal_cas_chunks,
-        seal_delta_op,
+        BootstrapKdfProfile, CAS_BLOB_BYTES, CAS_CHUNK_BYTES, SyncChannelSecrets, SyncDeltaPayload,
+        SyncRecord, decode_sync_recovery_key, encode_sync_recovery_key, open_cas_blob,
+        seal_bootstrap_capsule_with_profile, seal_cas_blob, seal_cas_chunks, seal_delta_op,
     };
 
     let key = [0x42; 32];
@@ -5412,11 +5410,11 @@ fn test_sync_recovery_key_is_crc_only_and_binary_frames_hide_metadata() {
     let id = Uuid::new_v4();
     let delta = seal_delta_op(
         &channel,
-        &SyncDeltaPayloadV2 {
+        &SyncDeltaPayload {
             op_id: *id.as_bytes(),
             sync_epoch: 1,
             emitted_hlc: HlcTimestamp::default(),
-            records: vec![SyncRecordV2 {
+            records: vec![SyncRecord {
                 id,
                 record: record("binary-delta", "alice", "secret"),
             }],
@@ -5513,7 +5511,7 @@ fn test_sync_binary_cross_device_independent_dek_and_cas_graph() {
 
     use coyote_vault_core::{
         files::NewFileInput,
-        sync::{BootstrapKdfProfile, SyncV2Frame, decode_sync_recovery_key},
+        sync::{BootstrapKdfProfile, CloudSyncFrame, decode_sync_recovery_key},
     };
 
     let directory = TempDir::new().unwrap();
@@ -5598,7 +5596,7 @@ fn test_sync_binary_cross_device_independent_dek_and_cas_graph() {
             .iter()
             .all(|blob| blob.bytes.len() == 65_600)
     );
-    let frame = SyncV2Frame {
+    let frame = CloudSyncFrame {
         id: checkpoint.token.frame_id,
         bytes: checkpoint.frame.clone(),
     };
@@ -5707,4 +5705,107 @@ fn test_shared_folder_coy2_hides_grants_and_authenticates_frame_context() {
         &frame,
         false,
     ));
+}
+
+#[test]
+fn test_checkpoint_retains_superseded_ids_and_reuses_existing_attachment_blobs() {
+    use coyote_vault_core::sync::{BootstrapKdfProfile, CloudSyncFrame};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("alice.vault");
+    let bob_path = directory.path().join("bob.vault");
+    let (mut alice, key) = init_vault(&alice_path, OLD_PASSWORD);
+    let item = alice
+        .add_item(&record("Compacted item", "alice", "original-secret"))
+        .unwrap();
+    let bytes = (0..(200 * 1024))
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    alice
+        .add_file(NewFileInput {
+            filename: "retained.bin".into(),
+            mime_type: DEFAULT_MIME_TYPE.into(),
+            notes: None,
+            updated_at_unix: 1_700_000_000,
+            folder_id: None,
+            parent_id: Some(item),
+            bytes: &bytes,
+        })
+        .unwrap();
+    let factor = derive_keyfile_slices_factor(&[key.as_bytes()]).unwrap();
+    let (recovery, capsule) = alice
+        .init_sync_with_keyfile_and_profile(
+            OLD_PASSWORD.as_bytes(),
+            Some(&factor),
+            BootstrapKdfProfile::Testing,
+        )
+        .unwrap();
+    let delta = alice.export_sync_delta().unwrap().unwrap();
+    alice.commit_sync_delta(&delta.token).unwrap();
+    let delta_frame = CloudSyncFrame {
+        id: delta.token.frame_id,
+        bytes: delta.frame.clone(),
+    };
+    let initial = alice.export_sync_checkpoint(&[]).unwrap();
+    let existing = initial
+        .blobs
+        .iter()
+        .map(|blob| blob.blob_id)
+        .collect::<BTreeSet<_>>();
+    assert!(!existing.is_empty());
+    let (checkpoint, referenced) = alice
+        .export_sync_checkpoint_skipping_blobs(&[delta.token.frame_id], &existing)
+        .unwrap();
+    assert!(checkpoint.blobs.is_empty());
+    assert_eq!(referenced, existing);
+    alice.commit_sync_checkpoint(&checkpoint).unwrap();
+    assert!(
+        alice
+            .sync_applied_op_ids()
+            .unwrap()
+            .contains(&delta.token.frame_id)
+    );
+
+    let mut bob = Vault::create_from_bootstrap_capsule_with_profile(
+        &bob_path,
+        OLD_PASSWORD.as_bytes(),
+        &recovery,
+        &capsule,
+        fast_params(),
+        BootstrapKdfProfile::Testing,
+    )
+    .unwrap();
+    let blob_frames = initial
+        .blobs
+        .iter()
+        .map(|blob| (blob.blob_id, blob.bytes.clone()))
+        .collect::<BTreeMap<_, _>>();
+    bob.merge_sync_frames(
+        &[CloudSyncFrame {
+            id: checkpoint.token.frame_id,
+            bytes: checkpoint.frame.clone(),
+        }],
+        &blob_frames,
+    )
+    .unwrap();
+    assert!(
+        bob.sync_applied_op_ids()
+            .unwrap()
+            .contains(&delta.token.frame_id)
+    );
+    assert_eq!(
+        bob.merge_sync_frames(&[delta_frame], &blob_frames)
+            .unwrap()
+            .applied_frames,
+        0
+    );
+    assert_eq!(bob.get_item(&item).unwrap().password, "original-secret");
+    assert_eq!(
+        bob.get_file(&bob.list_files().unwrap().first().unwrap().id)
+            .unwrap()
+            .bytes
+            .as_slice(),
+        bytes
+    );
 }

@@ -319,6 +319,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     if !is_monorepo(&root) {
         return;
     }
+    assert_spdx(&root.join("crates/vault-daemon/build.rs"));
     let daemon_files = rust_files(&root.join("crates/vault-daemon/src"));
     assert!(!daemon_files.is_empty());
     for path in daemon_files {
@@ -390,7 +391,6 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(html.contains("<svg class=\"svg-sprite\" aria-hidden=\"true\">"));
     assert!(!html.contains("<svg hidden aria-hidden=\"true\">"));
     assert!(frontend.contains("response.used_keychain"));
-    assert!(frontend.contains("needsKeychainUpgrade"));
     assert!(frontend.contains("click the eye icon or type to replace"));
     assert!(frontend.contains("existing_index:"));
     assert!(!frontend.contains("existingIndex:"));
@@ -453,7 +453,7 @@ fn test_frontend_module_structure_and_consumer_features() {
         "copy_item_secret",
         "reveal_item_secret",
         "create_personal_folder",
-        "audit_watchtower",
+        "audit_lookout",
         "generate_ssh_key",
         "set_quick_access_window",
         "save_desktop_preferences",
@@ -466,7 +466,7 @@ fn test_frontend_module_structure_and_consumer_features() {
         "item-type-picker",
         "generator-modal",
         "quick-access-modal",
-        "watchtower-view",
+        "lookout-view",
         "clipboard-timer-pill",
     ] {
         assert!(ids.contains(id), "missing consumer surface: {id}");
@@ -477,6 +477,15 @@ fn test_frontend_module_structure_and_consumer_features() {
         .filter(|line| line.starts_with("  \"") && line.ends_with("\","))
         .count();
     assert!(count >= 1024, "curated wordlist has only {count} words");
+    for path in all_files(&ui) {
+        let source = fs::read_to_string(path).unwrap().to_ascii_lowercase();
+        assert!(!source.contains(&("watch".to_owned() + "tower")));
+    }
+    for path in rust_files(&root.join("crates")) {
+        let source = fs::read_to_string(path).unwrap();
+        assert!(!source.contains(&("Directory".to_owned() + "SyncTransport")));
+        assert!(!source.contains(&(".coyote".to_owned() + "sync")));
+    }
     let workflow = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
     assert!(workflow.contains("node --check app.js"));
 }

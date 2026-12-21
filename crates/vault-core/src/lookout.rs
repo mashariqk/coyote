@@ -9,7 +9,7 @@ use crate::envelope::ItemType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(rename_all = "snake_case")]
-pub enum WatchtowerIssue {
+pub enum LookoutIssue {
     ReusedPassword,
     WeakPassword,
     MissingTwoFactor,
@@ -18,26 +18,26 @@ pub enum WatchtowerIssue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-pub struct WatchtowerItem {
+pub struct LookoutItem {
     #[zeroize(skip)]
     pub item_id: Uuid,
     pub title: String,
     #[zeroize(skip)]
     pub item_type: ItemType,
-    pub issues: Vec<WatchtowerIssue>,
+    pub issues: Vec<LookoutIssue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-pub struct WatchtowerReport {
+pub struct LookoutReport {
     pub health_score: u8,
     pub reused_passwords: usize,
     pub weak_passwords: usize,
     pub missing_two_factor: usize,
     pub expiring_or_expired: usize,
-    pub items: Vec<WatchtowerItem>,
+    pub items: Vec<LookoutItem>,
 }
 
-impl Default for WatchtowerReport {
+impl Default for LookoutReport {
     fn default() -> Self {
         Self {
             health_score: 100,

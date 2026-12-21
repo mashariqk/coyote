@@ -652,7 +652,7 @@ impl Session {
         else {
             return Err(VaultError::AuthenticationFailed);
         };
-        if let Err(error) = self.biometric.verify_presence("Resume Coyote Vault") {
+        if let Err(error) = self.biometric.verify_presence("unlock your vault") {
             failed_biometric_attempts = failed_biometric_attempts.saturating_add(1);
             if failed_biometric_attempts < MAX_BIOMETRIC_RESUME_FAILURES {
                 self.state = State::SoftLocked {

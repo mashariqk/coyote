@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"
+build = "build.rs"
 description = "Coyote background vault daemon, biometric unlock, and authenticated local IPC"
 keywords = ["password-manager", "post-quantum", "daemon", "biometrics", "fido2"]
 categories = ["cryptography", "authentication"]

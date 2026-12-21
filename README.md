@@ -54,7 +54,7 @@ cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --
 - **Biometric & Hardware Unlock:** Touch ID, Windows Hello, Linux fingerprint/Polkit, YubiKey OTP, FIDO2 `hmac-secret`, and printable zero-oracle `CYQ1` Recovery QR sheets.
 - **Rich Vault Items & Live 2FA:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, live RFC 6238 TOTP codes, and 20-entry CRDT password history.
 - **Encrypted Files & Cloud-Folder Sync:** Store standalone files or login attachments (up to 4 MiB each) and sync personal or shared folders through iCloud Drive, Dropbox, Syncthing, or a NAS using blind channel IDs.
-- **Zero-Knowledge UI Boundary:** The desktop WebView never holds the Master Vault Key or a SQLite handle; secrets are decrypted on demand by `coyoted` and scrubbed on lock, close, or 20-second clipboard timeout.
+- **Zero-Knowledge UI Boundary:** The desktop WebView never holds the Master Vault Key or a SQLite handle; secrets are decrypted on demand by `coyoted` and scrubbed on lock, close, or a configurable clipboard timeout.
 
 ---
 
@@ -152,10 +152,12 @@ coyote keyfile qr-export [--separate-passphrase] [--out recovery.txt]
 coyote keyfile qr-recover [--code-file recovery.txt] [--keychain | --restore-out coyote.key]
 
 # Sync, PQC shared folders & encrypted files
-coyote sync dir /path/to/icloud-or-syncthing-folder
-coyote sync export --out device-a.sync.json
-coyote sync merge device-a.sync.json
-coyote sync compact --older-than-days 30
+coyote sync init --dir /path/to/cloud-sync-folder [--save-kit recovery.txt]
+coyote sync bootstrap --dir /path/to/cloud-sync-folder --vault ./restored.vault
+coyote sync dir /path/to/cloud-sync-folder
+coyote sync compact --dir /path/to/cloud-sync-folder
+coyote sync recovery-kit
+coyote sync rotate --dir /path/to/cloud-sync-folder [--purge-old]
 coyote export-pubkey --out alice.pub.json
 coyote folder create --name "Engineering"
 coyote folder invite <FOLDER_UUID> --pubkey bob.pub.json --label "Bob" --out bob.invite.json

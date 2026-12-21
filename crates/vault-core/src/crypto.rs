@@ -588,7 +588,7 @@ pub struct SlotsManifest {
     pub version: u32,
     pub slots: Vec<SlotMetadata>,
     #[zeroize(skip)]
-    pub sync_state: Option<Box<crate::sync::SyncV2LocalState>>,
+    pub sync_state: Option<Box<crate::sync::CloudSyncState>>,
 }
 
 impl std::fmt::Debug for SlotsManifest {

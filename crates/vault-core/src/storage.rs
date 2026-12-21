@@ -543,17 +543,17 @@ impl Vault {
         Ok(scanned.real)
     }
 
-    pub fn audit_watchtower(
+    pub fn audit_lookout(
         &self,
         now_unix: i64,
-    ) -> Result<crate::watchtower::WatchtowerReport, VaultError> {
-        use crate::watchtower::{WatchtowerIssue, WatchtowerItem, WatchtowerReport};
+    ) -> Result<crate::lookout::LookoutReport, VaultError> {
+        use crate::lookout::{LookoutIssue, LookoutItem, LookoutReport};
         use hmac::{Mac, digest::KeyInit};
 
         let audit_mac_key = LockedKey::generate()?;
         let mut reused = std::collections::BTreeMap::<[u8; 48], Vec<Uuid>>::new();
         let mut metadata = std::collections::BTreeMap::<Uuid, (String, ItemType)>::new();
-        let mut report = WatchtowerReport::default();
+        let mut report = LookoutReport::default();
         let mut statement = self
             .conn
             .prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items ORDER BY id")?;
@@ -586,7 +586,7 @@ impl Vault {
             {
                 let mut mac =
                     <hmac::Hmac<Sha384> as KeyInit>::new_from_slice(audit_mac_key.expose())
-                        .map_err(|_| VaultError::Crypto("watchtower HMAC configuration"))?;
+                        .map_err(|_| VaultError::Crypto("lookout HMAC configuration"))?;
                 mac.update(record.password.as_bytes());
                 let bytes = mac.finalize().into_bytes();
                 let mut tag = [0u8; 48];
@@ -599,20 +599,15 @@ impl Vault {
                     && !record.password.is_empty()
                     && (character_count < 12 || password_entropy_bits(&record.password) < 50.0))
             {
-                record_watchtower_issue(
-                    &mut report,
-                    item_id,
-                    &record,
-                    WatchtowerIssue::WeakPassword,
-                );
+                record_lookout_issue(&mut report, item_id, &record, LookoutIssue::WeakPassword);
             }
             if record.item_type == ItemType::Login && record.url.is_some() && record.totp.is_none()
             {
-                record_watchtower_issue(
+                record_lookout_issue(
                     &mut report,
                     item_id,
                     &record,
-                    WatchtowerIssue::MissingTwoFactor,
+                    LookoutIssue::MissingTwoFactor,
                 );
             }
             match &record.details {
@@ -626,18 +621,18 @@ impl Vault {
                             .saturating_mul(12)
                             .saturating_add(i64::from(current_month).saturating_sub(1));
                         if card_month <= current_month {
-                            record_watchtower_issue(
+                            record_lookout_issue(
                                 &mut report,
                                 item_id,
                                 &record,
-                                WatchtowerIssue::Expired,
+                                LookoutIssue::Expired,
                             );
                         } else if card_month <= current_month.saturating_add(2) {
-                            record_watchtower_issue(
+                            record_lookout_issue(
                                 &mut report,
                                 item_id,
                                 &record,
-                                WatchtowerIssue::ExpiringSoon,
+                                LookoutIssue::ExpiringSoon,
                             );
                         }
                     }
@@ -645,18 +640,18 @@ impl Vault {
                 Some(crate::envelope::ItemDetails::ApiCredential(api)) => {
                     if let Some(expires) = api.expires_at_unix {
                         if expires <= now_unix {
-                            record_watchtower_issue(
+                            record_lookout_issue(
                                 &mut report,
                                 item_id,
                                 &record,
-                                WatchtowerIssue::Expired,
+                                LookoutIssue::Expired,
                             );
                         } else if expires <= now_unix.saturating_add(30 * 86_400) {
-                            record_watchtower_issue(
+                            record_lookout_issue(
                                 &mut report,
                                 item_id,
                                 &record,
-                                WatchtowerIssue::ExpiringSoon,
+                                LookoutIssue::ExpiringSoon,
                             );
                         }
                     }
@@ -668,14 +663,14 @@ impl Vault {
             report.reused_passwords = report.reused_passwords.saturating_add(item_ids.len());
             for item_id in item_ids {
                 if let Some(item) = report.items.iter_mut().find(|item| item.item_id == item_id) {
-                    item.issues.push(WatchtowerIssue::ReusedPassword);
+                    item.issues.push(LookoutIssue::ReusedPassword);
                 } else {
                     let (title, item_type) = metadata.get(&item_id).cloned().unwrap_or_default();
-                    report.items.push(WatchtowerItem {
+                    report.items.push(LookoutItem {
                         item_id,
                         title,
                         item_type,
-                        issues: vec![WatchtowerIssue::ReusedPassword],
+                        issues: vec![LookoutIssue::ReusedPassword],
                     });
                 }
             }
@@ -4032,7 +4027,7 @@ fn initialize_with_identity(
     path: &Path,
     enrollment: &NewSlotEnrollment<'_>,
     hybrid_seed: LockedHybridSeed,
-    sync_state: Option<crate::sync::SyncV2LocalState>,
+    sync_state: Option<crate::sync::CloudSyncState>,
 ) -> Result<Vault, VaultError> {
     let dek = LockedKey::generate()?;
     let public_key = derive_public_key_from_seed(&hybrid_seed);
@@ -4206,31 +4201,31 @@ fn unix_year_month(now_unix: i64) -> Result<(i32, u32), VaultError> {
     ))
 }
 
-fn record_watchtower_issue(
-    report: &mut crate::watchtower::WatchtowerReport,
+fn record_lookout_issue(
+    report: &mut crate::lookout::LookoutReport,
     item_id: Uuid,
     record: &VaultRecord,
-    issue: crate::watchtower::WatchtowerIssue,
+    issue: crate::lookout::LookoutIssue,
 ) {
-    use crate::watchtower::{WatchtowerIssue, WatchtowerItem};
+    use crate::lookout::{LookoutIssue, LookoutItem};
     match issue {
-        WatchtowerIssue::ReusedPassword => {
+        LookoutIssue::ReusedPassword => {
             report.reused_passwords = report.reused_passwords.saturating_add(1);
         }
-        WatchtowerIssue::WeakPassword => {
+        LookoutIssue::WeakPassword => {
             report.weak_passwords = report.weak_passwords.saturating_add(1);
         }
-        WatchtowerIssue::MissingTwoFactor => {
+        LookoutIssue::MissingTwoFactor => {
             report.missing_two_factor = report.missing_two_factor.saturating_add(1);
         }
-        WatchtowerIssue::Expired | WatchtowerIssue::ExpiringSoon => {
+        LookoutIssue::Expired | LookoutIssue::ExpiringSoon => {
             report.expiring_or_expired = report.expiring_or_expired.saturating_add(1);
         }
     }
     if let Some(item) = report.items.iter_mut().find(|item| item.item_id == item_id) {
         item.issues.push(issue);
     } else {
-        report.items.push(WatchtowerItem {
+        report.items.push(LookoutItem {
             item_id,
             title: record.title.clone(),
             item_type: record.item_type,

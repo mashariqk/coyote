@@ -1913,14 +1913,20 @@ fn write_cli_checkpoint(
     transport: &Coy2Directory,
     channel: &str,
     superseded: &[[u8; 16]],
-) -> anyhow::Result<coyote_vault_core::sync::SyncCheckpointExport> {
-    let export = vault.export_sync_checkpoint(superseded)?;
+) -> anyhow::Result<(
+    coyote_vault_core::sync::SyncCheckpointExport,
+    BTreeSet<[u8; 32]>,
+)> {
+    let (export, referenced) = vault.export_sync_checkpoint_skipping_blobs(
+        superseded,
+        &transport.existing_blob_ids(channel)?,
+    )?;
     for blob in &export.blobs {
         transport.write_blob(channel, &blob.blob_id, &blob.bytes)?;
     }
     transport.write_operation(channel, &export.token.frame_id, &export.frame)?;
     vault.commit_sync_checkpoint(&export)?;
-    Ok(export)
+    Ok((export, referenced))
 }
 
 fn display_sync_recovery_kit(recovery_key: &str, save_kit: Option<&Path>) -> anyhow::Result<()> {
@@ -2130,13 +2136,9 @@ fn sync_compact_cli(cli: &Cli, dir: Option<&Path>) -> anyhow::Result<()> {
         .into_iter()
         .filter(|id| applied.contains(id))
         .collect::<Vec<_>>();
-    let export = write_cli_checkpoint(&mut session.vault, &transport, &channel, &candidates)?;
+    let (_, referenced) =
+        write_cli_checkpoint(&mut session.vault, &transport, &channel, &candidates)?;
     let compacted = transport.delete_operations(&channel, &candidates)?;
-    let referenced = export
-        .blobs
-        .iter()
-        .map(|blob| blob.blob_id)
-        .collect::<BTreeSet<_>>();
     let reclaimed =
         transport.garbage_collect_blobs(&channel, &referenced, Duration::from_secs(86_400))?;
     println!("Compacted {compacted} operation(s); reclaimed {reclaimed} CAS blob(s)");
@@ -3089,7 +3091,7 @@ fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
         protected_files.push(PathBuf::from(sidecar));
     }
     protected_files.extend(
-        ["sync-outbox-id", "desktop-prefs.json", "coyote.key"]
+        ["desktop-prefs.json", "coyote.key"]
             .iter()
             .map(|name| state_dir.join(name)),
     );
@@ -3179,12 +3181,10 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
             .iter()
             .any(|key| fs::canonicalize(key).is_ok_and(|key| key == canonical_path))
         || state_dir.as_ref().is_some_and(|directory| {
-            ["sync-outbox-id", "desktop-prefs.json", "coyote.key"]
-                .iter()
-                .any(|name| {
-                    resolve_with_existing_ancestor(&directory.join(name))
-                        .is_ok_and(|protected| protected == canonical_path)
-                })
+            ["desktop-prefs.json", "coyote.key"].iter().any(|name| {
+                resolve_with_existing_ancestor(&directory.join(name))
+                    .is_ok_and(|protected| protected == canonical_path)
+            })
         });
     if overlaps || canonical_overlap {
         bail!("input file overlaps vault or keyfile material");

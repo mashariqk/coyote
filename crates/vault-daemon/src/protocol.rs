@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub const DAEMON_PROTOCOL_REVISION: u32 = 9;
+pub const DAEMON_PROTOCOL_REVISION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,25 +29,18 @@ pub enum SessionState {
 #[serde(deny_unknown_fields)]
 pub struct DaemonStatus {
     pub state: SessionState,
-    #[serde(default)]
     pub daemon_version: String,
-    #[serde(default)]
     pub protocol_revision: u32,
     pub biometric_backend: String,
     pub biometric_available: bool,
-    #[serde(default)]
     pub keychain_backend: String,
-    #[serde(default)]
     pub keychain_available: bool,
-    #[serde(default)]
     pub relay_helper_available: bool,
     pub unlocked_slot_id: Option<Uuid>,
     pub vault_path: Option<PathBuf>,
     pub item_count: Option<usize>,
     pub public_key_fingerprint: Option<String>,
-    #[serde(default)]
     pub vault_generation: u64,
-    #[serde(default)]
     pub auto_sync_enabled: bool,
     pub auto_sync_dir: Option<PathBuf>,
     pub last_synced_unix: Option<i64>,
@@ -66,7 +59,6 @@ pub struct VaultInspectionView {
     pub keychain_available: bool,
     pub keychain_backend: String,
     pub keychain_key_enrolled: bool,
-    #[serde(default)]
     pub has_human_password_slot: bool,
     pub biometric_enrolled: bool,
     pub biometric_requires_yubikey: bool,
@@ -206,7 +198,6 @@ pub struct FactorCredentials {
     pub master_password: SensitiveString,
     #[zeroize(skip)]
     pub keyfile_paths: Vec<PathBuf>,
-    #[serde(default)]
     #[zeroize(skip)]
     pub default_keyfile_path: Option<PathBuf>,
     pub use_yubikey: bool,
@@ -290,7 +281,6 @@ pub struct CustomFieldInput {
     pub label: String,
     pub kind: CustomFieldKind,
     pub value: Option<SensitiveString>,
-    #[serde(default)]
     pub existing_index: Option<usize>,
 }
 
@@ -504,7 +494,7 @@ pub enum CopySecretField {
     CustomField { index: usize },
 }
 
-pub type WatchtowerReportView = coyote_vault_core::watchtower::WatchtowerReport;
+pub type LookoutReportView = coyote_vault_core::lookout::LookoutReport;
 pub type OnePuxImportReportView = crate::import_1pux::OnePuxImportReport;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,7 +525,6 @@ pub struct SyncReportView {
     pub inserted: usize,
     pub merged: usize,
     pub unchanged: usize,
-    #[serde(default)]
     pub skipped_invalid: usize,
 }
 
@@ -568,7 +557,6 @@ pub enum DaemonRequest {
         qr_code: SensitiveString,
         qr_passphrase: Option<SensitiveString>,
         restore_keyfile_path: Option<PathBuf>,
-        #[serde(default)]
         enroll_in_keychain: bool,
         use_yubikey: bool,
         yubikey_serial: Option<u32>,
@@ -596,12 +584,7 @@ pub enum DaemonRequest {
         label: String,
         keyfile_path: Option<PathBuf>,
         generate_keyfile: bool,
-        #[serde(default)]
         store_in_keychain: bool,
-    },
-    MigrateKeyfileToKeychain {
-        current: FactorCredentials,
-        shred_source_files: bool,
     },
     ListItems {
         folder_id: Option<Uuid>,
@@ -614,22 +597,15 @@ pub enum DaemonRequest {
         title: String,
         username: String,
         password: SensitiveString,
-        #[serde(default)]
         item_type: ItemType,
-        #[serde(default)]
         totp: Option<SensitiveString>,
-        #[serde(default)]
         details: Option<ItemDetailsInput>,
-        #[serde(default)]
         custom_fields: Vec<CustomFieldInput>,
         url: Option<String>,
         notes: Option<String>,
         folder_id: Option<Uuid>,
-        #[serde(default)]
         favorite: bool,
-        #[serde(default)]
         personal_folder_id: Option<Uuid>,
-        #[serde(default)]
         tags: Vec<String>,
     },
     UpdateItem {
@@ -637,22 +613,15 @@ pub enum DaemonRequest {
         title: String,
         username: String,
         password: Option<SensitiveString>,
-        #[serde(default)]
         item_type: ItemType,
-        #[serde(default)]
         totp: Option<SensitiveString>,
-        #[serde(default)]
         details: Option<ItemDetailsInput>,
-        #[serde(default)]
         custom_fields: Option<Vec<CustomFieldInput>>,
         url: Option<String>,
         notes: Option<String>,
         folder_id: Option<Uuid>,
-        #[serde(default)]
         favorite: bool,
-        #[serde(default)]
         personal_folder_id: Option<Uuid>,
-        #[serde(default)]
         tags: Vec<String>,
     },
     DeleteItem {
@@ -757,24 +726,8 @@ pub enum DaemonRequest {
         member_fingerprint: String,
         out_path: PathBuf,
     },
-    SyncOutFolderToPath {
-        folder_id: Uuid,
-        out_path: PathBuf,
-    },
-    SyncInFolderFromPath {
-        input_path: PathBuf,
-    },
-    SyncExportToPath {
-        out_path: PathBuf,
-    },
-    SyncMergeFromPath {
-        input_path: PathBuf,
-    },
     SyncDirectory {
         sync_dir: PathBuf,
-        folder_id: Option<Uuid>,
-    },
-    RelaySync {
         folder_id: Option<Uuid>,
     },
     SetRelayToken {
@@ -799,7 +752,7 @@ pub enum DaemonRequest {
         public_key: Option<String>,
         private_key: Option<SensitiveString>,
     },
-    AuditWatchtower,
+    AuditLookout,
     CopyItemSecret {
         id: Uuid,
         field: CopySecretField,
@@ -837,7 +790,7 @@ pub enum DaemonRequest {
         enabled: bool,
     },
     GetAutoSyncStatus,
-    InitSyncV2 {
+    InitCloudSync {
         sync_dir: PathBuf,
         master_password: SensitiveString,
         enable_auto_sync: bool,
@@ -893,7 +846,6 @@ pub enum DaemonResponse {
         slot_id: Uuid,
         item_count: usize,
         state: SessionState,
-        #[serde(default)]
         used_keychain: bool,
     },
     Locked {
@@ -904,10 +856,6 @@ pub enum DaemonResponse {
         keyfile_path: Option<PathBuf>,
         stored_in_keychain: bool,
         public_key: RecipientKeyBundle,
-    },
-    KeyfileMigrated {
-        slot_id: Uuid,
-        shredded_paths: Vec<PathBuf>,
     },
     Items {
         items: Vec<ItemSummaryView>,
@@ -999,8 +947,8 @@ pub enum DaemonResponse {
         public_key: String,
         fingerprint: String,
     },
-    Watchtower {
-        report: WatchtowerReportView,
+    Lookout {
+        report: LookoutReportView,
     },
     SecretValue {
         value: SensitiveString,
@@ -1017,7 +965,7 @@ pub enum DaemonResponse {
         last_synced_unix: Option<i64>,
         last_error: Option<String>,
     },
-    SyncV2Initialized {
+    CloudSyncInitialized {
         sync_dir: PathBuf,
         blind_channel_id: String,
         sync_recovery_key: SensitiveString,
@@ -1105,7 +1053,6 @@ impl Drop for DaemonRequest {
                 current.zeroize();
                 qr_passphrase.zeroize();
             }
-            Self::MigrateKeyfileToKeychain { current, .. } => current.zeroize(),
             Self::UnlockWithRecoveryQr {
                 master_password,
                 qr_code,
@@ -1240,7 +1187,7 @@ impl Drop for DaemonRequest {
                 new_fido2_pin.zeroize();
             }
             Self::SetRelayToken { token } => token.zeroize(),
-            Self::InitSyncV2 {
+            Self::InitCloudSync {
                 master_password, ..
             }
             | Self::RotateSyncChannel {
@@ -1296,16 +1243,11 @@ impl Drop for DaemonRequest {
             | Self::ExportPubkey
             | Self::ListSharedFolders
             | Self::AcceptFolderInviteFromPath { .. }
-            | Self::SyncOutFolderToPath { .. }
-            | Self::SyncInFolderFromPath { .. }
-            | Self::SyncExportToPath { .. }
-            | Self::SyncMergeFromPath { .. }
             | Self::SyncDirectory { .. }
-            | Self::RelaySync { .. }
             | Self::ClearRelayToken
             | Self::ListPersonalFolders
             | Self::DeletePersonalFolder { .. }
-            | Self::AuditWatchtower
+            | Self::AuditLookout
             | Self::CopyItemSecret { .. }
             | Self::RevealItemSecret { .. }
             | Self::TrashItem { .. }
@@ -1392,10 +1334,10 @@ impl Drop for DaemonResponse {
                 public_key.zeroize();
                 fingerprint.zeroize();
             }
-            Self::Watchtower { report } => report.zeroize(),
+            Self::Lookout { report } => report.zeroize(),
             Self::SecretValue { value } => value.zeroize(),
             Self::AutoSyncConfigured { last_error, .. } => last_error.zeroize(),
-            Self::SyncV2Initialized {
+            Self::CloudSyncInitialized {
                 sync_recovery_key,
                 blind_channel_id,
                 ..
@@ -1418,7 +1360,6 @@ impl Drop for DaemonResponse {
             | Self::SlotAdded { .. }
             | Self::PasswordRotated { .. }
             | Self::BiometricEnrolled { .. }
-            | Self::KeyfileMigrated { .. }
             | Self::FolderCreated { .. }
             | Self::FolderAccepted { .. }
             | Self::SyncReport { .. }

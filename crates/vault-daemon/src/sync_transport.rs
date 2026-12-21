@@ -23,7 +23,6 @@ pub const RELAY_HELPER_PROTOCOL_VERSION: u32 = 1;
 pub const RELAY_TOKEN_SERVICE: &str = "coyote.vault.relay-token.v1";
 pub const MAX_RELAY_FRAME_BYTES: usize =
     (coyote_vault_core::sync::MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES / 3) * 4 + 131_072;
-const MAX_DIRECTORY_OUTBOX_FILES: usize = 128;
 const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn validate_relay_token(token: &str) -> Result<Zeroizing<String>, VaultError> {
@@ -56,7 +55,6 @@ pub struct TransportBundleEnvelope {
     pub version: u32,
     pub channel_id_hex: String,
     pub channel_kind: SyncChannelKind,
-    pub sender_outbox_id: Uuid,
     pub bundle_id: Uuid,
     pub payload_json: String,
 }
@@ -84,6 +82,23 @@ pub trait SyncTransport: Send + Sync {
     ) -> Result<Vec<TransportBundleEnvelope>, VaultError>;
 }
 
+fn validate_transport_envelope(
+    envelope: &TransportBundleEnvelope,
+    expected_channel: Option<&str>,
+) -> Result<(), VaultError> {
+    if envelope.version != FORMAT_VERSION
+        || envelope.payload_json.len() > MAX_RELAY_FRAME_BYTES
+        || expected_channel.is_some_and(|channel| envelope.channel_id_hex != channel)
+    {
+        return Err(VaultError::Serialization);
+    }
+    let channel = SyncChannelId::from_hex(&envelope.channel_id_hex)?;
+    if channel.to_hex() != envelope.channel_id_hex {
+        return Err(VaultError::Serialization);
+    }
+    Ok(())
+}
+
 pub fn is_invalid_peer_bundle_error(error: &VaultError) -> bool {
     matches!(
         error,
@@ -91,34 +106,8 @@ pub fn is_invalid_peer_bundle_error(error: &VaultError) -> bool {
     )
 }
 
-pub fn sender_outbox_id(state_dir: &Path) -> Result<Uuid, VaultError> {
-    let id_path = state_dir.join("sync-outbox-id");
-    match fs::symlink_metadata(&id_path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 128 {
-                return Err(VaultError::Crypto("invalid sync outbox identity file"));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(VaultError::Io(error)),
-    }
-    match fs::read_to_string(&id_path) {
-        Ok(text) => text
-            .trim_ascii()
-            .parse::<Uuid>()
-            .map_err(|_| VaultError::Serialization),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            crate::biometrics::create_private_directory(state_dir)?;
-            let id = Uuid::new_v4();
-            crate::ipc::write_new_private_file(&id_path, id.to_string().as_bytes())?;
-            Ok(id)
-        }
-        Err(error) => Err(VaultError::Io(error)),
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct AutoSyncSettings {
     pub enabled: bool,
     pub sync_dir: Option<PathBuf>,
@@ -174,265 +163,6 @@ pub fn store_auto_sync_settings(
 }
 
 pub type ObservedPeers = BTreeMap<(Option<Uuid>, PathBuf), (u64, Option<SystemTime>, bool)>;
-
-pub struct DirectorySyncTransport {
-    sync_root: PathBuf,
-    sender_outbox_id: Uuid,
-}
-
-impl DirectorySyncTransport {
-    pub fn new(sync_root: PathBuf, state_dir: &Path) -> Result<Self, VaultError> {
-        let metadata = fs::symlink_metadata(&sync_root)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(VaultError::Crypto("sync root must be a real directory"));
-        }
-        let sync_root = fs::canonicalize(sync_root)?;
-        let sender_outbox_id = sender_outbox_id(state_dir)?;
-        Ok(Self {
-            sync_root,
-            sender_outbox_id,
-        })
-    }
-
-    pub fn sender_outbox_id(&self) -> Uuid {
-        self.sender_outbox_id
-    }
-
-    fn channel_directory(&self, channel_id_hex: &str) -> Result<PathBuf, VaultError> {
-        let channel = SyncChannelId::from_hex(channel_id_hex)?;
-        Ok(self.sync_root.join(channel.to_hex()))
-    }
-
-    fn validate_envelope(
-        envelope: &TransportBundleEnvelope,
-        expected_channel: Option<&str>,
-    ) -> Result<(), VaultError> {
-        if envelope.version != FORMAT_VERSION
-            || envelope.payload_json.len() > MAX_RELAY_FRAME_BYTES
-            || expected_channel.is_some_and(|channel| envelope.channel_id_hex != channel)
-        {
-            return Err(VaultError::Serialization);
-        }
-        let channel = SyncChannelId::from_hex(&envelope.channel_id_hex)?;
-        if channel.to_hex() != envelope.channel_id_hex {
-            return Err(VaultError::Serialization);
-        }
-        Ok(())
-    }
-
-    pub fn pull_stable(
-        &self,
-        folder_id: Option<Uuid>,
-        channel_id_hex: &str,
-        observed: &mut ObservedPeers,
-    ) -> Result<Vec<(TransportBundleEnvelope, PathBuf)>, VaultError> {
-        let directory = self.channel_directory(channel_id_hex)?;
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(VaultError::Io(error)),
-        };
-        let mut paths = entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                path.extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("coyotesync"))
-                    && path
-                        .file_name()
-                        .is_some_and(|name| !name.to_string_lossy().contains(".tmp-"))
-            })
-            .collect::<Vec<_>>();
-        paths.sort();
-        paths.truncate(MAX_DIRECTORY_OUTBOX_FILES);
-        let mut seen = BTreeSet::new();
-        let mut bundles = Vec::new();
-        for path in paths {
-            let key = (folder_id, path.clone());
-            seen.insert(key.clone());
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.file_type().is_symlink()
-                || !metadata.is_file()
-                || metadata.len() > MAX_RELAY_FRAME_BYTES as u64
-                || path
-                    .file_stem()
-                    .is_some_and(|stem| stem.to_string_lossy() == self.sender_outbox_id.to_string())
-            {
-                continue;
-            }
-            let signature = (metadata.len(), metadata.modified().ok());
-            let stable = observed
-                .get(&key)
-                .is_some_and(|previous| previous.0 == signature.0 && previous.1 == signature.1);
-            let state = observed
-                .entry(key)
-                .or_insert((signature.0, signature.1, false));
-            if state.0 != signature.0 || state.1 != signature.1 {
-                *state = (signature.0, signature.1, false);
-                continue;
-            }
-            if state.2 || !stable {
-                continue;
-            }
-            match read_directory_bundle(channel_id_hex, &path) {
-                Some(envelope) => bundles.push((envelope, path)),
-                None => state.2 = true,
-            }
-        }
-        observed.retain(|key, _| key.0 != folder_id || seen.contains(key));
-        Ok(bundles)
-    }
-}
-
-fn read_directory_bundle(channel_id_hex: &str, path: &Path) -> Option<TransportBundleEnvelope> {
-    let before = fs::symlink_metadata(path).ok()?;
-    if before.file_type().is_symlink()
-        || !before.is_file()
-        || before.len() > MAX_RELAY_FRAME_BYTES as u64
-    {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_RELAY_FRAME_BYTES as u64 {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.dev() != metadata.dev() || before.ino() != metadata.ino() {
-            return None;
-        }
-    }
-    let capacity = usize::try_from(metadata.len()).ok()?;
-    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-    if file
-        .take((MAX_RELAY_FRAME_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() > MAX_RELAY_FRAME_BYTES
-    {
-        return None;
-    }
-    let envelope = serde_json::from_slice::<TransportBundleEnvelope>(&bytes).ok()?;
-    DirectorySyncTransport::validate_envelope(&envelope, Some(channel_id_hex)).ok()?;
-    Some(envelope)
-}
-
-impl SyncTransport for DirectorySyncTransport {
-    fn pull_stable_bundles(
-        &self,
-        folder_id: Option<Uuid>,
-        channel_id_hex: &str,
-        observed: &mut ObservedPeers,
-    ) -> Result<Vec<(TransportBundleEnvelope, Option<PathBuf>)>, VaultError> {
-        Ok(self
-            .pull_stable(folder_id, channel_id_hex, observed)?
-            .into_iter()
-            .map(|(envelope, path)| (envelope, Some(path)))
-            .collect())
-    }
-
-    fn transport_name(&self) -> &'static str {
-        "directory-outbox"
-    }
-
-    fn push_bundle(&self, envelope: &TransportBundleEnvelope) -> Result<(), VaultError> {
-        Self::validate_envelope(envelope, Some(&envelope.channel_id_hex))?;
-        let directory = self.channel_directory(&envelope.channel_id_hex)?;
-        crate::biometrics::create_private_directory(&directory)?;
-        let serialized = Zeroizing::new(
-            serde_json::to_vec_pretty(envelope).map_err(|_| VaultError::Serialization)?,
-        );
-        if serialized.len() > MAX_RELAY_FRAME_BYTES {
-            return Err(VaultError::Crypto("sync envelope exceeds transport limit"));
-        }
-        let temporary = directory.join(format!("{}.tmp-{}", self.sender_outbox_id, Uuid::new_v4()));
-        crate::ipc::write_new_private_file(&temporary, serialized.as_slice())?;
-        let destination = directory.join(format!("{}.coyotesync", self.sender_outbox_id));
-        if let Err(error) = fs::rename(&temporary, &destination) {
-            let _ = fs::remove_file(&temporary);
-            return Err(VaultError::Io(error));
-        }
-        Ok(())
-    }
-
-    fn pull_bundles(
-        &self,
-        channel_id_hex: &str,
-    ) -> Result<Vec<TransportBundleEnvelope>, VaultError> {
-        let directory = self.channel_directory(channel_id_hex)?;
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(VaultError::Io(error)),
-        };
-        let mut paths = entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                path.extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("coyotesync"))
-                    && fs::symlink_metadata(path).is_ok_and(|metadata| {
-                        metadata.is_file()
-                            && !metadata.file_type().is_symlink()
-                            && metadata.len() <= MAX_RELAY_FRAME_BYTES as u64
-                    })
-            })
-            .collect::<Vec<_>>();
-        paths.sort();
-        paths.truncate(MAX_DIRECTORY_OUTBOX_FILES);
-        let mut bundles = Vec::new();
-        for path in paths {
-            let Ok(pre_metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if pre_metadata.file_type().is_symlink()
-                || !pre_metadata.is_file()
-                || pre_metadata.len() > MAX_RELAY_FRAME_BYTES as u64
-            {
-                continue;
-            }
-            let Ok(file) = fs::File::open(&path) else {
-                continue;
-            };
-            let Ok(metadata) = file.metadata() else {
-                continue;
-            };
-            if !metadata.is_file() || metadata.len() > MAX_RELAY_FRAME_BYTES as u64 {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if pre_metadata.dev() != metadata.dev() || pre_metadata.ino() != metadata.ino() {
-                    continue;
-                }
-            }
-            let Ok(capacity) = usize::try_from(metadata.len()) else {
-                continue;
-            };
-            let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-            if file
-                .take((MAX_RELAY_FRAME_BYTES as u64).saturating_add(1))
-                .read_to_end(&mut bytes)
-                .is_err()
-                || bytes.len() > MAX_RELAY_FRAME_BYTES
-            {
-                continue;
-            }
-            let Ok(envelope) = serde_json::from_slice::<TransportBundleEnvelope>(&bytes) else {
-                continue;
-            };
-            if Self::validate_envelope(&envelope, Some(channel_id_hex)).is_ok() {
-                bundles.push(envelope);
-            }
-        }
-        Ok(bundles)
-    }
-}
 
 #[derive(Clone)]
 pub struct Coy2Directory {
@@ -641,7 +371,7 @@ impl Coy2Directory {
         &self,
         channel: &str,
         capsule_id: &[u8; 16],
-    ) -> Result<Vec<coyote_vault_core::sync::SyncV2Frame>, VaultError> {
+    ) -> Result<Vec<coyote_vault_core::sync::CloudSyncFrame>, VaultError> {
         let mut frames = Vec::new();
         for path in self.operation_paths(channel)? {
             let id = path
@@ -653,8 +383,11 @@ impl Coy2Directory {
             if id == *capsule_id {
                 continue;
             }
-            let bytes = read_coy2_file(&path, coyote_vault_core::sync::MAX_CHECKPOINT_BYTES)?;
-            frames.push(coyote_vault_core::sync::SyncV2Frame { id, bytes });
+            match read_coy2_file(&path, coyote_vault_core::sync::MAX_CHECKPOINT_BYTES) {
+                Ok(bytes) => frames.push(coyote_vault_core::sync::CloudSyncFrame { id, bytes }),
+                Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(frames)
     }
@@ -666,7 +399,7 @@ impl Coy2Directory {
         applied: &BTreeSet<[u8; 16]>,
         scope: Option<Uuid>,
         observed: &mut ObservedPeers,
-    ) -> Result<Vec<(coyote_vault_core::sync::SyncV2Frame, PathBuf)>, VaultError> {
+    ) -> Result<Vec<(coyote_vault_core::sync::CloudSyncFrame, PathBuf)>, VaultError> {
         let mut output = Vec::new();
         let mut seen = BTreeSet::new();
         for path in self.operation_paths(channel)? {
@@ -700,7 +433,11 @@ impl Coy2Directory {
             }
             match read_coy2_file(&path, coyote_vault_core::sync::MAX_CHECKPOINT_BYTES) {
                 Ok(bytes) => {
-                    output.push((coyote_vault_core::sync::SyncV2Frame { id, bytes }, path))
+                    output.push((coyote_vault_core::sync::CloudSyncFrame { id, bytes }, path))
+                }
+                Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    seen.remove(&(scope, path.clone()));
+                    state.2 = false;
                 }
                 Err(_) => state.2 = true,
             }
@@ -738,8 +475,13 @@ impl Coy2Directory {
             {
                 continue;
             }
-            let bytes = read_coy2_file(&path, coyote_vault_core::sync::CAS_BLOB_BYTES)?;
-            output.insert(*id, bytes);
+            match read_coy2_file(&path, coyote_vault_core::sync::CAS_BLOB_BYTES) {
+                Ok(bytes) => {
+                    output.insert(*id, bytes);
+                }
+                Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(output)
     }
@@ -764,15 +506,45 @@ impl Coy2Directory {
         Ok(ids)
     }
 
+    pub fn existing_blob_ids(&self, channel: &str) -> Result<BTreeSet<[u8; 32]>, VaultError> {
+        let directory = self.channel_path(channel)?.join("blobs");
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
+            Err(error) => return Err(VaultError::Io(error)),
+        };
+        let mut ids = BTreeSet::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("cys") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| coyote_vault_core::sync::parse_hex_array::<32>(stem).ok())
+            else {
+                continue;
+            };
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                metadata.is_file()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.len() == coyote_vault_core::sync::CAS_BLOB_BYTES as u64
+            }) {
+                ids.insert(id);
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn delete_operations(&self, channel: &str, ids: &[[u8; 16]]) -> Result<usize, VaultError> {
         let directory = self.channel_path(channel)?.join("ops");
         let mut deleted = 0usize;
         for id in ids {
             let path = directory.join(format!("{}.cys", coyote_vault_core::sync::hex_lower(id)));
-            if fs::symlink_metadata(&path)
-                .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-            {
-                crate::biometrics::zero_wipe_and_remove_file(&path)?;
+            if unlink_ciphertext(&path)? {
                 deleted = deleted.saturating_add(1);
             }
         }
@@ -816,8 +588,9 @@ impl Coy2Directory {
             {
                 continue;
             }
-            crate::biometrics::zero_wipe_and_remove_file(&path)?;
-            reclaimed = reclaimed.saturating_add(1);
+            if unlink_ciphertext(&path)? {
+                reclaimed = reclaimed.saturating_add(1);
+            }
         }
         Ok(reclaimed)
     }
@@ -835,13 +608,27 @@ impl Coy2Directory {
                 if fs::symlink_metadata(&path)
                     .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
                 {
-                    crate::biometrics::zero_wipe_and_remove_file(&path)?;
+                    let _ = unlink_ciphertext(&path)?;
                 }
             }
             fs::remove_dir(child)?;
         }
         fs::remove_dir(directory)?;
         Ok(())
+    }
+}
+
+fn unlink_ciphertext(path: &Path) -> Result<bool, VaultError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(VaultError::Crypto("invalid cloud ciphertext path")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(VaultError::Io(error)),
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(VaultError::Io(error)),
     }
 }
 
@@ -1108,7 +895,7 @@ impl SyncTransport for RelayHelperTransport {
     }
 
     fn push_bundle(&self, envelope: &TransportBundleEnvelope) -> Result<(), VaultError> {
-        DirectorySyncTransport::validate_envelope(envelope, Some(&envelope.channel_id_hex))?;
+        validate_transport_envelope(envelope, Some(&envelope.channel_id_hex))?;
         let request = RelayHelperRequest::Push {
             auth_token: SensitiveString::new(self.auth_token.as_str()),
             envelope: envelope.clone(),
@@ -1132,8 +919,7 @@ impl SyncTransport for RelayHelperTransport {
             RelayHelperResponse::Bundles { bundles } => Ok(bundles
                 .into_iter()
                 .filter(|envelope| {
-                    DirectorySyncTransport::validate_envelope(envelope, Some(channel_id_hex))
-                        .is_ok()
+                    validate_transport_envelope(envelope, Some(channel_id_hex)).is_ok()
                 })
                 .collect()),
             _ => Err(VaultError::Serialization),

@@ -8,8 +8,8 @@ const invoke = window.__TAURI__.core.invoke;
 const byId = (id) => document.getElementById(id);
 byId("coyote-logo-image").setAttribute("href", COYOTE_ICON_DATA);
 document.querySelectorAll("[data-coyote-artwork]").forEach((image) => { image.src = COYOTE_ICON_DATA; });
-const views = ["auth", "vault", "watchtower", "files", "folders", "security"];
-const titles = { auth: "Welcome to Coyote", vault: "Your vault", watchtower: "Watchtower", files: "Encrypted files", folders: "Shared folders", security: "Security & sync" };
+const views = ["auth", "vault", "lookout", "files", "folders", "security"];
+const titles = { auth: "Welcome to Coyote", vault: "Your vault", lookout: "Lookout", files: "Encrypted files", folders: "Shared folders", security: "Security & sync" };
 let bootstrap = { platform: "other" };
 let inspection = null;
 let sessionState = null;
@@ -122,6 +122,12 @@ function filename(value) {
   return value.split(/[\\/]/).pop() || value;
 }
 
+function friendlyVaultTitle(path) {
+  if (!path || filename(path).toLowerCase() === "coyote.vault") return "Personal Vault";
+  const name = filename(path).replace(/\.vault$/i, "").replace(/[-_]+/g, " ").trim();
+  return `${name.replace(/\b\w/g, (character) => character.toUpperCase())} Vault`;
+}
+
 function keychainName() {
   if (bootstrap.platform === "macos") return "macOS Keychain";
   if (bootstrap.platform === "windows") return "Windows Credential Store (DPAPI)";
@@ -226,6 +232,9 @@ function setSecretField(id, value, present) {
 
 function renderTypeFields() {
   const type = byId("item-type").value;
+  const preview = itemAvatar(type);
+  byId("item-type-avatar").className = preview.className;
+  byId("item-type-avatar").replaceChildren(...preview.childNodes);
   document.querySelectorAll("[data-item-group]").forEach((group) => {
     group.hidden = group.dataset.itemGroup !== type;
     group.querySelectorAll("input, select, textarea").forEach((control) => { control.disabled = group.hidden; });
@@ -259,6 +268,16 @@ function customFieldsInput() {
   });
 }
 
+function setTechnicalFieldAttributes(input) {
+  input.autocomplete = "off";
+  input.autocorrect = false;
+  input.autocapitalize = "off";
+  input.spellcheck = false;
+  input.setAttribute("autocorrect", "off");
+  input.setAttribute("autocapitalize", "off");
+  input.setAttribute("spellcheck", "false");
+}
+
 function addCustomField(field = null, existingIndex = null) {
   const list = byId("custom-field-list");
   if (list.children.length >= 32) {
@@ -288,6 +307,7 @@ function addCustomField(field = null, existingIndex = null) {
   valueWrap.className = "password-field";
   let value = document.createElement("input");
   value.dataset.customValue = "true";
+  setTechnicalFieldAttributes(value);
   value.setAttribute("aria-label", "Custom field value");
   value.type = kind.value === "hidden" ? "password" : "text";
   value.value = field?.value || "";
@@ -311,6 +331,7 @@ function addCustomField(field = null, existingIndex = null) {
       value.placeholder = kind.value === "hidden" && !previousValue ? "••••••••••••" : "";
     }
     value.dataset.customValue = "true";
+    setTechnicalFieldAttributes(value);
     value.dataset.present = String(kind.value === "item_link" || previous.dataset.present === "true");
     value.dataset.dirty = "true";
     if (previous.id) value.id = previous.id;
@@ -329,7 +350,9 @@ function addCustomField(field = null, existingIndex = null) {
     if (kind.value === "hidden") await copyFieldSecret(value.id, null, "Hidden field copied.");
     else await copyPublicText(value.value, "Custom field copied.");
   }, "icon");
-  const remove = makeButton("Remove", () => { value.value = ""; row.remove(); }, "danger");
+  const remove = makeButton("×", () => { value.value = ""; row.remove(); }, "icon-danger");
+  remove.setAttribute("aria-label", "Remove custom field");
+  remove.title = "Remove custom field";
   kind.addEventListener("change", syncKind);
   row.append(label, kind, valueWrap, copy, remove);
   list.append(row);
@@ -444,7 +467,7 @@ function showView(name, preserveNotices = false) {
   for (const view of views) byId(`${view}-view`).hidden = view !== name;
   byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
   renderSidebar();
-  if (name === "watchtower" && sessionState === "unlocked") runWatchtower();
+  if (name === "lookout" && sessionState === "unlocked") runLookout();
 }
 
 function selectAuthMode(mode) {
@@ -452,7 +475,6 @@ function selectAuthMode(mode) {
   authMode = mode;
   if (mode === "init" && !customInitVaultPath) {
     setPathInput("init-vault-path", bootstrap.suggested_init_vault_path || bootstrap.default_vault_path);
-    byId("init-vault-friendly").textContent = formatFriendlyPath(pathValue("init-vault-path"));
   }
   const unlock = mode === "unlock";
   byId("unlock-panel").hidden = !unlock;
@@ -480,9 +502,7 @@ async function inspectSelectedVault() {
 function renderAuth() {
   if (!inspection) return;
   const vaultPath = inspection.vault_path || pathValue("unlock-vault-path");
-  byId("unlock-vault-name").textContent = filename(vaultPath);
-  byId("unlock-vault-friendly").textContent = formatFriendlyPath(vaultPath);
-  byId("init-vault-friendly").textContent = formatFriendlyPath(pathValue("init-vault-path"));
+  byId("unlock-vault-name").textContent = friendlyVaultTitle(vaultPath);
   const bioName = biometricName();
   const hero = inspection.biometric_available && inspection.biometric_enrolled && !desktopPreferences.lock_requires_password;
   byId("biometric-hero").hidden = !hero;
@@ -853,7 +873,7 @@ function startTotp() {
 
 byId("copy-totp").addEventListener("click", async () => {
   if (!totpSnapshot) await refreshTotpCode();
-  if (totpSnapshot?.code) await copy_secret(totpSnapshot.code, "2FA code copied; clipboard clears in 20 seconds.");
+  if (totpSnapshot?.code) await copy_secret(totpSnapshot.code, `2FA code copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
   else notify("No 2FA code is available.", true);
 });
 
@@ -884,7 +904,7 @@ async function loadPasswordHistory() {
       const actions = document.createElement("div");
       actions.className = "row";
       actions.append(
-        makeButton("Copy", () => copy_secret(entry.password, "Previous password copied; clipboard clears in 20 seconds."), "icon")
+        makeButton("Copy", () => copy_secret(entry.password, `Previous password copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`), "icon")
       );
       if (["login", "ssh_key", "api_credential"].includes(byId("item-type").value)) actions.append(
         makeButton("Restore", () => {
@@ -1033,9 +1053,6 @@ async function refreshSlots() {
   const response = await invoke("list_slots");
   currentSlots = response.slots;
   const humanSlots = currentSlots.filter((slot) => !slot.label.startsWith("biometric:"));
-  const needsKeychainUpgrade = bootstrap.keychain_available && humanSlots.length > 0 && !humanSlots.some((slot) => slot.keychain_backed) && humanSlots.some((slot) => slot.requires_keyfile);
-  byId("keychain-migration-banner").hidden = !needsKeychainUpgrade;
-  byId("keychain-migration-copy").textContent = `Move your device key into ${keychainName()} and securely zero-wipe the raw .key file from disk.`;
   const list = byId("slot-list");
   clearChildren(list);
   for (const slot of currentSlots) {
@@ -1078,7 +1095,7 @@ async function refreshAll() {
   populateLocationSelects();
   renderSidebar();
   renderItems();
-  byId("active-vault-name").textContent = filename(currentStatus?.vault_path || pathValue("unlock-vault-path"));
+  byId("active-vault-name").textContent = friendlyVaultTitle(currentStatus?.vault_path || pathValue("unlock-vault-path"));
 }
 
 function friendlyError(error) {
@@ -1319,6 +1336,18 @@ function updatePasswordHint() {
   else if (first.length < 12) byId("password-match-hint").textContent = "Passwords match. A longer password is easier to remember and harder to guess.";
   else byId("password-match-hint").textContent = "Passwords match.";
 }
+byId("choose-init-sync-dir").addEventListener("click", async () => {
+  try {
+    const selected = await invoke("choose_directory", { prompt: "Choose a shared folder for encrypted multi-device sync" });
+    if (selected) setPathInput("init-sync-dir", selected);
+    byId("clear-init-sync-dir").hidden = !selected;
+  } catch (error) { notify(friendlyError(error), true); }
+});
+byId("clear-init-sync-dir").addEventListener("click", () => {
+  setPathInput("init-sync-dir", "");
+  byId("clear-init-sync-dir").hidden = true;
+});
+
 byId("init-password").addEventListener("input", updatePasswordHint);
 byId("init-confirm").addEventListener("input", updatePasswordHint);
 byId("init-manual-keyfile").addEventListener("change", () => {
@@ -1360,7 +1389,16 @@ byId("init-form").addEventListener("submit", async (event) => {
     setPathInput("unlock-vault-path", pathValue("init-vault-path"));
     userSwitchedVault = false;
     await Promise.all([refreshStatus(), inspectSelectedVault(), refreshSlots()]);
-    showEmergency(created);
+    const syncDir = pathValue("init-sync-dir");
+    if (syncDir) {
+      const syncResponse = await invoke("init_cloud_sync", { syncDir, masterPassword: password, enableAutoSync: true });
+      closeAllModals();
+      showView("vault");
+      await refreshAll();
+      showSyncRecoveryKit(syncResponse, true);
+    } else {
+      showEmergency(created);
+    }
     if (postInitWarning) notify(postInitWarning);
     customInitVaultPath = false;
   } catch (error) {
@@ -1444,7 +1482,6 @@ document.querySelectorAll("[data-picker]").forEach((button) => {
         }
         if (button.dataset.target === "init-vault-path") {
           customInitVaultPath = true;
-          byId("init-vault-friendly").textContent = formatFriendlyPath(selected);
           if (pathValue("init-keyfile")) {
             const warning = await invoke("check_risky_keyfile_path", { vaultPath: selected, keyfilePath: pathValue("init-keyfile") });
             byId("init-keyfile-warning").hidden = !warning;
@@ -1542,7 +1579,7 @@ byId("copy-password").addEventListener("click", async () => {
     await copyFieldSecret("item-password", async () => {
       const response = await invoke("get_item", { id: currentItem.id, reveal: true });
       return response.item.password || "";
-    }, "Password copied; clipboard clears in 20 seconds.");
+    }, `Password copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
   } catch (error) { notify(friendlyError(error), true); }
 });
 
@@ -1559,15 +1596,15 @@ function revealedDetailValue(field) {
 }
 
 for (const [inputId, field, label] of [["card-number", "card_number", "Card number"], ["card-cvv", "cvv", "CVV"], ["card-pin", "pin", "PIN"], ["identity-id", "id_number", "Identity document number"]]) {
-  byId(`copy-${inputId}`).addEventListener("click", () => copyFieldSecret(inputId, () => revealedDetailValue(field), `${label} copied; clipboard clears in 20 seconds.`));
+  byId(`copy-${inputId}`).addEventListener("click", () => copyFieldSecret(inputId, () => revealedDetailValue(field), `${label} copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`));
 }
-byId("copy-ssh-private").addEventListener("click", () => copyFieldSecret("ssh-private-key", () => revealedDetailValue("private_key"), "Private key copied; clipboard clears in 20 seconds."));
+byId("copy-ssh-private").addEventListener("click", () => copyFieldSecret("ssh-private-key", () => revealedDetailValue("private_key"), `Private key copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`));
 byId("copy-ssh-public").addEventListener("click", () => copyPublicText(byId("ssh-public-key").value, "Public key copied."));
 byId("copy-api-key").addEventListener("click", () => copyPublicText(byId("api-access-key-id").value, "Key ID copied."));
 byId("copy-note").addEventListener("click", async () => {
   const value = byId("item-notes").value;
   if (!value) { notify("No note to copy."); return; }
-  await copy_secret(value, "Note copied; clipboard clears in 20 seconds.");
+  await copy_secret(value, `Note copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
 });
 byId("clear-totp").addEventListener("click", () => {
   const input = byId("item-totp");
@@ -1764,156 +1801,6 @@ byId("accept-invite-action").addEventListener("click", async () => {
   if (!inputPath) return;
   try { await invoke("accept_folder_invite", { inputPath }); await refreshFolders(); notify("Folder invite accepted."); } catch (error) { notify(friendlyError(error), true); }
 });
-byId("folder-sync-out-action").addEventListener("click", async () => {
-  const folderId = byId("folder-sync-id").value;
-  if (!folderId) { notify("Create or select a shared folder first.", true); return; }
-  const outPath = await invoke("choose_save_file", { defaultName: "coyote.folder.json", prompt: "Export encrypted folder sync", enforceDefaultExtension: true });
-  if (!outPath) return;
-  try { await invoke("sync_out_folder", { folderId, outPath }); notify("Folder sync exported."); } catch (error) { notify(friendlyError(error), true); }
-});
-byId("folder-sync-in-action").addEventListener("click", async () => {
-  const inputPath = await invoke("choose_file", { prompt: "Choose an encrypted folder sync file" });
-  if (!inputPath) return;
-  try { await invoke("sync_in_folder", { inputPath }); await refreshAll(); notify("Folder sync merged."); } catch (error) { notify(friendlyError(error), true); }
-});
-
-function currentAuthArgs() {
-  const slot = preferredHumanSlot();
-  const useKeychain = Boolean(slot?.keychain_backed && !manualCurrentKeyfileOverride);
-  const selected = manualCurrentKeyfileOverride ? pathValue("current-keyfile") : (pathValue("current-keyfile") || pathValue("unlock-keyfile"));
-  const needsKeyfile = Boolean(slot?.requires_keyfile);
-  const needsYubikey = Boolean(slot?.has_yubikey);
-  if (needsKeyfile && !useKeychain && !selected) throw new Error("Choose your active .key Keyfile first.");
-  return {
-    currentPassword: byId("current-password").value,
-    keyfilePaths: !useKeychain && needsKeyfile && selected ? [selected] : [],
-    useYubikey: needsYubikey,
-    yubikeySerial: needsYubikey ? serialArgument("current-yubikey-serial") : null,
-    fido2Pin: needsYubikey ? byId("current-fido-pin").value || null : null
-  };
-}
-
-byId("migrate-keychain-open").addEventListener("click", () => openModal("migrate-keychain-modal", "migrate-keychain-form"));
-byId("migrate-keychain-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  await runForm(event.target, "Verifying and moving key…", async () => {
-    const response = await invoke("migrate_keyfile_to_keychain", { ...currentAuthArgs(), shredSourceFiles: true });
-    setPathInput("current-keyfile", "");
-    setPathInput("unlock-keyfile", "");
-    closeModal();
-    await inspectSelectedVault();
-    await refreshSlots();
-    notify(response.shredded_paths?.length > 0
-      ? `Device key moved to ${keychainName()}; the disk copy was shredded.`
-      : `Device key saved to ${keychainName()}. Kept the disk .key file because another unlock slot on this vault still uses a disk keyfile.`);
-  });
-});
-
-byId("enable-biometric-open").addEventListener("click", () => {
-  if (!inspection?.biometric_available) { notify(`${biometricName()} is not available on this device.`, true); return; }
-  byId("bio-device-label").value = defaultDeviceLabel();
-  byId("bio-advanced-yubikey").checked = false;
-  byId("bio-yubikey-fields").hidden = true;
-  byId("bio-new-fido-pin").closest("label").hidden = byId("bio-new-hw-mode").value !== "fido2";
-  openModal("enable-biometric-modal", "enable-biometric-form");
-});
-byId("bio-advanced-yubikey").addEventListener("change", () => { byId("bio-yubikey-fields").hidden = !byId("bio-advanced-yubikey").checked; });
-byId("bio-new-hw-mode").addEventListener("change", () => { byId("bio-new-fido-pin").closest("label").hidden = byId("bio-new-hw-mode").value !== "fido2"; });
-byId("enable-biometric-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  await runForm(event.target, "Verify & Enable…", async () => {
-    const advanced = byId("bio-advanced-yubikey").checked;
-    const mode = byId("bio-new-hw-mode").value;
-    await invoke("enroll_biometric", {
-      deviceLabel: byId("bio-device-label").value,
-      ...currentAuthArgs(),
-      yubikeySlot: advanced && mode !== "fido2" ? Number(mode === "otp1" ? 1 : 2) : null,
-      yubikeyFido2: advanced && mode === "fido2",
-      newYubikeySerial: advanced ? parseSerial(byId("bio-new-serial").value) : null,
-      newFido2Pin: advanced && mode === "fido2" ? byId("bio-new-fido-pin").value || null : null
-    });
-    closeModal();
-    await refreshSlots();
-    await inspectSelectedVault();
-    notify(`${biometricName()} is enabled for this vault.`);
-  });
-});
-
-byId("add-yubikey-open").addEventListener("click", () => openModal("add-yubikey-modal", "add-yubikey-form"));
-byId("new-yubikey-mode").addEventListener("change", () => { byId("new-yubikey-pin-row").hidden = byId("new-yubikey-mode").value !== "fido2"; });
-byId("add-yubikey-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  await runForm(event.target, "Touch YubiKey & Add…", async () => {
-    const mode = byId("new-yubikey-mode").value;
-    const reuse = document.querySelector("input[name=new-yubikey-reuse]:checked")?.value === "yes";
-    await invoke("add_unlock_slot", {
-      label: byId("new-yubikey-label").value,
-      ...currentAuthArgs(),
-      newPassword: null,
-      newKeyfilePath: null,
-      generateKeyfile: false,
-      reuseCurrentKeyfiles: reuse,
-      yubikeySlot: mode !== "fido2" ? Number(mode === "otp1" ? 1 : 2) : null,
-      yubikeyFido2: mode === "fido2",
-      newYubikeySerial: parseSerial(byId("new-yubikey-serial").value),
-      newFido2Pin: mode === "fido2" ? byId("new-yubikey-fido-pin").value || null : null
-    });
-    closeModal();
-    await refreshSlots();
-    notify("YubiKey added as a new unlock method.");
-  });
-});
-
-byId("backup-slot-open").addEventListener("click", () => openModal("backup-keyfile-modal", "backup-keyfile-form"));
-byId("backup-keyfile-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (!pathValue("backup-keyfile-path")) {
-    notify("Choose where to save your new Backup Keyfile (.key).", true);
-    return;
-  }
-  await runForm(event.target, "Generating…", async () => {
-    const response = await invoke("add_unlock_slot", {
-      label: byId("backup-slot-label").value,
-      ...currentAuthArgs(),
-      newPassword: null,
-      newKeyfilePath: pathValue("backup-keyfile-path"),
-      generateKeyfile: true,
-      reuseCurrentKeyfiles: false,
-      yubikeySlot: null,
-      yubikeyFido2: false,
-      newYubikeySerial: null,
-      newFido2Pin: null
-    });
-    closeModal();
-    await refreshSlots();
-    showEmergency({ keyfile_path: response.keyfile_path, stored_in_keychain: false });
-  });
-});
-
-byId("rotate-password-open").addEventListener("click", () => openModal("rotate-password-modal", "rotate-password-form"));
-byId("rotate-password-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (byId("rotate-new-password").value !== byId("rotate-confirm-password").value) { notify("New Master Passwords do not match.", true); return; }
-  await runForm(event.target, "Changing…", async () => {
-    await invoke("rotate_master_password", { ...currentAuthArgs(), newPassword: byId("rotate-new-password").value });
-    closeModal();
-    notify("Master Password changed. Your other unlock methods are unchanged.");
-  });
-});
-
-byId("remove-slot-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (!removeTarget) return;
-  await runForm(event.target, "Removing…", async () => {
-    const isBiometric = removeTarget.label.startsWith("biometric:");
-    await invoke("revoke_slot", { slotId: removeTarget.slot_id, allowActive: isBiometric && removeTarget.active, biometric: isBiometric, ...currentAuthArgs() });
-    closeModal();
-    await refreshSlots();
-    await refreshStatus();
-    notify("Unlock method removed.");
-  });
-});
-document.querySelectorAll("[data-close-modal]").forEach((button) => button.addEventListener("click", () => closeModal()));
 byId("change-current-keyfile").addEventListener("click", () => {
   manualCurrentKeyfileOverride = true;
   setPathInput("current-keyfile", "");
@@ -2014,7 +1901,7 @@ function scrubRecoveryQr() {
 
 function renderRecoveryQr(qr) {
   currentRecoveryQr = qr;
-  byId("recovery-vault-name").textContent = filename(currentStatus?.vault_path || pathValue("unlock-vault-path"));
+  byId("recovery-vault-name").textContent = friendlyVaultTitle(currentStatus?.vault_path || pathValue("unlock-vault-path"));
   byId("recovery-created").textContent = `Created ${new Date().toLocaleDateString()}`;
   byId("recovery-mode-badge").textContent = qr.uses_separate_passphrase ? "Encrypted with Separate Recovery Passphrase" : "Encrypted with Master Password";
   byId("recovery-grouped-code").textContent = qr.grouped_code;
@@ -2092,7 +1979,7 @@ byId("save-recovery-png").addEventListener("click", async () => {
     context.font = "bold 28px sans-serif";
     context.fillText("Coyote Password-Encrypted Recovery Sheet", 400, 52);
     context.font = "18px sans-serif";
-    context.fillText(filename(currentStatus?.vault_path || pathValue("unlock-vault-path")), 400, 88);
+    context.fillText(friendlyVaultTitle(currentStatus?.vault_path || pathValue("unlock-vault-path")), 400, 88);
     context.font = "14px sans-serif";
     context.fillText(`Created ${new Date().toLocaleDateString()} · CYQ1`, 400, 116);
     context.font = "bold 16px sans-serif";
@@ -2108,9 +1995,9 @@ byId("save-recovery-png").addEventListener("click", async () => {
     }
     context.textAlign = "center";
     context.font = "14px sans-serif";
-    context.fillText("Store separately from your .vault file. The QR alone has no password-verification oracle.", 400, 1000);
+    context.fillText("Store separately from this device and your shared sync folder. The QR alone has no password-verification oracle.", 400, 1000);
     pngBase64 = sheet.toDataURL("image/png").split(",").pop() || "";
-    const outPath = await invoke("choose_save_file", { defaultName: "coyote-recovery-qr.png", prompt: "Save Recovery QR Sheet (.png) — store separately from your .vault file", enforceDefaultExtension: true });
+    const outPath = await invoke("choose_save_file", { defaultName: "coyote-recovery-qr.png", prompt: "Save Recovery QR Sheet (.png) — store separately from this device and your shared sync folder", enforceDefaultExtension: true });
     if (outPath) {
       await invoke("save_recovery_png", { outPath, pngBase64 });
       notify("Recovery QR image saved. Move it off this computer or print and delete it.");
@@ -2385,8 +2272,8 @@ let allPersonalFolders = [];
 let activeScope = { kind: "all", id: null };
 const quickFilters = new Set();
 let filteredItems = [];
-let watchtowerReport = null;
-let watchtowerFilter = "all";
+let lookoutReport = null;
+let lookoutFilter = "all";
 let desktopPreferences = { clipboard_clear_seconds: 30, sidebar_collapsed: false, sort_by: "title_asc", recent_vault_paths: [], lock_requires_password: false };
 let clipboardGeneration = 0;
 let clipboardExpiresAt = 0;
@@ -2449,6 +2336,7 @@ function renderSidebar() {
     });
     button.title = label;
     button.dataset.category = type;
+    button.classList.add(`category-${type}`);
     button.classList.toggle("active", type !== "files" && activeScope.kind === "category" && activeScope.id === type && currentView === "vault");
     button.append(svgIcon(symbol));
     const text = document.createElement("span");
@@ -2986,23 +2874,23 @@ function issueLabel(issue) {
   return ({ reused_password: "Reused password", weak_password: "Weak password", missing_two_factor: "Missing 2FA", expired: "Expired", expiring_soon: "Expiring soon" })[issue] || "Review";
 }
 
-function watchtowerMatches(item) {
-  return watchtowerFilter === "all" || (watchtowerFilter === "expiring_or_expired" ? ["expired", "expiring_soon"].some((issue) => item.issues.includes(issue)) : item.issues.includes(watchtowerFilter));
+function lookoutMatches(item) {
+  return lookoutFilter === "all" || (lookoutFilter === "expiring_or_expired" ? ["expired", "expiring_soon"].some((issue) => item.issues.includes(issue)) : item.issues.includes(lookoutFilter));
 }
 
-function renderWatchtower() {
-  if (!watchtowerReport) return;
-  byId("health-score").textContent = String(watchtowerReport.health_score);
-  byId("health-caption").textContent = watchtowerReport.items.length ? "A few thoughtful changes can strengthen your vault." : "Excellent. No actionable issues were found in this audit.";
-  byId("health-ring").style.borderColor = watchtowerReport.health_score >= 80 ? "#64d2ad" : watchtowerReport.health_score >= 50 ? "#e6b974" : "#f393a3";
-  byId("watchtower-count").hidden = watchtowerReport.items.length === 0;
-  byId("watchtower-count").textContent = String(watchtowerReport.items.length);
-  const metrics = [["reused_password", "Reused Passwords", watchtowerReport.reused_passwords], ["weak_password", "Weak Passwords", watchtowerReport.weak_passwords], ["missing_two_factor", "Missing 2FA", watchtowerReport.missing_two_factor], ["expiring_or_expired", "Expiring / Expired", watchtowerReport.expiring_or_expired]];
-  const cards = byId("watchtower-metrics");
+function renderLookout() {
+  if (!lookoutReport) return;
+  byId("health-score").textContent = String(lookoutReport.health_score);
+  byId("health-caption").textContent = lookoutReport.items.length ? "A few thoughtful changes can strengthen your vault." : "Excellent. No actionable issues were found in this audit.";
+  byId("health-ring").style.borderColor = lookoutReport.health_score >= 80 ? "#64d2ad" : lookoutReport.health_score >= 50 ? "#e6b974" : "#f393a3";
+  byId("lookout-count").hidden = lookoutReport.items.length === 0;
+  byId("lookout-count").textContent = String(lookoutReport.items.length);
+  const metrics = [["reused_password", "Reused Passwords", lookoutReport.reused_passwords], ["weak_password", "Weak Passwords", lookoutReport.weak_passwords], ["missing_two_factor", "Missing 2FA", lookoutReport.missing_two_factor], ["expiring_or_expired", "Expiring / Expired", lookoutReport.expiring_or_expired]];
+  const cards = byId("lookout-metrics");
   clearChildren(cards);
   for (const [key, label, count] of metrics) {
-    const card = makeButton("", () => { watchtowerFilter = watchtowerFilter === key ? "all" : key; renderWatchtower(); }, "watchtower-metric");
-    card.classList.toggle("active", watchtowerFilter === key);
+    const card = makeButton("", () => { lookoutFilter = lookoutFilter === key ? "all" : key; renderLookout(); }, "lookout-metric");
+    card.classList.toggle("active", lookoutFilter === key);
     const number = document.createElement("strong");
     number.textContent = String(count);
     const title = document.createElement("span");
@@ -3010,13 +2898,13 @@ function renderWatchtower() {
     card.append(number, title);
     cards.append(card);
   }
-  const results = byId("watchtower-results");
+  const results = byId("lookout-results");
   clearChildren(results);
-  for (const item of watchtowerReport.items.filter(watchtowerMatches)) {
+  for (const item of lookoutReport.items.filter(lookoutMatches)) {
     const button = makeButton("", async () => {
       setActiveScope("all");
       await selectItem(item.item_id);
-    }, "watchtower-result");
+    }, "lookout-result");
     button.append(itemAvatar(item.item_type));
     const text = document.createElement("span");
     const title = document.createElement("strong");
@@ -3027,7 +2915,7 @@ function renderWatchtower() {
     button.append(text, makeBadge("Review →"));
     results.append(button);
   }
-  if (!watchtowerReport.items.some(watchtowerMatches)) {
+  if (!lookoutReport.items.some(lookoutMatches)) {
     const empty = document.createElement("p");
     empty.className = "subtle-tip";
     empty.textContent = "No items in this category need attention.";
@@ -3035,11 +2923,11 @@ function renderWatchtower() {
   }
 }
 
-async function runWatchtower() {
+async function runLookout() {
   if (sessionState !== "unlocked") return;
   try {
-    watchtowerReport = (await invoke("audit_watchtower")).report;
-    renderWatchtower();
+    lookoutReport = (await invoke("audit_lookout")).report;
+    renderLookout();
   } catch (error) { notify(friendlyError(error), true); }
 }
 
@@ -3047,6 +2935,8 @@ async function runWatchtower() {
 
 function generateSecret() {
   generatorValue = "";
+  byId("copy-generated-secret").disabled = true;
+  byId("fill-generated-secret").disabled = true;
   if (generatorMode === "password") {
     let groups = [];
     if (byId("generator-upper").checked) groups.push("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
@@ -3104,6 +2994,8 @@ function generateSecret() {
       : Math.round(generatorValue.length * Math.log2(10));
   byId("generator-entropy").textContent = `${entropy} bits · ${entropy >= 128 ? "Quantum-safe margin" : entropy >= 70 ? "Strong" : "Use a longer secret"}`;
   byId("generator-strength-label").textContent = generatorMode === "passphrase" ? "EFF curated words · unbiased selection" : "Cryptographically random";
+  byId("copy-generated-secret").disabled = !generatorValue;
+  byId("fill-generated-secret").disabled = !generatorValue;
 }
 
 function clearGenerator() {
@@ -3119,15 +3011,16 @@ function openGenerator(targetId = null) {
   generateSecret();
 }
 
-function applyGeneratedSecret() {
-  if (!generatorValue || !generatorTargetId) return;
-  const target = byId(generatorTargetId);
-  target.value = generatorValue;
+async function applyGeneratedSecret() {
+  const secret = generatorValue;
+  const targetId = generatorTargetId;
+  if (!secret || !targetId) return;
+  const target = byId(targetId);
+  target.value = secret;
   target.dataset.dirty = "true";
   target.dataset.present = "true";
-  const label = "Generated secret filled and copied. Save the item to protect it.";
   closeModal();
-  copy_secret(generatorValue, label);
+  await copy_secret(secret, `Generated secret filled and copied. Save the item to protect it. Clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
 }
 
 async function inspectSshPublicKey() {
@@ -3162,7 +3055,7 @@ function quickAccessCommands(query) {
     ["generator", "Generate Password", "Passwords, passphrases, and PINs", "refresh-symbol"],
     ["ssh", "Generate SSH Key", "Fresh Ed25519 keypair", "key-symbol"],
     ["import", "Import from 1Password", "Preview a complete .1pux graph", "file-symbol"],
-    ["watchtower", "Run Watchtower", "Audit this vault locally", "health-symbol"],
+    ["lookout", "Run Lookout", "Audit this vault locally", "health-symbol"],
     ["mini", "Toggle Mini Window", "A compact always-on-top launcher", "window-symbol"],
     ["lock", "Lock Vault", "Clear secrets and lock immediately", "lock-symbol"]
   ].filter((entry) => entry[1].toLocaleLowerCase().includes(query)).map(([command, title, subtitle, symbol]) => ({ command, title, subtitle, symbol }));
@@ -3231,7 +3124,7 @@ async function executeQuickAccess(action) {
     if (result.command === "generator") openGenerator();
     if (result.command === "ssh") { openItemComposer("ssh_key"); await generateSshKey(); }
     if (result.command === "import") open1PuxImport();
-    if (result.command === "watchtower") showView("watchtower");
+    if (result.command === "lookout") showView("lookout");
     if (result.command === "mini") await toggleCompactWindow();
     if (result.command === "lock") byId("lock-button").click();
     return;
@@ -3363,7 +3256,7 @@ document.querySelectorAll("[data-new-type]").forEach((button) => button.addEvent
 }));
 byId("open-generator").addEventListener("click", () => openGenerator());
 byId("regenerate-secret").addEventListener("click", generateSecret);
-byId("copy-generated-secret").addEventListener("click", () => copy_secret(generatorValue, "Generated secret copied."));
+byId("copy-generated-secret").addEventListener("click", () => copy_secret(generatorValue, `Generated secret copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`));
 byId("fill-generated-secret").addEventListener("click", applyGeneratedSecret);
 document.querySelectorAll("[data-generator-mode]").forEach((button) => button.addEventListener("click", () => {
   generatorMode = button.dataset.generatorMode;
@@ -3387,7 +3280,7 @@ byId("mini-pin-toggle").addEventListener("click", async () => {
   miniAlwaysOnTop = !miniAlwaysOnTop;
   try { await invoke("set_quick_access_window", { compact: true, alwaysOnTop: miniAlwaysOnTop }); byId("mini-pin-toggle").textContent = miniAlwaysOnTop ? "Pinned on top" : "Pin on top"; } catch (error) { miniAlwaysOnTop = !miniAlwaysOnTop; notify(friendlyError(error), true); }
 });
-byId("run-watchtower").addEventListener("click", runWatchtower);
+byId("run-lookout").addEventListener("click", runLookout);
 
 byId("inspector-export-public").addEventListener("click", async () => {
   if (!currentItem?.details?.public_key) return;
@@ -3470,7 +3363,7 @@ function commitTagInput() {
   const input = byId("item-tag-entry");
   const raw = input.value;
   if (!raw.trim()) return;
-  for (const part of raw.split(/[\r\n,]+/)) {
+  for (const part of raw.split(/[\s,]+/)) {
     const tag = part.trim().replace(/^#+/, "");
     if (!tag) continue;
     if ([...tag].length > 64) {
@@ -3854,9 +3747,9 @@ function renderAutoSyncFromStatus() {
   const path = activeSyncDirectory();
   const enabled = Boolean(currentStatus?.auto_sync_enabled ?? autoSyncView?.enabled);
   const initialized = Boolean(currentStatus?.sync_initialized);
-  byId("sync-v2-setup").hidden = initialized;
-  byId("sync-v2-active").hidden = !initialized;
-  byId("sync-v2-status-pill").textContent = enabled
+  byId("cloud-sync-setup").hidden = initialized;
+  byId("cloud-sync-active").hidden = !initialized;
+  byId("cloud-sync-status-pill").textContent = enabled
     ? "Automatic Sync Active · Deduplicated COY2 Binary"
     : "Sync Ready · Deduplicated COY2 Binary";
   byId("auto-sync-enabled").checked = enabled;
@@ -3937,7 +3830,7 @@ async function refreshWorkspaceFromBackground() {
   }
   renderSidebar();
   renderItems();
-  if (currentView === "watchtower") await runWatchtower();
+  if (currentView === "lookout") await runLookout();
 }
 
 byId("inspector-more-button").addEventListener("click", toggleInspectorMenu);
@@ -4030,7 +3923,7 @@ byId("sync-bootstrap-form").addEventListener("submit", async (event) => {
   } finally {
     byId("bootstrap-master-password").value = "";
     submit.disabled = false;
-    submit.textContent = "Bootstrap & Sync Vault";
+    submit.textContent = "Sync Vault to This Device";
   }
 });
 byId("open-sync-setup").addEventListener("click", openSyncSetup);
@@ -4043,7 +3936,7 @@ byId("sync-setup-form").addEventListener("submit", async (event) => {
   const syncDir = pathValue("setup-sync-dir");
   if (!syncDir) { notify("Choose a sync folder first.", true); return; }
   await runForm(event.target, "Creating encrypted channel…", async () => {
-    const response = await invoke("init_sync_v2", {
+    const response = await invoke("init_cloud_sync", {
       syncDir,
       masterPassword: byId("setup-master-password").value,
       enableAutoSync: byId("setup-auto-sync").checked,
@@ -4126,14 +4019,24 @@ document.addEventListener("click", (event) => {
   if (!event.target.closest("#inspector-more-menu") && !event.target.closest("#inspector-more-button")) closeInspectorMenu();
 });
 byId("item-tag-entry").addEventListener("keydown", (event) => {
-  if (["Enter", ",", "Tab"].includes(event.key) && event.target.value.trim()) {
-    event.preventDefault();
-    commitTagInput();
+  if (event.isComposing) return;
+  if (["Enter", ",", " ", "Tab"].includes(event.key)) {
+    if (["Enter", ",", " "].includes(event.key) || event.target.value.trim()) event.preventDefault();
+    if (event.target.value.trim()) commitTagInput();
   } else if (event.key === "Backspace" && !event.target.value && currentTags.length > 0) {
     event.preventDefault();
     currentTags.pop();
     renderTagChips();
   }
+});
+byId("item-tag-entry").addEventListener("input", (event) => {
+  if (event.isComposing || !/[\s,]/.test(event.target.value)) return;
+  const lastDelimiter = event.target.value.search(/[\s,][^\s,]*$/u);
+  if (lastDelimiter < 0) return;
+  const trailing = event.target.value.slice(lastDelimiter + 1);
+  event.target.value = event.target.value.slice(0, lastDelimiter + 1);
+  commitTagInput();
+  event.target.value = trailing;
 });
 byId("item-tag-entry").addEventListener("blur", commitTagInput);
 byId("item-tag-entry").addEventListener("paste", () => setTimeout(commitTagInput, 0));
@@ -4151,7 +4054,6 @@ async function start() {
     const selected = bootstrap.remembered_vault_path || bootstrap.default_vault_path;
     setPathInput("unlock-vault-path", selected);
     setPathInput("init-vault-path", bootstrap.suggested_init_vault_path || bootstrap.default_vault_path);
-    byId("init-vault-friendly").textContent = formatFriendlyPath(pathValue("init-vault-path"));
     setPathInput("init-keyfile", "");
     await refreshStatus();
     await inspectSelectedVault();

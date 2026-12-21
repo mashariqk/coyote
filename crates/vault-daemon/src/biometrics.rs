@@ -39,16 +39,16 @@ pub trait BiometricProvider: Send + Sync {
 }
 
 pub struct SystemBiometricProvider {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     state_dir: PathBuf,
 }
 
 impl SystemBiometricProvider {
     pub fn new(state_dir: PathBuf) -> Self {
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         drop(state_dir);
         Self {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             state_dir,
         }
     }
@@ -60,10 +60,16 @@ impl BiometricProvider for SystemBiometricProvider {
     }
 
     fn is_available(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return platform::is_available(&self.state_dir);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         platform::is_available()
     }
 
     fn verify_presence(&self, reason: &str) -> Result<(), VaultError> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return platform::verify_presence(&self.state_dir, reason);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         platform::verify_presence(reason)
     }
 
@@ -256,7 +262,11 @@ pub fn enroll_biometric_slot(
     {
         return Err(VaultError::Crypto("invalid biometric device label"));
     }
-    biometric.verify_presence("Enroll Coyote biometric unlock")?;
+    biometric.verify_presence(if cfg!(target_os = "macos") {
+        "enable Touch ID unlock"
+    } else {
+        "enable biometric unlock"
+    })?;
     let directory = biometric_directory(state_dir);
     create_private_directory(&directory)?;
     let temporary_id = random_uuid()?;
@@ -364,7 +374,7 @@ pub(crate) fn unlock_with_biometric_slot_for_session(
         }
         let attempt = (|| {
             let keyfile_factor = derive_keyfiles_factor(&[&path])?;
-            let secret = biometric.load_biometric_secret(&slot_id, "Unlock Coyote Vault")?;
+            let secret = biometric.load_biometric_secret(&slot_id, "unlock your vault")?;
             let password = SecretString::from(STANDARD_NO_PAD.encode(secret.expose()));
             Vault::open_with_factors(
                 vault_path,
@@ -597,74 +607,181 @@ mod platform {
 
     const SERVICE: &str = "coyote.vault.biometric.v1";
 
+    pub(crate) const HELPER_MACHO: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/Coyote Vault.app/Contents/MacOS/Coyote Vault"
+    ));
+    pub(crate) const ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
+    use sha2::{Digest, Sha384};
+    use std::{
+        fs::{self, OpenOptions},
+        path::{Path, PathBuf},
+    };
+    use subtle::ConstantTimeEq;
+
+    pub(crate) fn app_path(state_dir: &Path) -> PathBuf {
+        state_dir.join("macos-auth").join("Coyote Vault.app")
+    }
+
+    fn helper_matches(path: &Path) -> Result<bool, VaultError> {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return Ok(false);
+        };
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.permissions().mode() & 0o022 != 0
+            || metadata.len() != HELPER_MACHO.len() as u64
+        {
+            return Ok(false);
+        }
+        let bytes = fs::read(path)?;
+        let actual = Sha384::digest(&bytes);
+        Ok(bool::from(actual.ct_eq(&Sha384::digest(HELPER_MACHO))))
+    }
+
+    fn verified_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
+        let executable = app_path(state_dir)
+            .join("Contents")
+            .join("MacOS")
+            .join("Coyote Vault");
+        if helper_matches(&executable)? {
+            Ok(executable)
+        } else {
+            Err(VaultError::AuthenticationFailed)
+        }
+    }
+
+    fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let parent = path.parent().ok_or(VaultError::AuthenticationFailed)?;
+        super::create_private_directory(parent)?;
+        let temporary = parent.join(format!(".coyote-auth-{}.tmp", Uuid::new_v4()));
+        let result = (|| {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(mode);
+            let mut file = options.open(&temporary)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
+    }
+
+    fn write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> Result<bool, VaultError> {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if metadata.permissions().mode() & 0o022 == 0
+                && fs::read(path).is_ok_and(|existing| existing == bytes)
+            {
+                return Ok(false);
+            }
+        }
+        write_atomic(path, bytes, mode)?;
+        Ok(true)
+    }
+
+    fn icns_bytes() -> Result<Vec<u8>, VaultError> {
+        let width = ICON_PNG
+            .get(16..20)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map(u32::from_be_bytes)
+            .ok_or(VaultError::Serialization)?;
+        let kind = match width {
+            128 => b"ic07",
+            256 => b"ic08",
+            512 => b"ic09",
+            1024 => b"ic10",
+            _ => return Err(VaultError::Serialization),
+        };
+        let chunk_len = ICON_PNG
+            .len()
+            .checked_add(8)
+            .ok_or(VaultError::Serialization)?;
+        let total_len = chunk_len.checked_add(8).ok_or(VaultError::Serialization)?;
+        let mut output = Vec::with_capacity(total_len);
+        output.extend_from_slice(b"icns");
+        output.extend_from_slice(&(total_len as u32).to_be_bytes());
+        output.extend_from_slice(kind);
+        output.extend_from_slice(&(chunk_len as u32).to_be_bytes());
+        output.extend_from_slice(ICON_PNG);
+        Ok(output)
+    }
+
+    fn ensure_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
+        let app = app_path(state_dir);
+        let contents = app.join("Contents");
+        let resources = contents.join("Resources");
+        let executables = contents.join("MacOS");
+        let auth_directory = app.parent().ok_or(VaultError::AuthenticationFailed)?;
+        super::create_private_directory(auth_directory)?;
+        super::create_private_directory(&app)?;
+        super::create_private_directory(&contents)?;
+        super::create_private_directory(&resources)?;
+        super::create_private_directory(&executables)?;
+        let mut changed = write_if_changed(
+            &contents.join("Info.plist"),
+            include_str!("../macos/Info.plist").as_bytes(),
+            0o600,
+        )?;
+        changed |= write_if_changed(&resources.join("AppIcon.icns"), &icns_bytes()?, 0o600)?;
+        let executable = executables.join("Coyote Vault");
+        if !helper_matches(&executable)? {
+            write_atomic(&executable, HELPER_MACHO, 0o755)?;
+            changed = true;
+        }
+        if changed {
+            let status = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&app)
+                .status()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            if !status.success() {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
+        verified_helper(state_dir)
+    }
+
     pub fn backend_name() -> &'static str {
         "macos-touch-id"
     }
 
-    pub fn is_available() -> bool {
-        let script = r#"
-ObjC.import('Foundation');
-ObjC.import('LocalAuthentication');
-const context = $.LAContext.alloc.init;
-let ok = false;
-try {
-    ok = Boolean(context.canEvaluatePolicyError(1, $()));
-} catch (_e1) {}
-if (!ok) {
-    try {
-        ok = Boolean(context.canEvaluatePolicyError(2, $()));
-    } catch (_e2) {}
-}
-ok ? 'available' : 'unavailable';
-"#;
-        Command::new("/usr/bin/osascript")
-            .args(["-l", "JavaScript", "-e", script])
+    pub fn is_available(state_dir: &Path) -> bool {
+        let Ok(executable) = ensure_helper(state_dir) else {
+            return false;
+        };
+        Command::new(executable)
+            .arg("check")
             .output()
             .is_ok_and(|output| {
                 output.status.success() && output.stdout.trim_ascii() == b"available"
             })
     }
 
-    pub fn verify_presence(reason: &str) -> Result<(), VaultError> {
-        let mut reason: String = reason
+    pub fn verify_presence(state_dir: &Path, reason: &str) -> Result<(), VaultError> {
+        let cleaned = reason
             .chars()
             .filter(|character| !char::is_control(*character))
             .take(120)
-            .collect();
-        if reason.is_empty() {
-            reason = "Authenticate Coyote Vault".into();
-        }
-        let script = r#"
-ObjC.import('Foundation');
-ObjC.import('LocalAuthentication');
-const env = $.NSProcessInfo.processInfo.environment;
-const raw = env.objectForKey('COYOTE_BIO_REASON');
-const reason = raw.isNil() ? 'Authenticate Coyote Vault' : ObjC.unwrap(raw);
-const context = $.LAContext.alloc.init;
-let policy = 1;
-try {
-    if (!context.canEvaluatePolicyError(1, $())) {
-        policy = 2;
-    }
-} catch (_e) {}
-let completed = false;
-let accepted = false;
-const deadline = Date.now() + 60000;
-context.evaluatePolicyLocalizedReasonReply(policy, reason, function(success, _error) {
-    accepted = Boolean(success);
-    completed = true;
-});
-while (!completed && Date.now() < deadline) {
-    $.NSRunLoop.currentRunLoop.runModeBeforeDate(
-        $.NSDefaultRunLoopMode,
-        $.NSDate.dateWithTimeIntervalSinceNow(0.05)
-    );
-}
-completed && accepted ? 'ok' : 'denied';
-"#;
-        let output = Command::new("/usr/bin/osascript")
-            .args(["-l", "JavaScript", "-e", script])
-            .env("COYOTE_BIO_REASON", reason)
+            .collect::<String>();
+        let cleaned = if cleaned.is_empty() {
+            "unlock your vault"
+        } else {
+            &cleaned
+        };
+        let localized = format!("Coyote Vault is trying to {cleaned}.");
+        let executable = ensure_helper(state_dir)?;
+        let output = Command::new(executable)
+            .arg("verify")
+            .env("COYOTE_BIO_REASON", localized)
             .output()
             .map_err(|_| VaultError::AuthenticationFailed)?;
         if output.status.success() && output.stdout.trim_ascii() == b"ok" {
@@ -827,14 +944,14 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
         Ok(Zeroizing::new(output.stdout))
     }
 
-    pub fn is_available() -> bool {
+    pub fn is_available(_state_dir: &Path) -> bool {
         let script = format!(
             "{WINRT_PRELUDE}\n$op = [Windows.Security.Credentials.KeyCredentialManager,Windows.Security.Credentials,ContentType=WindowsRuntime]::IsSupportedAsync();\n$result = Await-WinRt $op ([bool]);\nif ($result) {{ [Console]::Out.Write('available') }} else {{ [Console]::Out.Write('unavailable') }}"
         );
         powershell(&script, None).is_ok_and(|output| output.trim_ascii() == b"available")
     }
 
-    pub fn verify_presence(reason: &str) -> Result<(), VaultError> {
+    pub fn verify_presence(_state_dir: &Path, reason: &str) -> Result<(), VaultError> {
         let mut challenge = Zeroizing::new([0u8; 32]);
         getrandom::fill(challenge.as_mut_slice()).map_err(|_| VaultError::Rng)?;
         let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(challenge.as_slice()));
@@ -1115,7 +1232,10 @@ mod platform {
 mod tests {
     use coyote_vault_core::VaultError;
 
-    use super::{classify_fprintd_result, classify_pkcheck_status, verify_stored_biometric_secret};
+    use super::{
+        BiometricProvider, classify_fprintd_result, classify_pkcheck_status,
+        verify_stored_biometric_secret,
+    };
 
     #[test]
     fn biometric_secret_readback_requires_constant_time_exact_match() {
@@ -1171,5 +1291,58 @@ mod tests {
                 Err(VaultError::AuthenticationFailed)
             ));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_touchid_bundle_is_private_signed_and_digest_verified() {
+        use sha2::{Digest, Sha384};
+        use std::os::unix::fs::PermissionsExt;
+        use subtle::ConstantTimeEq;
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let state = directory.path().join("state");
+        let provider = super::SystemBiometricProvider::new(state.clone());
+        let _available = provider.is_available();
+        let app = super::platform::app_path(&state);
+        let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+        assert!(plist.contains("<key>CFBundleDisplayName</key><string>Coyote Vault</string>"));
+        assert!(plist.contains("<key>CFBundleExecutable</key><string>Coyote Vault</string>"));
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .arg("--verify")
+                .arg(&app)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let icon = std::fs::read(app.join("Contents/Resources/AppIcon.icns")).unwrap();
+        assert!(icon.starts_with(b"icns"));
+        assert!(icon.ends_with(super::platform::ICON_PNG));
+        let executable = app.join("Contents/MacOS/Coyote Vault");
+        let metadata = std::fs::symlink_metadata(&executable).unwrap();
+        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+        assert_eq!(metadata.permissions().mode() & 0o022, 0);
+        assert_eq!(
+            std::fs::symlink_metadata(app.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let digest = Sha384::digest(std::fs::read(&executable).unwrap());
+        assert!(bool::from(
+            digest.ct_eq(&Sha384::digest(super::platform::HELPER_MACHO))
+        ));
+
+        std::fs::write(&executable, b"changed").unwrap();
+        let _available = provider.is_available();
+        let repaired = Sha384::digest(std::fs::read(&executable).unwrap());
+        assert!(bool::from(
+            repaired.ct_eq(&Sha384::digest(super::platform::HELPER_MACHO))
+        ));
+        let retired = ["/usr/bin/", "osa", "script"].concat();
+        assert!(!include_str!("biometrics.rs").contains(&retired));
     }
 }
