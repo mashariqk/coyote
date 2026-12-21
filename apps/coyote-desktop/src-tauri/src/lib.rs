@@ -8,19 +8,20 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
 };
 
+use coyote_vault_daemon::serde::{Deserialize, Serialize};
 use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, Zeroizing,
     ipc::{default_runtime_dir, default_state_dir},
     protocol::{
-        CustomFieldInput, FactorCredentials, ItemDetailsInput, ItemType, RecipientKeyBundle,
-        SensitiveString,
+        CustomFieldInput, FactorCredentials, ItemDetailsInput, ItemDetailsView, ItemType,
+        RecipientKeyBundle, SensitiveString,
     },
 };
 #[cfg(target_os = "macos")]
@@ -75,6 +76,125 @@ fn windows_powershell_path() -> Result<PathBuf, String> {
     windows_system_binary(r"System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, crate = "coyote_vault_daemon::serde")]
+pub struct DesktopPreferences {
+    pub last_vault_path: Option<PathBuf>,
+    pub recent_vault_paths: Vec<PathBuf>,
+    pub clipboard_clear_seconds: u64,
+    pub sidebar_collapsed: bool,
+    pub sort_by: String,
+}
+
+impl Default for DesktopPreferences {
+    fn default() -> Self {
+        Self {
+            last_vault_path: None,
+            recent_vault_paths: Vec::new(),
+            clipboard_clear_seconds: 30,
+            sidebar_collapsed: false,
+            sort_by: "title_asc".into(),
+        }
+    }
+}
+
+impl DesktopPreferences {
+    fn normalized(mut self) -> Self {
+        if ![10, 20, 30, 60, 90].contains(&self.clipboard_clear_seconds) {
+            self.clipboard_clear_seconds = 30;
+        }
+        if ![
+            "title_asc",
+            "title_desc",
+            "updated_desc",
+            "updated_asc",
+            "type_asc",
+        ]
+        .contains(&self.sort_by.as_str())
+        {
+            self.sort_by = "title_asc".into();
+        }
+        self.last_vault_path = self.last_vault_path.filter(|path| is_existing_vault(path));
+        self.recent_vault_paths
+            .retain(|path| is_existing_vault(path));
+        self.recent_vault_paths.dedup();
+        self.recent_vault_paths.truncate(5);
+        self
+    }
+}
+
+fn is_existing_vault(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("vault"))
+}
+
+fn load_desktop_preferences(state_dir: &Path) -> DesktopPreferences {
+    std::fs::read(state_dir.join("desktop-prefs.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DesktopPreferences>(&bytes).ok())
+        .unwrap_or_default()
+        .normalized()
+}
+
+fn write_desktop_preferences(
+    state_dir: &Path,
+    preferences: &DesktopPreferences,
+) -> Result<(), String> {
+    if let Ok(metadata) = state_dir.symlink_metadata()
+        && (metadata.file_type().is_symlink() || !metadata.is_dir())
+    {
+        return Err("desktop preferences directory is not a real directory".into());
+    }
+    std::fs::create_dir_all(state_dir).map_err(command_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(command_error)?;
+    }
+    let destination = state_dir.join("desktop-prefs.json");
+    if destination
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err("desktop preferences path is not a regular file".into());
+    }
+    let temporary = state_dir.join(format!(".desktop-prefs.{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let json = serde_json::to_vec(preferences).map_err(command_error)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(command_error)?;
+        file.write_all(&json).map_err(command_error)?;
+        file.sync_all().map_err(command_error)?;
+        #[cfg(windows)]
+        if destination.exists() {
+            std::fs::remove_file(&destination).map_err(command_error)?;
+        }
+        std::fs::rename(&temporary, &destination).map_err(command_error)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(crate = "coyote_vault_daemon::serde")]
+pub struct ClipboardCountdownView {
+    pub clear_after_secs: u64,
+    pub generation: u64,
+}
+
 pub struct DesktopInner {
     runtime_dir: PathBuf,
     state_dir: PathBuf,
@@ -85,6 +205,10 @@ pub struct DesktopInner {
     client_cache: Mutex<Option<Arc<DaemonClient>>>,
     clipboard_generation: Arc<AtomicU64>,
     clipboard_active: Arc<AtomicBool>,
+    preferences: Mutex<DesktopPreferences>,
+    clipboard_signal: Mutex<()>,
+    clipboard_condvar: Condvar,
+    clipboard_worker_started: AtomicBool,
     active_keyfile_path: Mutex<Option<PathBuf>>,
 }
 
@@ -105,6 +229,7 @@ impl DesktopState {
     fn new() -> Result<Self, String> {
         let runtime_dir = default_runtime_dir().map_err(command_error)?;
         let state_dir = default_state_dir().map_err(command_error)?;
+        let preferences = load_desktop_preferences(&state_dir);
         Ok(Self {
             inner: Arc::new(DesktopInner {
                 runtime_dir,
@@ -116,6 +241,10 @@ impl DesktopState {
                 client_cache: Mutex::new(None),
                 clipboard_generation: Arc::new(AtomicU64::new(0)),
                 clipboard_active: Arc::new(AtomicBool::new(false)),
+                preferences: Mutex::new(preferences),
+                clipboard_signal: Mutex::new(()),
+                clipboard_condvar: Condvar::new(),
+                clipboard_worker_started: AtomicBool::new(false),
                 active_keyfile_path: Mutex::new(None),
             }),
         })
@@ -220,17 +349,88 @@ impl DesktopState {
         }
     }
 
+    fn preferences_snapshot(&self) -> Result<DesktopPreferences, String> {
+        self.preferences
+            .lock()
+            .map(|preferences| preferences.clone())
+            .map_err(|_| "desktop preferences are unavailable".into())
+    }
+
+    fn clipboard_clear_seconds(&self) -> u64 {
+        self.preferences
+            .lock()
+            .map(|preferences| preferences.clipboard_clear_seconds.clamp(10, 120))
+            .unwrap_or(30)
+    }
+
+    fn arm_clipboard_timer(&self) -> ClipboardCountdownView {
+        let generation = self.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.clipboard_active.store(true, Ordering::SeqCst);
+        self.ensure_clipboard_worker();
+        self.clipboard_condvar.notify_all();
+        ClipboardCountdownView {
+            clear_after_secs: self.clipboard_clear_seconds(),
+            generation,
+        }
+    }
+
+    fn ensure_clipboard_worker(&self) {
+        if self.clipboard_worker_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let state = self.clone();
+        if thread::Builder::new()
+            .name("coyote-clipboard".into())
+            .spawn(move || state.clipboard_worker_loop())
+            .is_err()
+        {
+            self.clipboard_worker_started.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn clipboard_worker_loop(&self) {
+        loop {
+            let Ok(guard) = self.clipboard_signal.lock() else {
+                self.clipboard_worker_started.store(false, Ordering::SeqCst);
+                return;
+            };
+            if !self.clipboard_active.load(Ordering::SeqCst) {
+                if self.clipboard_condvar.wait(guard).is_err() {
+                    self.clipboard_worker_started.store(false, Ordering::SeqCst);
+                    return;
+                }
+                continue;
+            }
+            let generation = self.clipboard_generation.load(Ordering::SeqCst);
+            let wait = Duration::from_secs(self.clipboard_clear_seconds());
+            let (next_guard, timeout) = match self.clipboard_condvar.wait_timeout(guard, wait) {
+                Ok(result) => result,
+                Err(_) => {
+                    self.clipboard_worker_started.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+            drop(next_guard);
+            if timeout.timed_out() && self.clipboard_generation.load(Ordering::SeqCst) == generation
+            {
+                let _ = self.clear_active_clipboard_with(|| native_clipboard_write(None, true));
+            }
+        }
+    }
+
     fn clear_active_clipboard_with(
         &self,
         clear_fn: impl FnOnce() -> Result<(), String>,
     ) -> Result<bool, String> {
-        if self.clipboard_active.swap(false, Ordering::SeqCst) {
+        let result = if self.clipboard_active.swap(false, Ordering::SeqCst) {
             self.clipboard_generation.fetch_add(1, Ordering::SeqCst);
             clear_fn()?;
             Ok(true)
         } else {
             Ok(false)
-        }
+        };
+        self.clipboard_condvar.notify_all();
+        result
     }
 
     fn scrub_active_clipboard(&self) {
@@ -492,25 +692,44 @@ macro_rules! desktop_command {
 async fn copy_secret(
     state: State<'_, DesktopState>,
     secret: SensitiveString,
-) -> Result<(), String> {
+) -> Result<ClipboardCountdownView, String> {
     desktop_command!(state, {
         if secret.as_str().len() > MAX_SECRET_BYTES {
             return Err("secret exceeds the size boundary".into());
         }
         native_clipboard_write(Some(secret), true)?;
-        let generation = state.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        state.clipboard_active.store(true, Ordering::SeqCst);
-        let generations = Arc::clone(&state.clipboard_generation);
-        let active = Arc::clone(&state.clipboard_active);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(20));
-            if generations.load(Ordering::SeqCst) == generation
-                && active.swap(false, Ordering::SeqCst)
-            {
-                let _ = native_clipboard_write(None, true);
-            }
-        });
-        Ok(())
+        Ok(state.arm_clipboard_timer())
+    })
+}
+
+#[tauri::command]
+async fn copy_item_secret(
+    state: State<'_, DesktopState>,
+    id: Uuid,
+    field: coyote_vault_daemon::protocol::CopySecretField,
+) -> Result<ClipboardCountdownView, String> {
+    desktop_command!(state, {
+        let response = send(&state, DaemonRequest::CopyItemSecret { id, field })?;
+        let value = match response {
+            DaemonResponse::SecretValue { ref value } => value.clone(),
+            _ => return Err("daemon returned an unexpected secret response".into()),
+        };
+        native_clipboard_write(Some(value), true)?;
+        Ok(state.arm_clipboard_timer())
+    })
+}
+
+#[tauri::command]
+async fn reveal_item_secret(
+    state: State<'_, DesktopState>,
+    id: Uuid,
+    field: coyote_vault_daemon::protocol::CopySecretField,
+) -> Result<SensitiveString, String> {
+    desktop_command!(state, {
+        match send(&state, DaemonRequest::RevealItemSecret { id, field })? {
+            DaemonResponse::SecretValue { ref value } => Ok(value.clone()),
+            _ => Err("daemon returned an unexpected secret response".into()),
+        }
     })
 }
 
@@ -520,15 +739,50 @@ async fn copy_public_text(state: State<'_, DesktopState>, text: String) -> Resul
         if text.is_empty() || text.len() > MAX_TEXT_CHARS {
             return Err("public text is empty or exceeds the size boundary".into());
         }
+        native_clipboard_write(Some(SensitiveString::new(text)), false)?;
         state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
         state.clipboard_active.store(false, Ordering::SeqCst);
-        native_clipboard_write(Some(SensitiveString::new(text)), false)
+        state.clipboard_condvar.notify_all();
+        Ok(())
     })
 }
 
 #[tauri::command]
 fn print_window(window: tauri::WebviewWindow) -> Result<(), String> {
     window.print().map_err(command_error)
+}
+
+#[tauri::command]
+fn set_quick_access_window(
+    window: tauri::WebviewWindow,
+    compact: bool,
+    always_on_top: bool,
+) -> Result<(), String> {
+    if compact {
+        window
+            .set_min_size(Some(tauri::LogicalSize::new(420.0, 480.0)))
+            .map_err(command_error)?;
+        window
+            .set_size(tauri::LogicalSize::new(460.0, 560.0))
+            .map_err(command_error)?;
+        window
+            .set_always_on_top(always_on_top)
+            .map_err(command_error)?;
+    } else {
+        window.set_always_on_top(false).map_err(command_error)?;
+        window
+            .set_min_size(Some(tauri::LogicalSize::new(900.0, 640.0)))
+            .map_err(command_error)?;
+        if window
+            .inner_size()
+            .is_ok_and(|size| size.width < 900 || size.height < 640)
+        {
+            window
+                .set_size(tauri::LogicalSize::new(1220.0, 820.0))
+                .map_err(command_error)?;
+        }
+    }
+    window.set_focus().map_err(command_error)
 }
 
 #[tauri::command]
@@ -909,6 +1163,45 @@ async fn save_public_key(
         }
         let mut file = options.open(&out_path).map_err(command_error)?;
         file.write_all(json.as_bytes()).map_err(command_error)?;
+        file.sync_all().map_err(command_error)?;
+        Ok(out_path)
+    })
+}
+
+#[tauri::command]
+async fn export_ssh_public_key(
+    state: State<'_, DesktopState>,
+    id: Uuid,
+    out_path: PathBuf,
+) -> Result<PathBuf, String> {
+    desktop_command!(state, {
+        let out_path = validate_external_write_path(&state, out_path, false)?;
+        if out_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("pub"))
+        {
+            return Err("SSH public-key exports must use the .pub extension".into());
+        }
+        let response = send(&state, DaemonRequest::GetItem { id, reveal: false })?;
+        let public_key = match &response {
+            DaemonResponse::Item { item } => match &item.details {
+                Some(ItemDetailsView::SshKey(ssh)) => ssh.public_key.as_str(),
+                _ => return Err("selected item is not an SSH key".into()),
+            },
+            _ => return Err("unexpected daemon response to SSH public-key export".into()),
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&out_path).map_err(command_error)?;
+        file.write_all(public_key.as_bytes())
+            .map_err(command_error)?;
+        file.write_all(b"\n").map_err(command_error)?;
         file.sync_all().map_err(command_error)?;
         Ok(out_path)
     })
@@ -1476,17 +1769,8 @@ type DesktopBootstrap = serde_json::Value;
 #[tauri::command]
 async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBootstrap, String> {
     desktop_command!(state, {
-        let preferences = state.state_dir.join("desktop-prefs.json");
-        let remembered_vault_path = std::fs::read(&preferences)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|value| {
-                value
-                    .get("last_vault_path")
-                    .and_then(serde_json::Value::as_str)
-                    .map(PathBuf::from)
-            })
-            .filter(|path| path.is_file());
+        let preferences = state.preferences_snapshot()?;
+        let remembered_vault_path = preferences.last_vault_path.clone();
         let home_dir = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);
@@ -1516,6 +1800,7 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
             "platform": platform,
             "keychain_available": keychain_available,
             "keychain_backend": keychain_backend,
+            "preferences": preferences,
         }))
     })
 }
@@ -1531,34 +1816,37 @@ fn set_active_vault(state: &DesktopState, vault_path: PathBuf) -> Result<(), Str
 
 fn remember_vault(state: &DesktopState, vault_path: &Path) -> Result<(), String> {
     set_active_vault(state, vault_path.to_path_buf())?;
-    let path = state.state_dir.join("desktop-prefs.json");
-    if path
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        return Err("desktop preferences path is not a regular file".into());
-    }
-    let json = serde_json::to_string(&serde_json::json!({
-        "last_vault_path": vault_path,
-    }))
-    .map_err(command_error)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path).map_err(command_error)?;
-    file.write_all(json.as_bytes()).map_err(command_error)?;
-    file.sync_all().map_err(command_error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(command_error)?;
-    }
-    Ok(())
+    let mut preferences = state
+        .preferences
+        .lock()
+        .map_err(|_| "desktop preferences are unavailable".to_owned())?;
+    preferences.last_vault_path = Some(vault_path.to_path_buf());
+    preferences
+        .recent_vault_paths
+        .retain(|path| path != vault_path);
+    preferences
+        .recent_vault_paths
+        .insert(0, vault_path.to_path_buf());
+    preferences.recent_vault_paths.truncate(5);
+    write_desktop_preferences(&state.state_dir, &preferences)
+}
+
+#[tauri::command]
+async fn save_desktop_preferences(
+    state: State<'_, DesktopState>,
+    preferences: DesktopPreferences,
+) -> Result<DesktopPreferences, String> {
+    desktop_command!(state, {
+        let preferences = preferences.normalized();
+        let mut current = state
+            .preferences
+            .lock()
+            .map_err(|_| "desktop preferences are unavailable".to_owned())?;
+        write_desktop_preferences(&state.state_dir, &preferences)?;
+        *current = preferences.clone();
+        state.clipboard_condvar.notify_all();
+        Ok(preferences)
+    })
 }
 
 fn set_active_keyfile(state: &DesktopState, path: Option<PathBuf>) {
@@ -1766,6 +2054,9 @@ async fn add_item(
     url: Option<String>,
     notes: Option<String>,
     folder_id: Option<Uuid>,
+    favorite: bool,
+    personal_folder_id: Option<Uuid>,
+    tags: Vec<String>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         validate_item_shape(item_type, details.as_ref())?;
@@ -1784,6 +2075,9 @@ async fn add_item(
                 url: optional_single_line_text(url, MAX_TEXT_CHARS)?,
                 notes: optional_text(notes, MAX_TEXT_CHARS)?,
                 folder_id,
+                favorite,
+                personal_folder_id,
+                tags,
             },
         )
     })
@@ -1804,6 +2098,9 @@ async fn update_item(
     url: Option<String>,
     notes: Option<String>,
     folder_id: Option<Uuid>,
+    favorite: bool,
+    personal_folder_id: Option<Uuid>,
+    tags: Vec<String>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         if details.is_some() || matches!(item_type, ItemType::Login | ItemType::SecureNote) {
@@ -1830,6 +2127,9 @@ async fn update_item(
                 url: optional_single_line_text(url, MAX_TEXT_CHARS)?,
                 notes: optional_text(notes, MAX_TEXT_CHARS)?,
                 folder_id,
+                favorite,
+                personal_folder_id,
+                tags,
             },
         )
     })
@@ -2673,6 +2973,77 @@ async fn decode_qr_image_file(
 }
 
 #[tauri::command]
+async fn list_personal_folders(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::ListPersonalFolders) })
+}
+
+#[tauri::command]
+async fn create_personal_folder(
+    state: State<'_, DesktopState>,
+    name: String,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::CreatePersonalFolder { name })
+    })
+}
+
+#[tauri::command]
+async fn rename_personal_folder(
+    state: State<'_, DesktopState>,
+    folder_id: Uuid,
+    name: String,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::RenamePersonalFolder { folder_id, name },
+        )
+    })
+}
+
+#[tauri::command]
+async fn delete_personal_folder(
+    state: State<'_, DesktopState>,
+    folder_id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::DeletePersonalFolder { folder_id })
+    })
+}
+
+#[tauri::command]
+async fn generate_ssh_key(
+    state: State<'_, DesktopState>,
+    comment: Option<String>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::GenerateSshKey { comment })
+    })
+}
+
+#[tauri::command]
+async fn inspect_ssh_key(
+    state: State<'_, DesktopState>,
+    public_key: Option<String>,
+    private_key: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::InspectSshKey {
+                public_key,
+                private_key,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+async fn audit_watchtower(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::AuditWatchtower) })
+}
+
+#[tauri::command]
 async fn read_private_key_file(
     state: State<'_, DesktopState>,
     key_path: PathBuf,
@@ -2822,6 +3193,7 @@ pub fn run() -> Result<(), tauri::Error> {
         .invoke_handler(tauri::generate_handler![
             ensure_daemon,
             desktop_bootstrap,
+            save_desktop_preferences,
             inspect_vault,
             path_is_regular_file,
             choose_file,
@@ -2832,9 +3204,13 @@ pub fn run() -> Result<(), tauri::Error> {
             reveal_in_folder,
             load_public_key,
             save_public_key,
+            export_ssh_public_key,
             copy_secret,
+            copy_item_secret,
+            reveal_item_secret,
             copy_public_text,
             print_window,
+            set_quick_access_window,
             save_recovery_png,
             clear_clipboard,
             daemon_status,
@@ -2856,6 +3232,10 @@ pub fn run() -> Result<(), tauri::Error> {
             update_file,
             replace_file,
             delete_file,
+            list_personal_folders,
+            create_personal_folder,
+            rename_personal_folder,
+            delete_personal_folder,
             list_folders,
             create_folder,
             invite_folder_member,
@@ -2878,6 +3258,9 @@ pub fn run() -> Result<(), tauri::Error> {
             read_private_key_file,
             read_qr_image_data_url,
             decode_qr_png_base64,
+            generate_ssh_key,
+            inspect_ssh_key,
+            audit_watchtower,
             revoke_slot
         ])
         .build(tauri::generate_context!())?;
@@ -2943,9 +3326,82 @@ mod tests {
                 client_cache: std::sync::Mutex::new(None),
                 clipboard_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 clipboard_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                preferences: std::sync::Mutex::new(super::DesktopPreferences::default()),
+                clipboard_signal: std::sync::Mutex::new(()),
+                clipboard_condvar: std::sync::Condvar::new(),
+                clipboard_worker_started: std::sync::atomic::AtomicBool::new(false),
                 active_keyfile_path: std::sync::Mutex::new(None),
             }),
         }
+    }
+
+    #[test]
+    fn desktop_preferences_survive_vault_changes_and_clipboard_generations_replace() {
+        use std::sync::atomic::Ordering;
+        let directory = TempDir::new().unwrap();
+        let state_dir = directory.path().join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let vault = directory.path().join("active.vault");
+        fs::write(&vault, b"vault").unwrap();
+        let state = desktop_state(
+            directory.path().join("runtime"),
+            state_dir.clone(),
+            vault.clone(),
+        );
+        {
+            let mut preferences = state.preferences.lock().unwrap();
+            preferences.clipboard_clear_seconds = 90;
+            preferences.sidebar_collapsed = true;
+            preferences.sort_by = "updated_desc".into();
+        }
+        super::remember_vault(&state, &vault).unwrap();
+        let stored: super::DesktopPreferences =
+            serde_json::from_slice(&fs::read(state_dir.join("desktop-prefs.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored.clipboard_clear_seconds, 90);
+        assert!(stored.sidebar_collapsed);
+        assert_eq!(stored.sort_by, "updated_desc");
+        assert_eq!(stored.last_vault_path, Some(vault.clone()));
+        let loaded = super::load_desktop_preferences(&state_dir);
+        assert_eq!(loaded, stored);
+        assert!(!fs::read_dir(&state_dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+
+        let recent = (0..7)
+            .map(|index| {
+                let path = directory.path().join(format!("recent-{index}.vault"));
+                fs::write(&path, b"vault").unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        fs::write(
+            state_dir.join("desktop-prefs.json"),
+            serde_json::to_vec(&super::DesktopPreferences {
+                last_vault_path: None,
+                recent_vault_paths: recent.clone(),
+                clipboard_clear_seconds: 7,
+                sidebar_collapsed: false,
+                sort_by: "unknown".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let normalized = super::load_desktop_preferences(&state_dir);
+        assert_eq!(normalized.clipboard_clear_seconds, 30);
+        assert_eq!(normalized.sort_by, "title_asc");
+        assert_eq!(normalized.recent_vault_paths, recent[..5]);
+
+        let first = state.arm_clipboard_timer();
+        let second = state.arm_clipboard_timer();
+        assert!(second.generation > first.generation);
+        assert_eq!(second.clear_after_secs, 90);
+        assert!(state.clear_active_clipboard_with(|| Ok(())).unwrap());
+        assert!(!state.clipboard_active.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -3352,6 +3808,9 @@ mod tests {
             url: None,
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         });
         match added {
             Ok(coyote_vault_daemon::DaemonResponse::ItemAdded { .. }) => {}

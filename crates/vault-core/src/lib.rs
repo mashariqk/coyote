@@ -27,8 +27,10 @@ pub mod memory;
 pub mod pqc;
 pub mod recovery_qr;
 pub mod sharing;
+pub mod ssh;
 pub mod storage;
 pub mod sync;
 pub mod totp;
+pub mod watchtower;
 
 pub use error::VaultError;

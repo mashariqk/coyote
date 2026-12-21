@@ -1,10 +1,12 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+import { PASSPHRASE_WORDS } from "./wordlist.js";
+
 const invoke = window.__TAURI__.core.invoke;
 const byId = (id) => document.getElementById(id);
-const views = ["auth", "vault", "files", "folders", "security"];
-const titles = { auth: "Welcome to Coyote", vault: "Your vault", files: "Encrypted files", folders: "Shared folders", security: "Security & sync" };
+const views = ["auth", "vault", "watchtower", "files", "folders", "security"];
+const titles = { auth: "Welcome to Coyote", vault: "Your vault", watchtower: "Watchtower", files: "Encrypted files", folders: "Shared folders", security: "Security & sync" };
 let bootstrap = { platform: "other" };
 let inspection = null;
 let sessionState = null;
@@ -329,7 +331,7 @@ function detailsInput() {
     case "payment_card": return { kind: "payment_card", cardholder_name: byId("card-holder").value, brand: optional(byId("card-brand").value), card_number: secretArgument("card-number"), expiry_month: parseOptionalInt("card-exp-month", "Expiry month", 1, 12), expiry_year: parseOptionalInt("card-exp-year", "Expiry year", 2000, 2200), cvv: secretArgument("card-cvv"), pin: secretArgument("card-pin"), billing_zip: optional(byId("card-billing-zip").value) };
     case "identity": return { kind: "identity", full_name: byId("identity-full-name").value, email: optional(byId("identity-email").value), phone: optional(byId("identity-phone").value), company: optional(byId("identity-company").value), address_line1: optional(byId("identity-address1").value), address_line2: optional(byId("identity-address2").value), city: optional(byId("identity-city").value), state_or_region: optional(byId("identity-region").value), postal_code: optional(byId("identity-postal").value), country: optional(byId("identity-country").value), id_number: secretArgument("identity-id") };
     case "ssh_key": return { kind: "ssh_key", public_key: byId("ssh-public-key").value, private_key: secretArgument("ssh-private-key"), fingerprint: optional(byId("ssh-fingerprint").value), key_type: optional(byId("ssh-key-type").value) };
-    case "api_credential": return { kind: "api_credential", access_key_id: byId("api-access-key-id").value, scope: optional(byId("api-scope").value), expires_at_unix: parseOptionalInt("api-expires", "Expiry timestamp", 0, 253402300799) };
+    case "api_credential": return { kind: "api_credential", access_key_id: byId("api-access-key-id").value, scope: optional(byId("api-scope").value), expires_at_unix: apiExpiryInput() };
     default: return null;
   }
 }
@@ -349,7 +351,7 @@ function scrubDetail() {
   currentItem = null;
   byId("item-folder").disabled = false;
   byId("item-folder").title = "";
-  for (const id of ["item-id", "item-title", "item-username", "item-password", "item-totp", "item-url", "item-notes", "card-holder", "card-brand", "card-exp-month", "card-exp-year", "card-number", "card-cvv", "card-pin", "card-billing-zip", "identity-full-name", "identity-email", "identity-phone", "identity-company", "identity-address1", "identity-address2", "identity-city", "identity-region", "identity-postal", "identity-country", "identity-id", "ssh-public-key", "ssh-private-key", "ssh-fingerprint", "ssh-key-type", "api-access-key-id", "api-scope", "api-expires"]) {
+  for (const id of ["item-id", "item-title", "item-username", "item-password", "item-totp", "item-url", "item-notes", "card-holder", "card-brand", "card-exp-month", "card-exp-year", "card-number", "card-cvv", "card-pin", "card-billing-zip", "identity-full-name", "identity-email", "identity-phone", "identity-company", "identity-address1", "identity-address2", "identity-city", "identity-region", "identity-postal", "identity-country", "identity-id", "ssh-public-key", "ssh-private-key", "ssh-fingerprint", "ssh-key-type", "api-access-key-id", "api-scope", "api-expires-date", "item-tags"]) {
     byId(id).value = "";
     byId(id).dataset.present = "false";
     byId(id).placeholder = "";
@@ -665,7 +667,7 @@ function fillCurrentItemForm() {
   setSecretField("ssh-private-key", details?.private_key, details?.has_private_key);
   byId("api-access-key-id").value = details?.access_key_id || "";
   byId("api-scope").value = details?.scope || "";
-  byId("api-expires").value = details?.expires_at_unix || "";
+  setApiExpiry(details?.expires_at_unix);
   byId("password-history-panel").hidden = !(currentItem.id && currentItem.password_history_count > 0);
   byId("password-history-panel").querySelector("summary").textContent = `Password history (${currentItem.password_history_count || 0})`;
   scrubDynamicFieldInputs(byId("password-history-list"));
@@ -1067,7 +1069,7 @@ function openModal(id, formId) {
     configureCurrentAuth();
   }
   const modal = byId(id);
-  const target = modal.querySelector("input:not([readonly]):not([type=checkbox]):not([type=radio]), select, button.primary");
+  const target = modal.querySelector("input:not([readonly]):not([type=checkbox]):not([type=radio]):not([type=hidden]), select, button.primary");
   if (target) target.focus();
 }
 
@@ -1303,7 +1305,10 @@ byId("lock-button").addEventListener("click", async () => {
   } catch (error) { notify(friendlyError(error), true); }
 });
 
-document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
+document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => {
+  if (button.dataset.view === "vault") setActiveScope(button.dataset.scope || "all");
+  else showView(button.dataset.view);
+}));
 function setPasswordVisibility(input, visible) {
   if (input instanceof HTMLTextAreaElement) input.classList.toggle("concealed", !visible);
   else input.type = visible ? "text" : "password";
@@ -1329,7 +1334,7 @@ function bindEyeToggle(button) {
     const input = byId(button.dataset.togglePassword);
     const visible = input instanceof HTMLTextAreaElement ? input.classList.contains("concealed") : input.type === "password";
     if (visible && currentItem && input.dataset.present === "true" && input.dataset.dirty !== "true" && !input.value) {
-      try { await revealSelected(); } catch (error) { notify(friendlyError(error), true); return; }
+      try { await revealSelected(input.id); } catch (error) { notify(friendlyError(error), true); return; }
       if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
     }
     setPasswordVisibility(input, visible);
@@ -1542,6 +1547,10 @@ byId("import-private-key").addEventListener("click", async () => {
     const keyPath = await invoke("choose_file", { prompt: "Import an SSH private key" });
     if (!keyPath) return;
     const value = await invoke("read_private_key_file", { keyPath });
+    const inspected = await invoke("inspect_ssh_key", { publicKey: null, privateKey: value });
+    byId("ssh-key-type").value = inspected.key_type;
+    byId("ssh-public-key").value = inspected.public_key;
+    byId("ssh-fingerprint").value = inspected.fingerprint;
     const input = byId("ssh-private-key");
     input.value = value;
     input.dataset.dirty = "true";
@@ -1582,20 +1591,7 @@ function randomFrom(alphabet) {
   return alphabet[randomIndex(alphabet.length)];
 }
 
-byId("generate-password").addEventListener("click", () => {
-  const groups = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "!@#$%^&*()-_=+[]{};:,.?"];
-  const alphabet = groups.join("");
-  const characters = groups.map(randomFrom);
-  while (characters.length < 24) characters.push(randomFrom(alphabet));
-  for (let index = characters.length - 1; index > 0; index -= 1) {
-    const other = randomIndex(index + 1);
-    [characters[index], characters[other]] = [characters[other], characters[index]];
-  }
-  byId("item-password").value = characters.join("");
-  byId("item-password").dataset.dirty = "true";
-  setPasswordVisibility(byId("item-password"), true);
-  notify("Generated a 24-character password. Save the credential to protect it.");
-});
+byId("generate-password").addEventListener("click", () => openGenerator("item-password"));
 
 byId("item-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1616,7 +1612,10 @@ byId("item-form").addEventListener("submit", async (event) => {
       customFields: customFieldsInput(),
       url: stripHiddenTypeFields && !["login", "api_credential"].includes(type) ? null : optional(byId("item-url").value),
       notes: optional(byId("item-notes").value),
-      folderId: (byId("item-folder").disabled ? currentItem?.folder_id : byId("item-folder").value) || null
+      folderId: (byId("item-folder").disabled ? currentItem?.folder_id : byId("item-folder").value) || null,
+      favorite: byId("item-favorite").checked,
+      personalFolderId: byId("item-personal-folder").value || null,
+      tags: tagsInput()
     };
     let savedId = id;
     if (id) await invoke("update_item", { id, ...args });
@@ -1905,8 +1904,8 @@ document.addEventListener("input", (event) => {
 
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (activeModal) closeModal();
-    else if (!byId("emergency-keyfile-modal").hidden) closeEmergency();
+    event.preventDefault();
+    handleEscape();
     return;
   }
   if (event.key !== "Tab" || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -2318,9 +2317,1203 @@ byId("recovery-qr-unlock-form").addEventListener("submit", async (event) => {
   }
 });
 
+const CATEGORY_VIEWS = [
+  ["login", "Logins", "login-symbol"], ["payment_card", "Payment Cards", "card-symbol"],
+  ["secure_note", "Secure Notes", "note-symbol"], ["identity", "Identities", "identity-symbol"],
+  ["ssh_key", "SSH Keys", "key-symbol"], ["api_credential", "API Credentials", "api-symbol"],
+  ["files", "Encrypted Files", "file-symbol"]
+];
+let allPersonalFolders = [];
+let activeScope = { kind: "all", id: null };
+const quickFilters = new Set();
+let filteredItems = [];
+let watchtowerReport = null;
+let watchtowerFilter = "all";
+let desktopPreferences = { clipboard_clear_seconds: 30, sidebar_collapsed: false, sort_by: "title_asc", recent_vault_paths: [] };
+let clipboardGeneration = 0;
+let clipboardExpiresAt = 0;
+let clipboardUiTimer = null;
+let compactWindow = false;
+let miniAlwaysOnTop = true;
+const revealedInspectorFields = new Map();
+let typePickerIndex = 0;
+let generatorMode = "password";
+let generatorValue = "";
+let generatorAlphabetSize = 1;
+let generatorTargetId = null;
+let quickAccessIndex = 0;
+let quickAccessResults = [];
+
+function svgIcon(symbol) {
+  const template = byId("collapse-sidebar").querySelector("svg");
+  const svg = template.cloneNode(false);
+  svg.setAttribute("aria-hidden", "true");
+  const use = template.querySelector("use").cloneNode(false);
+  use.setAttribute("href", `#${symbol}`);
+  svg.append(use);
+  return svg;
+}
+
+function personalFolderName(id) {
+  return allPersonalFolders.find((folder) => folder.folder_id === id)?.name || "Unfiled";
+}
+
+function itemAvatar(type, large = false) {
+  const avatar = document.createElement("div");
+  avatar.className = `item-avatar ${type}`;
+  const symbol = ({ login: "login-symbol", payment_card: "card-symbol", secure_note: "note-symbol", identity: "identity-symbol", ssh_key: "key-symbol", api_credential: "api-symbol" })[type] || "file-symbol";
+  avatar.append(svgIcon(symbol));
+  if (large) avatar.setAttribute("aria-label", itemTypeLabel(type));
+  return avatar;
+}
+
+function scopeLabel() {
+  if (activeScope.kind === "favorites") return "Favorites";
+  if (activeScope.kind === "category") return CATEGORY_VIEWS.find(([type]) => type === activeScope.id)?.[1] || "Items";
+  if (activeScope.kind === "personal") return `Folder: ${personalFolderName(activeScope.id)}`;
+  if (activeScope.kind === "shared") return `Shared: ${folderName(activeScope.id)}`;
+  if (activeScope.kind === "tag") return `Tag: #${activeScope.id}`;
+  return "All Items";
+}
+
+function renderSidebar() {
+  byId("all-count").textContent = String(allItems.length);
+  byId("favorite-count").textContent = String(allItems.filter((item) => item.favorite).length);
+  const categoryNav = byId("category-nav");
+  clearChildren(categoryNav);
+  for (const [type, label, symbol] of CATEGORY_VIEWS) {
+    const button = makeButton("", () => {
+      if (type === "files") showView("files");
+      else setActiveScope("category", type);
+    });
+    button.title = label;
+    button.dataset.category = type;
+    button.classList.toggle("active", type !== "files" && activeScope.kind === "category" && activeScope.id === type && currentView === "vault");
+    button.append(svgIcon(symbol));
+    const text = document.createElement("span");
+    text.textContent = label;
+    const count = document.createElement("span");
+    count.className = "count-pill";
+    count.textContent = String(type === "files" ? allFiles.length : allItems.filter((item) => item.item_type === type).length);
+    button.append(text, count);
+    categoryNav.append(button);
+  }
+  const personalNav = byId("personal-folder-nav");
+  clearChildren(personalNav);
+  for (const folder of allPersonalFolders) {
+    const button = makeButton("", () => setActiveScope("personal", folder.folder_id));
+    const selected = activeScope.kind === "personal" && activeScope.id === folder.folder_id;
+    button.classList.toggle("active", selected);
+    button.title = folder.name;
+    button.append(svgIcon("folder-symbol"));
+    const text = document.createElement("span");
+    text.textContent = folder.name;
+    const count = document.createElement("span");
+    count.className = "count-pill";
+    count.textContent = String(allItems.filter((item) => item.personal_folder_id === folder.folder_id).length);
+    button.append(text, count);
+    personalNav.append(button);
+    if (selected && !desktopPreferences.sidebar_collapsed) {
+      const actions = document.createElement("div");
+      actions.className = "nav-folder-actions";
+      actions.append(
+        makeButton("Rename", () => openPersonalFolder(folder)),
+        makeButton("Delete", (event) => requestDelete(event.currentTarget, async () => {
+          try {
+            await invoke("delete_personal_folder", { folderId: folder.folder_id });
+            setActiveScope("all");
+            await refreshAll();
+            notify("Folder deleted. Its items remain safely in All Items.");
+          } catch (error) { notify(friendlyError(error), true); }
+        }, "danger"))
+      );
+      personalNav.append(actions);
+    }
+  }
+  const sharedNav = byId("shared-folder-nav");
+  clearChildren(sharedNav);
+  for (const folder of allFolders) {
+    const selected = activeScope.kind === "shared" && activeScope.id === folder.folder_id;
+    const button = makeButton("", () => setActiveScope("shared", folder.folder_id));
+    button.title = `${folder.name} · ${folder.member_count} members`;
+    button.classList.toggle("active", selected);
+    button.append(svgIcon("shield-symbol"));
+    const text = document.createElement("span");
+    text.textContent = folder.name;
+    const count = document.createElement("span");
+    count.className = "count-pill";
+    count.textContent = String(folder.member_count);
+    button.append(text, count);
+    sharedNav.append(button);
+  }
+  byId("manage-sharing").hidden = activeScope.kind !== "shared";
+  const tagCounts = new Map();
+  for (const item of allItems) for (const tag of item.tags || []) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+  const tagNav = byId("tag-nav");
+  clearChildren(tagNav);
+  for (const [tag, countValue] of [...tagCounts.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const button = makeButton("", () => setActiveScope("tag", tag));
+    button.title = `#${tag}`;
+    button.classList.toggle("active", activeScope.kind === "tag" && activeScope.id === tag);
+    button.append(svgIcon("tag-symbol"));
+    const text = document.createElement("span");
+    text.textContent = `#${tag}`;
+    const count = document.createElement("span");
+    count.className = "count-pill";
+    count.textContent = String(countValue);
+    button.append(text, count);
+    tagNav.append(button);
+  }
+  document.querySelectorAll("#navigation [data-view]").forEach((button) => {
+    const selected = button.dataset.view === currentView && (currentView !== "vault" || (button.dataset.scope || "all") === (activeScope.kind === "favorites" ? "favorites" : activeScope.kind === "all" ? "all" : "none"));
+    button.classList.toggle("active", selected);
+  });
+  document.querySelectorAll("[data-view=security]").forEach((button) => button.classList.toggle("active", currentView === "security"));
+}
+
+function setActiveScope(kind, id = null) {
+  activeScope = { kind, id };
+  quickFilters.clear();
+  byId("item-search").value = "";
+  showView("vault");
+  renderSidebar();
+  renderItems();
+}
+
+function filteredVaultItems() {
+  const query = byId("item-search").value.trim().toLocaleLowerCase();
+  return allItems.filter((item) => {
+    const scopeMatch = activeScope.kind === "all" ||
+      (activeScope.kind === "favorites" && item.favorite) ||
+      (activeScope.kind === "category" && item.item_type === activeScope.id) ||
+      (activeScope.kind === "personal" && item.personal_folder_id === activeScope.id) ||
+      (activeScope.kind === "shared" && item.folder_id === activeScope.id) ||
+      (activeScope.kind === "tag" && (item.tags || []).includes(activeScope.id));
+    const quickMatch = (!quickFilters.has("favorites") || item.favorite) && (!quickFilters.has("totp") || item.has_totp) && (!quickFilters.has("files") || item.attachment_count > 0);
+    const haystack = `${item.title} ${item.subtitle} ${item.username || ""} ${(item.tags || []).join(" ")} ${itemTypeLabel(item.item_type)}`.toLocaleLowerCase();
+    return scopeMatch && quickMatch && (!query || haystack.includes(query));
+  }).sort((a, b) => {
+    switch (desktopPreferences.sort_by) {
+      case "title_desc": return b.title.localeCompare(a.title, undefined, { sensitivity: "base" }) || a.id.localeCompare(b.id);
+      case "updated_desc": return b.updated_at_unix - a.updated_at_unix || a.title.localeCompare(b.title);
+      case "updated_asc": return a.updated_at_unix - b.updated_at_unix || a.title.localeCompare(b.title);
+      case "type_asc": return itemTypeLabel(a.item_type).localeCompare(itemTypeLabel(b.item_type)) || a.title.localeCompare(b.title);
+      default: return a.title.localeCompare(b.title, undefined, { sensitivity: "base" }) || a.id.localeCompare(b.id);
+    }
+  });
+}
+
+function quickCopyButton(label, symbol, handler) {
+  const button = makeButton(label, (event) => { event.stopPropagation(); handler(); });
+  button.append(svgIcon(symbol));
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  return button;
+}
+
+async function copySshPublicKey(id) {
+  try {
+    const response = await invoke("get_item", { id, reveal: false });
+    await copyPublicText(response.item.details?.public_key || "", "Public key copied.");
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+function rowCopyActions(item) {
+  const actions = document.createElement("div");
+  actions.className = "row-copy-actions";
+  const nativeCopy = (field, label) => () => copyItemSecret(item.id, field, label);
+  if (item.item_type === "login") {
+    if (item.username) actions.append(quickCopyButton("Copy Username", "login-symbol", () => copyPublicText(item.username, "Username copied.")));
+    if (item.has_password) actions.append(quickCopyButton("Copy Password", "copy-symbol", nativeCopy("primary_secret", "Password copied")));
+    if (item.has_totp) actions.append(quickCopyButton("Copy 2FA", "health-symbol", () => copyTotpFor(item.id)));
+  } else if (item.item_type === "payment_card") {
+    actions.append(quickCopyButton("Copy Card #", "card-symbol", nativeCopy("primary_secret", "Card number copied")), quickCopyButton("Copy CVV", "copy-symbol", nativeCopy("card_cvv", "CVV copied")));
+  } else if (item.item_type === "ssh_key") {
+    actions.append(quickCopyButton("Copy Public Key", "key-symbol", () => copySshPublicKey(item.id)), quickCopyButton("Copy Private Key", "copy-symbol", nativeCopy("primary_secret", "Private key copied")));
+  } else if (item.item_type === "api_credential") {
+    if (item.username) actions.append(quickCopyButton("Copy Key ID", "login-symbol", () => copyPublicText(item.username, "Key ID copied.")));
+    if (item.has_password) actions.append(quickCopyButton("Copy Secret", "copy-symbol", nativeCopy("primary_secret", "API secret copied")));
+  } else {
+    actions.append(quickCopyButton(item.item_type === "secure_note" ? "Copy Note" : "Copy Primary Field", "copy-symbol", nativeCopy("primary_secret", "Secret copied")));
+  }
+  return actions;
+}
+
+renderItems = function renderRichItemList() {
+  filteredItems = filteredVaultItems();
+  const list = byId("item-list");
+  clearChildren(list);
+  for (const item of filteredItems) {
+    const row = document.createElement("div");
+    row.className = "item-row";
+    row.setAttribute("role", "option");
+    row.tabIndex = 0;
+    row.dataset.itemId = item.id;
+    row.setAttribute("aria-selected", String(currentItem?.id === item.id));
+    row.classList.toggle("selected", currentItem?.id === item.id);
+    row.append(itemAvatar(item.item_type));
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const title = document.createElement("div");
+    title.className = "item-row-title";
+    const name = document.createElement("span");
+    name.textContent = item.title;
+    title.append(name);
+    if (item.favorite) {
+      const star = document.createElement("span");
+      star.className = "favorite-mark";
+      star.textContent = "★";
+      star.title = "Favorite";
+      title.append(star);
+    }
+    const subtitle = document.createElement("div");
+    subtitle.className = "item-row-subtitle";
+    subtitle.textContent = item.subtitle || item.username || itemTypeLabel(item.item_type);
+    main.append(title, subtitle);
+    const badges = document.createElement("div");
+    badges.className = "item-row-badges";
+    if (item.has_totp) badges.append(makeBadge("2FA"));
+    if (item.attachment_count) badges.append(makeBadge(`${item.attachment_count} file${item.attachment_count === 1 ? "" : "s"}`));
+    if (item.personal_folder_id) badges.append(makeBadge(personalFolderName(item.personal_folder_id)));
+    if (item.folder_id) badges.append(makeBadge(folderName(item.folder_id)));
+    main.append(badges);
+    row.append(main, rowCopyActions(item));
+    row.addEventListener("click", () => selectItem(item.id));
+    row.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectItem(item.id); } });
+    list.append(row);
+  }
+  const showEmpty = allItems.length === 0 && byId("item-form").hidden;
+  byId("vault-empty").hidden = !showEmpty;
+  byId("vault-content").hidden = showEmpty;
+  byId("filtered-empty").hidden = !(allItems.length > 0 && filteredItems.length === 0);
+  byId("item-list").hidden = filteredItems.length === 0;
+  byId("item-count").textContent = `${filteredItems.length} item${filteredItems.length === 1 ? "" : "s"}`;
+  byId("active-scope-label").textContent = scopeLabel();
+  byId("reset-filters").hidden = !byId("item-search").value && activeScope.kind === "all" && quickFilters.size === 0;
+  document.querySelectorAll("[data-quick-filter]").forEach((button) => button.classList.toggle("active", quickFilters.has(button.dataset.quickFilter)));
+  if (!byId("vault-empty").hidden) byId("vault-content").hidden = true;
+  else byId("vault-content").hidden = false;
+}
+
+function resetSearchAndFilters() {
+  byId("item-search").value = "";
+  quickFilters.clear();
+  activeScope = { kind: "all", id: null };
+  renderSidebar();
+  renderItems();
+}
+
+async function refreshPersonalFolders() {
+  const response = await invoke("list_personal_folders");
+  allPersonalFolders = response.folders;
+  renderSidebar();
+}
+
+populateLocationSelects = function populateFolderChoices() {
+  const folders = allFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }));
+  for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal · Not shared" }, ...folders]);
+  for (const id of ["invite-folder", "folder-sync-id"]) fillSelect(id, folders);
+  fillSelect("item-personal-folder", [{ value: "", label: "All Items · Unfiled" }, ...allPersonalFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }))]);
+  fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...allItems.map((item) => ({ value: item.id, label: `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}` }))]);
+  syncFileFolderLock();
+}
+
+refreshAll = async function refreshUnlockedWorkspace() {
+  await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshPersonalFolders(), refreshSlots()]);
+  populateLocationSelects();
+  renderSidebar();
+  renderItems();
+  byId("active-vault-name").textContent = filename(currentStatus?.vault_path || pathValue("unlock-vault-path"));
+}
+
+function apiExpiryInput() {
+  const value = byId("api-expires-date").value;
+  if (!value) return null;
+  const timestamp = Date.parse(`${value}T23:59:59Z`);
+  if (!Number.isFinite(timestamp)) throw new Error("Choose a valid expiration date.");
+  return Math.floor(timestamp / 1000);
+}
+
+function setApiExpiry(timestamp) {
+  const date = Number.isFinite(timestamp) ? new Date(timestamp * 1000) : null;
+  byId("api-expires-date").value = date ? `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}` : "";
+}
+
+function tagsInput() {
+  return [...new Set(byId("item-tags").value.split(",").map((tag) => tag.trim().replace(/^#/, "")).filter(Boolean))];
+}
+
+function copyFieldNameForInput(input) {
+  const direct = ({ "item-password": "primary_secret", "card-number": "primary_secret", "identity-id": "primary_secret", "ssh-private-key": "primary_secret", "card-cvv": "card_cvv", "card-pin": "card_pin", "item-notes": "primary_secret" })[input.id];
+  if (direct) return direct;
+  const row = input.closest(".custom-field-row");
+  return row?.dataset.existingIndex === undefined ? null : { custom_field: { index: Number(row.dataset.existingIndex) } };
+}
+
+async function copyItemSecret(id, field, label) {
+  try {
+    const countdown = await invoke("copy_item_secret", { id, field });
+    startClipboardCountdown(countdown);
+    notify(`${label}. Clipboard clears in ${countdown.clear_after_secs} seconds.`);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+copy_secret = async function copySecretWithCountdown(value, label) {
+  if (!value) { notify("There is no secret to copy."); return; }
+  try {
+    try {
+      const countdown = await invoke("copy_secret", { secret: value });
+      startClipboardCountdown(countdown);
+    } catch (_nativeError) {
+      await invoke("clear_clipboard").catch(() => {});
+      await navigator.clipboard.writeText(value);
+      const generation = ++copyGeneration;
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(async () => { if (generation === copyGeneration) await navigator.clipboard.writeText(""); }, desktopPreferences.clipboard_clear_seconds * 1000);
+      startClipboardCountdown({ generation, clear_after_secs: desktopPreferences.clipboard_clear_seconds });
+    }
+    notify(label);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+copyFieldSecret = async function copyTargetedFieldSecret(inputId, _fetchRevealedFn, label) {
+  try {
+    const input = byId(inputId);
+    const field = copyFieldNameForInput(input);
+    if (currentItem && field && input.dataset.dirty !== "true" && input.dataset.present === "true") {
+      await copyItemSecret(currentItem.id, field, label.replace(/; clipboard clears in \d+ seconds\./, ""));
+      return;
+    }
+    await copy_secret(input.value, label);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+revealSelected = async function revealTargetedField(inputId) {
+  if (!currentItem) return;
+  const input = byId(inputId);
+  const field = copyFieldNameForInput(input);
+  if (!field) return;
+  const targetId = currentItem.id;
+  const generation = detailGeneration;
+  try {
+    const value = await invoke("reveal_item_secret", { id: targetId, field });
+    if (generation !== detailGeneration || currentItem?.id !== targetId || sessionState !== "unlocked") return;
+    revealCleanInput(inputId, value);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+function startClipboardCountdown(view) {
+  if (clipboardUiTimer) clearInterval(clipboardUiTimer);
+  copyGeneration += 1;
+  clipboardGeneration = Math.max(view.generation, copyGeneration);
+  clipboardExpiresAt = Date.now() + view.clear_after_secs * 1000;
+  const update = () => {
+    const remaining = Math.max(0, Math.ceil((clipboardExpiresAt - Date.now()) / 1000));
+    byId("clipboard-timer-pill").hidden = remaining <= 0 || sessionState !== "unlocked";
+    byId("clipboard-timer-label").textContent = `Clipboard clears in ${remaining}s`;
+    byId("clipboard-ring").style.strokeDashoffset = String(81.68 * (1 - remaining / view.clear_after_secs));
+    if (remaining <= 0) {
+      clearInterval(clipboardUiTimer);
+      clipboardUiTimer = null;
+    }
+  };
+  update();
+  clipboardUiTimer = setInterval(update, 1000);
+}
+
+function hideClipboardCountdown() {
+  if (clipboardUiTimer) clearInterval(clipboardUiTimer);
+  clipboardUiTimer = null;
+  clipboardGeneration += 1;
+  byId("clipboard-timer-pill").hidden = true;
+  byId("clipboard-timer-label").textContent = "";
+}
+
+async function copyTotpFor(id) {
+  try {
+    const snapshot = await invoke("generate_totp", { id });
+    await copy_secret(snapshot.code, `2FA code copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+const legacyScrubDetail = scrubDetail;
+scrubDetail = function scrubInspectorAndComposer() {
+  legacyScrubDetail();
+  revealedInspectorFields.clear();
+  clearChildren(byId("inspector-fields"));
+  clearChildren(byId("item-attachment-list"));
+  byId("inspector-content").hidden = true;
+  byId("item-form").hidden = true;
+  byId("empty-detail").hidden = false;
+  byId("item-favorite").checked = false;
+  byId("item-personal-folder").value = "";
+  byId("item-tech-details").hidden = false;
+  byId("inspector-export-public").hidden = true;
+  resetDeleteButton(byId("delete-item"));
+}
+
+const legacyFillCurrentItemForm = fillCurrentItemForm;
+fillCurrentItemForm = function fillItemComposer() {
+  legacyFillCurrentItemForm();
+  byId("item-favorite").checked = Boolean(currentItem?.favorite);
+  byId("item-personal-folder").value = currentItem?.personal_folder_id || "";
+  byId("item-tags").value = (currentItem?.tags || []).join(", ");
+  byId("item-folder").disabled = Boolean(currentItem);
+  renderOrganizationControls();
+}
+
+const legacyRenderTypeFields = renderTypeFields;
+renderTypeFields = function renderTypedComposerFields() {
+  legacyRenderTypeFields();
+  renderOrganizationControls();
+}
+
+function renderOrganizationControls() {
+  const shared = Boolean(currentItem?.folder_id) || (!currentItem && Boolean(byId("item-folder").value));
+  byId("item-personal-folder").disabled = shared;
+  byId("item-personal-folder").title = shared ? "Items in a Shared Folder cannot also belong to a Personal Folder." : "";
+  byId("item-folder").disabled = Boolean(currentItem);
+  byId("item-folder").title = currentItem ? "Shared-folder membership is fixed for this item." : "";
+}
+
+function openItemComposer(type = "login") {
+  const personalFolderId = activeScope.kind === "personal" ? activeScope.id : "";
+  const sharedFolderId = activeScope.kind === "shared" ? activeScope.id : "";
+  scrubDetail();
+  byId("vault-empty").hidden = true;
+  byId("vault-content").hidden = false;
+  byId("item-type").value = type;
+  byId("item-personal-folder").value = personalFolderId;
+  byId("item-folder").value = sharedFolderId;
+  byId("item-password").placeholder = "Enter or generate a password";
+  byId("item-form").hidden = false;
+  byId("empty-detail").hidden = true;
+  byId("inspector-content").hidden = true;
+  byId("composer-title").textContent = `New ${itemTypeLabel(type)}`;
+  renderTypeFields();
+  byId("item-title").focus();
+}
+
+newItem = function openNewItemPicker() {
+  if (sessionState !== "unlocked") return;
+  typePickerIndex = 0;
+  openModal("item-type-picker");
+  highlightTypePicker();
+}
+
+function highlightTypePicker() {
+  const buttons = [...document.querySelectorAll("[data-new-type]")];
+  buttons.forEach((button, index) => button.classList.toggle("keyboard-active", index === typePickerIndex));
+  buttons[typePickerIndex]?.focus();
+}
+
+function editCurrentItem() {
+  if (!currentItem || sessionState !== "unlocked") return;
+  byId("inspector-content").hidden = true;
+  byId("item-form").hidden = false;
+  byId("empty-detail").hidden = true;
+  byId("composer-title").textContent = `Edit ${currentItem.title}`;
+  renderTypeFields();
+  byId("item-title").focus();
+}
+
+function inspectorField(label, options = {}) {
+  const row = document.createElement("div");
+  row.className = "inspector-field";
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  row.setAttribute("aria-label", `Copy ${label}`);
+  const labelElement = document.createElement("span");
+  labelElement.className = "inspector-field-label";
+  labelElement.textContent = label;
+  if (options.status) labelElement.append(makeBadge(options.status));
+  const value = document.createElement("span");
+  value.className = `inspector-field-value${options.secret ? " masked" : ""}${options.code ? " code" : ""}`;
+  const itemId = currentItem.id;
+  const revealed = options.secret ? revealedInspectorFields.get(options.fieldKey) : null;
+  value.textContent = revealed || options.display || (options.secret ? "••••••••••••" : options.value || "");
+  const indicator = document.createElement("span");
+  indicator.className = "field-copy-indicator";
+  indicator.textContent = "Copy";
+  row.append(labelElement, value, indicator);
+  const copy = async () => {
+    if (options.secret && !revealedInspectorFields.has(options.fieldKey)) await copyItemSecret(itemId, options.field, `${label} copied`);
+    else if (options.secret) await copy_secret(revealedInspectorFields.get(options.fieldKey), `${label} copied.`);
+    else await copyPublicText(options.value, `${label} copied.`);
+    indicator.textContent = "✓ Copied";
+    row.classList.add("copied");
+    setTimeout(() => { indicator.textContent = "Copy"; row.classList.remove("copied"); }, 1500);
+  };
+  row.addEventListener("click", copy);
+  row.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); copy(); } });
+  if (options.secret) {
+    const eye = makeButton("", async (event) => {
+      event.stopPropagation();
+      if (revealedInspectorFields.has(options.fieldKey)) {
+        revealedInspectorFields.delete(options.fieldKey);
+        value.textContent = "••••••••••••";
+        eye.setAttribute("aria-label", `Reveal ${label}`);
+        eye.title = `Reveal ${label}`;
+        return;
+      }
+      try {
+        const secret = await invoke("reveal_item_secret", { id: itemId, field: options.field });
+        if (currentItem?.id !== itemId || sessionState !== "unlocked") return;
+        revealedInspectorFields.set(options.fieldKey, secret);
+        value.textContent = secret;
+        value.classList.remove("masked");
+        eye.setAttribute("aria-label", `Hide ${label}`);
+        eye.title = `Hide ${label}`;
+      } catch (error) { notify(friendlyError(error), true); }
+    }, "field-eye");
+    eye.append(svgIcon("eye-open-symbol"));
+    eye.setAttribute("aria-label", revealed ? `Hide ${label}` : `Reveal ${label}`);
+    eye.title = revealed ? `Hide ${label}` : `Reveal ${label}`;
+    if (revealed) value.classList.remove("masked");
+    row.append(eye);
+  }
+  return row;
+}
+
+function expiryDescription(timestamp) {
+  if (!Number.isFinite(timestamp)) return { text: "No expiration", expired: false };
+  const remaining = timestamp * 1000 - Date.now();
+  const date = new Date(timestamp * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  if (remaining <= 0) return { text: `Expired · ${date}`, expired: true };
+  if (remaining <= 30 * 86400000) return { text: `Expiring in ${Math.ceil(remaining / 86400000)} days · ${date}`, expired: false, soon: true };
+  return { text: `Valid until ${date}`, expired: false, soon: false };
+}
+
+function cardExpiryStatus(month, year) {
+  const current = new Date();
+  const currentMonth = current.getUTCFullYear() * 12 + current.getUTCMonth();
+  const cardMonth = Number(year) * 12 + Number(month) - 1;
+  const label = `${String(month || "").padStart(2, "0")} / ${year || ""}`;
+  return {
+    value: `${cardMonth <= currentMonth ? "Expired" : cardMonth <= currentMonth + 2 ? "Expires soon" : "Valid through"} · ${label}`,
+    status: cardMonth <= currentMonth ? "Expired" : cardMonth <= currentMonth + 2 ? "Expiring soon" : null
+  };
+}
+
+function renderInspectorFields() {
+  const fields = byId("inspector-fields");
+  clearChildren(fields);
+  const item = currentItem;
+  const details = item.details || {};
+  const add = (label, options) => fields.append(inspectorField(label, options));
+  if (item.item_type === "login") {
+    if (item.username) add("Username", { value: item.username });
+    if (item.has_password) add("Password", { secret: true, field: "primary_secret", fieldKey: "password" });
+  } else if (item.item_type === "payment_card") {
+    if (details.cardholder_name) add("Cardholder", { value: details.cardholder_name });
+    if (details.has_card_number || details.card_last4) add("Card number", { secret: true, field: "primary_secret", fieldKey: "card_number", display: `${details.brand ? `${details.brand} ` : ""}•••• •••• •••• ${details.card_last4 || "••••"}`, code: true });
+    if (details.has_cvv) add("CVV", { secret: true, field: "card_cvv", fieldKey: "cvv" });
+    if (details.has_pin) add("PIN", { secret: true, field: "card_pin", fieldKey: "pin" });
+    if (details.expiry_month || details.expiry_year) { const expiry = cardExpiryStatus(details.expiry_month, details.expiry_year); add("Expires", { value: expiry.value, status: expiry.status }); }
+    if (details.billing_zip) add("Billing ZIP", { value: details.billing_zip });
+  } else if (item.item_type === "identity") {
+    for (const [key, label] of [["full_name", "Full name"], ["email", "Email"], ["phone", "Phone"], ["company", "Company"], ["address_line1", "Address"], ["address_line2", "Address line 2"], ["city", "City"], ["state_or_region", "State / Region"], ["postal_code", "Postal code"], ["country", "Country"]]) if (details[key]) add(label, { value: details[key] });
+    if (details.has_id_number) add("Government ID / Passport", { secret: true, field: "primary_secret", fieldKey: "identity_id" });
+  } else if (item.item_type === "ssh_key") {
+    if (details.key_type) add("Key type", { value: details.key_type });
+    if (details.fingerprint) add("Fingerprint", { value: details.fingerprint, code: true });
+    if (details.public_key) add("Public key", { value: details.public_key, code: true });
+    if (details.has_private_key) add("Private key", { secret: true, field: "primary_secret", fieldKey: "private_key" });
+  } else if (item.item_type === "api_credential") {
+    if (item.username || details.access_key_id) add("Key ID / Client ID", { value: details.access_key_id || item.username });
+    if (item.has_password) add("API Secret", { secret: true, field: "primary_secret", fieldKey: "password" });
+    if (details.scope) add("Scope", { value: details.scope });
+    if (details.expires_at_unix) { const expiry = expiryDescription(details.expires_at_unix); add("Expiration", { value: expiry.text, status: expiry.expired ? "Expired" : expiry.soon ? "Expiring soon" : null }); }
+  } else if (item.item_type === "secure_note" && (item.notes || item.has_password)) {
+    add("Secure Note", { secret: true, field: "primary_secret", fieldKey: "note" });
+  }
+  if (item.url) add(item.item_type === "api_credential" ? "Endpoint / Host" : "Website", { value: item.url });
+  if (item.notes && item.item_type !== "secure_note") add("Notes", { value: item.notes });
+  for (const [index, field] of (item.custom_fields || []).entries()) {
+    const fieldKey = `custom-${index}`;
+    add(field.label, field.kind === "hidden" ? { secret: true, field: { custom_field: { index } }, fieldKey } : { value: field.value || "" });
+  }
+}
+
+function renderInspectorAttachments() {
+  const files = allFiles.filter((file) => file.parent_id === currentItem.id);
+  byId("item-attachments").hidden = false;
+  const list = byId("item-attachment-list");
+  clearChildren(list);
+  for (const file of files) {
+    const row = document.createElement("div");
+    row.className = "attachment-row";
+    row.append(svgIcon("file-symbol"));
+    const description = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = file.filename;
+    const size = document.createElement("small");
+    size.textContent = formatBytes(file.byte_len);
+    description.append(title, size);
+    row.append(description, makeButton("Save Copy…", async () => {
+      const destPath = await invoke("choose_save_file", { defaultName: file.filename, prompt: "Save a verified copy", enforceDefaultExtension: false });
+      if (!destPath) return;
+      try { await invoke("save_file", { fileId: file.id, destPath }); notify("Verified file saved."); } catch (error) { notify(friendlyError(error), true); }
+    }), makeButton("Remove", (event) => requestDelete(event.currentTarget, async () => {
+      try { await invoke("delete_file", { fileId: file.id }); await refreshFiles(); await refreshItems(); renderInspectorAttachments(); } catch (error) { notify(friendlyError(error), true); }
+    }, "danger")));
+    list.append(row);
+  }
+  if (!files.length) {
+    const empty = document.createElement("p");
+    empty.className = "subtle-tip";
+    empty.textContent = "No files attached. Keep important documents with this item.";
+    list.append(empty);
+  }
+}
+
+function renderInspector() {
+  if (!currentItem) return;
+  byId("inspector-content").hidden = false;
+  byId("item-form").hidden = true;
+  byId("empty-detail").hidden = true;
+  const avatar = byId("inspector-icon");
+  avatar.className = `item-avatar ${currentItem.item_type}`;
+  clearChildren(avatar);
+  avatar.append(svgIcon(({ login: "login-symbol", payment_card: "card-symbol", secure_note: "note-symbol", identity: "identity-symbol", ssh_key: "key-symbol", api_credential: "api-symbol" })[currentItem.item_type] || "file-symbol"));
+  byId("inspector-title").textContent = currentItem.title;
+  byId("inspector-subtitle").textContent = currentItem.subtitle || currentItem.username || itemTypeLabel(currentItem.item_type);
+  const badges = byId("inspector-badges");
+  clearChildren(badges);
+  badges.append(makeBadge(itemTypeLabel(currentItem.item_type)));
+  if (currentItem.personal_folder_id) badges.append(makeBadge(personalFolderName(currentItem.personal_folder_id)));
+  if (currentItem.folder_id) badges.append(makeBadge(folderName(currentItem.folder_id)));
+  for (const tag of currentItem.tags || []) badges.append(makeBadge(`#${tag}`));
+  byId("inspector-favorite").setAttribute("aria-pressed", String(Boolean(currentItem.favorite)));
+  byId("inspector-favorite").title = currentItem.favorite ? "Remove from Favorites" : "Add to Favorites";
+  byId("inspector-export-public").hidden = currentItem.item_type !== "ssh_key" || !currentItem.details?.public_key;
+  clearChildren(byId("inspector-metadata"));
+  const metadata = document.createElement("span");
+  metadata.textContent = `Updated ${new Date(currentItem.updated_at_unix * 1000).toLocaleString()} · Revision ${currentItem.revision}`;
+  byId("inspector-metadata").append(metadata);
+  renderInspectorFields();
+  renderInspectorAttachments();
+}
+
+selectItem = async function inspectSelectedItem(id) {
+  scrubDetail();
+  const generation = detailGeneration;
+  clearNotices();
+  try {
+    const response = await invoke("get_item", { id, reveal: false });
+    if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
+    currentItem = response.item;
+    fillCurrentItemForm();
+    renderInspector();
+    renderItems();
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+showView = function showWorkspaceView(name, preserveNotices = false) {
+  if (!views.includes(name)) return;
+  const changed = name !== currentView;
+  if (changed && !preserveNotices) clearNotices();
+  if (changed) scrubDetail();
+  currentView = name;
+  for (const view of views) byId(`${view}-view`).hidden = view !== name;
+  byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
+  renderSidebar();
+  if (name === "watchtower" && sessionState === "unlocked") runWatchtower();
+}
+
+async function refreshFoldersAndFilter() {
+  await refreshFolders();
+  renderSidebar();
+  populateLocationSelects();
+}
+
+function openPersonalFolder(folder = null) {
+  byId("personal-folder-id").value = folder?.folder_id || "";
+  byId("personal-folder-name").value = folder?.name || "";
+  byId("personal-folder-title").textContent = folder ? "Rename Personal Folder" : "New Personal Folder";
+  byId("personal-folder-description").textContent = folder ? "Only the encrypted folder name changes. Items stay exactly where they are." : "Organize your items without sharing them. Folder names are encrypted.";
+  byId("personal-folder-form").querySelector("[type=submit]").textContent = folder ? "Rename folder" : "Create folder";
+  openModal("personal-folder-modal");
+}
+
+async function savePreferences(changes) {
+  const previous = desktopPreferences;
+  desktopPreferences = { ...desktopPreferences, ...changes };
+  try {
+    desktopPreferences = await invoke("save_desktop_preferences", { preferences: desktopPreferences });
+    byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
+    byId("pref-sort").value = desktopPreferences.sort_by;
+    byId("sort-items").value = desktopPreferences.sort_by;
+    byId("app").classList.toggle("sidebar-collapsed", desktopPreferences.sidebar_collapsed);
+    byId("collapse-sidebar").setAttribute("aria-label", desktopPreferences.sidebar_collapsed ? "Expand sidebar" : "Collapse sidebar");
+    byId("collapse-sidebar").title = desktopPreferences.sidebar_collapsed ? "Expand sidebar" : "Collapse sidebar";
+    renderSidebar();
+  } catch (error) {
+    desktopPreferences = previous;
+    notify(friendlyError(error), true);
+  }
+}
+
+function issueLabel(issue) {
+  return ({ reused_password: "Reused password", weak_password: "Weak password", missing_two_factor: "Missing 2FA", expired: "Expired", expiring_soon: "Expiring soon" })[issue] || "Review";
+}
+
+function watchtowerMatches(item) {
+  return watchtowerFilter === "all" || (watchtowerFilter === "expiring_or_expired" ? ["expired", "expiring_soon"].some((issue) => item.issues.includes(issue)) : item.issues.includes(watchtowerFilter));
+}
+
+function renderWatchtower() {
+  if (!watchtowerReport) return;
+  byId("health-score").textContent = String(watchtowerReport.health_score);
+  byId("health-caption").textContent = watchtowerReport.items.length ? "A few thoughtful changes can strengthen your vault." : "Excellent. No actionable issues were found in this audit.";
+  byId("health-ring").style.borderColor = watchtowerReport.health_score >= 80 ? "#64d2ad" : watchtowerReport.health_score >= 50 ? "#e6b974" : "#f393a3";
+  byId("watchtower-count").hidden = watchtowerReport.items.length === 0;
+  byId("watchtower-count").textContent = String(watchtowerReport.items.length);
+  const metrics = [["reused_password", "Reused Passwords", watchtowerReport.reused_passwords], ["weak_password", "Weak Passwords", watchtowerReport.weak_passwords], ["missing_two_factor", "Missing 2FA", watchtowerReport.missing_two_factor], ["expiring_or_expired", "Expiring / Expired", watchtowerReport.expiring_or_expired]];
+  const cards = byId("watchtower-metrics");
+  clearChildren(cards);
+  for (const [key, label, count] of metrics) {
+    const card = makeButton("", () => { watchtowerFilter = watchtowerFilter === key ? "all" : key; renderWatchtower(); }, "watchtower-metric");
+    card.classList.toggle("active", watchtowerFilter === key);
+    const number = document.createElement("strong");
+    number.textContent = String(count);
+    const title = document.createElement("span");
+    title.textContent = label;
+    card.append(number, title);
+    cards.append(card);
+  }
+  const results = byId("watchtower-results");
+  clearChildren(results);
+  for (const item of watchtowerReport.items.filter(watchtowerMatches)) {
+    const button = makeButton("", async () => {
+      setActiveScope("all");
+      await selectItem(item.item_id);
+    }, "watchtower-result");
+    button.append(itemAvatar(item.item_type));
+    const text = document.createElement("span");
+    const title = document.createElement("strong");
+    title.textContent = item.title;
+    const issue = document.createElement("small");
+    issue.textContent = item.issues.map(issueLabel).join(" · ");
+    text.append(title, issue);
+    button.append(text, makeBadge("Review →"));
+    results.append(button);
+  }
+  if (!watchtowerReport.items.some(watchtowerMatches)) {
+    const empty = document.createElement("p");
+    empty.className = "subtle-tip";
+    empty.textContent = "No items in this category need attention.";
+    results.append(empty);
+  }
+}
+
+async function runWatchtower() {
+  if (sessionState !== "unlocked") return;
+  try {
+    watchtowerReport = (await invoke("audit_watchtower")).report;
+    renderWatchtower();
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+randomIndex = function unbiasedRandomIndex(size) {
+  if (!Number.isSafeInteger(size) || size < 1) throw new Error("Random selection needs a non-empty alphabet.");
+  const limit = Math.floor(4294967296 / size) * size;
+  for (;;) {
+    const values = new Uint32Array(1);
+    window.crypto.getRandomValues(values);
+    const value = values[0];
+    if (value < limit) return value % size;
+  }
+}
+
+function generateSecret() {
+  generatorValue = "";
+  if (generatorMode === "password") {
+    let groups = [];
+    if (byId("generator-upper").checked) groups.push("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    if (byId("generator-lower").checked) groups.push("abcdefghijklmnopqrstuvwxyz");
+    if (byId("generator-digits").checked) groups.push("0123456789");
+    if (byId("generator-symbols").checked) groups.push("!@#$%^&*()-_=+");
+    if (byId("generator-ambiguous").checked) groups = groups.map((group) => [...group].filter((character) => !"O0Il1".includes(character)).join(""));
+    const alphabet = groups.join("");
+    const length = Number(byId("generator-password-length").value);
+    if (!alphabet) { notify("Choose at least one character group.", true); return; }
+    generatorAlphabetSize = alphabet.length;
+    const characters = groups.map((group) => group[randomIndex(group.length)]);
+    while (characters.length < length) characters.push(alphabet[randomIndex(alphabet.length)]);
+    for (let index = characters.length - 1; index > 0; index -= 1) {
+      const other = randomIndex(index + 1);
+      [characters[index], characters[other]] = [characters[other], characters[index]];
+    }
+    generatorValue = characters.join("");
+  } else if (generatorMode === "passphrase") {
+    const separator = byId("generator-separator").value;
+    const capitalize = byId("generator-capitalize").checked;
+    const count = Number(byId("generator-word-count").value);
+    const words = Array.from({ length: count }, () => PASSPHRASE_WORDS[randomIndex(PASSPHRASE_WORDS.length)]);
+    generatorValue = words.map((word) => capitalize ? `${word.charAt(0).toUpperCase()}${word.slice(1)}` : word).join(separator);
+    if (byId("generator-number").checked) generatorValue += `${separator}${randomIndex(100)}`;
+  } else {
+    generatorValue = Array.from({ length: Number(byId("generator-pin-length").value) }, () => String(randomIndex(10))).join("");
+  }
+  const preview = byId("generator-preview");
+  clearChildren(preview);
+  const separator = byId("generator-separator").value;
+  const parts = generatorMode === "passphrase" ? generatorValue.split(separator).map((word, index, words) => `${word}${index + 1 < words.length ? separator : ""}`) : [...generatorValue];
+  for (const part of parts) {
+    const group = document.createElement("span");
+    group.className = "token-word";
+    for (const character of part) {
+      const token = document.createElement("span");
+      token.className = /[0-9]/.test(character) ? "digit" : /[a-zA-Z]/.test(character) ? "letter" : "symbol";
+      token.textContent = character;
+      group.append(token);
+    }
+    preview.append(group);
+  }
+  const entropy = generatorMode === "password"
+    ? Math.round(generatorValue.length * Math.log2(generatorAlphabetSize))
+    : generatorMode === "passphrase"
+      ? Math.round(Number(byId("generator-word-count").value) * Math.log2(PASSPHRASE_WORDS.length) + (byId("generator-number").checked ? Math.log2(100) : 0))
+      : Math.round(generatorValue.length * Math.log2(10));
+  byId("generator-entropy").textContent = `${entropy} bits · ${entropy >= 128 ? "Quantum-safe margin" : entropy >= 70 ? "Strong" : "Use a longer secret"}`;
+  byId("generator-strength-label").textContent = generatorMode === "passphrase" ? "EFF curated words · unbiased selection" : "Cryptographically random";
+}
+
+function clearGenerator() {
+  generatorValue = "";
+  generatorTargetId = null;
+  clearChildren(byId("generator-preview"));
+}
+
+function openGenerator(targetId = null) {
+  generatorTargetId = targetId;
+  byId("fill-generated-secret").hidden = !targetId;
+  openModal("generator-modal");
+  generateSecret();
+}
+
+function applyGeneratedSecret() {
+  if (!generatorValue || !generatorTargetId) return;
+  const target = byId(generatorTargetId);
+  target.value = generatorValue;
+  target.dataset.dirty = "true";
+  target.dataset.present = "true";
+  const label = "Generated secret filled and copied. Save the item to protect it.";
+  closeModal();
+  copy_secret(generatorValue, label);
+}
+
+async function inspectSshPublicKey() {
+  const publicKey = byId("ssh-public-key").value;
+  if (!publicKey.trim()) { notify("Paste an OpenSSH public key first.", true); return; }
+  try {
+    const inspected = await invoke("inspect_ssh_key", { publicKey, privateKey: null });
+    byId("ssh-key-type").value = inspected.key_type;
+    byId("ssh-public-key").value = inspected.public_key;
+    byId("ssh-fingerprint").value = inspected.fingerprint;
+    notify("OpenSSH public key verified.");
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+async function generateSshKey() {
+  try {
+    const generated = await invoke("generate_ssh_key", { comment: optional(byId("item-title").value) });
+    byId("ssh-key-type").value = generated.key_type;
+    byId("ssh-public-key").value = generated.public_key;
+    byId("ssh-fingerprint").value = generated.fingerprint;
+    const privateKey = byId("ssh-private-key");
+    privateKey.value = generated.private_key;
+    privateKey.dataset.dirty = "true";
+    privateKey.dataset.present = "true";
+    notify("Ed25519 keypair generated locally. Save the item to protect the private key.");
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+function quickAccessCommands(query) {
+  return [
+    ["new", "New Login", "Create an encrypted login", "login-symbol"],
+    ["generator", "Generate Password", "Passwords, passphrases, and PINs", "refresh-symbol"],
+    ["ssh", "Generate SSH Key", "Fresh Ed25519 keypair", "key-symbol"],
+    ["watchtower", "Run Watchtower", "Audit this vault locally", "health-symbol"],
+    ["mini", "Toggle Mini Window", "A compact always-on-top launcher", "window-symbol"],
+    ["lock", "Lock Vault", "Clear secrets and lock immediately", "lock-symbol"]
+  ].filter((entry) => entry[1].toLocaleLowerCase().includes(query)).map(([command, title, subtitle, symbol]) => ({ command, title, subtitle, symbol }));
+}
+
+function renderQuickAccess() {
+  const raw = byId("quick-access-search").value;
+  const query = (raw.startsWith(">") ? raw.slice(1) : raw).trim().toLocaleLowerCase();
+  if (raw.startsWith(">")) quickAccessResults = quickAccessCommands(query);
+  else {
+    const items = allItems.map((item) => ({ item, title: item.title, subtitle: item.subtitle || item.username || itemTypeLabel(item.item_type), symbol: "item" })).filter((entry) => `${entry.title} ${entry.subtitle} ${(entry.item.tags || []).join(" ")}`.toLocaleLowerCase().includes(query)).sort((a, b) => Number(b.title.toLocaleLowerCase().startsWith(query)) - Number(a.title.toLocaleLowerCase().startsWith(query)) || a.title.localeCompare(b.title));
+    const folders = allPersonalFolders.filter((folder) => folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ folder, title: folder.name, subtitle: "Personal Folder", symbol: "folder-symbol" }));
+    const shared = allFolders.filter((folder) => folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ shared: folder, title: folder.name, subtitle: "Shared Folder", symbol: "shield-symbol" }));
+    const tags = [...new Set(allItems.flatMap((item) => item.tags || []))].filter((tag) => tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: `#${tag}`, subtitle: "Tag", symbol: "tag-symbol" }));
+    quickAccessResults = [...items, ...folders, ...shared, ...tags].slice(0, 30);
+  }
+  quickAccessIndex = Math.min(quickAccessIndex, Math.max(0, quickAccessResults.length - 1));
+  const list = byId("quick-access-results");
+  clearChildren(list);
+  quickAccessResults.forEach((result, index) => {
+    const row = document.createElement("div");
+    row.className = `quick-result${index === quickAccessIndex ? " active" : ""}${result.command ? " command" : ""}`;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(index === quickAccessIndex));
+    if (result.item) row.append(itemAvatar(result.item.item_type));
+    else row.append(svgIcon(result.symbol));
+    const text = document.createElement("div");
+    text.className = "quick-result-main";
+    const title = document.createElement("strong");
+    title.textContent = result.title;
+    const subtitle = document.createElement("small");
+    subtitle.textContent = result.subtitle;
+    text.append(title, subtitle);
+    row.append(text);
+    if (result.item?.personal_folder_id) row.append(makeBadge(personalFolderName(result.item.personal_folder_id)));
+    row.addEventListener("mouseenter", () => { quickAccessIndex = index; document.querySelectorAll(".quick-result").forEach((entry, position) => entry.classList.toggle("active", position === index)); });
+    row.addEventListener("click", () => executeQuickAccess("primary"));
+    list.append(row);
+  });
+}
+
+function openQuickAccess() {
+  if (sessionState !== "unlocked") return;
+  byId("quick-access-search").value = "";
+  quickAccessIndex = 0;
+  openModal("quick-access-modal");
+  renderQuickAccess();
+  byId("quick-access-search").focus();
+}
+
+async function quickSecondaryCopy(item) {
+  if (item.item_type === "ssh_key") await copySshPublicKey(item.id);
+  else if (item.username) await copyPublicText(item.username, "Username / Key ID copied.");
+  else notify("This item has no public username or key to copy.");
+}
+
+async function executeQuickAccess(action) {
+  const result = quickAccessResults[quickAccessIndex];
+  if (!result) return;
+  if (result.folder) { closeModal(); setActiveScope("personal", result.folder.folder_id); return; }
+  if (result.shared) { closeModal(); setActiveScope("shared", result.shared.folder_id); return; }
+  if (result.tag) { closeModal(); setActiveScope("tag", result.tag); return; }
+  if (result.command) {
+    closeModal();
+    if (result.command === "new") openItemComposer("login");
+    if (result.command === "generator") openGenerator();
+    if (result.command === "ssh") { openItemComposer("ssh_key"); await generateSshKey(); }
+    if (result.command === "watchtower") showView("watchtower");
+    if (result.command === "mini") await toggleCompactWindow();
+    if (result.command === "lock") byId("lock-button").click();
+    return;
+  }
+  const item = result.item;
+  if (action === "view") {
+    closeModal();
+    setActiveScope("all");
+    await selectItem(item.id);
+  } else if (action === "secondary") await quickSecondaryCopy(item);
+  else if (action === "totp") await copyTotpFor(item.id);
+  else if (item.has_password || ["payment_card", "secure_note", "identity", "ssh_key"].includes(item.item_type)) await copyItemSecret(item.id, "primary_secret", "Secret copied");
+  else await quickSecondaryCopy(item);
+}
+
+async function toggleCompactWindow(force) {
+  compactWindow = typeof force === "boolean" ? force : !compactWindow;
+  try {
+    await invoke("set_quick_access_window", { compact: compactWindow, alwaysOnTop: miniAlwaysOnTop });
+    document.body.classList.toggle("compact-quick-access", compactWindow);
+    if (compactWindow) {
+      activeScope = { kind: "all", id: null };
+      showView("vault");
+      byId("item-search").value = "";
+      renderItems();
+    }
+    byId("mini-pin-toggle").textContent = miniAlwaysOnTop ? "Pinned on top" : "Pin on top";
+    byId("item-search").focus();
+  } catch (error) { compactWindow = !compactWindow; notify(friendlyError(error), true); }
+}
+
+function handleEscape() {
+  if (activeModal) { closeModal(); return; }
+  if (!byId("emergency-keyfile-modal").hidden) { closeEmergency(); return; }
+  if (!byId("item-form").hidden) { scrubDetail(); renderItems(); return; }
+  if (byId("item-search").value || quickFilters.size || activeScope.kind !== "all") resetSearchAndFilters();
+}
+
+const legacyCloseModal = closeModal;
+closeModal = function closeActiveModal(transitioningToAnotherModal = false) {
+  if (activeModal === "generator-modal") clearGenerator();
+  if (activeModal === "quick-access-modal") { byId("quick-access-search").value = ""; clearChildren(byId("quick-access-results")); quickAccessResults = []; }
+  legacyCloseModal(transitioningToAnotherModal);
+}
+
+const legacyScrubAllSecrets = scrubAllSecrets;
+scrubAllSecrets = function scrubSessionSecrets() {
+  legacyScrubAllSecrets();
+  clearGenerator();
+  hideClipboardCountdown();
+  revealedInspectorFields.clear();
+}
+
+byId("edit-item").addEventListener("click", editCurrentItem);
+byId("inspector-favorite").addEventListener("click", () => {
+  if (!currentItem) return;
+  byId("item-favorite").checked = !currentItem.favorite;
+  byId("item-form").requestSubmit();
+});
+byId("clear-search").addEventListener("click", () => { byId("item-search").value = ""; renderItems(); byId("item-search").focus(); });
+byId("reset-filters").addEventListener("click", resetSearchAndFilters);
+byId("clear-search-filters").addEventListener("click", resetSearchAndFilters);
+document.querySelectorAll("[data-quick-filter]").forEach((button) => button.addEventListener("click", () => {
+  if (quickFilters.has(button.dataset.quickFilter)) quickFilters.delete(button.dataset.quickFilter);
+  else quickFilters.add(button.dataset.quickFilter);
+  renderItems();
+}));
+byId("sort-items").addEventListener("change", async () => { await savePreferences({ sort_by: byId("sort-items").value }); renderItems(); });
+byId("collapse-sidebar").addEventListener("click", () => savePreferences({ sidebar_collapsed: !desktopPreferences.sidebar_collapsed }));
+byId("save-preferences").addEventListener("click", async () => {
+  await savePreferences({ clipboard_clear_seconds: Number(byId("pref-clipboard").value), sort_by: byId("pref-sort").value });
+  renderItems();
+  notify("Desktop preferences saved.");
+});
+byId("clear-clipboard-now").addEventListener("click", async () => {
+  try { await invoke("clear_clipboard"); } catch (error) { notify(friendlyError(error), true); }
+  if (navigator.clipboard?.writeText) await navigator.clipboard.writeText("").catch(() => {});
+  copyGeneration += 1;
+  if (copyTimer) clearTimeout(copyTimer);
+  copyTimer = null;
+  hideClipboardCountdown();
+});
+byId("sidebar-lock").addEventListener("click", () => byId("lock-button").click());
+byId("vault-switcher").addEventListener("click", async () => {
+  if (sessionState === "unlocked" || sessionState === "soft_locked") await invoke("lock_vault", { hard: false }).catch(() => {});
+  scrubAllSecrets();
+  showView("auth");
+  await refreshStatus();
+  document.querySelector('[data-target="unlock-vault-path"][data-picker="open"]')?.click();
+});
+document.querySelectorAll("[data-collapse-section]").forEach((button) => button.addEventListener("click", () => {
+  const target = byId(button.dataset.collapseSection);
+  target.hidden = !target.hidden;
+  button.setAttribute("aria-expanded", String(!target.hidden));
+}));
+byId("add-personal-folder").addEventListener("click", () => openPersonalFolder());
+byId("personal-folder-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const id = byId("personal-folder-id").value;
+  await runForm(event.target, id ? "Renaming…" : "Creating…", async () => {
+    if (id) await invoke("rename_personal_folder", { folderId: id, name: byId("personal-folder-name").value });
+    else await invoke("create_personal_folder", { name: byId("personal-folder-name").value });
+    closeModal();
+    await refreshPersonalFolders();
+    populateLocationSelects();
+    renderItems();
+    notify(id ? "Folder renamed." : "Personal Folder created.");
+  });
+});
+byId("sidebar-new-shared").addEventListener("click", () => { showView("folders"); byId("folder-name").focus(); });
+byId("manage-sharing").addEventListener("click", () => {
+  showView("folders");
+  if (activeScope.kind === "shared") {
+    byId("invite-folder").value = activeScope.id;
+    byId("folder-sync-id").value = activeScope.id;
+  }
+});
+document.querySelectorAll("[data-new-type]").forEach((button) => button.addEventListener("click", () => {
+  closeModal();
+  if (button.dataset.newType === "file") { showView("files"); byId("file-name").focus(); }
+  else openItemComposer(button.dataset.newType);
+}));
+byId("open-generator").addEventListener("click", () => openGenerator());
+byId("regenerate-secret").addEventListener("click", generateSecret);
+byId("copy-generated-secret").addEventListener("click", () => copy_secret(generatorValue, "Generated secret copied."));
+byId("fill-generated-secret").addEventListener("click", applyGeneratedSecret);
+document.querySelectorAll("[data-generator-mode]").forEach((button) => button.addEventListener("click", () => {
+  generatorMode = button.dataset.generatorMode;
+  document.querySelectorAll("[data-generator-mode]").forEach((entry) => { entry.classList.toggle("active", entry === button); entry.setAttribute("aria-selected", String(entry === button)); });
+  document.querySelectorAll("[data-generator-options]").forEach((entry) => { entry.hidden = entry.dataset.generatorOptions !== generatorMode; });
+  generateSecret();
+}));
+for (const id of ["generator-password-length", "generator-word-count", "generator-pin-length"]) {
+  byId(id).addEventListener("input", () => { byId(`${id}-value`).value = byId(id).value; generateSecret(); });
+}
+for (const id of ["generator-upper", "generator-lower", "generator-digits", "generator-symbols", "generator-ambiguous", "generator-separator", "generator-capitalize", "generator-number"]) byId(id).addEventListener("input", generateSecret);
+byId("generate-ssh-key").addEventListener("click", generateSshKey);
+byId("inspect-ssh-public").addEventListener("click", inspectSshPublicKey);
+byId("item-folder").addEventListener("change", () => { if (byId("item-folder").value) byId("item-personal-folder").value = ""; renderOrganizationControls(); });
+byId("live-totp").addEventListener("click", (event) => { if (event.target.closest("button")) return; byId("copy-totp").click(); });
+byId("quick-access-open").addEventListener("click", openQuickAccess);
+byId("quick-access-search").addEventListener("input", () => { quickAccessIndex = 0; renderQuickAccess(); });
+byId("toggle-mini-window").addEventListener("click", () => toggleCompactWindow());
+byId("mini-expand").addEventListener("click", () => toggleCompactWindow(false));
+byId("mini-pin-toggle").addEventListener("click", async () => {
+  miniAlwaysOnTop = !miniAlwaysOnTop;
+  try { await invoke("set_quick_access_window", { compact: true, alwaysOnTop: miniAlwaysOnTop }); byId("mini-pin-toggle").textContent = miniAlwaysOnTop ? "Pinned on top" : "Pin on top"; } catch (error) { miniAlwaysOnTop = !miniAlwaysOnTop; notify(friendlyError(error), true); }
+});
+byId("run-watchtower").addEventListener("click", runWatchtower);
+byId("attach-current-file").addEventListener("click", () => {
+  const parentId = currentItem?.id;
+  if (!parentId) return;
+  const folderId = currentItem.folder_id;
+  showView("files");
+  byId("file-parent").value = parentId;
+  byId("file-folder").value = folderId || "";
+  syncFileFolderLock();
+  byId("file-input").focus();
+});
+byId("inspector-export-public").addEventListener("click", async () => {
+  if (!currentItem?.details?.public_key) return;
+  try {
+    const outPath = await invoke("choose_save_file", { defaultName: `${currentItem.title.replace(/[^a-zA-Z0-9._-]/g, "-")}.pub`, prompt: "Export SSH public key", enforceDefaultExtension: true });
+    if (outPath) { await invoke("export_ssh_public_key", { id: currentItem.id, outPath }); notify("Public key exported. The private key remains encrypted."); }
+  } catch (error) { notify(friendlyError(error), true); }
+});
+
+document.addEventListener("keydown", async (event) => {
+  const mod = event.metaKey || event.ctrlKey;
+  if (activeModal === "item-type-picker" && !mod && !event.altKey) {
+    if (/^[1-7]$/.test(event.key)) { event.preventDefault(); document.querySelectorAll("[data-new-type]")[Number(event.key) - 1]?.click(); return; }
+    if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(event.key)) { event.preventDefault(); typePickerIndex = (typePickerIndex + (["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1) + 7) % 7; highlightTypePicker(); return; }
+  }
+  if (activeModal === "quick-access-modal") {
+    if (["ArrowDown", "ArrowUp"].includes(event.key)) { event.preventDefault(); quickAccessIndex = Math.max(0, Math.min(quickAccessResults.length - 1, quickAccessIndex + (event.key === "ArrowDown" ? 1 : -1))); renderQuickAccess(); return; }
+    if (event.key === "Enter") { event.preventDefault(); await executeQuickAccess(event.altKey ? "totp" : event.shiftKey || mod ? "secondary" : "primary"); return; }
+    if (mod && event.key.toLocaleLowerCase() === "o") { event.preventDefault(); await executeQuickAccess("view"); return; }
+    if (mod && event.key.toLocaleLowerCase() === "c") {
+      const input = byId("quick-access-search");
+      if (input.selectionStart === input.selectionEnd) { event.preventDefault(); await executeQuickAccess("secondary"); return; }
+    }
+  }
+  if (sessionState !== "unlocked") return;
+  if (mod && event.key.toLocaleLowerCase() === "k") { event.preventDefault(); activeModal === "quick-access-modal" ? closeModal() : openQuickAccess(); }
+  else if (mod && event.key.toLocaleLowerCase() === "f") { event.preventDefault(); if (currentView !== "vault") setActiveScope("all"); byId("item-search").focus(); }
+  else if (event.key === "/" && !event.target.closest("input, textarea, select") && !activeModal) { event.preventDefault(); byId("item-search").focus(); }
+  else if (mod && event.key.toLocaleLowerCase() === "n") { event.preventDefault(); newItem(); }
+  else if (mod && event.key.toLocaleLowerCase() === "g") { event.preventDefault(); openGenerator(); }
+  else if (mod && event.key.toLocaleLowerCase() === "e") { event.preventDefault(); editCurrentItem(); }
+  else if (mod && event.key.toLocaleLowerCase() === "s" && !byId("item-form").hidden) { event.preventDefault(); byId("item-form").requestSubmit(); }
+  else if (mod && event.key === "\\") { event.preventDefault(); await savePreferences({ sidebar_collapsed: !desktopPreferences.sidebar_collapsed }); }
+  else if (mod && event.shiftKey && event.key.toLocaleLowerCase() === "m") { event.preventDefault(); await toggleCompactWindow(); }
+  else if (mod && event.key.toLocaleLowerCase() === "l") { event.preventDefault(); byId("lock-button").click(); }
+  else if (["ArrowDown", "ArrowUp"].includes(event.key) && currentView === "vault" && !activeModal && !event.target.closest("textarea, select")) {
+    event.preventDefault();
+    const selected = filteredItems.findIndex((item) => item.id === currentItem?.id);
+    const next = Math.max(0, Math.min(filteredItems.length - 1, selected + (event.key === "ArrowDown" ? 1 : -1)));
+    const item = filteredItems[next];
+    if (item) { await selectItem(item.id); document.querySelector(`[data-item-id="${item.id}"]`)?.focus({ preventScroll: true }); document.querySelector(`[data-item-id="${item.id}"]`)?.scrollIntoView({ block: "nearest" }); }
+  }
+});
+
 async function start() {
   try {
     bootstrap = await invoke("desktop_bootstrap");
+    desktopPreferences = { ...desktopPreferences, ...(bootstrap.preferences || {}) };
+    byId("sort-items").value = desktopPreferences.sort_by;
+    byId("pref-sort").value = desktopPreferences.sort_by;
+    byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
+    byId("app").classList.toggle("sidebar-collapsed", Boolean(desktopPreferences.sidebar_collapsed));
     const selected = bootstrap.remembered_vault_path || bootstrap.default_vault_path;
     setPathInput("unlock-vault-path", selected);
     setPathInput("init-vault-path", bootstrap.suggested_init_vault_path || bootstrap.default_vault_path);

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub const DAEMON_PROTOCOL_REVISION: u32 = 6;
+pub const DAEMON_PROTOCOL_REVISION: u32 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -359,6 +359,11 @@ pub struct ItemSummaryView {
     pub item_type: ItemType,
     pub subtitle: String,
     pub has_totp: bool,
+    pub has_password: bool,
+    pub favorite: bool,
+    #[zeroize(skip)]
+    pub personal_folder_id: Option<Uuid>,
+    pub tags: Vec<String>,
     pub url: Option<String>,
     pub updated_at_unix: i64,
     #[zeroize(skip)]
@@ -388,6 +393,10 @@ pub struct ItemView {
     pub updated_at_unix: i64,
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
+    pub favorite: bool,
+    #[zeroize(skip)]
+    pub personal_folder_id: Option<Uuid>,
+    pub tags: Vec<String>,
 }
 
 impl std::fmt::Debug for ItemView {
@@ -447,6 +456,27 @@ impl std::fmt::Debug for FileSummaryView {
             .finish()
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalFolderView {
+    #[zeroize(skip)]
+    pub folder_id: Uuid,
+    pub revision: u64,
+    pub name: String,
+    pub updated_at_unix: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopySecretField {
+    PrimarySecret,
+    CardCvv,
+    CardPin,
+    CustomField { index: usize },
+}
+
+pub type WatchtowerReportView = coyote_vault_core::watchtower::WatchtowerReport;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -566,6 +596,12 @@ pub enum DaemonRequest {
         url: Option<String>,
         notes: Option<String>,
         folder_id: Option<Uuid>,
+        #[serde(default)]
+        favorite: bool,
+        #[serde(default)]
+        personal_folder_id: Option<Uuid>,
+        #[serde(default)]
+        tags: Vec<String>,
     },
     UpdateItem {
         id: Uuid,
@@ -583,6 +619,12 @@ pub enum DaemonRequest {
         url: Option<String>,
         notes: Option<String>,
         folder_id: Option<Uuid>,
+        #[serde(default)]
+        favorite: bool,
+        #[serde(default)]
+        personal_folder_id: Option<Uuid>,
+        #[serde(default)]
+        tags: Vec<String>,
     },
     DeleteItem {
         id: Uuid,
@@ -710,6 +752,33 @@ pub enum DaemonRequest {
         token: SensitiveString,
     },
     ClearRelayToken,
+    ListPersonalFolders,
+    CreatePersonalFolder {
+        name: String,
+    },
+    RenamePersonalFolder {
+        folder_id: Uuid,
+        name: String,
+    },
+    DeletePersonalFolder {
+        folder_id: Uuid,
+    },
+    GenerateSshKey {
+        comment: Option<String>,
+    },
+    InspectSshKey {
+        public_key: Option<String>,
+        private_key: Option<SensitiveString>,
+    },
+    AuditWatchtower,
+    CopyItemSecret {
+        id: Uuid,
+        field: CopySecretField,
+    },
+    RevealItemSecret {
+        id: Uuid,
+        field: CopySecretField,
+    },
     CompactTombstones {
         max_age_ms: u64,
     },
@@ -827,6 +896,32 @@ pub enum DaemonResponse {
     PathWritten {
         path: PathBuf,
     },
+    PersonalFolders {
+        folders: Vec<PersonalFolderView>,
+    },
+    PersonalFolderCreated {
+        folder_id: Uuid,
+    },
+    PersonalFolderUpdated {
+        revision: u64,
+    },
+    SshKeyGenerated {
+        key_type: String,
+        public_key: String,
+        private_key: SensitiveString,
+        fingerprint: String,
+    },
+    SshKeyInspected {
+        key_type: String,
+        public_key: String,
+        fingerprint: String,
+    },
+    Watchtower {
+        report: WatchtowerReportView,
+    },
+    SecretValue {
+        value: SensitiveString,
+    },
     Ack,
     Shutdown,
     Error {
@@ -923,6 +1018,8 @@ impl Drop for DaemonRequest {
                 totp,
                 details,
                 custom_fields,
+                favorite,
+                tags,
                 ..
             } => {
                 title.zeroize();
@@ -932,6 +1029,8 @@ impl Drop for DaemonRequest {
                 totp.zeroize();
                 details.zeroize();
                 custom_fields.zeroize();
+                favorite.zeroize();
+                tags.zeroize();
                 url.zeroize();
                 notes.zeroize();
             }
@@ -945,6 +1044,8 @@ impl Drop for DaemonRequest {
                 totp,
                 details,
                 custom_fields,
+                favorite,
+                tags,
                 ..
             } => {
                 title.zeroize();
@@ -954,6 +1055,8 @@ impl Drop for DaemonRequest {
                 totp.zeroize();
                 details.zeroize();
                 custom_fields.zeroize();
+                favorite.zeroize();
+                tags.zeroize();
                 url.zeroize();
                 notes.zeroize();
             }
@@ -1018,6 +1121,17 @@ impl Drop for DaemonRequest {
                 new_fido2_pin.zeroize();
             }
             Self::SetRelayToken { token } => token.zeroize(),
+            Self::CreatePersonalFolder { name } | Self::RenamePersonalFolder { name, .. } => {
+                name.zeroize();
+            }
+            Self::GenerateSshKey { comment } => comment.zeroize(),
+            Self::InspectSshKey {
+                public_key,
+                private_key,
+            } => {
+                public_key.zeroize();
+                private_key.zeroize();
+            }
             Self::CreateSharedFolder { name } => name.zeroize(),
             Self::InviteFolderMemberToPath {
                 member_label,
@@ -1055,6 +1169,11 @@ impl Drop for DaemonRequest {
             | Self::SyncDirectory { .. }
             | Self::RelaySync { .. }
             | Self::ClearRelayToken
+            | Self::ListPersonalFolders
+            | Self::DeletePersonalFolder { .. }
+            | Self::AuditWatchtower
+            | Self::CopyItemSecret { .. }
+            | Self::RevealItemSecret { .. }
             | Self::CompactTombstones { .. } => {}
         }
     }
@@ -1108,6 +1227,29 @@ impl Drop for DaemonResponse {
                 issuer.zeroize();
             }
             Self::PasswordHistory { entries } => entries.zeroize(),
+            Self::PersonalFolders { folders } => folders.zeroize(),
+            Self::SshKeyGenerated {
+                key_type,
+                public_key,
+                private_key,
+                fingerprint,
+            } => {
+                key_type.zeroize();
+                public_key.zeroize();
+                private_key.zeroize();
+                fingerprint.zeroize();
+            }
+            Self::SshKeyInspected {
+                key_type,
+                public_key,
+                fingerprint,
+            } => {
+                key_type.zeroize();
+                public_key.zeroize();
+                fingerprint.zeroize();
+            }
+            Self::Watchtower { report } => report.zeroize(),
+            Self::SecretValue { value } => value.zeroize(),
             Self::Error { message, .. } => message.zeroize(),
             Self::Unlocked { .. }
             | Self::RecoveryQrInspection { .. }
@@ -1126,6 +1268,8 @@ impl Drop for DaemonResponse {
             | Self::SyncReport { .. }
             | Self::Compacted { .. }
             | Self::PathWritten { .. }
+            | Self::PersonalFolderCreated { .. }
+            | Self::PersonalFolderUpdated { .. }
             | Self::Ack
             | Self::Shutdown => {}
         }

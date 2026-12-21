@@ -123,11 +123,24 @@ pub struct ItemSummary {
     pub item_type: ItemType,
     pub subtitle: String,
     pub has_totp: bool,
+    pub has_password: bool,
+    pub favorite: bool,
+    #[zeroize(skip)]
+    pub personal_folder_id: Option<Uuid>,
+    pub tags: Vec<String>,
     pub url: Option<String>,
     pub updated_at_unix: i64,
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
     pub attachment_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalFolderSummary {
+    pub folder_id: Uuid,
+    pub revision: u64,
+    pub name: String,
+    pub updated_at_unix: i64,
 }
 
 pub struct UnlockFactors<'a> {
@@ -316,6 +329,7 @@ impl Vault {
         }
         record.validate_real_payload()?;
         self.validate_folder_id(record.folder_id)?;
+        self.validate_personal_folder_id(record.personal_folder_id)?;
         let id = generate_uuid()?;
         let mut record = record.clone();
         record.revision = 1;
@@ -331,6 +345,7 @@ impl Vault {
         }
         record.validate_real_payload()?;
         self.validate_folder_id(record.folder_id)?;
+        self.validate_personal_folder_id(record.personal_folder_id)?;
         self.ensure_chaff_loaded()?;
         let tick = self.next_hlc_tick_scoped(record.folder_id)?;
         self.verified_data_version.set(None);
@@ -399,6 +414,12 @@ impl Vault {
         }
         if existing.folder_id != record.folder_id {
             clocks.folder = tick;
+        }
+        if existing.favorite != record.favorite
+            || existing.personal_folder_id != record.personal_folder_id
+            || existing.tags != record.tags
+        {
+            clocks.organization = tick;
         }
         let mut updated = record.clone();
         updated.password_history = normalize_password_history(history);
@@ -513,6 +534,155 @@ impl Vault {
         Ok(scanned.real)
     }
 
+    pub fn audit_watchtower(
+        &self,
+        now_unix: i64,
+    ) -> Result<crate::watchtower::WatchtowerReport, VaultError> {
+        use crate::watchtower::{WatchtowerIssue, WatchtowerItem, WatchtowerReport};
+        use hmac::{Mac, digest::KeyInit};
+
+        let audit_mac_key = LockedKey::generate()?;
+        let mut reused = std::collections::BTreeMap::<[u8; 48], Vec<Uuid>>::new();
+        let mut metadata = std::collections::BTreeMap::<Uuid, (String, ItemType)>::new();
+        let mut report = WatchtowerReport::default();
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (raw_id, salt, nonce, ciphertext) = row?;
+            let item_id = parse_canonical_uuid(&raw_id)?;
+            let record = decrypt_record(
+                &self.dek,
+                &item_id,
+                &DerivedAeadEnvelope {
+                    salt: bytes_to_array(&salt)?,
+                    nonce: bytes_to_array(&nonce)?,
+                    ciphertext,
+                },
+            )?;
+            if record.kind != RecordKind::Real {
+                continue;
+            }
+            metadata.insert(item_id, (record.title.clone(), record.item_type));
+            if matches!(record.item_type, ItemType::Login | ItemType::ApiCredential)
+                && !record.password.is_empty()
+            {
+                let mut mac =
+                    <hmac::Hmac<Sha384> as KeyInit>::new_from_slice(audit_mac_key.expose())
+                        .map_err(|_| VaultError::Crypto("watchtower HMAC configuration"))?;
+                mac.update(record.password.as_bytes());
+                let bytes = mac.finalize().into_bytes();
+                let mut tag = [0u8; 48];
+                tag.copy_from_slice(bytes.as_slice());
+                reused.entry(tag).or_default().push(item_id);
+            }
+            let character_count = record.password.chars().count();
+            if (record.item_type == ItemType::Login && record.password.is_empty())
+                || (matches!(record.item_type, ItemType::Login | ItemType::ApiCredential)
+                    && !record.password.is_empty()
+                    && (character_count < 12 || password_entropy_bits(&record.password) < 50.0))
+            {
+                record_watchtower_issue(
+                    &mut report,
+                    item_id,
+                    &record,
+                    WatchtowerIssue::WeakPassword,
+                );
+            }
+            if record.item_type == ItemType::Login && record.url.is_some() && record.totp.is_none()
+            {
+                record_watchtower_issue(
+                    &mut report,
+                    item_id,
+                    &record,
+                    WatchtowerIssue::MissingTwoFactor,
+                );
+            }
+            match &record.details {
+                Some(crate::envelope::ItemDetails::PaymentCard(card)) => {
+                    if let (Some(month), Some(year)) = (card.expiry_month, card.expiry_year) {
+                        let (current_year, current_month) = unix_year_month(now_unix)?;
+                        let card_month = i64::from(year)
+                            .saturating_mul(12)
+                            .saturating_add(i64::from(month).saturating_sub(1));
+                        let current_month = i64::from(current_year)
+                            .saturating_mul(12)
+                            .saturating_add(i64::from(current_month).saturating_sub(1));
+                        if card_month <= current_month {
+                            record_watchtower_issue(
+                                &mut report,
+                                item_id,
+                                &record,
+                                WatchtowerIssue::Expired,
+                            );
+                        } else if card_month <= current_month.saturating_add(2) {
+                            record_watchtower_issue(
+                                &mut report,
+                                item_id,
+                                &record,
+                                WatchtowerIssue::ExpiringSoon,
+                            );
+                        }
+                    }
+                }
+                Some(crate::envelope::ItemDetails::ApiCredential(api)) => {
+                    if let Some(expires) = api.expires_at_unix {
+                        if expires <= now_unix {
+                            record_watchtower_issue(
+                                &mut report,
+                                item_id,
+                                &record,
+                                WatchtowerIssue::Expired,
+                            );
+                        } else if expires <= now_unix.saturating_add(30 * 86_400) {
+                            record_watchtower_issue(
+                                &mut report,
+                                item_id,
+                                &record,
+                                WatchtowerIssue::ExpiringSoon,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for item_ids in reused.into_values().filter(|items| items.len() > 1) {
+            report.reused_passwords = report.reused_passwords.saturating_add(item_ids.len());
+            for item_id in item_ids {
+                if let Some(item) = report.items.iter_mut().find(|item| item.item_id == item_id) {
+                    item.issues.push(WatchtowerIssue::ReusedPassword);
+                } else {
+                    let (title, item_type) = metadata.get(&item_id).cloned().unwrap_or_default();
+                    report.items.push(WatchtowerItem {
+                        item_id,
+                        title,
+                        item_type,
+                        issues: vec![WatchtowerIssue::ReusedPassword],
+                    });
+                }
+            }
+        }
+        let penalty = report
+            .reused_passwords
+            .saturating_mul(12)
+            .saturating_add(report.weak_passwords.saturating_mul(18))
+            .saturating_add(report.missing_two_factor.saturating_mul(7))
+            .saturating_add(report.expiring_or_expired.saturating_mul(10));
+        report.health_score =
+            u8::try_from(100usize.saturating_sub(penalty).min(100)).unwrap_or(100);
+        drop(audit_mac_key);
+        Ok(report)
+    }
+
     pub fn delete_item(&mut self, id: &Uuid) -> Result<(), VaultError> {
         self.ensure_chaff_loaded()?;
         self.verified_data_version.set(None);
@@ -622,6 +792,7 @@ impl Vault {
         for record in records {
             record.validate_real_payload()?;
             self.validate_folder_id(record.folder_id)?;
+            self.validate_personal_folder_id(record.personal_folder_id)?;
         }
         if records.is_empty() {
             return Ok(Vec::new());
@@ -1349,6 +1520,9 @@ impl Vault {
             notes: input.notes,
             updated_at_unix: input.updated_at_unix,
             folder_id: input.folder_id,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
             hlc: tick,
             clocks: None,
             shared_folder: None,
@@ -1670,6 +1844,7 @@ impl Vault {
         for (record, _) in entries {
             record.validate_real_payload()?;
             self.validate_folder_id(record.folder_id)?;
+            self.validate_personal_folder_id(record.personal_folder_id)?;
         }
         let incoming_files: usize = entries
             .iter()
@@ -1710,6 +1885,9 @@ impl Vault {
                     notes: None,
                     updated_at_unix: record.updated_at_unix,
                     folder_id: record.folder_id,
+                    favorite: false,
+                    personal_folder_id: None,
+                    tags: Vec::new(),
                     hlc: tick,
                     clocks: None,
                     shared_folder: None,
@@ -1847,6 +2025,169 @@ impl Vault {
         Ok(())
     }
 
+    fn personal_folder_record(&self, folder_id: &Uuid) -> Result<VaultRecord, VaultError> {
+        self.ensure_pool_verified()?;
+        let record = read_record_optional(&self.conn, &self.dek, folder_id)?
+            .ok_or(VaultError::FolderNotFound(*folder_id))?;
+        if record.kind != RecordKind::PersonalFolder {
+            return Err(VaultError::FolderNotFound(*folder_id));
+        }
+        Ok(record)
+    }
+
+    fn validate_personal_folder_id(&self, folder_id: Option<Uuid>) -> Result<(), VaultError> {
+        if let Some(folder_id) = folder_id {
+            self.personal_folder_record(&folder_id)?;
+        }
+        Ok(())
+    }
+
+    pub fn create_personal_folder(&mut self, name: &str) -> Result<Uuid, VaultError> {
+        validate_personal_folder_name(name)?;
+        if self
+            .list_personal_folders()?
+            .iter()
+            .any(|folder| folder.name.eq_ignore_ascii_case(name))
+        {
+            return Err(VaultError::Crypto("personal folder name already exists"));
+        }
+        let folder_id = generate_uuid()?;
+        let record = VaultRecord {
+            kind: RecordKind::PersonalFolder,
+            revision: 1,
+            title: name.to_owned(),
+            username: String::new(),
+            password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: None,
+            notes: None,
+            updated_at_unix: current_unix_time()?,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            hlc: self.next_hlc_tick_scoped(None)?,
+            clocks: None,
+            shared_folder: None,
+            file: None,
+        };
+        self.insert_covered(folder_id, &record)?;
+        Ok(folder_id)
+    }
+
+    pub fn list_personal_folders(&self) -> Result<Vec<PersonalFolderSummary>, VaultError> {
+        let need_blocks = !self.is_pool_verified()?;
+        let scanned = scan_metadata(&self.conn, &self.dek, None, None, need_blocks)?;
+        if need_blocks {
+            self.mark_pool_verified()?;
+        }
+        Ok(scanned.personal_folders)
+    }
+
+    pub fn rename_personal_folder(
+        &mut self,
+        folder_id: &Uuid,
+        new_name: &str,
+    ) -> Result<u64, VaultError> {
+        validate_personal_folder_name(new_name)?;
+        let existing = self.personal_folder_record(folder_id)?;
+        if self.list_personal_folders()?.iter().any(|folder| {
+            folder.folder_id != *folder_id && folder.name.eq_ignore_ascii_case(new_name)
+        }) {
+            return Err(VaultError::Crypto("personal folder name already exists"));
+        }
+        let mut updated = existing.clone();
+        updated.title = new_name.to_owned();
+        updated.revision = existing
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("item revision overflow"))?;
+        updated.hlc = self.next_hlc_tick_scoped(None)?;
+        updated.updated_at_unix = current_unix_time()?.max(existing.updated_at_unix);
+        updated.clocks = None;
+        self.update_covered(folder_id, &updated)?;
+        Ok(updated.revision)
+    }
+
+    pub fn delete_personal_folder(&mut self, folder_id: &Uuid) -> Result<(), VaultError> {
+        self.ensure_chaff_loaded()?;
+        let tick = self.next_hlc_tick_scoped(None)?;
+        self.verified_data_version.set(None);
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut next_chaff = load_transaction_chaff(
+            &transaction,
+            &self.dek,
+            &self.chaff_entries,
+            ChaffCacheSync {
+                last_data_version: &mut self.last_data_version,
+                personal_clock: &mut self.clock,
+                folder_clocks: &mut self.folder_clocks,
+                hlc_seeded: &mut self.hlc_seeded,
+            },
+        )?;
+        let scanned = scan_items_filtered(&transaction, &self.dek, None, true)?;
+        let now = current_unix_time()?;
+        let mut found = false;
+        for (record_id, mut record) in scanned.records {
+            if &record_id == folder_id {
+                if record.kind != RecordKind::PersonalFolder {
+                    return Err(VaultError::FolderNotFound(*folder_id));
+                }
+                found = true;
+                let mut tombstone = record.scrubbed_tombstone(tick);
+                tombstone.revision = record
+                    .revision
+                    .checked_add(1)
+                    .ok_or(VaultError::Crypto("item revision overflow"))?;
+                tombstone.updated_at_unix = now.max(record.updated_at_unix);
+                insert_or_update_record_row(&transaction, &self.dek, &record_id, &tombstone, true)?;
+            } else if record.kind == RecordKind::Real
+                && record.personal_folder_id == Some(*folder_id)
+            {
+                let item_tick = next_hlc_tick_from_clocks(
+                    &mut self.clock,
+                    &mut self.folder_clocks,
+                    record.folder_id,
+                )?;
+                record.personal_folder_id = None;
+                record.revision = record
+                    .revision
+                    .checked_add(1)
+                    .ok_or(VaultError::Crypto("item revision overflow"))?;
+                let mut clocks = FieldClocks::for_record(&record);
+                clocks.organization = item_tick;
+                record.hlc = record.max_hlc().max(item_tick);
+                record.updated_at_unix = now.max(record.updated_at_unix);
+                record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
+                insert_or_update_record_row(&transaction, &self.dek, &record_id, &record, true)?;
+            }
+        }
+        if !found {
+            return Err(VaultError::FolderNotFound(*folder_id));
+        }
+        remove_random_chaff(&transaction, &mut next_chaff, 2)?;
+        let existing_chaff_count = next_chaff.len();
+        insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        churn_existing_chaff(
+            &transaction,
+            &self.dek,
+            &mut next_chaff,
+            existing_chaff_count,
+            1,
+        )?;
+        transaction.commit()?;
+        checkpoint(&self.conn)?;
+        self.set_chaff_snapshot(next_chaff)?;
+        Ok(())
+    }
+
     pub fn create_shared_folder(&mut self, name: &str) -> Result<Uuid, VaultError> {
         validate_folder_name(name)?;
         let folder_id = generate_uuid()?;
@@ -1882,6 +2223,9 @@ impl Vault {
             notes: None,
             updated_at_unix: current_unix_time()?,
             folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
             hlc: self.next_hlc_tick_scoped(Some(folder_id))?,
             clocks: None,
             shared_folder: Some(meta),
@@ -2031,6 +2375,9 @@ impl Vault {
             notes: None,
             updated_at_unix: current_unix_time()?,
             folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
             hlc: self.next_hlc_tick_scoped(Some(folder_id))?,
             clocks: None,
             shared_folder: Some(meta),
@@ -2409,6 +2756,22 @@ impl Vault {
     }
 }
 
+fn record_has_primary_secret(record: &VaultRecord) -> bool {
+    if !record.password.is_empty() {
+        return true;
+    }
+    match &record.details {
+        Some(crate::envelope::ItemDetails::PaymentCard(card)) => !card.card_number.is_empty(),
+        Some(crate::envelope::ItemDetails::Identity(identity)) => {
+            identity.id_number.as_ref().is_some_and(|id| !id.is_empty())
+        }
+        Some(crate::envelope::ItemDetails::SshKey(ssh)) => !ssh.private_key.is_empty(),
+        Some(crate::envelope::ItemDetails::ApiCredential(_)) | None => {
+            record.notes.as_ref().is_some_and(|notes| !notes.is_empty())
+        }
+    }
+}
+
 fn file_summary(id: Uuid, record: &VaultRecord) -> Option<FileSummary> {
     if record.kind != RecordKind::File {
         return None;
@@ -2431,6 +2794,7 @@ struct MetadataScan {
     real: Vec<ItemSummary>,
     files: Vec<FileSummary>,
     folders: Vec<SharedFolderSummary>,
+    personal_folders: Vec<PersonalFolderSummary>,
     tombstones: Vec<(Uuid, i64, u64)>,
     index: Vec<(Uuid, RecordKind, Option<Uuid>, Option<Uuid>)>,
     chaff: Vec<(Uuid, u64)>,
@@ -2572,12 +2936,14 @@ fn scan_metadata(
         real: Vec::new(),
         files: Vec::new(),
         folders: Vec::new(),
+        personal_folders: Vec::new(),
         tombstones: Vec::new(),
         index: Vec::new(),
         chaff: Vec::new(),
     };
     let mut ids = std::collections::BTreeSet::new();
     let mut live_file_blocks = std::collections::BTreeSet::new();
+    let mut personal_folder_ids = std::collections::BTreeSet::new();
     for row in rows {
         let (raw_id, record_salt, nonce, ciphertext) = row?;
         let id = parse_canonical_uuid(&raw_id)?;
@@ -2606,6 +2972,7 @@ fn scan_metadata(
             output.chaff.push((id, record.revision));
             continue;
         }
+        validate_wire_record(&id, &record)?;
         if record.kind == RecordKind::File {
             collect_and_verify_live_file_blocks(&record, &mut live_file_blocks)?;
         }
@@ -2627,6 +2994,10 @@ fn scan_metadata(
                 item_type: record.item_type,
                 subtitle: record.subtitle(),
                 has_totp: record.totp.is_some(),
+                has_password: record_has_primary_secret(&record),
+                favorite: record.favorite,
+                personal_folder_id: record.personal_folder_id,
+                tags: record.tags.clone(),
                 url: record.url.clone(),
                 updated_at_unix: record.updated_at_unix,
                 folder_id: record.folder_id,
@@ -2635,6 +3006,15 @@ fn scan_metadata(
         }
         if let Some(summary) = file_summary(id, &record) {
             output.files.push(summary);
+        }
+        if record.kind == RecordKind::PersonalFolder {
+            personal_folder_ids.insert(id);
+            output.personal_folders.push(PersonalFolderSummary {
+                folder_id: id,
+                revision: record.revision,
+                name: record.title.clone(),
+                updated_at_unix: record.updated_at_unix,
+            });
         }
         if let Some(meta) = &record.shared_folder
             && record.kind == RecordKind::SharedFolder
@@ -2649,6 +3029,13 @@ fn scan_metadata(
             });
         }
         drop(record);
+    }
+    if output.real.iter().any(|record| {
+        record
+            .personal_folder_id
+            .is_some_and(|folder_id| !personal_folder_ids.contains(&folder_id))
+    }) {
+        return Err(VaultError::AuthenticationFailed);
     }
     for summary in &mut output.real {
         summary.attachment_count = output
@@ -2704,6 +3091,7 @@ fn scan_items_filtered(
     let mut records = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     let mut live_file_blocks = std::collections::BTreeSet::new();
+    let mut personal_folder_ids = std::collections::BTreeSet::new();
     for row in rows {
         let (raw_id, record_salt, nonce, ciphertext) = row?;
         let id = parse_canonical_uuid(&raw_id)?;
@@ -2720,7 +3108,11 @@ fn scan_items_filtered(
             chaff_count += 1;
             continue;
         }
+        validate_wire_record(&id, &record)?;
         non_chaff_count += 1;
+        if record.kind == RecordKind::PersonalFolder {
+            personal_folder_ids.insert(id);
+        }
         if record.kind == RecordKind::File {
             collect_and_verify_live_file_blocks(&record, &mut live_file_blocks)?;
         }
@@ -2737,6 +3129,13 @@ fn scan_items_filtered(
         } else {
             drop(record);
         }
+    }
+    if records.iter().any(|(_, record)| {
+        record
+            .personal_folder_id
+            .is_some_and(|folder_id| !personal_folder_ids.contains(&folder_id))
+    }) {
+        return Err(VaultError::AuthenticationFailed);
     }
     let total = non_chaff_count.saturating_add(chaff_count);
     if total == 0 || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM) || chaff_count < MIN_CHAFF_RESERVE
@@ -3439,6 +3838,89 @@ fn checkpoint(conn: &Connection) -> Result<(), VaultError> {
     Ok(())
 }
 
+fn password_entropy_bits(password: &str) -> f64 {
+    let mut pool = 0u32;
+    if password.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        pool = pool.saturating_add(26);
+    }
+    if password.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        pool = pool.saturating_add(26);
+    }
+    if password.bytes().any(|byte| byte.is_ascii_digit()) {
+        pool = pool.saturating_add(10);
+    }
+    if !password.is_ascii() {
+        pool = pool.saturating_add(100);
+    }
+    if password
+        .chars()
+        .any(|character| character.is_ascii_punctuation())
+    {
+        pool = pool.saturating_add(32);
+    }
+    if password.chars().any(char::is_whitespace) {
+        pool = pool.saturating_add(1);
+    }
+    if pool == 0 {
+        0.0
+    } else {
+        (password.chars().count() as f64) * (pool as f64).log2()
+    }
+}
+
+fn unix_year_month(now_unix: i64) -> Result<(i32, u32), VaultError> {
+    let days = now_unix.div_euclid(86_400);
+    let shifted = days
+        .checked_add(719_468)
+        .ok_or(VaultError::Crypto("date conversion overflow"))?;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era.saturating_mul(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era.saturating_add(era.saturating_mul(400));
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    let year = year + if month <= 2 { 1 } else { 0 };
+    Ok((
+        i32::try_from(year).map_err(|_| VaultError::Crypto("date conversion overflow"))?,
+        u32::try_from(month).map_err(|_| VaultError::Crypto("date conversion overflow"))?,
+    ))
+}
+
+fn record_watchtower_issue(
+    report: &mut crate::watchtower::WatchtowerReport,
+    item_id: Uuid,
+    record: &VaultRecord,
+    issue: crate::watchtower::WatchtowerIssue,
+) {
+    use crate::watchtower::{WatchtowerIssue, WatchtowerItem};
+    match issue {
+        WatchtowerIssue::ReusedPassword => {
+            report.reused_passwords = report.reused_passwords.saturating_add(1);
+        }
+        WatchtowerIssue::WeakPassword => {
+            report.weak_passwords = report.weak_passwords.saturating_add(1);
+        }
+        WatchtowerIssue::MissingTwoFactor => {
+            report.missing_two_factor = report.missing_two_factor.saturating_add(1);
+        }
+        WatchtowerIssue::Expired | WatchtowerIssue::ExpiringSoon => {
+            report.expiring_or_expired = report.expiring_or_expired.saturating_add(1);
+        }
+    }
+    if let Some(item) = report.items.iter_mut().find(|item| item.item_id == item_id) {
+        item.issues.push(issue);
+    } else {
+        report.items.push(WatchtowerItem {
+            item_id,
+            title: record.title.clone(),
+            item_type: record.item_type,
+            issues: vec![issue],
+        });
+    }
+}
+
 fn current_unix_time() -> Result<i64, VaultError> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3469,6 +3951,18 @@ pub fn validate_slot_label(label: &str) -> Result<(), VaultError> {
             .any(|character| character.is_control() || crate::envelope::is_bidi_control(character))
     {
         return Err(VaultError::Crypto("invalid unlock slot label"));
+    }
+    Ok(())
+}
+
+pub fn validate_personal_folder_name(name: &str) -> Result<(), VaultError> {
+    if name.is_empty()
+        || name.chars().count() > crate::envelope::MAX_PERSONAL_FOLDER_NAME_CHARS
+        || name
+            .chars()
+            .any(|character| character.is_control() || crate::envelope::is_bidi_control(character))
+    {
+        return Err(VaultError::Crypto("invalid personal folder name"));
     }
     Ok(())
 }
@@ -4130,6 +4624,20 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
             if !fingerprints.contains(&meta.owner_fingerprint) {
                 return Err(VaultError::AuthenticationFailed);
             }
+        }
+        RecordKind::PersonalFolder => {
+            if record.folder_id.is_some()
+                || !record.username.is_empty()
+                || !record.password.is_empty()
+                || record.url.is_some()
+                || record.notes.is_some()
+                || record.shared_folder.is_some()
+                || record.file.is_some()
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            validate_personal_folder_name(&record.title)
+                .map_err(|_| VaultError::AuthenticationFailed)?;
         }
         RecordKind::Chaff => return Err(VaultError::AuthenticationFailed),
     }

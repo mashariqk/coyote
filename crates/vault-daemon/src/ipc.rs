@@ -1194,6 +1194,10 @@ fn process_request(
                         item_type: summary.item_type,
                         subtitle: summary.subtitle.clone(),
                         has_totp: summary.has_totp,
+                        has_password: summary.has_password,
+                        favorite: summary.favorite,
+                        personal_folder_id: summary.personal_folder_id,
+                        tags: summary.tags.clone(),
                         url: summary.url.clone(),
                         updated_at_unix: summary.updated_at_unix,
                         folder_id: summary.folder_id,
@@ -1239,6 +1243,9 @@ fn process_request(
                     notes: record.notes.clone(),
                     updated_at_unix: record.updated_at_unix,
                     folder_id: record.folder_id,
+                    favorite: record.favorite,
+                    personal_folder_id: record.personal_folder_id,
+                    tags: record.tags.clone(),
                 })
             })?;
             Ok(DaemonResponse::Item {
@@ -1256,6 +1263,9 @@ fn process_request(
             ref url,
             ref notes,
             folder_id,
+            favorite,
+            personal_folder_id,
+            ref tags,
         } => {
             let mut record = new_record(
                 title.clone(),
@@ -1272,6 +1282,9 @@ fn process_request(
                 .filter(|value| !value.is_empty());
             record.details = details_from_input(details.as_ref(), None);
             record.custom_fields = custom_fields_from_input(custom_fields, &[]);
+            record.favorite = favorite;
+            record.personal_folder_id = personal_folder_id;
+            record.tags = tags.clone();
             let id = lock_session(inner)?.with_vault_mut(now, |vault| vault.add_item(&record))?;
             Ok(DaemonResponse::ItemAdded { id })
         }
@@ -1287,6 +1300,9 @@ fn process_request(
             ref url,
             ref notes,
             folder_id,
+            favorite,
+            personal_folder_id,
+            ref tags,
         } => {
             let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
                 let existing = vault.get_item(&id)?;
@@ -1324,6 +1340,9 @@ fn process_request(
                     Some(fields) => custom_fields_from_input(fields, &existing.custom_fields),
                     None => existing.custom_fields.clone(),
                 };
+                record.favorite = favorite;
+                record.personal_folder_id = personal_folder_id;
+                record.tags = tags.clone();
                 vault.update_item(&id, &record)
             })?;
             Ok(DaemonResponse::ItemUpdated { revision })
@@ -1446,17 +1465,7 @@ fn process_request(
                 let effective_folder_id = if folder_id.is_none()
                     && let Some(parent) = parent_id
                 {
-                    let existing_parent = vault
-                        .list_files()?
-                        .into_iter()
-                        .find(|file| file.id == file_id)
-                        .map(|file| file.parent_id)
-                        .ok_or(VaultError::FileNotFound(file_id))?;
-                    if existing_parent != Some(parent) {
-                        vault.get_item(&parent)?.folder_id
-                    } else {
-                        folder_id
-                    }
+                    vault.get_item(&parent)?.folder_id
                 } else {
                     folder_id
                 };
@@ -1713,6 +1722,120 @@ fn process_request(
             lock_session(inner)?.with_vault(now, |_| Ok(()))?;
             crate::sync_transport::clear_relay_token(inner.keychain.as_ref())?;
             Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::ListPersonalFolders => {
+            let folders = lock_session(inner)?.with_vault(now, |vault| {
+                Ok(vault
+                    .list_personal_folders()?
+                    .into_iter()
+                    .map(|folder| crate::protocol::PersonalFolderView {
+                        folder_id: folder.folder_id,
+                        revision: folder.revision,
+                        name: folder.name,
+                        updated_at_unix: folder.updated_at_unix,
+                    })
+                    .collect())
+            })?;
+            Ok(DaemonResponse::PersonalFolders { folders })
+        }
+        DaemonRequest::CreatePersonalFolder { ref name } => {
+            let folder_id = lock_session(inner)?
+                .with_vault_mut(now, |vault| vault.create_personal_folder(name))?;
+            Ok(DaemonResponse::PersonalFolderCreated { folder_id })
+        }
+        DaemonRequest::RenamePersonalFolder {
+            folder_id,
+            ref name,
+        } => {
+            let revision = lock_session(inner)?
+                .with_vault_mut(now, |vault| vault.rename_personal_folder(&folder_id, name))?;
+            Ok(DaemonResponse::PersonalFolderUpdated { revision })
+        }
+        DaemonRequest::DeletePersonalFolder { folder_id } => {
+            lock_session(inner)?
+                .with_vault_mut(now, |vault| vault.delete_personal_folder(&folder_id))?;
+            Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::GenerateSshKey { ref comment } => {
+            lock_session(inner)?.with_vault(now, |_| Ok(()))?;
+            let generated =
+                coyote_vault_core::ssh::generate_ed25519_openssh_keypair(comment.as_deref())?;
+            Ok(DaemonResponse::SshKeyGenerated {
+                key_type: generated.key_type,
+                public_key: generated.public_key,
+                private_key: SensitiveString::new(generated.private_key.as_str()),
+                fingerprint: generated.fingerprint,
+            })
+        }
+        DaemonRequest::InspectSshKey {
+            ref public_key,
+            ref private_key,
+        } => {
+            lock_session(inner)?.with_vault(now, |_| Ok(()))?;
+            let metadata = coyote_vault_core::ssh::inspect_openssh_key(
+                public_key.as_deref(),
+                private_key.as_ref().map(|value| value.as_str()),
+            )?;
+            Ok(DaemonResponse::SshKeyInspected {
+                key_type: metadata.key_type,
+                public_key: metadata.public_key,
+                fingerprint: metadata.fingerprint,
+            })
+        }
+        DaemonRequest::AuditWatchtower => {
+            let report = lock_session(inner)?
+                .with_vault(now, |vault| vault.audit_watchtower(current_unix_seconds()?))?;
+            Ok(DaemonResponse::Watchtower { report })
+        }
+        DaemonRequest::CopyItemSecret { id, field }
+        | DaemonRequest::RevealItemSecret { id, field } => {
+            let value = lock_session(inner)?.with_vault(now, |vault| {
+                let record = vault.get_item(&id)?;
+                let value = match field {
+                    crate::protocol::CopySecretField::PrimarySecret => match record.item_type {
+                        ItemType::Login | ItemType::ApiCredential => record.password.clone(),
+                        ItemType::SecureNote => record.notes.clone().unwrap_or_default(),
+                        ItemType::PaymentCard => match &record.details {
+                            Some(ItemDetails::PaymentCard(card)) => card.card_number.clone(),
+                            _ => return Err(VaultError::Crypto("item has no card number")),
+                        },
+                        ItemType::Identity => match &record.details {
+                            Some(ItemDetails::Identity(identity)) => {
+                                identity.id_number.clone().unwrap_or_default()
+                            }
+                            _ => return Err(VaultError::Crypto("item has no identity number")),
+                        },
+                        ItemType::SshKey => match &record.details {
+                            Some(ItemDetails::SshKey(ssh)) => ssh.private_key.clone(),
+                            _ => return Err(VaultError::Crypto("item has no private key")),
+                        },
+                    },
+                    crate::protocol::CopySecretField::CardCvv
+                    | crate::protocol::CopySecretField::CardPin => match &record.details {
+                        Some(ItemDetails::PaymentCard(card)) => {
+                            if matches!(field, crate::protocol::CopySecretField::CardCvv) {
+                                card.cvv.clone().unwrap_or_default()
+                            } else {
+                                card.pin.clone().unwrap_or_default()
+                            }
+                        }
+                        _ => return Err(VaultError::Crypto("item has no card secret")),
+                    },
+                    crate::protocol::CopySecretField::CustomField { index } => record
+                        .custom_fields
+                        .get(index)
+                        .ok_or(VaultError::Crypto("custom field not found"))?
+                        .value
+                        .clone(),
+                };
+                if value.is_empty() {
+                    return Err(VaultError::Crypto("requested secret is empty"));
+                }
+                Ok(value)
+            })?;
+            Ok(DaemonResponse::SecretValue {
+                value: SensitiveString::new(value),
+            })
         }
         DaemonRequest::CompactTombstones { max_age_ms } => {
             let count = lock_session(inner)?
@@ -2900,6 +3023,9 @@ fn new_record(
         notes,
         updated_at_unix: current_unix_seconds()?,
         folder_id,
+        favorite: false,
+        personal_folder_id: None,
+        tags: Vec::new(),
         hlc: HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,

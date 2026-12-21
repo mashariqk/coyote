@@ -310,6 +310,9 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
             url: Some("https://example.test".into()),
             notes: Some("private note".into()),
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap()
     {
@@ -865,6 +868,9 @@ fn test_file_summary_view_and_item_view_redact_notes_in_debug() {
         notes: Some("ITEM_PRIVATE_NOTES".into()),
         updated_at_unix: 1,
         folder_id: None,
+        favorite: false,
+        personal_folder_id: None,
+        tags: Vec::new(),
     };
     let debug = format!("{item:?}");
     assert!(!debug.contains("ITEM_PRIVATE_PASSWORD"));
@@ -976,6 +982,9 @@ fn test_attached_file_inherits_shared_folder_from_parent_item_over_ipc() {
             url: None,
             notes: None,
             folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap()
     {
@@ -1005,6 +1014,27 @@ fn test_attached_file_inherits_shared_folder_from_parent_item_over_ipc() {
         }).unwrap(),
         DaemonResponse::Files { ref files } if files.len() == 1
             && files[0].id == file_id
+            && files[0].folder_id == Some(folder_id)
+    ));
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UpdateFileMetadata {
+                file_id,
+                filename: "renamed-attachment.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                notes: None,
+                folder_id: None,
+                parent_id: Some(login_id),
+            })
+            .unwrap(),
+        DaemonResponse::FileUpdated { .. }
+    ));
+    assert!(matches!(
+        client.request(&DaemonRequest::ListFiles {
+            folder_id: None,
+            attached_to: Some(login_id),
+        }).unwrap(),
+        DaemonResponse::Files { ref files } if files.len() == 1
             && files[0].folder_id == Some(folder_id)
     ));
 }
@@ -1887,6 +1917,9 @@ fn update_item_fields(
             url: item.url.clone(),
             notes: item.notes.clone(),
             folder_id: item.folder_id,
+            favorite: item.favorite,
+            personal_folder_id: item.personal_folder_id,
+            tags: item.tags.clone(),
         })
         .unwrap();
 }
@@ -1966,6 +1999,9 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
             url: None,
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap()
     {
@@ -2019,6 +2055,9 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
             url: None,
             notes: None,
             folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap()
     {
@@ -2172,6 +2211,9 @@ fn test_shared_folder_directory_sync_survives_member_revocation_epoch_rotation_a
             url: None,
             notes: None,
             folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap()
     {
@@ -2497,6 +2539,9 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             url: None,
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap()
     {
@@ -2527,6 +2572,9 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             url: None,
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap()
     {
@@ -2550,6 +2598,9 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             url: None,
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap()
     {
@@ -2622,6 +2673,9 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
         url: None,
         notes: None,
         folder_id: None,
+        favorite: false,
+        personal_folder_id: None,
+        tags: Vec::new(),
     });
     assert!(matches!(
         invalid_conversion,
@@ -2653,6 +2707,9 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             url: None,
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap();
     assert!(matches!(
@@ -2697,6 +2754,9 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             url: Some("cards.example.test".into()),
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap();
     assert!(matches!(preserved, DaemonResponse::ItemUpdated { .. }));
@@ -2738,6 +2798,9 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             url: Some("cards.example.test".into()),
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap();
     let updated = match client
@@ -2787,6 +2850,9 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             url: Some("cards.example.test".into()),
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap();
     let renamed = match client
@@ -2914,6 +2980,9 @@ fn test_custom_field_explicit_index_never_cross_wires_hidden_secrets() {
             url: None,
             notes: None,
             folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
         })
         .unwrap()
     {
@@ -2934,6 +3003,9 @@ fn test_custom_field_explicit_index_never_cross_wires_hidden_secrets() {
                 url: None,
                 notes: None,
                 folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
             })
             .unwrap();
     };
@@ -3116,4 +3188,135 @@ fn test_human_slot_labels_reject_biometric_prefix_and_oversized_biometric_labels
             })
             .is_err()
     );
+}
+
+#[test]
+fn test_personal_folder_ssh_watchtower_and_targeted_secret_ipc() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let folder_id = match client
+        .request(&DaemonRequest::CreatePersonalFolder {
+            name: "IPC Work".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::PersonalFolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+    assert!(matches!(
+        client.request(&DaemonRequest::ListPersonalFolders).unwrap(),
+        DaemonResponse::PersonalFolders { ref folders } if folders.len() == 1
+    ));
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::RenamePersonalFolder {
+                folder_id,
+                name: "IPC Renamed".into(),
+            })
+            .unwrap(),
+        DaemonResponse::PersonalFolderUpdated { revision: 2 }
+    ));
+    let item_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "IPC Login".into(),
+            username: "alice".into(),
+            password: SensitiveString::new("ipc entry secret"),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: Some(folder_id),
+            tags: vec!["ipc".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    assert!(matches!(
+        client.request(&DaemonRequest::ListItems { folder_id: None }).unwrap(),
+        DaemonResponse::Items { ref items } if items.len() == 1
+            && items[0].favorite
+            && items[0].personal_folder_id == Some(folder_id)
+            && items[0].has_password
+    ));
+    let generated = match client
+        .request(&DaemonRequest::GenerateSshKey {
+            comment: Some("IPC Test".into()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::SshKeyGenerated {
+            ref key_type,
+            ref public_key,
+            ref private_key,
+            ref fingerprint,
+        } => (
+            key_type.clone(),
+            public_key.clone(),
+            private_key.clone(),
+            fingerprint.clone(),
+        ),
+        _ => unreachable!(),
+    };
+    assert_eq!(generated.0, "ssh-ed25519");
+    assert!(generated.3.starts_with("SHA256:"));
+    assert!(matches!(
+        client.request(&DaemonRequest::InspectSshKey {
+            public_key: None,
+            private_key: Some(generated.2.clone()),
+        }).unwrap(),
+        DaemonResponse::SshKeyInspected { ref fingerprint, .. } if fingerprint == &generated.3
+    ));
+    assert!(matches!(
+        client.request(&DaemonRequest::CopyItemSecret {
+            id: item_id,
+            field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,
+        }).unwrap(),
+        DaemonResponse::SecretValue { ref value } if value.as_str() == "ipc entry secret"
+    ));
+    assert!(matches!(
+        client.request(&DaemonRequest::RevealItemSecret {
+            id: item_id,
+            field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,
+        }).unwrap(),
+        DaemonResponse::SecretValue { ref value } if value.as_str() == "ipc entry secret"
+    ));
+    assert!(matches!(
+        client.request(&DaemonRequest::AuditWatchtower).unwrap(),
+        DaemonResponse::Watchtower { ref report } if report.health_score <= 100
+    ));
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::DeletePersonalFolder { folder_id })
+            .unwrap(),
+        DaemonResponse::Ack
+    ));
+    assert!(matches!(
+        client.request(&DaemonRequest::GetItem { id: item_id, reveal: false }).unwrap(),
+        DaemonResponse::Item { ref item } if item.personal_folder_id.is_none()
+    ));
+    client
+        .request(&DaemonRequest::Lock { hard: false })
+        .unwrap();
+    assert_authentication_failed(client.request(&DaemonRequest::AuditWatchtower));
+    assert_authentication_failed(client.request(&DaemonRequest::GenerateSshKey { comment: None }));
+    assert_authentication_failed(client.request(&DaemonRequest::CopyItemSecret {
+        id: item_id,
+        field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,
+    }));
+    assert_authentication_failed(client.request(&DaemonRequest::RevealItemSecret {
+        id: item_id,
+        field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,
+    }));
 }

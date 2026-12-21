@@ -222,6 +222,10 @@ enum Command {
         #[command(subcommand)]
         command: FolderCommand,
     },
+    PersonalFolder {
+        #[command(subcommand)]
+        command: PersonalFolderCommand,
+    },
     File {
         #[command(subcommand)]
         command: FileCommand,
@@ -249,6 +253,14 @@ enum Command {
         notes: Option<String>,
         #[arg(long)]
         folder: Option<Uuid>,
+        #[arg(long)]
+        favorite: bool,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        personal_folder: Option<Uuid>,
+        #[arg(long)]
+        generate_ssh_key: bool,
     },
     Update {
         id: Uuid,
@@ -272,6 +284,12 @@ enum Command {
         folder: Option<Uuid>,
         #[arg(long)]
         clear_folder: bool,
+        #[arg(long)]
+        favorite: bool,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        personal_folder: Option<Uuid>,
     },
     List {
         #[arg(long)]
@@ -329,6 +347,14 @@ enum KeyfileCommand {
         #[arg(long)]
         keychain: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum PersonalFolderCommand {
+    Create { name: String },
+    List,
+    Rename { folder_id: Uuid, name: String },
+    Delete { folder_id: Uuid },
 }
 
 #[derive(Debug, Subcommand)]
@@ -687,6 +713,7 @@ fn main() -> anyhow::Result<()> {
         Command::Daemon { command } => daemon_command(&cli, command),
         Command::Sync { command } => sync_command(&cli, command),
         Command::Folder { command } => folder_command(&cli, command),
+        Command::PersonalFolder { command } => personal_folder_command(&cli, command),
         Command::File { command } => file_command(&cli, command),
         Command::Init {
             label,
@@ -710,6 +737,10 @@ fn main() -> anyhow::Result<()> {
             url,
             notes,
             folder,
+            favorite,
+            tags,
+            personal_folder,
+            generate_ssh_key,
         } => add_cli_item(
             &cli,
             title,
@@ -719,6 +750,10 @@ fn main() -> anyhow::Result<()> {
             url,
             notes,
             *folder,
+            *favorite,
+            tags,
+            *personal_folder,
+            *generate_ssh_key,
         ),
         Command::Update {
             id,
@@ -732,6 +767,9 @@ fn main() -> anyhow::Result<()> {
             notes,
             folder,
             clear_folder,
+            favorite,
+            tags,
+            personal_folder,
         } => update_cli_item(
             &cli,
             id,
@@ -745,6 +783,9 @@ fn main() -> anyhow::Result<()> {
             notes,
             *folder,
             *clear_folder,
+            *favorite,
+            tags,
+            *personal_folder,
         ),
         Command::List { folder, item_type } => {
             let session = unlock_session(&cli)?;
@@ -1796,6 +1837,35 @@ fn sync_command(cli: &Cli, command: &SyncCommand) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+fn personal_folder_command(cli: &Cli, command: &PersonalFolderCommand) -> anyhow::Result<()> {
+    let mut session = unlock_session(cli)?;
+    match command {
+        PersonalFolderCommand::Create { name } => {
+            let id = session.vault.create_personal_folder(name)?;
+            println!("Created personal folder {id}");
+        }
+        PersonalFolderCommand::List => {
+            for folder in session.vault.list_personal_folders()? {
+                println!(
+                    "{} | rev {} | {}",
+                    folder.folder_id,
+                    folder.revision,
+                    sanitize_terminal_line(&folder.name)
+                );
+            }
+        }
+        PersonalFolderCommand::Rename { folder_id, name } => {
+            let revision = session.vault.rename_personal_folder(folder_id, name)?;
+            println!("Renamed personal folder {folder_id} at revision {revision}");
+        }
+        PersonalFolderCommand::Delete { folder_id } => {
+            session.vault.delete_personal_folder(folder_id)?;
+            println!("Deleted personal folder {folder_id}; items were unfiled safely");
+        }
+    }
+    Ok(())
 }
 
 fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
@@ -3384,16 +3454,24 @@ fn add_cli_item(
     url: &Option<String>,
     notes: &Option<String>,
     folder: Option<Uuid>,
+    favorite: bool,
+    tags: &[String],
+    personal_folder: Option<Uuid>,
+    generate_ssh_key: bool,
 ) -> anyhow::Result<()> {
     validate_rich_item_inputs(cli, options)?;
     validate_cli_item_text(Some(title), username, url.as_deref(), notes.as_deref())?;
-    let mut session = unlock_session(cli)?;
     let item_type = item_type.core();
-    let password = if !options.prompt_password
-        && matches!(
-            item_type,
-            ItemType::SecureNote | ItemType::PaymentCard | ItemType::Identity
-        ) {
+    if generate_ssh_key && item_type != ItemType::SshKey {
+        bail!("--generate-ssh-key requires --item-type ssh-key");
+    }
+    let mut session = unlock_session(cli)?;
+    let password = if generate_ssh_key
+        || (!options.prompt_password
+            && matches!(
+                item_type,
+                ItemType::SecureNote | ItemType::PaymentCard | ItemType::Identity
+            )) {
         SecretString::from(String::new())
     } else {
         read_password("Entry Password / Secret: ")?
@@ -3407,7 +3485,19 @@ fn add_cli_item(
     } else {
         None
     };
-    let details = build_details(cli, item_type, options, None, false, true)?;
+    let mut generated_public = None;
+    let details = if generate_ssh_key {
+        let generated = coyote_vault_core::ssh::generate_ed25519_openssh_keypair(Some(title))?;
+        generated_public = Some((generated.public_key.clone(), generated.fingerprint.clone()));
+        Some(ItemDetails::SshKey(SshKeyDetails {
+            public_key: generated.public_key,
+            private_key: generated.private_key.as_str().to_owned(),
+            fingerprint: Some(generated.fingerprint),
+            key_type: Some(generated.key_type),
+        }))
+    } else {
+        build_details(cli, item_type, options, None, false, true)?
+    };
     let custom_fields = build_custom_fields(options, &[])?;
     let mut record = make_record(
         title.to_owned(),
@@ -3421,8 +3511,15 @@ fn add_cli_item(
     record.details = details;
     record.custom_fields = custom_fields;
     record.folder_id = folder;
+    record.favorite = favorite;
+    record.personal_folder_id = personal_folder;
+    record.tags = tags.to_vec();
     let id = session.vault.add_item(&record)?;
     println!("{id}");
+    if let Some((public_key, fingerprint)) = generated_public {
+        println!("Public key: {public_key}");
+        println!("Fingerprint: {fingerprint}");
+    }
     Ok(())
 }
 
@@ -3440,6 +3537,9 @@ fn update_cli_item(
     notes: &Option<String>,
     folder: Option<Uuid>,
     clear_folder: bool,
+    favorite: bool,
+    tags: &[String],
+    personal_folder: Option<Uuid>,
 ) -> anyhow::Result<()> {
     validate_rich_item_inputs(cli, options)?;
     validate_cli_item_text(title, username, url.as_deref(), notes.as_deref())?;
@@ -3501,6 +3601,13 @@ fn update_cli_item(
         None
     } else {
         folder.or(existing.folder_id)
+    };
+    record.favorite = favorite || existing.favorite;
+    record.personal_folder_id = personal_folder.or(existing.personal_folder_id);
+    record.tags = if tags.is_empty() {
+        existing.tags.clone()
+    } else {
+        tags.to_vec()
     };
     let revision = session.vault.update_item(id, &record)?;
     println!("Updated {id} to revision {revision}");
@@ -3792,6 +3899,9 @@ fn make_record(
         updated_at_unix: i64::try_from(updated_at_unix.as_secs())
             .context("system timestamp exceeds supported range")?,
         folder_id: None,
+        favorite: false,
+        personal_folder_id: None,
+        tags: Vec::new(),
         hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,

@@ -110,6 +110,8 @@ pub struct FieldClocks {
     pub details: HlcTimestamp,
     #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
     pub custom_fields: HlcTimestamp,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub organization: HlcTimestamp,
 }
 
 impl FieldClocks {
@@ -124,6 +126,7 @@ impl FieldClocks {
             totp: ts,
             details: ts,
             custom_fields: ts,
+            organization: ts,
         }
     }
 
@@ -137,6 +140,7 @@ impl FieldClocks {
             .max(self.totp)
             .max(self.details)
             .max(self.custom_fields)
+            .max(self.organization)
     }
 
     pub fn baseline_for_record(record: &VaultRecord, ts: HlcTimestamp) -> Self {
@@ -162,6 +166,15 @@ impl FieldClocks {
             } else {
                 ts
             },
+            organization: if record.kind == crate::envelope::RecordKind::Real
+                && (record.favorite
+                    || record.personal_folder_id.is_some()
+                    || !record.tags.is_empty())
+            {
+                ts
+            } else {
+                HlcTimestamp::default()
+            },
         }
     }
 
@@ -177,6 +190,15 @@ impl FieldClocks {
             }
             if !record.custom_fields.is_empty() && clocks.custom_fields.is_zero() {
                 clocks.custom_fields = record.hlc;
+            }
+            if record.kind != crate::envelope::RecordKind::Real {
+                clocks.organization = HlcTimestamp::default();
+            } else if (record.favorite
+                || record.personal_folder_id.is_some()
+                || !record.tags.is_empty())
+                && clocks.organization.is_zero()
+            {
+                clocks.organization = record.hlc;
             }
             clocks
         } else {
@@ -357,6 +379,7 @@ pub fn validate_and_observe_record_hlcs(
             &clocks.totp,
             &clocks.details,
             &clocks.custom_fields,
+            &clocks.organization,
         ] {
             clock.validate_and_observe_remote(ts, now_wall_ms)?;
         }
@@ -531,16 +554,46 @@ pub fn merge_crdt_records(
             merged.folder_id = local.folder_id.or(remote.folder_id);
             Ok(merged)
         }
-        (RecordKind::Real, RecordKind::Tombstone) | (RecordKind::File, RecordKind::Tombstone) => {
-            merge_real_tombstone(local, remote)
-        }
-        (RecordKind::Tombstone, RecordKind::Real) | (RecordKind::Tombstone, RecordKind::File) => {
-            merge_real_tombstone(remote, local)
-        }
+        (
+            RecordKind::Real | RecordKind::File | RecordKind::PersonalFolder,
+            RecordKind::Tombstone,
+        ) => merge_real_tombstone(local, remote),
+        (
+            RecordKind::Tombstone,
+            RecordKind::Real | RecordKind::File | RecordKind::PersonalFolder,
+        ) => merge_real_tombstone(remote, local),
         (RecordKind::SharedFolder, RecordKind::SharedFolder) => {
             merge_shared_folder_records(local, remote)
         }
+        (RecordKind::PersonalFolder, RecordKind::PersonalFolder) => {
+            merge_personal_folder_records(local, remote)
+        }
         _ => Err(VaultError::AuthenticationFailed),
+    }
+}
+
+fn merge_personal_folder_records(
+    local: &VaultRecord,
+    remote: &VaultRecord,
+) -> Result<VaultRecord, VaultError> {
+    match local
+        .hlc
+        .cmp(&remote.hlc)
+        .then_with(|| local.revision.cmp(&remote.revision))
+    {
+        std::cmp::Ordering::Greater => Ok(local.clone()),
+        std::cmp::Ordering::Less => Ok(remote.clone()),
+        std::cmp::Ordering::Equal => {
+            let left =
+                Zeroizing::new(serde_json::to_vec(local).map_err(|_| VaultError::Serialization)?);
+            let right =
+                Zeroizing::new(serde_json::to_vec(remote).map_err(|_| VaultError::Serialization)?);
+            if left.as_slice() >= right.as_slice() {
+                Ok(local.clone())
+            } else {
+                Ok(remote.clone())
+            }
+        }
     }
 }
 
@@ -708,6 +761,19 @@ fn merge_real_records(
         local_clocks.folder,
         remote_clocks.folder,
     )?;
+    let (_, (favorite, mut personal_folder_id, tags), organization_clock) = choose_field(
+        &(local.favorite, local.personal_folder_id, local.tags.clone()),
+        &(
+            remote.favorite,
+            remote.personal_folder_id,
+            remote.tags.clone(),
+        ),
+        local_clocks.organization,
+        remote_clocks.organization,
+    )?;
+    if folder_id.is_some() {
+        personal_folder_id = None;
+    }
     let winning = FieldClocks {
         title: title_clock,
         username: username_clock,
@@ -718,6 +784,7 @@ fn merge_real_records(
         totp: totp_clock,
         details: details_clock,
         custom_fields: custom_fields_clock,
+        organization: organization_clock,
     };
     let cleared_floor = local.history_cleared_hlc.max(remote.history_cleared_hlc);
     let mut history = local.password_history.clone();
@@ -757,6 +824,9 @@ fn merge_real_records(
     merged.url = url;
     merged.notes = notes;
     merged.folder_id = folder_id;
+    merged.favorite = favorite;
+    merged.personal_folder_id = personal_folder_id;
+    merged.tags = tags;
     merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
     merged.hlc = merged.max_hlc().max(hlc);
     merged.clocks = winning.into_normalized_option_for_record(&merged, merged.hlc);
@@ -838,6 +908,7 @@ fn merge_file_records(
         totp: local_clocks.totp.max(remote_clocks.totp),
         details: local_clocks.details.max(remote_clocks.details),
         custom_fields: local_clocks.custom_fields.max(remote_clocks.custom_fields),
+        organization: HlcTimestamp::default(),
     };
     let (byte_len, sha384, content_hlc) = match local_file.content_hlc.cmp(&remote_file.content_hlc)
     {

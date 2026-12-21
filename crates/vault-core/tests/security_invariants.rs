@@ -88,6 +88,9 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         notes: Some("test note".to_owned()),
         updated_at_unix: 1_700_000_000,
         folder_id: None,
+        favorite: false,
+        personal_folder_id: None,
+        tags: Vec::new(),
         hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
@@ -2284,6 +2287,9 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
         notes: None,
         updated_at_unix: 1_700_000_000,
         folder_id: Some(folder_id),
+        favorite: false,
+        personal_folder_id: None,
+        tags: Vec::new(),
         hlc: HlcTimestamp {
             wall_ms: 1_700_000_000_000,
             logical: 0,
@@ -2558,6 +2564,9 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
         notes: None,
         updated_at_unix: 1_700_000_100,
         folder_id: Some(folder_id),
+        favorite: false,
+        personal_folder_id: None,
+        tags: Vec::new(),
         hlc: attack_hlc,
         clocks: None,
         shared_folder: None,
@@ -4739,6 +4748,7 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
             url: ts(1, 1),
             notes: ts(1, 1),
             folder: folder_clock,
+            organization: HlcTimestamp::default(),
         };
         let _ = &mut clocks;
         VaultRecord {
@@ -4757,6 +4767,9 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
             notes: None,
             updated_at_unix: 1_700_000_000,
             folder_id,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
             hlc,
             clocks: Some(clocks),
             shared_folder: None,
@@ -4852,4 +4865,281 @@ fn test_non_canonical_uuid_low_order_x25519_and_recovery_qr_invariants() {
     drop(conn);
     let reopened = open_vault(&path, OLD_PASSWORD, &key).unwrap();
     assert_authentication_failed(reopened.list_summaries());
+}
+
+#[test]
+fn test_ed25519_openssh_generation_inspection_and_system_interoperability() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let generated =
+        coyote_vault_core::ssh::generate_ed25519_openssh_keypair(Some("Test Key")).unwrap();
+    assert_eq!(generated.key_type, "ssh-ed25519");
+    assert!(generated.public_key.starts_with("ssh-ed25519 "));
+    assert!(generated.public_key.ends_with(" Test Key"));
+    assert!(generated.fingerprint.starts_with("SHA256:"));
+    assert!(
+        generated
+            .private_key
+            .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    );
+    assert!(
+        generated
+            .private_key
+            .ends_with("-----END OPENSSH PRIVATE KEY-----\n")
+    );
+    let encoded = generated.public_key.split_whitespace().nth(1).unwrap();
+    let blob = STANDARD.decode(encoded).unwrap();
+    assert_eq!(blob.len(), 51);
+    assert_eq!(blob.get(..4), Some(&11u32.to_be_bytes()[..]));
+    assert_eq!(blob.get(4..15), Some(b"ssh-ed25519".as_slice()));
+    let public =
+        coyote_vault_core::ssh::inspect_openssh_key(Some(generated.public_key.as_str()), None)
+            .unwrap();
+    assert_eq!(public.fingerprint, generated.fingerprint);
+    let private =
+        coyote_vault_core::ssh::inspect_openssh_key(None, Some(generated.private_key.as_str()))
+            .unwrap();
+    assert_eq!(private.key_type, generated.key_type);
+    assert_eq!(private.fingerprint, generated.fingerprint);
+    assert!(
+        private
+            .public_key
+            .starts_with(&format!("ssh-ed25519 {encoded}"))
+    );
+
+    #[cfg(unix)]
+    if Path::new("/usr/bin/ssh-keygen").is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("generated-key");
+        fs::write(&path, generated.private_key.as_bytes()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let output = std::process::Command::new("/usr/bin/ssh-keygen")
+            .args(["-y", "-f"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            generated.public_key
+        );
+    }
+}
+
+#[test]
+fn test_watchtower_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage() {
+    use coyote_vault_core::watchtower::WatchtowerIssue;
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("watchtower.vault");
+    let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let reused_password = "correct horse battery staple with adequate entropy";
+    let first = vault
+        .add_item(&record("reused-one", "alice", reused_password))
+        .unwrap();
+    let second = vault
+        .add_item(&record("reused-two", "bob", reused_password))
+        .unwrap();
+    let weak = vault
+        .add_item(&record("weak-login", "carol", "short"))
+        .unwrap();
+    let empty = vault
+        .add_item(&record("empty-login", "nobody", ""))
+        .unwrap();
+
+    let mut card = record("expired-card", "", "");
+    card.item_type = ItemType::PaymentCard;
+    card.details = Some(ItemDetails::PaymentCard(CardDetails {
+        cardholder_name: "Alice Example".into(),
+        brand: Some("Visa".into()),
+        card_number: "4111111111111111".into(),
+        expiry_month: Some(1),
+        expiry_year: Some(2000),
+        cvv: None,
+        pin: None,
+        billing_zip: None,
+    }));
+    let card_id = vault.add_item(&card).unwrap();
+
+    let mut api = record("expired-api", "", "another-strong-api-secret-value");
+    api.item_type = ItemType::ApiCredential;
+    api.details = Some(ItemDetails::ApiCredential(ApiCredentialDetails {
+        access_key_id: "AKIAEXAMPLE".into(),
+        scope: None,
+        expires_at_unix: Some(1_700_000_000),
+    }));
+    let api_id = vault.add_item(&api).unwrap();
+
+    let report = vault.audit_watchtower(1_800_000_000).unwrap();
+    assert_eq!(report.reused_passwords, 2);
+    assert!(report.weak_passwords >= 2);
+    assert!(report.missing_two_factor >= 2);
+    assert!(report.expiring_or_expired >= 2);
+    assert!(report.health_score < 100);
+    for item_id in [first, second] {
+        assert!(report.items.iter().any(|item| {
+            item.item_id == item_id && item.issues.contains(&WatchtowerIssue::ReusedPassword)
+        }));
+    }
+    assert!(report.items.iter().any(|item| {
+        item.item_id == weak && item.issues.contains(&WatchtowerIssue::WeakPassword)
+    }));
+    assert!(report.items.iter().any(|item| {
+        item.item_id == empty && item.issues.contains(&WatchtowerIssue::WeakPassword)
+    }));
+    assert!(report.items.iter().any(|item| {
+        item.item_id == card_id && item.issues.contains(&WatchtowerIssue::Expired)
+    }));
+    assert!(
+        report.items.iter().any(|item| {
+            item.item_id == api_id && item.issues.contains(&WatchtowerIssue::Expired)
+        })
+    );
+    let debug = format!("{report:?}");
+    for secret in [reused_password, "short", "another-strong-api-secret-value"] {
+        assert!(!debug.contains(secret));
+    }
+    drop(report);
+    let raw = fs::read(&path).unwrap();
+    for secret in [reused_password, "short", "another-strong-api-secret-value"] {
+        assert!(
+            !raw.windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+        );
+    }
+}
+
+#[test]
+fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("organization.vault");
+    let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let plain_id = vault
+        .add_item(&record("plain-login", "plain-user", "plain-password"))
+        .unwrap();
+    let plain = vault.get_item(&plain_id).unwrap();
+    assert!(plain.clocks.is_none());
+    let plain_ciphertext_len: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT length(ciphertext) FROM vault_items WHERE id = ?1",
+            params![plain_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(plain_ciphertext_len, 528);
+
+    let folder_id = vault.create_personal_folder("Work Sentinel").unwrap();
+    assert!(vault.create_personal_folder("work sentinel").is_err());
+    let mut organized = record("organized-login", "alice", "organized-password");
+    organized.favorite = true;
+    organized.personal_folder_id = Some(folder_id);
+    organized.tags = vec!["#production".into(), "desktop".into()];
+    let organized_id = vault.add_item(&organized).unwrap();
+    let summary = vault
+        .list_summaries()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == organized_id)
+        .unwrap();
+    assert!(summary.favorite);
+    assert!(summary.has_password);
+    assert_eq!(summary.personal_folder_id, Some(folder_id));
+    assert_eq!(summary.tags, organized.tags);
+    assert_eq!(
+        vault
+            .rename_personal_folder(&folder_id, "Work Renamed Sentinel")
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        vault.list_personal_folders().unwrap().first().unwrap().name,
+        "Work Renamed Sentinel"
+    );
+
+    let original = vault.get_item(&organized_id).unwrap();
+    let mut title_edit = original.clone();
+    title_edit.title = "offline-title".into();
+    title_edit.hlc = HlcTimestamp {
+        wall_ms: 1_800_000_000_000,
+        logical: 0,
+        node_id: 1,
+    };
+    title_edit.clocks = Some(FieldClocks {
+        title: title_edit.hlc,
+        ..FieldClocks::for_record(&original)
+    });
+    let mut organization_edit = original.clone();
+    organization_edit.favorite = false;
+    organization_edit.tags = vec!["#offline".into()];
+    organization_edit.hlc = HlcTimestamp {
+        wall_ms: 1_800_000_001_000,
+        logical: 0,
+        node_id: 2,
+    };
+    organization_edit.clocks = Some(FieldClocks {
+        organization: organization_edit.hlc,
+        ..FieldClocks::for_record(&original)
+    });
+    let ab = merge_crdt_records(&title_edit, &organization_edit).unwrap();
+    let ba = merge_crdt_records(&organization_edit, &title_edit).unwrap();
+    assert_eq!(ab, ba);
+    assert_eq!(ab.title, "offline-title");
+    assert!(!ab.favorite);
+    assert_eq!(ab.tags, ["#offline"]);
+    assert_eq!(ab.personal_folder_id, Some(folder_id));
+
+    drop(vault);
+    let peer_path = directory.path().join("organization-peer.vault");
+    fs::copy(&path, &peer_path).unwrap();
+    let mut vault = open_vault(&path, OLD_PASSWORD, &_key).unwrap();
+    let mut peer = open_vault(&peer_path, OLD_PASSWORD, &_key).unwrap();
+    peer.merge_sync_bundle(&vault.export_sync_bundle().unwrap())
+        .unwrap();
+    assert_eq!(
+        peer.list_personal_folders().unwrap().first().unwrap().name,
+        "Work Renamed Sentinel"
+    );
+    let synced = peer.get_item(&organized_id).unwrap();
+    assert_eq!(synced.personal_folder_id, Some(folder_id));
+    assert!(synced.favorite);
+    assert_eq!(synced.tags, organized.tags);
+    drop(peer);
+
+    vault.delete_personal_folder(&folder_id).unwrap();
+    assert!(vault.list_personal_folders().unwrap().is_empty());
+    let unfiled = vault.get_item(&organized_id).unwrap();
+    assert_eq!(unfiled.personal_folder_id, None);
+    assert_eq!(unfiled.password, "organized-password");
+    assert_eq!(unfiled.title, "organized-login");
+    let total_rows: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM vault_items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(total_rows % 64, 0);
+    drop(vault);
+    let raw = fs::read(&path).unwrap();
+    for sentinel in [
+        "Work Sentinel",
+        "Work Renamed Sentinel",
+        "#production",
+        "#offline",
+        "desktop",
+    ] {
+        assert!(
+            !raw.windows(sentinel.len())
+                .any(|window| window == sentinel.as_bytes())
+        );
+    }
+    let wal = directory.path().join("organization.vault-wal");
+    if wal.exists() {
+        let raw = fs::read(wal).unwrap();
+        for sentinel in ["Work Sentinel", "Work Renamed Sentinel", "#production"] {
+            assert!(
+                !raw.windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes())
+            );
+        }
+    }
 }

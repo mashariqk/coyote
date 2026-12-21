@@ -28,6 +28,7 @@ pub enum RecordKind {
     Tombstone,
     SharedFolder,
     File,
+    PersonalFolder,
 }
 
 fn default_revision() -> u64 {
@@ -257,6 +258,13 @@ pub struct VaultRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub personal_folder_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
     pub hlc: HlcTimestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +307,12 @@ pub const MAX_ITEM_USERNAME_CHARS: usize = 4096;
 pub const MAX_ITEM_URL_CHARS: usize = 65_536;
 pub const MAX_ITEM_NOTES_CHARS: usize = 65_536;
 pub const MAX_ITEM_PASSWORD_BYTES: usize = 1024 * 1024;
+pub const MAX_PERSONAL_FOLDER_NAME_CHARS: usize = 128;
+pub const MAX_TAGS_PER_ITEM: usize = 16;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 pub fn is_bidi_control(character: char) -> bool {
     matches!(
@@ -385,6 +399,7 @@ impl VaultRecord {
                 .max(clocks.url)
                 .max(clocks.notes)
                 .max(clocks.folder)
+                .max(clocks.organization)
                 .max(clocks.totp)
                 .max(clocks.details)
                 .max(clocks.custom_fields)
@@ -459,6 +474,9 @@ impl VaultRecord {
                 || !self.custom_fields.is_empty()
                 || !self.password_history.is_empty()
                 || !self.history_cleared_hlc.is_zero()
+                || self.favorite
+                || self.personal_folder_id.is_some()
+                || !self.tags.is_empty()
             {
                 return Err(invalid_real_payload());
             }
@@ -474,6 +492,12 @@ impl VaultRecord {
             || !valid_notes_text(self.notes.as_ref(), MAX_ITEM_NOTES_CHARS)
             || self.custom_fields.len() > MAX_CUSTOM_FIELDS
             || self.password_history.len() > MAX_PASSWORD_HISTORY
+            || (self.folder_id.is_some() && self.personal_folder_id.is_some())
+            || self.tags.len() > MAX_TAGS_PER_ITEM
+            || self
+                .tags
+                .iter()
+                .any(|tag| !valid_text(tag, 64, false, false))
             || self
                 .password_history
                 .iter()
@@ -562,6 +586,9 @@ impl VaultRecord {
             notes: None,
             updated_at_unix: self.updated_at_unix,
             folder_id: self.folder_id,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
             hlc,
             clocks: None,
             shared_folder: None,
@@ -604,6 +631,9 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
         notes,
         updated_at_unix: 0,
         folder_id: None,
+        favorite: false,
+        personal_folder_id: None,
+        tags: Vec::new(),
         hlc: HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,

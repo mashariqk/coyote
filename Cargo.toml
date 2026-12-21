@@ -17,6 +17,7 @@ hkdf = "0.13"
 sha2 = { version = "0.11", features = ["zeroize"] }
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem1024"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "3.0", features = ["zeroize"] }
 subtle = "2.6"
 getrandom = "0.4"
 zeroize = { version = "1.8", features = ["derive"] }

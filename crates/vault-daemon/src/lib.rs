@@ -18,6 +18,7 @@ pub use protocol::{
     DaemonRequest, DaemonResponse, DaemonStatus, SessionState, extract_valid_recovery_qr,
 };
 pub use secrecy;
+pub use serde;
 pub use session::{
     DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_LIFETIME_SECS, MAX_BIOMETRIC_RESUME_FAILURES,
 };

@@ -417,6 +417,66 @@ fn test_daemon_desktop_and_frontend_guardrails() {
 }
 
 #[test]
+fn test_frontend_module_structure_and_consumer_features() {
+    let root = workspace();
+    if !is_monorepo(&root) {
+        return;
+    }
+    let ui = root.join("apps/coyote-desktop/ui");
+    let html = fs::read_to_string(ui.join("index.html")).unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for id in html
+        .split("id=\"")
+        .skip(1)
+        .map(|part| part.split('"').next().unwrap())
+    {
+        assert!(ids.insert(id), "duplicate element id: {id}");
+    }
+    let app = fs::read_to_string(ui.join("app.js")).unwrap();
+    let mut functions = std::collections::BTreeSet::new();
+    for declaration in app.lines().filter_map(|line| {
+        line.strip_prefix("function ")
+            .or_else(|| line.strip_prefix("async function "))
+    }) {
+        let name = declaration.split('(').next().unwrap();
+        assert!(
+            functions.insert(name),
+            "duplicate module declaration: {name}"
+        );
+    }
+    for feature in [
+        "copy_item_secret",
+        "reveal_item_secret",
+        "create_personal_folder",
+        "audit_watchtower",
+        "generate_ssh_key",
+        "set_quick_access_window",
+        "save_desktop_preferences",
+        "crypto.getRandomValues",
+    ] {
+        assert!(app.contains(feature), "missing frontend feature: {feature}");
+    }
+    for id in [
+        "item-inspector",
+        "item-type-picker",
+        "generator-modal",
+        "quick-access-modal",
+        "watchtower-view",
+        "clipboard-timer-pill",
+    ] {
+        assert!(ids.contains(id), "missing consumer surface: {id}");
+    }
+    let wordlist = fs::read_to_string(ui.join("wordlist.js")).unwrap();
+    let count = wordlist
+        .lines()
+        .filter(|line| line.starts_with("  \"") && line.ends_with("\","))
+        .count();
+    assert!(count >= 1024, "curated wordlist has only {count} words");
+    let workflow = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    assert!(workflow.contains("node --check app.js"));
+}
+
+#[test]
 fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let root = workspace();
     assert_eq!(

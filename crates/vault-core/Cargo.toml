@@ -19,6 +19,7 @@ hmac.workspace = true
 sha1.workspace = true
 libcrux-ml-kem.workspace = true
 x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
 subtle.workspace = true
 getrandom.workspace = true
 zeroize.workspace = true
