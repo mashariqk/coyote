@@ -611,7 +611,18 @@ mod platform {
         env!("OUT_DIR"),
         "/Coyote Vault.app/Contents/MacOS/Coyote Vault"
     ));
-    pub(crate) const ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
+    pub(crate) const HELPER_PLIST: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/Coyote Vault.app/Contents/Info.plist"
+    ));
+    pub(crate) const HELPER_ICNS: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/Coyote Vault.app/Contents/Resources/AppIcon.icns"
+    ));
+    pub(crate) const HELPER_CODE_RESOURCES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/Coyote Vault.app/Contents/_CodeSignature/CodeResources"
+    ));
     use sha2::{Digest, Sha384};
     use std::{
         fs::{self, OpenOptions},
@@ -623,7 +634,7 @@ mod platform {
         state_dir.join("macos-auth").join("Coyote Vault.app")
     }
 
-    fn helper_matches(path: &Path) -> Result<bool, VaultError> {
+    fn file_matches(path: &Path, expected: &[u8]) -> Result<bool, VaultError> {
         use std::os::unix::fs::PermissionsExt;
         let Ok(metadata) = fs::symlink_metadata(path) else {
             return Ok(false);
@@ -631,25 +642,33 @@ mod platform {
         if metadata.file_type().is_symlink()
             || !metadata.is_file()
             || metadata.permissions().mode() & 0o022 != 0
-            || metadata.len() != HELPER_MACHO.len() as u64
+            || metadata.len() != expected.len() as u64
         {
             return Ok(false);
         }
         let bytes = fs::read(path)?;
         let actual = Sha384::digest(&bytes);
-        Ok(bool::from(actual.ct_eq(&Sha384::digest(HELPER_MACHO))))
+        Ok(bool::from(actual.ct_eq(&Sha384::digest(expected))))
     }
 
     fn verified_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
-        let executable = app_path(state_dir)
-            .join("Contents")
-            .join("MacOS")
-            .join("Coyote Vault");
-        if helper_matches(&executable)? {
-            Ok(executable)
-        } else {
-            Err(VaultError::AuthenticationFailed)
+        let contents = app_path(state_dir).join("Contents");
+        let executable = contents.join("MacOS").join("Coyote Vault");
+        let files = [
+            (contents.join("Info.plist"), HELPER_PLIST),
+            (contents.join("Resources").join("AppIcon.icns"), HELPER_ICNS),
+            (
+                contents.join("_CodeSignature").join("CodeResources"),
+                HELPER_CODE_RESOURCES,
+            ),
+            (executable.clone(), HELPER_MACHO),
+        ];
+        for (path, expected) in files {
+            if !file_matches(&path, expected)? {
+                return Err(VaultError::AuthenticationFailed);
+            }
         }
+        Ok(executable)
     }
 
     fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
@@ -672,47 +691,11 @@ mod platform {
         result
     }
 
-    fn write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> Result<bool, VaultError> {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = fs::symlink_metadata(path) {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(VaultError::AuthenticationFailed);
-            }
-            if metadata.permissions().mode() & 0o022 == 0
-                && fs::read(path).is_ok_and(|existing| existing == bytes)
-            {
-                return Ok(false);
-            }
+    fn write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
+        if !file_matches(path, bytes)? {
+            write_atomic(path, bytes, mode)?;
         }
-        write_atomic(path, bytes, mode)?;
-        Ok(true)
-    }
-
-    fn icns_bytes() -> Result<Vec<u8>, VaultError> {
-        let width = ICON_PNG
-            .get(16..20)
-            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-            .map(u32::from_be_bytes)
-            .ok_or(VaultError::Serialization)?;
-        let kind = match width {
-            128 => b"ic07",
-            256 => b"ic08",
-            512 => b"ic09",
-            1024 => b"ic10",
-            _ => return Err(VaultError::Serialization),
-        };
-        let chunk_len = ICON_PNG
-            .len()
-            .checked_add(8)
-            .ok_or(VaultError::Serialization)?;
-        let total_len = chunk_len.checked_add(8).ok_or(VaultError::Serialization)?;
-        let mut output = Vec::with_capacity(total_len);
-        output.extend_from_slice(b"icns");
-        output.extend_from_slice(&(total_len as u32).to_be_bytes());
-        output.extend_from_slice(kind);
-        output.extend_from_slice(&(chunk_len as u32).to_be_bytes());
-        output.extend_from_slice(ICON_PNG);
-        Ok(output)
+        Ok(())
     }
 
     fn ensure_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
@@ -720,33 +703,26 @@ mod platform {
         let contents = app.join("Contents");
         let resources = contents.join("Resources");
         let executables = contents.join("MacOS");
+        let signatures = contents.join("_CodeSignature");
         let auth_directory = app.parent().ok_or(VaultError::AuthenticationFailed)?;
-        super::create_private_directory(auth_directory)?;
-        super::create_private_directory(&app)?;
-        super::create_private_directory(&contents)?;
-        super::create_private_directory(&resources)?;
-        super::create_private_directory(&executables)?;
-        let mut changed = write_if_changed(
-            &contents.join("Info.plist"),
-            include_str!("../macos/Info.plist").as_bytes(),
+        for directory in [
+            auth_directory,
+            &app,
+            &contents,
+            &resources,
+            &executables,
+            &signatures,
+        ] {
+            super::create_private_directory(directory)?;
+        }
+        write_if_changed(&contents.join("Info.plist"), HELPER_PLIST, 0o600)?;
+        write_if_changed(&resources.join("AppIcon.icns"), HELPER_ICNS, 0o600)?;
+        write_if_changed(
+            &signatures.join("CodeResources"),
+            HELPER_CODE_RESOURCES,
             0o600,
         )?;
-        changed |= write_if_changed(&resources.join("AppIcon.icns"), &icns_bytes()?, 0o600)?;
-        let executable = executables.join("Coyote Vault");
-        if !helper_matches(&executable)? {
-            write_atomic(&executable, HELPER_MACHO, 0o755)?;
-            changed = true;
-        }
-        if changed {
-            let status = Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&app)
-                .status()
-                .map_err(|_| VaultError::AuthenticationFailed)?;
-            if !status.success() {
-                return Err(VaultError::AuthenticationFailed);
-            }
-        }
+        write_if_changed(&executables.join("Coyote Vault"), HELPER_MACHO, 0o755)?;
         verified_helper(state_dir)
     }
 
@@ -777,7 +753,7 @@ mod platform {
         } else {
             &cleaned
         };
-        let localized = format!("Coyote Vault is trying to {cleaned}.");
+        let localized = cleaned.trim_end_matches('.');
         let executable = ensure_helper(state_dir)?;
         let output = Command::new(executable)
             .arg("verify")
@@ -1315,33 +1291,51 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let icon = std::fs::read(app.join("Contents/Resources/AppIcon.icns")).unwrap();
+        let contents = app.join("Contents");
+        let icon_path = contents.join("Resources/AppIcon.icns");
+        let icon = std::fs::read(&icon_path).unwrap();
         assert!(icon.starts_with(b"icns"));
-        assert!(icon.ends_with(super::platform::ICON_PNG));
-        let executable = app.join("Contents/MacOS/Coyote Vault");
-        let metadata = std::fs::symlink_metadata(&executable).unwrap();
-        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
-        assert_eq!(metadata.permissions().mode() & 0o022, 0);
-        assert_eq!(
-            std::fs::symlink_metadata(app.parent().unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        let digest = Sha384::digest(std::fs::read(&executable).unwrap());
-        assert!(bool::from(
-            digest.ct_eq(&Sha384::digest(super::platform::HELPER_MACHO))
-        ));
-
-        std::fs::write(&executable, b"changed").unwrap();
-        let _available = provider.is_available();
-        let repaired = Sha384::digest(std::fs::read(&executable).unwrap());
-        assert!(bool::from(
-            repaired.ct_eq(&Sha384::digest(super::platform::HELPER_MACHO))
-        ));
+        assert!(icon.ends_with(include_bytes!("../assets/app-icon.png")));
+        for directory in [app.parent().unwrap(), &contents.join("_CodeSignature")] {
+            assert_eq!(
+                std::fs::symlink_metadata(directory)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        let files = [
+            (contents.join("Info.plist"), super::platform::HELPER_PLIST),
+            (icon_path, super::platform::HELPER_ICNS),
+            (
+                contents.join("_CodeSignature/CodeResources"),
+                super::platform::HELPER_CODE_RESOURCES,
+            ),
+            (
+                contents.join("MacOS/Coyote Vault"),
+                super::platform::HELPER_MACHO,
+            ),
+        ];
+        for (path, expected) in files {
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+            assert_eq!(metadata.permissions().mode() & 0o022, 0);
+            let digest = Sha384::digest(std::fs::read(&path).unwrap());
+            assert!(bool::from(digest.ct_eq(&Sha384::digest(expected))));
+            std::fs::write(&path, b"changed").unwrap();
+            let _available = provider.is_available();
+            let repaired = Sha384::digest(std::fs::read(&path).unwrap());
+            assert!(bool::from(repaired.ct_eq(&Sha384::digest(expected))));
+        }
+        let source = include_str!("biometrics.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(production.contains("cleaned.trim_end_matches('.')"));
+        assert!(!production.contains("Coyote Vault is trying to"));
+        let runtime_signing = ["/usr/bin/", "code", "sign"].concat();
+        assert!(!production.contains(&runtime_signing));
         let retired = ["/usr/bin/", "osa", "script"].concat();
-        assert!(!include_str!("biometrics.rs").contains(&retired));
+        assert!(!source.contains(&retired));
     }
 }

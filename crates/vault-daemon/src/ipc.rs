@@ -3417,6 +3417,7 @@ fn init_cloud_sync(
     let recovery = decode_sync_recovery_key(&recovery_key)?;
     let transport = Coy2Directory::new(sync_dir.clone())?;
     transport.write_capsule(&recovery, &capsule)?;
+    let generation_at_start = inner.vault_generation.load(Ordering::SeqCst);
     let checkpoint =
         lock_session(inner)?.with_vault_mut(now, |vault| vault.export_sync_checkpoint(&[]))?;
     let channel = lock_session(inner)?.with_vault(now, Vault::sync_channel_id_hex)?;
@@ -3433,7 +3434,9 @@ fn init_cloud_sync(
     if let Ok(mut current) = inner.auto_sync.lock() {
         *current = settings;
     }
-    inner.outbound_dirty.store(false, Ordering::SeqCst);
+    if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+        inner.outbound_dirty.store(false, Ordering::SeqCst);
+    }
     inner
         .last_synced_unix
         .store(current_unix_seconds()?, Ordering::SeqCst);
@@ -3494,6 +3497,7 @@ fn rotate_sync_channel(
     let transport = Coy2Directory::new(sync_dir.clone())?;
     transport.write_capsule(&recovery, &capsule)?;
     let new_channel = lock_session(inner)?.with_vault(now, Vault::sync_channel_id_hex)?;
+    let generation_at_start = inner.vault_generation.load(Ordering::SeqCst);
     let checkpoint =
         lock_session(inner)?.with_vault_mut(now, |vault| vault.export_sync_checkpoint(&[]))?;
     for blob in &checkpoint.blobs {
@@ -3516,7 +3520,9 @@ fn rotate_sync_channel(
     if let Ok(mut current) = inner.auto_sync.lock() {
         *current = settings;
     }
-    inner.outbound_dirty.store(false, Ordering::SeqCst);
+    if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+        inner.outbound_dirty.store(false, Ordering::SeqCst);
+    }
     let (qr_modules, qr_size) = sync_recovery_qr(&recovery_key)?;
     Ok(DaemonResponse::CloudSyncInitialized {
         sync_dir,
@@ -3792,7 +3798,7 @@ fn sync_shared_coy2_directory(
             Ok(report) => {
                 accumulate_sync_report(&mut total, report);
                 if !path.as_os_str().is_empty() {
-                    merged_paths.push(path);
+                    merged_paths.push((path, bundle.recipient_grants.is_empty(), bundle.key_epoch));
                 }
             }
             Err(error) if is_invalid_peer_bundle_error(&error) => {
@@ -3816,15 +3822,15 @@ fn sync_shared_coy2_directory(
             &discovery, &frame_id, &bundle, true,
         )?;
         let path = transport.write_operation(&channel, &frame_id, &frame)?;
-        if !bundle.recipient_grants.is_empty() {
-            for path in merged_paths {
-                if let Some(id) = path
+        for (path, was_grantless, merged_epoch) in merged_paths {
+            if (!bundle.recipient_grants.is_empty()
+                || (was_grantless && merged_epoch <= bundle.key_epoch))
+                && let Some(id) = path
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .and_then(|stem| coyote_vault_core::sync::parse_hex_array::<16>(stem).ok())
-                {
-                    let _ = transport.delete_operations(&channel, &[id])?;
-                }
+            {
+                let _ = transport.delete_operations(&channel, &[id])?;
             }
         }
         if let Some(observed) = observed
@@ -3950,7 +3956,14 @@ fn sync_coy2_directory(
     })?;
     let pending = sync_read(inner, now, background, Vault::sync_pending_blob_ids)?;
     let blob_frames = transport.read_blobs(&channel_id, &pending)?;
-    if !pending.is_empty() && pending.iter().all(|id| blob_frames.contains_key(id)) {
+    let has_empty_pending = sync_read(inner, now, background, |vault| {
+        Ok(vault
+            .sync_state()?
+            .pending_file_manifests
+            .values()
+            .any(|manifest| manifest.total_size == 0))
+    })?;
+    if !blob_frames.is_empty() || has_empty_pending {
         let retried = sync_write(inner, now, background, |vault| {
             vault.retry_pending_files(&blob_frames)
         })?;
@@ -3977,9 +3990,13 @@ fn sync_coy2_directory(
     inner
         .last_synced_unix
         .store(current_unix_seconds()?, Ordering::SeqCst);
-    if background
-        && transport.operation_ids(&channel_id, &capsule_id)?.len() > inner.auto_compact_threshold
-    {
+    let applied_after = sync_read(inner, now, background, Vault::sync_applied_op_ids)?;
+    let applied_on_disk = transport
+        .operation_ids(&channel_id, &capsule_id)?
+        .into_iter()
+        .filter(|id| applied_after.contains(id))
+        .count();
+    if background && applied_on_disk > inner.auto_compact_threshold {
         compact_coy2(inner, &transport, true)?;
     }
     let mut view = binary_report_view(&total);
@@ -4008,6 +4025,7 @@ fn compact_coy2(
         .filter(|id| applied.contains(id))
         .collect::<Vec<_>>();
     let existing_blobs = transport.existing_blob_ids(&channel)?;
+    let generation_at_start = inner.vault_generation.load(Ordering::SeqCst);
     let (export, referenced) = sync_write(inner, now, background, |vault| {
         vault.export_sync_checkpoint_skipping_blobs(&candidates, &existing_blobs)
     })?;
@@ -4021,7 +4039,9 @@ fn compact_coy2(
     let compacted = transport.delete_operations(&channel, &candidates)?;
     let reclaimed =
         transport.garbage_collect_blobs(&channel, &referenced, inner.sync_blob_gc_grace)?;
-    inner.outbound_dirty.store(false, Ordering::SeqCst);
+    if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+        inner.outbound_dirty.store(false, Ordering::SeqCst);
+    }
     inner
         .last_synced_unix
         .store(current_unix_seconds()?, Ordering::SeqCst);

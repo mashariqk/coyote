@@ -1891,7 +1891,13 @@ fn sync_coy2_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     let report = session.vault.merge_sync_frames(&valid, &blobs)?;
     let pending = session.vault.sync_pending_blob_ids()?;
     let blobs = transport.read_blobs(&channel_id, &pending)?;
-    if !pending.is_empty() && pending.iter().all(|id| blobs.contains_key(id)) {
+    let has_empty_pending = session
+        .vault
+        .sync_state()?
+        .pending_file_manifests
+        .values()
+        .any(|manifest| manifest.total_size == 0);
+    if !blobs.is_empty() || has_empty_pending {
         session.vault.retry_pending_files(&blobs)?;
     }
     if let Some(export) = session.vault.export_sync_delta()? {
@@ -2065,7 +2071,20 @@ fn sync_bootstrap_cli(
             coyote_vault_core::sync::BootstrapKdfProfile::Production,
             Some(&factor),
         )?;
-        keychain.store_slot_key(&vault.unlocked_via_slot_id(), generated.as_str())?;
+        if let Err(error) =
+            keychain.store_slot_key(&vault.unlocked_via_slot_id(), generated.as_str())
+        {
+            let mut sidecars = Vec::with_capacity(3);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut path = cli.vault.as_os_str().to_os_string();
+                path.push(suffix);
+                sidecars.push(PathBuf::from(path));
+            }
+            for path in std::iter::once(cli.vault.clone()).chain(sidecars) {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error.into());
+        }
         vault
     } else {
         Vault::create_from_bootstrap_capsule(

@@ -620,7 +620,7 @@ impl Vault {
                         let current_month = i64::from(current_year)
                             .saturating_mul(12)
                             .saturating_add(i64::from(current_month).saturating_sub(1));
-                        if card_month <= current_month {
+                        if card_month < current_month {
                             record_lookout_issue(
                                 &mut report,
                                 item_id,
@@ -675,6 +675,12 @@ impl Vault {
                 }
             }
         }
+        report.items.sort_by(|left, right| {
+            left.title
+                .to_ascii_lowercase()
+                .cmp(&right.title.to_ascii_lowercase())
+                .then_with(|| left.item_id.cmp(&right.item_id))
+        });
         let penalty = report
             .reused_passwords
             .saturating_mul(12)

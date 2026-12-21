@@ -1,0 +1,2068 @@
+// Copyright 2026 Mashariq Khan and Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UI_DIR = path.resolve(__dirname, "../ui");
+const INDEX_HTML_PATH = path.join(UI_DIR, "index.html");
+const APP_JS_URL = pathToFileURL(path.join(UI_DIR, "app.js")).href;
+
+const VOID_TAGS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+const SVG_TAGS = new Set([
+  "svg",
+  "symbol",
+  "path",
+  "circle",
+  "rect",
+  "use",
+  "image",
+  "g",
+  "line",
+  "polyline",
+  "polygon",
+]);
+
+class NodeListArray extends Array {
+  item(index) {
+    return this[index] ?? null;
+  }
+}
+
+function decodeEntities(raw) {
+  return raw
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'");
+}
+
+function camelToDataAttr(prop) {
+  return `data-${String(prop).replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`)}`;
+}
+
+function dataAttrToCamel(attr) {
+  return attr
+    .slice(5)
+    .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+class DomEvent {
+  constructor(type, init = {}) {
+    this.type = type;
+    this.bubbles = init.bubbles ?? true;
+    this.cancelable = init.cancelable ?? true;
+    this.key = init.key ?? "";
+    this.metaKey = Boolean(init.metaKey);
+    this.ctrlKey = Boolean(init.ctrlKey);
+    this.altKey = Boolean(init.altKey);
+    this.shiftKey = Boolean(init.shiftKey);
+    this.isComposing = Boolean(init.isComposing);
+    this.defaultPrevented = false;
+    this._propagationStopped = false;
+    this.target = null;
+    this.currentTarget = null;
+  }
+
+  preventDefault() {
+    if (this.cancelable) this.defaultPrevented = true;
+  }
+
+  stopPropagation() {
+    this._propagationStopped = true;
+  }
+}
+
+class ClassList {
+  constructor(element) {
+    this._el = element;
+  }
+
+  _tokens() {
+    const raw = this._el.getAttribute("class") || "";
+    return raw.split(/\s+/).filter(Boolean);
+  }
+
+  _commit(tokens) {
+    if (tokens.length > 0) this._el.setAttribute("class", tokens.join(" "));
+    else this._el.removeAttribute("class");
+  }
+
+  add(...names) {
+    const set = new Set(this._tokens());
+    for (const name of names) if (name) set.add(name);
+    this._commit([...set]);
+  }
+
+  remove(...names) {
+    const removeSet = new Set(names);
+    this._commit(this._tokens().filter((token) => !removeSet.has(token)));
+  }
+
+  contains(name) {
+    return this._tokens().includes(name);
+  }
+
+  toggle(name, force) {
+    const has = this.contains(name);
+    const shouldHave = force === undefined ? !has : Boolean(force);
+    if (shouldHave) this.add(name);
+    else this.remove(name);
+    return shouldHave;
+  }
+}
+
+class DomNode {
+  constructor(nodeType, ownerDocument) {
+    this.nodeType = nodeType;
+    this.ownerDocument = ownerDocument;
+    this.parentNode = null;
+    this.childNodes = [];
+    this._listeners = new Map();
+  }
+
+  get parentElement() {
+    return this.parentNode?.nodeType === 1 ? this.parentNode : null;
+  }
+
+  get children() {
+    const list = new NodeListArray();
+    for (const child of this.childNodes) {
+      if (child.nodeType === 1) list.push(child);
+    }
+    return list;
+  }
+
+  get firstElementChild() {
+    return this.children[0] ?? null;
+  }
+
+  addEventListener(type, listener, options = false) {
+    if (typeof listener !== "function") return;
+    const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+    const list = this._listeners.get(type) || [];
+    list.push({ listener, capture });
+    this._listeners.set(type, list);
+  }
+
+  removeEventListener(type, listener, options = false) {
+    const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+    const list = this._listeners.get(type);
+    if (!list) return;
+    this._listeners.set(
+      type,
+      list.filter((entry) => !(entry.listener === listener && entry.capture === capture))
+    );
+  }
+
+  listenerCount(type) {
+    return (this._listeners.get(type) || []).length;
+  }
+
+  dispatchEvent(event) {
+    event.target = this;
+    const path = [];
+    for (let cursor = this; cursor; cursor = cursor.parentNode) {
+      path.push(cursor);
+    }
+    if (this.ownerDocument && path[path.length - 1] !== this.ownerDocument) {
+      path.push(this.ownerDocument);
+    }
+
+    const invokeEntry = (node, entry) => {
+      event.currentTarget = node;
+      try {
+        const result = entry.listener.call(node, event);
+        if (result && typeof result.then === "function") {
+          this.ownerDocument?._trackPromise(result, event.type, this);
+        }
+      } catch (error) {
+        this.ownerDocument?._recordError(error, event.type, this);
+      }
+    };
+
+    for (let i = path.length - 1; i >= 1 && !event._propagationStopped; i -= 1) {
+      const node = path[i];
+      for (const entry of [...(node._listeners.get(event.type) || [])]) {
+        if (entry.capture) invokeEntry(node, entry);
+        if (event._propagationStopped) break;
+      }
+    }
+
+    if (!event._propagationStopped) {
+      for (const entry of [...(this._listeners.get(event.type) || [])]) {
+        invokeEntry(this, entry);
+        if (event._propagationStopped) break;
+      }
+    }
+
+    if (event.bubbles) {
+      for (let i = 1; i < path.length && !event._propagationStopped; i += 1) {
+        const node = path[i];
+        for (const entry of [...(node._listeners.get(event.type) || [])]) {
+          if (!entry.capture) invokeEntry(node, entry);
+          if (event._propagationStopped) break;
+        }
+      }
+    }
+
+    return !event.defaultPrevented;
+  }
+
+  _adoptNode(node) {
+    if (typeof node === "string") return new TextNode(node, this.ownerDocument);
+    if (node.parentNode) node.remove();
+    node.parentNode = this;
+    return node;
+  }
+
+  append(...nodes) {
+    for (const raw of [...nodes]) {
+      if (raw == null) continue;
+      if (raw.nodeType === 11) {
+        for (const child of [...raw.childNodes]) this.childNodes.push(this._adoptNode(child));
+      } else {
+        this.childNodes.push(this._adoptNode(raw));
+      }
+    }
+  }
+
+  replaceChildren(...nodes) {
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+    this.parentNode = null;
+  }
+
+  before(...nodes) {
+    if (!this.parentNode) return;
+    const parent = this.parentNode;
+    const index = parent.childNodes.indexOf(this);
+    if (index < 0) return;
+    const adopted = [];
+    for (const raw of [...nodes]) {
+      if (raw == null) continue;
+      adopted.push(parent._adoptNode(raw));
+    }
+    const targetIndex = parent.childNodes.indexOf(this);
+    parent.childNodes.splice(targetIndex, 0, ...adopted);
+  }
+
+  get textContent() {
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+
+  set textContent(value) {
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    const text = String(value ?? "");
+    if (text.length > 0) this.append(new TextNode(text, this.ownerDocument));
+  }
+}
+
+class TextNode extends DomNode {
+  constructor(text, ownerDocument) {
+    super(3, ownerDocument);
+    this._text = String(text);
+  }
+
+  get textContent() {
+    return this._text;
+  }
+
+  set textContent(value) {
+    this._text = String(value ?? "");
+  }
+
+  cloneNode() {
+    return new TextNode(this._text, this.ownerDocument);
+  }
+}
+
+class DocumentFragmentNode extends DomNode {
+  constructor(ownerDocument) {
+    super(11, ownerDocument);
+  }
+
+  cloneNode(deep = false) {
+    const clone = new DocumentFragmentNode(this.ownerDocument);
+    if (deep) {
+      for (const child of this.childNodes) clone.append(child.cloneNode(true));
+    }
+    return clone;
+  }
+}
+
+class DomElement extends DomNode {
+  constructor(tagName, ownerDocument) {
+    super(1, ownerDocument);
+    this.tagName = tagName.toUpperCase();
+    this._attrs = new Map();
+    this.style = {};
+    this.classList = new ClassList(this);
+    this._value = undefined;
+    this._checked = false;
+    this._checkedDirty = false;
+    this.tabIndex = 0;
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    this.dataset = new Proxy(
+      {},
+      {
+        get: (_, prop) => {
+          if (typeof prop !== "string") return undefined;
+          const attr = camelToDataAttr(prop);
+          return this._attrs.has(attr) ? this._attrs.get(attr) : undefined;
+        },
+        set: (_, prop, val) => {
+          this.setAttribute(camelToDataAttr(prop), String(val));
+          return true;
+        },
+        deleteProperty: (_, prop) => {
+          this.removeAttribute(camelToDataAttr(prop));
+          return true;
+        },
+        ownKeys: () =>
+          [...this._attrs.keys()]
+            .filter((key) => key.startsWith("data-"))
+            .map(dataAttrToCamel),
+        getOwnPropertyDescriptor: (_, prop) => {
+          const attr = camelToDataAttr(prop);
+          if (!this._attrs.has(attr)) return undefined;
+          return { enumerable: true, configurable: true, value: this._attrs.get(attr) };
+        },
+      }
+    );
+  }
+
+  setAttribute(name, value) {
+    const key = String(name).toLowerCase();
+    const str = String(value);
+    this._attrs.set(key, str);
+    if (key === "tabindex") this.tabIndex = Number(str) || 0;
+    if (key === "checked" && !this._checkedDirty) this._checked = true;
+    if (key === "value" && this._value === undefined) this._value = str;
+  }
+
+  getAttribute(name) {
+    const key = String(name).toLowerCase();
+    return this._attrs.has(key) ? this._attrs.get(key) : null;
+  }
+
+  hasAttribute(name) {
+    return this._attrs.has(String(name).toLowerCase());
+  }
+
+  removeAttribute(name) {
+    const key = String(name).toLowerCase();
+    this._attrs.delete(key);
+    if (key === "checked" && !this._checkedDirty) this._checked = false;
+  }
+
+  get id() {
+    return this.getAttribute("id") || "";
+  }
+  set id(val) {
+    if (val) this.setAttribute("id", val);
+    else this.removeAttribute("id");
+  }
+
+  get className() {
+    return this.getAttribute("class") || "";
+  }
+  set className(val) {
+    if (val) this.setAttribute("class", val);
+    else this.removeAttribute("class");
+  }
+
+  get hidden() {
+    return this.hasAttribute("hidden");
+  }
+  set hidden(val) {
+    if (val) this.setAttribute("hidden", "");
+    else this.removeAttribute("hidden");
+  }
+
+  get disabled() {
+    return this.hasAttribute("disabled");
+  }
+  set disabled(val) {
+    if (val) this.setAttribute("disabled", "");
+    else this.removeAttribute("disabled");
+  }
+
+  get readOnly() {
+    return this.hasAttribute("readonly");
+  }
+  set readOnly(val) {
+    if (val) this.setAttribute("readonly", "");
+    else this.removeAttribute("readonly");
+  }
+
+  get required() {
+    return this.hasAttribute("required");
+  }
+  set required(val) {
+    if (val) this.setAttribute("required", "");
+    else this.removeAttribute("required");
+  }
+
+  get open() {
+    return this.hasAttribute("open");
+  }
+  set open(val) {
+    const prev = this.open;
+    if (val) this.setAttribute("open", "");
+    else this.removeAttribute("open");
+    if (this.tagName === "DETAILS" && prev !== Boolean(val)) {
+      this.dispatchEvent(new DomEvent("toggle", { bubbles: false }));
+    }
+  }
+
+  get title() {
+    return this.getAttribute("title") || "";
+  }
+  set title(val) {
+    this.setAttribute("title", val);
+  }
+
+  get name() {
+    return this.getAttribute("name") || "";
+  }
+  set name(val) {
+    this.setAttribute("name", val);
+  }
+
+  get placeholder() {
+    return this.getAttribute("placeholder") || "";
+  }
+  set placeholder(val) {
+    this.setAttribute("placeholder", val);
+  }
+
+  get type() {
+    if (this.tagName === "BUTTON") return (this.getAttribute("type") || "submit").toLowerCase();
+    if (this.tagName === "INPUT") return (this.getAttribute("type") || "text").toLowerCase();
+    return this.getAttribute("type") || "";
+  }
+  set type(val) {
+    this.setAttribute("type", val);
+  }
+
+  get checked() {
+    return Boolean(this._checked);
+  }
+  set checked(val) {
+    this._checkedDirty = true;
+    const next = Boolean(val);
+    this._checked = next;
+    if (next && this.tagName === "INPUT" && this.type === "radio" && this.name && this.ownerDocument) {
+      for (const peer of this.ownerDocument.querySelectorAll(`input[type=radio][name="${this.name}"]`)) {
+        if (peer !== this) {
+          peer._checkedDirty = true;
+          peer._checked = false;
+        }
+      }
+    }
+  }
+
+  get value() {
+    if (this._value !== undefined) return this._value;
+    if (this.hasAttribute("value")) return this.getAttribute("value");
+    if (this.tagName === "TEXTAREA" || this.tagName === "OUTPUT") return this.textContent;
+    return "";
+  }
+  set value(val) {
+    const str = String(val ?? "");
+    this._value = str;
+    if (this.tagName === "OUTPUT") this.textContent = str;
+  }
+
+  focus() {
+    if (!this.disabled && this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+
+  select() {}
+
+  scrollIntoView() {}
+
+  getClientRects() {
+    if (this.hidden || this.closest("[hidden]")) return [];
+    const closedDetails = this.closest("details:not([open])");
+    if (closedDetails && this !== closedDetails.querySelector("summary")) return [];
+    return [{ width: 120, height: 32 }];
+  }
+
+  click() {
+    if (this.disabled) return;
+    if (this.tagName === "INPUT" && this.type === "checkbox") {
+      this.checked = !this.checked;
+    } else if (this.tagName === "INPUT" && this.type === "radio") {
+      this.checked = true;
+    }
+    const event = new DomEvent("click", { bubbles: true, cancelable: true });
+    const notCancelled = this.dispatchEvent(event);
+    if (notCancelled && this.tagName === "BUTTON" && this.type === "submit") {
+      this.closest("form")?.requestSubmit();
+    }
+  }
+
+  closest(selector) {
+    for (let cur = this; cur && cur.nodeType === 1; cur = cur.parentNode) {
+      if (matchesSelector(cur, selector)) return cur;
+    }
+    return null;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  querySelectorAll(selector) {
+    const results = new NodeListArray();
+    const visit = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 1) {
+          if (matchesSelector(child, selector)) results.push(child);
+          visit(child);
+        }
+      }
+    };
+    visit(this);
+    return results;
+  }
+
+  cloneNode(deep = false) {
+    const clone = this.ownerDocument.createElement(this.tagName);
+    for (const [k, v] of this._attrs.entries()) clone.setAttribute(k, v);
+    clone._value = this._value;
+    clone._checked = this._checked;
+    clone._checkedDirty = this._checkedDirty;
+    if (deep) {
+      for (const child of this.childNodes) clone.append(child.cloneNode(true));
+    }
+    return clone;
+  }
+}
+
+
+class SVGDomElement extends DomElement {}
+class HTMLDomElement extends DomElement {}
+class HTMLInputDomElement extends HTMLDomElement {}
+class HTMLTextAreaDomElement extends HTMLDomElement {}
+class HTMLButtonDomElement extends HTMLDomElement {}
+
+class HTMLOptionDomElement extends HTMLDomElement {
+  get value() {
+    return this.hasAttribute("value") ? this.getAttribute("value") : this.textContent.trim();
+  }
+  set value(val) {
+    this.setAttribute("value", String(val ?? ""));
+  }
+}
+
+class HTMLSelectDomElement extends HTMLDomElement {
+  constructor(tagName, ownerDocument) {
+    super(tagName, ownerDocument);
+    this._selectedValue = null;
+    this._explicitUnmatched = false;
+  }
+
+  get options() {
+    return this.querySelectorAll("option");
+  }
+
+  replaceChildren(...nodes) {
+    this._explicitUnmatched = false;
+    super.replaceChildren(...nodes);
+  }
+
+  get value() {
+    const opts = this.options;
+    if (this._selectedValue !== null && opts.some((opt) => opt.value === this._selectedValue)) {
+      return this._selectedValue;
+    }
+    if (this._explicitUnmatched) return "";
+    return opts[0]?.value ?? "";
+  }
+
+  set value(val) {
+    const str = String(val ?? "");
+    if (this.options.some((opt) => opt.value === str)) {
+      this._selectedValue = str;
+      this._explicitUnmatched = false;
+    } else {
+      this._selectedValue = null;
+      this._explicitUnmatched = true;
+    }
+  }
+}
+
+class HTMLFormDomElement extends HTMLDomElement {
+  reset() {
+    for (const control of this.querySelectorAll("input, textarea, select")) {
+      if (control.tagName === "SELECT") {
+        control._selectedValue = null;
+        control._explicitUnmatched = false;
+      } else if (control.tagName === "INPUT" && ["checkbox", "radio"].includes(control.type)) {
+        control._checkedDirty = false;
+        control._checked = control.hasAttribute("checked");
+      } else {
+        control.value = control.getAttribute("value") || "";
+      }
+    }
+  }
+
+  requestSubmit() {
+    const submitEvent = new DomEvent("submit", { bubbles: true, cancelable: true });
+    this.dispatchEvent(submitEvent);
+  }
+}
+
+class HTMLTemplateDomElement extends HTMLDomElement {
+  constructor(tagName, ownerDocument) {
+    super(tagName, ownerDocument);
+    this.content = new DocumentFragmentNode(ownerDocument);
+  }
+
+  cloneNode(deep = false) {
+    const clone = super.cloneNode(false);
+    if (deep) clone.content = this.content.cloneNode(true);
+    return clone;
+  }
+}
+
+class HTMLCanvasDomElement extends HTMLDomElement {
+  constructor(tagName, ownerDocument) {
+    super(tagName, ownerDocument);
+    this._width = 300;
+    this._height = 150;
+  }
+
+  get width() {
+    return Number(this.getAttribute("width") ?? this._width);
+  }
+  set width(val) {
+    this._width = Number(val) || 0;
+    this.setAttribute("width", String(this._width));
+  }
+
+  get height() {
+    return Number(this.getAttribute("height") ?? this._height);
+  }
+  set height(val) {
+    this._height = Number(val) || 0;
+    this.setAttribute("height", String(this._height));
+  }
+
+  getContext() {
+    return {
+      fillStyle: "#000",
+      font: "",
+      textAlign: "left",
+      imageSmoothingEnabled: true,
+      clearRect() {},
+      fillRect() {},
+      fillText() {},
+      drawImage() {},
+      setTransform() {},
+    };
+  }
+
+  toDataURL() {
+    return "data:image/png;base64,iVBORw0KGgo=";
+  }
+}
+
+class HTMLVideoDomElement extends HTMLDomElement {
+  constructor(tagName, ownerDocument) {
+    super(tagName, ownerDocument);
+    this.readyState = 0;
+    this.videoWidth = 640;
+    this.videoHeight = 480;
+    this.srcObject = null;
+  }
+
+  play() {
+    return Promise.resolve();
+  }
+}
+
+// --- Zero-Dependency CSS Selector Engine ---
+
+function splitTopLevel(input, delimiterChar) {
+  const parts = [];
+  let depthBracket = 0;
+  let depthParen = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "[") depthBracket += 1;
+    else if (ch === "]") depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === "(") depthParen += 1;
+    else if (ch === ")") depthParen = Math.max(0, depthParen - 1);
+    else if (ch === delimiterChar && depthBracket === 0 && depthParen === 0) {
+      parts.push(input.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(input.slice(start));
+  return parts;
+}
+
+function parseChain(selector) {
+  const steps = [];
+  let depthBracket = 0;
+  let depthParen = 0;
+  let quote = null;
+  let current = "";
+  let pendingCombinator = " ";
+
+  const flush = (nextCombinator) => {
+    const trimmed = current.trim();
+    if (trimmed) {
+      steps.push({ compound: trimmed, combinator: steps.length === 0 ? null : pendingCombinator });
+      pendingCombinator = nextCombinator;
+      current = "";
+    } else if (nextCombinator === ">") {
+      pendingCombinator = ">";
+    }
+  };
+
+  for (let i = 0; i < selector.length; i += 1) {
+    const ch = selector[i];
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === "[") {
+      depthBracket += 1;
+      current += ch;
+    } else if (ch === "]") {
+      depthBracket = Math.max(0, depthBracket - 1);
+      current += ch;
+    } else if (ch === "(") {
+      depthParen += 1;
+      current += ch;
+    } else if (ch === ")") {
+      depthParen = Math.max(0, depthParen - 1);
+      current += ch;
+    } else if (depthBracket === 0 && depthParen === 0 && ch === ">") {
+      flush(">");
+    } else if (depthBracket === 0 && depthParen === 0 && /\s/.test(ch)) {
+      if (current.trim()) flush(" ");
+    } else {
+      current += ch;
+    }
+  }
+  flush(" ");
+  return steps;
+}
+
+function matchesCompound(element, compound) {
+  let i = 0;
+  while (i < compound.length) {
+    const ch = compound[i];
+    if (ch === "*") {
+      i += 1;
+    } else if (ch === "#") {
+      let end = i + 1;
+      while (end < compound.length && !/[#.[:)]/.test(compound[end])) end += 1;
+      if (element.id !== compound.slice(i + 1, end)) return false;
+      i = end;
+    } else if (ch === ".") {
+      let end = i + 1;
+      while (end < compound.length && !/[#.[:)]/.test(compound[end])) end += 1;
+      if (!element.classList.contains(compound.slice(i + 1, end))) return false;
+      i = end;
+    } else if (ch === "[") {
+      let end = i + 1;
+      let quote = null;
+      while (end < compound.length) {
+        const c = compound[end];
+        if (quote) {
+          if (c === quote) quote = null;
+        } else if (c === '"' || c === "'") {
+          quote = c;
+        } else if (c === "]") {
+          break;
+        }
+        end += 1;
+      }
+      const inside = compound.slice(i + 1, end).trim();
+      const eqIdx = inside.indexOf("=");
+      if (eqIdx < 0) {
+        if (!element.hasAttribute(inside)) return false;
+      } else {
+        const attrName = inside.slice(0, eqIdx).trim().toLowerCase();
+        let expected = inside.slice(eqIdx + 1).trim();
+        if (
+          (expected.startsWith('"') && expected.endsWith('"')) ||
+          (expected.startsWith("'") && expected.endsWith("'"))
+        ) {
+          expected = expected.slice(1, -1);
+        }
+        const actual = attrName === "type" ? element.type : element.getAttribute(attrName);
+        if (actual !== expected) return false;
+      }
+      i = end + 1;
+    } else if (ch === ":") {
+      if (compound.startsWith(":not(", i)) {
+        let depth = 1;
+        let end = i + 5;
+        while (end < compound.length && depth > 0) {
+          if (compound[end] === "(") depth += 1;
+          else if (compound[end] === ")") depth -= 1;
+          end += 1;
+        }
+        const inner = compound.slice(i + 5, end - 1);
+        if (matchesSelector(element, inner)) return false;
+        i = end;
+      } else if (compound.startsWith(":checked", i)) {
+        if (!element.checked) return false;
+        i += 8;
+      } else if (compound.startsWith(":disabled", i)) {
+        if (!element.disabled) return false;
+        i += 9;
+      } else {
+        return false;
+      }
+    } else {
+      let end = i;
+      while (end < compound.length && !/[#.[:]/.test(compound[end])) end += 1;
+      const tag = compound.slice(i, end).toUpperCase();
+      if (element.tagName !== tag) return false;
+      i = end;
+    }
+  }
+  return true;
+}
+
+function matchesChain(element, steps, index) {
+  const step = steps[index];
+  if (!matchesCompound(element, step.compound)) return false;
+  if (index === 0) return true;
+  if (step.combinator === ">") {
+    const parent = element.parentElement;
+    return Boolean(parent && matchesChain(parent, steps, index - 1));
+  }
+  for (let anc = element.parentElement; anc; anc = anc.parentElement) {
+    if (matchesChain(anc, steps, index - 1)) return true;
+  }
+  return false;
+}
+
+function matchesSelector(element, selectorGroup) {
+  if (!element || element.nodeType !== 1) return false;
+  for (const part of splitTopLevel(selectorGroup, ",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const steps = parseChain(trimmed);
+    if (steps.length > 0 && matchesChain(element, steps, steps.length - 1)) return true;
+  }
+  return false;
+}
+
+class DomDocument extends DomNode {
+  constructor() {
+    super(9, null);
+    this.ownerDocument = this;
+    this.documentElement = null;
+    this.body = null;
+    this.activeElement = null;
+    this.hidden = false;
+    this._pendingPromises = new Set();
+    this._asyncErrors = [];
+  }
+
+  _trackPromise(promise, eventType, target) {
+    const tracked = Promise.resolve(promise)
+      .catch((error) => {
+        this._recordError(error, eventType, target);
+      })
+      .finally(() => {
+        this._pendingPromises.delete(tracked);
+      });
+    this._pendingPromises.add(tracked);
+  }
+
+  _recordError(error, eventType, target) {
+    this._asyncErrors.push({
+      eventType,
+      target: describeElement(target),
+      error,
+    });
+  }
+
+  createElement(tagName) {
+    const lower = String(tagName).toLowerCase();
+    if (SVG_TAGS.has(lower)) return new SVGDomElement(lower, this);
+    if (lower === "input") return new HTMLInputDomElement(lower, this);
+    if (lower === "textarea") return new HTMLTextAreaDomElement(lower, this);
+    if (lower === "select") return new HTMLSelectDomElement(lower, this);
+    if (lower === "option") return new HTMLOptionDomElement(lower, this);
+    if (lower === "button") return new HTMLButtonDomElement(lower, this);
+    if (lower === "form") return new HTMLFormDomElement(lower, this);
+    if (lower === "template") return new HTMLTemplateDomElement(lower, this);
+    if (lower === "canvas") return new HTMLCanvasDomElement(lower, this);
+    if (lower === "video") return new HTMLVideoDomElement(lower, this);
+    return new HTMLDomElement(lower, this);
+  }
+
+  getElementById(id) {
+    const target = String(id);
+    if (!target || !this.documentElement) return null;
+    const search = (node) => {
+      if (node.nodeType === 1 && node.id === target) return node;
+      for (const child of node.childNodes) {
+        const found = search(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    return search(this.documentElement);
+  }
+
+  querySelector(selector) {
+    return this.documentElement?.querySelector(selector) ?? null;
+  }
+
+  querySelectorAll(selector) {
+    if (!this.documentElement) return new NodeListArray();
+    const results = new NodeListArray();
+    if (matchesSelector(this.documentElement, selector)) results.push(this.documentElement);
+    results.push(...this.documentElement.querySelectorAll(selector));
+    return results;
+  }
+}
+
+function parseHtmlDocument(html) {
+  const doc = new DomDocument();
+  const stack = [{ container: doc, closeTag: null }];
+  const tokenRegex = /<!--[\s\S]*?-->|<!doctype[^>]*>|<\/([a-zA-Z0-9:-]+)\s*>|<([a-zA-Z0-9:-]+)([^>]*?)(\/?)>/gi;
+  const attrRegex = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+
+  let lastIndex = 0;
+  for (const match of html.matchAll(tokenRegex)) {
+    const textChunk = html.slice(lastIndex, match.index);
+    if (textChunk) {
+      stack[stack.length - 1].container.append(new TextNode(decodeEntities(textChunk), doc));
+    }
+    lastIndex = match.index + match[0].length;
+
+    const [, closingTag, openingTag, rawAttrs, selfClosingSlash] = match;
+    if (closingTag) {
+      const lowerClose = closingTag.toLowerCase();
+      for (let i = stack.length - 1; i >= 1; i -= 1) {
+        if (stack[i].closeTag === lowerClose) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    if (!openingTag) continue;
+
+    const lowerOpen = openingTag.toLowerCase();
+    const el = doc.createElement(lowerOpen);
+    for (const attrMatch of rawAttrs.matchAll(attrRegex)) {
+      const attrName = attrMatch[1];
+      const rawVal = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? "";
+      el.setAttribute(attrName, decodeEntities(rawVal));
+    }
+
+    stack[stack.length - 1].container.append(el);
+    if (lowerOpen === "html") doc.documentElement = el;
+    if (lowerOpen === "body") doc.body = el;
+
+    const isSelfClosing = Boolean(selfClosingSlash) || VOID_TAGS.has(lowerOpen);
+    if (!isSelfClosing) {
+      if (lowerOpen === "template") {
+        stack.push({ container: el.content, closeTag: "template" });
+      } else {
+        stack.push({ container: el, closeTag: lowerOpen });
+      }
+    }
+  }
+  return doc;
+}
+
+function describeElement(el) {
+  if (!el || el.nodeType !== 1) return String(el);
+  const idPart = el.id ? `#${el.id}` : "";
+  const classPart = el.className ? `.${el.className.trim().replace(/\s+/g, ".")}` : "";
+  const label = (el.textContent || el.getAttribute("aria-label") || "").trim().slice(0, 40);
+  return `<${el.tagName.toLowerCase()}${idPart}${classPart}> (${label || "no-label"})`;
+}
+
+
+// --- Mock Stateful Tauri Backend ---
+
+function createTauriHarness(doc) {
+  const calls = [];
+  const qrModules41 = Array.from({ length: 41 * 41 }, (_, i) => i % 5 === 0);
+  const validCyt2Key = "CYT2-01234-56789-ABCDE-FGHJK-MNPQR-STVWX-YZ012-34567-89ABC-DEFGH-JKMNP-QRSTV";
+  const validCyq1Grouped = Array.from({ length: 38 }, () => "AAAA").join("-");
+
+  const state = {
+    sessionState: "cold_locked",
+    vaultExists: true,
+    biometricAvailable: true,
+    biometricEnrolled: true,
+    keychainEnrolled: true,
+    syncInitialized: false,
+    autoSyncEnabled: false,
+    autoSyncDir: null,
+    vaultGeneration: 1,
+    nextDialogFile: "/Users/test/Documents/sample.txt",
+    nextDialogSaveFile: "/Users/test/Documents/exported-output.txt",
+    nextDialogDir: "/Users/test/SyncFolder",
+    preferences: {
+      clipboard_clear_seconds: 30,
+      sidebar_collapsed: false,
+      sort_by: "title_asc",
+      recent_vault_paths: ["/Users/test/.coyote/coyote.vault"],
+      lock_requires_password: false,
+    },
+    personalFolders: [
+      {
+        folder_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        revision: 1,
+        name: "Work",
+        updated_at_unix: 1700000000,
+      },
+    ],
+    sharedFolders: [
+      {
+        folder_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        name: "Engineering",
+        key_epoch: 1,
+        member_count: 2,
+        is_owner: true,
+      },
+    ],
+    slots: [
+      {
+        slot_id: "11111111-1111-4111-8111-111111111111",
+        label: "Primary",
+        requires_keyfile: true,
+        keychain_backed: true,
+        has_yubikey: false,
+        created_at_unix: 1700000000,
+        active: true,
+      },
+      {
+        slot_id: "22222222-2222-4222-8222-222222222222",
+        label: "Emergency USB Backup",
+        requires_keyfile: true,
+        keychain_backed: false,
+        has_yubikey: false,
+        created_at_unix: 1700000100,
+        active: false,
+      },
+      {
+        slot_id: "33333333-3333-4333-8333-333333333333",
+        label: "biometric:This Mac",
+        requires_keyfile: true,
+        keychain_backed: false,
+        has_yubikey: false,
+        created_at_unix: 1700000200,
+        active: false,
+      },
+    ],
+    items: [
+      {
+        id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        revision: 2,
+        title: "GitHub",
+        username: "alice",
+        item_type: "login",
+        subtitle: "alice",
+        has_password: true,
+        has_totp: true,
+        password_history_count: 1,
+        url: "github.com",
+        notes: "Primary engineering account",
+        updated_at_unix: 1700000500,
+        folder_id: null,
+        favorite: true,
+        personal_folder_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        tags: ["work", "dev"],
+        trashed_at_unix: null,
+        attachment_count: 1,
+        linked_item_ids: ["dddddddd-dddd-4ddd-8ddd-dddddddddddd"],
+        custom_fields: [
+          { label: "Deploy token", kind: "hidden", has_secret: true, value: null },
+          {
+            label: "SSH key",
+            kind: "item_link",
+            has_secret: false,
+            value: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          },
+        ],
+        details: null,
+      },
+      {
+        id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        revision: 1,
+        title: "Prod Ed25519",
+        username: "",
+        item_type: "ssh_key",
+        subtitle: "ssh-ed25519",
+        has_password: false,
+        has_totp: false,
+        password_history_count: 0,
+        url: null,
+        notes: null,
+        updated_at_unix: 1700000600,
+        folder_id: null,
+        favorite: false,
+        personal_folder_id: null,
+        tags: ["infra"],
+        trashed_at_unix: null,
+        attachment_count: 0,
+        linked_item_ids: [],
+        custom_fields: [],
+        details: {
+          kind: "ssh_key",
+          public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test",
+          has_private_key: true,
+          private_key: null,
+          fingerprint: "SHA256:testfingerprint",
+          key_type: "ssh-ed25519",
+        },
+      },
+      {
+        id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        revision: 1,
+        title: "Old Staging Login",
+        username: "staging",
+        item_type: "login",
+        subtitle: "staging",
+        has_password: true,
+        has_totp: false,
+        password_history_count: 0,
+        url: "staging.local",
+        notes: null,
+        updated_at_unix: 1700000700,
+        folder_id: null,
+        favorite: false,
+        personal_folder_id: null,
+        tags: [],
+        trashed_at_unix: 1700000800,
+        attachment_count: 0,
+        linked_item_ids: [],
+        custom_fields: [],
+        details: null,
+      },
+    ],
+    files: [
+      {
+        id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        revision: 1,
+        filename: "recovery-codes.txt",
+        mime_type: "text/plain",
+        byte_len: 512,
+        notes: null,
+        updated_at_unix: 1700000500,
+        folder_id: null,
+        parent_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        trashed_at_unix: null,
+      },
+    ],
+  };
+
+  let clipboardGeneration = 0;
+  const tauriEvents = new Map();
+
+  async function invoke(cmd, args = {}) {
+    calls.push({ cmd, args });
+    switch (cmd) {
+      case "desktop_bootstrap":
+        return {
+          default_vault_path: "/Users/test/.coyote/coyote.vault",
+          suggested_init_vault_path: "/Users/test/.coyote/coyote-2.vault",
+          default_keyfile_path: "/Users/test/.coyote/coyote.key",
+          remembered_vault_path: "/Users/test/.coyote/coyote.vault",
+          home_dir: "/Users/test",
+          platform: "macos",
+          keychain_available: true,
+          keychain_backend: "macos-keychain",
+          preferences: { ...state.preferences },
+        };
+      case "daemon_status":
+      case "ensure_daemon":
+        return {
+          status: {
+            state: state.sessionState,
+            daemon_version: "0.2.2",
+            protocol_revision: 2,
+            biometric_backend: "macos-touch-id",
+            biometric_available: state.biometricAvailable,
+            keychain_backend: "macos-keychain",
+            keychain_available: true,
+            relay_helper_available: false,
+            unlocked_slot_id:
+              state.sessionState === "unlocked" ? state.slots[0].slot_id : null,
+            vault_path: "/Users/test/.coyote/coyote.vault",
+            item_count: state.sessionState === "unlocked" ? state.items.length : null,
+            public_key_fingerprint:
+              state.sessionState === "unlocked" ? "0123456789abcdef0123456789abcdef" : null,
+            vault_generation: state.vaultGeneration,
+            auto_sync_enabled: state.autoSyncEnabled,
+            auto_sync_dir: state.autoSyncDir,
+            last_synced_unix: state.syncInitialized ? 1700000900 : null,
+            sync_initialized: state.syncInitialized,
+            sync_capsule_rekey_pending: false,
+          },
+        };
+      case "inspect_vault":
+        return {
+          inspection: {
+            vault_path: args.vaultPath || "/Users/test/.coyote/coyote.vault",
+            vault_exists: state.vaultExists,
+            valid_vault: state.vaultExists,
+            biometric_available: state.biometricAvailable,
+            biometric_backend: "macos-touch-id",
+            keychain_available: true,
+            keychain_backend: "macos-keychain",
+            keychain_key_enrolled: state.keychainEnrolled,
+            has_human_password_slot: true,
+            biometric_enrolled: state.biometricEnrolled,
+            biometric_requires_yubikey: false,
+            biometric_requires_fido2: false,
+            detected_keyfile_path: null,
+            password_requires_keyfile: true,
+            password_only_yubikey: false,
+            has_yubikey_slot: false,
+            has_fido2_slot: false,
+          },
+        };
+      case "path_is_regular_file":
+        return true;
+      case "save_desktop_preferences":
+        state.preferences = { ...state.preferences, ...(args.preferences || {}) };
+        return { ...state.preferences };
+      case "init_vault":
+        state.sessionState = "unlocked";
+        state.vaultExists = true;
+        return {
+          slot_id: state.slots[0].slot_id,
+          keyfile_path: args.storeInKeychain ? null : args.keyfilePath || "/Users/test/coyote.key",
+          stored_in_keychain: Boolean(args.storeInKeychain),
+          public_key: { version: 1, suite: "X25519-ML-KEM-1024-HKDF-SHA384-AES-256-GCM", x25519_public_key: "A".repeat(43), mlkem1024_public_key: "B".repeat(2091) },
+        };
+      case "unlock_vault":
+      case "unlock_biometric":
+        state.sessionState = "unlocked";
+        return {
+          slot_id: state.slots[0].slot_id,
+          item_count: state.items.length,
+          state: "unlocked",
+          used_keychain: true,
+        };
+      case "unlock_with_recovery_qr":
+        state.sessionState = "unlocked";
+        return {
+          slot_id: state.slots[0].slot_id,
+          item_count: state.items.length,
+          state: "unlocked",
+          restored_keyfile_path: args.restoreKeyfilePath || null,
+          stored_in_keychain: Boolean(args.enrollInKeychain),
+        };
+      case "lock_vault":
+        state.sessionState = args.hard ? "cold_locked" : "soft_locked";
+        return { state: state.sessionState };
+      case "list_items":
+        return { items: state.items.map((item) => ({ ...item })) };
+      case "get_item": {
+        const found = state.items.find((entry) => entry.id === args.id) || state.items[0];
+        return {
+          item: {
+            ...found,
+            password: args.reveal ? "revealed-item-secret" : null,
+            totp: args.reveal ? "JBSWY3DPEHPK3PXP" : null,
+          },
+        };
+      }
+      case "add_item": {
+        const id = "99999999-9999-4999-8999-999999999999";
+        state.items.push({
+          id,
+          revision: 1,
+          title: args.title,
+          username: args.username || "",
+          item_type: args.itemType || "login",
+          subtitle: args.username || "Item",
+          has_password: Boolean(args.password),
+          has_totp: Boolean(args.totp),
+          password_history_count: 0,
+          url: args.url || null,
+          notes: args.notes || null,
+          updated_at_unix: 1700001000,
+          folder_id: args.folderId || null,
+          favorite: Boolean(args.favorite),
+          personal_folder_id: args.personalFolderId || null,
+          tags: args.tags || [],
+          trashed_at_unix: null,
+          attachment_count: 0,
+          linked_item_ids: [],
+          custom_fields: [],
+          details: null,
+        });
+        return { id };
+      }
+      case "update_item":
+      case "set_item_favorite":
+      case "trash_item":
+      case "restore_item":
+      case "clear_password_history":
+        return { revision: 3 };
+      case "delete_item":
+      case "delete_file":
+      case "delete_personal_folder":
+      case "revoke_slot":
+      case "clear_clipboard":
+      case "copy_public_text":
+      case "print_window":
+      case "set_quick_access_window":
+      case "reveal_in_folder":
+        return null;
+      case "empty_trash":
+        return { purged: 1 };
+      case "copy_secret":
+      case "copy_item_secret":
+        clipboardGeneration += 1;
+        return {
+          clear_after_secs: state.preferences.clipboard_clear_seconds,
+          generation: clipboardGeneration,
+        };
+      case "reveal_item_secret":
+        return "revealed-field-secret";
+      case "generate_totp":
+        return {
+          code: "482910",
+          period: 30,
+          seconds_remaining: 24,
+          digits: 6,
+          algorithm: "SHA1",
+          issuer: "GitHub",
+        };
+      case "get_password_history":
+        return {
+          entries: [{ password: "previous-secret-password", replaced_at_unix: 1699999900 }],
+        };
+      case "list_files":
+        return { files: state.files.map((file) => ({ ...file })) };
+      case "add_file":
+        return { id: "abababab-abab-4bab-8bab-abababababab" };
+      case "update_file":
+      case "replace_file":
+      case "trash_file":
+      case "restore_file":
+        return { revision: 2 };
+      case "save_file":
+      case "save_public_key":
+      case "export_ssh_public_key":
+      case "backup_keyfile":
+      case "save_recovery_png":
+      case "save_sync_recovery_kit":
+        return args.outPath || args.destPath || args.path || state.nextDialogSaveFile;
+      case "list_folders":
+        return { folders: state.sharedFolders.map((f) => ({ ...f })) };
+      case "create_folder":
+        return { folder_id: "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd" };
+      case "invite_folder_member":
+        return { path: args.outPath };
+      case "accept_folder_invite":
+        return { folder_id: state.sharedFolders[0].folder_id };
+      case "list_personal_folders":
+        return { folders: state.personalFolders.map((f) => ({ ...f })) };
+      case "create_personal_folder":
+        return { folder_id: "efefefef-efef-4fef-8fef-efefefefefef" };
+      case "rename_personal_folder":
+        return { revision: 2 };
+      case "list_slots":
+        return { slots: state.slots.map((s) => ({ ...s })) };
+      case "enroll_biometric":
+        state.biometricEnrolled = true;
+        return { slot_id: "44444444-4444-4444-8444-444444444444" };
+      case "add_unlock_slot":
+        return {
+          slot_id: "55555555-5555-4555-8555-555555555555",
+          keyfile_path: args.newKeyfilePath || null,
+        };
+      case "rotate_master_password":
+        return { slot_id: state.slots[0].slot_id };
+      case "inspect_recovery_qr":
+        return {
+          inspection: {
+            uses_separate_passphrase: false,
+            can_restore_keyfile: true,
+            m_cost_kib: 19456,
+            t_cost: 1,
+            p_cost: 1,
+          },
+        };
+      case "generate_recovery_qr":
+        return {
+          qr: {
+            compact_code: "A".repeat(152),
+            grouped_code: validCyq1Grouped,
+            uses_separate_passphrase: Boolean(args.qrPassphrase),
+            can_restore_keyfile: true,
+            qr_size: 41,
+            qr_modules: qrModules41,
+          },
+        };
+      case "decode_qr_image_file":
+        return "A".repeat(152);
+      case "decode_totp_qr_image_file":
+        return "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
+      case "read_private_key_file":
+        return "-----BEGIN OPENSSH PRIVATE KEY-----\nmock\n-----END OPENSSH PRIVATE KEY-----\n";
+      case "generate_ssh_key":
+      case "inspect_ssh_key":
+        return {
+          key_type: "ssh-ed25519",
+          public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey mock",
+          private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nmock\n-----END OPENSSH PRIVATE KEY-----\n",
+          fingerprint: "SHA256:mockfingerprint",
+        };
+      case "audit_lookout":
+        return {
+          report: {
+            health_score: 92,
+            reused_passwords: 0,
+            weak_passwords: 1,
+            missing_two_factor: 0,
+            expiring_or_expired: 0,
+            items: [
+              {
+                item_id: state.items[0].id,
+                title: "GitHub",
+                item_type: "login",
+                issues: ["weak_password"],
+              },
+            ],
+          },
+        };
+      case "import_1pux":
+        return {
+          report: {
+            imported_items: 4,
+            created_folders: 1,
+            resolved_links: 1,
+            unresolved_links: 0,
+            imported_attachments: 1,
+            imported_trashed: 0,
+            skipped_oversized_attachments: 0,
+            skipped_excess_attachments: 0,
+            passkey_notes_count: 1,
+            truncated_fields: 0,
+          },
+        };
+      case "init_cloud_sync":
+      case "rotate_sync_channel":
+        state.syncInitialized = true;
+        state.autoSyncDir = args.syncDir;
+        state.autoSyncEnabled = args.enableAutoSync ?? state.autoSyncEnabled;
+        return {
+          sync_dir: args.syncDir,
+          blind_channel_id: "01".repeat(32),
+          sync_recovery_key: validCyt2Key,
+          qr_modules: qrModules41,
+          qr_size: 41,
+        };
+      case "export_sync_recovery_kit":
+        return {
+          sync_recovery_key: validCyt2Key,
+          qr_modules: qrModules41,
+          qr_size: 41,
+          sync_epoch: 1,
+        };
+      case "inspect_sync_recovery_key":
+        return true;
+      case "load_sync_recovery_kit":
+        return validCyt2Key;
+      case "bootstrap_vault_from_sync_dir":
+        state.sessionState = "unlocked";
+        state.syncInitialized = true;
+        state.autoSyncEnabled = Boolean(args.enableAutoSync);
+        state.autoSyncDir = args.syncDir;
+        return {
+          vault_path: args.targetVaultPath,
+          imported_items: 3,
+          imported_files: 1,
+          used_keychain: Boolean(args.rememberInKeychain),
+          biometric_enrolled: Boolean(args.enrollBiometric),
+        };
+      case "configure_auto_sync":
+        state.autoSyncEnabled = Boolean(args.enabled);
+        state.autoSyncDir = args.syncDir || state.autoSyncDir;
+        return {
+          enabled: state.autoSyncEnabled,
+          sync_dir: state.autoSyncDir,
+          last_synced_unix: 1700000950,
+          last_error: null,
+        };
+      case "get_auto_sync_status":
+        return {
+          enabled: state.autoSyncEnabled,
+          sync_dir: state.autoSyncDir,
+          last_synced_unix: 1700000950,
+          last_error: null,
+        };
+      case "sync_directory":
+        return { report: { inserted: 1, merged: 0, unchanged: 2, skipped_invalid: 0 } };
+      case "compact_sync_directory":
+        return { compacted_ops: 5, reclaimed_blobs: 1 };
+      case "choose_file":
+        return state.nextDialogFile;
+      case "choose_save_file":
+        return args.defaultName
+          ? `/Users/test/Exports/${args.defaultName}`
+          : state.nextDialogSaveFile;
+      case "choose_directory":
+        return state.nextDialogDir;
+      case "load_public_key":
+        return {
+          version: 1,
+          suite: "X25519-ML-KEM-1024-HKDF-SHA384-AES-256-GCM",
+          x25519_public_key: "A".repeat(43),
+          mlkem1024_public_key: "B".repeat(2091),
+        };
+      case "check_risky_keyfile_path":
+        return null;
+      default:
+        throw new Error(`Unhandled Tauri invoke command in smoke test: ${cmd}`);
+    }
+  }
+
+  async function flushAsync() {
+    for (let pass = 0; pass < 8; pass += 1) {
+      while (doc._pendingPromises.size > 0) {
+        await Promise.allSettled([...doc._pendingPromises]);
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      if (doc._pendingPromises.size === 0) break;
+    }
+    if (doc._asyncErrors.length > 0) {
+      const [first] = doc._asyncErrors.splice(0, doc._asyncErrors.length);
+      throw new Error(
+        `Uncaught error in '${first.eventType}' handler on ${first.target}: ${first.error?.stack || first.error}`
+      );
+    }
+  }
+
+  return {
+    state,
+    calls,
+    validCyt2Key,
+    invoke,
+    tauriEvents,
+    flushAsync,
+  };
+}
+
+
+// --- Install Browser Globals & Boot `app.js` Once ---
+
+const activeTimers = new Set();
+const realSetTimeout = globalThis.setTimeout;
+const realSetInterval = globalThis.setInterval;
+const realClearTimeout = globalThis.clearTimeout;
+const realClearInterval = globalThis.clearInterval;
+
+const rawHtml = fs.readFileSync(INDEX_HTML_PATH, "utf8");
+const document = parseHtmlDocument(rawHtml);
+const harness = createTauriHarness(document);
+
+const windowStub = {
+  __TAURI__: {
+    core: { invoke: (cmd, args) => harness.invoke(cmd, args) },
+    event: {
+      listen: (name, cb) => {
+        harness.tauriEvents.set(name, cb);
+        return Promise.resolve(() => harness.tauriEvents.delete(name));
+      },
+    },
+  },
+  crypto: webcrypto,
+  devicePixelRatio: 2,
+  print() {},
+  addEventListener(type, cb, opts) {
+    document.addEventListener(`window:${type}`, cb, opts);
+  },
+};
+
+globalThis.window = windowStub;
+globalThis.document = document;
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: {
+    userAgent: "Macintosh",
+    platform: "MacIntel",
+    clipboard: { writeText: () => Promise.resolve() },
+    mediaDevices: null,
+  },
+});
+globalThis.Element = DomElement;
+globalThis.HTMLElement = HTMLDomElement;
+globalThis.HTMLInputElement = HTMLInputDomElement;
+globalThis.HTMLTextAreaElement = HTMLTextAreaDomElement;
+globalThis.HTMLSelectElement = HTMLSelectDomElement;
+globalThis.HTMLButtonElement = HTMLButtonDomElement;
+globalThis.HTMLFormElement = HTMLFormDomElement;
+globalThis.Event = DomEvent;
+globalThis.Image = class {
+  constructor() {
+    this.src = "";
+  }
+  decode() {
+    return Promise.resolve();
+  }
+};
+globalThis.setTimeout = (fn, ms, ...args) => {
+  const handle = realSetTimeout(fn, ms, ...args);
+  handle.unref?.();
+  activeTimers.add(handle);
+  return handle;
+};
+globalThis.setInterval = (fn, ms, ...args) => {
+  const handle = realSetInterval(fn, ms, ...args);
+  handle.unref?.();
+  activeTimers.add(handle);
+  return handle;
+};
+globalThis.clearTimeout = (handle) => {
+  activeTimers.delete(handle);
+  realClearTimeout(handle);
+};
+globalThis.clearInterval = (handle) => {
+  activeTimers.delete(handle);
+  realClearInterval(handle);
+};
+
+const unhandledRejections = [];
+process.on("unhandledRejection", (reason) => {
+  unhandledRejections.push(reason);
+});
+
+await import(APP_JS_URL);
+await harness.flushAsync();
+
+test.after(() => {
+  for (const timer of activeTimers) {
+    realClearTimeout(timer);
+    realClearInterval(timer);
+  }
+  activeTimers.clear();
+});
+
+// --- Smoke Tests ---
+
+test("index.html structural, ARIA, and data-target references all resolve", () => {
+  const seenIds = new Set();
+  for (const el of document.querySelectorAll("[id]")) {
+    assert.ok(!seenIds.has(el.id), `Duplicate HTML id="#${el.id}"`);
+    seenIds.add(el.id);
+  }
+
+  for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+    assert.equal(dialog.getAttribute("aria-modal"), "true", `${describeElement(dialog)} missing aria-modal="true"`);
+    const labelId = dialog.getAttribute("aria-labelledby");
+    assert.ok(labelId && document.getElementById(labelId), `${describeElement(dialog)} aria-labelledby="${labelId}" does not resolve`);
+  }
+
+  for (const label of document.querySelectorAll("label[for]")) {
+    const targetId = label.getAttribute("for");
+    assert.ok(document.getElementById(targetId), `<label for="${targetId}"> target does not exist`);
+  }
+
+  for (const eye of document.querySelectorAll("[data-toggle-password]")) {
+    const target = document.getElementById(eye.dataset.togglePassword);
+    assert.ok(target, `${describeElement(eye)} points to missing #${eye.dataset.togglePassword}`);
+    assert.ok(target.hasAttribute("data-secret"), `#${target.id} must carry [data-secret]`);
+  }
+
+  for (const picker of document.querySelectorAll("[data-picker]")) {
+    const targetId = picker.dataset.target;
+    assert.ok(targetId && document.getElementById(targetId), `${describeElement(picker)} data-target="${targetId}" missing`);
+  }
+
+  for (const toggle of document.querySelectorAll("[data-collapse-section]")) {
+    const sectionId = toggle.dataset.collapseSection;
+    assert.ok(sectionId && document.getElementById(sectionId), `${describeElement(toggle)} data-collapse-section="${sectionId}" missing`);
+  }
+});
+
+test("every <form>, <button>, and modal in index.html is bound by app.js", () => {
+  const forms = document.querySelectorAll("form");
+  assert.ok(forms.length >= 18, `Expected at least 18 forms, found ${forms.length}`);
+
+  const unboundForms = forms
+    .filter((form) => !form.id || form.listenerCount("submit") === 0)
+    .map(describeElement);
+  assert.deepEqual([...unboundForms], [], `Forms missing submit listeners in app.js:\n  ${unboundForms.join("\n  ")}`);
+
+  const buttons = document.querySelectorAll("button");
+  assert.ok(buttons.length >= 100, `Expected at least 100 buttons in index.html, found ${buttons.length}`);
+
+  const unboundButtons = buttons
+    .filter((btn) => {
+      if (btn.listenerCount("click") > 0) return false;
+      if (btn.type === "submit") {
+        const parentForm = btn.closest("form");
+        if (parentForm && parentForm.listenerCount("submit") > 0) return false;
+      }
+      return true;
+    })
+    .map(describeElement);
+  assert.deepEqual([...unboundButtons], [], `Buttons missing click/submit bindings in app.js:\n  ${unboundButtons.join("\n  ")}`);
+
+  const modals = document.querySelectorAll("#modal-backdrop > .modal");
+  assert.ok(modals.length >= 19, `Expected at least 19 modals in #modal-backdrop, found ${modals.length}`);
+  for (const modal of modals) {
+    if (modal.id === "quick-access-modal") continue;
+    const closeButtons = modal.querySelectorAll("[data-close-modal]");
+    assert.ok(closeButtons.length >= 1, `Modal #${modal.id} has no [data-close-modal] button`);
+    for (const closeBtn of closeButtons) {
+      assert.ok(closeBtn.listenerCount("click") > 0, `Close button in #${modal.id} is not bound`);
+    }
+  }
+});
+
+test("auth-screen modals, onboarding forms, and emergency recovery kit execute cleanly", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  // 1. Recovery QR Unlock Modal
+  byId("open-recovery-unlock").click();
+  await harness.flushAsync();
+  assert.equal(byId("recovery-qr-unlock-modal").hidden, false);
+  byId("recovery-code-input").value = "A".repeat(152);
+  byId("recovery-code-input").dispatchEvent(new DomEvent("input"));
+  await harness.flushAsync();
+  byId("recovery-master-password").value = "correct horse battery staple";
+  byId("recovery-unlock-submit").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "unlock_with_recovery_qr"));
+
+  // Lock back to cold_locked to exercise Sync Bootstrap and Create New Vault
+  byId("lock-button").click();
+  await harness.flushAsync();
+  harness.state.sessionState = "cold_locked";
+
+  // 2. Sync Bootstrap Modal
+  byId("open-sync-bootstrap").click();
+  await harness.flushAsync();
+  assert.equal(byId("sync-bootstrap-modal").hidden, false);
+  byId("choose-bootstrap-sync-dir").click();
+  await harness.flushAsync();
+  byId("load-bootstrap-recovery-kit").click();
+  await harness.flushAsync();
+  byId("bootstrap-master-password").value = "correct horse battery staple";
+  byId("bootstrap-submit").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "bootstrap_vault_from_sync_dir"));
+
+  // Lock again to exercise Create New Vault (#init-form) -> Emergency modal
+  byId("lock-button").click();
+  await harness.flushAsync();
+  harness.state.sessionState = "cold_locked";
+
+  byId("show-init").click();
+  byId("init-password").value = "correct horse battery staple";
+  byId("init-password").dispatchEvent(new DomEvent("input"));
+  byId("init-confirm").value = "correct horse battery staple";
+  byId("init-confirm").dispatchEvent(new DomEvent("input"));
+  byId("init-enable-biometric").checked = false;
+  byId("init-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("emergency-keyfile-modal").hidden, false);
+  byId("emergency-ack").click();
+  byId("emergency-ack").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("emergency-continue").disabled, false);
+  byId("emergency-continue").click();
+  assert.equal(byId("emergency-keyfile-modal").hidden, true);
+
+  // Lock & test standard Master Password unlock (#unlock-form)
+  byId("lock-button").click();
+  await harness.flushAsync();
+  byId("show-password-unlock").click();
+  byId("unlock-password").value = "correct horse battery staple";
+  byId("unlock-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("vault-view").hidden, false);
+});
+
+
+test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all forms execute cleanly", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  // 1. New Item Type Picker -> Composer -> Generator Fill & Copy -> Spacebar Tags -> Save
+  byId("new-item").click();
+  assert.equal(byId("item-type-picker").hidden, false);
+  document.querySelector('[data-new-type="login"]').click();
+  assert.equal(byId("item-type-picker").hidden, true);
+  assert.equal(byId("item-form").hidden, false);
+
+  byId("generate-password").click();
+  assert.equal(byId("generator-modal").hidden, false);
+  const copyCallsBefore = harness.calls.filter((c) => c.cmd === "copy_secret").length;
+  byId("fill-generated-secret").click();
+  await harness.flushAsync();
+  assert.equal(byId("generator-modal").hidden, true);
+  assert.ok(byId("item-password").value.length >= 24, "Generated secret must populate #item-password");
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "copy_secret").length,
+    copyCallsBefore + 1,
+    "Fill & Copy must copy the generated secret before scrubbing generator state"
+  );
+  assert.notEqual(byId("notice-text").textContent, "There is no secret to copy.");
+
+  // Spacebar tag pill coagulation + custom field
+  const tagInput = byId("item-tag-entry");
+  tagInput.value = "production";
+  tagInput.dispatchEvent(new DomEvent("keydown", { key: " " }));
+  assert.equal(tagInput.value, "");
+  assert.equal(byId("tag-chip-list").children.length, 1);
+
+  byId("add-custom-field").click();
+  assert.equal(byId("custom-field-list").children.length, 1);
+  byId("custom-field-list").querySelector("[data-custom-label]").value = "Environment";
+  byId("custom-field-list").querySelector("[data-custom-value]").value = "us-east";
+
+  byId("item-title").value = "Production Dashboard";
+  byId("item-username").value = "ops@example.com";
+  byId("item-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "add_item"));
+
+  // 2. Large Type Modal + DOM scrub on [data-close-modal]
+  byId("inspector-more-button").click();
+  assert.equal(byId("inspector-more-menu").hidden, false);
+  byId("large-type-menu").click();
+  await harness.flushAsync();
+  assert.equal(byId("large-type-modal").hidden, false);
+  assert.ok(byId("large-type-grid").children.length > 0);
+  byId("large-type-modal").querySelector("[data-close-modal]").click();
+  assert.equal(byId("large-type-modal").hidden, true);
+  assert.equal(byId("large-type-grid").children.length, 0);
+
+  // 3. Quick Access Modal + Escape dismissal
+  byId("quick-access-open").click();
+  assert.equal(byId("quick-access-modal").hidden, false);
+  byId("quick-access-search").value = ">lookout";
+  byId("quick-access-search").dispatchEvent(new DomEvent("input"));
+  document.dispatchEvent(new DomEvent("keydown", { key: "Escape" }));
+  assert.equal(byId("quick-access-modal").hidden, true);
+
+  // 4. Personal Folder Modal & Form
+  byId("add-personal-folder").click();
+  assert.equal(byId("personal-folder-modal").hidden, false);
+  byId("personal-folder-name").value = "Travel";
+  byId("personal-folder-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("personal-folder-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "create_personal_folder"));
+
+  // 5. Files View & #file-form
+  document.querySelector('[data-category="files"]').click();
+  assert.equal(byId("files-view").hidden, false);
+  document.querySelector('[data-target="file-input"][data-picker="open"]').click();
+  await harness.flushAsync();
+  byId("file-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "add_file"));
+
+  // 6. Shared Folders View, #folder-create-form, and #invite-form
+  byId("sidebar-new-shared").click();
+  assert.equal(byId("folders-view").hidden, false);
+  byId("folder-name").value = "Design";
+  byId("folder-create-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "create_folder"));
+
+  document.querySelector("[data-public-key-picker]").click();
+  await harness.flushAsync();
+  document.querySelector('[data-target="invite-output"][data-picker="save"]').click();
+  await harness.flushAsync();
+  byId("invite-label").value = "Sam";
+  byId("invite-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "invite_folder_member"));
+
+  // 7. Lookout View
+  document.querySelector('[data-view="lookout"]').click();
+  await harness.flushAsync();
+  assert.equal(byId("lookout-view").hidden, false);
+  assert.equal(byId("health-score").textContent, "92");
+
+  // 8. Security View: All 5 Unlock-Method Modals & Forms + Shared #current-auth-fields Parking
+  document.querySelector('[data-view="security"]').click();
+  assert.equal(byId("security-view").hidden, false);
+
+  // 8a. Enable Biometric
+  byId("enable-biometric-open").click();
+  assert.equal(byId("enable-biometric-modal").hidden, false);
+  assert.equal(byId("current-auth-fields").closest("#enable-biometric-form"), byId("enable-biometric-form"));
+  byId("bio-device-label").value = "This Mac";
+  byId("current-password").value = "correct horse battery staple";
+  byId("enable-biometric-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("enable-biometric-modal").hidden, true);
+  assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+  assert.ok(harness.calls.some((c) => c.cmd === "enroll_biometric"));
+
+  // 8b. Add YubiKey
+  byId("add-yubikey-open").click();
+  assert.equal(byId("add-yubikey-modal").hidden, false);
+  byId("new-yubikey-mode").value = "fido2";
+  byId("new-yubikey-mode").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("new-yubikey-pin-row").hidden, false);
+  byId("new-yubikey-mode").value = "otp2";
+  byId("new-yubikey-mode").dispatchEvent(new DomEvent("change"));
+  byId("current-password").value = "correct horse battery staple";
+  byId("add-yubikey-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("add-yubikey-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "add_unlock_slot"));
+
+  // 8c. Create Backup Keyfile
+  byId("backup-slot-open").click();
+  assert.equal(byId("backup-keyfile-modal").hidden, false);
+  document.querySelector('[data-target="backup-keyfile-path"][data-picker="save"]').click();
+  await harness.flushAsync();
+  byId("current-password").value = "correct horse battery staple";
+  byId("backup-keyfile-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("backup-keyfile-modal").hidden, true);
+
+  // 8d. Rotate Master Password
+  byId("rotate-password-open").click();
+  assert.equal(byId("rotate-password-modal").hidden, false);
+  byId("rotate-new-password").value = "new strong master passphrase";
+  byId("rotate-confirm-password").value = "new strong master passphrase";
+  byId("current-password").value = "correct horse battery staple";
+  byId("rotate-password-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("rotate-password-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "rotate_master_password"));
+
+  // 8e. Remove Unlock Slot
+  const removableBtn = byId("slot-list")
+    .querySelectorAll("button.danger")
+    .find((btn) => !btn.disabled);
+  assert.ok(removableBtn, "Expected an enabled Remove button on non-primary slot");
+  removableBtn.click();
+  assert.equal(byId("remove-slot-modal").hidden, false);
+  byId("current-password").value = "new strong master passphrase";
+  byId("remove-slot-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("remove-slot-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "revoke_slot"));
+
+  // 8f. Printable Recovery QR Generate -> Preview -> Done
+  byId("recovery-qr-open").click();
+  assert.equal(byId("recovery-qr-generate-modal").hidden, false);
+  byId("recovery-tradeoff-ack").click();
+  byId("recovery-tradeoff-ack").dispatchEvent(new DomEvent("change"));
+  byId("current-password").value = "new strong master passphrase";
+  byId("recovery-generate-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("recovery-qr-preview-modal").hidden, false);
+  assert.ok(harness.calls.some((c) => c.cmd === "generate_recovery_qr"));
+  byId("finish-recovery-preview").click();
+  assert.equal(byId("recovery-qr-preview-modal").hidden, true);
+
+  // 9. Cloud Sync Setup -> Sync Recovery Kit Ack Gate -> View Kit -> Rotate Sync Keys
+  byId("open-sync-setup").click();
+  assert.equal(byId("sync-setup-modal").hidden, false);
+  byId("choose-setup-sync-dir").click();
+  await harness.flushAsync();
+  byId("setup-master-password").value = "new strong master passphrase";
+  byId("setup-sync-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("sync-recovery-kit-modal").hidden, false);
+
+  // Attempt premature close before acknowledgement
+  byId("sync-recovery-kit-modal").querySelector("[data-close-modal]").click();
+  assert.equal(byId("sync-recovery-kit-modal").hidden, false, "Sync Recovery Kit must block close until acknowledged");
+  byId("sync-recovery-ack").click();
+  byId("sync-recovery-ack").dispatchEvent(new DomEvent("change"));
+  byId("close-sync-recovery-kit").click();
+  assert.equal(byId("sync-recovery-kit-modal").hidden, true);
+  assert.equal(byId("sync-recovery-key-text").textContent, "");
+
+  byId("view-sync-recovery-kit").click();
+  assert.equal(byId("sync-recovery-auth-modal").hidden, false);
+  byId("sync-recovery-auth-password").value = "new strong master passphrase";
+  byId("sync-recovery-auth-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("sync-recovery-kit-modal").hidden, false);
+  byId("sync-recovery-kit-modal").querySelector("[data-close-modal]").click();
+  assert.equal(byId("sync-recovery-kit-modal").hidden, true);
+
+  byId("rotate-sync-keys").click();
+  assert.equal(byId("sync-rotate-modal").hidden, false);
+  byId("rotate-sync-password").value = "new strong master passphrase";
+  byId("rotate-sync-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("sync-recovery-kit-modal").hidden, false);
+  byId("sync-recovery-ack").click();
+  byId("sync-recovery-ack").dispatchEvent(new DomEvent("change"));
+  byId("close-sync-recovery-kit").click();
+  assert.equal(byId("sync-recovery-kit-modal").hidden, true);
+
+  // 10. 1Password (.1pux) Dry-Run Preview & Import Modal
+  byId("import-1pux-open").click();
+  assert.equal(byId("import-1pux-modal").hidden, false);
+  byId("choose-1pux-file").click();
+  await harness.flushAsync();
+  assert.equal(byId("import-preview").hidden, false);
+  assert.equal(byId("import-1pux-submit").disabled, false);
+  byId("import-1pux-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("import-1pux-modal").hidden, true);
+
+  assert.deepEqual(unhandledRejections, []);
+});

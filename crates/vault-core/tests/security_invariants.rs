@@ -5022,6 +5022,58 @@ fn test_lookout_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage() {
 }
 
 #[test]
+fn test_lookout_current_month_cards_expire_soon_and_results_are_deterministic() {
+    use coyote_vault_core::lookout::LookoutIssue;
+
+    let directory = TempDir::new().unwrap();
+    let (mut vault, _key) = init_vault(&directory.path().join("cards.vault"), OLD_PASSWORD);
+    let mut card = |title: &str, month: u8, year: u16| {
+        let mut record = record(title, "", "");
+        record.item_type = ItemType::PaymentCard;
+        record.details = Some(ItemDetails::PaymentCard(CardDetails {
+            cardholder_name: "Test Cardholder".into(),
+            brand: Some("Visa".into()),
+            card_number: "4111111111111111".into(),
+            expiry_month: Some(month),
+            expiry_year: Some(year),
+            cvv: None,
+            pin: None,
+            billing_zip: None,
+        }));
+        vault.add_item(&record).unwrap()
+    };
+    let current = card("Current month", 1, 2027);
+    let previous = card("Previous month", 12, 2026);
+    let report = vault.audit_lookout(1_800_000_000).unwrap();
+    let current = report
+        .items
+        .iter()
+        .find(|item| item.item_id == current)
+        .unwrap();
+    assert!(current.issues.contains(&LookoutIssue::ExpiringSoon));
+    assert!(!current.issues.contains(&LookoutIssue::Expired));
+    let previous = report
+        .items
+        .iter()
+        .find(|item| item.item_id == previous)
+        .unwrap();
+    assert!(previous.issues.contains(&LookoutIssue::Expired));
+    let titles = report
+        .items
+        .iter()
+        .map(|item| item.title.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let mut sorted = titles.clone();
+    sorted.sort();
+    assert_eq!(titles, sorted);
+    for pair in report.items.windows(2) {
+        if pair[0].title.eq_ignore_ascii_case(&pair[1].title) {
+            assert!(pair[0].item_id <= pair[1].item_id);
+        }
+    }
+}
+
+#[test]
 fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("organization.vault");

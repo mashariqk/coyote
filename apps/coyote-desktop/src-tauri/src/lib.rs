@@ -207,12 +207,14 @@ pub struct DesktopInner {
     client_cache: Mutex<Option<Arc<DaemonClient>>>,
     clipboard_generation: Arc<AtomicU64>,
     clipboard_active: Arc<AtomicBool>,
+    clipboard_io_lock: Mutex<()>,
     preferences: Mutex<DesktopPreferences>,
     clipboard_signal: Mutex<()>,
     clipboard_condvar: Condvar,
     clipboard_worker_started: AtomicBool,
     active_keyfile_path: Mutex<Option<PathBuf>>,
     hard_lock_on_close: AtomicBool,
+    biometric_enrolled: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -244,7 +246,9 @@ impl DesktopState {
                 client_cache: Mutex::new(None),
                 clipboard_generation: Arc::new(AtomicU64::new(0)),
                 clipboard_active: Arc::new(AtomicBool::new(false)),
+                clipboard_io_lock: Mutex::new(()),
                 hard_lock_on_close: AtomicBool::new(preferences.lock_requires_password),
+                biometric_enrolled: AtomicBool::new(false),
                 preferences: Mutex::new(preferences),
                 clipboard_signal: Mutex::new(()),
                 clipboard_condvar: Condvar::new(),
@@ -378,6 +382,23 @@ impl DesktopState {
         }
     }
 
+    fn set_close_lock_required(&self, required: bool) {
+        self.hard_lock_on_close.store(
+            !self.biometric_enrolled.load(Ordering::SeqCst) || required,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn update_biometric_enrolled(&self, enrolled: bool) {
+        self.biometric_enrolled.store(enrolled, Ordering::SeqCst);
+        let required = self
+            .preferences
+            .lock()
+            .map(|preferences| preferences.lock_requires_password)
+            .unwrap_or(true);
+        self.set_close_lock_required(required);
+    }
+
     fn ensure_clipboard_worker(&self) {
         if self.clipboard_worker_started.swap(true, Ordering::SeqCst) {
             return;
@@ -415,7 +436,15 @@ impl DesktopState {
                 }
             };
             drop(next_guard);
-            if timeout.timed_out() && self.clipboard_generation.load(Ordering::SeqCst) == generation
+            if !timeout.timed_out() {
+                continue;
+            }
+            let Ok(_guard) = self.clipboard_io_lock.lock() else {
+                self.clipboard_worker_started.store(false, Ordering::SeqCst);
+                return;
+            };
+            if self.clipboard_generation.load(Ordering::SeqCst) == generation
+                && self.clipboard_active.load(Ordering::SeqCst)
             {
                 let _ = self.clear_active_clipboard_with(|| native_clipboard_write(None, true));
             }
@@ -438,7 +467,9 @@ impl DesktopState {
     }
 
     fn scrub_active_clipboard(&self) {
-        let _ = self.clear_active_clipboard_with(|| native_clipboard_write(None, true));
+        if let Ok(_guard) = self.clipboard_io_lock.lock() {
+            let _ = self.clear_active_clipboard_with(|| native_clipboard_write(None, true));
+        }
     }
 
     fn lock_and_scrub_on_close(&self) {
@@ -703,6 +734,10 @@ async fn copy_secret(
         if secret.as_str().len() > MAX_SECRET_BYTES {
             return Err("secret exceeds the size boundary".into());
         }
+        let _guard = state
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| "clipboard I/O lock is unavailable".to_owned())?;
         native_clipboard_write(Some(secret), true)?;
         Ok(state.arm_clipboard_timer())
     })
@@ -720,6 +755,10 @@ async fn copy_item_secret(
             DaemonResponse::SecretValue { ref value } => value.clone(),
             _ => return Err("daemon returned an unexpected secret response".into()),
         };
+        let _guard = state
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| "clipboard I/O lock is unavailable".to_owned())?;
         native_clipboard_write(Some(value), true)?;
         Ok(state.arm_clipboard_timer())
     })
@@ -745,6 +784,10 @@ async fn copy_public_text(state: State<'_, DesktopState>, text: String) -> Resul
         if text.is_empty() || text.len() > MAX_TEXT_CHARS {
             return Err("public text is empty or exceeds the size boundary".into());
         }
+        let _guard = state
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| "clipboard I/O lock is unavailable".to_owned())?;
         native_clipboard_write(Some(SensitiveString::new(text)), false)?;
         state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
         state.clipboard_active.store(false, Ordering::SeqCst);
@@ -794,6 +837,10 @@ fn set_quick_access_window(
 #[tauri::command]
 async fn clear_clipboard(state: State<'_, DesktopState>) -> Result<(), String> {
     desktop_command!(state, {
+        let _guard = state
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| "clipboard I/O lock is unavailable".to_owned())?;
         state
             .clear_active_clipboard_with(|| native_clipboard_write(None, true))
             .map(|_| ())
@@ -1875,9 +1922,7 @@ async fn save_desktop_preferences(
             .map_err(|_| "desktop preferences are unavailable".to_owned())?;
         write_desktop_preferences(&state.state_dir, &preferences)?;
         *current = preferences.clone();
-        state
-            .hard_lock_on_close
-            .fetch_or(preferences.lock_requires_password, Ordering::SeqCst);
+        state.set_close_lock_required(preferences.lock_requires_password);
         state.clipboard_condvar.notify_all();
         Ok(preferences)
     })
@@ -1904,6 +1949,9 @@ async fn inspect_vault(
                 .lock()
                 .map(|preferences| preferences.lock_requires_password)
                 .unwrap_or(true);
+            state
+                .biometric_enrolled
+                .store(inspection.biometric_enrolled, Ordering::SeqCst);
             state
                 .hard_lock_on_close
                 .store(!inspection.biometric_enrolled || required, Ordering::SeqCst);
@@ -1969,6 +2017,7 @@ async fn init_vault(
         )?;
         if let DaemonResponse::Initialized { keyfile_path, .. } = &response {
             set_active_keyfile(&state, keyfile_path.clone());
+            state.update_biometric_enrolled(false);
             remember_vault(&state, &vault_path)?;
         }
         Ok(response)
@@ -2346,8 +2395,12 @@ async fn bootstrap_vault_from_sync_dir(
                 enable_auto_sync,
             },
         )?;
-        if matches!(response, DaemonResponse::VaultBootstrappedFromSync { .. }) {
+        if let DaemonResponse::VaultBootstrappedFromSync {
+            biometric_enrolled, ..
+        } = &response
+        {
             set_active_keyfile(&state, None);
+            state.update_biometric_enrolled(*biometric_enrolled);
             remember_vault(&state, &target_vault_path)?;
         }
         Ok(response)
@@ -2687,7 +2740,7 @@ async fn enroll_biometric(
     desktop_command!(state, {
         let vault_path = state.active_vault_path()?;
         let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
-        send(
+        let response = send(
             &state,
             DaemonRequest::EnrollBiometricSlot {
                 device_label: required_text(device_label, "device label", 64)?,
@@ -2704,7 +2757,11 @@ async fn enroll_biometric(
                 new_yubikey_serial,
                 new_fido2_pin: new_fido2_pin.map(|pin| secret(pin, true)).transpose()?,
             },
-        )
+        )?;
+        if matches!(response, DaemonResponse::BiometricEnrolled { .. }) {
+            state.update_biometric_enrolled(true);
+        }
+        Ok(response)
     })
 }
 
@@ -2825,7 +2882,11 @@ async fn revoke_slot(
                 current,
             }
         };
-        send(&state, request)
+        let response = send(&state, request)?;
+        if biometric {
+            state.update_biometric_enrolled(false);
+        }
+        Ok(response)
     })
 }
 
@@ -3574,6 +3635,8 @@ mod tests {
                 clipboard_worker_started: std::sync::atomic::AtomicBool::new(false),
                 active_keyfile_path: std::sync::Mutex::new(None),
                 hard_lock_on_close: std::sync::atomic::AtomicBool::new(false),
+                biometric_enrolled: std::sync::atomic::AtomicBool::new(false),
+                clipboard_io_lock: std::sync::Mutex::new(()),
             }),
         }
     }
@@ -3648,6 +3711,24 @@ mod tests {
         assert_eq!(second.clear_after_secs, 90);
         assert!(state.clear_active_clipboard_with(|| Ok(())).unwrap());
         assert!(!state.clipboard_active.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn disabling_password_on_close_is_not_sticky_when_biometrics_are_enrolled() {
+        use std::sync::atomic::Ordering;
+        let directory = TempDir::new().unwrap();
+        let state = desktop_state(
+            directory.path().join("runtime"),
+            directory.path().join("state"),
+            directory.path().join("vault.vault"),
+        );
+        state.update_biometric_enrolled(true);
+        state.set_close_lock_required(true);
+        assert!(state.hard_lock_on_close.load(Ordering::SeqCst));
+        state.set_close_lock_required(false);
+        assert!(!state.hard_lock_on_close.load(Ordering::SeqCst));
+        state.update_biometric_enrolled(false);
+        assert!(state.hard_lock_on_close.load(Ordering::SeqCst));
     }
 
     #[test]

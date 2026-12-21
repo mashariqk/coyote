@@ -3995,6 +3995,22 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
     initialize(&client_a, &alice);
     let text_id = add_coy2_item(&client_a, "Text arrives first");
     let (recovery, channel) = init_coy2(&client_a, &shared, false);
+    let other_input = alice.join("other.bin");
+    fs::write(&other_input, b"other-file-blob-is-missing").unwrap();
+    let other_file_id = match client_a
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: other_input,
+            filename: "other.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(text_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
     let input = alice.join("later.bin");
     fs::write(&input, b"blob-arrives-later").unwrap();
     let file_id = match client_a
@@ -4020,6 +4036,8 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
         fs::rename(&path, &target).unwrap();
         held.push(target);
     }
+    assert_eq!(held.len(), 2);
+    let other_blob = held.pop().unwrap();
     assert_eq!(held.len(), 1);
 
     let _server_b = DaemonServer::start(
@@ -4039,9 +4057,17 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
             .request(&DaemonRequest::GetFileBytes { file_id })
             .is_err()
     );
+    assert!(
+        client_b
+            .request(&DaemonRequest::GetFileBytes {
+                file_id: other_file_id,
+            })
+            .is_err()
+    );
     for path in held {
         fs::rename(&path, blobs.join(path.file_name().unwrap())).unwrap();
     }
+    sync_dir(&client_b, &bob, &shared, None);
     let mut completed = false;
     for _ in 0..200 {
         if let Ok(DaemonResponse::FileBytes {
@@ -4057,10 +4083,42 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
         }
         thread::sleep(Duration::from_millis(100));
     }
+    let sync_status = client_b.request(&DaemonRequest::GetAutoSyncStatus).unwrap();
+    let sync_error = match &sync_status {
+        DaemonResponse::AutoSyncConfigured { last_error, .. } => last_error,
+        _ => unreachable!(),
+    };
     assert!(
         completed,
-        "pending file did not complete after its CAS blob arrived"
+        "pending file did not complete after its CAS blob arrived; sync error: {sync_error:?}"
     );
+    assert!(
+        client_b
+            .request(&DaemonRequest::GetFileBytes {
+                file_id: other_file_id,
+            })
+            .is_err(),
+        "an unrelated file completed before its blob arrived"
+    );
+    fs::rename(&other_blob, blobs.join(other_blob.file_name().unwrap())).unwrap();
+    sync_dir(&client_b, &bob, &shared, None);
+    match client_b
+        .request(&DaemonRequest::GetFileBytes {
+            file_id: other_file_id,
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileBytes {
+            ref data_base64, ..
+        } => {
+            use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+            assert_eq!(
+                STANDARD_NO_PAD.decode(data_base64.as_str()).unwrap(),
+                b"other-file-blob-is-missing"
+            );
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[test]
@@ -4532,4 +4590,51 @@ fn test_concurrent_compaction_and_readers_converge_without_rewriting_blobs() {
         })
         .collect::<BTreeMap<_, _>>();
     assert_eq!(blobs_before, blobs_after);
+}
+
+#[test]
+fn test_poisoned_operations_never_trigger_auto_compaction_checkpoint_churn() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().join("alice");
+    let shared = directory.path().join("cloud");
+    fs::create_dir_all(&shared).unwrap();
+    let _server = DaemonServer::start(
+        sync_config(&root),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(&root);
+    initialize(&client, &root);
+    let (_recovery, channel) = init_coy2(&client, &shared, true);
+    let operations = shared.join(&channel).join("ops");
+    let initial = coy2_operation_paths(&shared, &channel);
+    let original_checkpoint = initial
+        .iter()
+        .find(|path| fs::metadata(path).unwrap().len() > 4096)
+        .unwrap()
+        .clone();
+    let original_bytes = fs::read(&original_checkpoint).unwrap();
+    let mut expected = initial
+        .iter()
+        .map(|path| path.file_name().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    for index in 0..40u8 {
+        let name = format!("{:032x}.cys", index + 1);
+        expected.insert(name.as_str().into());
+        let mut poisoned = vec![0u8; 4096];
+        poisoned[..4].copy_from_slice(b"COY2");
+        fs::write(operations.join(name), poisoned).unwrap();
+    }
+    thread::sleep(Duration::from_millis(7_500));
+    assert_eq!(fs::read(&original_checkpoint).unwrap(), original_bytes);
+    for entry in fs::read_dir(&operations).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(
+            expected.contains(path.file_name().unwrap()),
+            "poisoned input produced a new checkpoint"
+        );
+    }
+    let report = sync_dir(&client, &root, &shared, None);
+    assert!(report.skipped_invalid >= 40);
+    assert_eq!(fs::read(original_checkpoint).unwrap(), original_bytes);
 }

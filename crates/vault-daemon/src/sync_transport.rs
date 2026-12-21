@@ -60,20 +60,6 @@ pub struct TransportBundleEnvelope {
 }
 
 pub trait SyncTransport: Send + Sync {
-    fn pull_stable_bundles(
-        &self,
-        folder_id: Option<Uuid>,
-        channel_id_hex: &str,
-        observed: &mut ObservedPeers,
-    ) -> Result<Vec<(TransportBundleEnvelope, Option<PathBuf>)>, VaultError> {
-        let _ = (folder_id, observed);
-        Ok(self
-            .pull_bundles(channel_id_hex)?
-            .into_iter()
-            .map(|envelope| (envelope, None))
-            .collect())
-    }
-
     fn transport_name(&self) -> &'static str;
     fn push_bundle(&self, envelope: &TransportBundleEnvelope) -> Result<(), VaultError>;
     fn pull_bundles(

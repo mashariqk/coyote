@@ -433,6 +433,19 @@ fn test_frontend_module_structure_and_consumer_features() {
         assert!(ids.insert(id), "duplicate element id: {id}");
     }
     let app = fs::read_to_string(ui.join("app.js")).unwrap();
+    assert!(app.contains("function currentAuthArgs("));
+    assert!(app.contains("document.querySelectorAll(\"[data-close-modal]\")"));
+    for form in html.split("<form").skip(1) {
+        let id = form
+            .split("id=\"")
+            .nth(1)
+            .and_then(|part| part.split('"').next())
+            .unwrap();
+        assert!(
+            app.contains(&format!("byId(\"{id}\").addEventListener(\"submit\"")),
+            "missing form submit handler: {id}"
+        );
+    }
     let mut functions = std::collections::BTreeSet::new();
     for declaration in app.lines().filter_map(|line| {
         line.strip_prefix("function ")
@@ -488,6 +501,7 @@ fn test_frontend_module_structure_and_consumer_features() {
     }
     let workflow = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
     assert!(workflow.contains("node --check app.js"));
+    assert!(workflow.contains("node --test ../tests/ui_smoke.test.mjs"));
 }
 
 #[test]

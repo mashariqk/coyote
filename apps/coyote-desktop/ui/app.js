@@ -32,7 +32,6 @@ let authMode = "unlock";
 let userSwitchedVault = false;
 let customInitVaultPath = false;
 let manualCurrentKeyfileOverride = false;
-let activeItemFilter = "all";
 let totpTimer = null;
 let totpSnapshot = null;
 let totpExpiresAtMs = 0;
@@ -409,7 +408,6 @@ function scrubDetail() {
   byId("item-personal-folder").value = "";
   byId("item-tech-details").hidden = false;
   byId("inspector-export-public").hidden = true;
-  resetDeleteButton(byId("delete-item"));
   setTagChips([]);
   renderTypeFields();
   resetAllPasswordVisibility();
@@ -730,7 +728,6 @@ function fillCurrentItemForm() {
   byId("item-favorite").checked = Boolean(currentItem.favorite);
   byId("item-personal-folder").value = currentItem.personal_folder_id || "";
   setTagChips(currentItem.tags || []);
-  byId("item-folder").disabled = true;
   const lockedToSharedFolder = Boolean(currentItem.folder_id);
   byId("item-folder").disabled = true;
   byId("item-folder").title = lockedToSharedFolder
@@ -1137,6 +1134,22 @@ function configureCurrentAuth() {
   byId("current-yubikey-fields").hidden = !slot?.has_yubikey;
 }
 
+function currentAuthArgs() {
+  const slot = preferredHumanSlot();
+  const keychainBacked = Boolean(slot?.keychain_backed && !manualCurrentKeyfileOverride);
+  const known = manualCurrentKeyfileOverride ? pathValue("current-keyfile") : (pathValue("current-keyfile") || pathValue("unlock-keyfile"));
+  if (slot?.requires_keyfile && !keychainBacked && !known) {
+    throw new Error("Select your current Keyfile (.key) to confirm this change.");
+  }
+  return {
+    currentPassword: byId("current-password").value,
+    keyfilePaths: slot?.requires_keyfile && !keychainBacked && known ? [known] : [],
+    useYubikey: Boolean(slot?.has_yubikey),
+    yubikeySerial: slot?.has_yubikey ? serialArgument("current-yubikey-serial") : null,
+    fido2Pin: slot?.has_yubikey ? (byId("current-fido-pin").value || null) : null
+  };
+}
+
 function openModal(id, formId) {
   if (activeModal === "large-type-modal" && id !== "large-type-modal") clearLargeType();
   clearNotices();
@@ -1340,7 +1353,7 @@ byId("choose-init-sync-dir").addEventListener("click", async () => {
   try {
     const selected = await invoke("choose_directory", { prompt: "Choose a shared folder for encrypted multi-device sync" });
     if (selected) setPathInput("init-sync-dir", selected);
-    byId("clear-init-sync-dir").hidden = !selected;
+    byId("clear-init-sync-dir").hidden = !pathValue("init-sync-dir");
   } catch (error) { notify(friendlyError(error), true); }
 });
 byId("clear-init-sync-dir").addEventListener("click", () => {
@@ -1391,11 +1404,22 @@ byId("init-form").addEventListener("submit", async (event) => {
     await Promise.all([refreshStatus(), inspectSelectedVault(), refreshSlots()]);
     const syncDir = pathValue("init-sync-dir");
     if (syncDir) {
-      const syncResponse = await invoke("init_cloud_sync", { syncDir, masterPassword: password, enableAutoSync: true });
-      closeAllModals();
-      showView("vault");
-      await refreshAll();
-      showSyncRecoveryKit(syncResponse, true);
+      try {
+        const syncResponse = await invoke("init_cloud_sync", { syncDir, masterPassword: password, enableAutoSync: true });
+        setPathInput("init-sync-dir", "");
+        byId("clear-init-sync-dir").hidden = true;
+        closeAllModals();
+        showView("vault");
+        await refreshAll();
+        showSyncRecoveryKit(syncResponse, true);
+      } catch (syncError) {
+        closeAllModals();
+        showView("vault");
+        await refreshAll();
+        if (manualKeyfile) showEmergency(created);
+        else openSyncSetup();
+        notify(`Vault created, but cloud sync could not be initialized: ${friendlyError(syncError)}`, true);
+      }
     } else {
       showEmergency(created);
     }
@@ -1583,11 +1607,6 @@ byId("copy-password").addEventListener("click", async () => {
   } catch (error) { notify(friendlyError(error), true); }
 });
 
-document.querySelectorAll("[data-item-filter]").forEach((button) => button.addEventListener("click", () => {
-  activeItemFilter = button.dataset.itemFilter;
-  document.querySelectorAll("[data-item-filter]").forEach((entry) => entry.classList.toggle("active", entry === button));
-  renderItems();
-}));
 byId("item-type").addEventListener("change", renderTypeFields);
 byId("add-custom-field").addEventListener("click", () => addCustomField());
 
@@ -1801,6 +1820,128 @@ byId("accept-invite-action").addEventListener("click", async () => {
   if (!inputPath) return;
   try { await invoke("accept_folder_invite", { inputPath }); await refreshFolders(); notify("Folder invite accepted."); } catch (error) { notify(friendlyError(error), true); }
 });
+document.querySelectorAll("[data-close-modal]").forEach((button) => button.addEventListener("click", () => closeModal()));
+byId("modal-backdrop").addEventListener("click", (event) => {
+  if (event.target === byId("modal-backdrop")) closeModal();
+});
+
+byId("enable-biometric-open").addEventListener("click", () => {
+  byId("bio-device-label").value = defaultDeviceLabel();
+  byId("enable-biometric-title").textContent = `Enable ${biometricName()}`;
+  byId("enable-biometric-form").querySelector("button[type=submit]").textContent = `Verify & Enable ${biometricName()}`;
+  openModal("enable-biometric-modal", "enable-biometric-form");
+});
+byId("bio-advanced-yubikey").addEventListener("change", () => {
+  byId("bio-yubikey-fields").hidden = !byId("bio-advanced-yubikey").checked;
+});
+byId("enable-biometric-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await runForm(event.target, `Enabling ${biometricName()}…`, async () => {
+    const mode = byId("bio-new-hw-mode").value;
+    const advanced = byId("bio-advanced-yubikey").checked;
+    await invoke("enroll_biometric", {
+      deviceLabel: byId("bio-device-label").value,
+      ...currentAuthArgs(),
+      yubikeySlot: advanced && mode !== "fido2" ? Number(mode.slice(-1)) : null,
+      yubikeyFido2: advanced && mode === "fido2",
+      newYubikeySerial: advanced ? serialArgument("bio-new-serial") : null,
+      newFido2Pin: advanced ? byId("bio-new-fido-pin").value || null : null
+    });
+    closeModal();
+    await Promise.all([inspectSelectedVault(), refreshSlots()]);
+    notify(`${biometricName()} enabled.`);
+  });
+});
+
+byId("add-yubikey-open").addEventListener("click", () => openModal("add-yubikey-modal", "add-yubikey-form"));
+byId("new-yubikey-mode").addEventListener("change", () => {
+  byId("new-yubikey-pin-row").hidden = byId("new-yubikey-mode").value !== "fido2";
+});
+byId("add-yubikey-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await runForm(event.target, "Adding YubiKey…", async () => {
+    const mode = byId("new-yubikey-mode").value;
+    await invoke("add_unlock_slot", {
+      label: byId("new-yubikey-label").value,
+      ...currentAuthArgs(),
+      newPassword: null,
+      newKeyfilePath: null,
+      generateKeyfile: false,
+      reuseCurrentKeyfiles: document.querySelector('input[name="new-yubikey-reuse"]:checked')?.value === "yes",
+      yubikeySlot: mode === "fido2" ? null : Number(mode.slice(-1)),
+      yubikeyFido2: mode === "fido2",
+      newYubikeySerial: serialArgument("new-yubikey-serial"),
+      newFido2Pin: byId("new-yubikey-fido-pin").value || null
+    });
+    closeModal();
+    await Promise.all([refreshSlots(), inspectSelectedVault()]);
+    notify("YubiKey unlock method added.");
+  });
+});
+
+byId("backup-slot-open").addEventListener("click", () => {
+  setPathInput("backup-keyfile-path", "");
+  openModal("backup-keyfile-modal", "backup-keyfile-form");
+});
+byId("backup-keyfile-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const path = pathValue("backup-keyfile-path");
+  if (!path) {
+    notify("Choose where to save the new Backup Keyfile.", true);
+    return;
+  }
+  await runForm(event.target, "Creating Backup Keyfile…", async () => {
+    await invoke("add_unlock_slot", {
+      label: byId("backup-slot-label").value,
+      ...currentAuthArgs(),
+      newPassword: null,
+      newKeyfilePath: path,
+      generateKeyfile: true,
+      reuseCurrentKeyfiles: false,
+      yubikeySlot: null,
+      yubikeyFido2: false,
+      newYubikeySerial: null,
+      newFido2Pin: null
+    });
+    closeModal();
+    await refreshSlots();
+    notify("Backup Keyfile created. Store it separately from this device.");
+  });
+});
+
+byId("rotate-password-open").addEventListener("click", () => openModal("rotate-password-modal", "rotate-password-form"));
+byId("rotate-password-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const password = byId("rotate-new-password").value;
+  if (password !== byId("rotate-confirm-password").value) {
+    notify("The new Master Password entries do not match.", true);
+    return;
+  }
+  await runForm(event.target, "Changing Master Password…", async () => {
+    await invoke("rotate_master_password", { ...currentAuthArgs(), newPassword: password });
+    closeModal();
+    await Promise.all([refreshStatus(), refreshSlots()]);
+    notify("Master Password changed.");
+  });
+});
+
+byId("remove-slot-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!removeTarget) return;
+  await runForm(event.target, "Removing unlock method…", async () => {
+    await invoke("revoke_slot", {
+      slotId: removeTarget.slot_id,
+      allowActive: Boolean(removeTarget.active),
+      biometric: removeTarget.label.startsWith("biometric:"),
+      ...currentAuthArgs()
+    });
+    removeTarget = null;
+    closeModal();
+    await Promise.all([refreshStatus(), inspectSelectedVault(), refreshSlots()]);
+    notify("Unlock method removed.");
+  });
+});
+
 byId("change-current-keyfile").addEventListener("click", () => {
   manualCurrentKeyfileOverride = true;
   setPathInput("current-keyfile", "");
@@ -2312,13 +2453,17 @@ function itemAvatar(type, large = false) {
   return avatar;
 }
 
+function formatTag(tag) {
+  return `#${String(tag).replace(/^#+/, "")}`;
+}
+
 function scopeLabel() {
   if (activeScope.kind === "trash") return "Trash";
   if (activeScope.kind === "favorites") return "Favorites";
   if (activeScope.kind === "category") return CATEGORY_VIEWS.find(([type]) => type === activeScope.id)?.[1] || "Items";
   if (activeScope.kind === "personal") return `Folder: ${personalFolderName(activeScope.id)}`;
   if (activeScope.kind === "shared") return `Shared: ${folderName(activeScope.id)}`;
-  if (activeScope.kind === "tag") return `Tag: #${activeScope.id}`;
+  if (activeScope.kind === "tag") return `Tag: ${formatTag(activeScope.id)}`;
   return "All Items";
 }
 
@@ -2402,11 +2547,11 @@ function renderSidebar() {
   clearChildren(tagNav);
   for (const [tag, countValue] of [...tagCounts.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const button = makeButton("", () => setActiveScope("tag", tag));
-    button.title = `#${tag}`;
+    button.title = formatTag(tag);
     button.classList.toggle("active", activeScope.kind === "tag" && activeScope.id === tag);
     button.append(svgIcon("tag-symbol"));
     const text = document.createElement("span");
-    text.textContent = `#${tag}`;
+    text.textContent = formatTag(tag);
     const count = document.createElement("span");
     count.className = "count-pill";
     count.textContent = String(countValue);
@@ -2652,7 +2797,10 @@ function inspectorField(label, options = {}) {
   const indicator = document.createElement("span");
   indicator.className = "field-copy-indicator";
   indicator.textContent = "Copy";
-  row.append(labelElement, value, indicator);
+  const actions = document.createElement("div");
+  actions.className = "inspector-field-actions";
+  actions.append(indicator);
+  row.append(labelElement, value, actions);
   const copy = async () => {
     const generation = detailGeneration;
     let copied = false;
@@ -2669,7 +2817,7 @@ function inspectorField(label, options = {}) {
   const largeType = makeButton("Aa", (event) => { event.stopPropagation(); showLargeType(label, options); }, "field-large-type");
   largeType.title = "Show in Large Type";
   largeType.setAttribute("aria-label", `${label} in Large Type`);
-  row.append(largeType);
+  actions.append(largeType);
   if (options.secret) {
     const eye = makeButton("", async (event) => {
       event.stopPropagation();
@@ -2699,7 +2847,7 @@ function inspectorField(label, options = {}) {
     eye.setAttribute("aria-label", revealed ? `Hide ${label}` : `Reveal ${label}`);
     eye.title = revealed ? `Hide ${label}` : `Reveal ${label}`;
     if (revealed) value.classList.remove("masked");
-    row.append(eye);
+    actions.append(eye);
   }
   return row;
 }
@@ -2719,8 +2867,8 @@ function cardExpiryStatus(month, year) {
   const cardMonth = Number(year) * 12 + Number(month) - 1;
   const label = `${String(month || "").padStart(2, "0")} / ${year || ""}`;
   return {
-    value: `${cardMonth <= currentMonth ? "Expired" : cardMonth <= currentMonth + 2 ? "Expires soon" : "Valid through"} · ${label}`,
-    status: cardMonth <= currentMonth ? "Expired" : cardMonth <= currentMonth + 2 ? "Expiring soon" : null
+    value: `${cardMonth < currentMonth ? "Expired" : cardMonth <= currentMonth + 2 ? "Expires soon" : "Valid through"} · ${label}`,
+    status: cardMonth < currentMonth ? "Expired" : cardMonth <= currentMonth + 2 ? "Expiring soon" : null
   };
 }
 
@@ -2813,7 +2961,7 @@ function renderInspector() {
   badges.append(makeBadge(itemTypeLabel(currentItem.item_type)));
   if (currentItem.personal_folder_id) badges.append(makeBadge(personalFolderName(currentItem.personal_folder_id)));
   if (currentItem.folder_id) badges.append(makeBadge(folderName(currentItem.folder_id)));
-  for (const tag of currentItem.tags || []) badges.append(makeButton(`#${tag}`, () => setActiveScope("tag", tag), "tag-pill-link"));
+  for (const tag of currentItem.tags || []) badges.append(makeButton(formatTag(tag), () => setActiveScope("tag", tag), "tag-pill-link"));
   byId("inspector-favorite").setAttribute("aria-pressed", String(Boolean(currentItem.favorite)));
   byId("inspector-favorite").title = currentItem.favorite ? "Remove from Favorites" : "Add to Favorites";
   byId("inspector-export-public").hidden = currentItem.item_type !== "ssh_key" || !currentItem.details?.public_key;
@@ -3069,7 +3217,7 @@ function renderQuickAccess() {
     const items = allItems.filter((item) => item.trashed_at_unix == null).map((item) => ({ item, title: item.title, subtitle: item.subtitle || item.username || itemTypeLabel(item.item_type), symbol: "item" })).filter((entry) => `${entry.title} ${entry.subtitle} ${(entry.item.tags || []).join(" ")}`.toLocaleLowerCase().includes(query)).sort((a, b) => Number(b.title.toLocaleLowerCase().startsWith(query)) - Number(a.title.toLocaleLowerCase().startsWith(query)) || a.title.localeCompare(b.title));
     const folders = allPersonalFolders.filter((folder) => folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ folder, title: folder.name, subtitle: "Personal Folder", symbol: "folder-symbol" }));
     const shared = allFolders.filter((folder) => folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ shared: folder, title: folder.name, subtitle: "Shared Folder", symbol: "shield-symbol" }));
-    const tags = [...new Set(allItems.filter((item) => item.trashed_at_unix == null).flatMap((item) => item.tags || []))].filter((tag) => tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: `#${tag}`, subtitle: "Tag", symbol: "tag-symbol" }));
+    const tags = [...new Set(allItems.filter((item) => item.trashed_at_unix == null).flatMap((item) => item.tags || []))].filter((tag) => tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: formatTag(tag), subtitle: "Tag", symbol: "tag-symbol" }));
     quickAccessResults = [...items, ...folders, ...shared, ...tags].slice(0, 30);
   }
   quickAccessIndex = Math.min(quickAccessIndex, Math.max(0, quickAccessResults.length - 1));
@@ -3336,7 +3484,7 @@ function renderTagChips() {
     const chip = document.createElement("span");
     chip.className = "tag-chip";
     const text = document.createElement("span");
-    text.textContent = `#${tag}`;
+    text.textContent = formatTag(tag);
     chip.append(text, makeButton("×", () => {
       currentTags = currentTags.filter((entry) => entry !== tag);
       renderTagChips();
