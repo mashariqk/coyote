@@ -1873,7 +1873,7 @@ fn sync_dir(
     folder_id: Option<Uuid>,
 ) -> SyncReportView {
     match client
-        .request(&DaemonRequest::SyncDirectory {
+        .request_detailed(&DaemonRequest::SyncDirectory {
             sync_dir: sync_dir.to_path_buf(),
             folder_id,
         })
@@ -2030,7 +2030,7 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
     let clone_client = client(&clone);
     assert!(matches!(
         clone_client
-            .request(&DaemonRequest::BootstrapVaultFromSyncDir {
+            .request_detailed(&DaemonRequest::BootstrapVaultFromSyncDir {
                 sync_dir: sync.clone(),
                 target_vault_path: clone.join("test.vault"),
                 sync_recovery_key: clone_recovery,
