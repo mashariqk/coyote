@@ -4037,8 +4037,6 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
         held.push(target);
     }
     assert_eq!(held.len(), 2);
-    let other_blob = held.pop().unwrap();
-    assert_eq!(held.len(), 1);
 
     let _server_b = DaemonServer::start(
         sync_config(&bob),
@@ -4047,6 +4045,39 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
     .unwrap();
     let client_b = client(&bob);
     bootstrap_coy2(&client_b, &bob, &shared, &recovery, HUMAN_PASSWORD, true);
+    let (first_blob, other_blob) = {
+        let keyfile_path = bob.join("test.key");
+        let keyfile =
+            coyote_vault_core::keyfile::derive_keyfiles_factor(&[keyfile_path.as_path()]).unwrap();
+        let password = secrecy::SecretString::from(HUMAN_PASSWORD);
+        let direct = coyote_vault_core::storage::Vault::open_with_factors(
+            &bob.join("test.vault"),
+            coyote_vault_core::storage::UnlockFactors {
+                master_password: &password,
+                keyfile_factor: Some(&keyfile),
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let state = direct.sync_state().unwrap();
+        let first = state
+            .pending_file_manifests
+            .get(&file_id)
+            .and_then(|manifest| manifest.blob_ids.first())
+            .copied()
+            .unwrap();
+        let other = state
+            .pending_file_manifests
+            .get(&other_file_id)
+            .and_then(|manifest| manifest.blob_ids.first())
+            .copied()
+            .unwrap();
+        (
+            coyote_vault_core::sync::hex_lower(&first),
+            coyote_vault_core::sync::hex_lower(&other),
+        )
+    };
     assert!(matches!(
         client_b.request(&DaemonRequest::ListItems { folder_id: None }).unwrap(),
         DaemonResponse::Items { ref items }
@@ -4064,9 +4095,8 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
             })
             .is_err()
     );
-    for path in held {
-        fs::rename(&path, blobs.join(path.file_name().unwrap())).unwrap();
-    }
+    let restored = holding.join(format!("{first_blob}.cys"));
+    fs::rename(&restored, blobs.join(format!("{first_blob}.cys"))).unwrap();
     sync_dir(&client_b, &bob, &shared, None);
     let mut completed = false;
     for _ in 0..200 {
@@ -4088,33 +4118,10 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
         DaemonResponse::AutoSyncConfigured { last_error, .. } => last_error,
         _ => unreachable!(),
     };
-    if !completed {
-        let keyfile_path = bob.join("test.key");
-        let keyfile =
-            coyote_vault_core::keyfile::derive_keyfiles_factor(&[keyfile_path.as_path()]).unwrap();
-        let password = secrecy::SecretString::from(HUMAN_PASSWORD);
-        let direct = coyote_vault_core::storage::Vault::open_with_factors(
-            &bob.join("test.vault"),
-            coyote_vault_core::storage::UnlockFactors {
-                master_password: &password,
-                keyfile_factor: Some(&keyfile),
-                hardware_provider: None,
-                target_slot_id: None,
-            },
-        )
-        .unwrap();
-        let state = direct.sync_state().unwrap();
-        let pending_first = state.pending_file_manifests.contains_key(&file_id);
-        let pending_other = state.pending_file_manifests.contains_key(&other_file_id);
-        let files = direct.list_files().unwrap().len();
-        let file_error = direct
-            .get_file(&file_id)
-            .err()
-            .map(|error| error.to_string());
-        panic!(
-            "pending file did not complete; sync error: {sync_error:?}; first pending: {pending_first}; other pending: {pending_other}; file records: {files}; ready-file error: {file_error:?}"
-        );
-    }
+    assert!(
+        completed,
+        "pending file did not complete after its CAS blob arrived; sync error: {sync_error:?}"
+    );
     assert!(
         client_b
             .request(&DaemonRequest::GetFileBytes {
@@ -4123,7 +4130,8 @@ fn test_coy2_out_of_order_blobs_complete_without_blocking_text_items() {
             .is_err(),
         "an unrelated file completed before its blob arrived"
     );
-    fs::rename(&other_blob, blobs.join(other_blob.file_name().unwrap())).unwrap();
+    let restored = holding.join(format!("{other_blob}.cys"));
+    fs::rename(&restored, blobs.join(format!("{other_blob}.cys"))).unwrap();
     sync_dir(&client_b, &bob, &shared, None);
     match client_b
         .request(&DaemonRequest::GetFileBytes {
