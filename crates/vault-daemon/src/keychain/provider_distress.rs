@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::VaultError;
 use subtle::ConstantTimeEq;
