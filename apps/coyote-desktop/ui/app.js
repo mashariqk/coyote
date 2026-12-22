@@ -1865,7 +1865,6 @@ byId("add-yubikey-form").addEventListener("submit", async (event) => {
     await invoke("add_unlock_slot", {
       label: byId("new-yubikey-label").value,
       ...currentAuthArgs(),
-      newPassword: null,
       newKeyfilePath: null,
       generateKeyfile: false,
       reuseCurrentKeyfiles: true,
@@ -1895,7 +1894,6 @@ byId("backup-keyfile-form").addEventListener("submit", async (event) => {
     await invoke("add_unlock_slot", {
       label: byId("backup-slot-label").value,
       ...currentAuthArgs(),
-      newPassword: null,
       newKeyfilePath: path,
       generateKeyfile: true,
       reuseCurrentKeyfiles: false,
@@ -1922,8 +1920,7 @@ byId("rotate-password-form").addEventListener("submit", async (event) => {
     await invoke("rotate_master_password", { ...currentAuthArgs(), newPassword: password });
     closeModal();
     await Promise.all([refreshStatus(), refreshSlots()]);
-    showRecoveryKit(response.qr);
-    notify("Master Password changed. Save the updated CYQ1 Recovery Kit.");
+    notify("Master Password changed. Your existing CYQ1 Recovery Kit stays valid.");
   });
 });
 
@@ -2046,7 +2043,7 @@ function renderRecoveryQr(qr) {
   currentRecoveryQr = qr;
   byId("recovery-vault-name").textContent = friendlyVaultTitle(currentStatus?.vault_path || pathValue("unlock-vault-path"));
   byId("recovery-created").textContent = `Created ${new Date().toLocaleDateString()}`;
-  byId("recovery-mode-badge").textContent = "Encrypted with Master Password";
+  byId("recovery-mode-badge").textContent = "Permanent CYQ1 · No Password Material";
   byId("recovery-grouped-code").textContent = qr.grouped_code;
   const canvas = byId("recovery-qr-canvas");
   const context = canvas.getContext("2d");
@@ -2076,7 +2073,7 @@ byId("recovery-tradeoff-ack").addEventListener("change", () => { byId("recovery-
 byId("recovery-qr-generate-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!byId("recovery-tradeoff-ack").checked) return;
-  await runForm(event.target, "Generating encrypted QR…", async () => {
+  await runForm(event.target, "Preparing Recovery Kit…", async () => {
     const response = await invoke("generate_recovery_qr", currentAuthArgs());
     const qr = response.qr;
     closeModal(true);
@@ -2088,7 +2085,7 @@ byId("print-recovery-sheet").addEventListener("click", async () => {
   try { await invoke("print_window"); } catch (_error) { window.print(); }
 });
 byId("copy-recovery-code").addEventListener("click", async () => {
-  if (currentRecoveryQr) await copyPublicText(currentRecoveryQr.grouped_code, "Encrypted text backup code copied.");
+  if (currentRecoveryQr) await copyPublicText(currentRecoveryQr.grouped_code, "Recovery Kit code copied.");
 });
 byId("save-recovery-png").addEventListener("click", async () => {
   if (!currentRecoveryQr) return;
@@ -2106,13 +2103,13 @@ byId("save-recovery-png").addEventListener("click", async () => {
     context.fillStyle = "#111111";
     context.textAlign = "center";
     context.font = "bold 28px sans-serif";
-    context.fillText("Coyote Password-Encrypted Recovery Sheet", 400, 52);
+    context.fillText("Coyote Immutable Recovery Kit", 400, 52);
     context.font = "18px sans-serif";
     context.fillText(friendlyVaultTitle(currentStatus?.vault_path || pathValue("unlock-vault-path")), 400, 88);
     context.font = "14px sans-serif";
     context.fillText(`Created ${new Date().toLocaleDateString()} · CYQ1`, 400, 116);
     context.font = "bold 16px sans-serif";
-    context.fillText("Encrypted with Master Password", 400, 146);
+    context.fillText("No Password Material · Use With Current Master Password", 400, 146);
     const qr = byId("recovery-qr-canvas");
     context.imageSmoothingEnabled = false;
     context.drawImage(qr, 0, 0, qr.width, qr.height, 145, 170, 509.6, 509.6);
@@ -2145,7 +2142,7 @@ byId("finish-recovery-preview").addEventListener("click", () => closeModal());
 
 function normalizedRecoveryCode(value) {
   let upper = value.trim().toUpperCase();
-  if (upper.length > 101 && upper.startsWith("CYQ1")) upper = upper.slice(4);
+  if (upper.length > 60 && upper.startsWith("CYQ1")) upper = upper.slice(4);
   return upper.replace(/[\s\-:]/g, "");
 }
 
@@ -2195,7 +2192,7 @@ function renderRecoveryInspection() {
 
 async function validateRecoveryCode() {
   const code = normalizedRecoveryCode(byId("recovery-code-input").value);
-  if (code.length !== 101) {
+  if (code.length !== 60) {
     recoveryInspection = null;
     renderRecoveryInspection();
     return;
@@ -2203,7 +2200,7 @@ async function validateRecoveryCode() {
   try {
     const response = await invoke("inspect_recovery_qr", { qrCode: code });
     recoveryInspection = response.inspection;
-    const grouped = code.match(/.{1,4}/g).join("-");
+    const grouped = code.match(/.{1,5}/g).join("-");
     if (byId("recovery-code-input").value !== code && byId("recovery-code-input").value !== grouped) {
       byId("recovery-code-input").value = grouped;
     }
@@ -2238,7 +2235,7 @@ async function decodeWithBarcodeDetector(dataUrl) {
     const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
     const results = await detector.detect(image);
     const values = results.map((result) => result.rawValue).filter((value) => typeof value === "string");
-    const value = values.find((entry) => normalizedRecoveryCode(entry).length === 101 || entry.toUpperCase().includes("CYQ1")) || values[0];
+    const value = values.find((entry) => normalizedRecoveryCode(entry).length === 60 || entry.toUpperCase().includes("CYQ1")) || values[0];
     if (!value) throw new Error("No QR code was found in this image.");
     return value;
   } finally {
@@ -2257,7 +2254,7 @@ byId("scan-recovery-photo").addEventListener("click", async () => {
       const dataUrl = await invoke("read_qr_image_data_url", { imagePath });
       await acceptScannedCode(await decodeWithBarcodeDetector(dataUrl));
     } catch (error) {
-      notify(`${friendlyError(error)} You can also type the printed 26-group code.`, true);
+      notify(`${friendlyError(error)} You can also type the printed 12-group code.`, true);
     }
   }
 });
@@ -3902,7 +3899,7 @@ async function validateBootstrapRecoveryKey() {
   const generation = ++recoveryValidationGeneration;
   const compactLength = cleaned.replace(/^CYQ1-/, "").replaceAll("-", "").length;
   const badge = byId("bootstrap-key-validity");
-  if (compactLength !== 101) {
+  if (compactLength !== 60) {
     badge.textContent = compactLength ? "Recovery key is incomplete." : "Enter or load your CYQ1 key.";
     badge.dataset.valid = "false";
     return false;
@@ -4171,10 +4168,7 @@ byId("compact-sync-history").addEventListener("click", () => {
 byId("compact-sync-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   await runForm(event.target, "Compacting blind sync pool…", async () => {
-    const response = await invoke("compact_sync_directory", {
-      syncDir: activeSyncDirectory(),
-      ...currentAuthArgs(),
-    });
+    const response = await invoke("compact_sync_directory", { syncDir: activeSyncDirectory() });
     closeModal();
     notify(`Compacted ${response.compacted_ops} operation(s); reclaimed ${response.reclaimed_blobs} unreferenced CAS blob(s).`);
   });

@@ -2502,25 +2502,12 @@ async fn rotate_recovery_kit(
 async fn compact_sync_directory(
     state: State<'_, DesktopState>,
     sync_dir: Option<PathBuf>,
-    current_password: SensitiveString,
-    keyfile_paths: Vec<PathBuf>,
-    use_yubikey: bool,
-    yubikey_serial: Option<u32>,
-    fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         send(
             &state,
             DaemonRequest::CompactSyncDirectory {
                 sync_dir: sync_dir.map(path).transpose()?,
-                current: active_credentials(
-                    &state,
-                    current_password,
-                    keyfile_paths,
-                    use_yubikey,
-                    yubikey_serial,
-                    fido2_pin,
-                )?,
             },
         )
     })
@@ -2788,7 +2775,6 @@ async fn add_unlock_slot(
     use_yubikey: bool,
     yubikey_serial: Option<u32>,
     fido2_pin: Option<SensitiveString>,
-    new_password: Option<SensitiveString>,
     new_keyfile_path: Option<PathBuf>,
     generate_keyfile: bool,
     reuse_current_keyfiles: bool,
@@ -2812,9 +2798,6 @@ async fn add_unlock_slot(
                     yubikey_serial,
                     fido2_pin,
                 )?,
-                new_password: new_password
-                    .map(|password| secret(password, false))
-                    .transpose()?,
                 new_keyfile_path: new_keyfile_path.map(path).transpose()?,
                 generate_keyfile,
                 reuse_current_keyfiles,
@@ -4411,12 +4394,7 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
     #[test]
     fn recovery_extraction_rejects_non_cyq1_and_preserves_valid_codes() {
         let seed = coyote_vault_daemon::memory::LockedKey::generate().unwrap();
-        let bundle = coyote_vault_daemon::recovery_qr::seal_recovery_seed(
-            &seed,
-            &coyote_vault_daemon::secrecy::SecretString::from("desktop recovery test"),
-            &coyote_vault_daemon::crypto::KdfParams::new_for_testing().unwrap(),
-        )
-        .unwrap();
+        let bundle = coyote_vault_daemon::recovery_qr::seal_recovery_seed(&seed).unwrap();
         let input = format!("BACKUP CODE {}", bundle.grouped_code);
         let extracted = extracted_recovery_code(&input).unwrap();
         assert_eq!(extracted.as_str(), bundle.compact_code.as_str());

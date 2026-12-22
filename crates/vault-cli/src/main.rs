@@ -405,8 +405,6 @@ enum SlotCommand {
         new_yubikey_serial: Option<u32>,
         #[arg(long, conflicts_with_all = ["yubikey_slot", "new_yubikey_serial"])]
         yubikey_fido2: bool,
-        #[arg(long)]
-        same_password: bool,
     },
     Revoke {
         slot_id: Uuid,
@@ -642,7 +640,6 @@ struct NewSlotOptions<'a> {
     yubikey_slot: Option<u8>,
     new_yubikey_serial: Option<u32>,
     yubikey_fido2: bool,
-    same_password: bool,
 }
 
 struct Session {
@@ -969,7 +966,6 @@ fn main() -> anyhow::Result<()> {
                     yubikey_slot,
                     new_yubikey_serial,
                     yubikey_fido2,
-                    same_password,
                 },
         } => slot_add(
             &cli,
@@ -981,7 +977,6 @@ fn main() -> anyhow::Result<()> {
                 yubikey_slot: *yubikey_slot,
                 new_yubikey_serial: *new_yubikey_serial,
                 yubikey_fido2: *yubikey_fido2,
-                same_password: *same_password,
             },
         ),
         Command::Slot {
@@ -2129,11 +2124,10 @@ fn sync_init_cli(
     };
     store_auto_sync_settings(&cli_sync_state_dir(cli)?, &settings)?;
     if let Some(path) = save_kit {
-        let bundle = session.vault.export_recovery_qr(
-            session_factors(&session, Some(session.vault.unlocked_via_slot_id())),
-            &session.master_password,
-            coyote_vault_core::crypto::KdfParams::new_default()?,
-        )?;
+        let bundle = session.vault.export_recovery_qr(session_factors(
+            &session,
+            Some(session.vault.unlocked_via_slot_id()),
+        ))?;
         display_recovery_kit(&bundle, Some(path))?;
     }
     println!(
@@ -2171,9 +2165,9 @@ fn sync_bootstrap_cli(
         )
     };
     let transport = BlindSyncPool::new(root)?;
-    let unmasked = open_recovery_qr(&recovery, &password)?;
+    let recovery_seed = open_recovery_qr(&recovery)?;
     let channel =
-        coyote_vault_core::sync::SyncChannelSecrets::from_recovery_seed(unmasked.seed.expose())?;
+        coyote_vault_core::sync::SyncChannelSecrets::from_recovery_seed(recovery_seed.expose())?;
     let capsule = transport.read_capsule(&channel.sync_root_key)?;
     let params = coyote_vault_core::crypto::KdfParams::new_default()?;
     let keychain = (!no_keychain).then(|| system_keychain(cli)).transpose()?;
@@ -2195,7 +2189,7 @@ fn sync_bootstrap_cli(
     let mut vault = Vault::create_from_bootstrap_capsule_with_profile(
         &cli.vault,
         password.expose_secret().as_bytes(),
-        &unmasked.seed,
+        &recovery_seed,
         &capsule,
         coyote_vault_core::storage::BootstrapOptions {
             kdf_params: params,
@@ -2262,11 +2256,7 @@ fn sync_compact_cli(cli: &Cli, dir: Option<&Path>) -> anyhow::Result<()> {
     let mut session = unlock_session(cli)?;
     sync_pool_cli(&mut session, &root)?;
     let transport = BlindSyncPool::new(root)?;
-    let active = session.vault.unlocked_via_slot_id();
-    let capsule = session.vault.prepare_sync_capsule_compaction(
-        session_factors(&session, Some(active)),
-        coyote_vault_core::sync::BootstrapKdfProfile::Production,
-    )?;
+    let capsule = session.vault.prepare_sync_capsule_compaction()?;
     compact_cli_pool(&mut session.vault, &transport, Some(capsule))?;
     println!("Compacted the blind sync pool and rotated its bootstrap capsule");
     Ok(())
@@ -2738,6 +2728,32 @@ fn unlock_session_with_password(
     })
 }
 
+fn cli_backup_keyfile_bytes(cli: &Cli, session: &Session) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let bytes = if let Some(material) = &session.raw_keyfile_material {
+        Zeroizing::new(material.as_bytes().to_vec())
+    } else {
+        let path = cli
+            .key_file
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_KEYFILE));
+        let metadata = path.symlink_metadata()?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > 4096
+        {
+            bail!("backup source must be a regular device-key file");
+        }
+        Zeroizing::new(std::fs::read(path)?)
+    };
+    let factor = coyote_vault_core::keyfile::derive_keyfile_slices_factor(&[bytes.as_slice()])?;
+    if factor.expose() != session.keyfile_factor.expose() {
+        bail!("backup source does not match the active device key");
+    }
+    Ok(bytes)
+}
+
 fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
     validate_human_slot_label(options.label)?;
     let has_explicit_factor = !options.new_key_files.is_empty()
@@ -2770,22 +2786,11 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
     };
 
     let mut session = unlock_session(cli)?;
-    let new_password = if options.same_password {
-        SecretString::from(session.master_password.expose_secret().to_owned())
-    } else {
-        confirm_master_password(
-            "New Slot Master Password: ",
-            "Confirm New Slot Master Password: ",
-        )?
-    };
-    if !options.same_password {
-        coyote_vault_daemon::distress::reject_distress_password(
-            &cli_sync_state_dir(cli)?,
-            &SystemKeychainProvider::new(cli_sync_state_dir(cli)?),
-            &cli.vault,
-            new_password.expose_secret(),
-        )?;
-    }
+    let new_password = SecretString::from(session.master_password.expose_secret().to_owned());
+    let backup_bytes = options
+        .generate_key_file
+        .map(|_| cli_backup_keyfile_bytes(cli, &session))
+        .transpose()?;
     let new_provider = SystemHardwareProvider::new(options.new_yubikey_serial);
     let active = session.vault.unlocked_via_slot_id();
     let current_factors = UnlockFactors {
@@ -2813,7 +2818,10 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
                 })?;
             }
             if let Some(path) = options.generate_key_file {
-                generate_keyfile(path)?;
+                let bytes = backup_bytes
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("verified backup key material is unavailable"))?;
+                write_bytes_new(path, bytes)?;
                 created_generated_keyfile = true;
             }
             let keyfile_factor = if options.reuse_current_keyfiles {
@@ -3034,11 +3042,14 @@ fn confirm_master_password(
 }
 
 fn print_recovery_tradeoffs() {
-    eprintln!("Your CYQ1 Recovery Kit masks the recovery seed using your current Master Password.");
-    eprintln!("The same kit restores a local vault and pairs a new device through Cloud Sync.");
-    eprintln!("A QR image alone provides no password-verification oracle or unmasked checksum.");
-    eprintln!("Keep the printed sheet separate from your .vault file and electronic screenshots.");
-    eprintln!("After changing your Master Password, save the updated CYQ1 kit shown afterward.");
+    eprintln!("CYQ1 contains your recovery seed, but no password-derived material.");
+    eprintln!(
+        "Use the same kit with your current Master Password for local and Cloud Sync recovery."
+    );
+    eprintln!("Changing your Master Password does not change or invalidate the printed kit.");
+    eprintln!(
+        "Protect the printed sheet like a recovery key and store it separately from your vault."
+    );
 }
 
 fn export_recovery_qr(
@@ -3058,24 +3069,19 @@ fn export_recovery_qr(
             bail!("Recovery QR export was not acknowledged");
         }
     }
-    let secret = SecretString::from(session.master_password.expose_secret().to_owned());
-    let bundle = session.vault.export_recovery_qr(
-        UnlockFactors {
-            master_password: &session.master_password,
-            keyfile_factor: &session.keyfile_factor,
-            hardware_provider: session
-                .hardware_provider
-                .as_ref()
-                .map(|provider| provider as &dyn HardwareKeyProvider),
-            target_slot_id: Some(session.vault.unlocked_via_slot_id()),
-        },
-        &secret,
-        coyote_vault_core::crypto::KdfParams::new_default()?,
-    )?;
+    let bundle = session.vault.export_recovery_qr(UnlockFactors {
+        master_password: &session.master_password,
+        keyfile_factor: &session.keyfile_factor,
+        hardware_provider: session
+            .hardware_provider
+            .as_ref()
+            .map(|provider| provider as &dyn HardwareKeyProvider),
+        target_slot_id: Some(session.vault.unlocked_via_slot_id()),
+    })?;
     let qr = render_qr_unicode(&bundle.qr_modules, bundle.qr_size)?;
     if let Some(path) = out {
         let sheet = Zeroizing::new(format!(
-            "Coyote Password-Encrypted Recovery QR (CYQ1)\n\n{qr}\n{}\n\nStore separately from your .vault file. Anyone with only this sheet gets no plaintext recovery seed or password-verification oracle.\n",
+            "Coyote Immutable Recovery Kit (CYQ1)\n\n{qr}\n{}\n\nContains the recovery seed and no password-derived material. Use with your current Master Password. Store separately from your .vault file.\n",
             bundle.grouped_code,
         ));
         write_bytes_new(path, sheet.as_bytes())?;

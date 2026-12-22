@@ -39,6 +39,37 @@ impl SimulatedYubiKey {
     }
 }
 
+pub struct SimulatedHardwareChain<'a> {
+    devices: Vec<&'a SimulatedYubiKey>,
+}
+
+impl<'a> SimulatedHardwareChain<'a> {
+    pub fn new(devices: Vec<&'a SimulatedYubiKey>) -> Self {
+        Self { devices }
+    }
+}
+
+impl HardwareKeyProvider for SimulatedHardwareChain<'_> {
+    fn challenge_response(
+        &self,
+        config: &YubiKeyConfig,
+        challenge: &[u8; 32],
+    ) -> Result<HardwareResponse, VaultError> {
+        for device in &self.devices {
+            let matches = match config {
+                YubiKeyConfig::OtpHmacSha1 { serial, .. } => *serial == device.serial,
+                YubiKeyConfig::Fido2HmacSecret { credential_id, .. } => {
+                    credential_id == &device.credential_id
+                }
+            };
+            if matches {
+                return device.challenge_response(config, challenge);
+            }
+        }
+        Err(VaultError::AuthenticationFailed)
+    }
+}
+
 impl HardwareKeyProvider for SimulatedYubiKey {
     fn challenge_response(
         &self,

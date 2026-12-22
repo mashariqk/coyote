@@ -21,7 +21,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
-    crypto::{MAX_MASTER_PASSWORD_BYTES, bytes_to_array},
+    crypto::{KdfParams, MAX_MASTER_PASSWORD_BYTES, argon2_hash_into_zeroized, bytes_to_array},
     envelope::{RecordKind, VaultRecord},
     sync::HlcTimestamp,
 };
@@ -54,6 +54,8 @@ const CAPSULE_LOCATOR_INFO: &[u8] = b"coyote:v1:cnsa2:sync-capsule-locator:";
 const CAPSULE_LOCATOR_AAD: &[u8] = b"coyote:v1:cnsa2:sync-capsule-locator-aad:";
 const CAPSULE_BODY_INFO: &[u8] = b"coyote:v1:cnsa2:sync-body-capsule:";
 const CAPSULE_BODY_AAD: &[u8] = b"coyote:v1:cnsa2:sync-body-capsule-aad:";
+const CAPSULE_INNER_AAD: &[u8] = b"coyote:v1:cnsa2:sync-capsule-inner:";
+const CAPSULE_KEK_INFO: &[u8] = b"coyote:v1:cnsa2:sync-capsule-kek";
 const OP_LOCATOR_INFO: &[u8] = b"coyote:v1:cnsa2:sync-op-locator:";
 const OP_LOCATOR_AAD: &[u8] = b"coyote:v1:cnsa2:sync-op-locator-aad:";
 const OP_BODY_INFO: &[u8] = b"coyote:v1:cnsa2:sync-body-operation:";
@@ -129,6 +131,49 @@ impl BootstrapKdfProfile {
             Self::Production => (BOOTSTRAP_M_COST_KIB, BOOTSTRAP_T_COST, BOOTSTRAP_P_COST),
             Self::Testing => (crate::crypto::MIN_TEST_M_COST_KIB, 1, 1),
         }
+    }
+}
+
+mod zeroizing_bytes {
+    use serde::{Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S>(value: &Zeroizing<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        super::zeroizing_object_bytes::serialize(value, serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = crate::pqc::deserialize_bounded_base64_str(deserializer, 4096)?;
+        crate::pqc::decode_base64_bounded(&encoded, 4096)
+            .map_err(|_| serde::de::Error::custom("invalid sealed capsule box"))
+    }
+}
+
+mod hybrid_seed_base64 {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &[u8; 96], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(value))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 96], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = crate::pqc::deserialize_bounded_base64_str(deserializer, 96)?;
+        let decoded = crate::pqc::decode_base64_bounded(&encoded, 96)
+            .map_err(|_| serde::de::Error::custom("invalid hybrid identity seed"))?;
+        <[u8; 96]>::try_from(decoded.as_slice()).map_err(serde::de::Error::custom)
     }
 }
 
@@ -274,6 +319,8 @@ pub struct PendingSyncCapsule {
     pub object_id: [u8; 16],
     #[serde(with = "zeroizing_object_bytes")]
     pub bytes: Zeroizing<Vec<u8>>,
+    #[serde(with = "zeroizing_bytes")]
+    pub sealed_capsule_box: Zeroizing<Vec<u8>>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -285,6 +332,8 @@ pub struct CloudSyncState {
     pub pending_file_manifests: BTreeMap<Uuid, FileSyncManifest>,
     pub capsule_seq: u64,
     pub capsule_object_id: [u8; 16],
+    #[serde(with = "zeroizing_bytes")]
+    pub sealed_capsule_box: Zeroizing<Vec<u8>>,
     pub pending_capsule: Option<PendingSyncCapsule>,
     pub last_checkpoint_hlc: HlcTimestamp,
     pub channel_created_at_unix: i64,
@@ -302,6 +351,7 @@ impl Zeroize for CloudSyncState {
         }
         self.capsule_seq.zeroize();
         self.capsule_object_id.zeroize();
+        self.sealed_capsule_box.zeroize();
         self.pending_capsule.zeroize();
         self.last_checkpoint_hlc.zeroize();
         self.channel_created_at_unix.zeroize();
@@ -321,21 +371,30 @@ impl Drop for CloudSyncState {
 pub struct BootstrapPayload {
     pub format_revision: u16,
     pub sync_epoch: u64,
-    pub capsule_seq: u64,
     pub channel_root_secret: [u8; 32],
     pub epoch_key: [u8; 32],
-    pub hybrid_identity_seed: [u8; 32],
+    pub recovery_seed: [u8; 32],
+    #[serde(with = "hybrid_seed_base64")]
+    pub hybrid_identity_seed: [u8; 96],
     pub channel_created_at_unix: i64,
     pub capsule_updated_at_unix: i64,
 }
 
 impl BootstrapPayload {
     pub fn validate(&self) -> Result<(), VaultError> {
-        if self.format_revision != 1 || self.sync_epoch == 0 || self.capsule_seq == 0 {
+        if self.format_revision != 1 || self.sync_epoch == 0 {
             return Err(VaultError::AuthenticationFailed);
         }
         Ok(())
     }
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct OpenedBootstrapCapsule {
+    pub payload: BootstrapPayload,
+    #[zeroize(skip)]
+    pub capsule_seq: u64,
+    pub sealed_capsule_box: Zeroizing<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -732,34 +791,74 @@ fn open_body(
     Ok(inner)
 }
 
-fn derive_bootstrap_key(
+fn derive_capsule_kek(
     master_password: &[u8],
-    recovery_key: &[u8; 32],
-    salt: &[u8; 32],
-    profile: BootstrapKdfProfile,
+    sync_root_key: &[u8; 32],
+    params: &KdfParams,
 ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     if master_password.is_empty() || master_password.len() > MAX_MASTER_PASSWORD_BYTES {
         return Err(VaultError::Crypto("invalid master password length"));
     }
+    params.validate()?;
+    let argon2 = Argon2::new_with_secret(
+        sync_root_key,
+        Algorithm::Argon2id,
+        Version::V0x13,
+        Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(48))
+            .map_err(|_| VaultError::Crypto("invalid bootstrap Argon2id parameters"))?,
+    )
+    .map_err(|_| VaultError::Crypto("invalid bootstrap Argon2id secret"))?;
+    let mut muk = Zeroizing::new([0u8; 48]);
+    argon2_hash_into_zeroized(&argon2, master_password, &params.salt, muk.as_mut_slice())?;
+    hkdf_sha384_32(muk.as_slice(), &params.salt, CAPSULE_KEK_INFO)
+}
+
+pub fn seal_capsule_box(
+    master_password: &[u8],
+    sync_root_key: &[u8; 32],
+    payload: &BootstrapPayload,
+    profile: BootstrapKdfProfile,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    payload.validate()?;
     let (m_cost, t_cost, p_cost) = profile.costs();
-    let params = Params::new(m_cost, t_cost, p_cost, Some(48))
-        .map_err(|_| VaultError::Crypto("invalid bootstrap Argon2id parameters"))?;
-    let argon2 = Argon2::new_with_secret(recovery_key, Algorithm::Argon2id, Version::V0x13, params)
-        .map_err(|_| VaultError::Crypto("invalid bootstrap Argon2id secret"))?;
-    let mut blocks = Zeroizing::new(vec![
-        argon2::Block::default();
-        argon2.params().block_count()
-    ]);
-    let mut derived = Zeroizing::new([0u8; 48]);
-    argon2
-        .hash_password_into_with_memory(
-            master_password,
-            salt,
-            derived.as_mut_slice(),
-            blocks.as_mut_slice(),
-        )
-        .map_err(|_| VaultError::Crypto("bootstrap Argon2id derivation failed"))?;
-    hkdf_sha384_32(derived.as_slice(), salt, CAPSULE_BODY_INFO)
+    let params = KdfParams::with_costs(m_cost, t_cost, p_cost)?;
+    let serialized =
+        Zeroizing::new(serde_json::to_vec(payload).map_err(|_| VaultError::Serialization)?);
+    let mut nonce = [0u8; SYNC_NONCE_BYTES];
+    getrandom::fill(&mut nonce).map_err(|_| VaultError::Rng)?;
+    let key = derive_capsule_kek(master_password, sync_root_key, &params)?;
+    let channel = blind_channel_id(sync_root_key)?;
+    let aad = [CAPSULE_INNER_AAD, channel.as_slice()].concat();
+    let ciphertext = aes_seal(&key, &nonce, serialized.as_slice(), &aad)?;
+    let mut boxed = Zeroizing::new(Vec::with_capacity(40 + ciphertext.len()));
+    append_parts(
+        &mut boxed,
+        &[&params.canonical_bytes(), &nonce, &ciphertext],
+    );
+    Ok(boxed)
+}
+
+pub fn open_sealed_capsule_box(
+    master_password: &[u8],
+    sync_root_key: &[u8; 32],
+    boxed: &[u8],
+) -> Result<BootstrapPayload, VaultError> {
+    if boxed.len() < 56 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let params =
+        KdfParams::from_canonical_bytes(boxed.get(..28).ok_or(VaultError::AuthenticationFailed)?)?;
+    let nonce = bytes_to_array::<12>(boxed.get(28..40).ok_or(VaultError::AuthenticationFailed)?)?;
+    let ciphertext = boxed.get(40..).ok_or(VaultError::AuthenticationFailed)?;
+    let key = derive_capsule_kek(master_password, sync_root_key, &params)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let channel = blind_channel_id(sync_root_key).map_err(|_| VaultError::AuthenticationFailed)?;
+    let aad = [CAPSULE_INNER_AAD, channel.as_slice()].concat();
+    let plaintext = aes_open(&key, &nonce, ciphertext, &aad)?;
+    let payload: BootstrapPayload =
+        serde_json::from_slice(&plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
+    payload.validate()?;
+    Ok(payload)
 }
 
 pub fn bootstrap_capsule_locator(
@@ -806,6 +905,7 @@ pub fn seal_bootstrap_capsule(
         master_password,
         recovery_key,
         payload,
+        1,
         &random_object_id()?,
         BootstrapKdfProfile::Production,
     )
@@ -815,21 +915,29 @@ pub fn seal_bootstrap_capsule_with_profile(
     master_password: &[u8],
     recovery_key: &[u8; 32],
     payload: &BootstrapPayload,
+    capsule_seq: u64,
     object_id: &[u8; 16],
     profile: BootstrapKdfProfile,
 ) -> Result<CloudSyncFrame, VaultError> {
-    payload.validate().map_err(|_| VaultError::Serialization)?;
-    let serialized =
-        Zeroizing::new(serde_json::to_vec(payload).map_err(|_| VaultError::Serialization)?);
+    let boxed = seal_capsule_box(master_password, recovery_key, payload, profile)?;
+    seal_capsule_object(recovery_key, &boxed, capsule_seq, object_id)
+}
+
+pub fn seal_capsule_object(
+    recovery_key: &[u8; 32],
+    boxed: &[u8],
+    capsule_seq: u64,
+    object_id: &[u8; 16],
+) -> Result<CloudSyncFrame, VaultError> {
+    if capsule_seq == 0 || boxed.is_empty() || boxed.len() > SYNC_INNER_BYTES - 3 {
+        return Err(VaultError::Serialization);
+    }
     let mut inner = Zeroizing::new(vec![0u8; SYNC_INNER_BYTES]);
-    let payload_len = u16::try_from(serialized.len()).map_err(|_| VaultError::Serialization)?;
-    let end = serialized
+    let payload_len = u16::try_from(boxed.len()).map_err(|_| VaultError::Serialization)?;
+    let end = boxed
         .len()
         .checked_add(3)
         .ok_or(VaultError::Serialization)?;
-    if end > inner.len() {
-        return Err(VaultError::Serialization);
-    }
     if let Some(kind) = inner.first_mut() {
         *kind = 0x01;
     }
@@ -837,7 +945,7 @@ pub fn seal_bootstrap_capsule_with_profile(
         length.copy_from_slice(&payload_len.to_le_bytes());
     }
     if let Some(destination) = inner.get_mut(3..end) {
-        destination.copy_from_slice(serialized.as_slice());
+        destination.copy_from_slice(boxed);
     }
     if let Some(padding) = inner.get_mut(end..) {
         getrandom::fill(padding).map_err(|_| VaultError::Rng)?;
@@ -850,7 +958,7 @@ pub fn seal_bootstrap_capsule_with_profile(
         *kind = 0x01;
     }
     if let Some(sequence) = descriptor.get_mut(8..16) {
-        sequence.copy_from_slice(&payload.capsule_seq.to_le_bytes());
+        sequence.copy_from_slice(&capsule_seq.to_le_bytes());
     }
     let (locator_info, locator_aad) = capsule_locator_parts(&channel, object_id, &salt);
     let locator = locator_seal(
@@ -860,12 +968,11 @@ pub fn seal_bootstrap_capsule_with_profile(
         &locator_aad,
         &descriptor,
     )?;
-    let parent = derive_bootstrap_key(master_password, recovery_key, &salt, profile)?;
     let mut body_info = Vec::new();
     append_parts(&mut body_info, &[CAPSULE_BODY_INFO, &channel, object_id]);
     seal_body(
         BodyContext {
-            parent_key: &parent,
+            parent_key: recovery_key,
             info: &body_info,
             aad_prefix: CAPSULE_BODY_AAD,
             aad_context: &[&channel],
@@ -881,23 +988,9 @@ pub fn open_bootstrap_capsule(
     master_password: &[u8],
     recovery_key: &[u8; 32],
     frame: &CloudSyncFrame,
-) -> Result<BootstrapPayload, VaultError> {
-    open_bootstrap_capsule_with_profile(
-        master_password,
-        recovery_key,
-        frame,
-        BootstrapKdfProfile::Production,
-    )
-}
-
-pub fn open_bootstrap_capsule_with_profile(
-    master_password: &[u8],
-    recovery_key: &[u8; 32],
-    frame: &CloudSyncFrame,
-    profile: BootstrapKdfProfile,
-) -> Result<BootstrapPayload, VaultError> {
+) -> Result<OpenedBootstrapCapsule, VaultError> {
     let channel = blind_channel_id(recovery_key).map_err(|_| VaultError::AuthenticationFailed)?;
-    open_bootstrap_capsule_at_channel(master_password, recovery_key, &channel, frame, profile)
+    open_bootstrap_capsule_at_channel(master_password, recovery_key, &channel, frame)
 }
 
 pub fn open_bootstrap_capsule_at_channel(
@@ -905,8 +998,7 @@ pub fn open_bootstrap_capsule_at_channel(
     recovery_key: &[u8; 32],
     expected_blind_channel: &[u8; 32],
     frame: &CloudSyncFrame,
-    profile: BootstrapKdfProfile,
-) -> Result<BootstrapPayload, VaultError> {
+) -> Result<OpenedBootstrapCapsule, VaultError> {
     let channel = blind_channel_id(recovery_key).map_err(|_| VaultError::AuthenticationFailed)?;
     if !bool::from(channel.ct_eq(expected_blind_channel)) {
         return Err(VaultError::AuthenticationFailed);
@@ -919,13 +1011,11 @@ pub fn open_bootstrap_capsule_at_channel(
     if bootstrap_capsule_locator(recovery_key, &frame.id, &prefix)?.is_none() {
         return Err(VaultError::AuthenticationFailed);
     }
-    let parent = derive_bootstrap_key(master_password, recovery_key, &salt, profile)
-        .map_err(|_| VaultError::AuthenticationFailed)?;
     let mut body_info = Vec::new();
     append_parts(&mut body_info, &[CAPSULE_BODY_INFO, &channel, &frame.id]);
     let inner = open_body(
         BodyContext {
-            parent_key: &parent,
+            parent_key: recovery_key,
             info: &body_info,
             aad_prefix: CAPSULE_BODY_AAD,
             aad_context: &[&channel],
@@ -945,16 +1035,20 @@ pub fn open_bootstrap_capsule_at_channel(
     if end > inner.len() {
         return Err(VaultError::AuthenticationFailed);
     }
-    let payload: BootstrapPayload =
-        serde_json::from_slice(inner.get(3..end).ok_or(VaultError::AuthenticationFailed)?)
-            .map_err(|_| VaultError::AuthenticationFailed)?;
-    payload.validate()?;
-    let located = bootstrap_capsule_locator(recovery_key, &frame.id, &prefix)?
+    let sealed_capsule_box = Zeroizing::new(
+        inner
+            .get(3..end)
+            .ok_or(VaultError::AuthenticationFailed)?
+            .to_vec(),
+    );
+    let payload = open_sealed_capsule_box(master_password, recovery_key, &sealed_capsule_box)?;
+    let capsule_seq = bootstrap_capsule_locator(recovery_key, &frame.id, &prefix)?
         .ok_or(VaultError::AuthenticationFailed)?;
-    if payload.capsule_seq != located {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    Ok(payload)
+    Ok(OpenedBootstrapCapsule {
+        payload,
+        capsule_seq,
+        sealed_capsule_box,
+    })
 }
 
 fn descriptor_bytes(kind: u8, shard_index: u16, shard_count: u16) -> Zeroizing<[u8; 16]> {
@@ -1739,41 +1833,4 @@ pub fn open_shared_folder_objects(
         });
     }
     Ok(output)
-}
-
-pub fn identity_seed_from_recovery(
-    root: &[u8; 32],
-) -> Result<crate::memory::LockedHybridSeed, VaultError> {
-    let mut pq_seed = Zeroizing::new([0u8; 64]);
-    let hkdf = Hkdf::<Sha384>::new(Some(b"coyote:v1:cnsa2:sync-identity-salt"), root);
-    hkdf.expand(
-        b"coyote:v1:cnsa2:sync-identity-mlkem1024",
-        pq_seed.as_mut_slice(),
-    )
-    .map_err(|_| VaultError::Crypto("hybrid identity expansion failed"))?;
-    let mut seed = Zeroizing::new([0u8; 96]);
-    if let Some(destination) = seed.get_mut(..32) {
-        destination.copy_from_slice(root);
-    }
-    if let Some(destination) = seed.get_mut(32..96) {
-        destination.copy_from_slice(pq_seed.as_slice());
-    }
-    crate::memory::LockedHybridSeed::from_mut_array(&mut seed)
-}
-
-pub fn identity_recovery_seed(
-    seed: &crate::memory::LockedHybridSeed,
-) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    let root = Zeroizing::new(bytes_to_array::<32>(
-        seed.expose()
-            .get(..32)
-            .ok_or(VaultError::AuthenticationFailed)?,
-    )?);
-    let reconstructed = identity_seed_from_recovery(&root)?;
-    if !bool::from(reconstructed.expose().ct_eq(seed.expose())) {
-        return Err(VaultError::Crypto(
-            "vault identity requires a sync recovery seed",
-        ));
-    }
-    Ok(root)
 }

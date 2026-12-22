@@ -52,7 +52,7 @@ cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --
 ### What You Get in the UI
 - **Two-Factor by Default, Zero Loose `.key` Files:** New vaults generate a 512-bit device key sealed directly into macOS Keychain, Windows DPAPI, or Linux Secret Service (with automatic `.key` fallback on headless Linux).
 - **Permanent Two-Factor Unlock:** Every human and YubiKey slot requires the Master Password and a random 512-bit device key. YubiKeys add hardware presence; they never replace the `.key`. Sealed OS-keychain storage is the default, with an explicit `0600` file fallback.
-- **One Recovery Kit:** A single zero-oracle `CYQ1` QR/text kit recovers a local vault and pairs new Cloud Sync devices. Password rotation re-masks the same seed; recovery-kit rotation changes the seed and cuts over to a new blind sync channel.
+- **One Immutable Recovery Kit:** A 37-byte `CYQ1` payload contains a version, a 256-bit recovery seed, and CRC-32—no password-derived material. Password-bound local and Cloud Sync capsules use the current Master Password, so password changes keep the same printed kit valid while rejecting the old password. Recovery-kit rotation changes the seed and cuts over to a new blind sync channel.
 - **Biometric & Hardware Unlock:** Touch ID, Windows Hello, Linux fingerprint/Polkit, YubiKey OTP, and FIDO2 `hmac-secret` add convenience or presence without weakening the mandatory device key.
 - **Rich Vault Items & Live 2FA:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, live RFC 6238 TOTP codes, and 20-entry CRDT password history.
 - **Encrypted Files & Blind Cloud-Folder Sync:** Store standalone files or login attachments (up to 4 MiB each). Personal and shared sync use flat pools of magic-free, uniformly sized 32 KiB `.bin` objects, quantized to multiples of 16 with random chaff. Providers such as iCloud Drive, Dropbox, Syncthing, or a NAS cannot distinguish capsules, record shards, attachments, and decoys by filename or length.
@@ -147,7 +147,7 @@ coyote delete <ITEM_UUID>
 # Unlock slots, master password rotation & Recovery QR
 coyote rotate-password
 coyote slot list
-coyote slot add --label "Backup YubiKey" --yubikey-slot 2 --new-yubikey-serial <SERIAL> --same-password --reuse-current-keyfiles
+coyote slot add --label "Backup YubiKey" --yubikey-slot 2 --new-yubikey-serial <SERIAL> --reuse-current-keyfiles
 coyote slot add --label "Emergency Key" --generate-key-file emergency.key
 coyote slot revoke <SLOT_UUID> [--allow-active]
 coyote keyfile generate emergency.key

@@ -1039,7 +1039,7 @@ function describeElement(el) {
 function createTauriHarness(doc) {
   const calls = [];
   const qrModules41 = Array.from({ length: 41 * 41 }, (_, i) => i % 5 === 0);
-  const validCyq1Key = "CYQ1-INMV-CMIA-ABGA-AAAB-AEAA-CAQD-AQCQ-MBYI-BEFA-WDAN-BYHU-EQSC-IJBE-EQSC-IJBE-EQSC-IJBE-EQSC-IJBE-EQSC-IJBE-EQSC-IJBE-EQQD-GX65-C";
+  const validCyq1Key = "CYQ1-AESCI-JBEEQ-SCIJB-EEQSC-IJBEE-QSCIJ-BEEQS-CIJBE-EQSCI-JBEEQ-SCJUX-5SAOA";
   const recoveryQr = () => ({
     compact_code: validCyq1Key.replaceAll("-", ""),
     grouped_code: validCyq1Key,
@@ -1440,13 +1440,11 @@ function createTauriHarness(doc) {
           keyfile_path: args.newKeyfilePath || null,
         };
       case "rotate_master_password":
-        return { slot_id: state.slots[0].slot_id, qr: recoveryQr() };
+        return { slot_id: state.slots[0].slot_id };
       case "inspect_recovery_qr":
         return {
           inspection: {
-            m_cost_kib: 19456,
-            t_cost: 1,
-            p_cost: 1,
+            version: 1,
           },
         };
       case "generate_recovery_qr":

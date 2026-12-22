@@ -277,17 +277,7 @@ pub fn aead_seal_with_subkey(
     plaintext: &[u8],
     caller_aad: &[u8],
 ) -> Result<DerivedAeadEnvelope, VaultError> {
-    aead_seal_with_subkey_internal(parent_key, domain_info, plaintext, caller_aad, None)
-}
-
-pub(crate) fn aead_seal_with_subkey_and_salt(
-    parent_key: &[u8; 32],
-    domain_info: &[u8],
-    plaintext: &[u8],
-    caller_aad: &[u8],
-    salt: &[u8; 32],
-) -> Result<DerivedAeadEnvelope, VaultError> {
-    aead_seal_with_subkey_internal(parent_key, domain_info, plaintext, caller_aad, Some(*salt))
+    aead_seal_with_subkey_internal(parent_key, domain_info, plaintext, caller_aad)
 }
 
 fn aead_seal_with_subkey_internal(
@@ -295,16 +285,9 @@ fn aead_seal_with_subkey_internal(
     domain_info: &[u8],
     plaintext: &[u8],
     caller_aad: &[u8],
-    salt_override: Option<[u8; 32]>,
 ) -> Result<DerivedAeadEnvelope, VaultError> {
-    let salt = match salt_override {
-        Some(salt) => salt,
-        None => {
-            let mut salt = [0u8; 32];
-            getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
-            salt
-        }
-    };
+    let mut salt = [0u8; 32];
+    getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|_| VaultError::Rng)?;
 
@@ -359,63 +342,88 @@ pub fn identity_seed_aad(version: u32) -> Vec<u8> {
     aad
 }
 
+pub fn derive_local_recovery_secret(
+    recovery_seed: &LockedKey,
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    let hkdf = Hkdf::<Sha384>::new(None, recovery_seed.expose());
+    let mut secret = Zeroizing::new([0u8; 32]);
+    hkdf.expand(
+        b"coyote:v1:cnsa2:recovery-local-secret",
+        secret.as_mut_slice(),
+    )
+    .map_err(|_| VaultError::Crypto("local recovery secret expansion failed"))?;
+    Ok(secret)
+}
+
 pub fn derive_local_recovery_kek(
     recovery_seed: &LockedKey,
-    header_recovery_salt: &[u8; 32],
+    master_password: &SecretString,
+    params: &KdfParams,
 ) -> Result<LockedKey, VaultError> {
-    let hkdf = Hkdf::<Sha384>::new(Some(header_recovery_salt), recovery_seed.expose());
+    params.validate()?;
+    let secret = derive_local_recovery_secret(recovery_seed)?;
+    let argon2 = Argon2::new_with_secret(
+        secret.as_slice(),
+        Algorithm::Argon2id,
+        Version::V0x13,
+        Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(48))
+            .map_err(|_| VaultError::Crypto("invalid local recovery Argon2id parameters"))?,
+    )
+    .map_err(|_| VaultError::Crypto("invalid local recovery secret configuration"))?;
+    let mut muk = Zeroizing::new([0u8; 48]);
+    argon2_hash_into_zeroized(
+        &argon2,
+        master_password.expose_secret().as_bytes(),
+        &params.salt,
+        muk.as_mut_slice(),
+    )?;
+    let hkdf = Hkdf::<Sha384>::new(Some(&params.salt), muk.as_slice());
     let mut key = Zeroizing::new([0u8; 32]);
     hkdf.expand(b"coyote:v1:cnsa2:recovery-local-kek", key.as_mut_slice())
         .map_err(|_| VaultError::Crypto("local recovery key expansion failed"))?;
     LockedKey::from_mut_array(&mut key)
 }
 
+fn local_recovery_aad(identity_commitment: &[u8; 48]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(48 + 48);
+    aad.extend_from_slice(b"coyote:v1:cnsa2:recovery-local-wrap");
+    aad.extend_from_slice(identity_commitment);
+    aad
+}
+
 pub fn wrap_recovery_dek(
     recovery_seed: &LockedKey,
+    master_password: &SecretString,
     dek: &LockedKey,
-    version: u32,
+    params: &KdfParams,
+    identity_commitment: &[u8; 48],
 ) -> Result<DerivedAeadEnvelope, VaultError> {
-    let mut salt = [0u8; 32];
-    getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
-    let key = derive_local_recovery_kek(recovery_seed, &salt)?;
-    let aad = [
-        b"coyote:v1:cnsa2:recovery-local-dek-aad:".as_slice(),
-        &version.to_le_bytes(),
-    ]
-    .concat();
-    let envelope = aead_seal_with_subkey_and_salt(
+    let key = derive_local_recovery_kek(recovery_seed, master_password, params)?;
+    aead_seal_with_subkey(
         key.expose(),
         b"coyote:v1:cnsa2:recovery-local-dek-subkey",
         dek.expose(),
-        &aad,
-        &salt,
-    )?;
-    if envelope.salt != salt {
-        return Err(VaultError::Crypto("local recovery salt mismatch"));
-    }
-    Ok(envelope)
+        &local_recovery_aad(identity_commitment),
+    )
 }
 
 pub fn unwrap_recovery_dek(
     recovery_seed: &LockedKey,
+    master_password: &SecretString,
     envelope: &DerivedAeadEnvelope,
-    version: u32,
+    params: &KdfParams,
+    identity_commitment: &[u8; 48],
 ) -> Result<LockedKey, VaultError> {
     if envelope.ciphertext.len() != 48 {
         return Err(VaultError::AuthenticationFailed);
     }
-    let key = derive_local_recovery_kek(recovery_seed, &envelope.salt)
+    let key = derive_local_recovery_kek(recovery_seed, master_password, params)
         .map_err(|_| VaultError::AuthenticationFailed)?;
-    let aad = [
-        b"coyote:v1:cnsa2:recovery-local-dek-aad:".as_slice(),
-        &version.to_le_bytes(),
-    ]
-    .concat();
     let plaintext = aead_open_with_subkey(
         key.expose(),
         b"coyote:v1:cnsa2:recovery-local-dek-subkey",
         envelope,
-        &aad,
+        &local_recovery_aad(identity_commitment),
     )?;
     let mut dek = Zeroizing::new(bytes_to_array::<32>(&plaintext)?);
     LockedKey::from_mut_array(&mut dek).map_err(|_| VaultError::AuthenticationFailed)

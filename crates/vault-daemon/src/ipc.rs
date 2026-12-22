@@ -35,7 +35,10 @@ use coyote_vault_core::{
         FileMetadataPatch, MAX_FILE_BYTES, NewFileInput, validate_filename, validate_mime_type,
     },
     hardware::{HardwareKeyProvider, YubiKeyConfig, YubiKeyOtpSlot},
-    keyfile::{MAX_KEYFILE_BYTES, derive_keyfiles_factor, generate_keyfile_bytes},
+    keyfile::{
+        MAX_KEYFILE_BYTES, derive_keyfile_slices_factor, derive_keyfiles_factor,
+        generate_keyfile_bytes,
+    },
     memory::LockedKey,
     pqc::RecipientKeyBundle,
     recovery_qr::{inspect_recovery_qr, open_recovery_qr},
@@ -1085,13 +1088,9 @@ fn process_request(
         }
         DaemonRequest::InspectVault { ref vault_path } => inspect_vault(inner, vault_path),
         DaemonRequest::InspectRecoveryQr { ref qr_code } => {
-            let header = inspect_recovery_qr(qr_code.as_str())?;
+            let version = inspect_recovery_qr(qr_code.as_str())?;
             Ok(DaemonResponse::RecoveryQrInspection {
-                inspection: RecoveryQrInspectionView {
-                    m_cost_kib: header.m_cost_kib,
-                    t_cost: header.t_cost,
-                    p_cost: header.p_cost,
-                },
+                inspection: RecoveryQrInspectionView { version },
             })
         }
         DaemonRequest::GenerateRecoveryQr { ref current } => {
@@ -1643,7 +1642,6 @@ fn process_request(
         DaemonRequest::AddUnlockSlot {
             ref label,
             ref current,
-            ref new_password,
             ref new_keyfile_path,
             generate_keyfile,
             reuse_current_keyfiles,
@@ -1655,7 +1653,6 @@ fn process_request(
             inner,
             label,
             current,
-            new_password,
             new_keyfile_path,
             generate_keyfile,
             reuse_current_keyfiles,
@@ -1994,10 +1991,9 @@ fn process_request(
         DaemonRequest::RotateRecoveryKit { ref current } => {
             rotate_recovery_kit(inner, current, now)
         }
-        DaemonRequest::CompactSyncDirectory {
-            ref sync_dir,
-            ref current,
-        } => compact_sync_directory(inner, sync_dir.as_ref(), current, now),
+        DaemonRequest::CompactSyncDirectory { ref sync_dir } => {
+            compact_sync_directory(inner, sync_dir.as_ref(), now)
+        }
         DaemonRequest::CompactTombstones { max_age_ms } => {
             let count = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.compact_tombstones(max_age_ms))?;
@@ -2237,12 +2233,10 @@ fn generate_recovery_qr(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
-    let password = SecretString::from(current.master_password.as_str().to_owned());
-    let params = fresh_kdf_params(inner)?;
     let slot_id = verified.slot.slot_id;
     let prepared = verified.prepared;
     let bundle = lock_session(inner)?.with_vault(now, |vault| {
-        vault.export_recovery_qr(prepared.factors(Some(slot_id))?, &password, params)
+        vault.export_recovery_qr(prepared.factors(Some(slot_id))?)
     })?;
     Ok(DaemonResponse::RecoveryQrGenerated {
         qr: recovery_qr_view(&bundle),
@@ -2476,12 +2470,50 @@ impl PreparedCredentials {
     }
 }
 
+fn verified_device_key_bytes(
+    current: &FactorCredentials,
+    keychain_material: Option<&str>,
+    expected_factor: &LockedKey,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let bytes = if let Some(material) = keychain_material {
+        Zeroizing::new(material.as_bytes().to_vec())
+    } else {
+        let path = current
+            .keyfile_paths
+            .first()
+            .or(current.default_keyfile_path.as_ref())
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > 4096
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        std::io::Read::take(fs::File::open(path)?, 4097)
+            .read_to_end(&mut bytes)
+            .map_err(VaultError::Io)?;
+        bytes
+    };
+    let factor = derive_keyfile_slices_factor(&[bytes.as_slice()])?;
+    if !bool::from(
+        factor
+            .expose()
+            .as_slice()
+            .ct_eq(expected_factor.expose().as_slice()),
+    ) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(bytes)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_unlock_slot(
     inner: &Arc<ServerInner>,
     label: &str,
     current: &FactorCredentials,
-    new_password: &Option<SensitiveString>,
     new_keyfile_path: &Option<PathBuf>,
     generate_keyfile: bool,
     reuse_current_keyfiles: bool,
@@ -2512,9 +2544,6 @@ fn add_unlock_slot(
             "a generated keyfile requires an output path".into(),
         ));
     }
-    if let Some(password) = new_password {
-        validate_master_password(password)?;
-    }
     let new_keyfile_path = new_keyfile_path
         .as_ref()
         .map(|path| resolve_path_preserving_leaf(path))
@@ -2536,21 +2565,26 @@ fn add_unlock_slot(
         yubikey_fido2,
     )?;
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
-    if let Some(password) = new_password {
-        let vault_path = lock_session(inner)?.current_vault_path(now)?;
-        distress::reject_distress_password(
-            &inner.state_dir,
-            inner.keychain.as_ref(),
-            &vault_path,
-            password.as_str(),
-        )?;
-    }
     let verified_slot = verified.slot;
     let keychain_material = match verified.keyfile_source {
         VerifiedKeyfileSource::Keychain(material) => Some(material),
         _ => None,
     };
     let prepared = verified.prepared;
+    let backup_bytes = if generate_keyfile {
+        let factor = prepared
+            .keyfile
+            .as_ref()
+            .or(prepared.default_keyfile.as_ref())
+            .ok_or(VaultError::AuthenticationFailed)?;
+        Some(verified_device_key_bytes(
+            current,
+            keychain_material.as_deref().map(String::as_str),
+            factor,
+        )?)
+    } else {
+        None
+    };
     let mut session = lock_session(inner)?;
     let vault_path = resolve_path_preserving_leaf(&session.current_vault_path(now)?)?;
     let runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
@@ -2573,19 +2607,16 @@ fn add_unlock_slot(
             "keyfile path overlaps protected daemon state",
         ));
     }
-    let slot_password = SecretString::from(
-        new_password
-            .as_ref()
-            .unwrap_or(&current.master_password)
-            .as_str()
-            .to_owned(),
-    );
+    let slot_password = SecretString::from(current.master_password.as_str().to_owned());
     let mut generated = false;
     let outcome = session.with_vault_mut(now, |vault| {
         vault.add_slot_with(prepared.factors(Some(verified_slot.slot_id))?, || {
             let keyfile_factor = if let Some(path) = &new_keyfile_path {
                 if generate_keyfile {
-                    write_new_private_file(path, generate_keyfile_bytes()?.as_bytes())?;
+                    let bytes = backup_bytes
+                        .as_deref()
+                        .ok_or(VaultError::AuthenticationFailed)?;
+                    write_new_private_file(path, bytes)?;
                     generated = true;
                 }
                 derive_keyfiles_factor(&[path.as_path()])?
@@ -2656,7 +2687,12 @@ fn rotate_master_password(
     let result = session.with_vault_mut(now, |vault| {
         let password = SecretString::from(new_password.as_str().to_owned());
         vault.rotate_slot_credentials(
-            prepared.factors(Some(slot.slot_id))?,
+            UnlockFactors {
+                master_password: &prepared.password,
+                keyfile_factor: current_keyfile,
+                hardware_provider: Some(prepared.provider.as_ref()),
+                target_slot_id: Some(slot.slot_id),
+            },
             NewSlotEnrollment {
                 label: slot.label,
                 master_password: &password,
@@ -2674,14 +2710,13 @@ fn rotate_master_password(
     }
     let rotation = result?;
     let slot_id = rotation.slot_id;
-    let qr = recovery_qr_view(&rotation.recovery_qr);
     drop(session);
     if let Err(error) = flush_sync_capsule(inner, now, false)
         && let Ok(mut slot) = inner.last_sync_error.lock()
     {
         *slot = Some(error.to_string());
     }
-    Ok(DaemonResponse::PasswordRotated { slot_id, qr })
+    Ok(DaemonResponse::PasswordRotated { slot_id })
 }
 
 fn revoke_slot(
@@ -3673,11 +3708,8 @@ fn bootstrap_vault_from_sync_dir(
     let (sync_dir, target) = validate_bootstrap_paths(inner, sync_dir, target_vault_path)?;
     let keyfile_path = bootstrap_keyfile_path(inner, &target, requested_keyfile_path, &sync_dir)?;
     let transport = BlindSyncPool::new(sync_dir.clone())?;
-    let unmasked = open_recovery_qr(
-        recovery_qr_code.as_str(),
-        &SecretString::from(master_password.as_str().to_owned()),
-    )?;
-    let channel = SyncChannelSecrets::from_recovery_seed(unmasked.seed.expose())?;
+    let recovery_seed = open_recovery_qr(recovery_qr_code.as_str())?;
+    let channel = SyncChannelSecrets::from_recovery_seed(recovery_seed.expose())?;
     let capsule = transport.read_capsule(&channel.sync_root_key)?;
     let profile = sync_bootstrap_profile(inner);
     let params = fresh_kdf_params(inner)?;
@@ -3687,7 +3719,7 @@ fn bootstrap_vault_from_sync_dir(
     let mut vault = Vault::create_from_bootstrap_capsule_with_profile(
         &target,
         master_password.as_str().as_bytes(),
-        &unmasked.seed,
+        &recovery_seed,
         &capsule,
         coyote_vault_core::storage::BootstrapOptions {
             kdf_params: params,
@@ -4144,11 +4176,8 @@ fn compact_pool(
 fn compact_sync_directory(
     inner: &Arc<ServerInner>,
     sync_dir: Option<&PathBuf>,
-    current: &FactorCredentials,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    validate_master_password(&current.master_password)?;
-    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let configured = inner
         .auto_sync
         .lock()
@@ -4161,14 +4190,8 @@ fn compact_sync_directory(
     let root = validate_sync_directory(inner, &path, now)?;
     let _ = sync_pool(inner, &root, false, None)?;
     let transport = BlindSyncPool::new(root)?;
-    let prepared = verified.prepared;
-    let slot_id = verified.slot.slot_id;
-    let capsule = lock_session(inner)?.with_vault(now, |vault| {
-        vault.prepare_sync_capsule_compaction(
-            prepared.factors(Some(slot_id))?,
-            sync_bootstrap_profile(inner),
-        )
-    })?;
+    let capsule =
+        lock_session(inner)?.with_vault(now, |vault| vault.prepare_sync_capsule_compaction())?;
     let (compacted_ops, reclaimed_blobs) = compact_pool(inner, &transport, false, Some(capsule))
         .map_err(|error| match error {
             VaultError::Io(error) => VaultError::Io(std::io::Error::new(
