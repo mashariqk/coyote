@@ -1053,20 +1053,38 @@ function createTauriHarness(doc) {
     biometricAvailable: true,
     biometricEnrolled: true,
     keychainEnrolled: true,
-    syncInitialized: false,
     distressConfigured: false,
     distressShreds: false,
-    autoSyncEnabled: false,
-    autoSyncDir: null,
+    failNextUnlock: false,
+    failCreateBiometric: false,
+    updateRequiredBytes: null,
     vaultGeneration: 1,
     nextDialogFile: "/Users/test/Documents/sample.txt",
     nextDialogSaveFile: "/Users/test/Documents/exported-output.txt",
-    nextDialogDir: "/Users/test/SyncFolder",
+    nextDialogDir: "/Users/test/iCloud/CoyoteVault",
+    profiles: [
+      {
+        profile_id: "77777777-7777-4777-8777-777777777777",
+        display_name: "Personal Vault",
+        data_dir: "/Users/test/iCloud/CoyoteVault",
+        blind_channel_id: "01".repeat(32),
+        last_opened_unix: 1700000900,
+        active: true,
+      },
+      {
+        profile_id: "88888888-8888-4888-8888-888888888888",
+        display_name: "Work Vault",
+        data_dir: "/Users/test/Dropbox/WorkVault",
+        blind_channel_id: "02".repeat(32),
+        last_opened_unix: 1700000800,
+        active: false,
+      },
+    ],
     preferences: {
+      last_profile_id: "77777777-7777-4777-8777-777777777777",
       clipboard_clear_seconds: 30,
       sidebar_collapsed: false,
       sort_by: "title_asc",
-      recent_vault_paths: ["/Users/test/.coyote/coyote.vault", "/Users/test/Documents/Work.vault"],
       lock_requires_password: false,
     },
     personalFolders: [
@@ -1214,6 +1232,18 @@ function createTauriHarness(doc) {
         parent_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
         trashed_at_unix: null,
       },
+      {
+        id: "12121212-1212-4212-8212-121212121212",
+        revision: 1,
+        filename: "trashed-secret.txt",
+        mime_type: "text/plain",
+        byte_len: 256,
+        notes: null,
+        updated_at_unix: 1700000550,
+        folder_id: null,
+        parent_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        trashed_at_unix: 1700000850,
+      },
     ],
   };
 
@@ -1225,15 +1255,17 @@ function createTauriHarness(doc) {
     switch (cmd) {
       case "desktop_bootstrap":
         return {
-          default_vault_path: "/Users/test/.coyote/coyote.vault",
-          suggested_init_vault_path: "/Users/test/.coyote/coyote-2.vault",
-          default_keyfile_path: "/Users/test/.coyote/coyote.key",
-          remembered_vault_path: "/Users/test/.coyote/coyote.vault",
+          profiles: state.profiles.map((p) => ({ ...p })),
+          remembered_profile_id: state.profiles[0]?.profile_id || null,
           home_dir: "/Users/test",
           platform: "macos",
           keychain_available: true,
           keychain_backend: "macos-keychain",
           preferences: { ...state.preferences },
+        };
+      case "list_profiles":
+        return {
+          profiles: state.profiles.map((p) => ({ ...p })),
         };
       case "daemon_status":
       case "ensure_daemon":
@@ -1249,24 +1281,29 @@ function createTauriHarness(doc) {
             relay_helper_available: false,
             unlocked_slot_id:
               state.sessionState === "unlocked" ? state.slots[0].slot_id : null,
-            vault_path: "/Users/test/.coyote/coyote.vault",
+            active_profile_id: state.profiles[0]?.profile_id || null,
+            active_profile_name: state.profiles[0]?.display_name || null,
+            data_dir: state.profiles[0]?.data_dir || null,
             item_count: state.sessionState === "unlocked" ? state.items.length : null,
             public_key_fingerprint:
               state.sessionState === "unlocked" ? "0123456789abcdef0123456789abcdef" : null,
             vault_generation: state.vaultGeneration,
-            auto_sync_enabled: state.autoSyncEnabled,
-            auto_sync_dir: state.autoSyncDir,
-            last_synced_unix: state.syncInitialized ? 1700000900 : null,
-            sync_initialized: state.syncInitialized,
+            last_synced_unix: 1700000900,
+            last_sync_error: null,
+            update_required_bytes: state.updateRequiredBytes,
             sync_capsule_rekey_pending: false,
             distress_pin_configured: state.sessionState === "unlocked" && state.distressConfigured,
             distress_shreds_vault_headers: state.sessionState === "unlocked" && state.distressShreds,
           },
         };
-      case "inspect_vault":
+      case "inspect_profile": {
+        const selected =
+          state.profiles.find((entry) => entry.profile_id === args.profileId) || state.profiles[0];
         return {
           inspection: {
-            vault_path: args.vaultPath || "/Users/test/.coyote/coyote.vault",
+            profile_id: selected?.profile_id || null,
+            display_name: selected?.display_name || "Personal Vault",
+            data_dir: selected?.data_dir || null,
             vault_exists: state.vaultExists,
             valid_vault: state.vaultExists,
             biometric_available: state.biometricAvailable,
@@ -1285,22 +1322,46 @@ function createTauriHarness(doc) {
             has_fido2_slot: false,
           },
         };
+      }
       case "path_is_regular_file":
         return true;
       case "save_desktop_preferences":
         state.preferences = { ...state.preferences, ...(args.preferences || {}) };
         return { ...state.preferences };
-      case "init_vault":
+      case "set_soft_lock_policy":
+        return {};
+      case "create_vault": {
         state.sessionState = "unlocked";
         state.vaultExists = true;
+        const bioDone = Boolean(args.enrollBiometric && !state.failCreateBiometric);
         return {
+          profile: {
+            profile_id: state.profiles[0].profile_id,
+            display_name: args.displayName || "Personal Vault",
+            data_dir: args.dataDir,
+            blind_channel_id: "01".repeat(32),
+            last_opened_unix: 1700001000,
+            active: true,
+          },
           slot_id: state.slots[0].slot_id,
-          keyfile_path: args.storeInKeychain ? null : args.keyfilePath || "/Users/test/coyote.key",
-          stored_in_keychain: Boolean(args.storeInKeychain),
-          public_key: { version: 1, suite: "X25519-ML-KEM-1024-HKDF-SHA384-AES-256-GCM", x25519_public_key: "A".repeat(43), mlkem1024_public_key: "B".repeat(2091) },
+          recovery_qr: recoveryQr(),
+          keyfile_path: args.rememberInKeychain ? null : args.keyfilePath || "/Users/test/coyote.key",
+          stored_in_keychain: Boolean(args.rememberInKeychain),
+          biometric_enrolled: bioDone,
+          public_key: {
+            version: 1,
+            suite: "X25519-ML-KEM-1024-HKDF-SHA384-AES-256-GCM",
+            max_supported_object_bytes: 524288,
+            x25519_public_key: "A".repeat(43),
+            mlkem1024_public_key: "B".repeat(2091),
+          },
         };
+      }
       case "unlock_vault":
-      case "unlock_biometric":
+        if (state.failNextUnlock) {
+          state.failNextUnlock = false;
+          throw new Error("authentication failed or vault data tampered");
+        }
         state.sessionState = "unlocked";
         return {
           slot_id: state.slots[0].slot_id,
@@ -1308,14 +1369,13 @@ function createTauriHarness(doc) {
           state: "unlocked",
           used_keychain: true,
         };
-      case "unlock_with_recovery_qr":
+      case "unlock_biometric":
         state.sessionState = "unlocked";
         return {
           slot_id: state.slots[0].slot_id,
           item_count: state.items.length,
           state: "unlocked",
-          restored_keyfile_path: args.restoreKeyfilePath || null,
-          stored_in_keychain: Boolean(args.enrollInKeychain),
+          used_keychain: true,
         };
       case "lock_vault":
         state.sessionState = args.hard ? "cold_locked" : "soft_locked";
@@ -1412,8 +1472,8 @@ function createTauriHarness(doc) {
       case "save_public_key":
       case "export_ssh_public_key":
       case "backup_keyfile":
+      case "export_device_key_backup":
       case "save_recovery_png":
-      case "save_sync_recovery_kit":
         return args.outPath || args.destPath || args.path || state.nextDialogSaveFile;
       case "list_folders":
         return { folders: state.sharedFolders.map((f) => ({ ...f })) };
@@ -1504,30 +1564,26 @@ function createTauriHarness(doc) {
           },
         };
       case "rotate_recovery_kit":
-        state.syncInitialized = true;
         return { qr: recoveryQr() };
-      case "init_cloud_sync":
-        state.syncInitialized = true;
-        state.autoSyncDir = args.syncDir;
-        state.autoSyncEnabled = args.enableAutoSync ?? state.autoSyncEnabled;
-        return {
-          sync_dir: args.syncDir,
-          blind_channel_id: "01".repeat(32),
-        };
       case "load_recovery_kit":
         return validCyq1Key;
-      case "bootstrap_vault_from_sync_dir":
+      case "connect_vault_data_folder":
         state.sessionState = "unlocked";
-        state.syncInitialized = true;
-        state.autoSyncEnabled = Boolean(args.enableAutoSync);
-        state.autoSyncDir = args.syncDir;
         return {
-          vault_path: args.targetVaultPath,
+          profile: {
+            profile_id: state.profiles[0].profile_id,
+            display_name: args.displayName || "Personal Vault",
+            data_dir: args.dataDir,
+            blind_channel_id: "01".repeat(32),
+            last_opened_unix: 1700001050,
+            active: true,
+          },
+          slot_id: state.slots[0].slot_id,
           imported_items: 3,
           imported_files: 1,
           used_keychain: Boolean(args.rememberInKeychain),
           biometric_enrolled: Boolean(args.enrollBiometric),
-          keyfile_path: null,
+          keyfile_path: args.rememberInKeychain ? null : args.keyfilePath || "/Users/test/coyote.key",
         };
       case "set_distress_pin":
         state.distressConfigured = true;
@@ -1537,38 +1593,24 @@ function createTauriHarness(doc) {
         state.distressConfigured = false;
         state.distressShreds = false;
         return {};
-      case "configure_auto_sync":
-        state.autoSyncEnabled = Boolean(args.enabled);
-        state.autoSyncDir = args.syncDir || state.autoSyncDir;
-        return {
-          enabled: state.autoSyncEnabled,
-          sync_dir: state.autoSyncDir,
-          last_synced_unix: 1700000950,
-          last_error: null,
-        };
-      case "get_auto_sync_status":
-        return {
-          enabled: state.autoSyncEnabled,
-          sync_dir: state.autoSyncDir,
-          last_synced_unix: 1700000950,
-          last_error: null,
-        };
-      case "sync_directory":
+      case "sync_data_directory":
         return { report: { inserted: 1, merged: 0, unchanged: 2, skipped_invalid: 0 } };
-      case "compact_sync_directory":
-        return { compacted_ops: 5, reclaimed_blobs: 1 };
+      case "compact_data_directory":
+        return { compacted_groups: 5, reclaimed_blobs: 1 };
       case "choose_file":
         return state.nextDialogFile;
       case "choose_save_file":
         return args.defaultName
           ? `/Users/test/Exports/${args.defaultName}`
           : state.nextDialogSaveFile;
+      case "choose_folder":
       case "choose_directory":
         return state.nextDialogDir;
       case "load_public_key":
         return {
           version: 1,
           suite: "X25519-ML-KEM-1024-HKDF-SHA384-AES-256-GCM",
+          max_supported_object_bytes: 524288,
           x25519_public_key: "A".repeat(43),
           mlkem1024_public_key: "B".repeat(2091),
         };
@@ -1762,7 +1804,7 @@ test("every <form>, <button>, and modal in index.html is bound by app.js", () =>
   assert.deepEqual([...unboundButtons], [], `Buttons missing click/submit bindings in app.js:\n  ${unboundButtons.join("\n  ")}`);
 
   const modals = document.querySelectorAll("#modal-backdrop > .modal");
-  assert.ok(modals.length >= 19, `Expected at least 19 modals in #modal-backdrop, found ${modals.length}`);
+  assert.ok(modals.length >= 16, `Expected at least 16 modals in #modal-backdrop, found ${modals.length}`);
   for (const modal of modals) {
     if (modal.id === "quick-access-modal") continue;
     const closeButtons = modal.querySelectorAll("[data-close-modal]");
@@ -1776,37 +1818,25 @@ test("every <form>, <button>, and modal in index.html is bound by app.js", () =>
 test("auth-screen modals, onboarding forms, and emergency recovery kit execute cleanly", async () => {
   const byId = (id) => document.getElementById(id);
 
-  // 1. Recovery QR Unlock Modal
-  byId("open-recovery-unlock").click();
-  await harness.flushAsync();
-  assert.equal(byId("recovery-qr-unlock-modal").hidden, false);
-  byId("recovery-code-input").value = harness.validCyq1Key;
-  byId("recovery-code-input").dispatchEvent(new DomEvent("input"));
-  await harness.flushAsync();
-  byId("recovery-master-password").value = "correct horse battery staple";
-  byId("recovery-unlock-submit").click();
-  await harness.flushAsync();
-  assert.ok(harness.calls.some((c) => c.cmd === "unlock_with_recovery_qr"));
+  // 0. Locked #vault-switcher is hidden on startup and profile quick-switch pills render when >1 profile exists
+  assert.equal(byId("vault-switcher").hidden, true);
+  assert.equal(byId("unlock-vault-quick-switch").hidden, false);
+  assert.equal(byId("unlock-vault-quick-switch").children.length, 2);
 
-  // Lock back to cold_locked to exercise Sync Bootstrap and Create New Vault
-  byId("lock-button").click();
+  // 1. Unified Connect Existing Vault Folder Modal (CYQ1 + Master Password)
+  byId("open-connect-vault").click();
   await harness.flushAsync();
-  harness.state.sessionState = "cold_locked";
+  assert.equal(byId("connect-vault-modal").hidden, false);
+  byId("choose-connect-data-dir").click();
+  await harness.flushAsync();
+  byId("load-connect-recovery-kit").click();
+  await harness.flushAsync();
+  byId("connect-master-password").value = "correct horse battery staple";
+  byId("connect-submit").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "connect_vault_data_folder"));
 
-  // 2. Sync Bootstrap Modal
-  byId("open-sync-bootstrap").click();
-  await harness.flushAsync();
-  assert.equal(byId("sync-bootstrap-modal").hidden, false);
-  byId("choose-bootstrap-sync-dir").click();
-  await harness.flushAsync();
-  byId("load-bootstrap-recovery-kit").click();
-  await harness.flushAsync();
-  byId("bootstrap-master-password").value = "correct horse battery staple";
-  byId("bootstrap-submit").click();
-  await harness.flushAsync();
-  assert.ok(harness.calls.some((c) => c.cmd === "bootstrap_vault_from_sync_dir"));
-
-  // Lock again to exercise Create New Vault (#init-form) -> Emergency modal
+  // Lock again to exercise Create New Vault (#init-form) requiring Vault Data Folder + biometric skip resilience
   byId("lock-button").click();
   await harness.flushAsync();
   harness.state.sessionState = "cold_locked";
@@ -1816,20 +1846,44 @@ test("auth-screen modals, onboarding forms, and emergency recovery kit execute c
   byId("init-password").dispatchEvent(new DomEvent("input"));
   byId("init-confirm").value = "correct horse battery staple";
   byId("init-confirm").dispatchEvent(new DomEvent("input"));
-  byId("init-enable-biometric").checked = false;
+  // Submitting without choosing a Vault Data Folder is blocked client-side before invoking create_vault
+  const createsBefore = harness.calls.filter((c) => c.cmd === "create_vault").length;
   byId("init-submit").click();
   await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "create_vault").length, createsBefore);
+  assert.equal(byId("init-error").hidden, false);
+
+  byId("choose-init-data-dir").click();
+  await harness.flushAsync();
+  harness.state.failCreateBiometric = true;
+  byId("init-enable-biometric").checked = true;
+  byId("init-submit").click();
+  await harness.flushAsync();
+  harness.state.failCreateBiometric = false;
+  assert.equal(harness.calls.filter((c) => c.cmd === "create_vault").length, createsBefore + 1);
   assert.equal(byId("emergency-keyfile-modal").hidden, false);
+  assert.ok(byId("notice-text").textContent.includes("Biometric unlock was skipped"));
   byId("emergency-ack").click();
   byId("emergency-ack").dispatchEvent(new DomEvent("change"));
   assert.equal(byId("emergency-continue").disabled, false);
   byId("emergency-continue").click();
   assert.equal(byId("emergency-keyfile-modal").hidden, true);
 
-  // Lock & test standard Master Password unlock (#unlock-form)
+  // Lock & verify failed unlock_vault scrubs clipboard WITHOUT calling inspect_profile (Distress PIN zero-giveaway)
   byId("lock-button").click();
   await harness.flushAsync();
   byId("show-password-unlock").click();
+  const inspectsBeforeFail = harness.calls.filter((c) => c.cmd === "inspect_profile").length;
+  const clearsBeforeFail = harness.calls.filter((c) => c.cmd === "clear_clipboard").length;
+  harness.state.failNextUnlock = true;
+  byId("unlock-password").value = "7391";
+  byId("unlock-submit").click();
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "inspect_profile").length, inspectsBeforeFail);
+  assert.equal(harness.calls.filter((c) => c.cmd === "clear_clipboard").length, clearsBeforeFail + 1);
+  assert.equal(byId("unlock-error").hidden, false);
+
+  // Standard Master Password unlock (#unlock-form)
   byId("unlock-password").value = "correct horse battery staple";
   byId("unlock-submit").click();
   await harness.flushAsync();
@@ -1907,14 +1961,29 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   assert.equal(byId("personal-folder-modal").hidden, true);
   assert.ok(harness.calls.some((c) => c.cmd === "create_personal_folder"));
 
-  // 5. Files View & #file-form
+  // 5. Files View & #file-form (trashed files are filtered out of #file-list)
   document.querySelector('[data-category="files"]').click();
   assert.equal(byId("files-view").hidden, false);
+  assert.equal(byId("file-list").children.length, 1);
   document.querySelector('[data-target="file-input"][data-picker="open"]').click();
   await harness.flushAsync();
   byId("file-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
   assert.ok(harness.calls.some((c) => c.cmd === "add_file"));
+
+  // 5b. Trash inspector hides #edit-item, #menu-attach-file, and #item-attachments; active items exclude trashed attachments
+  document.querySelector('[data-view="vault"][data-scope="trash"]').click();
+  await harness.flushAsync();
+  byId("item-list").children[0].click();
+  await harness.flushAsync();
+  assert.equal(byId("edit-item").hidden, true);
+  assert.equal(byId("menu-attach-file").hidden, true);
+  assert.equal(byId("item-attachments").hidden, true);
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  byId("item-list").children[0].click();
+  await harness.flushAsync();
+  assert.equal(byId("item-attachment-list").children.length, 1);
 
   // 6. Shared Folders View, #folder-create-form, and #invite-form
   byId("sidebar-new-shared").click();
@@ -1969,7 +2038,7 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   assert.equal(byId("add-yubikey-modal").hidden, true);
   assert.ok(harness.calls.some((c) => c.cmd === "add_unlock_slot"));
 
-  // 8c. Create Backup Keyfile
+  // 8c. Export .key Backup
   byId("backup-slot-open").click();
   assert.equal(byId("backup-keyfile-modal").hidden, false);
   document.querySelector('[data-target="backup-keyfile-path"][data-picker="save"]').click();
@@ -1978,6 +2047,7 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   byId("backup-keyfile-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
   assert.equal(byId("backup-keyfile-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "export_device_key_backup"));
 
   // 8d. Rotate Master Password
   byId("rotate-password-open").click();
@@ -2016,16 +2086,13 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   byId("finish-recovery-preview").click();
   assert.equal(byId("recovery-qr-preview-modal").hidden, true);
 
-  // Unified sync setup and recovery operations share one CYQ1 preview.
-  byId("open-sync-setup").click();
-  assert.equal(byId("sync-setup-modal").hidden, false);
-  byId("choose-setup-sync-dir").click();
+  // Vault Data Folder sync/compact and immutable CYQ1 view/rotate operations.
+  byId("sync-now-action").click();
   await harness.flushAsync();
-  byId("current-password").value = "new strong master passphrase";
-  byId("setup-sync-submit").click();
+  assert.ok(harness.calls.some((call) => call.cmd === "sync_data_directory"));
+  byId("compact-data-folder").click();
   await harness.flushAsync();
-  assert.ok(harness.calls.some((call) => call.cmd === "init_cloud_sync"));
-  assert.equal(byId("recovery-qr-preview-modal").hidden, true);
+  assert.ok(harness.calls.some((call) => call.cmd === "compact_data_directory"));
 
   byId("view-recovery-kit").click();
   assert.equal(byId("recovery-view-modal").hidden, false);
@@ -2057,13 +2124,39 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   await harness.flushAsync();
   assert.equal(byId("import-1pux-modal").hidden, true);
 
-  // Device-key removal is not offered; YubiKey enrollment retains the mandatory key.
+  // Device-key removal is never offered, even when multiple YubiKey slots are enrolled.
+  harness.state.slots.push(
+    {
+      slot_id: "66666666-6666-4666-8666-666666666666",
+      label: "YubiKey Primary",
+      requires_keyfile: true,
+      keychain_backed: true,
+      has_yubikey: true,
+      created_at_unix: 1700000300,
+      active: false,
+    },
+    {
+      slot_id: "76666666-6666-4666-8666-666666666666",
+      label: "YubiKey Backup",
+      requires_keyfile: true,
+      keychain_backed: true,
+      has_yubikey: true,
+      created_at_unix: 1700000400,
+      active: false,
+    }
+  );
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  document.querySelector('[data-view="security"]').click();
+  await harness.flushAsync();
   const securityText = byId("security-view").textContent;
   assert.equal(securityText.includes("Remove .key"), false);
   assert.equal(securityText.includes("Remove Device Key"), false);
   assert.equal(securityText.includes("permanently required"), true);
 
   // Arrow navigation cannot clobber an open editor or fire while a form control has focus.
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
   byId("new-item").click();
   document.querySelector('[data-new-type="login"]').click();
   byId("item-title").value = "Unsaved draft";
@@ -2071,6 +2164,9 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   assert.equal(byId("item-form").hidden, false);
   assert.equal(byId("item-title").value, "Unsaved draft");
   byId("cancel-item").click();
+
+  document.querySelector('[data-view="security"]').click();
+  await harness.flushAsync();
 
   // Both distress forms use the shared current-auth fields and park them on close.
   byId("set-distress-pin-open").click();
@@ -2093,24 +2189,36 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   assert.ok(harness.calls.some((call) => call.cmd === "clear_distress_pin"));
   assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
 
-  // Unlocked switching opens a safe recent-profile menu, not an immediate native picker.
-  const pickerCallsBeforeMenu = harness.calls.filter((call) => call.cmd === "choose_file").length;
+  // Unlocked switching opens a safe registered-profile popover menu, not an immediate native picker.
+  const pickerCallsBeforeMenu = harness.calls.filter(
+    (call) => call.cmd === "choose_file" || call.cmd === "choose_folder"
+  ).length;
   assert.equal(byId("vault-switcher").hidden, false);
   byId("vault-switcher").click();
   assert.equal(byId("vault-switcher-menu").hidden, false);
   assert.ok(byId("vault-switcher-menu").children.length >= 4);
+  assert.ok(byId("vault-switcher-menu").textContent.includes("Connect Existing Vault Folder…"));
+  assert.ok(byId("vault-switcher-menu").textContent.includes("Create New Vault…"));
   document.dispatchEvent(new DomEvent("keydown", { key: "Escape" }));
   assert.equal(byId("vault-switcher-menu").hidden, true);
-  assert.equal(harness.calls.filter((call) => call.cmd === "choose_file").length, pickerCallsBeforeMenu);
+  assert.equal(
+    harness.calls.filter((call) => call.cmd === "choose_file" || call.cmd === "choose_folder").length,
+    pickerCallsBeforeMenu
+  );
 
-  // Locked clicks are inert and never invoke the native file picker.
+  // Locked clicks are inert and never invoke native file/folder pickers.
   byId("lock-button").click();
   await harness.flushAsync();
   assert.equal(byId("vault-switcher").hidden, true);
-  const pickerCallsWhileLocked = harness.calls.filter((call) => call.cmd === "choose_file").length;
+  const pickerCallsWhileLocked = harness.calls.filter(
+    (call) => call.cmd === "choose_file" || call.cmd === "choose_folder"
+  ).length;
   byId("vault-switcher").click();
   await harness.flushAsync();
-  assert.equal(harness.calls.filter((call) => call.cmd === "choose_file").length, pickerCallsWhileLocked);
+  assert.equal(
+    harness.calls.filter((call) => call.cmd === "choose_file" || call.cmd === "choose_folder").length,
+    pickerCallsWhileLocked
+  );
   assert.equal(byId("vault-switcher-menu").hidden, true);
 
   assert.deepEqual(unhandledRejections, []);

@@ -1,6 +1,27 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Headless zero-knowledge, post-quantum cryptographic, and storage engine for Coyote.
+//!
+//! `coyote-vault-core` implements Coyote's transport-agnostic security core:
+//! - **Page-isolated secret memory (`memory`)**: Long-lived keys (`DEK`, `LockedHybridSeed`,
+//!   factor keys, and file keys) live inside 64 KiB page-aligned heap allocations pinned in
+//!   physical RAM via OS page locks and scrubbed before unlock and deallocation.
+//! - **CNSA 2.0 & hybrid post-quantum primitives (`crypto`, `pqc`)**: Argon2id (`V0x13`) with
+//!   possession-factor secrets bound into the RFC 9106 secret slot, single-use HKDF-SHA384
+//!   AES-256-GCM subkeys, and `X25519` + `ML-KEM-1024` hybrid key encapsulation.
+//! - **Mandatory 512-bit Device Key (`keyfile`, `hardware`)**: Every local SQLite cache slot
+//!   permanently binds both the Master Password and a non-zero 64-byte `.key` factor, with
+//!   optional YubiKey hardware presence layered on top as a third factor.
+//! - **Immutable 37-byte `CYQ1` Recovery Kit (`recovery_qr`)**: Paper/QR recovery seed with
+//!   pre-KDF IEEE CRC-32 validation and a pure-Rust ISO/IEC 18004 Version 6-M encoder.
+//! - **Uniform `512 KiB` Blind Sync Pool (`sync`)**: Magic-free `524,288`-byte encrypted
+//!   objects (`Quantum: 8`), HLC/CRDT field-level conflict resolution, content-addressed
+//!   attachment slices, and forward-compatible `object_bytes` anchors.
+//! - **Zero-metadata local SQLite cache (`storage`, `envelope`, `files`, `sharing`)**: Four
+//!   SQLite tables (`vault_header`, `vault_key_slots`, `vault_items`, `vault_blocks`) storing
+//!   512-byte-padded records and quantized decoy chaff with zero plaintext metadata columns.
+
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),

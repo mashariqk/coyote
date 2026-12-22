@@ -1,6 +1,21 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Symmetric AEAD envelopes, Argon2id + HKDF-SHA384 key derivation, and slot wrapping.
+//!
+//! Security invariants enforced by this module:
+//! 1. **Pre-KDF parameter bounds**: [`KdfParams::validate`] enforces memory, iteration,
+//!    parallelism, and total work-factor ceilings before allocating Argon2id memory blocks,
+//!    defeating pre-authentication OOM/CPU denial-of-service attacks.
+//! 2. **Mandatory 512-bit Device Key factor**: Every unlock slot permanently binds
+//!    [`FACTOR_KEYFILE`] into Argon2id's RFC 9106 secret slot (`composite_pepper`) and into
+//!    `AES-256-GCM` associated data ([`slot_dek_aad`]). Optional YubiKey challenge-response
+//!    output ([`FACTOR_YUBIKEY`]) is layered additively and never replaces `.key`.
+//! 3. **Single-use AEAD subkeys**: [`aead_seal_with_subkey`] samples a fresh 32-byte HKDF salt
+//!    and 12-byte nonce per encryption, derives a single-use 256-bit AES key via `HKDF-SHA384`,
+//!    and binds `caller_aad || salt || nonce` into AES-256-GCM Associated Data so two messages
+//!    are never encrypted under the same AES-256-GCM key.
+
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -20,21 +35,33 @@ use crate::{
     memory::{LockedHybridSeed, LockedKey},
 };
 
+/// Production Argon2id memory cost floor (`256 MiB`).
 pub const DEFAULT_M_COST_KIB: u32 = 262_144;
+/// Production Argon2id iteration count (`3` passes).
 pub const DEFAULT_T_COST: u32 = 3;
+/// Production Argon2id parallelism degree (`4` lanes).
 pub const DEFAULT_P_COST: u32 = 4;
+/// Minimum Argon2id memory cost permitted in fast integration tests (`19 MiB`, OWASP floor).
 pub const MIN_TEST_M_COST_KIB: u32 = 19_456;
+/// Maximum Argon2id memory cost accepted from untrusted headers (`1 GiB`).
 pub const MAX_M_COST_KIB: u32 = 1_048_576;
+/// Maximum Argon2id time cost accepted from untrusted headers.
 pub const MAX_T_COST: u32 = 16;
+/// Maximum Argon2id parallelism accepted from untrusted headers.
 pub const MAX_P_COST: u32 = 16;
+/// Upper bound on `m_cost_kib * t_cost` to prevent CPU/RAM exhaustion from crafted headers.
 pub const MAX_KDF_WORK_FACTOR_KIB: u64 = 8 * 1_048_576;
+/// Maximum UTF-8 byte length accepted for a Master Password or Distress PIN (`1 MiB`).
 pub const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
+/// Slot factor bitmask flag indicating the mandatory 512-bit `.key` Device Key factor.
 pub const FACTOR_KEYFILE: u8 = 0b0000_0001;
+/// Slot factor bitmask flag indicating an additive YubiKey hardware challenge-response factor.
 pub const FACTOR_YUBIKEY: u8 = 0b0000_0010;
 
 const IDENTITY_WRAP_INFO: &[u8] = b"coyote:v1:cnsa2:identity-wrap-subkey";
 const IDENTITY_SEED_AAD_PREFIX: &[u8] = b"coyote:v1:cnsa2:identity-seed-aad:";
 
+/// Argon2id (`V0x13`) cost parameters and 128-bit per-slot random salt.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KdfParams {
@@ -57,14 +84,17 @@ impl std::fmt::Debug for KdfParams {
 }
 
 impl KdfParams {
+    /// Generates production Argon2id parameters (`256 MiB`, `t = 3`, `p = 4`) with a fresh CSPRNG salt.
     pub fn new_default() -> Result<Self, VaultError> {
         Self::with_costs(DEFAULT_M_COST_KIB, DEFAULT_T_COST, DEFAULT_P_COST)
     }
 
+    /// Generates fast test Argon2id parameters (`19 MiB`, `t = 1`, `p = 1`) with a fresh CSPRNG salt.
     pub fn new_for_testing() -> Result<Self, VaultError> {
         Self::with_costs(MIN_TEST_M_COST_KIB, 1, 1)
     }
 
+    /// Builds validated Argon2id parameters with explicit cost values and a fresh CSPRNG salt.
     pub fn with_costs(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Result<Self, VaultError> {
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
@@ -78,6 +108,7 @@ impl KdfParams {
         Ok(params)
     }
 
+    /// Validates floor, ceiling, and aggregate work-factor bounds prior to running Argon2id.
     pub fn validate(&self) -> Result<(), VaultError> {
         let work_factor = u64::from(self.m_cost_kib).saturating_mul(u64::from(self.t_cost));
         if !(MIN_TEST_M_COST_KIB..=MAX_M_COST_KIB).contains(&self.m_cost_kib)
@@ -91,6 +122,7 @@ impl KdfParams {
         Ok(())
     }
 
+    /// Encodes `m_cost_kib || t_cost || p_cost || salt` into a fixed 28-byte little-endian blob.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(28);
         bytes.extend_from_slice(&self.m_cost_kib.to_le_bytes());
@@ -100,6 +132,8 @@ impl KdfParams {
         bytes
     }
 
+    /// Parses and validates a 28-byte canonical KDF header, collapsing malformed data into
+    /// [`VaultError::AuthenticationFailed`].
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
         if bytes.len() != 28 {
             return Err(VaultError::AuthenticationFailed);
@@ -123,6 +157,7 @@ impl KdfParams {
     }
 }
 
+/// Authenticated `AES-256-GCM` ciphertext paired with its per-message HKDF salt and nonce.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DerivedAeadEnvelope {
@@ -145,6 +180,7 @@ impl std::fmt::Debug for DerivedAeadEnvelope {
     }
 }
 
+/// Size-bounded Base64 serde adapter restricting record envelopes to `MAX_RECORD_CIPHERTEXT_BYTES`.
 pub(crate) mod record_envelope_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -271,6 +307,8 @@ fn authenticated_data(caller_aad: &[u8], salt: &[u8; 32], nonce: &[u8; 12]) -> V
     aad
 }
 
+/// Encrypts `plaintext` under a fresh single-use `HKDF-SHA384` subkey derived from `parent_key`,
+/// binding `caller_aad || salt || nonce` into `AES-256-GCM` Associated Data.
 pub fn aead_seal_with_subkey(
     parent_key: &[u8; 32],
     domain_info: &[u8],
@@ -312,6 +350,7 @@ fn aead_seal_with_subkey_internal(
     })
 }
 
+/// Decrypts and authenticates an [`aead_seal_with_subkey`] envelope into a zeroizing buffer.
 pub fn aead_open_with_subkey(
     parent_key: &[u8; 32],
     domain_info: &[u8],
@@ -335,6 +374,7 @@ pub fn aead_open_with_subkey(
     Ok(Zeroizing::new(plaintext))
 }
 
+/// Builds the domain-separated AAD for wrapping the 96-byte hybrid identity seed in `vault_header`.
 pub fn identity_seed_aad(version: u32) -> Vec<u8> {
     let mut aad = Vec::with_capacity(IDENTITY_SEED_AAD_PREFIX.len() + 4);
     aad.extend_from_slice(IDENTITY_SEED_AAD_PREFIX);
@@ -342,93 +382,10 @@ pub fn identity_seed_aad(version: u32) -> Vec<u8> {
     aad
 }
 
-pub fn derive_local_recovery_secret(
-    recovery_seed: &LockedKey,
-) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    let hkdf = Hkdf::<Sha384>::new(None, recovery_seed.expose());
-    let mut secret = Zeroizing::new([0u8; 32]);
-    hkdf.expand(
-        b"coyote:v1:cnsa2:recovery-local-secret",
-        secret.as_mut_slice(),
-    )
-    .map_err(|_| VaultError::Crypto("local recovery secret expansion failed"))?;
-    Ok(secret)
-}
-
-pub fn derive_local_recovery_kek(
-    recovery_seed: &LockedKey,
-    master_password: &SecretString,
-    params: &KdfParams,
-) -> Result<LockedKey, VaultError> {
-    params.validate()?;
-    let secret = derive_local_recovery_secret(recovery_seed)?;
-    let argon2 = Argon2::new_with_secret(
-        secret.as_slice(),
-        Algorithm::Argon2id,
-        Version::V0x13,
-        Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(48))
-            .map_err(|_| VaultError::Crypto("invalid local recovery Argon2id parameters"))?,
-    )
-    .map_err(|_| VaultError::Crypto("invalid local recovery secret configuration"))?;
-    let mut muk = Zeroizing::new([0u8; 48]);
-    argon2_hash_into_zeroized(
-        &argon2,
-        master_password.expose_secret().as_bytes(),
-        &params.salt,
-        muk.as_mut_slice(),
-    )?;
-    let hkdf = Hkdf::<Sha384>::new(Some(&params.salt), muk.as_slice());
-    let mut key = Zeroizing::new([0u8; 32]);
-    hkdf.expand(b"coyote:v1:cnsa2:recovery-local-kek", key.as_mut_slice())
-        .map_err(|_| VaultError::Crypto("local recovery key expansion failed"))?;
-    LockedKey::from_mut_array(&mut key)
-}
-
-fn local_recovery_aad(identity_commitment: &[u8; 48]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(48 + 48);
-    aad.extend_from_slice(b"coyote:v1:cnsa2:recovery-local-wrap");
-    aad.extend_from_slice(identity_commitment);
-    aad
-}
-
-pub fn wrap_recovery_dek(
-    recovery_seed: &LockedKey,
-    master_password: &SecretString,
-    dek: &LockedKey,
-    params: &KdfParams,
-    identity_commitment: &[u8; 48],
-) -> Result<DerivedAeadEnvelope, VaultError> {
-    let key = derive_local_recovery_kek(recovery_seed, master_password, params)?;
-    aead_seal_with_subkey(
-        key.expose(),
-        b"coyote:v1:cnsa2:recovery-local-dek-subkey",
-        dek.expose(),
-        &local_recovery_aad(identity_commitment),
-    )
-}
-
-pub fn unwrap_recovery_dek(
-    recovery_seed: &LockedKey,
-    master_password: &SecretString,
-    envelope: &DerivedAeadEnvelope,
-    params: &KdfParams,
-    identity_commitment: &[u8; 48],
-) -> Result<LockedKey, VaultError> {
-    if envelope.ciphertext.len() != 48 {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let key = derive_local_recovery_kek(recovery_seed, master_password, params)
-        .map_err(|_| VaultError::AuthenticationFailed)?;
-    let plaintext = aead_open_with_subkey(
-        key.expose(),
-        b"coyote:v1:cnsa2:recovery-local-dek-subkey",
-        envelope,
-        &local_recovery_aad(identity_commitment),
-    )?;
-    let mut dek = Zeroizing::new(bytes_to_array::<32>(&plaintext)?);
-    LockedKey::from_mut_array(&mut dek).map_err(|_| VaultError::AuthenticationFailed)
-}
-
+/// Computes the 48-byte `SHA-384` commitment over `vault_header`'s wrapped identity envelope.
+///
+/// Every unlock slot, manifest, and local distress verifier binds this commitment into its AAD
+/// or HKDF context so cross-vault row swaps fail authentication deterministically.
 pub fn identity_envelope_commitment(
     version: u32,
     wrapped_identity: &DerivedAeadEnvelope,
@@ -445,6 +402,7 @@ pub fn identity_envelope_commitment(
     output
 }
 
+/// Encrypts the 96-byte `X25519 + ML-KEM-1024` hybrid seed under the local `DEK`.
 pub fn wrap_hybrid_seed(
     dek: &LockedKey,
     hybrid_seed: &LockedHybridSeed,
@@ -458,6 +416,7 @@ pub fn wrap_hybrid_seed(
     )
 }
 
+/// Decrypts the 96-byte hybrid identity seed into a 64 KiB page-locked [`LockedHybridSeed`].
 pub fn unwrap_hybrid_seed(
     dek: &LockedKey,
     envelope: &DerivedAeadEnvelope,
@@ -484,6 +443,8 @@ pub(crate) fn bytes_to_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Va
     <[u8; N]>::try_from(bytes).map_err(|_| VaultError::AuthenticationFailed)
 }
 
+/// Combines the mandatory 512-bit `.key` factor (and optional YubiKey factor) into a 32-byte
+/// page-locked pepper bound into Argon2id's RFC 9106 secret slot.
 pub fn derive_composite_pepper(
     salt: &[u8; 16],
     keyfile_factor: &LockedKey,
@@ -507,6 +468,8 @@ pub fn derive_composite_pepper(
     Ok((factor_mask, LockedKey::from_mut_array(&mut pepper)?))
 }
 
+/// Runs Argon2id using an explicit `Zeroizing<Vec<Block>>` arena so working memory is scrubbed
+/// deterministically before returning to the allocator.
 pub(crate) fn argon2_hash_into_zeroized(
     argon2: &Argon2<'_>,
     password: &[u8],
@@ -520,6 +483,8 @@ pub(crate) fn argon2_hash_into_zeroized(
         .map_err(|_| VaultError::Crypto("Argon2id derivation failed"))
 }
 
+/// Derives a single-slot Key Encryption Key (`KEK`) from `master_password` and `composite_pepper`
+/// via `Argon2id(V0x13, 48B MUK) -> HKDF-SHA384`.
 pub fn derive_slot_kek(
     master_password: &SecretString,
     composite_pepper: &LockedKey,
@@ -548,6 +513,7 @@ pub fn derive_slot_kek(
     LockedKey::from_mut_array(&mut kek)
 }
 
+/// Metadata bound into a key slot's `AES-256-GCM` Associated Data when wrapping the local `DEK`.
 pub struct SlotBinding<'a> {
     pub version: u32,
     pub slot_id: &'a Uuid,
@@ -557,14 +523,16 @@ pub struct SlotBinding<'a> {
     pub identity_commitment: &'a [u8; 48],
 }
 
+/// Constructs canonical Associated Data for a `vault_key_slots` row, rejecting any slot that
+/// lacks the mandatory [`FACTOR_KEYFILE`] bit with [`VaultError::AuthenticationFailed`].
 pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
-    if binding.factor_mask == 0 || binding.factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0 {
-        return Err(VaultError::Crypto("invalid slot factor mask"));
+    if binding.factor_mask & FACTOR_KEYFILE == 0
+        || binding.factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0
+    {
+        return Err(VaultError::AuthenticationFailed);
     }
     if (binding.factor_mask & FACTOR_YUBIKEY != 0) != binding.yubikey.is_some() {
-        return Err(VaultError::Crypto(
-            "slot factor mask does not match YubiKey binding presence",
-        ));
+        return Err(VaultError::AuthenticationFailed);
     }
     let mut aad = Vec::new();
     aad.extend_from_slice(b"coyote:v1:cnsa2:slot-dek-aad:");
@@ -586,6 +554,7 @@ pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
     Ok(aad)
 }
 
+/// Wraps the local `DEK` under a slot's `KEK` and full [`SlotBinding`] AAD.
 pub fn wrap_slot_dek(
     kek: &LockedKey,
     dek: &LockedKey,
@@ -600,6 +569,7 @@ pub fn wrap_slot_dek(
     )
 }
 
+/// Unwraps the local `DEK` from a `vault_key_slots` row into a page-pinned [`LockedKey`].
 pub fn unwrap_slot_dek(
     kek: &LockedKey,
     envelope: &DerivedAeadEnvelope,
@@ -608,7 +578,7 @@ pub fn unwrap_slot_dek(
     if envelope.ciphertext.len() != 32 + 16 {
         return Err(VaultError::AuthenticationFailed);
     }
-    let aad = slot_dek_aad(binding).map_err(|_| VaultError::AuthenticationFailed)?;
+    let aad = slot_dek_aad(binding)?;
     let plaintext = aead_open_with_subkey(
         kek.expose(),
         b"coyote:v1:cnsa2:slot-dek-wrap-subkey",
@@ -623,6 +593,7 @@ pub fn unwrap_slot_dek(
     LockedKey::from_mut_array(&mut dek)
 }
 
+/// Encrypted per-slot human label and creation timestamp stored exclusively inside [`SlotsManifest`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SlotMetadata {
@@ -643,14 +614,17 @@ impl std::fmt::Debug for SlotMetadata {
     }
 }
 
+/// `DEK`-encrypted manifest stored in `vault_header.wrapped_slots_manifest` (512-byte padded).
+///
+/// Binds every active `vault_key_slots` row via `all_slots_sha384`, holds the immutable 32-byte
+/// `CYQ1` `recovery_seed`, and persists the vault's mandatory [`crate::sync::CloudSyncState`].
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SlotsManifest {
     pub version: u32,
     pub recovery_seed: [u8; 32],
     pub slots: Vec<SlotMetadata>,
-    #[zeroize(skip)]
-    pub sync_state: Option<Box<crate::sync::CloudSyncState>>,
+    pub sync_state: Box<crate::sync::CloudSyncState>,
 }
 
 impl std::fmt::Debug for SlotsManifest {
@@ -663,6 +637,7 @@ impl std::fmt::Debug for SlotsManifest {
     }
 }
 
+/// Builds the AAD binding `SlotsManifest` to the vault identity commitment and exact `vault_key_slots` table digest.
 pub fn slots_manifest_aad(
     version: u32,
     identity_commitment: &[u8; 48],
@@ -676,6 +651,7 @@ pub fn slots_manifest_aad(
     aad
 }
 
+/// Pads [`SlotsManifest`] to a 512-byte boundary and seals it under `DEK`.
 pub fn wrap_slots_manifest(
     dek: &LockedKey,
     version: u32,
@@ -694,6 +670,7 @@ pub fn wrap_slots_manifest(
     )
 }
 
+/// Decrypts, unpads, and deserializes [`SlotsManifest`], verifying the `vault_key_slots` table digest.
 pub fn unwrap_slots_manifest(
     dek: &LockedKey,
     envelope: &DerivedAeadEnvelope,

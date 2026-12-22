@@ -1,6 +1,17 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Localdaemon library (`coyoted`) owning OS biometrics, keychains, profiles, Distress PINs,
+//! `512 KiB` blind sync directory transport, and authenticated local IPC.
+//!
+//! Architectural boundaries:
+//! - Secrets cross IPC exclusively inside single-use `HKDF-SHA384` `AES-256-GCM` envelopes bound
+//!   to per-connection UUIDs and monotonic sequence numbers (`ipc`, `protocol`).
+//! - Every vault profile maps a canonical user-chosen Vault Data Folder (`data_dir`) to a private
+//!   `0600` local SQLite cache under `state_dir/vaults/<profile_id>.vault` (`profiles`).
+//! - Hardware keys, OS keychains, and OS biometrics live strictly in `coyote-vault-daemon` and
+//!   never leak platform dependencies into `coyote-vault-core`.
+
 #![forbid(unsafe_code)]
 
 pub mod biometrics;
@@ -9,6 +20,7 @@ pub mod hardware;
 pub mod import_1pux;
 pub mod ipc;
 pub mod keychain;
+pub mod profiles;
 pub mod protocol;
 pub mod session;
 pub mod sync_transport;
@@ -16,8 +28,10 @@ pub mod sync_transport;
 pub use base64;
 pub use coyote_vault_core::{crypto, memory, recovery_qr, sync};
 pub use ipc::{DaemonClient, DaemonClientError, DaemonServer, ServerConfig};
+pub use profiles::{VaultProfileEntry, VaultProfileRegistry};
 pub use protocol::{
-    DaemonRequest, DaemonResponse, DaemonStatus, SessionState, extract_valid_recovery_qr,
+    DaemonErrorKind, DaemonRequest, DaemonResponse, DaemonStatus, SessionState, VaultProfileView,
+    extract_valid_recovery_qr,
 };
 pub use secrecy;
 pub use serde;

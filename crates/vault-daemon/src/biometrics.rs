@@ -1,6 +1,17 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Split-secret persistent biometric unlock slots for macOS Touch ID, Windows Hello, and Linux.
+//!
+//! Biometric enrollment splits slot possession across two independent halves:
+//! 1. An OS-gated 32-byte secret managed by [`BiometricProvider`] (Touch ID Keychain item on
+//!    macOS, Windows Hello + DPAPI on Windows, Polkit + Secret Service on Linux), and
+//! 2. A separate `0600` local `.bio` split-key file inside `state_dir/biometrics/` (plus optional
+//!    YubiKey hardware touch).
+//!
+//! Compromising either half alone cannot unwrap the vault's `DEK`, and Emergency Distress PIN
+//! execution destroys both halves simultaneously.
+
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
@@ -469,7 +480,8 @@ fn random_uuid() -> Result<Uuid, VaultError> {
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 
-pub(crate) fn create_private_directory(path: &Path) -> Result<(), VaultError> {
+/// Creates a `0700` private directory on disk while refusing symbolic links.
+pub fn create_private_directory(path: &Path) -> Result<(), VaultError> {
     if let Ok(metadata) = fs::symlink_metadata(path)
         && (metadata.file_type().is_symlink() || !metadata.is_dir())
     {

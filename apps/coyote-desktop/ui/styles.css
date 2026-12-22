@@ -164,7 +164,8 @@ textarea { resize: vertical; line-height: 1.6; }
 .auth-tabs button { border: 0; background: transparent; color: #93a7be; padding: 10px; }
 .auth-tabs button.active { background: #21364d; color: #f1f6fd; }
 .vault-profile { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 5px 3px 17px; }
-.vault-profile strong { color: #e7efff; font-size: 15px; letter-spacing: -.015em; }
+.vault-profile strong { display: block; color: #e7efff; font-size: 15px; letter-spacing: -.015em; }
+.vault-profile .profile-data-dir { display: block; font-size: 11px; margin-top: 3px; overflow-wrap: anywhere; }
 .vault-profile .link-button { font-size: 11px; }
 .sync-onboarding-card { padding: 16px; margin: 18px 0; border: 1px solid #6497db42; border-radius: 12px; background: linear-gradient(125deg, #1c33533b, #203d3833); }
 .sync-onboarding-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -453,14 +454,13 @@ tbody tr:hover { background: #1c2b3e; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 .sync-bootstrap-entry { margin: 0 0 16px; }
-#sync-recovery-qr-canvas { display: block; width: min(100%, 420px); height: auto; margin: 16px auto; background: #fff; border-radius: 12px; }
-#sync-recovery-key-text { overflow-wrap: anywhere; text-align: center; }
-#bootstrap-recovery-key { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: 0.02em; }
-#bootstrap-key-validity[data-valid="true"] { color: #63d6ad; }
-#bootstrap-key-validity[data-valid="false"] { color: #edb163; }
-#cloud-sync-status-pill { display: block; margin: 12px 0; }
+#connect-recovery-key { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: 0.02em; }
+#connect-key-validity[data-valid="true"] { color: #63d6ad; }
+#connect-key-validity[data-valid="false"] { color: #edb163; }
+#data-folder-status-pill { display: block; margin: 12px 0; }
+#data-folder-path { overflow-wrap: anywhere; font-size: 11px; margin-bottom: 6px; }
+#data-folder-sync-status { margin: 6px 0 14px; }
 .brand-mark, .auth-brand-mark, .empty-shield { background: linear-gradient(145deg, #243f5e, #142238); border: 1px solid #446383; box-shadow: inset 0 1px #ffffff1c, 0 12px 35px #0003; }
-#cloud-sync-setup, #cloud-sync-active { margin: 12px 0; }
 
 @media print {
   html, body { height: auto !important; overflow: visible !important; background: #fff !important; color: #000 !important; }

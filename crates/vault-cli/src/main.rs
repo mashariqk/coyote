@@ -1,6 +1,18 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Headless `coyote` command-line interface, interactive TTY secret prompting, hardware-token
+//! enrollment, and profile-backed Vault Data Folder management.
+//!
+//! Architecture & CLI hygiene invariants:
+//! - Every vault is initialized against a mandatory Vault Data Folder (`coyote init --data-dir <DIR>`),
+//!   storing its local SQLite `.vault` cache privately inside `state_dir/vaults/<profile_id>.vault`
+//!   and tracking profiles in `state_dir/profiles.json`.
+//! - Passwords, Distress PINs, FIDO2 PINs, and `CYQ1` recovery codes are never accepted via argv or
+//!   environment variables; interactive commands read via `rpassword` on echo-disabled TTYs.
+//! - Every human and YubiKey slot permanently requires the 512-bit (`.key`) Device Key, and `.key`
+//!   paths resolving inside any Vault Data Folder are strictly rejected.
+
 #[cfg(feature = "kdbx-import")]
 mod import_kdbx;
 
@@ -30,41 +42,51 @@ use coyote_vault_core::{
     },
     hardware::{HardwareKeyProvider, YubiKeyConfig, YubiKeyOtpSlot},
     keyfile::{
-        MAX_KEYFILE_BYTES, check_keyfile_permissions, derive_keyfiles_factor,
-        generate_keyfile_bytes,
+        MAX_KEYFILE_BYTES, check_keyfile_permissions, derive_keyfile_slices_factor,
+        derive_keyfiles_factor, generate_keyfile_bytes,
     },
     memory::LockedKey,
     pqc::RecipientKeyBundle,
-    recovery_qr::{open_recovery_qr, render_qr_unicode},
+    recovery_qr::{open_recovery_qr, render_qr_unicode, seal_recovery_seed},
     sharing::{FolderInviteEnvelope, SharedFolderSyncBundle},
     storage::{
         KeySlotSummary, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault,
         validate_folder_name, validate_slot_label,
     },
+    sync::{
+        CloudSyncFrame, MAX_APPLIED_OP_IDS, SYNC_CHURN_CHAFF_COUNT, derive_sync_root_key,
+        new_chaff_object_with_bytes, open_cas_blob,
+    },
 };
 use coyote_vault_daemon::{
-    DaemonClient, DaemonRequest, DaemonResponse,
+    DaemonClient, DaemonErrorKind, DaemonRequest, DaemonResponse, VaultProfileEntry,
+    VaultProfileRegistry,
     biometrics::{
-        BiometricProvider, SystemBiometricProvider, enroll_biometric_slot, revoke_biometric_slot,
-        unlock_with_biometric_slot,
+        BiometricProvider, SystemBiometricProvider, create_private_directory,
+        enroll_biometric_slot, revoke_biometric_slot, unlock_with_biometric_slot,
     },
     hardware::SystemHardwareProvider,
-    ipc::{default_runtime_dir, default_state_dir},
+    ipc::{DaemonClientError, default_runtime_dir, default_state_dir},
     keychain::{
         KeychainProvider, SystemKeychainProvider, keychain_directory, load_slot_locked_key,
     },
-    protocol::FactorCredentials,
-    sync_transport::{
-        BlindSyncPool, is_invalid_peer_bundle_error, load_auto_sync_settings,
-        store_auto_sync_settings,
+    profiles::{
+        default_profile_cache_path, default_profile_key_path, derive_default_display_name,
+        keys_directory, profiles_file_path, reject_key_path_inside_data_dirs,
+        resolve_connect_data_dir, validate_data_dir_isolation, validate_profile_display_name,
+        vaults_directory,
     },
+    protocol::FactorCredentials,
+    sync_transport::{BlindSyncPool, is_invalid_peer_bundle_error, read_sync_object_for_bytes},
 };
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const NOTICE_TEXT: &str = include_str!("../NOTICE");
-const DEFAULT_KEYFILE: &str = "coyote.key";
+const UPDATE_REQUIRED_BANNER: &str =
+    "This vault folder uses a newer Coyote storage format. Update Coyote to continue syncing.";
+const DATA_DIR_GUIDANCE: &str = "Choose a Vault Data Folder. Pick a folder inside iCloud Drive, Dropbox, OneDrive, Syncthing, or a network drive to sync across devices and back up automatically, or pick a local folder for single-device storage.";
 const FIDO2_RP_ID: &str = "coyote.local";
 
 #[derive(Debug, Parser)]
@@ -76,8 +98,12 @@ const FIDO2_RP_ID: &str = "coyote.local";
     after_help = NOTICE_TEXT
 )]
 struct Cli {
-    #[arg(long, global = true, default_value = "coyote.vault")]
-    vault: PathBuf,
+    /// Vault profile name, UUID, or Vault Data Folder path (defaults to most recently opened).
+    #[arg(short = 'p', long, global = true)]
+    profile: Option<String>,
+    /// Optional explicit SQLite cache file override for headless integration testing.
+    #[arg(long, global = true, hide = true)]
+    cache_path: Option<PathBuf>,
     #[arg(short = 'k', long, global = true)]
     key_file: Vec<PathBuf>,
     #[arg(long, global = true)]
@@ -179,17 +205,47 @@ struct RichItemOptions {
 #[derive(Debug, Subcommand)]
 enum Command {
     Notice,
+    Profiles,
+    #[command(
+        about = "Create a new vault backed by a Vault Data Folder",
+        long_about = DATA_DIR_GUIDANCE
+    )]
     Init {
+        #[arg(long, help = DATA_DIR_GUIDANCE)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long, default_value = "primary")]
         label: String,
         #[arg(long)]
         generate_key_file: bool,
-        #[arg(long, conflicts_with_all = ["key_file", "generate_key_file"])]
+        #[arg(long, conflicts_with_all = ["key_file", "generate_key_file", "no_keychain"])]
         keychain: bool,
+        #[arg(long, conflicts_with = "keychain")]
+        no_keychain: bool,
+        #[arg(long)]
+        save_kit: Option<PathBuf>,
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
         yubikey_slot: Option<u8>,
         #[arg(long, conflicts_with = "yubikey_slot")]
         yubikey_fido2: bool,
+    },
+    #[command(
+        about = "Connect an existing Vault Data Folder or recover this device with CYQ1 + Master Password"
+    )]
+    Connect {
+        #[arg(long, help = DATA_DIR_GUIDANCE)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        code_file: Option<PathBuf>,
+        #[arg(long, conflicts_with = "no_keychain")]
+        keychain: bool,
+        #[arg(long, conflicts_with = "keychain")]
+        no_keychain: bool,
+        #[arg(long)]
+        stdin: bool,
     },
     Keyfile {
         #[command(subcommand)]
@@ -222,7 +278,7 @@ enum Command {
     },
     Sync {
         #[command(subcommand)]
-        command: SyncCommand,
+        command: Option<SyncCommand>,
     },
     Folder {
         #[command(subcommand)]
@@ -363,19 +419,15 @@ enum KeyfileCommand {
     Generate {
         path: PathBuf,
     },
+    ExportBackup {
+        #[arg(long)]
+        out: PathBuf,
+    },
     QrExport {
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long)]
         acknowledge_tradeoff: bool,
-    },
-    QrRecover {
-        #[arg(long)]
-        code_file: Option<PathBuf>,
-        #[arg(long, default_value = DEFAULT_KEYFILE, conflicts_with = "keychain")]
-        restore_out: Option<PathBuf>,
-        #[arg(long)]
-        keychain: bool,
     },
 }
 
@@ -415,33 +467,8 @@ enum SlotCommand {
 
 #[derive(Debug, Subcommand)]
 enum SyncCommand {
-    Init {
-        #[arg(long)]
-        dir: PathBuf,
-        #[arg(long)]
-        save_kit: Option<PathBuf>,
-        #[arg(long)]
-        no_auto_sync: bool,
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    Bootstrap {
-        #[arg(long)]
-        dir: PathBuf,
-        #[arg(long)]
-        no_keychain: bool,
-        #[arg(long)]
-        no_auto_sync: bool,
-        #[arg(long)]
-        stdin: bool,
-    },
-    Dir {
-        dir: PathBuf,
-    },
-    Compact {
-        #[arg(long)]
-        dir: Option<PathBuf>,
-    },
+    Now,
+    Compact,
 }
 
 #[derive(Debug, Subcommand)]
@@ -481,7 +508,7 @@ enum FolderCommand {
     SyncDir {
         folder_id: Uuid,
         #[arg(long)]
-        dir: PathBuf,
+        dir: Option<PathBuf>,
     },
 }
 
@@ -588,14 +615,7 @@ enum DaemonCommand {
         no_soft_biometric: bool,
     },
     Status,
-    AutoSync {
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        #[arg(long)]
-        disable: bool,
-        #[command(subcommand)]
-        command: Option<AutoSyncCommand>,
-    },
+    Profiles,
     Unlock {
         #[arg(long)]
         biometric: bool,
@@ -627,11 +647,6 @@ enum DaemonCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
-enum AutoSyncCommand {
-    Status,
-}
-
 struct NewSlotOptions<'a> {
     label: &'a str,
     new_key_files: &'a [PathBuf],
@@ -644,6 +659,7 @@ struct NewSlotOptions<'a> {
 
 struct Session {
     vault: Vault,
+    profile: VaultProfileEntry,
     master_password: SecretString,
     keyfile_factor: LockedKey,
     raw_keyfile_material: Option<Zeroizing<String>>,
@@ -653,39 +669,52 @@ struct Session {
 fn main() -> anyhow::Result<()> {
     disable_core_dumps()?;
     let cli = Cli::parse();
+    if let Err(error) = run_cli(&cli) {
+        if error
+            .downcast_ref::<VaultError>()
+            .is_some_and(|err| matches!(err, VaultError::UpdateRequired { .. }))
+            || error
+                .downcast_ref::<DaemonClientError>()
+                .is_some_and(|err| err.kind() == Some(DaemonErrorKind::UpdateRequired))
+        {
+            eprintln!("{UPDATE_REQUIRED_BANNER}");
+            bail!("{UPDATE_REQUIRED_BANNER}");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn run_cli(cli: &Cli) -> anyhow::Result<()> {
     match &cli.command {
         Command::Notice => {
             print!("{NOTICE_TEXT}");
             Ok(())
         }
+        Command::Profiles => list_cli_profiles(cli),
         Command::Keyfile {
             command: KeyfileCommand::Generate { path },
         } => {
+            let state_dir = cli_sync_state_dir(cli)?;
+            let registry = VaultProfileRegistry::load(&state_dir)?;
+            reject_key_path_inside_data_dirs(path, None, &registry)?;
+            let resolved = resolve_with_existing_ancestor(path)?;
+            reject_key_path_inside_data_dirs(&resolved, None, &registry)?;
             validate_parent_dir(path)?;
             generate_keyfile(path)?;
             println!("Generated keyfile: {}", path.display());
             Ok(())
         }
         Command::Keyfile {
+            command: KeyfileCommand::ExportBackup { out },
+        } => export_keyfile_backup_cli(cli, out),
+        Command::Keyfile {
             command:
                 KeyfileCommand::QrExport {
                     out,
                     acknowledge_tradeoff,
                 },
-        } => export_recovery_qr(&cli, out.as_deref(), *acknowledge_tradeoff),
-        Command::Keyfile {
-            command:
-                KeyfileCommand::QrRecover {
-                    code_file,
-                    restore_out,
-                    keychain,
-                },
-        } => recover_recovery_qr(
-            &cli,
-            code_file.as_deref(),
-            restore_out.as_deref(),
-            *keychain,
-        ),
+        } => export_recovery_qr(cli, out.as_deref(), *acknowledge_tradeoff),
         Command::ImportKdbx {
             kdbx_path,
             kdbx_key_file,
@@ -701,19 +730,50 @@ fn main() -> anyhow::Result<()> {
             }
             #[cfg(feature = "kdbx-import")]
             {
+                if let Some(cache_override) = cli.cache_path.as_deref()
+                    && let Ok(metadata) = fs::metadata(cache_override)
+                    && !metadata.is_file()
+                {
+                    bail!(
+                        "vault path is not a regular file: {}",
+                        cache_override.display()
+                    );
+                }
+                let preliminary_vault_path = cli
+                    .cache_path
+                    .clone()
+                    .or_else(|| {
+                        resolve_cli_profile(cli)
+                            .ok()
+                            .map(|profile| profile.cache_vault_path)
+                    })
+                    .unwrap_or_else(|| PathBuf::from(".coyote-dry-run.vault"));
                 import_kdbx::validate_kdbx_paths(
                     kdbx_path,
                     kdbx_key_file.as_deref(),
-                    &cli.vault,
+                    &preliminary_vault_path,
                     &cli.key_file,
                 )?;
                 if !*dry_run {
-                    let metadata = fs::metadata(&cli.vault).with_context(|| {
-                        format!("vault does not exist: {}", cli.vault.display())
+                    let profile = resolve_cli_profile(cli)?;
+                    let metadata = fs::metadata(&profile.cache_vault_path).with_context(|| {
+                        format!(
+                            "vault cache does not exist: {}",
+                            profile.cache_vault_path.display()
+                        )
                     })?;
                     if !metadata.is_file() {
-                        bail!("vault path is not a regular file: {}", cli.vault.display());
+                        bail!(
+                            "vault path is not a regular file: {}",
+                            profile.cache_vault_path.display()
+                        );
                     }
+                    import_kdbx::validate_kdbx_paths(
+                        kdbx_path,
+                        kdbx_key_file.as_deref(),
+                        &profile.cache_vault_path,
+                        &cli.key_file,
+                    )?;
                 }
                 let batch = import_kdbx::extract_kdbx_interactive(
                     kdbx_path,
@@ -748,7 +808,7 @@ fn main() -> anyhow::Result<()> {
                     );
                     return Ok(());
                 }
-                let mut session = unlock_session(&cli)?;
+                let mut session = unlock_session(cli)?;
                 let imported_count = batch.records.len();
                 let imported_attachments = batch.imported_attachments;
                 let skipped_recycle_bin = batch.skipped_recycle_bin;
@@ -759,6 +819,7 @@ fn main() -> anyhow::Result<()> {
                     .zip(batch.attachments)
                     .collect();
                 session.vault.import_entries_with_attachments(&entries)?;
+                flush_cli_mutation_to_data_dir(&mut session)?;
                 println!(
                     "Imported {} entries and {} attachments (skipped {} recycle-bin entries)",
                     imported_count, imported_attachments, skipped_recycle_bin
@@ -773,33 +834,61 @@ fn main() -> anyhow::Result<()> {
             skip_trashed,
             dry_run,
         } => import_1pux_cli(
-            &cli,
+            cli,
             input_path,
             !*no_vault_folders,
             !*skip_archived,
             !*skip_trashed,
             *dry_run,
         ),
-        Command::Biometric { command } => biometric_command(&cli, command),
-        Command::Distress { command } => distress_command(&cli, command),
-        Command::Daemon { command } => daemon_command(&cli, command),
-        Command::Sync { command } => sync_command(&cli, command),
-        Command::Folder { command } => folder_command(&cli, command),
-        Command::PersonalFolder { command } => personal_folder_command(&cli, command),
-        Command::File { command } => file_command(&cli, command),
+        Command::Biometric { command } => biometric_command(cli, command),
+        Command::Distress { command } => distress_command(cli, command),
+        Command::Daemon { command } => daemon_command(cli, command),
+        Command::Sync { command } => sync_command(cli, command.as_ref()),
+        Command::Folder { command } => folder_command(cli, command),
+        Command::PersonalFolder { command } => personal_folder_command(cli, command),
+        Command::File { command } => file_command(cli, command),
         Command::Init {
+            data_dir,
+            name,
             label,
             generate_key_file,
             keychain,
+            no_keychain,
+            save_kit,
             yubikey_slot,
             yubikey_fido2,
         } => init(
-            &cli,
-            label,
-            *generate_key_file,
-            *keychain,
-            *yubikey_slot,
-            *yubikey_fido2,
+            cli,
+            InitCliOptions {
+                data_dir,
+                name: name.as_deref(),
+                label,
+                generate_key_file: *generate_key_file,
+                explicit_keychain: *keychain,
+                no_keychain: *no_keychain,
+                save_kit: save_kit.as_deref(),
+                yubikey_slot: *yubikey_slot,
+                yubikey_fido2: *yubikey_fido2,
+            },
+        ),
+        Command::Connect {
+            data_dir,
+            name,
+            code_file,
+            keychain,
+            no_keychain,
+            stdin,
+        } => connect_cli(
+            cli,
+            ConnectCliOptions {
+                data_dir,
+                name: name.as_deref(),
+                code_file: code_file.as_deref(),
+                explicit_keychain: *keychain,
+                no_keychain: *no_keychain,
+                use_stdin: *stdin,
+            },
         ),
         Command::Add {
             title,
@@ -814,7 +903,7 @@ fn main() -> anyhow::Result<()> {
             personal_folder,
             generate_ssh_key,
         } => add_cli_item(
-            &cli,
+            cli,
             title,
             username.as_deref(),
             *item_type,
@@ -847,7 +936,7 @@ fn main() -> anyhow::Result<()> {
             clear_tags,
             link_fields,
         } => update_cli_item(
-            &cli,
+            cli,
             id,
             title.as_deref(),
             username.as_deref(),
@@ -868,11 +957,12 @@ fn main() -> anyhow::Result<()> {
             link_fields,
         ),
         Command::List { folder, item_type } => {
-            let session = unlock_session(&cli)?;
+            let session = unlock_session(cli)?;
             for summary in session
                 .vault
                 .list_summaries()?
                 .into_iter()
+                .filter(|summary| summary.trashed_at_unix.is_none())
                 .filter(|summary| folder.is_none_or(|folder| summary.folder_id == Some(folder)))
                 .filter(|summary| {
                     item_type.is_none_or(|item_type| summary.item_type == item_type.core())
@@ -900,7 +990,7 @@ fn main() -> anyhow::Result<()> {
             reveal,
             password_only,
         } => {
-            let session = unlock_session(&cli)?;
+            let session = unlock_session(cli)?;
             let record = session.vault.get_item(id)?;
             if *password_only {
                 let mut stdout = std::io::stdout();
@@ -919,23 +1009,24 @@ fn main() -> anyhow::Result<()> {
             }
             print_record_details(&session.vault, id, &record, *reveal)
         }
-        Command::Totp { id, code_only } => totp_cli_item(&cli, id, *code_only),
-        Command::History { id, reveal, clear } => history_cli_item(&cli, id, *reveal, *clear),
+        Command::Totp { id, code_only } => totp_cli_item(cli, id, *code_only),
+        Command::History { id, reveal, clear } => history_cli_item(cli, id, *reveal, *clear),
         Command::Delete { id } => {
-            let mut session = unlock_session(&cli)?;
+            let mut session = unlock_session(cli)?;
             session.vault.delete_item(id)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Deleted {id}");
             Ok(())
         }
-        Command::Trash { command } => trash_cli_command(&cli, command),
-        Command::RotatePassword => rotate_password(&cli),
-        Command::RecoveryKit => export_recovery_qr(&cli, None, true),
-        Command::RotateRecoveryKit => rotate_recovery_cli(&cli),
+        Command::Trash { command } => trash_cli_command(cli, command),
+        Command::RotatePassword => rotate_password(cli),
+        Command::RecoveryKit => export_recovery_qr(cli, None, true),
+        Command::RotateRecoveryKit => rotate_recovery_cli(cli),
         Command::ExportPubkey { out } => {
             if let Some(path) = out {
-                validate_json_output(&cli, path)?;
+                validate_json_output(cli, path)?;
             }
-            let session = unlock_session(&cli)?;
+            let session = unlock_session(cli)?;
             let bundle = RecipientKeyBundle::from_public_key(session.vault.public_key());
             let json = serde_json::to_string_pretty(&bundle)?;
             if let Some(path) = out {
@@ -949,7 +1040,7 @@ fn main() -> anyhow::Result<()> {
         Command::Slot {
             command: SlotCommand::List,
         } => {
-            let session = unlock_session(&cli)?;
+            let session = unlock_session(cli)?;
             let active = session.vault.unlocked_via_slot_id();
             for slot in session.vault.list_slots()? {
                 print_slot(&slot, active);
@@ -968,7 +1059,7 @@ fn main() -> anyhow::Result<()> {
                     yubikey_fido2,
                 },
         } => slot_add(
-            &cli,
+            cli,
             NewSlotOptions {
                 label,
                 new_key_files,
@@ -986,7 +1077,7 @@ fn main() -> anyhow::Result<()> {
                     allow_active,
                 },
         } => {
-            let mut session = unlock_session(&cli)?;
+            let mut session = unlock_session(cli)?;
             let active = session.vault.unlocked_via_slot_id();
             if *slot_id == active && !*allow_active {
                 bail!(
@@ -1037,7 +1128,7 @@ fn main() -> anyhow::Result<()> {
             } else {
                 session.vault.revoke_slot(factors, slot_id)?;
             }
-            if !target_is_biometric && let Ok(keychain) = system_keychain(&cli) {
+            if !target_is_biometric && let Ok(keychain) = system_keychain(cli) {
                 let _ = keychain.delete_slot_key(slot_id);
             }
             println!("Revoked unlock slot {slot_id}");
@@ -1046,14 +1137,61 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+fn list_cli_profiles(cli: &Cli) -> anyhow::Result<()> {
+    let state_dir = cli_sync_state_dir(cli)?;
+    let registry = VaultProfileRegistry::load(&state_dir)?;
+    for entry in registry.ordered() {
+        println!(
+            "{} | {} | {} | opened {}",
+            entry.profile_id,
+            sanitize_terminal_line(&entry.display_name),
+            sanitize_terminal_line(&entry.data_dir.display().to_string()),
+            entry.last_opened_unix
+        );
+    }
+    Ok(())
+}
+
+fn resolve_cli_profile(cli: &Cli) -> anyhow::Result<VaultProfileEntry> {
+    let state_dir = cli_sync_state_dir(cli)?;
+    let registry = VaultProfileRegistry::load(&state_dir)?;
+    let mut entry = if let Some(selector) = cli.profile.as_deref() {
+        registry
+            .find_by_selector(selector)
+            .cloned()
+            .ok_or_else(|| anyhow!("no registered vault profile matches '{selector}'"))?
+    } else if let Some(cache_path) = cli.cache_path.as_deref() {
+        registry
+            .find_by_cache_path(cache_path)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "no registered vault profile matches cache path {}",
+                    cache_path.display()
+                )
+            })?
+    } else {
+        registry.most_recent().cloned().ok_or_else(|| {
+            anyhow!(
+                "no vault profile configured yet; run 'coyote init --data-dir <DIR>' or 'coyote connect --data-dir <DIR>'"
+            )
+        })?
+    };
+    if let Some(cache_override) = cli.cache_path.as_ref() {
+        entry.cache_vault_path = resolve_with_existing_ancestor(cache_override)?;
+    }
+    Ok(entry)
+}
+
 fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> {
     let state_dir = cli_sync_state_dir(cli)?;
     let keychain = SystemKeychainProvider::new(state_dir.clone());
     let session = unlock_session(cli)?;
+    let vault_path = &session.profile.cache_vault_path;
     match command {
         DistressCommand::Status => {
             let (configured, shreds) = coyote_vault_daemon::distress::configuration_status(
-                &state_dir, &keychain, &cli.vault,
+                &state_dir, &keychain, vault_path,
             )?;
             println!("Distress PIN configured: {configured}");
             println!("Irrevocably shred vault headers: {shreds}");
@@ -1073,16 +1211,16 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
                 .map(|slot| slot.slot_id)
                 .collect();
             let mut keyfile_paths = cli.key_file.clone();
-            if keyfile_paths.is_empty() {
-                let default = PathBuf::from(DEFAULT_KEYFILE);
-                if default.is_file() {
-                    keyfile_paths.push(default);
-                }
+            let default_key = default_profile_key_path(&state_dir, &session.profile.profile_id);
+            if default_key.is_file() {
+                keyfile_paths.push(default_key);
             }
+            keyfile_paths.sort();
+            keyfile_paths.dedup();
             coyote_vault_daemon::distress::set_distress_pin(
                 &state_dir,
                 &keychain,
-                &cli.vault,
+                vault_path,
                 session.master_password.expose_secret(),
                 pin.as_str(),
                 *shred_vault_headers,
@@ -1093,7 +1231,7 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
             println!("Distress PIN configured");
         }
         DistressCommand::Clear => {
-            coyote_vault_daemon::distress::clear_distress_pin(&state_dir, &keychain, &cli.vault)?;
+            coyote_vault_daemon::distress::clear_distress_pin(&state_dir, &keychain, vault_path)?;
             println!("Distress PIN cleared");
         }
     }
@@ -1101,11 +1239,7 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
 }
 
 fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()> {
-    let state_dir = cli
-        .state_dir
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(default_state_dir)?;
+    let state_dir = cli_sync_state_dir(cli)?;
     if state_dir.symlink_metadata().is_ok() && !state_dir.is_dir() {
         bail!("state path is not a directory: {}", state_dir.display());
     }
@@ -1164,9 +1298,10 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
             Ok(())
         }
         BiometricCommand::Unlock => {
+            let profile = resolve_cli_profile(cli)?;
             let provider = SystemHardwareProvider::new(cli.yubikey_serial);
             let vault = unlock_with_biometric_slot(
-                &cli.vault,
+                &profile.cache_vault_path,
                 &state_dir,
                 &biometric,
                 cli.target_slot_id,
@@ -1207,7 +1342,6 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
 }
 
 fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
-    let vault_path = absolute_path(&cli.vault);
     let runtime_dir = cli
         .runtime_dir
         .clone()
@@ -1230,11 +1364,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             bail!("coyoted is already running");
         }
         let daemon = locate_coyoted()?;
-        let state_dir = cli
-            .state_dir
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(default_state_dir)?;
+        let state_dir = cli_sync_state_dir(cli)?;
         if state_dir.symlink_metadata().is_ok() && !state_dir.is_dir() {
             bail!("state path is not a directory: {}", state_dir.display());
         }
@@ -1295,14 +1425,17 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                     sanitize_terminal_line(&status.biometric_backend)
                 );
                 println!("Biometric available: {}", status.biometric_available);
+                if let Some(name) = &status.active_profile_name {
+                    println!("Profile: {}", sanitize_terminal_line(name));
+                }
+                if let Some(dir) = &status.data_dir {
+                    println!(
+                        "Vault Data Folder: {}",
+                        sanitize_terminal_line(&dir.display().to_string())
+                    );
+                }
                 if let Some(slot) = status.unlocked_slot_id {
                     println!("Slot: {slot}");
-                }
-                if let Some(path) = &status.vault_path {
-                    println!(
-                        "Vault: {}",
-                        sanitize_terminal_line(&path.display().to_string())
-                    );
                 }
                 if let Some(count) = status.item_count {
                     println!("Items: {count}");
@@ -1313,18 +1446,37 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                         sanitize_terminal_line(fingerprint)
                     );
                 }
+                if status.update_required_bytes.is_some() {
+                    println!("{UPDATE_REQUIRED_BANNER}");
+                }
             }
             Ok(())
         }
-        DaemonCommand::AutoSync {
-            dir,
-            disable,
-            command,
-        } => auto_sync_cli(cli, dir.as_ref(), *disable, command.as_ref()),
+        DaemonCommand::Profiles => {
+            if let DaemonResponse::Profiles { ref profiles } =
+                client.request_detailed(&DaemonRequest::ListProfiles)?
+            {
+                for profile in profiles {
+                    println!(
+                        "{} | {} | {}{}",
+                        profile.profile_id,
+                        sanitize_terminal_line(&profile.display_name),
+                        sanitize_terminal_line(&profile.data_dir.display().to_string()),
+                        if profile.active { " [ACTIVE]" } else { "" }
+                    );
+                }
+            }
+            Ok(())
+        }
         DaemonCommand::Unlock {
             biometric,
             yubikey_fido2,
         } => {
+            let requested_profile_id = if cli.profile.is_some() || cli.cache_path.is_some() {
+                Some(resolve_cli_profile(cli)?.profile_id)
+            } else {
+                None
+            };
             let pin = if *yubikey_fido2 {
                 let raw_pin = read_tty_line_hidden("YubiKey FIDO2 PIN (leave empty if none): ")?;
                 Some(coyote_vault_daemon::protocol::SensitiveString::new(
@@ -1335,7 +1487,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             };
             let request = if *biometric {
                 DaemonRequest::UnlockWithBiometric {
-                    vault_path: vault_path.clone(),
+                    profile_id: requested_profile_id,
                     slot_id: cli.target_slot_id,
                     yubikey_serial: cli.yubikey_serial,
                     fido2_pin: pin,
@@ -1344,13 +1496,16 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 let password = read_password("Master Password: ")?;
                 let keyfile_paths = daemon_keyfile_paths(cli);
                 DaemonRequest::UnlockWithFactors {
-                    vault_path: vault_path.clone(),
+                    profile_id: requested_profile_id,
                     credentials: FactorCredentials {
                         master_password: coyote_vault_daemon::protocol::SensitiveString::new(
                             password.expose_secret(),
                         ),
                         keyfile_paths,
-                        default_keyfile_path: daemon_default_keyfile_path(cli),
+                        default_keyfile_path: daemon_default_keyfile_path(
+                            cli,
+                            requested_profile_id,
+                        ),
                         use_yubikey: cli.yubikey || *yubikey_fido2,
                         yubikey_serial: cli.yubikey_serial,
                         fido2_pin: pin,
@@ -1526,13 +1681,18 @@ fn system_keychain(cli: &Cli) -> anyhow::Result<SystemKeychainProvider> {
     Ok(SystemKeychainProvider::new(state_dir))
 }
 
-fn daemon_default_keyfile_path(cli: &Cli) -> Option<PathBuf> {
-    let default = PathBuf::from(DEFAULT_KEYFILE);
-    if cli.key_file.is_empty() && default.is_file() {
-        Some(absolute_path(&default))
-    } else {
-        None
+fn daemon_default_keyfile_path(cli: &Cli, profile_id: Option<Uuid>) -> Option<PathBuf> {
+    if !cli.key_file.is_empty() {
+        return None;
     }
+    let state_dir = cli_sync_state_dir(cli).ok()?;
+    let target_id = profile_id.or_else(|| {
+        VaultProfileRegistry::load(&state_dir)
+            .ok()
+            .and_then(|reg| reg.most_recent().map(|entry| entry.profile_id))
+    })?;
+    let path = default_profile_key_path(&state_dir, &target_id);
+    path.is_file().then_some(path)
 }
 
 fn absolute_path(path: &Path) -> PathBuf {
@@ -1661,6 +1821,7 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
                 parent_id: *attach,
                 bytes: &bytes,
             })?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("{file_id}");
             Ok(())
         }
@@ -1669,10 +1830,16 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
             attached_to,
         } => {
             let session = unlock_session(cli)?;
-            for file in session.vault.list_files()?.into_iter().filter(|file| {
-                folder.is_none_or(|folder| file.folder_id == Some(folder))
-                    && attached_to.is_none_or(|parent| file.parent_id == Some(parent))
-            }) {
+            for file in session
+                .vault
+                .list_files()?
+                .into_iter()
+                .filter(|file| file.trashed_at_unix.is_none())
+                .filter(|file| {
+                    folder.is_none_or(|folder| file.folder_id == Some(folder))
+                        && attached_to.is_none_or(|parent| file.parent_id == Some(parent))
+                })
+            {
                 println!(
                     "{} | {} | {} | {} bytes{}",
                     file.id,
@@ -1775,6 +1942,7 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
                     parent_id,
                 },
             )?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Updated {file_id} to revision {revision}");
             Ok(())
         }
@@ -1799,12 +1967,14 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
                 mime.clone(),
                 current_unix_seconds()?,
             )?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Replaced {file_id} at revision {revision}");
             Ok(())
         }
         FileCommand::Delete { file_id } => {
             let mut session = unlock_session(cli)?;
             session.vault.delete_file(file_id)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Deleted file {file_id}");
             Ok(())
         }
@@ -1812,51 +1982,78 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
 }
 
 fn validate_sync_root_cli(cli: &Cli, directory: &Path) -> anyhow::Result<PathBuf> {
-    let metadata = fs::symlink_metadata(directory)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("sync root must be a real existing directory");
-    }
-    let root = fs::canonicalize(directory)?;
-    let state_dir = cli
-        .state_dir
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(default_state_dir)?;
+    let state_dir = cli_sync_state_dir(cli)?;
     let runtime_dir = cli
         .runtime_dir
         .clone()
         .map(Ok)
         .unwrap_or_else(default_runtime_dir)?;
-    let vault = fs::canonicalize(&cli.vault).unwrap_or_else(|_| absolute_path(&cli.vault));
-    for protected in [
-        state_dir.clone(),
-        runtime_dir,
-        coyote_vault_daemon::biometrics::biometric_directory(&state_dir),
-        keychain_directory(&state_dir),
-    ] {
-        if root.starts_with(resolve_with_existing_ancestor(&protected)?) {
-            bail!("sync directory overlaps protected daemon state");
+    Ok(validate_data_dir_isolation(
+        directory,
+        &state_dir,
+        &runtime_dir,
+        false,
+    )?)
+}
+
+fn flush_cli_mutation_to_data_dir(session: &mut Session) -> anyhow::Result<()> {
+    let transport = BlindSyncPool::new(session.profile.data_dir.clone())?;
+    let state = session.vault.sync_state()?;
+    let channel_hex = state.channel.blind_channel_id_hex()?;
+    let object_bytes = state.channel.object_bytes;
+    if let Some(pending) = session.vault.pending_sync_capsule()? {
+        let structured = session.vault.sync_structured_object_ids()?;
+        let previous = pending.previous_object_id.or(Some(state.capsule_object_id));
+        let created_chaff = transport.rotate_capsule_write_first(
+            &channel_hex,
+            previous,
+            &pending,
+            &structured,
+            object_bytes,
+        )?;
+        session.vault.commit_pending_sync_capsule(&pending)?;
+        session
+            .vault
+            .record_sync_ignored_object_ids(&created_chaff)?;
+    }
+    if let Some(export) = session.vault.export_sync_delta()? {
+        for blob in &export.blobs {
+            transport.write_object_for_bytes(&channel_hex, &blob.frame, object_bytes)?;
         }
+        for frame in &export.frames {
+            transport.write_object_for_bytes(&channel_hex, frame, object_bytes)?;
+        }
+        session.vault.commit_sync_delta(&export.token)?;
     }
-    if root == vault {
-        bail!("sync directory cannot be the active vault file");
+    let structured = session.vault.sync_structured_object_ids()?;
+    let created_chaff = transport.ensure_pool_quantized(&channel_hex, &structured, object_bytes)?;
+    if !created_chaff.is_empty() {
+        session
+            .vault
+            .record_sync_ignored_object_ids(&created_chaff)?;
     }
-    Ok(root)
+    Ok(())
 }
 
 fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> anyhow::Result<()> {
     let transport = BlindSyncPool::new(root.to_path_buf())?;
+    let object_bytes = session.vault.shared_folder_object_bytes(&folder_id)?;
     let channel = session
         .vault
         .shared_folder_sync_channel_id(&folder_id)?
         .to_hex();
     let discovery = session.vault.shared_folder_discovery_key(&folder_id)?;
-    let frames = transport.shared_frames(&channel, &discovery, &folder_id)?;
+    let frames = transport.shared_frames(&channel, &discovery, &folder_id, object_bytes)?;
     let mut inserted = 0usize;
     let mut merged = 0usize;
     let mut unchanged = 0usize;
     let mut skipped = 0usize;
-    match coyote_vault_core::sync::open_shared_folder_objects(&discovery, &folder_id, &frames) {
+    match coyote_vault_core::sync::open_shared_folder_objects(
+        &discovery,
+        &folder_id,
+        object_bytes,
+        &frames,
+    ) {
         Ok(objects) => {
             let mut objects = objects;
             objects.sort_by_key(|object| {
@@ -1884,11 +2081,16 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
     let bundle = session.vault.export_shared_folder_bundle(&folder_id)?;
     let group_id = coyote_vault_core::sync::random_object_id()?;
     for frame in
-        coyote_vault_core::sync::seal_shared_folder_objects(&discovery, &group_id, &bundle, false)?
+        coyote_vault_core::sync::seal_shared_folder_objects(&discovery, &group_id, &bundle, true)?
     {
-        transport.write_object(&channel, &frame)?;
+        transport.write_object_for_bytes(&channel, &frame, object_bytes)?;
     }
-    transport.quantize(&channel)?;
+    let remaining_shared = transport
+        .shared_frames(&channel, &discovery, &folder_id, object_bytes)?
+        .into_iter()
+        .map(|frame| frame.id)
+        .collect::<BTreeSet<_>>();
+    transport.quantize_shared(&channel, &remaining_shared, object_bytes)?;
     println!("Directory sync: {inserted} inserted, {merged} merged, {unchanged} unchanged");
     if skipped > 0 {
         println!("Skipped {skipped} invalid or stale peer object(s)");
@@ -1896,9 +2098,16 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
     Ok(())
 }
 
-fn sync_directory(cli: &Cli, directory: &Path, folder_id: Option<Uuid>) -> anyhow::Result<()> {
-    let root = validate_sync_root_cli(cli, directory)?;
+fn sync_directory(
+    cli: &Cli,
+    directory: Option<&Path>,
+    folder_id: Option<Uuid>,
+) -> anyhow::Result<()> {
     let mut session = unlock_session(cli)?;
+    let root = match directory {
+        Some(explicit) => validate_sync_root_cli(cli, explicit)?,
+        None => validate_sync_root_cli(cli, &session.profile.data_dir)?,
+    };
     match folder_id {
         Some(folder_id) => sync_shared_pool_cli(&mut session, &root, folder_id),
         None => sync_pool_cli(&mut session, &root),
@@ -1915,16 +2124,38 @@ fn cli_sync_state_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
 
 fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     let transport = BlindSyncPool::new(root.to_path_buf())?;
-    if session.vault.pending_sync_capsule()?.is_some() {
-        compact_cli_pool(&mut session.vault, &transport, None)?;
+    let initial_state = session.vault.sync_state()?;
+    let channel = initial_state.channel.clone();
+    let channel_id = channel.blind_channel_id_hex()?;
+    if let Some(pending) = session.vault.pending_sync_capsule()? {
+        let structured = session.vault.sync_structured_object_ids()?;
+        let previous = pending
+            .previous_object_id
+            .or(Some(initial_state.capsule_object_id));
+        let created_chaff = transport.rotate_capsule_write_first(
+            &channel_id,
+            previous,
+            &pending,
+            &structured,
+            channel.object_bytes,
+        )?;
+        session.vault.commit_pending_sync_capsule(&pending)?;
+        session
+            .vault
+            .record_sync_ignored_object_ids(&created_chaff)?;
     }
     let state = session.vault.sync_state()?;
-    let channel = state
-        .channel
-        .as_ref()
-        .ok_or_else(|| anyhow!("cloud sync has not been initialized"))?;
-    let channel_id = channel.blind_channel_id_hex()?;
-    let frames = transport.personal_frames(channel)?;
+    let (frames, newly_ignored) = transport.personal_frames(
+        &state.channel,
+        &state.applied_op_ids,
+        &state.ignored_object_ids,
+    )?;
+    if !newly_ignored.is_empty() {
+        session
+            .vault
+            .record_sync_ignored_object_ids(&newly_ignored)?;
+    }
+    let in_flight_peer_ids = frames.iter().map(|frame| frame.id).collect::<Vec<_>>();
     let pending = session.vault.sync_pending_blob_ids()?;
     let blobs = transport.read_blobs(&channel_id, &pending)?;
     let report = session.vault.merge_sync_frames(&frames, &blobs)?;
@@ -1941,42 +2172,27 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     }
     if let Some(export) = session.vault.export_sync_delta()? {
         for blob in &export.blobs {
-            transport.write_object(&channel_id, &blob.frame)?;
+            transport.write_object_for_bytes(&channel_id, &blob.frame, channel.object_bytes)?;
         }
         for frame in &export.frames {
-            transport.write_object(&channel_id, frame)?;
+            transport.write_object_for_bytes(&channel_id, frame, channel.object_bytes)?;
         }
         session.vault.commit_sync_delta(&export.token)?;
     }
-    transport.quantize(&channel_id)?;
+    let mut structured = session.vault.sync_structured_object_ids()?;
+    structured.extend(in_flight_peer_ids);
+    let created_chaff =
+        transport.ensure_pool_quantized(&channel_id, &structured, channel.object_bytes)?;
+    if !created_chaff.is_empty() {
+        session
+            .vault
+            .record_sync_ignored_object_ids(&created_chaff)?;
+    }
     println!(
         "Directory sync: {} inserted, {} merged, {} unchanged",
         report.inserted, report.merged, report.unchanged
     );
     Ok(())
-}
-
-fn write_cli_checkpoint(
-    vault: &mut Vault,
-    transport: &BlindSyncPool,
-    channel: &str,
-    superseded: &[[u8; 16]],
-) -> anyhow::Result<(
-    coyote_vault_core::sync::SyncCheckpointExport,
-    BTreeSet<[u8; 16]>,
-)> {
-    let (export, referenced) = vault.export_sync_checkpoint_skipping_blobs(
-        superseded,
-        &transport.existing_blob_ids(channel)?,
-    )?;
-    for blob in &export.blobs {
-        transport.write_object(channel, &blob.frame)?;
-    }
-    for frame in &export.frames {
-        transport.write_object(channel, frame)?;
-    }
-    vault.commit_sync_checkpoint(&export)?;
-    Ok((export, referenced))
 }
 
 fn compact_cli_pool(
@@ -1985,40 +2201,113 @@ fn compact_cli_pool(
     prepared: Option<coyote_vault_core::sync::PendingSyncCapsule>,
 ) -> anyhow::Result<()> {
     let state = vault.sync_state()?;
-    let channel = state
-        .channel
-        .as_ref()
-        .ok_or(VaultError::AuthenticationFailed)?
-        .blind_channel_id_hex()?;
-    let applied = state.applied_op_ids.clone();
-    let candidates = transport
-        .object_ids(&channel)?
-        .into_iter()
-        .filter(|id| *id != state.capsule_object_id && applied.contains(id))
+    let channel_secrets = state.channel.clone();
+    let object_bytes = channel_secrets.object_bytes;
+    let channel = channel_secrets.blind_channel_id_hex()?;
+    let existing_structured = vault.sync_structured_object_ids()?;
+    let on_disk_before = transport.object_ids(&channel)?;
+    let superseded_shards = on_disk_before
+        .iter()
+        .copied()
+        .filter(|id| *id != state.capsule_object_id && state.applied_op_ids.contains(id))
         .collect::<Vec<_>>();
-    let (export, referenced) = write_cli_checkpoint(vault, transport, &channel, &candidates)?;
-    let pending = match prepared {
-        Some(capsule) => Some(capsule),
-        None => vault.pending_sync_capsule()?,
-    };
-    let mut protected = transport.object_ids(&channel)?;
-    for id in &candidates {
-        protected.remove(id);
+    let mut superseded_for_payload = superseded_shards.clone();
+    for id in &state.applied_op_ids {
+        if superseded_for_payload.len() >= MAX_APPLIED_OP_IDS {
+            break;
+        }
+        if *id != state.capsule_object_id && !superseded_for_payload.contains(id) {
+            superseded_for_payload.push(*id);
+        }
     }
-    protected.extend(referenced);
+    let (export, referenced) =
+        vault.export_sync_checkpoint_skipping_blobs(&superseded_for_payload, &on_disk_before)?;
+    let capsule = match prepared {
+        Some(capsule) => capsule,
+        None => match vault.pending_sync_capsule()? {
+            Some(pending) => pending,
+            None => vault.prepare_sync_capsule_compaction()?,
+        },
+    };
+    let old_chaff_victims = on_disk_before
+        .difference(&existing_structured)
+        .filter(|id| !referenced.contains(*id) && **id != state.capsule_object_id)
+        .take(SYNC_CHURN_CHAFF_COUNT)
+        .copied()
+        .collect::<Vec<_>>();
+
+    for blob in &export.blobs {
+        transport.write_object_for_bytes(&channel, &blob.frame, object_bytes)?;
+    }
+    for frame in &export.frames {
+        transport.write_object_for_bytes(&channel, frame, object_bytes)?;
+    }
+    let capsule_frame = CloudSyncFrame {
+        id: capsule.object_id,
+        bytes: capsule.bytes.clone(),
+    };
+    transport.write_object_for_bytes(&channel, &capsule_frame, object_bytes)?;
+    let mut created_chaff = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT + 8);
+    for _ in 0..SYNC_CHURN_CHAFF_COUNT {
+        let chaff = new_chaff_object_with_bytes(object_bytes)?;
+        if transport.write_object_for_bytes(&channel, &chaff, object_bytes)? {
+            created_chaff.push(chaff.id);
+        }
+    }
+    vault.commit_sync_checkpoint(&export)?;
+    vault.commit_pending_sync_capsule(&capsule)?;
+
+    transport.delete_objects(&channel, &superseded_shards)?;
+    if let Some(prev) = capsule.previous_object_id.or(Some(state.capsule_object_id))
+        && prev != capsule.object_id
+    {
+        transport.delete_objects(&channel, &[prev])?;
+    }
+    if !old_chaff_victims.is_empty() {
+        transport.delete_objects(&channel, &old_chaff_victims)?;
+    }
+
+    let mut protected = BTreeSet::new();
+    protected.insert(capsule.object_id);
     protected.extend(export.token.object_ids.iter().copied());
-    transport.delete_objects(&channel, &candidates)?;
-    transport.garbage_collect_blobs(&channel, &protected, Duration::from_secs(86_400))?;
-    if let Some(capsule) = pending {
-        transport.rotate_capsule(&channel, &state.capsule_object_id, &capsule, &protected)?;
-        vault.commit_pending_sync_capsule(&capsule)?;
-    } else {
-        transport.quantize(&channel)?;
+    protected.extend(referenced.iter().copied());
+
+    let grace = Duration::from_secs(86_400);
+    let mut orphaned_cas = BTreeSet::new();
+    for id in &on_disk_before {
+        if protected.contains(id)
+            || superseded_shards.contains(id)
+            || old_chaff_victims.contains(id)
+            || *id == state.capsule_object_id
+        {
+            continue;
+        }
+        let obj_path = transport
+            .channel_path(&channel)?
+            .join(format!("{}.bin", coyote_vault_core::sync::hex_lower(id)));
+        let age_ready = fs::symlink_metadata(&obj_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|mtime| mtime.elapsed().ok())
+            .is_some_and(|age| age >= grace);
+        if age_ready
+            && let Ok(frame) = read_sync_object_for_bytes(&obj_path, *id, object_bytes)
+            && open_cas_blob(&channel_secrets, id, &frame).is_ok()
+        {
+            orphaned_cas.insert(*id);
+        }
+    }
+    transport.garbage_collect_blobs(&channel, &orphaned_cas, &protected, grace)?;
+    created_chaff.extend(transport.ensure_pool_quantized(&channel, &protected, object_bytes)?);
+    if !created_chaff.is_empty() {
+        vault.record_sync_ignored_object_ids(&created_chaff)?;
     }
     Ok(())
 }
 
 fn display_recovery_kit(
+    cli: &Cli,
+    active_data_dir: Option<&Path>,
     bundle: &coyote_vault_core::recovery_qr::RecoveryQrBundle,
     save_kit: Option<&Path>,
 ) -> anyhow::Result<()> {
@@ -2029,24 +2318,19 @@ fn display_recovery_kit(
         coyote_vault_core::recovery_qr::QR_V6_MODULES,
     )?);
     if let Some(path) = save_kit {
-        validate_json_output_path_for_sync(path)?;
+        let state_dir = cli_sync_state_dir(cli)?;
+        let registry = VaultProfileRegistry::load(&state_dir)?;
+        reject_key_path_inside_data_dirs(path, active_data_dir, &registry)?;
+        validate_json_output(cli, path)?;
         let kit = Zeroizing::new(format!(
-            "Coyote Sync Recovery Kit\n\n{recovery_key}\n\n{}\nKeep this file separate from your vault and cloud sync folder.\n",
+            "Coyote Immutable Recovery Kit (CYQ1)\n\n{recovery_key}\n\n{}\nKeep this sheet separate from your device and Vault Data Folder.\n",
             qr.as_str()
         ));
         write_bytes_new(path, kit.as_bytes())?;
-        println!("Saved Sync Recovery Kit: {}", path.display());
+        println!("Saved Recovery Kit: {}", path.display());
     } else {
-        println!("Sync Recovery Key: {recovery_key}");
+        println!("Recovery Kit (CYQ1): {recovery_key}");
         println!("{}", qr.as_str());
-    }
-    Ok(())
-}
-
-fn validate_json_output_path_for_sync(path: &Path) -> anyhow::Result<()> {
-    validate_parent_dir(path)?;
-    if path.symlink_metadata().is_ok() {
-        bail!("refusing to overwrite existing recovery kit");
     }
     Ok(())
 }
@@ -2069,86 +2353,46 @@ fn read_sync_stdin(expected_lines: usize) -> anyhow::Result<Vec<Zeroizing<String
     Ok(lines)
 }
 
-fn session_factors(session: &Session, target_slot_id: Option<Uuid>) -> UnlockFactors<'_> {
-    UnlockFactors {
-        master_password: &session.master_password,
-        keyfile_factor: &session.keyfile_factor,
-        hardware_provider: session
-            .hardware_provider
-            .as_ref()
-            .map(|provider| provider as &dyn HardwareKeyProvider),
-        target_slot_id,
-    }
-}
-
-fn sync_init_cli(
-    cli: &Cli,
-    dir: &Path,
-    save_kit: Option<&Path>,
-    no_auto_sync: bool,
-    password_stdin: bool,
-) -> anyhow::Result<()> {
-    if let Some(path) = save_kit {
-        validate_json_output(cli, path)?;
-    }
-    let root = validate_sync_root_cli(cli, dir)?;
-    let mut session = if password_stdin {
-        let lines = read_sync_stdin(1)?;
-        let password = lines.first().ok_or_else(|| anyhow!("missing password"))?;
-        unlock_session_with_password(cli, SecretString::from(password.as_str().to_owned()))?
-    } else {
-        unlock_session(cli)?
-    };
-    let active = session.vault.unlocked_via_slot_id();
-    let factors = UnlockFactors {
-        master_password: &session.master_password,
-        keyfile_factor: &session.keyfile_factor,
-        hardware_provider: session
-            .hardware_provider
-            .as_ref()
-            .map(|provider| provider as &dyn HardwareKeyProvider),
-        target_slot_id: Some(active),
-    };
-    let capsule = session.vault.init_sync_with_profile(
-        factors,
-        coyote_vault_core::sync::BootstrapKdfProfile::Production,
-    )?;
-    let transport = BlindSyncPool::new(root)?;
-    let channel = session.vault.sync_channel_id_hex()?;
-    transport.write_object(&channel, &capsule)?;
-    write_cli_checkpoint(&mut session.vault, &transport, &channel, &[])?;
-    transport.quantize(&channel)?;
-    let settings = coyote_vault_daemon::sync_transport::AutoSyncSettings {
-        enabled: !no_auto_sync,
-        sync_dir: Some(transport.root().to_path_buf()),
-    };
-    store_auto_sync_settings(&cli_sync_state_dir(cli)?, &settings)?;
-    if let Some(path) = save_kit {
-        let bundle = session.vault.export_recovery_qr(session_factors(
-            &session,
-            Some(session.vault.unlocked_via_slot_id()),
-        ))?;
-        display_recovery_kit(&bundle, Some(path))?;
-    }
-    println!(
-        "Initialized blind cloud sync: {channel}; your existing CYQ1 Recovery Kit pairs new devices"
-    );
-    Ok(())
-}
-
-fn sync_bootstrap_cli(
-    cli: &Cli,
-    dir: &Path,
+struct ConnectCliOptions<'a> {
+    data_dir: &'a Path,
+    name: Option<&'a str>,
+    code_file: Option<&'a Path>,
+    explicit_keychain: bool,
     no_keychain: bool,
-    no_auto_sync: bool,
     use_stdin: bool,
-) -> anyhow::Result<()> {
-    let root = validate_sync_root_cli(cli, dir)?;
-    validate_parent_dir(&cli.vault)?;
-    if cli.vault.symlink_metadata().is_ok() {
-        bail!("vault path already exists");
+}
+
+fn overwrite_cli_private_key(destination: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = destination.parent() {
+        create_private_directory(parent)?;
     }
-    let (recovery, password) = if use_stdin {
+    let parent = destination
+        .parent()
+        .context("device key path has no parent directory")?;
+    let temporary = parent.join(format!(".key-{}.tmp", Uuid::new_v4()));
+    let result = (|| -> anyhow::Result<()> {
+        write_bytes_new(&temporary, bytes)?;
+        #[cfg(windows)]
+        if destination.exists() {
+            zero_wipe_and_remove(destination);
+        }
+        fs::rename(&temporary, destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        zero_wipe_and_remove(&temporary);
+    }
+    result
+}
+
+fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> {
+    let state_dir = cli_sync_state_dir(cli)?;
+    let runtime_dir = cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)?;
+    let (recovery, password) = if options.use_stdin {
         let lines = read_sync_stdin(2)?;
         let recovery = lines
             .first()
@@ -2159,35 +2403,107 @@ fn sync_bootstrap_cli(
             SecretString::from(password.as_str().to_owned()),
         )
     } else {
-        (
-            read_tty_line_hidden("Sync Recovery Key: ")?,
-            read_password("Master Password: ")?,
-        )
+        let code = match options.code_file {
+            Some(path) => {
+                let text = read_text_file(cli, path)?;
+                let extracted = coyote_vault_daemon::extract_valid_recovery_qr(text.as_str())
+                    .ok_or_else(|| {
+                        anyhow!("no valid CYQ1 recovery code found in {}", path.display())
+                    })?;
+                Zeroizing::new(extracted.as_str().to_owned())
+            }
+            None => read_tty_line_hidden("Recovery Kit (CYQ1): ")?,
+        };
+        (code, read_password("Master Password: ")?)
     };
-    let transport = BlindSyncPool::new(root)?;
+
     let recovery_seed = open_recovery_qr(&recovery)?;
-    let channel =
-        coyote_vault_core::sync::SyncChannelSecrets::from_recovery_seed(recovery_seed.expose())?;
-    let capsule = transport.read_capsule(&channel.sync_root_key)?;
-    let params = coyote_vault_core::crypto::KdfParams::new_default()?;
-    let keychain = (!no_keychain).then(|| system_keychain(cli)).transpose()?;
-    if keychain
+    let sync_root_key = derive_sync_root_key(recovery_seed.expose())?;
+    let (canonical_data_dir, object_bytes, channel_hex) =
+        resolve_connect_data_dir(options.data_dir, &sync_root_key, &state_dir, &runtime_dir)?;
+
+    let mut registry = VaultProfileRegistry::load(&state_dir)?;
+    let existing = registry
+        .find_by_data_dir_and_channel(&canonical_data_dir, &channel_hex)
+        .cloned();
+    let profile_id = existing
         .as_ref()
-        .is_some_and(|provider| !provider.is_available())
-    {
-        bail!("OS keychain is unavailable; retry with --no-keychain");
-    }
-    let keyfile_path = cli.vault.with_extension("key");
-    if no_keychain {
-        validate_parent_dir(&keyfile_path)?;
-        if keyfile_path.symlink_metadata().is_ok() {
-            bail!("device key path already exists");
+        .map(|entry| entry.profile_id)
+        .unwrap_or_else(Uuid::new_v4);
+    let display_name = match options.name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(explicit) => validate_profile_display_name(explicit)?,
+        None => existing
+            .as_ref()
+            .map(|entry| entry.display_name.clone())
+            .unwrap_or_else(|| derive_default_display_name(&canonical_data_dir)),
+    };
+
+    let keychain_provider = system_keychain(cli)?;
+    let use_keychain = if options.explicit_keychain {
+        if !keychain_provider.is_available() {
+            bail!("OS keychain is unavailable; retry with --no-keychain");
         }
-    }
+        true
+    } else if options.no_keychain || !cli.key_file.is_empty() {
+        false
+    } else {
+        keychain_provider.is_available()
+    };
+
+    let target_cache_path = if let Some(override_cache) = cli.cache_path.as_ref() {
+        let resolved = resolve_with_existing_ancestor(override_cache)?;
+        reject_key_path_inside_data_dirs(&resolved, Some(&canonical_data_dir), &registry)?;
+        if resolved.symlink_metadata().is_ok() {
+            bail!("cache path already exists: {}", resolved.display());
+        }
+        validate_parent_dir(&resolved)?;
+        resolved
+    } else if existing.is_none() && !default_profile_cache_path(&state_dir, &profile_id).exists() {
+        default_profile_cache_path(&state_dir, &profile_id)
+    } else {
+        default_profile_cache_path(&state_dir, &Uuid::new_v4())
+    };
+
+    let explicit_key_path = if use_keychain {
+        None
+    } else if let Some(first) = cli.key_file.first() {
+        if cli.key_file.len() > 1 {
+            bail!("connect accepts at most one explicit --key-file output path");
+        }
+        reject_key_path_inside_data_dirs(first, Some(&canonical_data_dir), &registry)?;
+        let resolved = resolve_with_existing_ancestor(first)?;
+        reject_key_path_inside_data_dirs(&resolved, Some(&canonical_data_dir), &registry)?;
+        validate_parent_dir(&resolved)?;
+        if resolved.symlink_metadata().is_ok() {
+            bail!(
+                "device key destination already exists: {}",
+                resolved.display()
+            );
+        }
+        Some(resolved)
+    } else {
+        None
+    };
+    let effective_key_path = if use_keychain {
+        None
+    } else if let Some(explicit) = explicit_key_path.clone() {
+        Some(explicit)
+    } else {
+        Some(default_profile_key_path(&state_dir, &profile_id))
+    };
+
+    let transport = BlindSyncPool::new(canonical_data_dir.clone())?;
+    let capsule = transport.read_capsule_for_bytes(&sync_root_key, object_bytes)?;
+    let params = coyote_vault_core::crypto::KdfParams::new_default()?;
     let generated = generate_keyfile_bytes()?;
-    let factor = coyote_vault_core::keyfile::derive_keyfile_slices_factor(&[generated.as_bytes()])?;
+    let factor = derive_keyfile_slices_factor(&[generated.as_bytes()])?;
+
+    create_private_directory(&vaults_directory(&state_dir))?;
+    if !use_keychain && explicit_key_path.is_none() {
+        create_private_directory(&keys_directory(&state_dir))?;
+    }
     let mut vault = Vault::create_from_bootstrap_capsule_with_profile(
-        &cli.vault,
+        &target_cache_path,
         password.expose_secret().as_bytes(),
         &recovery_seed,
         &capsule,
@@ -2197,78 +2513,130 @@ fn sync_bootstrap_cli(
             profile: coyote_vault_core::sync::BootstrapKdfProfile::Production,
         },
     )?;
-    let enroll_result = if let Some(keychain) = &keychain {
-        keychain.store_slot_key(&vault.unlocked_via_slot_id(), generated.as_str())
-    } else {
-        write_bytes_new(&keyfile_path, generated.as_bytes())
-            .map_err(|error| VaultError::Io(std::io::Error::other(error.to_string())))
-    };
-    if let Err(error) = enroll_result {
-        for path in
-            std::iter::once(cli.vault.clone()).chain(["-wal", "-shm", "-journal"].map(|suffix| {
-                let mut path = cli.vault.as_os_str().to_os_string();
-                path.push(suffix);
-                PathBuf::from(path)
-            }))
-        {
-            let _ = std::fs::remove_file(path);
+
+    let ingest_result = (|| -> anyhow::Result<(usize, usize)> {
+        let state = vault.sync_state()?;
+        let (frames, newly_ignored) = transport.personal_frames(
+            &state.channel,
+            &state.applied_op_ids,
+            &state.ignored_object_ids,
+        )?;
+        vault.record_sync_ignored_object_ids(&newly_ignored)?;
+        let empty = BTreeMap::new();
+        match vault.merge_sync_frames(&frames, &empty) {
+            Ok(_) | Err(VaultError::UpdateRequired { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
-        return Err(error.into());
-    }
-    let state = vault.sync_state()?;
-    let channel = state
-        .channel
-        .as_ref()
-        .ok_or(VaultError::AuthenticationFailed)?;
-    let channel_id = channel.blind_channel_id_hex()?;
-    let frames = transport.personal_frames(channel)?;
-    let blobs = BTreeMap::new();
-    let report = vault.merge_sync_frames(&frames, &blobs)?;
-    let pending = vault.sync_pending_blob_ids()?;
-    let blobs = transport.read_blobs(&channel_id, &pending)?;
-    vault.retry_pending_files(&blobs)?;
-    let files = vault.list_files()?.len();
-    let items = vault.list_summaries()?.len();
-    let settings = coyote_vault_daemon::sync_transport::AutoSyncSettings {
-        enabled: !no_auto_sync,
-        sync_dir: Some(transport.root().to_path_buf()),
+        let pending = vault.sync_pending_blob_ids()?;
+        if !pending.is_empty() {
+            let blobs = transport.read_blobs(&channel_hex, &pending)?;
+            vault.retry_pending_files(&blobs)?;
+        }
+        for folder in vault.list_shared_folders()? {
+            let Ok(folder_bytes) = vault.shared_folder_object_bytes(&folder.folder_id) else {
+                continue;
+            };
+            let shared_channel = vault
+                .shared_folder_sync_channel_id(&folder.folder_id)?
+                .to_hex();
+            let discovery = vault.shared_folder_discovery_key(&folder.folder_id)?;
+            let shared_frames = transport.shared_frames(
+                &shared_channel,
+                &discovery,
+                &folder.folder_id,
+                folder_bytes,
+            )?;
+            if let Ok(mut objects) = coyote_vault_core::sync::open_shared_folder_objects(
+                &discovery,
+                &folder.folder_id,
+                folder_bytes,
+                &shared_frames,
+            ) {
+                objects.sort_by_key(|obj| {
+                    (obj.bundle.recipient_grants.is_empty(), obj.bundle.key_epoch)
+                });
+                for object in objects {
+                    let _ = vault.merge_shared_folder_bundle(&object.bundle);
+                }
+            }
+        }
+        Ok((vault.list_summaries()?.len(), vault.list_files()?.len()))
+    })();
+
+    let (items, files) = match ingest_result {
+        Ok(counts) => counts,
+        Err(error) => {
+            drop(vault);
+            cleanup_cache_and_sidecars(&target_cache_path);
+            return Err(error);
+        }
     };
-    store_auto_sync_settings(&cli_sync_state_dir(cli)?, &settings)?;
+
+    let enroll_result = (|| -> anyhow::Result<()> {
+        if use_keychain {
+            keychain_provider.store_slot_key(&vault.unlocked_via_slot_id(), generated.as_str())?;
+        } else if let Some(explicit) = &explicit_key_path {
+            write_bytes_new(explicit, generated.as_bytes())?;
+        } else if let Some(default_key) = &effective_key_path {
+            overwrite_cli_private_key(default_key, generated.as_bytes())?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = enroll_result {
+        drop(vault);
+        cleanup_cache_and_sidecars(&target_cache_path);
+        if let Some(explicit) = &explicit_key_path {
+            zero_wipe_and_remove(explicit);
+        }
+        return Err(error);
+    }
+
+    let entry = VaultProfileEntry {
+        profile_id,
+        display_name: display_name.clone(),
+        data_dir: canonical_data_dir.clone(),
+        blind_channel_id: channel_hex,
+        cache_vault_path: target_cache_path.clone(),
+        last_opened_unix: current_unix_seconds()?,
+    };
+    registry.upsert(entry);
+    registry.save(&state_dir)?;
+    if let Some(prev) = existing
+        && prev.cache_vault_path != target_cache_path
+    {
+        cleanup_cache_and_sidecars(&prev.cache_vault_path);
+    }
+
     println!(
-        "Bootstrapped {} item(s) and {} file(s); merged {} encrypted record(s)",
+        "Connected profile '{}' ({}) — {} item(s), {} file(s)",
+        sanitize_terminal_line(&display_name),
+        canonical_data_dir.display(),
         items,
-        files,
-        report.inserted.saturating_add(report.merged)
+        files
     );
-    if no_keychain {
-        println!("Device keyfile: {}", keyfile_path.display());
+    if let Some(path) = effective_key_path {
+        println!("Device keyfile: {}", path.display());
+    } else {
+        println!("Device key: {}", keychain_provider.backend_name());
     }
     Ok(())
 }
 
-fn sync_compact_cli(cli: &Cli, dir: Option<&Path>) -> anyhow::Result<()> {
-    let configured = load_auto_sync_settings(&cli_sync_state_dir(cli)?)?.sync_dir;
-    let path = dir
-        .map(Path::to_path_buf)
-        .or(configured)
-        .ok_or_else(|| anyhow!("compact requires --dir or a configured automatic sync folder"))?;
-    let root = validate_sync_root_cli(cli, &path)?;
+fn sync_compact_cli(cli: &Cli) -> anyhow::Result<()> {
     let mut session = unlock_session(cli)?;
+    let root = validate_sync_root_cli(cli, &session.profile.data_dir)?;
     sync_pool_cli(&mut session, &root)?;
     let transport = BlindSyncPool::new(root)?;
     let capsule = session.vault.prepare_sync_capsule_compaction()?;
     compact_cli_pool(&mut session.vault, &transport, Some(capsule))?;
-    println!("Compacted the blind sync pool and rotated its bootstrap capsule");
+    println!("Compacted the Vault Data Folder pool and rotated its Setup Capsule");
     Ok(())
 }
 
 fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
+    let state_dir = cli_sync_state_dir(cli)?;
     let mut session = unlock_session(cli)?;
-    let old_channel = session.vault.sync_channel_id_hex()?;
-    let root = load_auto_sync_settings(&cli_sync_state_dir(cli)?)?
-        .sync_dir
-        .ok_or_else(|| anyhow!("configure a sync directory before rotating recovery"))?;
-    let root = validate_sync_root_cli(cli, &root)?;
+    let root = validate_sync_root_cli(cli, &session.profile.data_dir)?;
     let rotation = session.vault.rotate_recovery_kit(
         UnlockFactors {
             master_password: &session.master_password,
@@ -2281,43 +2649,62 @@ fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
         },
         coyote_vault_core::sync::BootstrapKdfProfile::Production,
     )?;
-    let new_channel = session.vault.sync_channel_id_hex()?;
+    let object_bytes = session.vault.sync_state()?.channel.object_bytes;
     let transport = BlindSyncPool::new(root)?;
-    if let Some(capsule) = &rotation.capsule {
-        transport.write_object(&new_channel, capsule)?;
+    transport.write_object_for_bytes(
+        &rotation.new_channel_id_hex,
+        &rotation.capsule,
+        object_bytes,
+    )?;
+    let checkpoint = session.vault.export_sync_checkpoint(&[])?;
+    for blob in &checkpoint.blobs {
+        transport.write_object_for_bytes(
+            &rotation.new_channel_id_hex,
+            &blob.frame,
+            object_bytes,
+        )?;
     }
-    write_cli_checkpoint(&mut session.vault, &transport, &new_channel, &[])?;
-    transport.quantize(&new_channel)?;
-    if old_channel != new_channel {
-        transport.purge_channel(&old_channel)?;
+    for frame in &checkpoint.frames {
+        transport.write_object_for_bytes(&rotation.new_channel_id_hex, frame, object_bytes)?;
     }
-    display_recovery_kit(&rotation.recovery_qr, None)?;
-    println!("Rotated Recovery Kit and blind sync channel: {new_channel}");
+    session.vault.commit_sync_checkpoint(&checkpoint)?;
+    if let Some(pending) = session.vault.pending_sync_capsule()? {
+        session.vault.commit_pending_sync_capsule(&pending)?;
+    }
+    let structured = session.vault.sync_structured_object_ids()?;
+    let created_chaff =
+        transport.ensure_pool_quantized(&rotation.new_channel_id_hex, &structured, object_bytes)?;
+    if !created_chaff.is_empty() {
+        session
+            .vault
+            .record_sync_ignored_object_ids(&created_chaff)?;
+    }
+    let mut registry = VaultProfileRegistry::load(&state_dir)?;
+    registry.update_channel(
+        &session.profile.profile_id,
+        rotation.new_channel_id_hex.clone(),
+    );
+    registry.save(&state_dir)?;
+    if rotation.old_channel_id_hex != rotation.new_channel_id_hex {
+        transport.purge_channel(&rotation.old_channel_id_hex)?;
+    }
+    display_recovery_kit(
+        cli,
+        Some(&session.profile.data_dir),
+        &rotation.recovery_qr,
+        None,
+    )?;
+    println!(
+        "Rotated Recovery Kit and blind sync channel: {}",
+        rotation.new_channel_id_hex
+    );
     Ok(())
 }
 
-fn sync_command(cli: &Cli, command: &SyncCommand) -> anyhow::Result<()> {
-    match command {
-        SyncCommand::Init {
-            dir,
-            save_kit,
-            no_auto_sync,
-            password_stdin,
-        } => sync_init_cli(
-            cli,
-            dir,
-            save_kit.as_deref(),
-            *no_auto_sync,
-            *password_stdin,
-        ),
-        SyncCommand::Bootstrap {
-            dir,
-            no_keychain,
-            no_auto_sync,
-            stdin,
-        } => sync_bootstrap_cli(cli, dir, *no_keychain, *no_auto_sync, *stdin),
-        SyncCommand::Dir { dir } => sync_directory(cli, dir, None),
-        SyncCommand::Compact { dir } => sync_compact_cli(cli, dir.as_deref()),
+fn sync_command(cli: &Cli, command: Option<&SyncCommand>) -> anyhow::Result<()> {
+    match command.unwrap_or(&SyncCommand::Now) {
+        SyncCommand::Now => sync_directory(cli, None, None),
+        SyncCommand::Compact => sync_compact_cli(cli),
     }
 }
 
@@ -2326,6 +2713,7 @@ fn personal_folder_command(cli: &Cli, command: &PersonalFolderCommand) -> anyhow
     match command {
         PersonalFolderCommand::Create { name } => {
             let id = session.vault.create_personal_folder(name)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Created personal folder {id}");
         }
         PersonalFolderCommand::List => {
@@ -2340,10 +2728,12 @@ fn personal_folder_command(cli: &Cli, command: &PersonalFolderCommand) -> anyhow
         }
         PersonalFolderCommand::Rename { folder_id, name } => {
             let revision = session.vault.rename_personal_folder(folder_id, name)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Renamed personal folder {folder_id} at revision {revision}");
         }
         PersonalFolderCommand::Delete { folder_id } => {
             session.vault.delete_personal_folder(folder_id)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Deleted personal folder {folder_id}; items were unfiled safely");
         }
     }
@@ -2356,6 +2746,7 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             validate_folder_name(name)?;
             let mut session = unlock_session(cli)?;
             let folder_id = session.vault.create_shared_folder(name)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("{folder_id}");
             Ok(())
         }
@@ -2387,6 +2778,7 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             let invite = session
                 .vault
                 .invite_folder_member(folder_id, label, &recipient)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             let json = Zeroizing::new(serde_json::to_string_pretty(&invite)?);
             write_json_output(out, &json)?;
             println!("Wrote encrypted folder invite: {}", out.display());
@@ -2397,6 +2789,7 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             let invite: FolderInviteEnvelope = serde_json::from_slice(&bytes)?;
             let mut session = unlock_session(cli)?;
             let folder_id = session.vault.accept_folder_invite(&invite)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Accepted folder invite: {folder_id}");
             Ok(())
         }
@@ -2408,6 +2801,7 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             validate_json_output(cli, out)?;
             let mut session = unlock_session(cli)?;
             let bundle = session.vault.revoke_folder_member(folder_id, fingerprint)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             let json = Zeroizing::new(serde_json::to_string_pretty(&bundle)?);
             write_json_output(out, &json)?;
             println!(
@@ -2425,7 +2819,9 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             println!("Exported shared folder bundle: {}", out.display());
             Ok(())
         }
-        FolderCommand::SyncDir { folder_id, dir } => sync_directory(cli, dir, Some(*folder_id)),
+        FolderCommand::SyncDir { folder_id, dir } => {
+            sync_directory(cli, dir.as_deref(), Some(*folder_id))
+        }
         FolderCommand::SyncIn { path } => {
             let bytes = read_json_input(path)?;
             let bundle: SharedFolderSyncBundle = serde_json::from_slice(&bytes)?;
@@ -2451,63 +2847,110 @@ fn validate_human_slot_label(label: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn init(
-    cli: &Cli,
-    label: &str,
+struct InitCliOptions<'a> {
+    data_dir: &'a Path,
+    name: Option<&'a str>,
+    label: &'a str,
     generate_key_file: bool,
-    use_keychain: bool,
+    explicit_keychain: bool,
+    no_keychain: bool,
+    save_kit: Option<&'a Path>,
     yubikey_slot: Option<u8>,
     yubikey_fido2: bool,
-) -> anyhow::Result<()> {
-    validate_human_slot_label(label)?;
-    validate_parent_dir(&cli.vault)?;
-    if cli.key_file.is_empty() && !use_keychain {
-        validate_parent_dir(Path::new(DEFAULT_KEYFILE))?;
+}
+
+fn cleanup_cache_and_sidecars(vault_path: &Path) {
+    zero_wipe_and_remove(vault_path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = vault_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        zero_wipe_and_remove(&PathBuf::from(sidecar));
     }
+}
+
+fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
+    validate_human_slot_label(options.label)?;
+    let state_dir = cli_sync_state_dir(cli)?;
+    let runtime_dir = cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)?;
+    let canonical_data_dir =
+        validate_data_dir_isolation(options.data_dir, &state_dir, &runtime_dir, true)?;
+    let display_name = match options.name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(explicit) => validate_profile_display_name(explicit)?,
+        None => derive_default_display_name(&canonical_data_dir),
+    };
+    let mut registry = VaultProfileRegistry::load(&state_dir)?;
+    if let Some(save_path) = options.save_kit {
+        reject_key_path_inside_data_dirs(save_path, Some(&canonical_data_dir), &registry)?;
+        validate_json_output(cli, save_path)?;
+    }
+
+    let profile_id = Uuid::new_v4();
+    let vault_path = if let Some(override_cache) = cli.cache_path.as_ref() {
+        validate_parent_dir(override_cache)?;
+        let resolved = resolve_with_existing_ancestor(override_cache)?;
+        reject_key_path_inside_data_dirs(&resolved, Some(&canonical_data_dir), &registry)?;
+        if resolved.symlink_metadata().is_ok() {
+            bail!("vault cache path already exists: {}", resolved.display());
+        }
+        resolved
+    } else {
+        default_profile_cache_path(&state_dir, &profile_id)
+    };
+
+    let keychain_provider = system_keychain(cli)?;
+    let use_keychain = if options.explicit_keychain {
+        if !keychain_provider.is_available() {
+            bail!("system keychain is unavailable; pass --no-keychain to use a disk keyfile");
+        }
+        true
+    } else if options.no_keychain || !cli.key_file.is_empty() || options.generate_key_file {
+        false
+    } else {
+        keychain_provider.is_available()
+    };
+
     for path in &cli.key_file {
+        reject_key_path_inside_data_dirs(path, Some(&canonical_data_dir), &registry)?;
+        let resolved = resolve_with_existing_ancestor(path)?;
+        reject_key_path_inside_data_dirs(&resolved, Some(&canonical_data_dir), &registry)?;
+        if resolved == vault_path {
+            bail!("vault cache and keyfile paths must be different");
+        }
         if path.symlink_metadata().is_err() {
             validate_parent_dir(path)?;
+        } else if options.generate_key_file {
+            bail!("--generate-key-file requires all explicit keyfile paths to be new");
+        } else {
+            validate_existing_keyfile(path)?;
         }
-    }
-    if cli.vault.symlink_metadata().is_ok() {
-        bail!("vault path already exists: {}", cli.vault.display());
-    }
-    if cli.key_file.iter().any(|path| path == &cli.vault) {
-        bail!("vault and keyfile paths must be different");
     }
     let mut unique_paths = BTreeSet::new();
     if cli.key_file.iter().any(|path| !unique_paths.insert(path)) {
         bail!("duplicate keyfile paths supplied");
     }
-    if generate_key_file
-        && cli
-            .key_file
-            .iter()
-            .any(|path| path.symlink_metadata().is_ok())
-    {
-        bail!("--generate-key-file requires all explicit keyfile paths to be new");
-    }
-    for path in &cli.key_file {
-        if path.symlink_metadata().is_ok() {
-            validate_existing_keyfile(path)?;
-        }
-    }
 
-    let default_keyfile = PathBuf::from(DEFAULT_KEYFILE);
-    if cli.key_file.is_empty()
-        && !use_keychain
-        && (default_keyfile.symlink_metadata().is_ok() || default_keyfile == cli.vault)
-    {
-        bail!("default keyfile path already exists or overlaps the vault");
-    }
-    if use_keychain && !system_keychain(cli)?.is_available() {
-        bail!("system keychain is unavailable; omit --keychain to use a disk keyfile");
-    }
+    let default_keyfile = default_profile_key_path(&state_dir, &profile_id);
+
     let master_password =
         confirm_master_password("Master Password: ", "Confirm Master Password: ")?;
     let provider = SystemHardwareProvider::new(cli.yubikey_serial);
     let mut generated_paths = Vec::new();
-    let outcome = (|| -> anyhow::Result<(Vault, Vec<PathBuf>)> {
+    let mut created_channel: Option<(BlindSyncPool, String)> = None;
+    let mut enrolled_keychain_slot: Option<Uuid> = None;
+
+    let outcome = (|| -> anyhow::Result<(
+        Vault,
+        Vec<PathBuf>,
+        coyote_vault_core::recovery_qr::RecoveryQrBundle,
+    )> {
+        create_private_directory(&vaults_directory(&state_dir))?;
+        if !use_keychain && cli.key_file.is_empty() {
+            create_private_directory(&keys_directory(&state_dir))?;
+        }
         let keychain_material = if use_keychain {
             Some(generate_keyfile_bytes()?)
         } else {
@@ -2518,7 +2961,7 @@ fn init(
         } else if cli.key_file.is_empty() {
             generate_keyfile(&default_keyfile)?;
             generated_paths.push(default_keyfile.clone());
-            vec![default_keyfile]
+            vec![default_keyfile.clone()]
         } else {
             let mut paths = Vec::new();
             for path in &cli.key_file {
@@ -2533,19 +2976,15 @@ fn init(
         };
         let path_refs: Vec<&Path> = keyfile_paths.iter().map(PathBuf::as_path).collect();
         let keyfile_factor = if let Some(material) = &keychain_material {
-            Some(coyote_vault_core::keyfile::derive_keyfile_slices_factor(
-                &[material.as_bytes()],
-            )?)
-        } else if path_refs.is_empty() {
-            None
+            derive_keyfile_slices_factor(&[material.as_bytes()])?
         } else {
-            Some(derive_keyfiles_factor(&path_refs)?)
+            derive_keyfiles_factor(&path_refs)?
         };
         let kdf_params = coyote_vault_core::crypto::KdfParams::new_default()?;
-        let yubikey_config = hardware_config(&provider, yubikey_slot, yubikey_fido2)?;
-        let keyfile_factor = keyfile_factor.ok_or(VaultError::AuthenticationFailed)?;
+        let yubikey_config =
+            hardware_config(&provider, options.yubikey_slot, options.yubikey_fido2)?;
         let enrollment = NewSlotEnrollment {
-            label: label.to_owned(),
+            label: options.label.to_owned(),
             master_password: &master_password,
             keyfile_factor: &keyfile_factor,
             yubikey: yubikey_config
@@ -2553,26 +2992,69 @@ fn init(
                 .map(|config| (config, &provider as &dyn HardwareKeyProvider)),
             kdf_params,
         };
-        let vault = Vault::init_with_enrollment(&cli.vault, enrollment)?;
+        let mut vault = Vault::init_with_enrollment(&vault_path, enrollment)?;
+        let pending_capsule = vault
+            .pending_sync_capsule()?
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let channel_hex = vault.sync_channel_id_hex()?;
+        let object_bytes = vault.sync_state()?.channel.object_bytes;
+        let transport = BlindSyncPool::new(canonical_data_dir.clone())?;
+        created_channel = Some((transport.clone(), channel_hex.clone()));
+        let capsule_frame = CloudSyncFrame {
+            id: pending_capsule.object_id,
+            bytes: pending_capsule.bytes.clone(),
+        };
+        transport.write_object_for_bytes(&channel_hex, &capsule_frame, object_bytes)?;
+        vault.commit_pending_sync_capsule(&pending_capsule)?;
+        let mut structured = BTreeSet::new();
+        structured.insert(pending_capsule.object_id);
+        let created_chaff =
+            transport.ensure_pool_quantized(&channel_hex, &structured, object_bytes)?;
+        vault.record_sync_ignored_object_ids(&created_chaff)?;
+
         if let Some(material) = &keychain_material {
-            system_keychain(cli)?
-                .store_slot_key(&vault.unlocked_via_slot_id(), material.as_str())?;
+            let slot_id = vault.unlocked_via_slot_id();
+            keychain_provider.store_slot_key(&slot_id, material.as_str())?;
+            enrolled_keychain_slot = Some(slot_id);
         }
-        Ok((vault, keyfile_paths))
+
+        let recovery_qr = seal_recovery_seed(&vault.recovery_seed()?)?;
+        let entry = VaultProfileEntry {
+            profile_id,
+            display_name: display_name.clone(),
+            data_dir: canonical_data_dir.clone(),
+            blind_channel_id: channel_hex,
+            cache_vault_path: vault_path.clone(),
+            last_opened_unix: current_unix_seconds()?,
+        };
+        registry.upsert(entry);
+        registry.save(&state_dir)?;
+        Ok((vault, keyfile_paths, recovery_qr))
     })();
-    let (vault, keyfile_paths) = match outcome {
+
+    let (vault, keyfile_paths, recovery_qr) = match outcome {
         Ok(initialized) => initialized,
         Err(error) => {
+            if let Some(slot_id) = enrolled_keychain_slot {
+                let _ = keychain_provider.delete_slot_key(&slot_id);
+            }
             cleanup_files(&generated_paths);
-            if use_keychain {
-                cleanup_files(std::slice::from_ref(&cli.vault));
+            cleanup_cache_and_sidecars(&vault_path);
+            if let Some((transport, channel_hex)) = created_channel {
+                let _ = transport.purge_channel(&channel_hex);
             }
             return Err(error);
         }
     };
-    println!("Vault: {}", cli.vault.display());
+
+    println!(
+        "Profile: {} ({})",
+        sanitize_terminal_line(&display_name),
+        profile_id
+    );
+    println!("Vault Data Folder: {}", canonical_data_dir.display());
     if use_keychain {
-        println!("Device key: {}", system_keychain(cli)?.backend_name());
+        println!("Device key: {}", keychain_provider.backend_name());
     }
     for path in &keyfile_paths {
         println!("Key file: {}", path.display());
@@ -2582,6 +3064,36 @@ fn init(
         vault.public_key().short_fingerprint()
     );
     println!("Unlock slot: {}", vault.unlocked_via_slot_id());
+    display_recovery_kit(
+        cli,
+        Some(&canonical_data_dir),
+        &recovery_qr,
+        options.save_kit,
+    )?;
+    Ok(())
+}
+
+fn export_keyfile_backup_cli(cli: &Cli, out: &Path) -> anyhow::Result<()> {
+    let state_dir = cli_sync_state_dir(cli)?;
+    let registry = VaultProfileRegistry::load(&state_dir)?;
+    let session = unlock_session(cli)?;
+    reject_key_path_inside_data_dirs(out, Some(&session.profile.data_dir), &registry)?;
+    let resolved = resolve_with_existing_ancestor(out)?;
+    reject_key_path_inside_data_dirs(&resolved, Some(&session.profile.data_dir), &registry)?;
+    if resolved
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("key"))
+    {
+        bail!("backup destination must end in .key");
+    }
+    validate_parent_dir(&resolved)?;
+    if resolved.symlink_metadata().is_ok() {
+        bail!("backup destination already exists: {}", resolved.display());
+    }
+    let bytes = cli_backup_keyfile_bytes(cli, &session)?;
+    write_bytes_new(&resolved, &bytes)?;
+    println!("Exported 512-bit Device Key backup: {}", resolved.display());
     Ok(())
 }
 
@@ -2591,6 +3103,7 @@ fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
 
 fn check_cli_distress(
     cli: &Cli,
+    profile: &VaultProfileEntry,
     master_password: &SecretString,
     requested_keyfile_paths: &[PathBuf],
     default_keyfile_path: Option<&Path>,
@@ -2598,12 +3111,11 @@ fn check_cli_distress(
     let state_dir = cli_sync_state_dir(cli)?;
     let keychain = SystemKeychainProvider::new(state_dir.clone());
     let biometric = SystemBiometricProvider::new(state_dir.clone());
-    let auto_sync = std::sync::Mutex::new(load_auto_sync_settings(&state_dir)?);
     let runtime = coyote_vault_daemon::distress::DistressRuntime {
         state_dir: &state_dir,
         keychain: &keychain,
         biometric: &biometric,
-        auto_sync: &auto_sync,
+        watcher_paused: None,
     };
     let mut session = coyote_vault_daemon::session::Session::with_all_providers(
         state_dir.clone(),
@@ -2617,7 +3129,9 @@ fn check_cli_distress(
     let _ = coyote_vault_daemon::distress::check_and_execute_distress(
         &runtime,
         &mut session,
-        &cli.vault,
+        &profile.cache_vault_path,
+        Some(profile.data_dir.as_path()),
+        Some(profile.profile_id),
         master_password.expose_secret(),
         requested_keyfile_paths,
         default_keyfile_path,
@@ -2630,13 +3144,21 @@ fn unlock_session_with_password(
     cli: &Cli,
     master_password: SecretString,
 ) -> anyhow::Result<Session> {
+    let state_dir = cli_sync_state_dir(cli)?;
+    let registry = VaultProfileRegistry::load(&state_dir)?;
+    let profile = resolve_cli_profile(cli)?;
+    for path in &cli.key_file {
+        reject_key_path_inside_data_dirs(path, Some(&profile.data_dir), &registry)?;
+    }
+    let default_key_path = default_profile_key_path(&state_dir, &profile.profile_id);
     check_cli_distress(
         cli,
+        &profile,
         &master_password,
         &cli.key_file,
         cli.key_file
             .is_empty()
-            .then_some(Path::new(DEFAULT_KEYFILE)),
+            .then_some(default_key_path.as_path()),
     )?;
     let explicit_keyfile = if cli.key_file.is_empty() {
         None
@@ -2655,7 +3177,7 @@ fn unlock_session_with_password(
     if explicit_keyfile.is_none() {
         let keychain = system_keychain(cli)?;
         if keychain.is_available() {
-            for slot in Vault::inspect_preauth_slots(&cli.vault)?
+            for slot in Vault::inspect_preauth_slots(&profile.cache_vault_path)?
                 .into_iter()
                 .filter(|slot| {
                     slot.requires_keyfile
@@ -2669,7 +3191,7 @@ fn unlock_session_with_password(
                     continue;
                 };
                 let Ok(vault) = Vault::open_with_factors(
-                    &cli.vault,
+                    &profile.cache_vault_path,
                     UnlockFactors {
                         master_password: &master_password,
                         keyfile_factor: &factor,
@@ -2681,8 +3203,14 @@ fn unlock_session_with_password(
                 ) else {
                     continue;
                 };
+                if let Ok(now_unix) = current_unix_seconds() {
+                    let mut reg = VaultProfileRegistry::load(&state_dir).unwrap_or_default();
+                    reg.touch_opened(&profile.profile_id, now_unix);
+                    let _ = reg.save(&state_dir);
+                }
                 return Ok(Session {
                     vault,
+                    profile,
                     master_password,
                     keyfile_factor: factor,
                     raw_keyfile_material: Some(material),
@@ -2691,12 +3219,13 @@ fn unlock_session_with_password(
             }
         }
     }
-    let default_path = Path::new(DEFAULT_KEYFILE);
     let auto_keyfile = if cli.key_file.is_empty()
-        && default_path.symlink_metadata().is_ok_and(|metadata| {
-            metadata.is_file() && (1..=MAX_KEYFILE_BYTES).contains(&metadata.len())
+        && default_key_path.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && (1..=MAX_KEYFILE_BYTES).contains(&metadata.len())
         }) {
-        derive_keyfiles_factor(&[default_path]).ok()
+        derive_keyfiles_factor(&[default_key_path.as_path()]).ok()
     } else {
         None
     };
@@ -2705,7 +3234,7 @@ fn unlock_session_with_password(
         .or(auto_keyfile)
         .ok_or(VaultError::AuthenticationFailed)?;
     let vault = Vault::open_with_factors(
-        &cli.vault,
+        &profile.cache_vault_path,
         UnlockFactors {
             master_password: &master_password,
             keyfile_factor: &keyfile,
@@ -2716,27 +3245,32 @@ fn unlock_session_with_password(
         },
     )?;
     if vault.unlocked_slot_requires_keyfile() && used_auto_keyfile {
-        warn_if_insecure(default_path)?;
+        warn_if_insecure(&default_key_path)?;
     }
-    let session_keyfile = keyfile;
+    if let Ok(now_unix) = current_unix_seconds() {
+        let mut reg = VaultProfileRegistry::load(&state_dir).unwrap_or_default();
+        reg.touch_opened(&profile.profile_id, now_unix);
+        let _ = reg.save(&state_dir);
+    }
     Ok(Session {
         vault,
+        profile,
         master_password,
-        keyfile_factor: session_keyfile,
+        keyfile_factor: keyfile,
         raw_keyfile_material: None,
         hardware_provider,
     })
 }
 
 fn cli_backup_keyfile_bytes(cli: &Cli, session: &Session) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let state_dir = cli_sync_state_dir(cli)?;
     let bytes = if let Some(material) = &session.raw_keyfile_material {
         Zeroizing::new(material.as_bytes().to_vec())
     } else {
-        let path = cli
-            .key_file
-            .first()
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_KEYFILE));
+        let path =
+            cli.key_file.first().cloned().unwrap_or_else(|| {
+                default_profile_key_path(&state_dir, &session.profile.profile_id)
+            });
         let metadata = path.symlink_metadata()?;
         if metadata.file_type().is_symlink()
             || !metadata.is_file()
@@ -2747,7 +3281,7 @@ fn cli_backup_keyfile_bytes(cli: &Cli, session: &Session) -> anyhow::Result<Zero
         }
         Zeroizing::new(std::fs::read(path)?)
     };
-    let factor = coyote_vault_core::keyfile::derive_keyfile_slices_factor(&[bytes.as_slice()])?;
+    let factor = derive_keyfile_slices_factor(&[bytes.as_slice()])?;
     if factor.expose() != session.keyfile_factor.expose() {
         bail!("backup source does not match the active device key");
     }
@@ -2764,10 +3298,19 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
     if !has_explicit_factor {
         bail!("slot add requires an explicit new-slot possession factor");
     }
+    let state_dir = cli_sync_state_dir(cli)?;
+    let registry = VaultProfileRegistry::load(&state_dir)?;
+    let profile = resolve_cli_profile(cli)?;
+    for path in options.new_key_files {
+        reject_key_path_inside_data_dirs(path, Some(&profile.data_dir), &registry)?;
+    }
     if let Some(path) = options.generate_key_file {
+        reject_key_path_inside_data_dirs(path, Some(&profile.data_dir), &registry)?;
+        let resolved = resolve_with_existing_ancestor(path)?;
+        reject_key_path_inside_data_dirs(&resolved, Some(&profile.data_dir), &registry)?;
         validate_parent_dir(path)?;
         if path.symlink_metadata().is_ok()
-            || path == cli.vault
+            || resolved == profile.cache_vault_path
             || options.new_key_files.contains(&path.to_path_buf())
         {
             bail!("generated keyfile path exists or overlaps another protected path");
@@ -2786,6 +3329,12 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
     };
 
     let mut session = unlock_session(cli)?;
+    coyote_vault_daemon::distress::reject_distress_password(
+        &state_dir,
+        &SystemKeychainProvider::new(state_dir.clone()),
+        &session.profile.cache_vault_path,
+        session.master_password.expose_secret(),
+    )?;
     let new_password = SecretString::from(session.master_password.expose_secret().to_owned());
     let backup_bytes = options
         .generate_key_file
@@ -2824,7 +3373,9 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
                 write_bytes_new(path, bytes)?;
                 created_generated_keyfile = true;
             }
-            let keyfile_factor = if options.reuse_current_keyfiles {
+            let keyfile_factor = if options.reuse_current_keyfiles
+                || (options.new_key_files.is_empty() && options.generate_key_file.is_none())
+            {
                 let current = &session.keyfile_factor;
                 let mut copied = zeroize::Zeroizing::new(*current.expose());
                 LockedKey::from_mut_array(&mut copied)?
@@ -2862,8 +3413,7 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
         zero_wipe_and_remove(path);
     }
     let slot_id = result?;
-    if options.reuse_current_keyfiles
-        && options.generate_key_file.is_none()
+    if options.generate_key_file.is_none()
         && options.new_key_files.is_empty()
         && let Some(material) = &session.raw_keyfile_material
     {
@@ -2874,6 +3424,7 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
 }
 
 fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
+    let state_dir = cli_sync_state_dir(cli)?;
     let mut session = unlock_session(cli)?;
     let active = session.vault.unlocked_via_slot_id();
     let slots = session.vault.list_slots()?;
@@ -2895,9 +3446,9 @@ fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
         None
     };
     coyote_vault_daemon::distress::reject_distress_password(
-        &cli_sync_state_dir(cli)?,
-        &SystemKeychainProvider::new(cli_sync_state_dir(cli)?),
-        &cli.vault,
+        &state_dir,
+        &SystemKeychainProvider::new(state_dir.clone()),
+        &session.profile.cache_vault_path,
         new_password.expose_secret(),
     )?;
     let updated = NewSlotEnrollment {
@@ -2916,6 +3467,7 @@ fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
         },
         updated,
     )?;
+    flush_cli_mutation_to_data_dir(&mut session)?;
     let fingerprint_after = session.vault.public_key().short_fingerprint();
     if fingerprint_before != fingerprint_after {
         bail!("hybrid public key changed unexpectedly");
@@ -3057,10 +3609,16 @@ fn export_recovery_qr(
     out: Option<&Path>,
     acknowledge_tradeoff: bool,
 ) -> anyhow::Result<()> {
+    let state_dir = cli_sync_state_dir(cli)?;
+    let registry = VaultProfileRegistry::load(&state_dir)?;
     if let Some(path) = out {
+        reject_key_path_inside_data_dirs(path, None, &registry)?;
         validate_json_output(cli, path)?;
     }
     let session = unlock_session(cli)?;
+    if let Some(path) = out {
+        reject_key_path_inside_data_dirs(path, Some(&session.profile.data_dir), &registry)?;
+    }
     print_recovery_tradeoffs();
     if !acknowledge_tradeoff {
         let answer =
@@ -3081,7 +3639,7 @@ fn export_recovery_qr(
     let qr = render_qr_unicode(&bundle.qr_modules, bundle.qr_size)?;
     if let Some(path) = out {
         let sheet = Zeroizing::new(format!(
-            "Coyote Immutable Recovery Kit (CYQ1)\n\n{qr}\n{}\n\nContains the recovery seed and no password-derived material. Use with your current Master Password. Store separately from your .vault file.\n",
+            "Coyote Immutable Recovery Kit (CYQ1)\n\n{qr}\n{}\n\nContains the recovery seed and no password-derived material. Use with your current Master Password. Store separately from your device and Vault Data Folder.\n",
             bundle.grouped_code,
         ));
         write_bytes_new(path, sheet.as_bytes())?;
@@ -3089,75 +3647,6 @@ fn export_recovery_qr(
     } else {
         print!("{qr}");
         println!("{}", bundle.grouped_code);
-    }
-    Ok(())
-}
-
-fn recover_recovery_qr(
-    cli: &Cli,
-    code_file: Option<&Path>,
-    restore_out: Option<&Path>,
-    enroll_in_keychain: bool,
-) -> anyhow::Result<()> {
-    let restore_out = restore_out.unwrap_or_else(|| Path::new(DEFAULT_KEYFILE));
-    if enroll_in_keychain {
-        if !system_keychain(cli)?.is_available() {
-            bail!("system keychain is unavailable; restore to a new .key file instead");
-        }
-    } else {
-        validate_parent_dir(restore_out)?;
-        if restore_out.symlink_metadata().is_ok() || restore_out == cli.vault {
-            bail!("recovery destination exists or overlaps the vault");
-        }
-        if restore_out
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
-        {
-            bail!("recovery destination must use the .key extension");
-        }
-    }
-    let code = match code_file {
-        Some(path) => {
-            let text = read_text_file(cli, path)?;
-            let extracted = coyote_vault_daemon::extract_valid_recovery_qr(text.as_str())
-                .ok_or_else(|| {
-                    anyhow!("no valid CYQ1 recovery code found in {}", path.display())
-                })?;
-            Zeroizing::new(extracted.as_str().to_owned())
-        }
-        None => read_tty_line_hidden("Recovery QR code: ")?,
-    };
-    let master_password = read_password("Master Password: ")?;
-    let distress_keyfile_paths = if enroll_in_keychain {
-        Vec::new()
-    } else {
-        vec![restore_out.to_path_buf()]
-    };
-    check_cli_distress(cli, &master_password, &distress_keyfile_paths, None)?;
-    let generated = generate_keyfile_bytes()?;
-    let factor = coyote_vault_core::keyfile::derive_keyfile_slices_factor(&[generated.as_bytes()])?;
-    let vault = Vault::recover_local_with_recovery_qr(
-        &cli.vault,
-        &master_password,
-        &code,
-        NewSlotEnrollment {
-            label: "recovered-device".into(),
-            master_password: &master_password,
-            keyfile_factor: &factor,
-            yubikey: None,
-            kdf_params: coyote_vault_core::crypto::KdfParams::new_default()?,
-        },
-    )?;
-    if enroll_in_keychain {
-        system_keychain(cli)?.store_slot_key(&vault.unlocked_via_slot_id(), generated.as_str())?;
-        println!("Authenticated recovery and enrolled a fresh device key in the OS keychain");
-    } else {
-        write_bytes_new(restore_out, generated.as_bytes())?;
-        println!(
-            "Authenticated recovery and restored a fresh keyfile: {}",
-            restore_out.display()
-        );
     }
     Ok(())
 }
@@ -3212,28 +3701,22 @@ fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
             bail!("output path overlaps vault or keyfile material");
         }
     }
-    let state_dir = cli
-        .state_dir
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(default_state_dir)?;
+    let state_dir = cli_sync_state_dir(cli)?;
     let runtime_dir = cli
         .runtime_dir
         .clone()
         .map(Ok)
         .unwrap_or_else(default_runtime_dir)?;
-    let mut protected_files = vec![cli.vault.clone(), PathBuf::from(DEFAULT_KEYFILE)];
-    protected_files.extend(cli.key_file.iter().cloned());
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = cli.vault.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        protected_files.push(PathBuf::from(sidecar));
+    let mut protected_files = cli.key_file.clone();
+    if let Some(cache) = &cli.cache_path {
+        protected_files.push(cache.clone());
     }
     protected_files.extend(
         ["desktop-prefs.json", "coyote.key"]
             .iter()
             .map(|name| state_dir.join(name)),
     );
+    protected_files.push(profiles_file_path(&state_dir));
     for protected in protected_files {
         if resolved == resolve_with_existing_ancestor(&protected)? {
             bail!("output path overlaps vault or keyfile material");
@@ -3243,9 +3726,20 @@ fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
         runtime_dir,
         coyote_vault_daemon::biometrics::biometric_directory(&state_dir),
         keychain_directory(&state_dir),
+        vaults_directory(&state_dir),
+        keys_directory(&state_dir),
+        state_dir.join("distress"),
     ] {
         if resolved.starts_with(resolve_with_existing_ancestor(&directory)?) {
             bail!("output path overlaps vault or keyfile material");
+        }
+    }
+    if let Ok(registry) = VaultProfileRegistry::load(&state_dir) {
+        for entry in &registry.profiles {
+            let channel_dir = entry.data_dir.join(&entry.blind_channel_id);
+            if resolved == channel_dir || resolved.starts_with(&channel_dir) {
+                bail!("output path overlaps Vault Data Folder pool");
+            }
         }
     }
     Ok(())
@@ -3298,9 +3792,19 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
         .as_ref()
         .map(|dir| coyote_vault_daemon::biometrics::biometric_directory(dir));
     let keychain_dir = state_dir.as_ref().map(|dir| keychain_directory(dir));
-    for directory in [biometric_dir, runtime_dir, keychain_dir]
-        .into_iter()
-        .flatten()
+    let vaults_dir = state_dir.as_ref().map(|dir| vaults_directory(dir));
+    let keys_dir = state_dir.as_ref().map(|dir| keys_directory(dir));
+    let distress_dir = state_dir.as_ref().map(|dir| dir.join("distress"));
+    for directory in [
+        biometric_dir,
+        runtime_dir,
+        keychain_dir,
+        vaults_dir,
+        keys_dir,
+        distress_dir,
+    ]
+    .into_iter()
+    .flatten()
     {
         if (path.starts_with(&directory) && directory.symlink_metadata().is_ok())
             || (directory.symlink_metadata().is_ok()
@@ -3310,20 +3814,33 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
             bail!("input file overlaps protected daemon material");
         }
     }
+    if let Some(dir) = &state_dir
+        && let Ok(registry) = VaultProfileRegistry::load(dir)
+    {
+        for entry in &registry.profiles {
+            let channel_dir = entry.data_dir.join(&entry.blind_channel_id);
+            if canonical_path == channel_dir || canonical_path.starts_with(&channel_dir) {
+                bail!("input file overlaps Vault Data Folder pool");
+            }
+        }
+    }
     let overlaps = cli.key_file.iter().any(|key| key == path)
-        || path == cli.vault
-        || path == Path::new(DEFAULT_KEYFILE);
-    let canonical_overlap = fs::canonicalize(&cli.vault).is_ok_and(|vault| vault == canonical_path)
-        || fs::canonicalize(DEFAULT_KEYFILE).is_ok_and(|key| key == canonical_path)
+        || cli.cache_path.as_ref().is_some_and(|cache| cache == path);
+    let canonical_overlap = cli
+        .cache_path
+        .as_ref()
+        .is_some_and(|cache| fs::canonicalize(cache).is_ok_and(|c| c == canonical_path))
         || cli
             .key_file
             .iter()
             .any(|key| fs::canonicalize(key).is_ok_and(|key| key == canonical_path))
         || state_dir.as_ref().is_some_and(|directory| {
-            ["desktop-prefs.json", "coyote.key"].iter().any(|name| {
-                resolve_with_existing_ancestor(&directory.join(name))
-                    .is_ok_and(|protected| protected == canonical_path)
-            })
+            ["desktop-prefs.json", "coyote.key", "profiles.json"]
+                .iter()
+                .any(|name| {
+                    resolve_with_existing_ancestor(&directory.join(name))
+                        .is_ok_and(|protected| protected == canonical_path)
+                })
         });
     if overlaps || canonical_overlap {
         bail!("input file overlaps vault or keyfile material");
@@ -4023,6 +4540,7 @@ fn add_cli_item(
     record.personal_folder_id = personal_folder;
     record.tags = tags.to_vec();
     let id = session.vault.add_item(&record)?;
+    flush_cli_mutation_to_data_dir(&mut session)?;
     println!("{id}");
     if let Some((public_key, fingerprint)) = generated_public {
         println!("Public key: {public_key}");
@@ -4059,6 +4577,9 @@ fn update_cli_item(
     validate_cli_item_text(title, username, url.as_deref(), notes.as_deref())?;
     let mut session = unlock_session(cli)?;
     let existing = session.vault.get_item(id)?;
+    if existing.trashed_at_unix.is_some() {
+        bail!("restore item from Trash before editing");
+    }
     let item_type_supplied = item_type.is_some();
     let item_type = item_type
         .map(ItemTypeArg::core)
@@ -4139,6 +4660,7 @@ fn update_cli_item(
     };
     record.trashed_at_unix = existing.trashed_at_unix;
     let revision = session.vault.update_item(id, &record)?;
+    flush_cli_mutation_to_data_dir(&mut session)?;
     println!("Updated {id} to revision {revision}");
     Ok(())
 }
@@ -4217,14 +4739,17 @@ fn trash_cli_command(cli: &Cli, command: &TrashCommand) -> anyhow::Result<()> {
         }
         TrashCommand::Item { id } => {
             let revision = session.vault.trash_item(id)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Moved {id} to Trash at revision {revision}");
         }
         TrashCommand::Restore { id } => {
             let revision = session.vault.restore_item(id)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Restored {id} at revision {revision}");
         }
         TrashCommand::Empty => {
             let purged = session.vault.empty_trash()?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
             println!("Permanently purged {purged} trashed record(s)");
         }
     }
@@ -4249,15 +4774,20 @@ fn unlock_cli_daemon(cli: &Cli, client: &DaemonClient) -> anyhow::Result<()> {
     if status == coyote_vault_daemon::protocol::SessionState::Unlocked {
         return Ok(());
     }
+    let requested_profile_id = if cli.profile.is_some() || cli.cache_path.is_some() {
+        Some(resolve_cli_profile(cli)?.profile_id)
+    } else {
+        None
+    };
     let password = read_password("Master Password: ")?;
     client.request_detailed(&DaemonRequest::UnlockWithFactors {
-        vault_path: absolute_path(&cli.vault),
+        profile_id: requested_profile_id,
         credentials: FactorCredentials {
             master_password: coyote_vault_daemon::protocol::SensitiveString::new(
                 password.expose_secret(),
             ),
             keyfile_paths: daemon_keyfile_paths(cli),
-            default_keyfile_path: daemon_default_keyfile_path(cli),
+            default_keyfile_path: daemon_default_keyfile_path(cli, requested_profile_id),
             use_yubikey: cli.yubikey,
             yubikey_serial: cli.yubikey_serial,
             fido2_pin: None,
@@ -4329,58 +4859,6 @@ fn import_1pux_cli(
     Ok(())
 }
 
-fn auto_sync_cli(
-    cli: &Cli,
-    dir: Option<&PathBuf>,
-    disable: bool,
-    command: Option<&AutoSyncCommand>,
-) -> anyhow::Result<()> {
-    let client = connect_cli_daemon(cli)?;
-    if command.is_some() {
-        if dir.is_some() || disable {
-            bail!("auto-sync status does not accept --dir or --disable");
-        }
-    } else {
-        if !disable && dir.is_none() {
-            bail!("enabling auto-sync requires --dir <DIR>");
-        }
-        unlock_cli_daemon(cli, &client)?;
-    }
-    let response = client.request_detailed(&if command.is_some() {
-        DaemonRequest::GetAutoSyncStatus
-    } else {
-        DaemonRequest::ConfigureAutoSync {
-            sync_dir: dir.cloned(),
-            enabled: !disable,
-        }
-    })?;
-    if let DaemonResponse::AutoSyncConfigured {
-        enabled,
-        ref sync_dir,
-        last_synced_unix,
-        ref last_error,
-    } = response
-    {
-        println!(
-            "Automatic background sync: {}",
-            if enabled { "enabled" } else { "disabled" }
-        );
-        if let Some(path) = sync_dir {
-            println!(
-                "Directory: {}",
-                sanitize_terminal_line(&path.display().to_string())
-            );
-        }
-        if let Some(timestamp) = last_synced_unix {
-            println!("Last synced: {timestamp}");
-        }
-        if let Some(error) = last_error {
-            println!("Last sync issue: {}", sanitize_terminal_line(error));
-        }
-    }
-    Ok(())
-}
-
 fn totp_cli_item(cli: &Cli, id: &Uuid, code_only: bool) -> anyhow::Result<()> {
     let session = unlock_session(cli)?;
     let snapshot = session.vault.generate_totp(id)?;
@@ -4400,6 +4878,7 @@ fn history_cli_item(cli: &Cli, id: &Uuid, reveal: bool, clear: bool) -> anyhow::
     let mut session = unlock_session(cli)?;
     if clear {
         let revision = session.vault.clear_password_history(id)?;
+        flush_cli_mutation_to_data_dir(&mut session)?;
         println!("Cleared password history for {id} at revision {revision}");
         return Ok(());
     }

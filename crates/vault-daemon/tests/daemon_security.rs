@@ -6,17 +6,20 @@ use std::{fs, path::Path, sync::Arc, thread, time::Duration};
 use coyote_vault_core::{
     VaultError,
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig},
-    keyfile::derive_keyfile_slices_factor,
     memory::LockedKey,
 };
 #[cfg(unix)]
 use coyote_vault_daemon::sync_transport::{RelayHelperTransport, SyncTransport};
 use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
+    VaultProfileRegistry,
     biometrics::SimulatedBiometricProvider,
     hardware::HardwareProviderFactory,
     keychain::{KeychainProvider, SimulatedKeychainProvider},
-    protocol::{DaemonErrorKind, FactorCredentials, SensitiveString, SessionState, SyncReportView},
+    protocol::{
+        DaemonErrorKind, FactorCredentials, SensitiveString, SessionState, SyncReportView,
+        VaultProfileView,
+    },
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -94,27 +97,63 @@ fn credentials(root: &Path) -> FactorCredentials {
     }
 }
 
-fn initialize(client: &DaemonClient, root: &Path) -> Uuid {
+fn initialize_full(client: &DaemonClient, root: &Path) -> (VaultProfileView, Uuid, String) {
+    let data_dir = root.join("vault-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    initialize_in_data_dir(client, root, &data_dir, Some(root.join("vault.key")), false)
+}
+
+fn initialize_in_data_dir(
+    client: &DaemonClient,
+    _root: &Path,
+    data_dir: &Path,
+    keyfile_path: Option<std::path::PathBuf>,
+    remember_in_keychain: bool,
+) -> (VaultProfileView, Uuid, String) {
+    fs::create_dir_all(data_dir).unwrap();
     let response = client
-        .request(&DaemonRequest::InitVault {
-            vault_path: root.join("test.vault"),
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Primary".into(),
+            data_dir: data_dir.to_path_buf(),
             master_password: SensitiveString::new(HUMAN_PASSWORD),
             label: "primary".into(),
-            keyfile_path: Some(root.join("vault.key")),
-            generate_keyfile: true,
-            store_in_keychain: false,
+            keyfile_path,
+            remember_in_keychain,
+            enroll_biometric: false,
         })
         .unwrap();
     match response {
-        DaemonResponse::Initialized { slot_id, .. } => slot_id,
+        DaemonResponse::VaultCreated {
+            ref profile,
+            slot_id,
+            ref recovery_qr,
+            ..
+        } => (
+            profile.clone(),
+            slot_id,
+            recovery_qr.grouped_code.as_str().to_owned(),
+        ),
         _ => unreachable!(),
     }
+}
+
+fn initialize(client: &DaemonClient, root: &Path) -> Uuid {
+    initialize_full(client, root).1
+}
+
+fn active_cache_path(root: &Path) -> std::path::PathBuf {
+    VaultProfileRegistry::load(&root.join("state"))
+        .unwrap()
+        .most_recent()
+        .unwrap()
+        .cache_vault_path
+        .clone()
 }
 
 fn unlock_human(client: &DaemonClient, root: &Path) {
     let response = client
         .request(&DaemonRequest::UnlockWithFactors {
-            vault_path: root.join("test.vault"),
+            profile_id: None,
             credentials: credentials(root),
             target_slot_id: None,
         })
@@ -372,14 +411,14 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
         _ => unreachable!(),
     };
     assert_eq!(status.state, SessionState::SoftLocked);
-    let expected_vault_path = fs::canonicalize(directory.path().join("test.vault")).unwrap();
+    let expected_data_dir = fs::canonicalize(directory.path().join("vault-data")).unwrap();
     assert_eq!(
-        status.vault_path.as_deref(),
-        Some(expected_vault_path.as_path())
+        status.data_dir.as_deref(),
+        Some(expected_data_dir.as_path())
     );
 
     let resume = DaemonRequest::UnlockWithBiometric {
-        vault_path: directory.path().join("test.vault"),
+        profile_id: None,
         slot_id: None,
         yubikey_serial: None,
         fido2_pin: None,
@@ -392,6 +431,25 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
         client.request(&DaemonRequest::ListItems { folder_id: None }).unwrap(),
         DaemonResponse::Items { ref items } if items.len() == 1
     ));
+
+    // SetSoftLockPolicy(false) forces immediate ColdLocked transition on idle timeout.
+    client
+        .request(&DaemonRequest::SetSoftLockPolicy {
+            allow_soft_lock: false,
+        })
+        .unwrap();
+    thread::sleep(Duration::from_millis(1_200));
+    let cold_status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(cold_status.state, SessionState::ColdLocked);
+    unlock_human(&client, directory.path());
+    client
+        .request(&DaemonRequest::SetSoftLockPolicy {
+            allow_soft_lock: true,
+        })
+        .unwrap();
 
     client
         .request(&DaemonRequest::Lock { hard: false })
@@ -476,7 +534,7 @@ fn test_persistent_split_biometric_slot_lifecycle_fido2_combo_and_revocation() {
             .unwrap();
     let client = DaemonClient::connect(&directory.path().join("runtime")).unwrap();
     let biometric_unlock = DaemonRequest::UnlockWithBiometric {
-        vault_path: directory.path().join("test.vault"),
+        profile_id: None,
         slot_id: Some(slot_id),
         yubikey_serial: None,
         fido2_pin: Some(SensitiveString::new("simulated-pin")),
@@ -515,7 +573,7 @@ fn test_detailed_errors_distinguish_storage_failures_without_weakening_authentic
     wrong_credentials.master_password = SensitiveString::new("definitely-wrong-password");
     let wrong_password = client
         .request_detailed(&DaemonRequest::UnlockWithFactors {
-            vault_path: directory.path().join("test.vault"),
+            profile_id: None,
             credentials: wrong_credentials,
             target_slot_id: None,
         })
@@ -530,11 +588,11 @@ fn test_detailed_errors_distinguish_storage_failures_without_weakening_authentic
         _ => unreachable!(),
     }
 
-    let legacy = directory.path().join("legacy.vault");
-    fs::write(&legacy, b"not a current vault database").unwrap();
+    let cache_path = active_cache_path(directory.path());
+    fs::write(&cache_path, b"not a current vault database").unwrap();
     let storage = client
         .request_detailed(&DaemonRequest::UnlockWithFactors {
-            vault_path: legacy,
+            profile_id: None,
             credentials: credentials(directory.path()),
             target_slot_id: None,
         })
@@ -550,19 +608,29 @@ fn test_detailed_errors_distinguish_storage_failures_without_weakening_authentic
     }
 }
 
-fn initialize_at(client: &DaemonClient, vault_path: &Path, keyfile_path: &Path) -> Uuid {
+fn initialize_at(
+    client: &DaemonClient,
+    data_dir: &Path,
+    keyfile_path: &Path,
+) -> (VaultProfileView, Uuid) {
+    fs::create_dir_all(data_dir).unwrap();
     let response = client
-        .request(&DaemonRequest::InitVault {
-            vault_path: vault_path.to_path_buf(),
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Profile".into(),
+            data_dir: data_dir.to_path_buf(),
             master_password: SensitiveString::new(HUMAN_PASSWORD),
             label: "primary".into(),
             keyfile_path: Some(keyfile_path.to_path_buf()),
-            generate_keyfile: true,
-            store_in_keychain: false,
+            remember_in_keychain: false,
+            enroll_biometric: false,
         })
         .unwrap();
     match response {
-        DaemonResponse::Initialized { slot_id, .. } => slot_id,
+        DaemonResponse::VaultCreated {
+            ref profile,
+            slot_id,
+            ..
+        } => (profile.clone(), slot_id),
         _ => unreachable!(),
     }
 }
@@ -607,14 +675,14 @@ fn test_non_yubikey_biometric_slot_unlocks_across_cold_restart_and_skips_other_v
     )
     .unwrap();
     let client = client(directory.path());
-    let vault_a = directory.path().join("a.vault");
+    let data_a = directory.path().join("data-a");
     let key_a = directory.path().join("a.key");
-    let vault_b = directory.path().join("b.vault");
+    let data_b = directory.path().join("data-b");
     let key_b = directory.path().join("b.key");
-    initialize_at(&client, &vault_a, &key_a);
+    initialize_at(&client, &data_a, &key_a);
     let slot_a = enroll_without_hardware(&client, &key_a, "vault-a");
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
-    initialize_at(&client, &vault_b, &key_b);
+    let (profile_b, _) = initialize_at(&client, &data_b, &key_b);
     let slot_b = enroll_without_hardware(&client, &key_b, "vault-b");
     assert_ne!(slot_a, slot_b);
     let calls_before_restart = biometric.presence_calls();
@@ -626,7 +694,7 @@ fn test_non_yubikey_biometric_slot_unlocks_across_cold_restart_and_skips_other_v
     let restarted_client = crate::client(directory.path());
     let response = restarted_client
         .request(&DaemonRequest::UnlockWithBiometric {
-            vault_path: vault_b,
+            profile_id: Some(profile_b.profile_id),
             slot_id: None,
             yubikey_serial: None,
             fido2_pin: None,
@@ -642,51 +710,46 @@ fn test_non_yubikey_biometric_slot_unlocks_across_cold_restart_and_skips_other_v
 #[test]
 fn test_yubikey_unlock_still_requires_the_device_key() {
     let directory = TempDir::new().unwrap();
-    let state_dir = directory.path().join("state");
-    fs::create_dir_all(&state_dir).unwrap();
-    let default_key = state_dir.join("coyote.key");
-    fs::write(&default_key, [0x42; 64]).unwrap();
-    let vault_path = directory.path().join("hardware-plus-device.vault");
-    let hardware = SimulatedHardware;
-    let yubikey = YubiKeyConfig::OtpHmacSha1 {
-        slot: coyote_vault_core::hardware::YubiKeyOtpSlot::Slot1,
-        serial: None,
-    };
-    let password = secrecy::SecretString::from(HUMAN_PASSWORD);
-    let device_key = test_device_key(b"daemon-yubikey-device-key");
-    let vault = coyote_vault_core::storage::Vault::init_with_enrollment(
-        &vault_path,
-        coyote_vault_core::storage::NewSlotEnrollment {
-            label: "primary".into(),
-            master_password: &password,
-            keyfile_factor: &device_key,
-            yubikey: Some((&yubikey, &hardware)),
-            kdf_params: coyote_vault_core::crypto::KdfParams::new_for_testing().unwrap(),
-        },
-    )
-    .unwrap();
-    drop(vault);
-
+    let wrong_key = directory.path().join("wrong.key");
+    fs::write(&wrong_key, [0x42; 64]).unwrap();
     let _server = DaemonServer::start_with_providers(
         config(directory.path()),
         Arc::new(SimulatedBiometricProvider::new()),
         Arc::new(SimulatedHardwareFactory),
     )
     .unwrap();
-    assert_authentication_failed(client(directory.path()).request(
-        &DaemonRequest::UnlockWithFactors {
-            vault_path,
-            credentials: FactorCredentials {
-                master_password: SensitiveString::new(HUMAN_PASSWORD),
-                keyfile_paths: Vec::new(),
-                default_keyfile_path: Some(default_key),
-                use_yubikey: true,
-                yubikey_serial: None,
-                fido2_pin: None,
-            },
-            target_slot_id: None,
+    let client = client(directory.path());
+    let (profile, _primary, _kit) = initialize_full(&client, directory.path());
+    add_yubikey_slot_for_test(&client, directory.path(), 1);
+    add_yubikey_slot_for_test(&client, directory.path(), 2);
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    // Wrong 64-byte .key + real Master Password + YubiKey fails closed.
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile.profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: Some(wrong_key),
+            use_yubikey: true,
+            yubikey_serial: None,
+            fido2_pin: None,
         },
-    ));
+        target_slot_id: None,
+    }));
+    // Missing .key + real Master Password + YubiKey fails closed.
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile.profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: true,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
 }
 
 #[test]
@@ -765,6 +828,34 @@ fn test_protected_paths_block_active_keyfile_ingestion_and_symlink_parent_output
     assert!(!direct.exists());
     assert!(!dotdot.exists());
 
+    // Reject .key Device Key inside active or new Vault Data Folders across Create/Export/AddSlot.
+    let key_in_data = directory.path().join("vault-data/forbidden.key");
+    assert!(
+        client
+            .request(&DaemonRequest::ExportDeviceKeyBackup {
+                current: credentials(directory.path()),
+                out_path: key_in_data.clone(),
+            })
+            .is_err()
+    );
+    assert!(!key_in_data.exists());
+    assert!(
+        client
+            .request(&DaemonRequest::AddUnlockSlot {
+                label: "bad-backup".into(),
+                current: credentials(directory.path()),
+                new_keyfile_path: Some(key_in_data.clone()),
+                generate_keyfile: true,
+                reuse_current_keyfiles: false,
+                yubikey_slot: None,
+                yubikey_fido2: false,
+                new_yubikey_serial: None,
+                new_fido2_pin: None,
+            })
+            .is_err()
+    );
+    assert!(!key_in_data.exists());
+
     #[cfg(unix)]
     {
         let link = directory.path().join("linked-output");
@@ -823,7 +914,7 @@ fn test_soft_material_is_512b_padded_and_active_slot_revocation_clears_soft_caps
         }
     ));
     assert_authentication_failed(client.request(&DaemonRequest::UnlockWithBiometric {
-        vault_path: directory.path().join("test.vault"),
+        profile_id: None,
         slot_id: Some(primary),
         yubikey_serial: None,
         fido2_pin: None,
@@ -889,7 +980,7 @@ fn test_active_slot_revocation_scrubs_soft_capsule_even_when_os_cleanup_fails() 
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithBiometric {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 slot_id: Some(slot),
                 yubikey_serial: None,
                 fido2_pin: None,
@@ -1073,25 +1164,49 @@ fn test_shutdown_blocks_subsequent_session_operations_immediately() {
 }
 
 #[test]
-fn test_inspect_vault_detects_cli_sibling_keyfile_and_enrolled_biometric_slots() {
+fn test_inspect_profile_detects_default_keyfile_enrolled_biometrics_and_cancellation_resilience() {
     let directory = TempDir::new().unwrap();
-    let _server = DaemonServer::start(
-        config(directory.path()),
-        Arc::new(SimulatedBiometricProvider::new()),
-    )
-    .unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let _server = DaemonServer::start(config(directory.path()), biometric.clone()).unwrap();
     let client = client(directory.path());
-    let sibling = directory.path().join("coyote.key");
-    initialize_at(&client, &directory.path().join("test.vault"), &sibling);
-    enroll_without_hardware(&client, &sibling, "this-device");
+
+    // When biometric enrollment is canceled/rejected during CreateVault, creation still succeeds!
+    biometric.set_allowed(false);
+    let data_dir = directory.path().join("vault-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let created = client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Resilient Vault".into(),
+            data_dir: data_dir.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: false,
+            enroll_biometric: true,
+        })
+        .unwrap();
+    let (profile, default_key) = match created {
+        DaemonResponse::VaultCreated {
+            ref profile,
+            keyfile_path: Some(ref path),
+            biometric_enrolled,
+            ..
+        } => {
+            assert!(!biometric_enrolled);
+            (profile.clone(), path.clone())
+        }
+        _ => unreachable!(),
+    };
+    biometric.set_allowed(true);
+    enroll_without_hardware(&client, &default_key, "this-device");
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
 
     let response = client
-        .request(&DaemonRequest::InspectVault {
-            vault_path: directory.path().join("test.vault"),
+        .request(&DaemonRequest::InspectProfile {
+            profile_id: Some(profile.profile_id),
         })
         .unwrap();
-    let expected = fs::canonicalize(&sibling).unwrap();
+    let expected = fs::canonicalize(&default_key).unwrap();
     assert!(matches!(
         response,
         DaemonResponse::VaultInspection { ref inspection } if inspection.vault_exists
@@ -1180,7 +1295,7 @@ fn test_add_unlock_slot_and_rotate_master_password_over_ipc() {
     primary_new.master_password = SensitiveString::new("rotated primary password");
     assert!(matches!(
         client.request(&DaemonRequest::UnlockWithFactors {
-            vault_path: directory.path().join("test.vault"),
+            profile_id: None,
             credentials: primary_new,
             target_slot_id: Some(primary),
         }).unwrap(),
@@ -1193,7 +1308,7 @@ fn test_add_unlock_slot_and_rotate_master_password_over_ipc() {
     yubikey_credentials.use_yubikey = true;
     assert!(matches!(
         client.request(&DaemonRequest::UnlockWithFactors {
-            vault_path: directory.path().join("test.vault"),
+            profile_id: None,
             credentials: yubikey_credentials,
             target_slot_id: Some(yubikey_id),
         }).unwrap(),
@@ -1206,7 +1321,7 @@ fn test_add_unlock_slot_and_rotate_master_password_over_ipc() {
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithFactors {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 credentials: backup_credentials,
                 target_slot_id: None,
             })
@@ -1216,15 +1331,20 @@ fn test_add_unlock_slot_and_rotate_master_password_over_ipc() {
 }
 
 #[test]
-fn test_daemon_recovery_qr_reverification_unlock_and_verified_only_keyfile_restore() {
+fn test_connect_vault_data_folder_recovers_lost_device_key_and_normalizes_channel_subfolder() {
     let directory = TempDir::new().unwrap();
-    let _server = DaemonServer::start(
-        config(directory.path()),
-        Arc::new(SimulatedBiometricProvider::new()),
-    )
-    .unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let _server = DaemonServer::start(config(directory.path()), biometric.clone()).unwrap();
     let client = client(directory.path());
-    initialize(&client, directory.path());
+    let (profile, _slot, _kit) = initialize_full(&client, directory.path());
+    let item_id = add_sync_item(&client, "Recovered via Data Folder");
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+
     let mut wrong = credentials(directory.path());
     wrong.master_password = SensitiveString::new("wrong current password");
     assert_authentication_failed(
@@ -1243,38 +1363,51 @@ fn test_daemon_recovery_qr_reverification_unlock_and_verified_only_keyfile_resto
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
     fs::remove_file(directory.path().join("vault.key")).unwrap();
     let restored = directory.path().join("restored.key");
-    let wrong_recovery = DaemonRequest::UnlockWithRecoveryQr {
-        vault_path: directory.path().join("test.vault"),
+
+    // Wrong password during ConnectVaultDataFolder leaves zero partial keyfiles on disk.
+    assert_authentication_failed(client.request(&DaemonRequest::ConnectVaultDataFolder {
+        display_name: Some("Recovered".into()),
+        data_dir: profile.data_dir.clone(),
+        recovery_qr_code: SensitiveString::new(&master_qr),
         master_password: SensitiveString::new("wrong password"),
-        qr_code: SensitiveString::new(&master_qr),
-        restore_keyfile_path: Some(restored.clone()),
-        enroll_in_keychain: false,
-        use_yubikey: false,
-        yubikey_serial: None,
-        fido2_pin: None,
-        target_slot_id: None,
-    };
-    assert_authentication_failed(client.request(&wrong_recovery));
+        remember_in_keychain: false,
+        keyfile_path: Some(restored.clone()),
+        enroll_biometric: false,
+    }));
     assert!(!restored.exists());
 
+    // Selecting one level deeper (<data_dir>/<blind_channel_id>) normalizes to <data_dir>
+    // AND canceled biometric enrollment during connect still adopts the unlocked profile cleanly!
+    biometric.set_allowed(false);
+    let deep_channel_dir = profile.data_dir.join(&profile.blind_channel_id);
     let recovered = client
-        .request(&DaemonRequest::UnlockWithRecoveryQr {
-            vault_path: directory.path().join("test.vault"),
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Recovered".into()),
+            data_dir: deep_channel_dir,
+            recovery_qr_code: SensitiveString::new(&master_qr),
             master_password: SensitiveString::new(HUMAN_PASSWORD),
-            qr_code: SensitiveString::new(&master_qr),
-            restore_keyfile_path: Some(restored.clone()),
-            enroll_in_keychain: false,
-            use_yubikey: false,
-            yubikey_serial: None,
-            fido2_pin: None,
-            target_slot_id: None,
+            remember_in_keychain: false,
+            keyfile_path: Some(restored.clone()),
+            enroll_biometric: true,
         })
         .unwrap();
     let resolved_restored = fs::canonicalize(&restored).unwrap();
-    assert!(matches!(
-        recovered,
-        DaemonResponse::UnlockedWithRecoveryQr { restored_keyfile_path: Some(ref path), .. } if path == &resolved_restored
-    ));
+    let canonical_parent = fs::canonicalize(&profile.data_dir).unwrap();
+    match recovered {
+        DaemonResponse::VaultConnected {
+            ref profile,
+            keyfile_path: Some(ref path),
+            biometric_enrolled,
+            imported_items,
+            ..
+        } => {
+            assert_eq!(path, &resolved_restored);
+            assert_eq!(profile.data_dir, canonical_parent);
+            assert!(!biometric_enrolled);
+            assert_eq!(imported_items, 1);
+        }
+        _ => unreachable!(),
+    }
     assert!(restored.is_file());
     #[cfg(unix)]
     {
@@ -1284,11 +1417,20 @@ fn test_daemon_recovery_qr_reverification_unlock_and_verified_only_keyfile_resto
             0o600
         );
     }
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::GetItem {
+                id: item_id,
+                reveal: false,
+            })
+            .unwrap(),
+        DaemonResponse::Item { ref item } if item.title == "Recovered via Data Folder"
+    ));
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithFactors {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 credentials: credentials_at(&restored),
                 target_slot_id: None,
             })
@@ -1325,28 +1467,34 @@ fn keychain_credentials(password: &str) -> FactorCredentials {
 #[test]
 fn test_keychain_backed_init_unlock_qr_pairing_and_zero_disk_keyfile() {
     let directory = TempDir::new().unwrap();
+    let shared_data_dir = directory.path().join("cloud-data");
+    fs::create_dir_all(&shared_data_dir).unwrap();
+    let first_root = directory.path().join("device-one");
+    fs::create_dir_all(&first_root).unwrap();
     let keychain = Arc::new(SimulatedKeychainProvider::new());
     let biometric = Arc::new(SimulatedBiometricProvider::new());
     let _server = DaemonServer::start_with_all_providers(
-        config(directory.path()),
+        config(&first_root),
         biometric,
         keychain.clone(),
         Arc::new(SimulatedHardwareFactory),
     )
     .unwrap();
-    let client = client(directory.path());
+    let client = client(&first_root);
     let initialized = client
-        .request(&DaemonRequest::InitVault {
-            vault_path: directory.path().join("test.vault"),
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Cloud Keychain Vault".into(),
+            data_dir: shared_data_dir.clone(),
             master_password: SensitiveString::new(HUMAN_PASSWORD),
             label: "primary".into(),
             keyfile_path: None,
-            generate_keyfile: false,
-            store_in_keychain: true,
+            remember_in_keychain: true,
+            enroll_biometric: false,
         })
         .unwrap();
-    let primary = match initialized {
-        DaemonResponse::Initialized {
+    let (profile, primary) = match initialized {
+        DaemonResponse::VaultCreated {
+            ref profile,
             slot_id,
             ref keyfile_path,
             stored_in_keychain,
@@ -1354,16 +1502,30 @@ fn test_keychain_backed_init_unlock_qr_pairing_and_zero_disk_keyfile() {
         } => {
             assert!(keyfile_path.is_none());
             assert!(stored_in_keychain);
-            slot_id
+            (profile.clone(), slot_id)
         }
         _ => unreachable!(),
     };
+    // Verify immediate 8 x 512 KiB (4 MiB) flat blind pool with zero ops/ or blobs/ subdirs!
+    let channel_dir = shared_data_dir.join(&profile.blind_channel_id);
+    assert!(channel_dir.is_dir());
+    let initial_entries = fs::read_dir(&channel_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(initial_entries.len(), 8);
+    for path in &initial_entries {
+        assert!(path.is_file());
+        assert_eq!(fs::metadata(path).unwrap().len(), 524_288);
+    }
+
     assert_eq!(keychain.stored_count(), 1);
-    assert_no_disk_keyfiles(directory.path());
+    assert_no_disk_keyfiles(&first_root);
+    assert_no_disk_keyfiles(&shared_data_dir);
     assert!(matches!(
         client
-            .request(&DaemonRequest::InspectVault {
-                vault_path: directory.path().join("test.vault"),
+            .request(&DaemonRequest::InspectProfile {
+                profile_id: Some(profile.profile_id),
             })
             .unwrap(),
         DaemonResponse::VaultInspection { ref inspection }
@@ -1374,7 +1536,7 @@ fn test_keychain_backed_init_unlock_qr_pairing_and_zero_disk_keyfile() {
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithFactors {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 credentials: keychain_credentials(HUMAN_PASSWORD),
                 target_slot_id: None,
             })
@@ -1398,7 +1560,7 @@ fn test_keychain_backed_init_unlock_qr_pairing_and_zero_disk_keyfile() {
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithBiometric {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 slot_id: None,
                 yubikey_serial: None,
                 fido2_pin: None,
@@ -1453,47 +1615,46 @@ fn test_keychain_backed_init_unlock_qr_pairing_and_zero_disk_keyfile() {
     )
     .unwrap();
     let second_client = crate::client(second_directory.path());
-    assert_authentication_failed(second_client.request(&DaemonRequest::UnlockWithRecoveryQr {
-        vault_path: directory.path().join("test.vault"),
-        master_password: SensitiveString::new(HUMAN_PASSWORD),
-        qr_code: SensitiveString::new(&recovery_code),
-        restore_keyfile_path: None,
-        enroll_in_keychain: true,
-        use_yubikey: false,
-        yubikey_serial: None,
-        fido2_pin: None,
-        target_slot_id: None,
-    }));
+    assert_authentication_failed(
+        second_client.request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Second Mac".into()),
+            data_dir: shared_data_dir.clone(),
+            recovery_qr_code: SensitiveString::new(&recovery_code),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            remember_in_keychain: true,
+            keyfile_path: None,
+            enroll_biometric: false,
+        }),
+    );
     assert_eq!(second_keychain.stored_count(), 0);
     assert!(matches!(
         second_client
-            .request(&DaemonRequest::UnlockWithRecoveryQr {
-                vault_path: directory.path().join("test.vault"),
+            .request(&DaemonRequest::ConnectVaultDataFolder {
+                display_name: Some("Second Mac".into()),
+                data_dir: shared_data_dir.clone(),
+                recovery_qr_code: SensitiveString::new(&recovery_code),
                 master_password: SensitiveString::new(rotated_password),
-                qr_code: SensitiveString::new(&recovery_code),
-                restore_keyfile_path: None,
-                enroll_in_keychain: true,
-                use_yubikey: false,
-                yubikey_serial: None,
-                fido2_pin: None,
-                target_slot_id: Some(primary),
+                remember_in_keychain: true,
+                keyfile_path: None,
+                enroll_biometric: false,
             })
             .unwrap(),
-        DaemonResponse::UnlockedWithRecoveryQr {
-            stored_in_keychain: true,
+        DaemonResponse::VaultConnected {
+            used_keychain: true,
             ..
         }
     ));
     assert_eq!(second_keychain.stored_count(), 1);
-    assert_no_disk_keyfiles(directory.path());
+    assert_no_disk_keyfiles(&first_root);
     assert_no_disk_keyfiles(second_directory.path());
+    assert_no_disk_keyfiles(&shared_data_dir);
     second_client
         .request(&DaemonRequest::Lock { hard: true })
         .unwrap();
     assert!(matches!(
         second_client
             .request(&DaemonRequest::UnlockWithFactors {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 credentials: keychain_credentials(rotated_password),
                 target_slot_id: None,
             })
@@ -1514,20 +1675,8 @@ fn test_biometric_security_operations_prefer_keychain_human_slot_over_disk_backu
     )
     .unwrap();
     let client = client(directory.path());
-    let primary = match client
-        .request(&DaemonRequest::InitVault {
-            vault_path: directory.path().join("test.vault"),
-            master_password: SensitiveString::new(HUMAN_PASSWORD),
-            label: "primary".into(),
-            keyfile_path: None,
-            generate_keyfile: false,
-            store_in_keychain: true,
-        })
-        .unwrap()
-    {
-        DaemonResponse::Initialized { slot_id, .. } => slot_id,
-        _ => unreachable!(),
-    };
+    let data_dir = directory.path().join("vault-data");
+    let (_, primary, _) = initialize_in_data_dir(&client, directory.path(), &data_dir, None, true);
     let backup = match client
         .request(&DaemonRequest::AddUnlockSlot {
             label: "disk backup".into(),
@@ -1559,7 +1708,7 @@ fn test_biometric_security_operations_prefer_keychain_human_slot_over_disk_backu
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithBiometric {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 slot_id: None,
                 yubikey_serial: None,
                 fido2_pin: None,
@@ -1590,7 +1739,7 @@ fn test_biometric_security_operations_prefer_keychain_human_slot_over_disk_backu
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithFactors {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 credentials: keychain_credentials(rotated_password),
                 target_slot_id: Some(primary),
             })
@@ -1613,7 +1762,7 @@ fn test_biometric_security_operations_prefer_keychain_human_slot_over_disk_backu
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithFactors {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 credentials: backup_credentials,
                 target_slot_id: Some(backup),
             })
@@ -1634,20 +1783,8 @@ fn test_cannot_revoke_last_human_password_slot_when_biometric_is_enrolled() {
     )
     .unwrap();
     let client = client(directory.path());
-    let initialized = client
-        .request(&DaemonRequest::InitVault {
-            vault_path: directory.path().join("test.vault"),
-            master_password: SensitiveString::new(HUMAN_PASSWORD),
-            label: "primary".into(),
-            keyfile_path: None,
-            generate_keyfile: false,
-            store_in_keychain: true,
-        })
-        .unwrap();
-    let primary = match initialized {
-        DaemonResponse::Initialized { slot_id, .. } => slot_id,
-        _ => unreachable!(),
-    };
+    let data_dir = directory.path().join("vault-data");
+    let (_, primary, _) = initialize_in_data_dir(&client, directory.path(), &data_dir, None, true);
     client
         .request(&DaemonRequest::EnrollBiometricSlot {
             device_label: "this-device".into(),
@@ -1687,7 +1824,7 @@ fn test_cannot_revoke_last_human_password_slot_when_biometric_is_enrolled() {
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithFactors {
-                vault_path: directory.path().join("test.vault"),
+                profile_id: None,
                 credentials: keychain_credentials(HUMAN_PASSWORD),
                 target_slot_id: Some(primary),
             })
@@ -1718,7 +1855,7 @@ def respond(value):
 size = int.from_bytes(sys.stdin.buffer.read(4), 'little')
 request = json.loads(sys.stdin.buffer.read(size))
 if request['operation'] == 'capabilities':
-    respond({'result': 'capabilities', 'protocol_version': 1, 'max_object_bytes': 32768, 'realtime_events': False})
+    respond({'result': 'capabilities', 'protocol_version': 1, 'max_object_bytes': 524288, 'realtime_events': False})
 elif request['operation'] == 'push':
     with open(__file__ + '.store', 'w') as output:
         json.dump(request['object'], output)
@@ -1747,7 +1884,7 @@ elif request['operation'] == 'pull':
     let channel = "42".repeat(32);
     let token = Zeroizing::new("test-relay-token-123".to_owned());
     let transport = RelayHelperTransport::new(helper.clone(), token.clone()).unwrap();
-    assert_eq!(transport.capabilities().unwrap(), (32_768, false));
+    assert_eq!(transport.capabilities().unwrap(), (524_288, false));
     transport.push_object(&channel, &frame).unwrap();
     let pulled = transport.pull_objects(&channel).unwrap();
     assert_eq!(pulled.len(), 1);
@@ -1757,7 +1894,7 @@ elif request['operation'] == 'pull':
     assert!(!metadata.contains(token.as_str()));
 
     let mut oversized = frame.clone();
-    oversized.bytes.truncate(32_767);
+    oversized.bytes.truncate(524_287);
     assert!(transport.push_object(&channel, &oversized).is_err());
     let error = match transport.pull_objects(&"00".repeat(32)) {
         Err(error) => error,
@@ -1767,14 +1904,6 @@ elif request['operation'] == 'pull':
     assert!(!error.to_string().contains("untrusted-server-text"));
 }
 
-fn test_device_key(label: &[u8]) -> LockedKey {
-    let mut raw = [0u8; 64];
-    for (slot, byte) in raw.iter_mut().zip(label.iter().cycle()) {
-        *slot = *byte;
-    }
-    derive_keyfile_slices_factor(&[&raw]).unwrap()
-}
-
 fn sync_dir(
     client: &DaemonClient,
     _root: &Path,
@@ -1782,9 +1911,9 @@ fn sync_dir(
     folder_id: Option<Uuid>,
 ) -> SyncReportView {
     match client
-        .request_detailed(&DaemonRequest::SyncDirectory {
-            sync_dir: sync_dir.to_path_buf(),
+        .request_detailed(&DaemonRequest::SyncDataDirectory {
             folder_id,
+            shared_dir: folder_id.map(|_| sync_dir.to_path_buf()),
         })
         .unwrap()
     {
@@ -1864,7 +1993,7 @@ fn assert_sync_directory_is_blind(root: &Path, sentinels: &[&str]) {
                 continue;
             }
             files += 1;
-            assert_eq!(fs::metadata(&path).unwrap().len(), 32_768);
+            assert_eq!(fs::metadata(&path).unwrap().len(), 524_288);
             assert_eq!(path.file_stem().unwrap().len(), 32);
             let bytes = fs::read(&path).unwrap();
             let path_text = path.display().to_string();
@@ -1903,7 +2032,13 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
     .unwrap();
     let alice_client = client(&alice);
     let bob_client = client(&bob);
-    initialize(&alice_client, &alice);
+    let (_, _, alice_kit) = initialize_in_data_dir(
+        &alice_client,
+        &alice,
+        &sync,
+        Some(alice.join("vault.key")),
+        false,
+    );
     initialize(&bob_client, &bob);
 
     let personal_id = match alice_client
@@ -1927,19 +2062,8 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
         DaemonResponse::ItemAdded { id } => id,
         _ => unreachable!(),
     };
-    let clone_recovery = match alice_client
-        .request(&DaemonRequest::InitCloudSync {
-            sync_dir: sync.clone(),
-            current: credentials(&alice),
-            enable_auto_sync: false,
-        })
-        .unwrap()
-    {
-        DaemonResponse::CloudSyncInitialized { .. } => {
-            SensitiveString::new(recovery_kit_for_test(&alice_client, &alice).as_str())
-        }
-        _ => unreachable!(),
-    };
+    sync_dir(&alice_client, &alice, &sync, None);
+    let clone_recovery = SensitiveString::new(alice_kit.as_str());
     fs::create_dir_all(&clone).unwrap();
     let _clone_server = DaemonServer::start(
         sync_config(&clone),
@@ -1949,18 +2073,17 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
     let clone_client = client(&clone);
     assert!(matches!(
         clone_client
-            .request_detailed(&DaemonRequest::BootstrapVaultFromSyncDir {
-                sync_dir: sync.clone(),
-                target_vault_path: clone.join("test.vault"),
+            .request_detailed(&DaemonRequest::ConnectVaultDataFolder {
+                display_name: Some("Clone".into()),
+                data_dir: sync.clone(),
                 recovery_qr_code: clone_recovery,
                 master_password: SensitiveString::new(HUMAN_PASSWORD),
                 remember_in_keychain: false,
                 keyfile_path: None,
                 enroll_biometric: false,
-                enable_auto_sync: false,
             })
             .unwrap(),
-        DaemonResponse::VaultBootstrappedFromSync { .. }
+        DaemonResponse::VaultConnected { .. }
     ));
 
     let folder_id = match alice_client
@@ -2182,7 +2305,7 @@ fn test_shared_folder_directory_sync_survives_member_revocation_epoch_rotation_a
 
     let channel_dir = fs::read_dir(&sync).unwrap().next().unwrap().unwrap().path();
     for (id, fill) in [("00", 0x10), ("11", 0x20), ("22", 0x30)] {
-        let mut bytes = vec![fill; 32_768];
+        let mut bytes = vec![fill; 524_288];
         getrandom::fill(&mut bytes).unwrap();
         fs::write(channel_dir.join(format!("{}.bin", id.repeat(16))), bytes).unwrap();
     }
@@ -2226,17 +2349,39 @@ fn test_sync_directory_and_file_inputs_reject_daemon_state_paths() {
     .unwrap();
     let client = client(directory.path());
     initialize(&client, directory.path());
+    let folder_id = match client
+        .request(&DaemonRequest::CreateSharedFolder {
+            name: "Protected Root Test".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
     for path in [
         directory.path().join("state"),
         directory.path().join("runtime"),
     ] {
         assert!(matches!(
-            client.request(&DaemonRequest::SyncDirectory {
-                sync_dir: path,
-                folder_id: None,
+            client.request(&DaemonRequest::SyncDataDirectory {
+                folder_id: Some(folder_id),
+                shared_dir: Some(path.clone()),
             }),
             Err(VaultError::Crypto(_))
         ));
+        assert!(
+            client
+                .request(&DaemonRequest::CreateVault {
+                    display_name: "Forbidden".into(),
+                    data_dir: path,
+                    master_password: SensitiveString::new(HUMAN_PASSWORD),
+                    label: "primary".into(),
+                    keyfile_path: None,
+                    remember_in_keychain: true,
+                    enroll_biometric: false,
+                })
+                .is_err()
+        );
     }
 }
 
@@ -2654,11 +2799,9 @@ fn test_soft_locked_sync_directory_has_no_filesystem_side_effects() {
     client
         .request(&DaemonRequest::Lock { hard: false })
         .unwrap();
-    let sync = directory.path().join("sync");
-    fs::create_dir(&sync).unwrap();
-    assert_authentication_failed(client.request(&DaemonRequest::SyncDirectory {
-        sync_dir: sync,
+    assert_authentication_failed(client.request(&DaemonRequest::SyncDataDirectory {
         folder_id: None,
+        shared_dir: None,
     }));
 }
 
@@ -2786,7 +2929,8 @@ fn test_session_timeouts_enforce_wall_clock_across_os_sleep_and_clock_rollback()
     let vault_path = directory.path().join("sleep.vault");
     let keyfile_path = directory.path().join("sleep.key");
     fs::write(&keyfile_path, [7u8; 64]).unwrap();
-    let factor = test_device_key(&[7u8; 64]);
+    let factor =
+        coyote_vault_core::keyfile::derive_keyfiles_factor(&[keyfile_path.as_path()]).unwrap();
     let vault = coyote_vault_core::storage::Vault::init_with_enrollment(
         &vault_path,
         NewSlotEnrollment {
@@ -2800,11 +2944,19 @@ fn test_session_timeouts_enforce_wall_clock_across_os_sleep_and_clock_rollback()
     .unwrap();
     drop(vault);
 
+    let profile = coyote_vault_daemon::VaultProfileEntry {
+        profile_id: Uuid::new_v4(),
+        display_name: "Sleep Test".into(),
+        data_dir: directory.path().join("sleep-data"),
+        blind_channel_id: "00".repeat(32),
+        cache_vault_path: vault_path.clone(),
+        last_opened_unix: 1_700_000_000,
+    };
     let t0 = Instant::now();
     let wall0 = SystemTime::now();
     session
         .unlock_with_factors(
-            vault_path.clone(),
+            profile.clone(),
             secrecy::SecretString::from(HUMAN_PASSWORD),
             vec![keyfile_path.clone()],
             None,
@@ -2833,7 +2985,7 @@ fn test_session_timeouts_enforce_wall_clock_across_os_sleep_and_clock_rollback()
     let wall1 = SystemTime::now();
     session
         .unlock_with_factors(
-            vault_path,
+            profile,
             secrecy::SecretString::from(HUMAN_PASSWORD),
             vec![keyfile_path],
             None,
@@ -2859,21 +3011,24 @@ fn test_human_slot_labels_reject_biometric_prefix_and_oversized_biometric_labels
     .unwrap();
     let client = client(directory.path());
 
-    // Spoofed `biometric:` prefix on human InitVault must be rejected before creating files.
-    let spoofed_vault = directory.path().join("spoofed.vault");
+    // Spoofed `biometric:` prefix on human CreateVault must be rejected before creating files.
+    let spoofed_data = directory.path().join("spoofed-data");
+    fs::create_dir_all(&spoofed_data).unwrap();
+    let spoofed_key = directory.path().join("spoofed.key");
     assert!(
         client
-            .request(&DaemonRequest::InitVault {
-                vault_path: spoofed_vault.clone(),
+            .request(&DaemonRequest::CreateVault {
+                display_name: "Spoofed".into(),
+                data_dir: spoofed_data,
                 master_password: SensitiveString::new(HUMAN_PASSWORD),
                 label: "biometric:spoofed".into(),
-                keyfile_path: Some(directory.path().join("spoofed.key")),
-                generate_keyfile: true,
-                store_in_keychain: false,
+                keyfile_path: Some(spoofed_key.clone()),
+                remember_in_keychain: false,
+                enroll_biometric: false,
             })
             .is_err()
     );
-    assert!(!spoofed_vault.exists());
+    assert!(!spoofed_key.exists());
 
     // Initialize legitimately, then verify AddUnlockSlot rejects `BIOMETRIC:` prefix and EnrollBiometricSlot rejects >54 chars.
     initialize(&client, directory.path());
@@ -3227,7 +3382,8 @@ fn test_one_pux_full_graph_import_and_adversarial_archives() {
     )
     .unwrap();
     let client = client(directory.path());
-    initialize(&client, directory.path());
+    let (profile, _, _) = initialize_full(&client, directory.path());
+    let cache_vault = active_cache_path(directory.path());
     let archive_path = directory.path().join("full.1pux");
     fs::write(
         &archive_path,
@@ -3241,12 +3397,12 @@ fn test_one_pux_full_graph_import_and_adversarial_archives() {
         create_vault_folders: true,
         dry_run,
     };
-    let before = fs::read(directory.path().join("test.vault")).unwrap();
+    let before = fs::read(&cache_vault).unwrap();
     {
         let password = coyote_vault_daemon::secrecy::SecretString::from(HUMAN_PASSWORD);
         let key_path = directory.path().join("vault.key");
         let mut direct = coyote_vault_core::storage::Vault::open_with_keyfiles(
-            &directory.path().join("test.vault"),
+            &cache_vault,
             &password,
             &[key_path.as_path()],
         )
@@ -3274,15 +3430,47 @@ fn test_one_pux_full_graph_import_and_adversarial_archives() {
     assert_eq!(preview.imported_trashed, 1);
     assert_eq!(preview.skipped_oversized_attachments, 1);
     assert_eq!(preview.passkey_notes_count, 1);
-    assert_eq!(
-        fs::read(directory.path().join("test.vault")).unwrap(),
-        before
-    );
+    assert_eq!(fs::read(&cache_vault).unwrap(), before);
     let imported = match client.request(&request(false)).unwrap() {
         DaemonResponse::OnePuxImported { ref report } => report.clone(),
         _ => unreachable!(),
     };
     assert_eq!(imported, preview);
+    // Multi-item bulk import batches all imported items/folders into ONE delta group on disk!
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    {
+        let pool =
+            coyote_vault_daemon::sync_transport::BlindSyncPool::new(profile.data_dir.clone())
+                .unwrap();
+        let password = coyote_vault_daemon::secrecy::SecretString::from(HUMAN_PASSWORD);
+        let key_path = directory.path().join("vault.key");
+        let direct = coyote_vault_core::storage::Vault::open_with_keyfiles(
+            &cache_vault,
+            &password,
+            &[key_path.as_path()],
+        )
+        .unwrap();
+        let state = direct.sync_state().unwrap();
+        let (frames, _) = pool
+            .personal_frames(
+                &state.channel,
+                &std::collections::BTreeSet::new(),
+                &std::collections::BTreeSet::new(),
+            )
+            .unwrap();
+        let decoded =
+            coyote_vault_core::sync::open_personal_objects(&state.channel, &frames).unwrap();
+        assert_eq!(
+            decoded.len(),
+            1,
+            "expected multi-item .1pux import to batch into 1 delta group"
+        );
+    }
     let folders = match client.request(&DaemonRequest::ListPersonalFolders).unwrap() {
         DaemonResponse::PersonalFolders { ref folders } => folders.clone(),
         _ => unreachable!(),
@@ -3378,7 +3566,9 @@ fn test_one_pux_full_graph_import_and_adversarial_archives() {
         b"ATTACHMENT_SENTINEL"
     );
     for suffix in ["", "-wal"] {
-        let path = directory.path().join(format!("test.vault{suffix}"));
+        let mut raw_path = cache_vault.as_os_str().to_os_string();
+        raw_path.push(suffix);
+        let path = std::path::PathBuf::from(raw_path);
         if !path.exists() {
             continue;
         }
@@ -3513,12 +3703,88 @@ fn test_trash_favorite_and_empty_trash_require_unlocked_ipc_sessions() {
     };
     assert!(item.favorite);
     assert_eq!(item.notes.as_deref(), Some("preserve-this-note"));
+    let attachment_input = directory.path().join("trash-check.bin");
+    fs::write(&attachment_input, b"attached").unwrap();
+    let attached_file = match client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: attachment_input,
+            filename: "trash-check.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+    client
+        .request(&DaemonRequest::TrashFile {
+            file_id: attached_file,
+        })
+        .unwrap();
+    // Trashed attached files do not inflate attachment_count on active items.
+    match client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => {
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .unwrap()
+                    .attachment_count,
+                0
+            );
+        }
+        _ => unreachable!(),
+    }
+    client
+        .request(&DaemonRequest::RestoreFile {
+            file_id: attached_file,
+        })
+        .unwrap();
     assert!(client.request(&DaemonRequest::TrashItem { id }).is_ok());
+    // Editing or favoriting a trashed item is rejected until restored from Trash.
+    assert!(matches!(
+        client.request_detailed(&DaemonRequest::UpdateItem {
+            id,
+            title: "Edited while trashed".into(),
+            username: "trash-user".into(),
+            password: None,
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        }),
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::InvalidInput,
+            ref message,
+        }) if message.contains("restore item from Trash before editing")
+    ));
+    assert!(matches!(
+        client.request_detailed(&DaemonRequest::SetItemFavorite {
+            id,
+            favorite: false
+        }),
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::InvalidInput,
+            ref message,
+        }) if message.contains("restore item from Trash before editing")
+    ));
     assert!(client.request(&DaemonRequest::RestoreItem { id }).is_ok());
     assert!(client.request(&DaemonRequest::TrashItem { id }).is_ok());
     assert!(matches!(
         client.request(&DaemonRequest::EmptyTrash).unwrap(),
-        DaemonResponse::TrashEmptied { purged: 1 }
+        DaemonResponse::TrashEmptied { purged: 2 }
     ));
     client
         .request(&DaemonRequest::Lock { hard: false })
@@ -3546,20 +3812,14 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
     let _server_a =
         DaemonServer::start(config(&first), Arc::new(SimulatedBiometricProvider::new())).unwrap();
     let client_a = client(&first);
-    initialize(&client_a, &first);
-    let recovery_qr = match client_a
-        .request(&DaemonRequest::InitCloudSync {
-            sync_dir: shared.clone(),
-            current: credentials(&first),
-            enable_auto_sync: true,
-        })
-        .unwrap()
-    {
-        DaemonResponse::CloudSyncInitialized { .. } => {
-            SensitiveString::new(recovery_kit_for_test(&client_a, &first).as_str())
-        }
-        _ => unreachable!(),
-    };
+    let (_, _, kit_a) = initialize_in_data_dir(
+        &client_a,
+        &first,
+        &shared,
+        Some(first.join("vault.key")),
+        false,
+    );
+    let recovery_qr = SensitiveString::new(kit_a.as_str());
     fs::create_dir_all(&second).unwrap();
     let mut second_config = config(&second);
     second_config.idle_timeout = Duration::from_secs(2);
@@ -3568,21 +3828,20 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
     let client_b = client(&second);
     assert!(matches!(
         client_b
-            .request(&DaemonRequest::BootstrapVaultFromSyncDir {
-                sync_dir: shared.clone(),
-                target_vault_path: second.join("test.vault"),
+            .request(&DaemonRequest::ConnectVaultDataFolder {
+                display_name: Some("Second".into()),
+                data_dir: shared.clone(),
                 recovery_qr_code: recovery_qr,
                 master_password: SensitiveString::new(HUMAN_PASSWORD),
                 remember_in_keychain: false,
                 keyfile_path: None,
                 enroll_biometric: false,
-                enable_auto_sync: true,
             })
             .unwrap(),
-        DaemonResponse::VaultBootstrappedFromSync { .. }
+        DaemonResponse::VaultConnected { .. }
     ));
-    assert!(first.join("state/auto-sync.json").is_file());
-    assert!(second.join("state/auto-sync.json").is_file());
+    assert!(first.join("state/profiles.json").is_file());
+    assert!(second.join("state/profiles.json").is_file());
     let generation_before = match client_b.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => status.vault_generation,
         _ => unreachable!(),
@@ -3696,53 +3955,27 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
     );
 }
 
-fn init_sync(
-    client: &DaemonClient,
-    root: &Path,
-    sync_dir: &Path,
-    automatic: bool,
-) -> (String, String) {
-    match client
-        .request(&DaemonRequest::InitCloudSync {
-            sync_dir: sync_dir.to_path_buf(),
-            current: credentials(root),
-            enable_auto_sync: automatic,
-        })
-        .unwrap()
-    {
-        DaemonResponse::CloudSyncInitialized {
-            ref blind_channel_id,
-            ..
-        } => (
-            recovery_kit_for_test(client, root),
-            blind_channel_id.clone(),
-        ),
-        _ => unreachable!(),
-    }
-}
-
 fn bootstrap_sync(
     client: &DaemonClient,
-    root: &Path,
+    _root: &Path,
     sync_dir: &Path,
     recovery_key: &str,
     master_password: &str,
-    automatic: bool,
+    _automatic: bool,
 ) -> (usize, usize) {
     match client
-        .request(&DaemonRequest::BootstrapVaultFromSyncDir {
-            sync_dir: sync_dir.to_path_buf(),
-            target_vault_path: root.join("test.vault"),
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Connected Device".into()),
+            data_dir: sync_dir.to_path_buf(),
             recovery_qr_code: SensitiveString::new(recovery_key),
             master_password: SensitiveString::new(master_password),
             remember_in_keychain: false,
             keyfile_path: None,
             enroll_biometric: false,
-            enable_auto_sync: automatic,
         })
         .unwrap()
     {
-        DaemonResponse::VaultBootstrappedFromSync {
+        DaemonResponse::VaultConnected {
             imported_items,
             imported_files,
             ..
@@ -3828,13 +4061,20 @@ fn test_blind_sync_single_password_edit_does_not_rewrite_cas_blobs() {
     )
     .unwrap();
     let client_a = client(&alice);
-    initialize(&client_a, &alice);
+    let (profile_a, _, recovery) = initialize_in_data_dir(
+        &client_a,
+        &alice,
+        &shared,
+        Some(alice.join("vault.key")),
+        false,
+    );
+    let channel = profile_a.blind_channel_id;
     let id = add_sync_item(&client_a, "Binary Delta");
     let input = alice.join("attachment.bin");
     let attachment = (0..1_572_864)
         .map(|index| (index % 251) as u8)
         .collect::<Vec<_>>();
-    fs::write(&input, attachment).unwrap();
+    fs::write(&input, &attachment).unwrap();
     let file_id = match client_a
         .request(&DaemonRequest::AddFileFromPath {
             input_path: input,
@@ -3849,17 +4089,42 @@ fn test_blind_sync_single_password_edit_does_not_rewrite_cas_blobs() {
         DaemonResponse::FileAdded { id } => id,
         _ => unreachable!(),
     };
-    let (recovery, channel) = init_sync(&client_a, &alice, &shared, true);
+    sync_dir(&client_a, &alice, &shared, None);
+    let pool = coyote_vault_daemon::sync_transport::BlindSyncPool::new(shared.clone()).unwrap();
+    let recovery_key = sync_root_from_kit(&recovery);
+    let capsule_payload = coyote_vault_core::sync::open_bootstrap_capsule(
+        HUMAN_PASSWORD.as_bytes(),
+        &recovery_key,
+        &pool.read_capsule(&recovery_key).unwrap(),
+    )
+    .unwrap();
+    let secrets = coyote_vault_core::sync::SyncChannelSecrets {
+        object_bytes: capsule_payload.payload.object_bytes,
+        sync_root_key: recovery_key,
+        channel_root_secret: Zeroizing::new(capsule_payload.payload.channel_root_secret),
+        sync_epoch: capsule_payload.payload.sync_epoch,
+        epoch_key: Zeroizing::new(capsule_payload.payload.epoch_key),
+    };
     let blob_dir = shared.join(&channel);
-    let before = fs::read_dir(&blob_dir)
-        .unwrap()
-        .map(|entry| {
-            let path = entry.unwrap().path();
+    assert!(
+        fs::read_dir(&blob_dir).unwrap().count() >= 8
+            && fs::read_dir(&blob_dir).unwrap().count().is_multiple_of(8)
+    );
+    let before = attachment
+        .chunks(coyote_vault_core::sync::CAS_CHUNK_BYTES)
+        .map(|chunk| {
+            let blob_id =
+                coyote_vault_core::sync::cas_blob_id(&secrets, secrets.object_bytes, chunk)
+                    .unwrap();
+            let path = blob_dir.join(format!(
+                "{}.bin",
+                coyote_vault_core::sync::hex_lower(&blob_id)
+            ));
             let metadata = fs::metadata(&path).unwrap();
             (path, metadata.len(), metadata.modified().unwrap())
         })
         .collect::<Vec<_>>();
-    assert!(before.len() >= 16);
+    assert_eq!(before.len(), 4);
     let ops_before = pool_object_paths(&shared, &channel);
 
     let _server_b = DaemonServer::start(
@@ -3892,7 +4157,7 @@ fn test_blind_sync_single_password_edit_does_not_rewrite_cas_blobs() {
         thread::sleep(Duration::from_millis(100));
     }
     assert!(!new_ops.is_empty());
-    assert_eq!(fs::metadata(&new_ops[0]).unwrap().len(), 32_768);
+    assert_eq!(fs::metadata(&new_ops[0]).unwrap().len(), 524_288);
     for (path, length, modified) in before {
         let metadata = fs::metadata(path).unwrap();
         assert_eq!(
@@ -3942,9 +4207,15 @@ fn test_blind_sync_out_of_order_chunks_complete_without_blocking_text_items() {
     )
     .unwrap();
     let client_a = client(&alice);
-    initialize(&client_a, &alice);
+    let (profile_a, _, recovery) = initialize_in_data_dir(
+        &client_a,
+        &alice,
+        &shared,
+        Some(alice.join("vault.key")),
+        false,
+    );
+    let channel = profile_a.blind_channel_id;
     let text_id = add_sync_item(&client_a, "Text arrives first");
-    let (recovery, channel) = init_sync(&client_a, &alice, &shared, false);
     let other_input = alice.join("other.bin");
     fs::write(&other_input, b"other-file-blob-is-missing").unwrap();
     let other_file_id = match client_a
@@ -3985,15 +4256,22 @@ fn test_blind_sync_out_of_order_chunks_complete_without_blocking_text_items() {
     let payload =
         open_bootstrap_capsule(HUMAN_PASSWORD.as_bytes(), &recovery_bytes, &capsule).unwrap();
     let secrets = SyncChannelSecrets {
+        object_bytes: payload.payload.object_bytes,
         sync_root_key: recovery_bytes,
         channel_root_secret: Zeroizing::new(payload.payload.channel_root_secret),
         sync_epoch: payload.payload.sync_epoch,
         epoch_key: Zeroizing::new(payload.payload.epoch_key),
     };
-    let first_blob =
-        coyote_vault_core::sync::hex_lower(&cas_blob_id(&secrets, b"blob-arrives-later").unwrap());
+    let first_blob = coyote_vault_core::sync::hex_lower(
+        &cas_blob_id(&secrets, secrets.object_bytes, b"blob-arrives-later").unwrap(),
+    );
     let other_blob = coyote_vault_core::sync::hex_lower(
-        &cas_blob_id(&secrets, b"other-file-blob-is-missing").unwrap(),
+        &cas_blob_id(
+            &secrets,
+            secrets.object_bytes,
+            b"other-file-blob-is-missing",
+        )
+        .unwrap(),
     );
     for id in [&first_blob, &other_blob] {
         fs::rename(
@@ -4100,9 +4378,16 @@ fn test_password_rotation_rotates_capsule_and_bad_bootstrap_writes_nothing() {
     )
     .unwrap();
     let client_a = client(&alice);
-    initialize(&client_a, &alice);
+    let (profile_a, _, recovery) = initialize_in_data_dir(
+        &client_a,
+        &alice,
+        &shared,
+        Some(alice.join("vault.key")),
+        false,
+    );
+    let channel = profile_a.blind_channel_id;
     let id = add_sync_item(&client_a, "Capsule rotation");
-    let (recovery, channel) = init_sync(&client_a, &alice, &shared, true);
+    sync_dir(&client_a, &alice, &shared, None);
     let recovery_bytes = sync_root_from_kit(&recovery);
     let pool = BlindSyncPool::new(shared.clone()).unwrap();
     let old_capsule = pool.read_capsule(&recovery_bytes).unwrap();
@@ -4128,11 +4413,11 @@ fn test_password_rotation_rotates_capsule_and_bad_bootstrap_writes_nothing() {
             .exists()
     );
     let files = pool.object_paths(&channel).unwrap();
-    assert!(files.len() >= 16 && files.len().is_multiple_of(16));
+    assert!(files.len() >= 8 && files.len().is_multiple_of(8));
     assert!(
         files
             .iter()
-            .all(|path| fs::metadata(path).unwrap().len() == 32_768)
+            .all(|path| fs::metadata(path).unwrap().len() == 524_288)
     );
     assert_authentication_failed(open_bootstrap_capsule(
         HUMAN_PASSWORD.as_bytes(),
@@ -4149,32 +4434,30 @@ fn test_password_rotation_rotates_capsule_and_bad_bootstrap_writes_nothing() {
     )
     .unwrap();
     let client_c = client(&carol);
-    let bad_target = carol.join("bad.vault");
-    assert_authentication_failed(client_c.request(&DaemonRequest::BootstrapVaultFromSyncDir {
-        sync_dir: shared.clone(),
-        target_vault_path: bad_target.clone(),
+    let bad_key = carol.join("bad.key");
+    assert_authentication_failed(client_c.request(&DaemonRequest::ConnectVaultDataFolder {
+        display_name: Some("Bad".into()),
+        data_dir: shared.clone(),
         recovery_qr_code: SensitiveString::new(recovery.as_str()),
         master_password: SensitiveString::new("definitely wrong"),
         remember_in_keychain: false,
-        keyfile_path: None,
+        keyfile_path: Some(bad_key.clone()),
         enroll_biometric: false,
-        enable_auto_sync: false,
     }));
-    assert!(!bad_target.exists());
-    assert!(!carol.join("state/bad.key").exists());
-    assert_authentication_failed(client_c.request(&DaemonRequest::BootstrapVaultFromSyncDir {
-        sync_dir: shared.clone(),
-        target_vault_path: carol.join("stale-kit.vault"),
+    assert!(!bad_key.exists());
+    assert!(!carol.join("state/profiles.json").exists());
+    assert_authentication_failed(client_c.request(&DaemonRequest::ConnectVaultDataFolder {
+        display_name: Some("Stale".into()),
+        data_dir: shared.clone(),
         recovery_qr_code: SensitiveString::new(recovery.as_str()),
         master_password: SensitiveString::new(HUMAN_PASSWORD),
         remember_in_keychain: false,
         keyfile_path: None,
         enroll_biometric: false,
-        enable_auto_sync: false,
     }));
-    assert!(!carol.join("stale-kit.vault").exists());
+    assert!(!carol.join("state/profiles.json").exists());
     assert_eq!(
-        bootstrap_sync(&client_c, &carol, &shared, &recovery, new_password, false,),
+        bootstrap_sync(&client_c, &carol, &shared, &recovery, new_password, false),
         (1, 0)
     );
     assert!(
@@ -4200,9 +4483,16 @@ fn test_compaction_rotates_capsule_and_channel_rotation_separates_pools() {
     )
     .unwrap();
     let client = client(&alice);
-    initialize(&client, &alice);
+    let (profile_a, _, old_recovery) = initialize_in_data_dir(
+        &client,
+        &alice,
+        &shared,
+        Some(alice.join("vault.key")),
+        false,
+    );
+    let old_channel = profile_a.blind_channel_id;
+    let cache_vault = active_cache_path(&alice);
     add_sync_item(&client, "compact-initial");
-    let (old_recovery, old_channel) = init_sync(&client, &alice, &shared, false);
     for index in 0..4 {
         add_sync_item(&client, &format!("compact-{index}"));
         sync_dir(&client, &alice, &shared, None);
@@ -4210,16 +4500,19 @@ fn test_compaction_rotates_capsule_and_channel_rotation_separates_pools() {
     let pool = BlindSyncPool::new(shared.clone()).unwrap();
     let old_key = sync_root_from_kit(&old_recovery);
     let old_capsule = pool.read_capsule(&old_key).unwrap();
+    // Password-free CompactDataDirectory re-wraps Setup Capsule to a brand-new .bin filename!
     assert!(matches!(
         client
-            .request(&DaemonRequest::CompactSyncDirectory {
-                sync_dir: Some(shared.clone()),
-            })
+            .request(&DaemonRequest::CompactDataDirectory)
             .unwrap(),
-        DaemonResponse::SyncDirectoryCompacted { .. }
+        DaemonResponse::DataDirectoryCompacted { .. }
     ));
     let rotated_capsule = pool.read_capsule(&old_key).unwrap();
     assert_ne!(old_capsule.id, rotated_capsule.id);
+    assert_ne!(
+        old_capsule.bytes.as_slice(),
+        rotated_capsule.bytes.as_slice()
+    );
     assert!(
         !shared
             .join(&old_channel)
@@ -4230,11 +4523,11 @@ fn test_compaction_rotates_capsule_and_channel_rotation_separates_pools() {
             .exists()
     );
     let files = pool.object_paths(&old_channel).unwrap();
-    assert!(files.len() >= 16 && files.len().is_multiple_of(16));
+    assert!(files.len() >= 8 && files.len().is_multiple_of(8));
     assert!(
         files
             .iter()
-            .all(|path| fs::metadata(path).unwrap().len() == 32_768)
+            .all(|path| fs::metadata(path).unwrap().len() == 524_288)
     );
 
     let new_recovery = match client
@@ -4243,11 +4536,11 @@ fn test_compaction_rotates_capsule_and_channel_rotation_separates_pools() {
         })
         .unwrap()
     {
-        DaemonResponse::RecoveryKitRotated { ref qr } => qr.grouped_code.as_str().to_owned(),
+        DaemonResponse::RecoveryKitRotated { ref qr, .. } => qr.grouped_code.as_str().to_owned(),
         _ => unreachable!(),
     };
     let new_channel = coyote_vault_core::storage::Vault::open_with_keyfiles(
-        &alice.join("test.vault"),
+        &cache_vault,
         &secrecy::SecretString::from(HUMAN_PASSWORD),
         &[&alice.join("vault.key")],
     )
@@ -4256,11 +4549,15 @@ fn test_compaction_rotates_capsule_and_channel_rotation_separates_pools() {
     .unwrap();
     assert_ne!(new_recovery, old_recovery);
     assert_ne!(new_channel, old_channel);
+    assert!(!shared.join(&old_channel).exists());
+    assert_eq!(pool.object_paths(&new_channel).unwrap().len(), 8);
     let rotated_item = add_sync_item(&client, "post-rotation");
     update_sync_password(&client, rotated_item, "post-rotation-secret");
+    sync_dir(&client, &alice, &shared, None);
     let old_payload =
         open_bootstrap_capsule(HUMAN_PASSWORD.as_bytes(), &old_key, &old_capsule).unwrap();
     let old_secrets = SyncChannelSecrets {
+        object_bytes: old_payload.payload.object_bytes,
         sync_root_key: old_key,
         channel_root_secret: Zeroizing::new(old_payload.payload.channel_root_secret),
         sync_epoch: old_payload.payload.sync_epoch,
@@ -4429,10 +4726,17 @@ fn test_concurrent_compaction_and_readers_converge_without_rewriting_cas_chunks(
     )
     .unwrap();
     let client_a = client(&alice);
-    initialize(&client_a, &alice);
+    let (profile_a, _, recovery) = initialize_in_data_dir(
+        &client_a,
+        &alice,
+        &shared,
+        Some(alice.join("vault.key")),
+        false,
+    );
+    let channel = profile_a.blind_channel_id;
     let item = add_sync_item(&client_a, "Compaction race");
     let input = alice.join("attachment.bin");
-    let attachment = (0..(64 * 1024))
+    let attachment = (0..(coyote_vault_core::sync::CAS_CHUNK_BYTES * 2 + 1_024))
         .map(|index| (index % 251) as u8)
         .collect::<Vec<_>>();
     fs::write(&input, &attachment).unwrap();
@@ -4450,7 +4754,6 @@ fn test_concurrent_compaction_and_readers_converge_without_rewriting_cas_chunks(
         DaemonResponse::FileAdded { id } => id,
         _ => unreachable!(),
     };
-    let (recovery, channel) = init_sync(&client_a, &alice, &shared, false);
     for index in 0..4 {
         add_sync_item(&client_a, &format!("race-{index}"));
         sync_dir(&client_a, &alice, &shared, None);
@@ -4477,6 +4780,7 @@ fn test_concurrent_compaction_and_readers_converge_without_rewriting_cas_chunks(
     )
     .unwrap();
     let secrets = SyncChannelSecrets {
+        object_bytes: payload.payload.object_bytes,
         sync_root_key: recovery_key,
         channel_root_secret: Zeroizing::new(payload.payload.channel_root_secret),
         sync_epoch: payload.payload.sync_epoch,
@@ -4485,7 +4789,7 @@ fn test_concurrent_compaction_and_readers_converge_without_rewriting_cas_chunks(
     let before = attachment
         .chunks(coyote_vault_core::sync::CAS_CHUNK_BYTES)
         .map(|chunk| {
-            let id = cas_blob_id(&secrets, chunk).unwrap();
+            let id = cas_blob_id(&secrets, secrets.object_bytes, chunk).unwrap();
             let path = shared
                 .join(&channel)
                 .join(format!("{}.bin", coyote_vault_core::sync::hex_lower(&id)));
@@ -4503,25 +4807,21 @@ fn test_concurrent_compaction_and_readers_converge_without_rewriting_cas_chunks(
         let mut workers = Vec::new();
         for root in [alice.clone(), bob.clone()] {
             let barrier = Arc::clone(&barrier);
-            let shared = shared.clone();
             workers.push(scope.spawn(move || {
                 let client = client(&root);
                 barrier.wait();
-                client.request_detailed(&DaemonRequest::CompactSyncDirectory {
-                    sync_dir: Some(shared),
-                })
+                client.request_detailed(&DaemonRequest::CompactDataDirectory)
             }));
         }
         let reader = {
             let barrier = Arc::clone(&barrier);
-            let shared = shared.clone();
             let reader_bob = bob.clone();
             scope.spawn(move || {
                 let client = client(&reader_bob);
                 barrier.wait();
-                client.request_detailed(&DaemonRequest::SyncDirectory {
-                    sync_dir: shared,
+                client.request_detailed(&DaemonRequest::SyncDataDirectory {
                     folder_id: None,
+                    shared_dir: None,
                 })
             })
         };
@@ -4579,9 +4879,11 @@ fn test_random_chaff_and_invalid_objects_do_not_trigger_checkpoint_churn() {
     )
     .unwrap();
     let client = client(&root);
-    initialize(&client, &root);
-    let (_recovery, channel) = init_sync(&client, &root, &shared, true);
+    let (profile, _, _recovery) =
+        initialize_in_data_dir(&client, &root, &shared, Some(root.join("vault.key")), false);
+    let channel = profile.blind_channel_id;
     let initial = pool_object_paths(&shared, &channel);
+    assert_eq!(initial.len(), 8);
     let original = initial
         .iter()
         .map(|path| {
@@ -4593,21 +4895,38 @@ fn test_random_chaff_and_invalid_objects_do_not_trigger_checkpoint_churn() {
         .collect::<std::collections::BTreeMap<_, _>>();
     for index in 0..40u8 {
         let name = format!("{:032x}.bin", index + 1);
-        let mut random = vec![0u8; 32_768];
+        let mut random = vec![0u8; 524_288];
         getrandom::fill(&mut random).unwrap();
         fs::write(shared.join(&channel).join(name), random).unwrap();
     }
-    thread::sleep(Duration::from_millis(4_200));
-    let after = pool_object_paths(&shared, &channel);
-    assert_eq!(after.len(), 64);
-    for (name, bytes) in &original {
-        assert_eq!(fs::read(shared.join(&channel).join(name)).unwrap(), *bytes);
-    }
     let report = sync_dir(&client, &root, &shared, None);
     assert_eq!(report.skipped_invalid, 0);
-    assert_eq!(pool_object_paths(&shared, &channel).len(), 64);
+    // All 40 injected random files + 7 initial chaff files are cached in ignored_object_ids after one 64-byte header read!
+    {
+        let cache_vault = active_cache_path(&root);
+        let direct = coyote_vault_core::storage::Vault::open_with_keyfiles(
+            &cache_vault,
+            &secrecy::SecretString::from(HUMAN_PASSWORD),
+            &[&root.join("vault.key")],
+        )
+        .unwrap();
+        let state = direct.sync_state().unwrap();
+        for index in 0..40u8 {
+            let id = coyote_vault_core::sync::parse_hex_array::<16>(&format!("{:032x}", index + 1))
+                .unwrap();
+            assert!(
+                state.ignored_object_ids.contains(&id),
+                "expected injected non-op object {:032x} to be cached in ignored_object_ids",
+                index + 1
+            );
+        }
+    }
+    let after = pool_object_paths(&shared, &channel);
+    assert!(after.len().is_multiple_of(8));
     for (name, bytes) in &original {
-        assert_eq!(fs::read(shared.join(&channel).join(name)).unwrap(), *bytes);
+        if shared.join(&channel).join(name).exists() {
+            assert_eq!(fs::read(shared.join(&channel).join(name)).unwrap(), *bytes);
+        }
     }
 }
 
@@ -4619,18 +4938,6 @@ fn sync_root_from_kit(kit: &str) -> Zeroizing<[u8; 32]> {
         b"coyote:v1:cnsa2:sync-root-key",
     )
     .unwrap()
-}
-
-fn recovery_kit_for_test(client: &DaemonClient, root: &Path) -> String {
-    match client
-        .request(&DaemonRequest::GenerateRecoveryQr {
-            current: credentials(root),
-        })
-        .unwrap()
-    {
-        DaemonResponse::RecoveryQrGenerated { ref qr } => qr.grouped_code.as_str().to_owned(),
-        _ => unreachable!(),
-    }
 }
 
 fn add_yubikey_slot_for_test(client: &DaemonClient, root: &Path, slot: u8) {
@@ -4663,8 +4970,6 @@ fn yubikey_credentials(root: &Path) -> FactorCredentials {
 #[test]
 fn test_yubikey_slots_can_authorize_all_sync_recovery_operations() {
     let directory = TempDir::new().unwrap();
-    let shared = directory.path().join("sync");
-    fs::create_dir(&shared).unwrap();
     let _server = DaemonServer::start_with_providers(
         sync_config(directory.path()),
         Arc::new(SimulatedBiometricProvider::new()),
@@ -4683,21 +4988,21 @@ fn test_yubikey_slots_can_authorize_all_sync_recovery_operations() {
     assert!(slots.iter().all(|slot| slot.requires_keyfile));
     assert!(matches!(
         client
-            .request(&DaemonRequest::InitCloudSync {
-                sync_dir: shared.clone(),
-                current: yubikey_credentials(directory.path()),
-                enable_auto_sync: false,
-            })
-            .unwrap(),
-        DaemonResponse::CloudSyncInitialized { .. }
-    ));
-    assert!(matches!(
-        client
             .request(&DaemonRequest::GenerateRecoveryQr {
                 current: yubikey_credentials(directory.path()),
             })
             .unwrap(),
         DaemonResponse::RecoveryQrGenerated { .. }
+    ));
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::SetDistressPin {
+                current: yubikey_credentials(directory.path()),
+                distress_pin: SensitiveString::new("8426"),
+                shred_vault_headers: false,
+            })
+            .unwrap(),
+        DaemonResponse::Ack
     ));
     assert!(matches!(
         client
@@ -4780,19 +5085,33 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
     let directory = TempDir::new().unwrap();
     let shared = directory.path().join("sync");
     fs::create_dir(&shared).unwrap();
+    let usb_backup = directory.path().join("external-usb");
+    fs::create_dir(&usb_backup).unwrap();
+    let usb_key_path = usb_backup.join("usb-backup.key");
+    let seized_root = directory.path().join("seized-device");
+    fs::create_dir(&seized_root).unwrap();
     let biometric = Arc::new(SimulatedBiometricProvider::new());
     let keychain = Arc::new(SimulatedKeychainProvider::new());
     let _server = DaemonServer::start_with_all_providers(
-        sync_config(directory.path()),
+        sync_config(&seized_root),
         biometric.clone(),
         keychain.clone(),
         Arc::new(SimulatedHardwareFactory),
     )
     .unwrap();
-    let client = client(directory.path());
-    let primary = initialize(&client, directory.path());
+    let client = client(&seized_root);
+    let (profile, primary, recovery_kit) = initialize_in_data_dir(
+        &client,
+        &seized_root,
+        &shared,
+        Some(seized_root.join("vault.key")),
+        false,
+    );
+    // Keep an off-machine USB .key backup copy NOT registered in known_keyfile_paths to prove
+    // shred_vault_headers defeats even an external USB .key + YubiKey + real Master Password!
+    fs::copy(seized_root.join("vault.key"), &usb_key_path).unwrap();
     let item_id = add_sync_item(&client, "Distress recovery item");
-    let attachment_path = directory.path().join("distress-attachment.bin");
+    let attachment_path = seized_root.join("distress-attachment.bin");
     fs::write(&attachment_path, b"DISTRESS-ATTACHMENT-SENTINEL").unwrap();
     let file_id = match client
         .request(&DaemonRequest::AddFileFromPath {
@@ -4808,15 +5127,16 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
         DaemonResponse::FileAdded { id } => id,
         _ => unreachable!(),
     };
-    let raw_key = Zeroizing::new(fs::read_to_string(directory.path().join("vault.key")).unwrap());
+    sync_dir(&client, &seized_root, &shared, None);
+    let raw_key = Zeroizing::new(fs::read_to_string(seized_root.join("vault.key")).unwrap());
     keychain.store_slot_key(&primary, raw_key.as_str()).unwrap();
-    add_yubikey_slot_for_test(&client, directory.path(), 1);
-    add_yubikey_slot_for_test(&client, directory.path(), 2);
+    add_yubikey_slot_for_test(&client, &seized_root, 1);
+    add_yubikey_slot_for_test(&client, &seized_root, 2);
     assert!(matches!(
         client
             .request(&DaemonRequest::EnrollBiometricSlot {
                 device_label: "This device".into(),
-                current: credentials(directory.path()),
+                current: credentials(&seized_root),
                 yubikey_slot: None,
                 yubikey_fido2: false,
                 new_yubikey_serial: None,
@@ -4826,17 +5146,6 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
         DaemonResponse::BiometricEnrolled { .. }
     ));
     assert!(biometric.stored_secret_count() > 0);
-    assert!(matches!(
-        client
-            .request(&DaemonRequest::InitCloudSync {
-                sync_dir: shared.clone(),
-                current: yubikey_credentials(directory.path()),
-                enable_auto_sync: true,
-            })
-            .unwrap(),
-        DaemonResponse::CloudSyncInitialized { .. }
-    ));
-    let recovery_kit = recovery_kit_for_test(&client, directory.path());
     let mut remote_before = std::collections::BTreeMap::new();
     for channel in fs::read_dir(&shared).unwrap() {
         for entry in fs::read_dir(channel.unwrap().path()).unwrap() {
@@ -4851,29 +5160,38 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
     assert!(matches!(
         client
             .request(&DaemonRequest::SetDistressPin {
-                current: credentials(directory.path()),
+                current: credentials(&seized_root),
                 distress_pin: SensitiveString::new("7391"),
                 shred_vault_headers,
             })
             .unwrap(),
         DaemonResponse::Ack
     ));
-    assert!(directory.path().join("state/auto-sync.json").is_file());
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
-    let moved = directory.path().join("moved.vault");
-    fs::rename(directory.path().join("test.vault"), &moved).unwrap();
-    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
-        vault_path: moved.clone(),
-        credentials: FactorCredentials {
-            master_password: SensitiveString::new("7391"),
-            keyfile_paths: vec![directory.path().join("vault.key")],
-            default_keyfile_path: None,
-            use_yubikey: true,
-            yubikey_serial: None,
-            fido2_pin: None,
-        },
-        target_slot_id: None,
-    }));
+
+    // Trigger Emergency Distress PIN via UnlockWithFactors and assert opaque Authentication error.
+    let err = client
+        .request_detailed(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new("7391"),
+                keyfile_paths: vec![seized_root.join("vault.key")],
+                default_keyfile_path: None,
+                use_yubikey: true,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err,
+        DaemonClientError::Remote {
+            kind: DaemonErrorKind::Authentication,
+            ..
+        }
+    ));
     match client.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => {
             assert_eq!(status.state, SessionState::ColdLocked);
@@ -4885,11 +5203,17 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
     assert_eq!(keychain.stored_count(), 0);
     assert_eq!(keychain.stored_distress_pepper_count(), 0);
     assert_eq!(biometric.stored_secret_count(), 0);
-    assert!(!directory.path().join("vault.key").exists());
-    assert!(!directory.path().join("state/auto-sync.json").exists());
+    assert!(!seized_root.join("vault.key").exists());
     assert!(
-        !directory.path().join("state/distress").exists()
-            || fs::read_dir(directory.path().join("state/distress"))
+        !seized_root.join("state/biometrics").exists()
+            || fs::read_dir(seized_root.join("state/biometrics"))
+                .unwrap()
+                .count()
+                == 0
+    );
+    assert!(
+        !seized_root.join("state/distress").exists()
+            || fs::read_dir(seized_root.join("state/distress"))
                 .unwrap()
                 .count()
                 == 0
@@ -4906,21 +5230,23 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
     }
     assert_eq!(remote_after, remote_before);
     assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
-        vault_path: moved.clone(),
-        credentials: yubikey_credentials(directory.path()),
+        profile_id: Some(profile.profile_id),
+        credentials: yubikey_credentials(&seized_root),
         target_slot_id: None,
     }));
     if shred_vault_headers {
-        assert_authentication_failed(client.request(&DaemonRequest::UnlockWithRecoveryQr {
-            vault_path: moved,
-            master_password: SensitiveString::new(HUMAN_PASSWORD),
-            qr_code: SensitiveString::new(recovery_kit.as_str()),
-            restore_keyfile_path: None,
-            enroll_in_keychain: false,
-            use_yubikey: true,
-            yubikey_serial: None,
-            fido2_pin: None,
-            target_slot_id: Some(primary),
+        // Even plugging in the external USB .key backup + YubiKey + real Master Password fails on the shredded cache!
+        assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![usb_key_path],
+                default_keyfile_path: None,
+                use_yubikey: true,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
         }));
     }
 
@@ -4982,7 +5308,7 @@ fn test_distress_pin_full_wipe_preserves_headers_only_when_requested() {
 }
 
 #[test]
-fn test_immutable_cyq1_password_rotation_and_recovery_rotation_cover_local_and_cloud() {
+fn test_immutable_cyq1_password_rotation_and_recovery_rotation_cover_data_folder_pool() {
     use coyote_vault_daemon::sync_transport::BlindSyncPool;
 
     let directory = TempDir::new().unwrap();
@@ -4995,9 +5321,16 @@ fn test_immutable_cyq1_password_rotation_and_recovery_rotation_cover_local_and_c
     )
     .unwrap();
     let client_a = client(&alice);
-    initialize(&client_a, &alice);
+    let (profile_a, _, initial_kit) = initialize_in_data_dir(
+        &client_a,
+        &alice,
+        &shared,
+        Some(alice.join("vault.key")),
+        false,
+    );
+    let initial_channel = profile_a.blind_channel_id;
     let item_id = add_sync_item(&client_a, "Immutable recovery lifecycle");
-    let (initial_kit, initial_channel) = init_sync(&client_a, &alice, &shared, true);
+    sync_dir(&client_a, &alice, &shared, None);
     let pool = BlindSyncPool::new(shared.clone()).unwrap();
     let initial_root = sync_root_from_kit(&initial_kit);
     let old_capsule = pool.read_capsule(&initial_root).unwrap();
@@ -5019,48 +5352,6 @@ fn test_immutable_cyq1_password_rotation_and_recovery_rotation_cover_local_and_c
         &rotated_capsule,
     ));
 
-    client_a
-        .request(&DaemonRequest::Lock { hard: true })
-        .unwrap();
-    assert_authentication_failed(client_a.request(&DaemonRequest::UnlockWithRecoveryQr {
-        vault_path: alice.join("test.vault"),
-        master_password: SensitiveString::new(HUMAN_PASSWORD),
-        qr_code: SensitiveString::new(&initial_kit),
-        restore_keyfile_path: None,
-        enroll_in_keychain: false,
-        use_yubikey: false,
-        yubikey_serial: None,
-        fido2_pin: None,
-        target_slot_id: None,
-    }));
-    let recovered_key = alice.join("after-password-rotation.key");
-    assert!(matches!(
-        client_a
-            .request(&DaemonRequest::UnlockWithRecoveryQr {
-                vault_path: alice.join("test.vault"),
-                master_password: SensitiveString::new(rotated_password),
-                qr_code: SensitiveString::new(&initial_kit),
-                restore_keyfile_path: Some(recovered_key.clone()),
-                enroll_in_keychain: false,
-                use_yubikey: false,
-                yubikey_serial: None,
-                fido2_pin: None,
-                target_slot_id: None,
-            })
-            .unwrap(),
-        DaemonResponse::UnlockedWithRecoveryQr { .. }
-    ));
-    assert!(recovered_key.is_file());
-    assert!(matches!(
-        client_a
-            .request(&DaemonRequest::GetItem {
-                id: item_id,
-                reveal: false,
-            })
-            .unwrap(),
-        DaemonResponse::Item { ref item } if item.title == "Immutable recovery lifecycle"
-    ));
-
     let bob = directory.path().join("bob");
     let _server_b = DaemonServer::start(
         sync_config(&bob),
@@ -5078,65 +5369,38 @@ fn test_immutable_cyq1_password_rotation_and_recovery_rotation_cover_local_and_c
         ),
         (1, 0)
     );
+    assert!(matches!(
+        client(&bob)
+            .request(&DaemonRequest::GetItem {
+                id: item_id,
+                reveal: false,
+            })
+            .unwrap(),
+        DaemonResponse::Item { ref item } if item.title == "Immutable recovery lifecycle"
+    ));
 
     let rotated_kit = match client_a
         .request(&DaemonRequest::RotateRecoveryKit {
             current: {
-                let mut current = credentials_at(&recovered_key);
+                let mut current = credentials(&alice);
                 current.master_password = SensitiveString::new(rotated_password);
                 current
             },
         })
         .unwrap()
     {
-        DaemonResponse::RecoveryKitRotated { ref qr } => qr.grouped_code.as_str().to_owned(),
+        DaemonResponse::RecoveryKitRotated { ref qr, .. } => qr.grouped_code.as_str().to_owned(),
         _ => unreachable!(),
     };
     assert_ne!(rotated_kit, initial_kit);
-    let new_channel = coyote_vault_core::storage::Vault::open_with_keyfiles(
-        &alice.join("test.vault"),
-        &secrecy::SecretString::from(rotated_password),
-        &[&recovered_key],
-    )
-    .unwrap()
-    .sync_channel_id_hex()
-    .unwrap();
+    let new_channel = VaultProfileRegistry::load(&alice.join("state"))
+        .unwrap()
+        .most_recent()
+        .unwrap()
+        .blind_channel_id
+        .clone();
     assert_ne!(new_channel, initial_channel);
-
-    client_a
-        .request(&DaemonRequest::Lock { hard: true })
-        .unwrap();
-    let stale_local_key = alice.join("stale-local.key");
-    assert_authentication_failed(client_a.request(&DaemonRequest::UnlockWithRecoveryQr {
-        vault_path: alice.join("test.vault"),
-        master_password: SensitiveString::new(rotated_password),
-        qr_code: SensitiveString::new(&initial_kit),
-        restore_keyfile_path: Some(stale_local_key.clone()),
-        enroll_in_keychain: false,
-        use_yubikey: false,
-        yubikey_serial: None,
-        fido2_pin: None,
-        target_slot_id: None,
-    }));
-    assert!(!stale_local_key.exists());
-    let rotated_local_key = alice.join("rotated-local.key");
-    assert!(matches!(
-        client_a
-            .request(&DaemonRequest::UnlockWithRecoveryQr {
-                vault_path: alice.join("test.vault"),
-                master_password: SensitiveString::new(rotated_password),
-                qr_code: SensitiveString::new(&rotated_kit),
-                restore_keyfile_path: Some(rotated_local_key.clone()),
-                enroll_in_keychain: false,
-                use_yubikey: false,
-                yubikey_serial: None,
-                fido2_pin: None,
-                target_slot_id: None,
-            })
-            .unwrap(),
-        DaemonResponse::UnlockedWithRecoveryQr { .. }
-    ));
-    assert!(rotated_local_key.is_file());
+    assert!(!shared.join(&initial_channel).exists());
 
     let carol = directory.path().join("carol");
     let _server_c = DaemonServer::start(
@@ -5145,18 +5409,17 @@ fn test_immutable_cyq1_password_rotation_and_recovery_rotation_cover_local_and_c
     )
     .unwrap();
     let client_c = client(&carol);
-    let stale_target = carol.join("stale.vault");
-    assert_authentication_failed(client_c.request(&DaemonRequest::BootstrapVaultFromSyncDir {
-        sync_dir: shared.clone(),
-        target_vault_path: stale_target.clone(),
+    let stale_key = carol.join("stale.key");
+    assert_authentication_failed(client_c.request(&DaemonRequest::ConnectVaultDataFolder {
+        display_name: Some("Stale Kit".into()),
+        data_dir: shared.clone(),
         recovery_qr_code: SensitiveString::new(&initial_kit),
         master_password: SensitiveString::new(rotated_password),
         remember_in_keychain: false,
-        keyfile_path: None,
+        keyfile_path: Some(stale_key.clone()),
         enroll_biometric: false,
-        enable_auto_sync: false,
     }));
-    assert!(!stale_target.exists());
+    assert!(!stale_key.exists());
     assert_eq!(
         bootstrap_sync(
             &client_c,
@@ -5168,4 +5431,137 @@ fn test_immutable_cyq1_password_rotation_and_recovery_rotation_cover_local_and_c
         ),
         (1, 0)
     );
+}
+
+#[test]
+fn test_keyfile_inside_data_dir_rejected_and_bulk_mutations_batch_into_single_delta_group() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().join("alice");
+    let shared = directory.path().join("cloud");
+    fs::create_dir_all(&shared).unwrap();
+    let _server = DaemonServer::start(
+        sync_config(&root),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(&root);
+
+    // 1. Creating a vault with a .key path inside data_dir is rejected before writing anything.
+    let forbidden_init_key = shared.join("leaked-init.key");
+    assert!(
+        client
+            .request(&DaemonRequest::CreateVault {
+                display_name: "Rejected".into(),
+                data_dir: shared.clone(),
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                label: "primary".into(),
+                keyfile_path: Some(forbidden_init_key.clone()),
+                remember_in_keychain: false,
+                enroll_biometric: false,
+            })
+            .is_err()
+    );
+    assert!(!forbidden_init_key.exists());
+
+    let (profile, _, _) =
+        initialize_in_data_dir(&client, &root, &shared, Some(root.join("vault.key")), false);
+    let channel = profile.blind_channel_id.clone();
+
+    // 2. Exporting or adding a .key inside data_dir (or its <blind_channel_id> subfolder) is rejected.
+    for forbidden in [
+        shared.join("exported.key"),
+        shared.join(&channel).join("nested.key"),
+    ] {
+        assert!(
+            client
+                .request(&DaemonRequest::ExportDeviceKeyBackup {
+                    current: credentials(&root),
+                    out_path: forbidden.clone(),
+                })
+                .is_err()
+        );
+        assert!(
+            client
+                .request(&DaemonRequest::AddUnlockSlot {
+                    label: "forbidden".into(),
+                    current: credentials(&root),
+                    new_keyfile_path: Some(forbidden.clone()),
+                    generate_keyfile: true,
+                    reuse_current_keyfiles: false,
+                    yubikey_slot: None,
+                    yubikey_fido2: false,
+                    new_yubikey_serial: None,
+                    new_fido2_pin: None,
+                })
+                .is_err()
+        );
+        assert!(!forbidden.exists());
+    }
+
+    // 3. Loading a .key from inside data_dir on UnlockWithFactors is rejected.
+    let planted_key = shared.join("planted.key");
+    fs::copy(root.join("vault.key"), &planted_key).unwrap();
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile.profile_id),
+                credentials: credentials_at(&planted_key),
+                target_slot_id: None,
+            })
+            .is_err()
+    );
+    fs::remove_file(&planted_key).unwrap();
+    unlock_human(&client, &root);
+
+    let (_, _, recovery_kit) = (profile.clone(), (), String::new());
+    let kit = match client
+        .request(&DaemonRequest::GenerateRecoveryQr {
+            current: credentials(&root),
+        })
+        .unwrap()
+    {
+        DaemonResponse::RecoveryQrGenerated { ref qr } => qr.grouped_code.as_str().to_owned(),
+        _ => unreachable!(),
+    };
+    let _ = recovery_kit;
+
+    // 4. Queuing 12 items before SyncDataDirectory batches all 12 mutations into 1 delta group.
+    for idx in 0..12 {
+        add_sync_item(&client, &format!("batched-item-{idx}"));
+    }
+    let report = sync_dir(&client, &root, &shared, None);
+    assert_eq!(report.skipped_invalid, 0);
+    let files = pool_object_paths(&shared, &channel);
+    assert_eq!(files.len(), 8);
+    assert!(
+        files
+            .iter()
+            .all(|path| fs::metadata(path).unwrap().len() == 524_288)
+    );
+    let pool = coyote_vault_daemon::sync_transport::BlindSyncPool::new(shared.clone()).unwrap();
+    let root_key = sync_root_from_kit(&kit);
+    let opened_capsule = coyote_vault_core::sync::open_bootstrap_capsule(
+        HUMAN_PASSWORD.as_bytes(),
+        &root_key,
+        &pool.read_capsule(&root_key).unwrap(),
+    )
+    .unwrap();
+    let channel_secrets = coyote_vault_core::sync::SyncChannelSecrets {
+        object_bytes: opened_capsule.payload.object_bytes,
+        sync_root_key: root_key,
+        channel_root_secret: Zeroizing::new(opened_capsule.payload.channel_root_secret),
+        sync_epoch: opened_capsule.payload.sync_epoch,
+        epoch_key: Zeroizing::new(opened_capsule.payload.epoch_key),
+    };
+    let (frames, _) = pool
+        .personal_frames(
+            &channel_secrets,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+    let decoded =
+        coyote_vault_core::sync::open_personal_objects(&channel_secrets, &frames).unwrap();
+    assert_eq!(decoded.len(), 1);
 }

@@ -1,6 +1,12 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Concrete YubiKey OTP challenge-response (`ykman`) and FIDO2 `hmac-secret` hardware providers.
+//!
+//! Validates executable permissions before invoking `ykman` for OTP Slot 1/2 HMAC-SHA1 challenges
+//! and optionally drives native USB/HID CTAP2 `hmac-secret` assertions behind the `fido2-hid`
+//! feature flag without leaking FIDO2 PINs via process arguments or environment variables.
+
 use std::{
     path::{Path, PathBuf},
     process::Command,

@@ -1,6 +1,17 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+// Coyote Desktop WebView Controller.
+//
+// Security & UX invariants enforced by this module:
+// 1. Strict DOM construction via `document.createElement` and `textContent` only (zero HTML-string
+//    parsing APIs, zero remote scripts, zero native modal dialogs).
+// 2. Secret fields stay masked (`••••••••••••`) until explicit eye-icon reveal; single-click field
+//    copy routes directly from `coyoted` into the native OS clipboard via `copy_item_secret`.
+// 3. `#vault-switcher` is hidden and inert whenever `sessionState !== "unlocked"`.
+// 4. Unlock failures scrub active clipboards and never re-inspect profile slot badges so Emergency
+//    Distress PIN execution leaves zero visual side-channel on the lock screen.
+
 import { PASSPHRASE_WORDS } from "./wordlist.js";
 import { COYOTE_ICON_DATA } from "./coyote-icon.js";
 
@@ -8,9 +19,19 @@ const invoke = window.__TAURI__.core.invoke;
 const byId = (id) => document.getElementById(id);
 byId("coyote-logo-image").setAttribute("href", COYOTE_ICON_DATA);
 document.querySelectorAll("[data-coyote-artwork]").forEach((image) => { image.src = COYOTE_ICON_DATA; });
+
 const views = ["auth", "vault", "lookout", "files", "folders", "security"];
-const titles = { auth: "Welcome to Coyote", vault: "Your vault", lookout: "Lookout", files: "Encrypted files", folders: "Shared folders", security: "Security & sync" };
-let bootstrap = { platform: "other" };
+const titles = {
+  auth: "Welcome to Coyote",
+  vault: "Your vault",
+  lookout: "Lookout",
+  files: "Encrypted files",
+  folders: "Shared folders",
+  security: "Security & sync"
+};
+
+let bootstrap = { platform: "other", profiles: [] };
+let registeredProfiles = [];
 let inspection = null;
 let sessionState = null;
 let currentStatus = null;
@@ -30,7 +51,6 @@ let copyTimer = null;
 let copyGeneration = 0;
 let authMode = "unlock";
 let userSwitchedVault = false;
-let customInitVaultPath = false;
 let manualCurrentKeyfileOverride = false;
 let totpTimer = null;
 let totpSnapshot = null;
@@ -40,10 +60,12 @@ let historyLoaded = false;
 let detailGeneration = 0;
 let startupComplete = false;
 let lastVaultGeneration = null;
-let autoSyncView = null;
 let largeTypeState = null;
 let currentTags = [];
 let recoveryValidationGeneration = 0;
+let onboardingRecoveryQr = null;
+
+// --- Notifications & Input Helpers ---
 
 function clearNotices() {
   if (noticeTimer) clearTimeout(noticeTimer);
@@ -106,23 +128,37 @@ function formatFriendlyPath(value) {
 
 function setPathInput(id, value) {
   const input = byId(id);
+  if (!input) return;
   input.dataset.path = value || "";
   input.value = value ? formatFriendlyPath(value) : "";
   input.title = value || "";
 }
 
 function pathValue(id) {
-  return byId(id).dataset.path || byId(id).value;
+  const input = byId(id);
+  if (!input) return "";
+  return input.dataset.path || input.value;
 }
 
 function filename(value) {
   return value.split(/[\\/]/).pop() || value;
 }
 
-function friendlyVaultTitle(path) {
-  if (!path || filename(path).toLowerCase() === "coyote.vault") return "Personal Vault";
-  const name = filename(path).replace(/\.vault$/i, "").replace(/[-_]+/g, " ").trim();
-  return `${name.replace(/\b\w/g, (character) => character.toUpperCase())} Vault`;
+function selectedProfileId() {
+  return byId("unlock-profile-id").value || currentStatus?.active_profile_id || registeredProfiles[0]?.profile_id || null;
+}
+
+function findProfile(profileId) {
+  if (!profileId) return null;
+  return registeredProfiles.find((entry) => entry.profile_id === profileId) || null;
+}
+
+function activeProfileTitle() {
+  if (currentStatus?.active_profile_name) return currentStatus.active_profile_name;
+  const selected = findProfile(selectedProfileId());
+  if (selected?.display_name) return selected.display_name;
+  if (inspection?.display_name) return inspection.display_name;
+  return "Personal Vault";
 }
 
 function keychainName() {
@@ -201,6 +237,8 @@ function makeBadge(text, current = false) {
   badge.textContent = text;
   return badge;
 }
+
+// --- Secret Field & Composer Helpers ---
 
 let secretInputSequence = 0;
 
@@ -365,6 +403,8 @@ function detailsInput() {
   }
 }
 
+// --- Memory & DOM Scrubbing ---
+
 function scrubDynamicFieldInputs(container) {
   if (!container) return;
   container.querySelectorAll("input, textarea").forEach((element) => {
@@ -413,16 +453,7 @@ function scrubDetail() {
   byId("empty-detail").hidden = false;
 }
 
-function scrubAllSecrets() {
-  byId("recovery-code-input").value = "";
-  recoveryInspection = null;
-  document.querySelectorAll("[data-secret]").forEach((element) => { element.value = ""; });
-  resetAllPasswordVisibility();
-  stopRecoveryCamera();
-  scrubRecoveryQr();
-  byId("bootstrap-recovery-key").value = "";
-  byId("bootstrap-master-password").value = "";
-  scrubDetail();
+function scrubActiveClipboardState() {
   const hadFallbackTimer = Boolean(copyTimer);
   copyGeneration += 1;
   if (copyTimer) {
@@ -433,9 +464,21 @@ function scrubAllSecrets() {
     navigator.clipboard.writeText("").catch(() => {});
   }
   invoke("clear_clipboard").catch(() => {});
+  hideClipboardCountdown();
+}
+
+function scrubAllSecrets() {
+  onboardingRecoveryQr = null;
+  document.querySelectorAll("[data-secret]").forEach((element) => { element.value = ""; });
+  resetAllPasswordVisibility();
+  stopRecoveryCamera();
+  scrubRecoveryQr();
+  byId("connect-recovery-key").value = "";
+  byId("connect-master-password").value = "";
+  scrubDetail();
+  scrubActiveClipboardState();
   clearGenerator();
   clearLargeType();
-  hideClipboardCountdown();
   revealedInspectorFields.clear();
   allItems = [];
   allFiles = [];
@@ -445,6 +488,8 @@ function scrubAllSecrets() {
   quickAccessResults = [];
   byId("item-search").value = "";
 }
+
+// --- Navigation, Profiles & Session State ---
 
 function showView(name, preserveNotices = false) {
   if (!views.includes(name)) return;
@@ -466,12 +511,12 @@ function showView(name, preserveNotices = false) {
 function selectAuthMode(mode) {
   clearNotices();
   authMode = mode;
-  if (mode === "init" && !customInitVaultPath) {
-    setPathInput("init-vault-path", bootstrap.suggested_init_vault_path || bootstrap.default_vault_path);
-  }
-  const unlock = mode === "unlock";
+  const canUnlock = registeredProfiles.length > 0 || Boolean(inspection?.vault_exists);
+  const unlock = mode === "unlock" && canUnlock;
+  if (mode === "unlock" && !canUnlock) authMode = "init";
   byId("unlock-panel").hidden = !unlock;
   byId("init-panel").hidden = unlock;
+  byId("show-unlock").disabled = !canUnlock;
   byId("show-unlock").classList.toggle("active", unlock);
   byId("show-init").classList.toggle("active", !unlock);
   byId("show-unlock").setAttribute("aria-selected", String(unlock));
@@ -479,14 +524,30 @@ function selectAuthMode(mode) {
   byId("view-title").textContent = unlock ? "Unlock your vault" : "Create your vault";
 }
 
-async function inspectSelectedVault() {
-  const response = await invoke("inspect_vault", { vaultPath: pathValue("unlock-vault-path") });
+async function refreshProfiles() {
+  const response = await invoke("list_profiles");
+  registeredProfiles = Array.isArray(response?.profiles) ? response.profiles : [];
+  if (!byId("unlock-profile-id").value && registeredProfiles.length > 0) {
+    const active = registeredProfiles.find((entry) => entry.active) || registeredProfiles[0];
+    byId("unlock-profile-id").value = active.profile_id;
+  }
+  renderVaultQuickSwitch();
+  return registeredProfiles;
+}
+
+async function inspectSelectedProfile() {
+  const response = await invoke("inspect_profile", { profileId: selectedProfileId() });
   inspection = response.inspection;
+  if (inspection.profile_id) {
+    byId("unlock-profile-id").value = inspection.profile_id;
+  }
   if (pathValue("unlock-keyfile") && (inspection.keychain_key_enrolled || !(await invoke("path_is_regular_file", { targetPath: pathValue("unlock-keyfile") })))) {
     setPathInput("unlock-keyfile", "");
     setPathInput("current-keyfile", "");
   }
-  if (inspection.detected_keyfile_path && !inspection.keychain_key_enrolled && !pathValue("unlock-keyfile")) setPathInput("unlock-keyfile", inspection.detected_keyfile_path);
+  if (inspection.detected_keyfile_path && !inspection.keychain_key_enrolled && !pathValue("unlock-keyfile")) {
+    setPathInput("unlock-keyfile", inspection.detected_keyfile_path);
+  }
   byId("unlock-yubikey").checked = Boolean(inspection.password_only_yubikey);
   renderAuth();
   return inspection;
@@ -494,8 +555,10 @@ async function inspectSelectedVault() {
 
 function renderAuth() {
   if (!inspection) return;
-  const vaultPath = inspection.vault_path || pathValue("unlock-vault-path");
-  byId("unlock-vault-name").textContent = friendlyVaultTitle(vaultPath);
+  const profile = findProfile(inspection.profile_id || selectedProfileId());
+  byId("unlock-vault-name").textContent = profile?.display_name || inspection.display_name || "Personal Vault";
+  const dataDir = profile?.data_dir || inspection.data_dir || "";
+  byId("unlock-data-dir").textContent = dataDir ? formatFriendlyPath(dataDir) : "";
   const bioName = biometricName();
   const hero = inspection.biometric_available && inspection.biometric_enrolled && !desktopPreferences.lock_requires_password;
   byId("biometric-hero").hidden = !hero;
@@ -524,10 +587,10 @@ function renderAuth() {
   byId("enable-biometric-open").disabled = !inspection.biometric_available;
   byId("enable-biometric-open").title = inspection.biometric_available ? "" : `${bioName} is not available on this device.`;
   byId("emergency-reveal").textContent = revealLabel();
-  byId("init-protection-title").textContent = `Protected by Two Keys: Master Password + ${bootstrap.keychain_available ? keychainName() : "Emergency Keyfile"}`;
+  byId("init-protection-title").textContent = `Protected by Two Keys: Master Password + ${bootstrap.keychain_available ? keychainName() : "512-Bit Device Key"}`;
   byId("init-protection-copy").textContent = bootstrap.keychain_available
-    ? `Coyote generates a random 512-bit device key and seals it directly inside ${keychainName()}—no loose .key file sitting on disk to get swept into cloud folders or file scrapers.`
-    : "No active system keyring was detected. Coyote will create a separate Emergency Keyfile; store it away from your vault.";
+    ? `Coyote generates a random 512-bit device key and seals it directly inside ${keychainName()}—never inside your synced Vault Data Folder.`
+    : "No active system keyring was detected. Coyote will create a separate 0600 512-bit .key file; store it outside your Vault Data Folder.";
   byId("init-advanced").open = !bootstrap.keychain_available || byId("init-advanced").open;
   if (!bootstrap.keychain_available) {
     byId("init-manual-keyfile").checked = true;
@@ -538,6 +601,25 @@ function renderAuth() {
   byId("init-keyfile-row").hidden = !byId("init-manual-keyfile").checked;
   byId("init-no-keychain").hidden = Boolean(bootstrap.keychain_available);
   renderVaultQuickSwitch();
+}
+
+function renderDataFolderStatus() {
+  const updateRequired = Boolean(currentStatus?.update_required_bytes);
+  byId("sync-update-required").hidden = !updateRequired;
+  const dataDir = currentStatus?.data_dir || findProfile(selectedProfileId())?.data_dir || "";
+  byId("data-folder-path").textContent = dataDir ? formatFriendlyPath(dataDir) : "Vault Data Folder ready when unlocked.";
+  byId("data-folder-status-pill").textContent = updateRequired
+    ? "Outbound Sync Paused · Newer Format Detected"
+    : "Watching Vault Data Folder · Uniform 512 KiB Blind Pool (Quantum: 8)";
+  const lastSynced = currentStatus?.last_synced_unix;
+  let summary = updateRequired
+    ? "This vault folder uses a newer Coyote storage format. Update Coyote to continue syncing."
+    : lastSynced
+      ? `Automatic background watcher active · Last synced ${new Date(lastSynced * 1000).toLocaleString()}`
+      : "Automatic background watcher active whenever unlocked.";
+  if (!updateRequired && currentStatus?.last_sync_error) summary += ` · ${currentStatus.last_sync_error}`;
+  if (currentStatus?.sync_capsule_rekey_pending) summary += " · Setup capsule rotation is queued while the folder is offline";
+  byId("data-folder-sync-status").textContent = summary;
 }
 
 async function refreshStatusOnce() {
@@ -554,15 +636,15 @@ async function refreshStatusOnce() {
     sessionState = nextState;
     byId("vault-switcher").hidden = nextState !== "unlocked";
     if (nextState !== "unlocked") closeVaultSwitcherMenu();
-    if (currentStatus.vault_path && (nextState === "unlocked" || (!userSwitchedVault && stateChanged))) {
-      setPathInput("unlock-vault-path", currentStatus.vault_path);
+    if (currentStatus.active_profile_id && (nextState === "unlocked" || (!userSwitchedVault && stateChanged))) {
+      byId("unlock-profile-id").value = currentStatus.active_profile_id;
     }
     byId("state-label").textContent = nextState === "unlocked" ? "Unlocked" : "Locked";
     byId("state-dot").style.background = nextState === "unlocked" ? "#63d6ad" : "#edb163";
     byId("lock-button").hidden = nextState !== "unlocked";
     byId("sidebar-lock").hidden = nextState !== "unlocked";
     byId("lock-button").textContent = "Lock";
-    renderAutoSyncFromStatus();
+    renderDataFolderStatus();
     if (nextState !== "unlocked") {
       if (prevState === "unlocked") {
         scrubAllSecrets();
@@ -589,9 +671,9 @@ async function refreshStatusOnce() {
     const distressConfigured = nextState === "unlocked" && Boolean(currentStatus.distress_pin_configured);
     byId("clear-distress-pin-open").hidden = !distressConfigured;
     byId("distress-pin-status").textContent = distressConfigured
-      ? `Distress PIN is configured. It deletes local unlock secrets and local sync credentials${currentStatus.distress_shreds_vault_headers ? ", and irreversibly randomizes vault headers" : ""}. Remote sync objects remain untouched.`
-      : "If entered instead of your Master Password, this PIN destroys local unlock secrets and locks the vault. Remote sync objects remain untouched for recovery on a safe device.";
-  } catch (error) {
+      ? `Distress PIN is configured. It deletes local unlock secrets, .key files, and relay tokens${currentStatus.distress_shreds_vault_headers ? ", and irreversibly randomizes local SQLite cache headers" : ""}. Your Vault Data Folder remains untouched.`
+      : "If entered instead of your Master Password, this PIN destroys local unlock secrets and locks the vault. Your Vault Data Folder remains untouched for recovery on a clean device.";
+  } catch (_error) {
     if (sessionState === "unlocked" || currentItem) scrubAllSecrets();
     sessionState = null;
     currentStatus = null;
@@ -624,6 +706,8 @@ function refreshStatus() {
   return activeRefresh;
 }
 
+// --- Items, Files, Folders & Unlock Slots ---
+
 function folderName(id) {
   return allFolders.find((folder) => folder.folder_id === id)?.name || "Personal";
 }
@@ -649,11 +733,12 @@ function syncFileFolderLock() {
 }
 
 function populateLocationSelects() {
+  const activeItems = allItems.filter((item) => item.trashed_at_unix == null);
   const folders = allFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }));
   for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal · Not shared" }, ...folders]);
   for (const id of ["invite-folder", "folder-sync-id"]) fillSelect(id, folders);
   fillSelect("item-personal-folder", [{ value: "", label: "All Items · Unfiled" }, ...allPersonalFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }))]);
-  fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...allItems.map((item) => ({ value: item.id, label: `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}` }))]);
+  fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...activeItems.map((item) => ({ value: item.id, label: `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}` }))]);
   syncFileFolderLock();
 }
 
@@ -818,6 +903,8 @@ async function revealSelected(inputId) {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+// --- Live TOTP & Password History ---
+
 function stopTotp() {
   if (totpTimer) clearInterval(totpTimer);
   totpTimer = null;
@@ -908,7 +995,7 @@ async function loadPasswordHistory() {
       actions.append(
         makeButton("Copy", () => copy_secret(entry.password, `Previous password copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`), "icon")
       );
-      if (["login", "ssh_key", "api_credential"].includes(byId("item-type").value)) actions.append(
+      if (currentItem.trashed_at_unix == null && ["login", "ssh_key", "api_credential"].includes(byId("item-type").value)) actions.append(
         makeButton("Restore", () => {
           const password = byId("item-password");
           password.value = entry.password;
@@ -1041,10 +1128,10 @@ function slotDisplayName(slot) {
 function slotBadges(slot) {
   const badges = [];
   if (slot.active) badges.push({ text: "Current Session", current: true });
-  if (slot.label.startsWith("biometric:")) badges.push({ text: `${biometricName()} + ${slot.has_yubikey ? "YubiKey" : "Device Key"}`, current: false });
-  else {
-    const factors = ["Master Password"];
-    if (slot.requires_keyfile) factors.push(slot.keychain_backed ? "OS Keychain" : "Disk Keyfile");
+  if (slot.label.startsWith("biometric:")) {
+    badges.push({ text: `${biometricName()} + ${slot.has_yubikey ? "YubiKey" : "Device Key"}`, current: false });
+  } else {
+    const factors = ["Master Password", slot.keychain_backed ? "OS Keychain .key" : "Disk .key"];
     if (slot.has_yubikey) factors.push("YubiKey");
     badges.push({ text: factors.join(" + "), current: false });
   }
@@ -1072,7 +1159,7 @@ async function refreshSlots() {
     const isBiometric = slot.label.startsWith("biometric:");
     const isLastHuman = !isBiometric && humanSlots.length <= 1;
     const isActiveHuman = !isBiometric && slot.active;
-    const isOnlyLocalKeychainHuman = !isBiometric && slot.keychain_backed && keychainHumanSlots.length <= 1 && !humanSlots.some((entry) => entry.slot_id !== slot.slot_id && !entry.requires_keyfile);
+    const isOnlyLocalKeychainHuman = !isBiometric && slot.keychain_backed && keychainHumanSlots.length <= 1;
     if (isLastHuman) badges.append(makeBadge("Protected"));
     const remove = makeButton("Remove", () => {
       removeTarget = slot;
@@ -1081,11 +1168,11 @@ async function refreshSlots() {
     }, "danger");
     remove.disabled = currentSlots.length <= 1 || isLastHuman || isActiveHuman || isOnlyLocalKeychainHuman;
     remove.title = isLastHuman
-      ? "Required — Touch ID / Windows Hello cannot replace your last Master Password method"
+      ? "Required — Touch ID / Windows Hello cannot replace your last Master Password + Device Key method"
       : isActiveHuman
-        ? "Unlock with another Master Password / Backup method first before removing this active method"
+        ? "Unlock with another Master Password method first before removing this active method"
         : isOnlyLocalKeychainHuman
-          ? "This slot holds your OS Keychain device key for Master-Password-only unlock on this computer"
+          ? "This slot holds your OS Keychain 512-bit Device Key on this computer"
           : currentSlots.length <= 1 ? "You must keep at least one unlock method" : "";
     card.append(content, remove);
     list.append(card);
@@ -1093,17 +1180,20 @@ async function refreshSlots() {
 }
 
 async function refreshAll() {
-  await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshPersonalFolders(), refreshSlots()]);
+  await Promise.all([refreshProfiles(), refreshItems(), refreshFiles(), refreshFolders(), refreshPersonalFolders(), refreshSlots()]);
   populateLocationSelects();
   renderSidebar();
   renderItems();
-  byId("active-vault-name").textContent = friendlyVaultTitle(currentStatus?.vault_path || pathValue("unlock-vault-path"));
+  byId("active-vault-name").textContent = activeProfileTitle();
+  renderDataFolderStatus();
 }
 
 function friendlyError(error) {
   const text = String(error);
-  if (text.includes("vault path already exists")) return "A vault file already exists at that location. Click 'Change…' to pick a new filename, or switch to 'Unlock existing'.";
-  if (text.includes("authentication failed") || text.includes("vault data tampered")) return "Couldn't unlock this vault. Double-check your Master Password and make sure the selected Keyfile matches this vault.";
+  if (text.includes("newer Coyote storage format")) return "This vault folder uses a newer Coyote storage format. Update Coyote to continue syncing.";
+  if (text.includes("authentication failed") || text.includes("vault data tampered")) {
+    return "Couldn't unlock this vault. Double-check your Master Password and make sure the selected Keyfile matches this vault.";
+  }
   return text;
 }
 
@@ -1130,11 +1220,11 @@ function configureCurrentAuth() {
   const slot = preferredHumanSlot();
   const keychainBacked = Boolean(slot?.keychain_backed && !manualCurrentKeyfileOverride);
   const known = manualCurrentKeyfileOverride ? pathValue("current-keyfile") : (pathValue("current-keyfile") || pathValue("unlock-keyfile"));
-  const needsKeyfile = Boolean(slot?.requires_keyfile);
+  const needsKeyfile = Boolean(slot?.requires_keyfile ?? true);
   const needsPicker = Boolean(needsKeyfile && !keychainBacked && !known);
   byId("current-keyfield-required").hidden = !needsPicker;
   byId("current-keyfile-note").hidden = !needsKeyfile || needsPicker;
-  byId("current-keyfile-note-text").textContent = keychainBacked ? `Using device key from ${keychainName()}.` : `Using keyfile: ${filename(known)}.`;
+  byId("current-keyfile-note-text").textContent = keychainBacked ? `Using 512-bit Device Key from ${keychainName()}.` : `Using keyfile: ${filename(known)}.`;
   byId("change-current-keyfile").hidden = !needsKeyfile;
   byId("current-yubikey-fields").hidden = !slot?.has_yubikey;
 }
@@ -1143,17 +1233,19 @@ function currentAuthArgs() {
   const slot = preferredHumanSlot();
   const keychainBacked = Boolean(slot?.keychain_backed && !manualCurrentKeyfileOverride);
   const known = manualCurrentKeyfileOverride ? pathValue("current-keyfile") : (pathValue("current-keyfile") || pathValue("unlock-keyfile"));
-  if (slot?.requires_keyfile && !keychainBacked && !known) {
+  if ((slot?.requires_keyfile ?? true) && !keychainBacked && !known) {
     throw new Error("Select your current Keyfile (.key) to confirm this change.");
   }
   return {
     currentPassword: byId("current-password").value,
-    keyfilePaths: slot?.requires_keyfile && !keychainBacked && known ? [known] : [],
+    keyfilePaths: !keychainBacked && known ? [known] : [],
     useYubikey: Boolean(slot?.has_yubikey),
     yubikeySerial: slot?.has_yubikey ? serialArgument("current-yubikey-serial") : null,
     fido2Pin: slot?.has_yubikey ? (byId("current-fido-pin").value || null) : null
   };
 }
+
+// --- Modal Controller ---
 
 function openModal(id, formId) {
   if (activeModal === "large-type-modal" && id !== "large-type-modal") clearLargeType();
@@ -1175,7 +1267,7 @@ function openModal(id, formId) {
   if (target) target.focus();
 }
 
-function closeModal(transitioningToAnotherModal = false, force = false) {
+function closeModal(transitioningToAnotherModal = false) {
   if (activeModal === "generator-modal") clearGenerator();
   if (activeModal === "quick-access-modal") {
     byId("quick-access-search").value = "";
@@ -1200,9 +1292,9 @@ function closeModal(transitioningToAnotherModal = false, force = false) {
   byId("modal-backdrop").hidden = true;
   activeModal = null;
   if (closing === "recovery-qr-preview-modal") scrubRecoveryQr();
-  if (closing === "recovery-qr-unlock-modal") {
-    byId("recovery-code-input").value = "";
-    recoveryInspection = null;
+  if (closing === "connect-vault-modal") {
+    byId("connect-recovery-key").value = "";
+    byId("connect-master-password").value = "";
   }
   if (recoveryReturnEmergency && !transitioningToAnotherModal) {
     if (closing === "recovery-qr-preview-modal") {
@@ -1221,7 +1313,8 @@ function closeModal(transitioningToAnotherModal = false, force = false) {
 
 function closeAllModals() {
   recoveryReturnEmergency = false;
-  if (activeModal) closeModal(false, true);
+  onboardingRecoveryQr = null;
+  if (activeModal) closeModal(false);
   byId("emergency-keyfile-modal").hidden = true;
   byId("modal-backdrop").hidden = true;
 }
@@ -1229,18 +1322,16 @@ function closeAllModals() {
 function showEmergency(created) {
   clearNotices();
   const keychain = Boolean(created.stored_in_keychain);
+  onboardingRecoveryQr = created.recovery_qr || null;
   setPathInput("emergency-keyfile-path", created.keyfile_path || "");
-  byId("emergency-badge").textContent = keychain ? "VAULT READY · DEVICE KEY SEALED IN OS KEYCHAIN" : "EMERGENCY RECOVERY KIT";
-  byId("emergency-title").textContent = keychain ? "Create Your Off-Device Recovery Sheet (Optional)" : "Guard Your Keyfile Like Your House Keys";
-  byId("emergency-callout-title").textContent = keychain ? `Your 512-bit device key is sealed in ${keychainName()}.` : "You need BOTH your Master Password and this Keyfile.";
+  byId("emergency-badge").textContent = keychain ? "VAULT READY · DEVICE KEY SEALED IN OS KEYCHAIN" : "VAULT READY · 512-BIT DEVICE KEY CREATED";
+  byId("emergency-title").textContent = "Save Your Immutable CYQ1 Recovery Kit";
+  byId("emergency-callout-title").textContent = keychain ? `Your 512-bit device key is sealed in ${keychainName()}.` : "You permanently need BOTH your Master Password and this .key file.";
   byId("emergency-callout-copy").textContent = keychain
-    ? "There is zero .key file on disk. Because Coyote is zero-knowledge, if this computer is lost, wiped, or replaced, you will need a recovery backup alongside your Master Password."
-    : "Keep this file separate from your vault. Coyote cannot recover it for you.";
+    ? "There is zero .key file on disk. If this computer is lost, wiped, or replaced, point Coyote at your Vault Data Folder with your CYQ1 Recovery Kit and current Master Password."
+    : "Keep this .key file outside your Vault Data Folder. You also have an immutable CYQ1 Recovery Kit for disaster recovery and pairing new devices.";
   byId("emergency-keychain-recovery").hidden = !keychain;
   byId("emergency-manual-file").hidden = keychain;
-  byId("emergency-ack-copy").textContent = keychain
-    ? "I understand that without a Recovery QR (or backup unlock method in Security), losing this computer's OS Keychain makes my vault unrecoverable."
-    : "I have saved my Emergency Keyfile in a safe place and understand my vault cannot be opened without it.";
   byId("emergency-ack").checked = false;
   byId("emergency-continue").disabled = true;
   byId("emergency-backup-status").hidden = true;
@@ -1251,6 +1342,7 @@ function showEmergency(created) {
 
 function closeEmergency() {
   if (!byId("emergency-ack").checked) return;
+  onboardingRecoveryQr = null;
   byId("emergency-keyfile-modal").hidden = true;
   clearNotices();
   showView("vault");
@@ -1273,6 +1365,8 @@ async function runForm(form, busyLabel, action) {
   }
 }
 
+// --- Auth Screen Actions ---
+
 byId("notice-close").addEventListener("click", clearNotices);
 byId("show-unlock").addEventListener("click", () => selectAuthMode("unlock"));
 byId("show-init").addEventListener("click", () => selectAuthMode("init"));
@@ -1288,7 +1382,7 @@ byId("unlock-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   clearNotices();
   if (inspection?.password_requires_keyfile && !inspection?.keychain_key_enrolled && !pathValue("unlock-keyfile")) {
-    formError("unlock-error", "Please select your .key Keyfile to unlock this vault.");
+    formError("unlock-error", "Please select your .key Keyfile, or reconnect your Vault Data Folder with CYQ1.");
     return;
   }
   const submit = byId("unlock-submit");
@@ -1296,12 +1390,12 @@ byId("unlock-form").addEventListener("submit", async (event) => {
   submit.textContent = "Unlocking vault…";
   try {
     const response = await invoke("unlock_vault", {
+      profileId: selectedProfileId(),
       masterPassword: byId("unlock-password").value,
       keyfilePaths: pathValue("unlock-keyfile") ? [pathValue("unlock-keyfile")] : [],
       useYubikey: byId("unlock-yubikey").checked,
       yubikeySerial: byId("unlock-yubikey").checked ? serialArgument("unlock-serial") : null,
-      fido2Pin: byId("unlock-yubikey").checked ? byId("unlock-fido-pin").value || null : null,
-      vaultPath: pathValue("unlock-vault-path")
+      fido2Pin: byId("unlock-yubikey").checked ? byId("unlock-fido-pin").value || null : null
     });
     if (response.used_keychain) {
       setPathInput("unlock-keyfile", "");
@@ -1312,6 +1406,9 @@ byId("unlock-form").addEventListener("submit", async (event) => {
     userSwitchedVault = false;
     await refreshStatus();
   } catch (error) {
+    // Scrub active clipboard and NEVER re-run inspectSelectedProfile() on unlock failure so
+    // Emergency Distress PIN execution never mutates lock-screen Device Key / Biometric badges.
+    scrubActiveClipboardState();
     formError("unlock-error", friendlyError(error));
   } finally {
     resetAllPasswordVisibility();
@@ -1327,9 +1424,14 @@ byId("biometric-unlock").addEventListener("click", async () => {
   const button = byId("biometric-unlock");
   button.disabled = true;
   try {
-    await invoke("unlock_biometric", { slotId: null, yubikeySerial: null, fido2Pin: byId("unlock-bio-fido-pin").value || null, vaultPath: pathValue("unlock-vault-path") });
+    await invoke("unlock_biometric", {
+      profileId: selectedProfileId(),
+      slotId: null,
+      yubikeySerial: null,
+      fido2Pin: byId("unlock-bio-fido-pin").value || null
+    });
     await refreshStatus();
-  } catch (error) {
+  } catch (_error) {
     showMasterPassword = true;
     renderAuth();
     byId("unlock-password").focus();
@@ -1349,16 +1451,19 @@ function updatePasswordHint() {
   else if (first.length < 12) byId("password-match-hint").textContent = "Passwords match. A longer password is easier to remember and harder to guess.";
   else byId("password-match-hint").textContent = "Passwords match.";
 }
-byId("choose-init-sync-dir").addEventListener("click", async () => {
+
+byId("choose-init-data-dir").addEventListener("click", async () => {
   try {
-    const selected = await invoke("choose_directory", { prompt: "Choose a shared folder for encrypted multi-device sync" });
-    if (selected) setPathInput("init-sync-dir", selected);
-    byId("clear-init-sync-dir").hidden = !pathValue("init-sync-dir");
+    const selected = await invoke("choose_folder", { prompt: "Choose a Vault Data Folder" });
+    if (selected) {
+      setPathInput("init-data-dir", selected);
+      if (pathValue("init-keyfile")) {
+        const warning = await invoke("check_risky_keyfile_path", { dataDir: selected, keyfilePath: pathValue("init-keyfile") });
+        byId("init-keyfile-warning").hidden = !warning;
+        byId("init-keyfile-warning").textContent = warning || "";
+      }
+    }
   } catch (error) { notify(friendlyError(error), true); }
-});
-byId("clear-init-sync-dir").addEventListener("click", () => {
-  setPathInput("init-sync-dir", "");
-  byId("clear-init-sync-dir").hidden = true;
 });
 
 byId("init-password").addEventListener("input", updatePasswordHint);
@@ -1370,6 +1475,11 @@ byId("init-manual-keyfile").addEventListener("change", () => {
 byId("init-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   clearNotices();
+  const dataDir = pathValue("init-data-dir");
+  if (!dataDir) {
+    formError("init-error", "Choose a Vault Data Folder first.");
+    return;
+  }
   const password = byId("init-password").value;
   if (password !== byId("init-confirm").value) {
     formError("init-error", "Master passwords do not match. Please enter the same password twice.");
@@ -1377,56 +1487,37 @@ byId("init-form").addEventListener("submit", async (event) => {
   }
   const manualKeyfile = byId("init-manual-keyfile").checked || !bootstrap.keychain_available;
   if (manualKeyfile && !pathValue("init-keyfile")) {
-    formError("init-error", "Choose where to save your Emergency Keyfile (.key).");
+    formError("init-error", "Choose where to save your 512-bit Device Key (.key) outside your Vault Data Folder.");
     return;
   }
+  const biometricRequested = Boolean(byId("init-enable-biometric").checked && inspection?.biometric_available);
   const submit = byId("init-submit");
   submit.disabled = true;
   submit.textContent = "Creating encrypted vault…";
-  let created = null;
-  let postInitWarning = null;
   try {
-    created = await invoke("init_vault", { masterPassword: password, label: "Primary", vaultPath: pathValue("init-vault-path"), keyfilePath: manualKeyfile ? pathValue("init-keyfile") : null, generateKeyfile: manualKeyfile, storeInKeychain: !manualKeyfile });
+    const created = await invoke("create_vault", {
+      displayName: optional(byId("init-display-name").value),
+      dataDir,
+      masterPassword: password,
+      label: "Primary",
+      keyfilePath: manualKeyfile ? pathValue("init-keyfile") : null,
+      rememberInKeychain: !manualKeyfile,
+      enrollBiometric: biometricRequested
+    });
     if (created.keyfile_path) rememberKeyfile(created.keyfile_path);
     else {
       setPathInput("unlock-keyfile", "");
       setPathInput("current-keyfile", "");
     }
-    if (byId("init-enable-biometric").checked && inspection?.biometric_available) {
-      try {
-        await invoke("enroll_biometric", { deviceLabel: defaultDeviceLabel(), currentPassword: password, keyfilePaths: created.keyfile_path ? [created.keyfile_path] : [], useYubikey: false, yubikeySerial: null, fido2Pin: null, yubikeySlot: null, yubikeyFido2: false, newYubikeySerial: null, newFido2Pin: null });
-      } catch (_error) {
-        postInitWarning = "Vault created. Biometric setup was cancelled; you can enable it later in Security.";
-      }
-    }
-    setPathInput("unlock-vault-path", pathValue("init-vault-path"));
+    byId("unlock-profile-id").value = created.profile.profile_id;
     userSwitchedVault = false;
-    await Promise.all([refreshStatus(), inspectSelectedVault(), refreshSlots()]);
-    const syncDir = pathValue("init-sync-dir");
-    if (syncDir) {
-      try {
-        const syncResponse = await invoke("init_cloud_sync", { syncDir, masterPassword: password, enableAutoSync: true });
-        setPathInput("init-sync-dir", "");
-        byId("clear-init-sync-dir").hidden = true;
-        closeAllModals();
-        showView("vault");
-        await refreshAll();
-        notify("Cloud Sync is ready. Your existing CYQ1 Recovery Kit pairs new devices and restores from Cloud Sync.");
-      } catch (syncError) {
-        closeAllModals();
-        showView("vault");
-        await refreshAll();
-        if (manualKeyfile) showEmergency(created);
-        else openSyncSetup();
-        notify(`Vault created, but cloud sync could not be initialized: ${friendlyError(syncError)}`, true);
-      }
-    } else {
-      showEmergency(created);
+    setPathInput("init-data-dir", "");
+    await Promise.all([refreshProfiles(), refreshStatus(), inspectSelectedProfile(), refreshSlots()]);
+    showEmergency(created);
+    if (biometricRequested && !created.biometric_enrolled) {
+      notify("Vault ready. Biometric unlock was skipped and can be enabled anytime in Security.");
     }
-    if (postInitWarning) notify(postInitWarning);
-    customInitVaultPath = false;
   } catch (error) {
-    if (String(error).includes("vault path already exists")) byId("init-advanced").open = true;
     formError("init-error", friendlyError(error));
   } finally {
     resetAllPasswordVisibility();
@@ -1443,7 +1534,7 @@ byId("lock-button").addEventListener("click", async () => {
   try {
     await invoke("lock_vault", { hard: !inspection?.biometric_enrolled || Boolean(desktopPreferences.lock_requires_password) });
     scrubAllSecrets();
-    await inspectSelectedVault();
+    await inspectSelectedProfile();
     await refreshStatus();
   } catch (error) { notify(friendlyError(error), true); }
 });
@@ -1452,6 +1543,7 @@ document.querySelectorAll("[data-view]").forEach((button) => button.addEventList
   if (button.dataset.view === "vault") setActiveScope(button.dataset.scope || "all");
   else showView(button.dataset.view);
 }));
+
 function setPasswordVisibility(input, visible) {
   if (input instanceof HTMLTextAreaElement) input.classList.toggle("concealed", !visible);
   else input.type = visible ? "text" : "password";
@@ -1501,23 +1593,14 @@ document.querySelectorAll("[data-picker]").forEach((button) => {
         if (button.dataset.target === "file-input" && byId("file-name").value.trim() === "") byId("file-name").value = filename(selected);
         if (button.dataset.target === "unlock-keyfile") setPathInput("current-keyfile", selected);
         if (button.dataset.target === "init-keyfile") {
-          const warning = await invoke("check_risky_keyfile_path", { vaultPath: pathValue("init-vault-path"), keyfilePath: selected });
+          const warning = await invoke("check_risky_keyfile_path", { dataDir: pathValue("init-data-dir") || null, keyfilePath: selected });
           byId("init-keyfile-warning").hidden = !warning;
           byId("init-keyfile-warning").textContent = warning || "";
         }
-        if (button.dataset.target === "init-vault-path") {
-          customInitVaultPath = true;
-          if (pathValue("init-keyfile")) {
-            const warning = await invoke("check_risky_keyfile_path", { vaultPath: selected, keyfilePath: pathValue("init-keyfile") });
-            byId("init-keyfile-warning").hidden = !warning;
-            byId("init-keyfile-warning").textContent = warning || "";
-          }
-        }
-        if (button.dataset.target === "unlock-vault-path") {
-          userSwitchedVault = true;
-          setPathInput("unlock-keyfile", "");
-          showMasterPassword = false;
-          await inspectSelectedVault();
+        if (button.dataset.target === "backup-keyfile-path") {
+          const warning = await invoke("check_risky_keyfile_path", { dataDir: currentStatus?.data_dir || null, keyfilePath: selected });
+          byId("backup-keyfile-warning").hidden = !warning;
+          byId("backup-keyfile-warning").textContent = warning || "";
         }
         renderAuth();
       }
@@ -1540,7 +1623,7 @@ document.querySelectorAll("[data-public-key-picker]").forEach((button) => {
 byId("emergency-ack").addEventListener("change", () => { byId("emergency-continue").disabled = !byId("emergency-ack").checked; });
 byId("emergency-continue").addEventListener("click", closeEmergency);
 byId("emergency-backup").addEventListener("click", async () => {
-  const destPath = await invoke("choose_save_file", { defaultName: "coyote-backup.key", prompt: "Save a backup copy of your Emergency Keyfile (.key)", enforceDefaultExtension: true });
+  const destPath = await invoke("choose_save_file", { defaultName: "coyote-backup.key", prompt: "Save a backup copy of your 512-bit Device Key (.key) outside your Vault Data Folder", enforceDefaultExtension: true });
   if (!destPath) return;
   try {
     await invoke("backup_keyfile", { sourcePath: pathValue("emergency-keyfile-path"), destPath });
@@ -1553,6 +1636,8 @@ byId("emergency-reveal").addEventListener("click", async () => {
 byId("emergency-copy").addEventListener("click", async () => {
   await copyPublicText(pathValue("emergency-keyfile-path"), "Keyfile path copied.");
 });
+
+// --- Item CRUD & Clipboard Actions ---
 
 function newItem() {
   if (sessionState !== "unlocked") return;
@@ -1568,6 +1653,7 @@ byId("copy-item-id").addEventListener("click", async () => {
   const id = byId("item-id").value;
   if (id) await copyPublicText(id, "Credential UUID copied.");
 });
+
 async function copy_secret(value, label) {
   if (!value) { notify("There is no secret to copy."); return; }
   try {
@@ -1643,7 +1729,7 @@ async function detectTotpDataUrl(dataUrl) {
     image.src = dataUrl;
     await image.decode();
     const codes = await detector.detect(image);
-    const value = codes.map((code) => code.rawValue).find((value) => value.toLocaleLowerCase().startsWith("otpauth://totp"));
+    const value = codes.map((code) => code.rawValue).find((entry) => entry.toLocaleLowerCase().startsWith("otpauth://totp"));
     if (!value) throw new Error("No TOTP authenticator QR code was found.");
     return value;
   } finally {
@@ -1718,10 +1804,6 @@ function randomIndex(size) {
   }
 }
 
-function randomFrom(alphabet) {
-  return alphabet[randomIndex(alphabet.length)];
-}
-
 byId("generate-password").addEventListener("click", () => openGenerator("item-password"));
 
 byId("item-form").addEventListener("submit", async (event) => {
@@ -1760,6 +1842,7 @@ byId("item-form").addEventListener("submit", async (event) => {
     notify("Item saved with fresh encryption.");
   });
 });
+
 byId("delete-item").addEventListener("click", () => {
   requestDelete(byId("delete-item"), async () => {
     if (!currentItem) return;
@@ -1794,6 +1877,7 @@ byId("folder-create-form").addEventListener("submit", async (event) => {
     await refreshFolders();
   });
 });
+
 byId("invite-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!byId("invite-folder").value) {
@@ -1816,15 +1900,19 @@ byId("invite-form").addEventListener("submit", async (event) => {
     notify("Encrypted invite written.");
   });
 });
+
 byId("accept-invite-action").addEventListener("click", async () => {
   const inputPath = await invoke("choose_file", { prompt: "Choose a Coyote folder invite" });
   if (!inputPath) return;
   try { await invoke("accept_folder_invite", { inputPath }); await refreshFolders(); notify("Folder invite accepted."); } catch (error) { notify(friendlyError(error), true); }
 });
+
 document.querySelectorAll("[data-close-modal]").forEach((button) => button.addEventListener("click", () => closeModal()));
 byId("modal-backdrop").addEventListener("click", (event) => {
   if (event.target === byId("modal-backdrop")) closeModal();
 });
+
+// --- Security Modals: Biometrics, YubiKey, .key Backup, Password Rotation & Slot Removal ---
 
 byId("enable-biometric-open").addEventListener("click", () => {
   byId("bio-device-label").value = defaultDeviceLabel();
@@ -1849,7 +1937,7 @@ byId("enable-biometric-form").addEventListener("submit", async (event) => {
       newFido2Pin: advanced ? byId("bio-new-fido-pin").value || null : null
     });
     closeModal();
-    await Promise.all([inspectSelectedVault(), refreshSlots()]);
+    await Promise.all([inspectSelectedProfile(), refreshSlots()]);
     notify(`${biometricName()} enabled.`);
   });
 });
@@ -1874,37 +1962,30 @@ byId("add-yubikey-form").addEventListener("submit", async (event) => {
       newFido2Pin: byId("new-yubikey-fido-pin").value || null
     });
     closeModal();
-    await Promise.all([refreshSlots(), inspectSelectedVault()]);
+    await Promise.all([refreshSlots(), inspectSelectedProfile()]);
     notify("YubiKey unlock method added.");
   });
 });
 
 byId("backup-slot-open").addEventListener("click", () => {
   setPathInput("backup-keyfile-path", "");
+  byId("backup-keyfile-warning").hidden = true;
   openModal("backup-keyfile-modal", "backup-keyfile-form");
 });
 byId("backup-keyfile-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const path = pathValue("backup-keyfile-path");
   if (!path) {
-    notify("Choose where to save the new Backup Keyfile.", true);
+    notify("Choose where to save the Backup Keyfile (.key) outside your Vault Data Folder.", true);
     return;
   }
-  await runForm(event.target, "Creating Backup Keyfile…", async () => {
-    await invoke("add_unlock_slot", {
-      label: byId("backup-slot-label").value,
+  await runForm(event.target, "Exporting .key Backup…", async () => {
+    await invoke("export_device_key_backup", {
       ...currentAuthArgs(),
-      newKeyfilePath: path,
-      generateKeyfile: true,
-      reuseCurrentKeyfiles: false,
-      yubikeySlot: null,
-      yubikeyFido2: false,
-      newYubikeySerial: null,
-      newFido2Pin: null
+      outPath: path
     });
     closeModal();
-    await refreshSlots();
-    notify("Backup Keyfile created. Store it separately from this device.");
+    notify("Verified 512-bit .key backup saved. Store it separately from this computer and your Vault Data Folder.");
   });
 });
 
@@ -1920,7 +2001,7 @@ byId("rotate-password-form").addEventListener("submit", async (event) => {
     await invoke("rotate_master_password", { ...currentAuthArgs(), newPassword: password });
     closeModal();
     await Promise.all([refreshStatus(), refreshSlots()]);
-    notify("Master Password changed. Your existing CYQ1 Recovery Kit stays valid.");
+    notify("Master Password changed. Your printed CYQ1 Recovery Kit stays valid with zero reprint needed.");
   });
 });
 
@@ -1936,7 +2017,7 @@ byId("remove-slot-form").addEventListener("submit", async (event) => {
     });
     removeTarget = null;
     closeModal();
-    await Promise.all([refreshStatus(), inspectSelectedVault(), refreshSlots()]);
+    await Promise.all([refreshStatus(), inspectSelectedProfile(), refreshSlots()]);
     notify("Unlock method removed.");
   });
 });
@@ -1947,19 +2028,19 @@ byId("change-current-keyfile").addEventListener("click", () => {
   configureCurrentAuth();
 });
 
-async function syncWithDirectory(folderId) {
-  const syncDir = await invoke("choose_directory", { prompt: "Choose a shared sync folder on iCloud, Drive, Syncthing, or a NAS" });
-  if (!syncDir) return;
+async function syncSharedFolder(folderId) {
+  const sharedDir = await invoke("choose_folder", { prompt: "Choose the shared sync folder on iCloud, Dropbox, OneDrive, Syncthing, or a NAS" });
+  if (!sharedDir) return;
   try {
-    const response = await invoke("sync_directory", { syncDir, folderId });
+    const response = await invoke("sync_data_directory", { folderId, sharedDir });
     await refreshAll();
-    const skipped = response.report.skipped_invalid > 0 ? ` Skipped ${response.report.skipped_invalid} invalid or stale peer bundle(s).` : "";
-    notify(`Directory sync complete: ${response.report.inserted} new, ${response.report.merged} merged, ${response.report.unchanged} unchanged.${skipped}`);
+    const skipped = response.report.skipped_invalid > 0 ? ` Skipped ${response.report.skipped_invalid} invalid or stale peer shard(s).` : "";
+    notify(`Shared folder sync complete: ${response.report.inserted} new, ${response.report.merged} merged, ${response.report.unchanged} unchanged.${skipped}`);
   } catch (error) { notify(friendlyError(error), true); }
 }
 byId("folder-sync-dir-action").addEventListener("click", () => {
   if (!byId("folder-sync-id").value) { notify("Create a shared folder first.", true); return; }
-  syncWithDirectory(byId("folder-sync-id").value);
+  syncSharedFolder(byId("folder-sync-id").value);
 });
 
 byId("copy-fingerprint").addEventListener("click", async () => {
@@ -2010,8 +2091,9 @@ document.addEventListener("keydown", (event) => {
   list[nextIndex].focus();
 }, true);
 
+// --- Immutable 37-Byte CYQ1 Preview, Camera Scanner & Connect Vault Data Folder ---
+
 let currentRecoveryQr = null;
-let recoveryInspection = null;
 let recoveryStream = null;
 let recoveryScanBusy = false;
 let recoveryScanTimer = null;
@@ -2041,9 +2123,9 @@ function scrubRecoveryQr() {
 
 function renderRecoveryQr(qr) {
   currentRecoveryQr = qr;
-  byId("recovery-vault-name").textContent = friendlyVaultTitle(currentStatus?.vault_path || pathValue("unlock-vault-path"));
-  byId("recovery-created").textContent = `Created ${new Date().toLocaleDateString()}`;
-  byId("recovery-mode-badge").textContent = "Permanent CYQ1 · No Password Material";
+  byId("recovery-vault-name").textContent = activeProfileTitle();
+  byId("recovery-created").textContent = `Viewed ${new Date().toLocaleDateString()}`;
+  byId("recovery-mode-badge").textContent = "Immutable 37-Byte CYQ1 · Zero Password Material";
   byId("recovery-grouped-code").textContent = qr.grouped_code;
   const canvas = byId("recovery-qr-canvas");
   const context = canvas.getContext("2d");
@@ -2060,7 +2142,14 @@ function renderRecoveryQr(qr) {
 
 function openRecoveryGenerator(fromEmergency) {
   recoveryReturnEmergency = fromEmergency;
-  if (fromEmergency) byId("emergency-keyfile-modal").hidden = true;
+  if (fromEmergency) {
+    byId("emergency-keyfile-modal").hidden = true;
+    if (onboardingRecoveryQr) {
+      openModal("recovery-qr-preview-modal");
+      renderRecoveryQr(onboardingRecoveryQr);
+      return;
+    }
+  }
   byId("recovery-tradeoff-ack").checked = false;
   byId("recovery-generate-submit").disabled = true;
   openModal("recovery-qr-generate-modal", "recovery-qr-generate-form");
@@ -2073,7 +2162,7 @@ byId("recovery-tradeoff-ack").addEventListener("change", () => { byId("recovery-
 byId("recovery-qr-generate-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!byId("recovery-tradeoff-ack").checked) return;
-  await runForm(event.target, "Preparing Recovery Kit…", async () => {
+  await runForm(event.target, "Preparing CYQ1 Kit…", async () => {
     const response = await invoke("generate_recovery_qr", currentAuthArgs());
     const qr = response.qr;
     closeModal(true);
@@ -2081,11 +2170,12 @@ byId("recovery-qr-generate-form").addEventListener("submit", async (event) => {
     renderRecoveryQr(qr);
   });
 });
+
 byId("print-recovery-sheet").addEventListener("click", async () => {
   try { await invoke("print_window"); } catch (_error) { window.print(); }
 });
 byId("copy-recovery-code").addEventListener("click", async () => {
-  if (currentRecoveryQr) await copyPublicText(currentRecoveryQr.grouped_code, "Recovery Kit code copied.");
+  if (currentRecoveryQr) await copyPublicText(currentRecoveryQr.grouped_code, "CYQ1 Recovery Kit code copied.");
 });
 byId("save-recovery-png").addEventListener("click", async () => {
   if (!currentRecoveryQr) return;
@@ -2103,13 +2193,13 @@ byId("save-recovery-png").addEventListener("click", async () => {
     context.fillStyle = "#111111";
     context.textAlign = "center";
     context.font = "bold 28px sans-serif";
-    context.fillText("Coyote Immutable Recovery Kit", 400, 52);
+    context.fillText("Coyote Immutable CYQ1 Recovery Kit", 400, 52);
     context.font = "18px sans-serif";
-    context.fillText(friendlyVaultTitle(currentStatus?.vault_path || pathValue("unlock-vault-path")), 400, 88);
+    context.fillText(activeProfileTitle(), 400, 88);
     context.font = "14px sans-serif";
-    context.fillText(`Created ${new Date().toLocaleDateString()} · CYQ1`, 400, 116);
+    context.fillText(`Printed ${new Date().toLocaleDateString()} · 37-Byte CYQ1`, 400, 116);
     context.font = "bold 16px sans-serif";
-    context.fillText("No Password Material · Use With Current Master Password", 400, 146);
+    context.fillText("Zero Password Material · Use With Vault Data Folder + Master Password", 400, 146);
     const qr = byId("recovery-qr-canvas");
     context.imageSmoothingEnabled = false;
     context.drawImage(qr, 0, 0, qr.width, qr.height, 145, 170, 509.6, 509.6);
@@ -2121,12 +2211,12 @@ byId("save-recovery-png").addEventListener("click", async () => {
     }
     context.textAlign = "center";
     context.font = "14px sans-serif";
-    context.fillText("Store separately from this device and your shared sync folder. The QR alone has no password-verification oracle.", 400, 1000);
+    context.fillText("Store separately from this computer and your Vault Data Folder. Valid across Master Password changes.", 400, 1000);
     pngBase64 = sheet.toDataURL("image/png").split(",").pop() || "";
-    const outPath = await invoke("choose_save_file", { defaultName: "coyote-recovery-qr.png", prompt: "Save Recovery QR Sheet (.png) — store separately from this device and your shared sync folder", enforceDefaultExtension: true });
+    const outPath = await invoke("choose_save_file", { defaultName: "coyote-recovery-qr.png", prompt: "Save Recovery QR Sheet (.png) — outside your Vault Data Folder", enforceDefaultExtension: true });
     if (outPath) {
       await invoke("save_recovery_png", { outPath, pngBase64 });
-      notify("Recovery QR image saved. Move it off this computer or print and delete it.");
+      notify("Recovery QR image saved. Store it off this computer and outside your Vault Data Folder.");
     }
   } catch (error) {
     notify(friendlyError(error), true);
@@ -2146,34 +2236,8 @@ function normalizedRecoveryCode(value) {
   return upper.replace(/[\s\-:]/g, "");
 }
 
-function resetRecoveryUnlock() {
-  stopRecoveryCamera();
-  recoveryInspection = null;
-  byId("recovery-code-input").value = "";
-  byId("recovery-code-valid").hidden = true;
-  byId("recovery-master-password").value = byId("unlock-password").value;
-  byId("recovery-use-yubikey").checked = Boolean(inspection?.password_only_yubikey);
-  byId("recovery-yubikey-fields").hidden = !byId("recovery-use-yubikey").checked;
-  byId("recovery-restore-row").hidden = true;
-  byId("recovery-restore-path-row").hidden = true;
-  byId("recovery-save-keychain-label").textContent = `Save recovered key in ${keychainName()} (Recommended — zero .key file on disk)`;
-  const keychainMode = document.querySelector('input[name="recovery-save-mode"][value="keychain"]');
-  if (keychainMode) keychainMode.checked = Boolean(bootstrap.keychain_available);
-  const sessionMode = document.querySelector('input[name="recovery-save-mode"][value="none"]');
-  if (sessionMode && !bootstrap.keychain_available) sessionMode.checked = true;
-  const defaultPath = bootstrap.default_keyfile_path || "";
-  setPathInput("recovery-restore-path", defaultPath);
-  byId("recovery-unlock-error").hidden = true;
-}
-
-function openRecoveryUnlock() {
-  resetRecoveryUnlock();
-  openModal("recovery-qr-unlock-modal");
-}
-byId("open-recovery-unlock").addEventListener("click", openRecoveryUnlock);
-byId("pair-recovery-unlock").addEventListener("click", openRecoveryUnlock);
 byId("unlock-use-file").addEventListener("click", () => {
-  document.querySelector('[data-target="unlock-keyfile"][data-picker="open"]')?.click();
+  document.querySelector('#keyfile-ready [data-target="unlock-keyfile"][data-picker="open"]')?.click();
 });
 byId("clear-unlock-keyfile").addEventListener("click", () => {
   setPathInput("unlock-keyfile", "");
@@ -2181,53 +2245,8 @@ byId("clear-unlock-keyfile").addEventListener("click", () => {
   renderAuth();
 });
 
-function renderRecoveryInspection() {
-  byId("recovery-code-valid").hidden = !recoveryInspection;
-  const canRestore = Boolean(recoveryInspection);
-  byId("recovery-restore-row").hidden = !canRestore;
-  byId("recovery-save-keychain-option").hidden = !bootstrap.keychain_available;
-  const mode = document.querySelector('input[name="recovery-save-mode"]:checked')?.value || "none";
-  byId("recovery-restore-path-row").hidden = !canRestore || mode !== "disk";
-}
-
-async function validateRecoveryCode() {
-  const code = normalizedRecoveryCode(byId("recovery-code-input").value);
-  if (code.length !== 60) {
-    recoveryInspection = null;
-    renderRecoveryInspection();
-    return;
-  }
-  try {
-    const response = await invoke("inspect_recovery_qr", { qrCode: code });
-    recoveryInspection = response.inspection;
-    const grouped = code.match(/.{1,5}/g).join("-");
-    if (byId("recovery-code-input").value !== code && byId("recovery-code-input").value !== grouped) {
-      byId("recovery-code-input").value = grouped;
-    }
-    renderRecoveryInspection();
-  } catch (_error) {
-    recoveryInspection = null;
-    renderRecoveryInspection();
-  }
-}
-byId("recovery-code-input").addEventListener("input", validateRecoveryCode);
-byId("recovery-use-yubikey").addEventListener("change", () => { byId("recovery-yubikey-fields").hidden = !byId("recovery-use-yubikey").checked; });
-document.querySelectorAll('input[name="recovery-save-mode"]').forEach((radio) => radio.addEventListener("change", renderRecoveryInspection));
-
-async function acceptScannedCode(code) {
-  byId("recovery-code-input").value = code;
-  await validateRecoveryCode();
-  if (!recoveryInspection) byId("recovery-code-input").value = "";
-  if (recoveryInspection) {
-    stopRecoveryCamera();
-    notify("Recovery QR code scanned and verified.");
-  } else {
-    notify("The image did not contain a valid CYQ1 Recovery Code.", true);
-  }
-}
-
 async function decodeWithBarcodeDetector(dataUrl) {
-  if (!window.BarcodeDetector) throw new Error("BarcodeDetector is unavailable; enter the printed backup code instead.");
+  if (!window.BarcodeDetector) throw new Error("BarcodeDetector is unavailable; enter the printed 12-group code instead.");
   const image = new Image();
   try {
     image.src = dataUrl;
@@ -2243,21 +2262,17 @@ async function decodeWithBarcodeDetector(dataUrl) {
   }
 }
 
-byId("scan-recovery-photo").addEventListener("click", async () => {
-  const imagePath = await invoke("choose_file", { prompt: "Choose a photo or screenshot of your Recovery QR" });
-  if (!imagePath) return;
-  try {
-    const decoded = await invoke("decode_qr_image_file", { imagePath });
-    await acceptScannedCode(decoded);
-  } catch (_nativeError) {
-    try {
-      const dataUrl = await invoke("read_qr_image_data_url", { imagePath });
-      await acceptScannedCode(await decodeWithBarcodeDetector(dataUrl));
-    } catch (error) {
-      notify(`${friendlyError(error)} You can also type the printed 12-group code.`, true);
-    }
+async function acceptScannedConnectCode(code) {
+  byId("connect-recovery-key").value = code;
+  const valid = await validateConnectRecoveryKey();
+  if (valid) {
+    stopRecoveryCamera();
+    notify("CYQ1 Recovery QR scanned and CRC-verified.");
+  } else {
+    byId("connect-recovery-key").value = "";
+    notify("The image did not contain a valid CYQ1 Recovery Code.", true);
   }
-});
+}
 
 async function scanRecoveryFrame() {
   if (!recoveryStream || recoveryScanBusy) return;
@@ -2282,17 +2297,17 @@ async function scanRecoveryFrame() {
         context?.clearRect(0, 0, canvas.width, canvas.height);
       } else {
         stopRecoveryCamera();
-        byId("recovery-camera-status").textContent = "Live camera QR decoding is unavailable in this WebView. Use Scan QR Photo or enter the printed code.";
+        byId("recovery-camera-status").textContent = "Live camera QR decoding is unavailable in this WebView. Use Scan QR Image or type the printed code.";
         byId("recovery-camera-status").hidden = false;
         return;
       }
       if (decoded) {
-        await acceptScannedCode(decoded);
+        await acceptScannedConnectCode(decoded);
         return;
       }
     }
   } catch (_error) {
-    byId("recovery-camera-status").textContent = "Camera scan is still looking. Photo Scan or Typed Code also works.";
+    byId("recovery-camera-status").textContent = "Camera scan is still looking. Scan QR Image or typed code also works.";
     byId("recovery-camera-status").hidden = false;
   } finally {
     recoveryScanBusy = false;
@@ -2300,86 +2315,7 @@ async function scanRecoveryFrame() {
   if (recoveryStream) recoveryScanTimer = setTimeout(scanRecoveryFrame, 400);
 }
 
-byId("scan-recovery-camera").addEventListener("click", async () => {
-  if (recoveryStream) {
-    stopRecoveryCamera();
-    return;
-  }
-  if (!navigator.mediaDevices?.getUserMedia) {
-    byId("recovery-camera-status").textContent = "Camera access is unavailable. Use Photo Scan or enter the printed code.";
-    byId("recovery-camera-status").hidden = false;
-    return;
-  }
-  try {
-    recoveryStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
-    const video = byId("recovery-camera-preview");
-    video.srcObject = recoveryStream;
-    video.hidden = false;
-    await video.play();
-    byId("recovery-camera-status").textContent = "Point the camera at your Recovery QR sheet.";
-    byId("recovery-camera-status").hidden = false;
-    scanRecoveryFrame();
-  } catch (_error) {
-    stopRecoveryCamera();
-    byId("recovery-camera-status").textContent = "Camera permission was unavailable. Use Photo Scan or enter the printed code.";
-    byId("recovery-camera-status").hidden = false;
-  }
-});
-
-byId("recovery-qr-unlock-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const code = normalizedRecoveryCode(byId("recovery-code-input").value);
-  if (!recoveryInspection) await validateRecoveryCode();
-  if (!recoveryInspection) {
-    formError("recovery-unlock-error", "Enter a valid CYQ1 Recovery Code first.");
-    return;
-  }
-  const masterPassword = byId("recovery-master-password").value;
-  if (!masterPassword) {
-    formError("recovery-unlock-error", "Enter your Master Password.");
-    return;
-  }
-  const saveMode = document.querySelector('input[name="recovery-save-mode"]:checked')?.value || "none";
-  const enrollInKeychain = saveMode === "keychain";
-  const restore = saveMode === "disk";
-  const restorePath = restore ? pathValue("recovery-restore-path") : null;
-  if (restore && !restorePath) {
-    formError("recovery-unlock-error", "Choose where to restore your .key file.");
-    return;
-  }
-  const submit = byId("recovery-unlock-submit");
-  submit.disabled = true;
-  submit.textContent = "Authenticating securely…";
-  try {
-    const useYubikey = byId("recovery-use-yubikey").checked;
-    const response = await invoke("unlock_with_recovery_qr", {
-      masterPassword,
-      qrCode: code,
-      restoreKeyfilePath: restorePath,
-      enrollInKeychain,
-      useYubikey,
-      yubikeySerial: useYubikey ? serialArgument("recovery-yubikey-serial") : null,
-      fido2Pin: useYubikey ? byId("recovery-fido-pin").value || null : null,
-      vaultPath: pathValue("unlock-vault-path")
-    });
-    if (response.restored_keyfile_path) rememberKeyfile(response.restored_keyfile_path);
-    if (response.stored_in_keychain && !response.restored_keyfile_path) {
-      setPathInput("unlock-keyfile", "");
-      setPathInput("current-keyfile", "");
-    }
-    closeModal();
-    await refreshStatus();
-    notify(response.stored_in_keychain ? `Vault unlocked and device key sealed in ${keychainName()}.` : "Vault unlocked with your Recovery QR.");
-  } catch (error) {
-    formError("recovery-unlock-error", friendlyError(error));
-  } finally {
-    resetAllPasswordVisibility();
-    byId("recovery-master-password").value = "";
-    byId("recovery-fido-pin").value = "";
-    submit.disabled = false;
-    submit.textContent = "Unlock & Restore Securely";
-  }
-});
+// --- Workspace Views, Sidebar & Inspector ---
 
 const CATEGORY_VIEWS = [
   ["login", "Logins", "login-symbol"], ["payment_card", "Payment Cards", "card-symbol"],
@@ -2393,7 +2329,7 @@ const quickFilters = new Set();
 let filteredItems = [];
 let lookoutReport = null;
 let lookoutFilter = "all";
-let desktopPreferences = { clipboard_clear_seconds: 30, sidebar_collapsed: false, sort_by: "title_asc", recent_vault_paths: [], lock_requires_password: false };
+let desktopPreferences = { last_profile_id: null, clipboard_clear_seconds: 30, sidebar_collapsed: false, sort_by: "title_asc", lock_requires_password: false };
 let clipboardGeneration = 0;
 let clipboardExpiresAt = 0;
 let clipboardUiTimer = null;
@@ -2497,7 +2433,7 @@ function renderSidebar() {
             await refreshAll();
             notify("Folder deleted. Its items remain safely in All Items.");
           } catch (error) { notify(friendlyError(error), true); }
-        }, "danger"))
+        }), "danger")
       );
       personalNav.append(actions);
     }
@@ -2613,8 +2549,6 @@ function rowCopyActions(item) {
   return actions;
 }
 
-
-
 function resetSearchAndFilters() {
   byId("item-search").value = "";
   quickFilters.clear();
@@ -2628,10 +2562,6 @@ async function refreshPersonalFolders() {
   allPersonalFolders = response.folders;
   renderSidebar();
 }
-
-
-
-
 
 function apiExpiryInput() {
   const value = byId("api-expires-date").value;
@@ -2667,12 +2597,6 @@ async function copyItemSecret(id, field, label) {
   } catch (error) { notify(friendlyError(error), true); return false; }
 }
 
-
-
-
-
-
-
 function startClipboardCountdown(view) {
   if (clipboardUiTimer) clearInterval(clipboardUiTimer);
   copyGeneration += 1;
@@ -2707,12 +2631,6 @@ async function copyTotpFor(id) {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
-
-
-
-
-
-
 function renderOrganizationControls() {
   const shared = Boolean(currentItem?.folder_id) || (!currentItem && Boolean(byId("item-folder").value));
   byId("item-personal-folder").disabled = shared;
@@ -2739,8 +2657,6 @@ function openItemComposer(type = "login") {
   byId("item-title").focus();
 }
 
-
-
 function highlightTypePicker() {
   const buttons = [...document.querySelectorAll("[data-new-type]")];
   buttons.forEach((button, index) => button.classList.toggle("keyboard-active", index === typePickerIndex));
@@ -2748,7 +2664,7 @@ function highlightTypePicker() {
 }
 
 function editCurrentItem() {
-  if (!currentItem || sessionState !== "unlocked") return;
+  if (!currentItem || currentItem.trashed_at_unix != null || sessionState !== "unlocked") return;
   byId("inspector-content").hidden = true;
   byId("item-form").hidden = false;
   byId("empty-detail").hidden = true;
@@ -2892,9 +2808,13 @@ function renderInspectorFields() {
 }
 
 function renderInspectorAttachments() {
-  const files = currentItem.trashed_at_unix == null
-    ? allFiles.filter((file) => file.parent_id === currentItem.id && file.trashed_at_unix == null)
-    : [];
+  const isTrashed = currentItem.trashed_at_unix != null;
+  if (isTrashed) {
+    byId("item-attachments").hidden = true;
+    clearChildren(byId("item-attachment-list"));
+    return;
+  }
+  const files = allFiles.filter((file) => file.parent_id === currentItem.id && file.trashed_at_unix == null);
   byId("item-attachments").hidden = false;
   const list = byId("item-attachment-list");
   clearChildren(list);
@@ -2942,10 +2862,11 @@ function renderInspector() {
   if (currentItem.personal_folder_id) badges.append(makeBadge(personalFolderName(currentItem.personal_folder_id)));
   if (currentItem.folder_id) badges.append(makeBadge(folderName(currentItem.folder_id)));
   for (const tag of currentItem.tags || []) badges.append(makeButton(formatTag(tag), () => setActiveScope("tag", tag), "tag-pill-link"));
+  const isTrashed = currentItem.trashed_at_unix != null;
+  byId("inspector-favorite").hidden = isTrashed;
   byId("inspector-favorite").setAttribute("aria-pressed", String(Boolean(currentItem.favorite)));
   byId("inspector-favorite").title = currentItem.favorite ? "Remove from Favorites" : "Add to Favorites";
   byId("inspector-export-public").hidden = currentItem.item_type !== "ssh_key" || !currentItem.details?.public_key;
-  const isTrashed = currentItem.trashed_at_unix != null;
   byId("inspector-trash-banner").hidden = !isTrashed;
   byId("menu-move-trash").hidden = isTrashed;
   byId("edit-item").hidden = isTrashed;
@@ -2963,16 +2884,6 @@ function renderInspector() {
   renderLinkedItems();
 }
 
-
-
-
-
-async function refreshFoldersAndFilter() {
-  await refreshFolders();
-  renderSidebar();
-  populateLocationSelects();
-}
-
 function openPersonalFolder(folder = null) {
   byId("personal-folder-id").value = folder?.folder_id || "";
   byId("personal-folder-name").value = folder?.name || "";
@@ -2984,9 +2895,17 @@ function openPersonalFolder(folder = null) {
 
 async function savePreferences(changes) {
   const previous = desktopPreferences;
-  desktopPreferences = { ...desktopPreferences, ...changes };
+  const candidate = {
+    last_profile_id: desktopPreferences.last_profile_id ?? null,
+    clipboard_clear_seconds: desktopPreferences.clipboard_clear_seconds,
+    sidebar_collapsed: desktopPreferences.sidebar_collapsed,
+    sort_by: desktopPreferences.sort_by,
+    lock_requires_password: desktopPreferences.lock_requires_password,
+    ...changes
+  };
+  desktopPreferences = candidate;
   try {
-    desktopPreferences = await invoke("save_desktop_preferences", { preferences: desktopPreferences });
+    desktopPreferences = await invoke("save_desktop_preferences", { preferences: candidate });
     byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
     byId("pref-lock-requires-password").checked = Boolean(desktopPreferences.lock_requires_password);
     byId("pref-sort").value = desktopPreferences.sort_by;
@@ -3000,6 +2919,8 @@ async function savePreferences(changes) {
     notify(friendlyError(error), true);
   }
 }
+
+// --- Lookout, Password Generator & Quick Access ---
 
 function issueLabel(issue) {
   return ({ reused_password: "Reused password", weak_password: "Weak password", missing_two_factor: "Missing 2FA", expired: "Expired", expiring_soon: "Expiring soon" })[issue] || "Review";
@@ -3061,8 +2982,6 @@ async function runLookout() {
     renderLookout();
   } catch (error) { notify(friendlyError(error), true); }
 }
-
-
 
 function generateSecret() {
   generatorValue = "";
@@ -3287,6 +3206,8 @@ async function toggleCompactWindow(force) {
   } catch (error) { compactWindow = !compactWindow; notify(friendlyError(error), true); }
 }
 
+// --- Lock-Isolated `#vault-switcher` & Profile Popover ---
+
 function closeVaultSwitcherMenu() {
   byId("vault-switcher-menu").hidden = true;
   byId("vault-switcher").setAttribute("aria-expanded", "false");
@@ -3299,26 +3220,28 @@ async function lockForProfileSwitch() {
   }
   scrubAllSecrets();
   sessionState = "cold_locked";
+  byId("vault-switcher").hidden = true;
   closeVaultSwitcherMenu();
 }
 
-async function switchToVaultPath(path) {
+async function switchToProfile(profileId) {
   await lockForProfileSwitch();
   userSwitchedVault = true;
-  setPathInput("unlock-vault-path", path);
+  byId("unlock-profile-id").value = profileId;
+  setPathInput("unlock-keyfile", "");
+  showMasterPassword = false;
   selectAuthMode("unlock");
   showView("auth");
-  await inspectSelectedVault();
+  await inspectSelectedProfile();
   await refreshStatus();
 }
 
-async function openAnotherVault() {
+async function openConnectFromSwitcher() {
   await lockForProfileSwitch();
   userSwitchedVault = true;
   selectAuthMode("unlock");
   showView("auth");
-  await inspectSelectedVault();
-  document.querySelector('[data-target="unlock-vault-path"][data-picker="open"]')?.click();
+  openConnectVault();
 }
 
 async function createNewVaultProfile() {
@@ -3326,21 +3249,21 @@ async function createNewVaultProfile() {
   userSwitchedVault = true;
   selectAuthMode("init");
   showView("auth");
-  byId("init-password").focus();
+  byId("init-display-name").focus();
 }
 
 function renderVaultQuickSwitch() {
   const container = byId("unlock-vault-quick-switch");
   clearChildren(container);
-  const paths = Array.isArray(desktopPreferences.recent_vault_paths) ? desktopPreferences.recent_vault_paths : [];
-  container.hidden = paths.length <= 1;
-  if (paths.length <= 1) return;
-  for (const path of paths) {
-    const active = path === pathValue("unlock-vault-path");
-    const button = makeButton(`${friendlyVaultTitle(path)}${active ? " · Current" : ""}`, async () => {
-      if (!active) await switchToVaultPath(path);
+  container.hidden = registeredProfiles.length <= 1;
+  if (registeredProfiles.length <= 1) return;
+  const activeId = selectedProfileId();
+  for (const profile of registeredProfiles) {
+    const active = profile.profile_id === activeId;
+    const button = makeButton(`${profile.display_name}${active ? " · Current" : ""}`, async () => {
+      if (!active) await switchToProfile(profile.profile_id);
     }, "vault-quick-pill");
-    button.setAttribute("title", formatFriendlyPath(path));
+    button.setAttribute("title", formatFriendlyPath(profile.data_dir));
     container.append(button);
   }
 }
@@ -3348,13 +3271,12 @@ function renderVaultQuickSwitch() {
 function renderVaultSwitcherMenu() {
   const menu = byId("vault-switcher-menu");
   clearChildren(menu);
-  const activePath = currentStatus?.vault_path || pathValue("unlock-vault-path");
-  const paths = Array.isArray(desktopPreferences.recent_vault_paths) ? desktopPreferences.recent_vault_paths : [];
-  for (const path of paths) {
-    const active = path === activePath;
-    const button = makeButton(`${friendlyVaultTitle(path)} · ${formatFriendlyPath(path)}`, async () => {
+  const activeId = currentStatus?.active_profile_id || selectedProfileId();
+  for (const profile of registeredProfiles) {
+    const active = profile.profile_id === activeId;
+    const button = makeButton(`${profile.display_name} · ${formatFriendlyPath(profile.data_dir)}`, async () => {
       if (active) closeVaultSwitcherMenu();
-      else await switchToVaultPath(path);
+      else await switchToProfile(profile.profile_id);
     }, "profile-menu-item");
     button.setAttribute("role", "menuitem");
     if (active) button.append(makeBadge("Current", true));
@@ -3364,7 +3286,7 @@ function renderVaultSwitcherMenu() {
   divider.className = "menu-divider";
   divider.setAttribute("role", "separator");
   menu.append(divider);
-  for (const [label, handler] of [["Open Another Vault…", openAnotherVault], ["Create New Vault…", createNewVaultProfile]]) {
+  for (const [label, handler] of [["Connect Existing Vault Folder…", openConnectFromSwitcher], ["Create New Vault…", createNewVaultProfile]]) {
     const button = makeButton(label, handler, "profile-menu-item");
     button.setAttribute("role", "menuitem");
     menu.append(button);
@@ -3380,13 +3302,11 @@ function handleEscape() {
   if (byId("item-search").value || quickFilters.size || activeScope.kind !== "all") resetSearchAndFilters();
 }
 
-
-
-
+// --- Workspace Event Bindings ---
 
 byId("edit-item").addEventListener("click", () => { closeInspectorMenu(); editCurrentItem(); });
 byId("inspector-favorite").addEventListener("click", async () => {
-  if (!currentItem) return;
+  if (!currentItem || currentItem.trashed_at_unix != null) return;
   const id = currentItem.id;
   const generation = detailGeneration;
   const favorite = !currentItem.favorite;
@@ -3555,6 +3475,8 @@ document.addEventListener("keydown", async (event) => {
   }
 });
 
+// --- Tags, Linked Items, Trash & Large Type ---
+
 function renderTagChips() {
   const list = byId("tag-chip-list");
   clearChildren(list);
@@ -3685,8 +3607,8 @@ function toggleInspectorMenu() {
 }
 
 async function attachToCurrentItem() {
-  const itemId = currentItem?.id;
-  if (!itemId) return;
+  if (!currentItem || currentItem.trashed_at_unix != null) return;
+  const itemId = currentItem.id;
   const generation = detailGeneration;
   closeInspectorMenu();
   try {
@@ -3801,8 +3723,9 @@ async function showLargeType(label, options = {}) {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+// --- 1Password (.1pux) Migration, Unified CYQ1 Connect, Sync & Distress PIN ---
+
 let importPreviewGeneration = 0;
-let pendingAutoSyncDir = null;
 
 function open1PuxImport() {
   if (sessionState !== "unlocked") return;
@@ -3870,50 +3793,58 @@ async function run1PuxImport(dryRun) {
   }
 }
 
-function openSyncBootstrap() {
+function openConnectVault() {
   clearNotices();
-  setPathInput("bootstrap-sync-dir", "");
-  setPathInput("bootstrap-vault-path", bootstrap.suggested_init_vault_path || bootstrap.default_vault_path || "coyote.vault");
-  byId("bootstrap-recovery-key").value = "";
-  byId("bootstrap-master-password").value = "";
-  byId("bootstrap-key-validity").textContent = "Enter or load your CYQ1 key.";
-  delete byId("bootstrap-key-validity").dataset.valid;
-  byId("bootstrap-use-keychain").checked = bootstrap.keychain_available !== false;
-  byId("bootstrap-use-keychain").disabled = bootstrap.keychain_available === false;
-  byId("bootstrap-biometric-row").hidden = !inspection?.biometric_available;
-  byId("bootstrap-biometric-label").textContent = `Enable ${biometricName()} on this device`;
-  byId("bootstrap-enable-biometric").checked = false;
-  openModal("sync-bootstrap-modal");
+  stopRecoveryCamera();
+  const profile = findProfile(selectedProfileId());
+  setPathInput("connect-data-dir", profile?.data_dir || inspection?.data_dir || "");
+  byId("connect-display-name").value = profile?.display_name || "";
+  byId("connect-recovery-key").value = "";
+  byId("connect-master-password").value = "";
+  byId("connect-key-validity").textContent = "Enter, load, or scan your 12-group CYQ1 Recovery Kit.";
+  delete byId("connect-key-validity").dataset.valid;
+  const useKeychain = bootstrap.keychain_available !== false;
+  byId("connect-use-keychain").checked = useKeychain;
+  byId("connect-use-keychain").disabled = bootstrap.keychain_available === false;
+  byId("connect-keyfile-row").hidden = useKeychain;
+  setPathInput("connect-keyfile", "");
+  byId("connect-biometric-row").hidden = !inspection?.biometric_available;
+  byId("connect-biometric-label").textContent = `Enable ${biometricName()} on this device`;
+  byId("connect-enable-biometric").checked = false;
+  byId("connect-error").hidden = true;
+  openModal("connect-vault-modal");
 }
 
-function openSyncSetup() {
-  setPathInput("setup-sync-dir", pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir || "");
-  byId("setup-auto-sync").checked = true;
-  openModal("sync-setup-modal", "sync-setup-form");
-}
-
-async function validateBootstrapRecoveryKey() {
-  const input = byId("bootstrap-recovery-key");
+async function validateConnectRecoveryKey() {
+  const input = byId("connect-recovery-key");
   const cleaned = input.value.toUpperCase().replace(/[\t\r\n ]/g, "");
   if (cleaned !== input.value) input.value = cleaned;
   const generation = ++recoveryValidationGeneration;
-  const compactLength = cleaned.replace(/^CYQ1-/, "").replaceAll("-", "").length;
-  const badge = byId("bootstrap-key-validity");
-  if (compactLength !== 60) {
-    badge.textContent = compactLength ? "Recovery key is incomplete." : "Enter or load your CYQ1 key.";
+  const compact = normalizedRecoveryCode(cleaned);
+  const badge = byId("connect-key-validity");
+  if (compact.length !== 60) {
+    badge.textContent = compact.length ? "CYQ1 Recovery Kit code is incomplete." : "Enter, load, or scan your 12-group CYQ1 Recovery Kit.";
     badge.dataset.valid = "false";
     return false;
   }
-  badge.textContent = "Checking public CRC…";
+  badge.textContent = "Checking CYQ1 CRC-32 checksum…";
   badge.dataset.valid = "false";
   try {
-    const valid = await invoke("inspect_recovery_qr", { qrCode: cleaned });
+    const response = await invoke("inspect_recovery_qr", { qrCode: cleaned });
+    const valid = Boolean(response?.inspection?.version === 1 || response === true);
     if (generation !== recoveryValidationGeneration || input.value !== cleaned) return false;
-    badge.textContent = valid ? "Recovery key checksum verified." : "Recovery key checksum does not match.";
+    if (valid) {
+      const grouped = `CYQ1-${compact.match(/.{1,5}/g).join("-")}`;
+      input.value = grouped;
+    }
+    badge.textContent = valid ? "CYQ1 Recovery Kit checksum verified." : "CYQ1 Recovery Kit checksum does not match.";
     badge.dataset.valid = String(valid);
     return valid;
   } catch (error) {
-    if (generation === recoveryValidationGeneration) badge.textContent = friendlyError(error);
+    if (generation === recoveryValidationGeneration) {
+      badge.textContent = friendlyError(error);
+      badge.dataset.valid = "false";
+    }
     return false;
   }
 }
@@ -3923,75 +3854,24 @@ function showRecoveryKit(qr) {
   openModal("recovery-qr-preview-modal");
 }
 
-function activeSyncDirectory() {
-  return pendingAutoSyncDir || currentStatus?.auto_sync_dir || autoSyncView?.sync_dir || null;
-}
-
-function renderAutoSyncFromStatus() {
-  const path = activeSyncDirectory();
-  const enabled = Boolean(currentStatus?.auto_sync_enabled ?? autoSyncView?.enabled);
-  const initialized = Boolean(currentStatus?.sync_initialized);
-  byId("cloud-sync-setup").hidden = initialized;
-  byId("cloud-sync-active").hidden = !initialized;
-  byId("cloud-sync-status-pill").textContent = enabled
-    ? "Automatic Sync Active · Uniform 32 KiB Blind Pool"
-    : "Sync Ready · Uniform 32 KiB Blind Pool";
-  byId("auto-sync-enabled").checked = enabled;
-  byId("auto-sync-path").textContent = path ? formatFriendlyPath(path) : "No watched folder selected.";
-  const lastSynced = autoSyncView?.last_synced_unix ?? currentStatus?.last_synced_unix;
-  byId("auto-sync-status").textContent = enabled
-    ? `Watching folder automatically${lastSynced ? ` · Last synced ${new Date(lastSynced * 1000).toLocaleString()}` : ""}`
-    : initialized ? "Automatic sync is off. Use Sync Now whenever you choose." : "Set up Cloud Folder Sync to begin.";
-  if (autoSyncView?.last_error) byId("auto-sync-status").textContent += ` · ${autoSyncView.last_error}`;
-  if (currentStatus?.sync_capsule_rekey_pending) byId("auto-sync-status").textContent += " · Recovery capsule update is pending while the folder is unavailable";
-}
-
-async function chooseAutoSyncDirectory() {
+async function syncNowDataFolder() {
   try {
-    const selected = await invoke("choose_directory", { prompt: "Choose a folder for encrypted background sync" });
-    if (!selected) return;
-    pendingAutoSyncDir = selected;
-    renderAutoSyncFromStatus();
-    if (byId("auto-sync-enabled").checked) await configureAutoSync(true);
-  } catch (error) { notify(friendlyError(error), true); }
-}
-
-async function configureAutoSync(enabled) {
-  const syncDir = activeSyncDirectory();
-  if (enabled && !syncDir) {
-    byId("auto-sync-enabled").checked = false;
-    notify("Choose a sync folder before enabling automatic sync.", true);
-    return;
-  }
-  if (enabled && !currentStatus?.sync_initialized) {
-    openSyncSetup();
-    return;
-  }
-  try {
-    autoSyncView = await invoke("configure_auto_sync", { syncDir, enabled });
-    if (currentStatus) {
-      currentStatus.auto_sync_enabled = autoSyncView.enabled;
-      currentStatus.auto_sync_dir = autoSyncView.sync_dir;
-    }
-    pendingAutoSyncDir = null;
-    renderAutoSyncFromStatus();
-    notify(enabled ? "Automatic encrypted background sync enabled." : "Automatic background sync disabled.");
-  } catch (error) {
-    renderAutoSyncFromStatus();
-    notify(friendlyError(error), true);
-  }
-}
-
-async function syncNowAutomatic() {
-  const syncDir = activeSyncDirectory();
-  if (!syncDir) { notify("Choose a sync folder first.", true); return; }
-  try {
-    const response = await invoke("sync_directory", { syncDir, folderId: null });
+    const response = await invoke("sync_data_directory", { folderId: null, sharedDir: null });
     await refreshAll();
-    autoSyncView = await invoke("get_auto_sync_status");
-    renderAutoSyncFromStatus();
-    notify(`Sync complete: ${response.report.inserted} new, ${response.report.merged} updated item(s).`);
+    await refreshStatus();
+    notify(`Vault Data Folder synced: ${response.report.inserted} new, ${response.report.merged} updated item(s).`);
   } catch (error) { notify(friendlyError(error), true); }
+}
+
+async function compactNowDataFolder() {
+  const button = byId("compact-data-folder");
+  button.disabled = true;
+  try {
+    const response = await invoke("compact_data_directory");
+    await refreshStatus();
+    notify(`Compacted ${response.compacted_groups} delta group(s); reclaimed ${response.reclaimed_blobs} unreferenced CAS blob(s).`);
+  } catch (error) { notify(friendlyError(error), true); }
+  finally { button.disabled = false; }
 }
 
 async function refreshWorkspaceFromBackground() {
@@ -4049,96 +3929,121 @@ byId("import-1pux-submit").addEventListener("click", () => run1PuxImport(false))
 for (const id of ["import-create-folders", "import-include-archived", "import-include-trashed"]) {
   byId(id).addEventListener("change", () => { if (pathValue("import-1pux-path")) run1PuxImport(true); });
 }
-byId("open-sync-bootstrap").addEventListener("click", openSyncBootstrap);
-byId("choose-bootstrap-sync-dir").addEventListener("click", async () => {
-  const selected = await invoke("choose_directory", { prompt: "Choose the Coyote cloud sync folder" });
-  if (selected) setPathInput("bootstrap-sync-dir", selected);
+
+byId("open-connect-vault").addEventListener("click", openConnectVault);
+byId("unlock-connect-folder").addEventListener("click", openConnectVault);
+byId("pair-connect-vault").addEventListener("click", openConnectVault);
+byId("open-recovery-connect").addEventListener("click", openConnectVault);
+byId("choose-connect-data-dir").addEventListener("click", async () => {
+  const selected = await invoke("choose_folder", { prompt: "Choose your Coyote Vault Data Folder" });
+  if (selected) setPathInput("connect-data-dir", selected);
 });
-byId("choose-bootstrap-vault-path").addEventListener("click", async () => {
-  const selected = await invoke("choose_save_file", { defaultName: "coyote.vault", prompt: "Choose the new local vault destination", enforceDefaultExtension: true });
-  if (selected) setPathInput("bootstrap-vault-path", selected);
+byId("connect-use-keychain").addEventListener("change", () => {
+  byId("connect-keyfile-row").hidden = byId("connect-use-keychain").checked;
 });
-byId("bootstrap-recovery-key").addEventListener("input", validateBootstrapRecoveryKey);
-byId("load-bootstrap-recovery-kit").addEventListener("click", async () => {
-  const selected = await invoke("choose_file", { prompt: "Load a Coyote Sync Recovery Kit (.txt)" });
+byId("connect-recovery-key").addEventListener("input", validateConnectRecoveryKey);
+byId("load-connect-recovery-kit").addEventListener("click", async () => {
+  const selected = await invoke("choose_file", { prompt: "Load a Coyote CYQ1 Recovery Kit (.txt)" });
   if (!selected) return;
   try {
     const recoveryKey = await invoke("load_recovery_kit", { path: selected });
-    byId("bootstrap-recovery-key").value = recoveryKey;
-    await validateBootstrapRecoveryKey();
-  } catch (error) { formError("bootstrap-error", friendlyError(error)); }
+    byId("connect-recovery-key").value = recoveryKey;
+    await validateConnectRecoveryKey();
+  } catch (error) { formError("connect-error", friendlyError(error)); }
 });
-byId("sync-bootstrap-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  clearNotices();
-  const submit = byId("bootstrap-submit");
-  if (submit.disabled) return;
+byId("scan-connect-qr-photo").addEventListener("click", async () => {
+  const imagePath = await invoke("choose_file", { prompt: "Choose a photo or screenshot of your CYQ1 Recovery QR" });
+  if (!imagePath) return;
   try {
-    const valid = await validateBootstrapRecoveryKey();
-    if (!valid) {
-      formError("bootstrap-error", "Check the CYQ1 recovery key. Its format or public CRC checksum is invalid.");
-      return;
+    const decoded = await invoke("decode_qr_image_file", { imagePath });
+    await acceptScannedConnectCode(decoded);
+  } catch (_nativeError) {
+    try {
+      const dataUrl = await invoke("read_qr_image_data_url", { imagePath });
+      await acceptScannedConnectCode(await decodeWithBarcodeDetector(dataUrl));
+    } catch (error) {
+      formError("connect-error", `${friendlyError(error)} You can also type the printed 12-group CYQ1 code.`);
     }
-    const syncDir = pathValue("bootstrap-sync-dir");
-    const targetVaultPath = pathValue("bootstrap-vault-path");
-    if (!syncDir || !targetVaultPath) {
-      formError("bootstrap-error", "Choose both the cloud sync folder and a new local vault destination.");
-      return;
-    }
-    submit.disabled = true;
-    submit.textContent = "Verifying recovery capsule & syncing encrypted blocks…";
-    const biometricRequested = byId("bootstrap-enable-biometric").checked;
-    const response = await invoke("bootstrap_vault_from_sync_dir", {
-      syncDir,
-      targetVaultPath,
-      syncRecoveryKey: byId("bootstrap-recovery-key").value,
-      masterPassword: byId("bootstrap-master-password").value,
-      rememberInKeychain: byId("bootstrap-use-keychain").checked,
-      keyfilePath: null,
-      enrollBiometric: byId("bootstrap-enable-biometric").checked,
-      enableAutoSync: true,
-    });
-    closeModal();
-    userSwitchedVault = false;
-    setPathInput("unlock-vault-path", response.vault_path);
-    await refreshStatus();
-    await inspectSelectedVault();
-    notify(biometricRequested && !response.biometric_enrolled
-      ? "Vault synchronized. Biometric setup was skipped; you can enable it anytime in Security."
-      : `Vault synchronized: ${response.imported_items} item(s) and ${response.imported_files} encrypted file(s).`);
-  } catch (error) {
-    formError("bootstrap-error", friendlyError(error));
-  } finally {
-    byId("bootstrap-master-password").value = "";
-    submit.disabled = false;
-    submit.textContent = "Sync Vault to This Device";
   }
 });
-byId("open-sync-setup").addEventListener("click", openSyncSetup);
-byId("choose-setup-sync-dir").addEventListener("click", async () => {
-  const selected = await invoke("choose_directory", { prompt: "Choose a folder for encrypted blind-pool sync" });
-  if (selected) setPathInput("setup-sync-dir", selected);
+byId("scan-connect-qr-camera").addEventListener("click", async () => {
+  if (recoveryStream) {
+    stopRecoveryCamera();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    byId("recovery-camera-status").textContent = "Camera access is unavailable. Use Scan QR Image or enter the printed code.";
+    byId("recovery-camera-status").hidden = false;
+    return;
+  }
+  try {
+    recoveryStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+    const video = byId("recovery-camera-preview");
+    video.srcObject = recoveryStream;
+    video.hidden = false;
+    await video.play();
+    byId("recovery-camera-status").textContent = "Point the camera at your CYQ1 Recovery QR sheet.";
+    byId("recovery-camera-status").hidden = false;
+    scanRecoveryFrame();
+  } catch (_error) {
+    stopRecoveryCamera();
+    byId("recovery-camera-status").textContent = "Camera permission was unavailable. Use Scan QR Image or enter the printed code.";
+    byId("recovery-camera-status").hidden = false;
+  }
 });
-byId("sync-setup-form").addEventListener("submit", async (event) => {
+
+byId("connect-vault-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const syncDir = pathValue("setup-sync-dir");
-  if (!syncDir) { notify("Choose a sync folder first.", true); return; }
-  await runForm(event.target, "Creating encrypted channel…", async () => {
-    const response = await invoke("init_cloud_sync", {
-      syncDir,
-      ...currentAuthArgs(),
-      enableAutoSync: byId("setup-auto-sync").checked,
+  clearNotices();
+  const submit = byId("connect-submit");
+  if (submit.disabled) return;
+  try {
+    const valid = await validateConnectRecoveryKey();
+    if (!valid) {
+      formError("connect-error", "Check your CYQ1 Recovery Kit code. Its format or CRC-32 checksum is invalid.");
+      return;
+    }
+    const dataDir = pathValue("connect-data-dir");
+    if (!dataDir) {
+      formError("connect-error", "Choose your Coyote Vault Data Folder.");
+      return;
+    }
+    const rememberInKeychain = byId("connect-use-keychain").checked;
+    const keyfilePath = rememberInKeychain ? null : (pathValue("connect-keyfile") || null);
+    const biometricRequested = Boolean(byId("connect-enable-biometric").checked);
+    submit.disabled = true;
+    submit.textContent = "Verifying Setup Capsule & syncing 512 KiB blocks…";
+    const response = await invoke("connect_vault_data_folder", {
+      displayName: optional(byId("connect-display-name").value),
+      dataDir,
+      recoveryQrCode: byId("connect-recovery-key").value,
+      masterPassword: byId("connect-master-password").value,
+      rememberInKeychain,
+      keyfilePath,
+      enrollBiometric: biometricRequested
     });
-    pendingAutoSyncDir = response.sync_dir;
-    if (currentStatus) {
-      currentStatus.sync_initialized = true;
-      currentStatus.auto_sync_dir = response.sync_dir;
+    if (response.used_keychain) {
+      setPathInput("unlock-keyfile", "");
+      setPathInput("current-keyfile", "");
+    } else if (response.keyfile_path) {
+      rememberKeyfile(response.keyfile_path);
     }
     closeModal();
-    await refreshStatus();
-    notify("Cloud Sync is ready. Your existing CYQ1 Recovery Kit pairs new devices and restores from Cloud Sync.");
-  });
+    userSwitchedVault = false;
+    byId("unlock-profile-id").value = response.profile.profile_id;
+    await Promise.all([refreshProfiles(), refreshStatus(), inspectSelectedProfile()]);
+    notify(biometricRequested && !response.biometric_enrolled
+      ? "Vault ready. Biometric unlock was skipped and can be enabled anytime in Security."
+      : `Vault connected: ${response.imported_items} item(s) and ${response.imported_files} encrypted file(s).`);
+  } catch (error) {
+    formError("connect-error", friendlyError(error));
+  } finally {
+    byId("connect-master-password").value = "";
+    submit.disabled = false;
+    submit.textContent = "Connect Vault Data Folder";
+  }
 });
+
 byId("view-recovery-kit").addEventListener("click", () => {
   openModal("recovery-view-modal", "recovery-view-form");
 });
@@ -4155,24 +4060,17 @@ byId("rotate-recovery-kit-open").addEventListener("click", () => {
 });
 byId("recovery-rotate-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  await runForm(event.target, "Rotating Recovery Kit…", async () => {
+  await runForm(event.target, "Rotating CYQ1 Kit…", async () => {
     const response = await invoke("rotate_recovery_kit", { ...currentAuthArgs() });
     closeModal();
-    await refreshStatus();
+    await Promise.all([refreshProfiles(), refreshStatus()]);
     showRecoveryKit(response.qr);
   });
 });
-byId("compact-sync-history").addEventListener("click", () => {
-  openModal("compact-sync-modal", "compact-sync-form");
-});
-byId("compact-sync-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  await runForm(event.target, "Compacting blind sync pool…", async () => {
-    const response = await invoke("compact_sync_directory", { syncDir: activeSyncDirectory() });
-    closeModal();
-    notify(`Compacted ${response.compacted_ops} operation(s); reclaimed ${response.reclaimed_blobs} unreferenced CAS blob(s).`);
-  });
-});
+
+byId("sync-now-action").addEventListener("click", syncNowDataFolder);
+byId("compact-data-folder").addEventListener("click", compactNowDataFolder);
+
 byId("set-distress-pin-open").addEventListener("click", () => {
   byId("distress-pin-input").value = "";
   byId("distress-pin-confirm").value = "";
@@ -4193,7 +4091,7 @@ byId("distress-pin-form").addEventListener("submit", async (event) => {
     await invoke("set_distress_pin", {
       ...currentAuthArgs(),
       distressPin: pin,
-      shredVaultHeaders: byId("distress-modal-shred-headers").checked,
+      shredVaultHeaders: byId("distress-modal-shred-headers").checked
     });
     closeModal();
     await refreshStatus();
@@ -4209,9 +4107,7 @@ byId("clear-distress-pin-form").addEventListener("submit", async (event) => {
     notify("Distress PIN cleared.");
   });
 });
-byId("choose-auto-sync-dir").addEventListener("click", chooseAutoSyncDirectory);
-byId("auto-sync-enabled").addEventListener("change", () => configureAutoSync(byId("auto-sync-enabled").checked));
-byId("sync-now-auto").addEventListener("click", syncNowAutomatic);
+
 document.addEventListener("click", (event) => {
   if (!(event.target instanceof Element)) return;
   if (!event.target.closest("#inspector-more-menu") && !event.target.closest("#inspector-more-button")) closeInspectorMenu();
@@ -4241,23 +4137,26 @@ byId("item-tag-entry").addEventListener("blur", commitTagInput);
 byId("item-tag-entry").addEventListener("paste", () => setTimeout(commitTagInput, 0));
 byId("generator-exclude").addEventListener("input", generateSecret);
 
+// --- Startup & Foreground Synchronization ---
+
 async function start() {
   try {
     bootstrap = await invoke("desktop_bootstrap");
+    registeredProfiles = Array.isArray(bootstrap.profiles) ? bootstrap.profiles : [];
     desktopPreferences = { ...desktopPreferences, ...(bootstrap.preferences || {}) };
     byId("sort-items").value = desktopPreferences.sort_by;
     byId("pref-sort").value = desktopPreferences.sort_by;
     byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
     byId("pref-lock-requires-password").checked = Boolean(desktopPreferences.lock_requires_password);
     byId("app").classList.toggle("sidebar-collapsed", Boolean(desktopPreferences.sidebar_collapsed));
-    const selected = bootstrap.remembered_vault_path || bootstrap.default_vault_path;
-    setPathInput("unlock-vault-path", selected);
-    setPathInput("init-vault-path", bootstrap.suggested_init_vault_path || bootstrap.default_vault_path);
+    const rememberedId = bootstrap.remembered_profile_id || registeredProfiles[0]?.profile_id || "";
+    byId("unlock-profile-id").value = rememberedId;
+    setPathInput("init-data-dir", "");
     setPathInput("init-keyfile", "");
     await refreshStatus();
-    await inspectSelectedVault();
+    await inspectSelectedProfile();
     if (sessionState !== "unlocked") {
-      if (!inspection.vault_exists && sessionState === "cold_locked") selectAuthMode("init");
+      if (!inspection.vault_exists && registeredProfiles.length === 0 && sessionState === "cold_locked") selectAuthMode("init");
       else selectAuthMode("unlock");
       renderAuth();
     }

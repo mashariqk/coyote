@@ -1,6 +1,14 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Hybrid post-quantum key encapsulation (`X25519` + FIPS 203 `ML-KEM-1024`) and folder owner MACs.
+//!
+//! Combines classical `X25519` Diffie-Hellman (rejecting RFC 7748 low-order shared secrets in
+//! constant time) with `ML-KEM-1024` (validating recipient modulus bounds prior to encapsulation)
+//! and binds both ciphertexts and public keys into `HKDF-SHA384`. Also carries each member's
+//! `max_supported_object_bytes` capability inside [`RecipientKeyBundle`] so future releases can
+//! verify shared-folder roster readiness before upgrading sync block sizes.
+
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use hkdf::Hkdf;
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
@@ -132,6 +140,7 @@ impl std::fmt::Debug for SealedShareEnvelope {
     }
 }
 
+/// Exportable recipient public-key bundle advertising hybrid KEM keys and sync block-size support.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipientKeyBundle {
@@ -139,20 +148,34 @@ pub struct RecipientKeyBundle {
     pub suite: String,
     pub x25519_public_key: String,
     pub mlkem1024_public_key: String,
+    #[serde(default = "default_recipient_max_object_bytes")]
+    pub max_supported_object_bytes: u32,
+}
+
+const fn default_recipient_max_object_bytes() -> u32 {
+    crate::sync::SYNC_OBJECT_BYTES_V1
 }
 
 impl RecipientKeyBundle {
+    /// Encodes a [`HybridPublicKey`] with this build's [`crate::sync::MAX_SUPPORTED_OBJECT_BYTES`].
     pub fn from_public_key(public_key: &HybridPublicKey) -> Self {
         Self {
             version: 1,
             suite: HYBRID_SUITE.to_owned(),
             x25519_public_key: STANDARD_NO_PAD.encode(public_key.x25519_pk),
             mlkem1024_public_key: STANDARD_NO_PAD.encode(public_key.mlkem1024_pk.as_slice()),
+            max_supported_object_bytes: crate::sync::MAX_SUPPORTED_OBJECT_BYTES,
         }
     }
 
+    /// Validates version, suite, `max_supported_object_bytes` capability, X25519 contributory
+    /// behavior, and FIPS 203 `ML-KEM-1024` public-key coefficient bounds.
     pub fn to_public_key(&self) -> Result<HybridPublicKey, VaultError> {
-        if self.version != 1 || self.suite != HYBRID_SUITE {
+        if self.version != 1
+            || self.suite != HYBRID_SUITE
+            || self.max_supported_object_bytes < crate::sync::SYNC_OBJECT_BYTES_V1
+            || !self.max_supported_object_bytes.is_power_of_two()
+        {
             return Err(VaultError::InvalidPublicKey);
         }
         let x25519_bytes = decode_base64_bounded(&self.x25519_public_key, X25519_PK_LEN)

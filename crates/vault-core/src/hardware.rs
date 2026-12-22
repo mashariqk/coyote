@@ -1,6 +1,14 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Transport-agnostic hardware security key traits and HKDF factor derivation.
+//!
+//! `vault-core` remains headless and free of USB/HID/PC-SC dependencies: concrete YubiKey OTP
+//! challenge-response (`HMAC-SHA1`) and FIDO2 `hmac-secret` transports live in `vault-daemon` and
+//! implement [`HardwareKeyProvider`]. Hardware responses are strictly an **additive third factor**
+//! combined with the Master Password and mandatory 512-bit `.key` Device Key—never a substitute
+//! for `.key`.
+
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha384;

@@ -1,6 +1,12 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Typed IPC request/response wire protocol between `coyoted` and thin clients (`coyote`, desktop).
+//!
+//! Enforces strict serde schema validation (`#[serde(deny_unknown_fields)]`), explicit secret
+//! redaction in `Debug` implementations, and zeroization on `Drop` for all request and response
+//! payloads carrying sensitive material.
+
 use std::path::PathBuf;
 
 pub use coyote_vault_core::{
@@ -25,6 +31,19 @@ pub enum SessionState {
     Unlocked,
 }
 
+/// Summary of a locally registered Vault Profile (`display_name` + `data_dir`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultProfileView {
+    pub profile_id: Uuid,
+    pub display_name: String,
+    pub data_dir: PathBuf,
+    pub blind_channel_id: String,
+    pub last_opened_unix: i64,
+    pub active: bool,
+}
+
+/// Live daemon session, hardware capability, sync, and unlocked-only Distress PIN status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonStatus {
@@ -36,24 +55,30 @@ pub struct DaemonStatus {
     pub keychain_backend: String,
     pub keychain_available: bool,
     pub relay_helper_available: bool,
+    pub active_profile_id: Option<Uuid>,
+    pub active_profile_name: Option<String>,
+    pub data_dir: Option<PathBuf>,
     pub unlocked_slot_id: Option<Uuid>,
-    pub vault_path: Option<PathBuf>,
     pub item_count: Option<usize>,
     pub public_key_fingerprint: Option<String>,
     pub vault_generation: u64,
-    pub auto_sync_enabled: bool,
-    pub auto_sync_dir: Option<PathBuf>,
     pub last_synced_unix: Option<i64>,
-    pub sync_initialized: bool,
+    pub last_sync_error: Option<String>,
+    pub update_required_bytes: Option<u32>,
     pub sync_capsule_rekey_pending: bool,
+    /// Exposed strictly as `false` when locked so pre-auth observers cannot detect enrollment.
     pub distress_pin_configured: bool,
+    /// Exposed strictly as `false` when locked so pre-auth observers cannot detect header-shred mode.
     pub distress_shreds_vault_headers: bool,
 }
 
+/// Pre-authentication unlock capability inspection for a registered Vault Profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultInspectionView {
-    pub vault_path: PathBuf,
+    pub profile_id: Option<Uuid>,
+    pub display_name: Option<String>,
+    pub data_dir: Option<PathBuf>,
     pub vault_exists: bool,
     pub valid_vault: bool,
     pub biometric_available: bool,
@@ -524,14 +549,16 @@ pub enum DaemonErrorKind {
     InvalidInput,
     Unavailable,
     Internal,
+    UpdateRequired,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
     Status,
-    InspectVault {
-        vault_path: PathBuf,
+    ListProfiles,
+    InspectProfile {
+        profile_id: Option<Uuid>,
     },
     InspectRecoveryQr {
         qr_code: SensitiveString,
@@ -539,24 +566,31 @@ pub enum DaemonRequest {
     GenerateRecoveryQr {
         current: FactorCredentials,
     },
-    UnlockWithRecoveryQr {
-        vault_path: PathBuf,
+    CreateVault {
+        display_name: String,
+        data_dir: PathBuf,
         master_password: SensitiveString,
-        qr_code: SensitiveString,
-        restore_keyfile_path: Option<PathBuf>,
-        enroll_in_keychain: bool,
-        use_yubikey: bool,
-        yubikey_serial: Option<u32>,
-        fido2_pin: Option<SensitiveString>,
-        target_slot_id: Option<Uuid>,
+        label: String,
+        keyfile_path: Option<PathBuf>,
+        remember_in_keychain: bool,
+        enroll_biometric: bool,
+    },
+    ConnectVaultDataFolder {
+        display_name: Option<String>,
+        data_dir: PathBuf,
+        recovery_qr_code: SensitiveString,
+        master_password: SensitiveString,
+        remember_in_keychain: bool,
+        keyfile_path: Option<PathBuf>,
+        enroll_biometric: bool,
     },
     UnlockWithFactors {
-        vault_path: PathBuf,
+        profile_id: Option<Uuid>,
         credentials: FactorCredentials,
         target_slot_id: Option<Uuid>,
     },
     UnlockWithBiometric {
-        vault_path: PathBuf,
+        profile_id: Option<Uuid>,
         slot_id: Option<Uuid>,
         yubikey_serial: Option<u32>,
         fido2_pin: Option<SensitiveString>,
@@ -575,15 +609,11 @@ pub enum DaemonRequest {
     ClearDistressPin {
         current: FactorCredentials,
     },
-    Shutdown,
-    InitVault {
-        vault_path: PathBuf,
-        master_password: SensitiveString,
-        label: String,
-        keyfile_path: Option<PathBuf>,
-        generate_keyfile: bool,
-        store_in_keychain: bool,
+    ExportDeviceKeyBackup {
+        current: FactorCredentials,
+        out_path: PathBuf,
     },
+    Shutdown,
     ListItems {
         folder_id: Option<Uuid>,
     },
@@ -723,9 +753,10 @@ pub enum DaemonRequest {
         member_fingerprint: String,
         out_path: PathBuf,
     },
-    SyncDirectory {
-        sync_dir: PathBuf,
+    SyncDataDirectory {
         folder_id: Option<Uuid>,
+        #[serde(default)]
+        shared_dir: Option<PathBuf>,
     },
     SetRelayToken {
         token: SensitiveString,
@@ -782,32 +813,10 @@ pub enum DaemonRequest {
         create_vault_folders: bool,
         dry_run: bool,
     },
-    ConfigureAutoSync {
-        sync_dir: Option<PathBuf>,
-        enabled: bool,
-    },
-    GetAutoSyncStatus,
-    InitCloudSync {
-        sync_dir: PathBuf,
-        current: FactorCredentials,
-        enable_auto_sync: bool,
-    },
-    BootstrapVaultFromSyncDir {
-        sync_dir: PathBuf,
-        target_vault_path: PathBuf,
-        recovery_qr_code: SensitiveString,
-        master_password: SensitiveString,
-        remember_in_keychain: bool,
-        keyfile_path: Option<PathBuf>,
-        enroll_biometric: bool,
-        enable_auto_sync: bool,
-    },
     RotateRecoveryKit {
         current: FactorCredentials,
     },
-    CompactSyncDirectory {
-        sync_dir: Option<PathBuf>,
-    },
+    CompactDataDirectory,
     CompactTombstones {
         max_age_ms: u64,
     },
@@ -819,6 +828,9 @@ pub enum DaemonResponse {
     Status {
         status: DaemonStatus,
     },
+    Profiles {
+        profiles: Vec<VaultProfileView>,
+    },
     VaultInspection {
         inspection: VaultInspectionView,
     },
@@ -828,14 +840,26 @@ pub enum DaemonResponse {
     RecoveryQrGenerated {
         qr: RecoveryQrExportView,
     },
-    UnlockedWithRecoveryQr {
+    VaultCreated {
+        profile: VaultProfileView,
         slot_id: Uuid,
-        item_count: usize,
-        state: SessionState,
-        restored_keyfile_path: Option<PathBuf>,
+        recovery_qr: RecoveryQrExportView,
+        public_key: RecipientKeyBundle,
         stored_in_keychain: bool,
+        keyfile_path: Option<PathBuf>,
+        biometric_enrolled: bool,
+    },
+    VaultConnected {
+        profile: VaultProfileView,
+        slot_id: Uuid,
+        imported_items: usize,
+        imported_files: usize,
+        used_keychain: bool,
+        keyfile_path: Option<PathBuf>,
+        biometric_enrolled: bool,
     },
     Unlocked {
+        profile: VaultProfileView,
         slot_id: Uuid,
         item_count: usize,
         state: SessionState,
@@ -843,12 +867,6 @@ pub enum DaemonResponse {
     },
     Locked {
         state: SessionState,
-    },
-    Initialized {
-        slot_id: Uuid,
-        keyfile_path: Option<PathBuf>,
-        stored_in_keychain: bool,
-        public_key: RecipientKeyBundle,
     },
     Items {
         items: Vec<ItemSummaryView>,
@@ -952,29 +970,12 @@ pub enum DaemonResponse {
     OnePuxImported {
         report: OnePuxImportReportView,
     },
-    AutoSyncConfigured {
-        enabled: bool,
-        sync_dir: Option<PathBuf>,
-        last_synced_unix: Option<i64>,
-        last_error: Option<String>,
-    },
-    CloudSyncInitialized {
-        sync_dir: PathBuf,
-        blind_channel_id: String,
-    },
-    VaultBootstrappedFromSync {
-        vault_path: PathBuf,
-        imported_items: usize,
-        imported_files: usize,
-        used_keychain: bool,
-        keyfile_path: Option<PathBuf>,
-        biometric_enrolled: bool,
-    },
     RecoveryKitRotated {
+        profile: VaultProfileView,
         qr: RecoveryQrExportView,
     },
-    SyncDirectoryCompacted {
-        compacted_ops: usize,
+    DataDirectoryCompacted {
+        compacted_groups: usize,
         reclaimed_blobs: usize,
     },
     Ack,
@@ -1035,24 +1036,27 @@ impl Drop for DaemonRequest {
             Self::UnlockWithFactors { credentials, .. } => credentials.zeroize(),
             Self::InspectRecoveryQr { qr_code } => qr_code.zeroize(),
             Self::GenerateRecoveryQr { current } => current.zeroize(),
-            Self::UnlockWithRecoveryQr {
-                master_password,
-                qr_code,
-                fido2_pin,
-                ..
-            } => {
-                master_password.zeroize();
-                qr_code.zeroize();
-                fido2_pin.zeroize();
-            }
+            Self::ExportDeviceKeyBackup { current, .. } => current.zeroize(),
             Self::UnlockWithBiometric { fido2_pin, .. } => fido2_pin.zeroize(),
-            Self::InitVault {
+            Self::CreateVault {
+                display_name,
                 master_password,
                 label,
                 ..
             } => {
+                display_name.zeroize();
                 master_password.zeroize();
                 label.zeroize();
+            }
+            Self::ConnectVaultDataFolder {
+                display_name,
+                recovery_qr_code,
+                master_password,
+                ..
+            } => {
+                display_name.zeroize();
+                recovery_qr_code.zeroize();
+                master_password.zeroize();
             }
             Self::AddItem {
                 title,
@@ -1174,17 +1178,7 @@ impl Drop for DaemonRequest {
                 distress_pin.zeroize();
             }
             Self::ClearDistressPin { current } => current.zeroize(),
-            Self::InitCloudSync { current, .. } | Self::RotateRecoveryKit { current } => {
-                current.zeroize()
-            }
-            Self::BootstrapVaultFromSyncDir {
-                recovery_qr_code,
-                master_password,
-                ..
-            } => {
-                recovery_qr_code.zeroize();
-                master_password.zeroize();
-            }
+            Self::RotateRecoveryKit { current } => current.zeroize(),
             Self::CreatePersonalFolder { name } | Self::RenamePersonalFolder { name, .. } => {
                 name.zeroize();
             }
@@ -1209,7 +1203,8 @@ impl Drop for DaemonRequest {
                 member_fingerprint, ..
             } => member_fingerprint.zeroize(),
             Self::Status
-            | Self::InspectVault { .. }
+            | Self::ListProfiles
+            | Self::InspectProfile { .. }
             | Self::Lock { .. }
             | Self::SetSoftLockPolicy { .. }
             | Self::Shutdown
@@ -1227,7 +1222,7 @@ impl Drop for DaemonRequest {
             | Self::ExportPubkey
             | Self::ListSharedFolders
             | Self::AcceptFolderInviteFromPath { .. }
-            | Self::SyncDirectory { .. }
+            | Self::SyncDataDirectory { .. }
             | Self::ClearRelayToken
             | Self::ListPersonalFolders
             | Self::DeletePersonalFolder { .. }
@@ -1241,9 +1236,7 @@ impl Drop for DaemonRequest {
             | Self::EmptyTrash
             | Self::SetItemFavorite { .. }
             | Self::Import1PuxFromPath { .. }
-            | Self::ConfigureAutoSync { .. }
-            | Self::GetAutoSyncStatus
-            | Self::CompactSyncDirectory { .. }
+            | Self::CompactDataDirectory
             | Self::CompactTombstones { .. } => {}
         }
     }
@@ -1256,14 +1249,38 @@ impl Drop for DaemonResponse {
                 status.daemon_version.zeroize();
                 status.biometric_backend.zeroize();
                 status.keychain_backend.zeroize();
+                status.active_profile_name.zeroize();
                 status.public_key_fingerprint.zeroize();
+                status.last_sync_error.zeroize();
+            }
+            Self::Profiles { profiles } => {
+                for profile in profiles {
+                    profile.display_name.zeroize();
+                    profile.blind_channel_id.zeroize();
+                }
             }
             Self::VaultInspection { inspection } => {
+                inspection.display_name.zeroize();
                 inspection.biometric_backend.zeroize();
                 inspection.keychain_backend.zeroize();
             }
             Self::RecoveryQrGenerated { qr } => qr.zeroize(),
-            Self::Initialized { public_key, .. } | Self::PublicKey { public_key } => {
+            Self::VaultCreated {
+                profile,
+                recovery_qr,
+                public_key,
+                ..
+            } => {
+                profile.display_name.zeroize();
+                profile.blind_channel_id.zeroize();
+                recovery_qr.zeroize();
+                zeroize_recipient(public_key);
+            }
+            Self::VaultConnected { profile, .. } | Self::Unlocked { profile, .. } => {
+                profile.display_name.zeroize();
+                profile.blind_channel_id.zeroize();
+            }
+            Self::PublicKey { public_key } => {
                 zeroize_recipient(public_key);
             }
             Self::Items { items } => items.zeroize(),
@@ -1320,16 +1337,14 @@ impl Drop for DaemonResponse {
             }
             Self::Lookout { report } => report.zeroize(),
             Self::SecretValue { value } => value.zeroize(),
-            Self::AutoSyncConfigured { last_error, .. } => last_error.zeroize(),
-            Self::CloudSyncInitialized {
-                blind_channel_id, ..
-            } => blind_channel_id.zeroize(),
-            Self::RecoveryKitRotated { qr } => qr.zeroize(),
+            Self::RecoveryKitRotated { profile, qr } => {
+                profile.display_name.zeroize();
+                profile.blind_channel_id.zeroize();
+                qr.zeroize();
+            }
             Self::Error { message, .. } => message.zeroize(),
-            Self::Unlocked { .. }
-            | Self::PasswordRotated { .. }
+            Self::PasswordRotated { .. }
             | Self::RecoveryQrInspection { .. }
-            | Self::UnlockedWithRecoveryQr { .. }
             | Self::Locked { .. }
             | Self::ItemAdded { .. }
             | Self::ItemUpdated { .. }
@@ -1346,8 +1361,7 @@ impl Drop for DaemonResponse {
             | Self::PersonalFolderUpdated { .. }
             | Self::TrashEmptied { .. }
             | Self::OnePuxImported { .. }
-            | Self::VaultBootstrappedFromSync { .. }
-            | Self::SyncDirectoryCompacted { .. }
+            | Self::DataDirectoryCompacted { .. }
             | Self::Ack
             | Self::Shutdown => {}
         }

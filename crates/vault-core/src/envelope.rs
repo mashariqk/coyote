@@ -1,6 +1,14 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Encrypted record schemas, ISO/IEC 7816-4 length-hiding padding, and `vault_items` AEAD framing.
+//!
+//! Every row in `vault_items`—whether a real credential, encrypted file descriptor, personal or
+//! shared folder header, CRDT tombstone, or decoy chaff row—uses [`VaultRecord`] padded to a
+//! 512-byte multiple (`0x80` followed by `0x00` bytes) prior to single-use `AES-256-GCM` subkey
+//! encryption. No plaintext titles, usernames, URLs, timestamps, or record kinds ever appear in
+//! SQLite columns.
+
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -15,10 +23,14 @@ use crate::{
     sync::{FieldClocks, HlcTimestamp},
 };
 
+/// Block quantization unit (`512` bytes) applied via ISO/IEC 7816-4 padding before encryption.
 pub const PAD_BLOCK_SIZE: usize = 512;
+/// Hard ceiling (`4 MiB`) on serialized record JSON prior to block padding.
 pub const MAX_RECORD_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum valid `AES-256-GCM` ciphertext length accepted when unwrapping a `vault_items` row.
 pub const MAX_RECORD_CIPHERTEXT_BYTES: usize = MAX_RECORD_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + 16;
 
+/// Discriminator stored strictly inside the encrypted [`VaultRecord`] JSON payload.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordKind {

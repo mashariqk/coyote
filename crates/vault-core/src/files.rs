@@ -1,6 +1,16 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Encrypted file attachments and standalone vault files (`vault_blocks` 64 KiB pool).
+//!
+//! Files up to `4 MiB` are split into `64 KiB` blocks with CSPRNG tail padding, encrypted under a
+//! dedicated per-file [`LockedKey`] (`coyote:v1:cnsa2:file-block-subkey`), and bound to a
+//! whole-file `SHA-384` digest plus chunk index/count in AEAD Associated Data. On disk,
+//! `vault_blocks` maintains 16-block pool quantization with authenticated decoy chaff blocks and
+//! an identity-bound encrypted [`BlocksManifest`]. During Vault Data Folder sync, raw file bytes
+//! travel separately as `512 KiB` CAS attachment slices (`kind = 0x04`) without ever exporting
+//! local `file_key` or SQLite `block_id`s.
+
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -431,6 +441,8 @@ fn new_uuid() -> Result<Uuid, VaultError> {
 }
 
 pub mod sha384_base64 {
+    //! Bounded Base64 serde serializer/deserializer for 48-byte `SHA-384` digests.
+
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserializer, Serializer};
 

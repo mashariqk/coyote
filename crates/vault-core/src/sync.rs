@@ -1,6 +1,11 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Hybrid Logical Clocks (HLC), field-level CRDT conflict resolution, and blind sync wire types.
+//!
+//! Combines deterministic per-field HLC timestamps ([`FieldClocks`]) with tombstones, password
+//! history preservation, and the uniform `512 KiB` blind sync object framing in `sync::binary`.
+
 mod binary;
 pub use binary::*;
 
@@ -17,7 +22,6 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     VaultError,
     envelope::{PasswordHistoryEntry, RecordKind, VaultRecord, normalize_password_history},
-    memory::LockedKey,
 };
 
 pub const MAX_HLC_DRIFT_MS: u64 = 86_400_000;
@@ -67,31 +71,23 @@ fn hex_nibble(value: u8) -> Option<u8> {
     }
 }
 
-pub fn derive_personal_sync_channel_id(
-    dek: &LockedKey,
-    identity_commitment: &[u8; 48],
-) -> Result<SyncChannelId, VaultError> {
-    let hkdf = Hkdf::<Sha384>::new(Some(identity_commitment), dek.expose());
-    let mut output = Zeroizing::new([0u8; SYNC_CHANNEL_ID_BYTES]);
-    hkdf.expand(
-        b"coyote:v1:cnsa2:sync-channel-id:personal-v1",
-        output.as_mut_slice(),
-    )
-    .map_err(|_| VaultError::Crypto("sync channel ID expansion failed"))?;
-    Ok(SyncChannelId(*output))
-}
-
+/// Derives a shared folder's blind channel directory identifier bound to `folder_id`, the
+/// reverse hash-chain `epoch_one_anchor`, and `u32::le(object_bytes)`.
 pub fn derive_shared_folder_sync_channel_id(
     folder_id: &Uuid,
     epoch_one_anchor: &[u8; 48],
+    object_bytes: u32,
 ) -> Result<SyncChannelId, VaultError> {
+    if !is_valid_object_bytes_shape(object_bytes) {
+        return Err(VaultError::Serialization);
+    }
     let hkdf = Hkdf::<Sha384>::new(Some(folder_id.as_bytes()), epoch_one_anchor);
+    let mut info = Vec::with_capacity(52);
+    info.extend_from_slice(b"coyote:v1:cnsa2:sync-channel-id:shared-folder-v1:");
+    info.extend_from_slice(&object_bytes.to_le_bytes());
     let mut output = Zeroizing::new([0u8; SYNC_CHANNEL_ID_BYTES]);
-    hkdf.expand(
-        b"coyote:v1:cnsa2:sync-channel-id:shared-folder-v1",
-        output.as_mut_slice(),
-    )
-    .map_err(|_| VaultError::Crypto("sync channel ID expansion failed"))?;
+    hkdf.expand(&info, output.as_mut_slice())
+        .map_err(|_| VaultError::Crypto("sync channel ID expansion failed"))?;
     Ok(SyncChannelId(*output))
 }
 
@@ -442,15 +438,22 @@ where
     Ok(std::mem::take(&mut *encoded))
 }
 
+/// Decrypted record/file batch carried inside `SharedFolderSyncBundle` and local CRDT merges.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncWirePayload {
+    #[serde(default)]
+    pub device_metadata: SyncDeviceMetadata,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<SyncControlNotice>,
     pub records: Vec<(uuid::Uuid, VaultRecord)>,
     pub files: Vec<SyncedFilePayload>,
 }
 
 impl Drop for SyncWirePayload {
     fn drop(&mut self) {
+        self.device_metadata.zeroize();
+        self.notices.zeroize();
         for (_, record) in &mut self.records {
             record.zeroize();
         }
@@ -696,6 +699,9 @@ fn merge_shared_folder_records(
         .take()
         .ok_or(VaultError::AuthenticationFailed)?;
     meta.members = combined_members;
+    meta.required_upgrade_object_bytes = local_meta
+        .required_upgrade_object_bytes
+        .max(remote_meta.required_upgrade_object_bytes);
     merged.shared_folder = Some(meta);
     Ok(merged)
 }

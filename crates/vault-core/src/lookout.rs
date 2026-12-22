@@ -1,6 +1,11 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Zero-knowledge local security audit report types (`Lookout`).
+//!
+//! Summarizes reused passwords, weak entropy, missing TOTP two-factor authentication, and expired
+//! or expiring credentials computed entirely in local RAM without network requests or telemetry.
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};

@@ -1,6 +1,19 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Private local SQLite cache engine (`vault_header`, `vault_key_slots`, `vault_items`, `vault_blocks`).
+//!
+//! Enforces Coyote's on-disk zero-metadata and cryptographic isolation invariants:
+//! - Every local cache wraps its 256-bit `DEK` exclusively under device-bound slots in
+//!   `vault_key_slots` (`Master Password + 512-bit .key`, plus optional YubiKey or biometric
+//!   split-secret); zero password-only or `CYQ1` recovery slots exist inside SQLite.
+//! - `vault_items` maintains 64-row bucket quantization with at least 16 decoy chaff rows,
+//!   512-byte ISO/IEC 7816-4 block padding, and symmetric chaff churn on add/update/delete.
+//! - `vault_blocks` maintains 16-block (`64 KiB` each) bucket quantization authenticated by an
+//!   identity-bound `BlocksManifest`.
+//! - Every mutating transaction enforces `HARDENING_PRAGMAS` (`WAL`, `synchronous = FULL`,
+//!   `secure_delete = ON`) and flushes `PRAGMA wal_checkpoint(TRUNCATE)`.
+
 use std::{
     fs::OpenOptions,
     path::Path,
@@ -26,9 +39,8 @@ use crate::{
     crypto::{
         DerivedAeadEnvelope, FACTOR_KEYFILE, FACTOR_YUBIKEY, KdfParams, SlotBinding, SlotMetadata,
         SlotsManifest, bytes_to_array, derive_composite_pepper, derive_slot_kek,
-        identity_envelope_commitment, unwrap_hybrid_seed, unwrap_recovery_dek, unwrap_slot_dek,
-        unwrap_slots_manifest, wrap_hybrid_seed, wrap_recovery_dek, wrap_slot_dek,
-        wrap_slots_manifest,
+        identity_envelope_commitment, unwrap_hybrid_seed, unwrap_slot_dek, unwrap_slots_manifest,
+        wrap_hybrid_seed, wrap_slot_dek, wrap_slots_manifest,
     },
     envelope::{
         CustomFieldKind, ItemType, MAX_RECORD_CIPHERTEXT_BYTES, PasswordHistoryEntry, RecordKind,
@@ -50,18 +62,19 @@ use crate::{
         HybridPublicKey, RecipientKeyBundle, SealedShareEnvelope, derive_public_key_from_seed,
         open_share_payload,
     },
-    recovery_qr::{RecoveryQrBundle, open_recovery_qr, seal_recovery_seed},
+    recovery_qr::{RecoveryQrBundle, seal_recovery_seed},
     sharing::{
         FolderInviteEnvelope, FolderKeyGrant, MAX_FOLDER_EPOCHS, MAX_FOLDER_MEMBERS,
-        SharedFolderMeta, SharedFolderSummary, SharedFolderSyncBundle, grant_from_meta,
-        grants_sha384, locked_fek, merge_same_epoch_members, shared_sync_aad,
-        validate_folder_grant,
+        SharedEpochAnchor, SharedFolderMeta, SharedFolderSummary, SharedFolderSyncBundle,
+        folder_invite_aad, grant_from_meta, grants_sha384, locked_fek, merge_same_epoch_members,
+        shared_sync_aad, validate_folder_grant,
     },
     sync::{
-        FieldClocks, HlcClock, HlcTimestamp, MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES, SyncChannelId,
-        SyncMergeReport, SyncWirePayload, SyncedFilePayload, derive_personal_sync_channel_id,
-        derive_shared_folder_sync_channel_id, merge_crdt_records, pad_sync_bytes, unpad_sync_bytes,
-        validate_and_observe_record_hlcs,
+        FieldClocks, HlcClock, HlcTimestamp, MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES,
+        SUPPORTED_OBJECT_BYTES, SYNC_OBJECT_BYTES_V1, SyncChannelId, SyncDeviceMetadata,
+        SyncMergeReport, SyncWirePayload, SyncedFilePayload, derive_shared_folder_sync_channel_id,
+        ensure_supported_object_bytes, is_valid_object_bytes_shape, merge_crdt_records,
+        pad_sync_bytes, unpad_sync_bytes, validate_and_observe_record_hlcs,
     },
 };
 
@@ -195,8 +208,6 @@ pub struct PreAuthSlotInfo {
 
 struct Header {
     wrapped_identity: DerivedAeadEnvelope,
-    wrapped_recovery: DerivedAeadEnvelope,
-    recovery_kdf_params: KdfParams,
     slots_manifest: DerivedAeadEnvelope,
     blocks_manifest: DerivedAeadEnvelope,
 }
@@ -226,9 +237,12 @@ pub struct CredentialRotation {
     pub slot_id: Uuid,
 }
 
+/// Output of rotating a vault's `CYQ1` Recovery Kit onto a brand-new blind sync channel.
 pub struct RecoveryKitRotation {
     pub recovery_qr: RecoveryQrBundle,
-    pub capsule: Option<crate::sync::CloudSyncFrame>,
+    pub old_channel_id_hex: String,
+    pub new_channel_id_hex: String,
+    pub capsule: crate::sync::CloudSyncFrame,
 }
 
 pub struct Vault {
@@ -283,11 +297,16 @@ impl Vault {
         Self::open_authenticated(path, factors)
     }
 
+    /// Reads `vault_header` read-only and computes its 48-byte `SHA-384` identity commitment
+    /// prior to slot authentication (used to locate per-vault Distress PIN verifiers).
     pub fn inspect_preauth_identity_commitment(path: &Path) -> Result<[u8; 48], VaultError> {
         let conn = open_readonly_query_connection(path)?;
         Ok(read_header(&conn)?.identity_commitment())
     }
 
+    /// Overwrites all wrapped key material, salts, and nonces in `vault_header` and
+    /// `vault_key_slots` in-place with equal-length CSPRNG bytes under `BEGIN IMMEDIATE` and
+    /// `PRAGMA secure_delete = ON`, followed by `PRAGMA wal_checkpoint(TRUNCATE)`.
     pub fn shred_unlock_headers_at_path(path: &Path) -> Result<(), VaultError> {
         let mut conn = open_connection(path, false)?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -304,24 +323,47 @@ impl Vault {
                 ))
             },
         )?;
+        let mut id_salt = random_header_bytes(32)?;
+        let mut id_nonce = random_header_bytes(12)?;
         let mut identity = random_header_bytes(
             usize::try_from(header_lengths.0).map_err(|_| VaultError::AuthenticationFailed)?,
         )?;
+        let mut slots_salt = random_header_bytes(32)?;
+        let mut slots_nonce = random_header_bytes(12)?;
         let mut slots = random_header_bytes(
             usize::try_from(header_lengths.1).map_err(|_| VaultError::AuthenticationFailed)?,
         )?;
+        let mut blocks_salt = random_header_bytes(32)?;
+        let mut blocks_nonce = random_header_bytes(12)?;
         let mut blocks = random_header_bytes(
             usize::try_from(header_lengths.2).map_err(|_| VaultError::AuthenticationFailed)?,
         )?;
         let changed = transaction.execute(
             "UPDATE vault_header
-             SET wrapped_identity_seed = ?1, wrapped_slots_manifest = ?2,
-                 wrapped_blocks_manifest = ?3
+             SET identity_salt = ?1, identity_nonce = ?2, wrapped_identity_seed = ?3,
+                 slots_manifest_salt = ?4, slots_manifest_nonce = ?5, wrapped_slots_manifest = ?6,
+                 blocks_manifest_salt = ?7, blocks_manifest_nonce = ?8, wrapped_blocks_manifest = ?9
              WHERE id = 1",
-            params![identity.as_slice(), slots.as_slice(), blocks.as_slice()],
+            params![
+                id_salt.as_slice(),
+                id_nonce.as_slice(),
+                identity.as_slice(),
+                slots_salt.as_slice(),
+                slots_nonce.as_slice(),
+                slots.as_slice(),
+                blocks_salt.as_slice(),
+                blocks_nonce.as_slice(),
+                blocks.as_slice()
+            ],
         )?;
+        id_salt.zeroize();
+        id_nonce.zeroize();
         identity.zeroize();
+        slots_salt.zeroize();
+        slots_nonce.zeroize();
         slots.zeroize();
+        blocks_salt.zeroize();
+        blocks_nonce.zeroize();
         blocks.zeroize();
         if changed != 1 {
             return Err(VaultError::AuthenticationFailed);
@@ -337,13 +379,25 @@ impl Vault {
         }
         drop(statement);
         for (slot_id, length) in slot_lengths {
-            let random = random_header_bytes(
+            let mut dek_salt = random_header_bytes(32)?;
+            let mut dek_nonce = random_header_bytes(12)?;
+            let mut random = random_header_bytes(
                 usize::try_from(length).map_err(|_| VaultError::AuthenticationFailed)?,
             )?;
             transaction.execute(
-                "UPDATE vault_key_slots SET wrapped_dek = ?1 WHERE slot_id = ?2",
-                params![random.as_slice(), slot_id],
+                "UPDATE vault_key_slots
+                 SET dek_salt = ?1, dek_nonce = ?2, wrapped_dek = ?3
+                 WHERE slot_id = ?4",
+                params![
+                    dek_salt.as_slice(),
+                    dek_nonce.as_slice(),
+                    random.as_slice(),
+                    slot_id
+                ],
             )?;
+            dek_salt.zeroize();
+            dek_nonce.zeroize();
+            random.zeroize();
         }
         transaction.commit()?;
         checkpoint(&conn)
@@ -425,54 +479,9 @@ impl Vault {
         seal_recovery_seed(&recovery_seed)
     }
 
-    pub fn recover_local_with_recovery_qr(
-        path: &Path,
-        master_password: &SecretString,
-        qr_code: &str,
-        enrollment: NewSlotEnrollment<'_>,
-    ) -> Result<Self, VaultError> {
-        let recovery_seed = open_recovery_qr(qr_code)?;
-        let conn = open_connection(path, false)?;
-        let header = read_header(&conn)?;
-        let dek = unwrap_recovery_dek(
-            &recovery_seed,
-            master_password,
-            &header.wrapped_recovery,
-            &header.recovery_kdf_params,
-            &header.identity_commitment(),
-        )?;
-        let slots = read_slots(&conn)?;
-        let manifest = verify_slots_manifest(&dek, &header, &slots)?;
-        if !bool::from(manifest.recovery_seed.ct_eq(recovery_seed.expose())) {
-            return Err(VaultError::AuthenticationFailed);
-        }
-        let hybrid_seed = unwrap_hybrid_seed(&dek, &header.wrapped_identity, FORMAT_VERSION)?;
-        let public_key = derive_public_key_from_seed(&hybrid_seed);
-        verify_blocks_manifest(&conn, &dek, &header)?;
-        let slot_id = generate_uuid()?;
-        let prepared = prepare_slot(&slot_id, &enrollment, &dek, &header.identity_commitment())?;
-        let mut vault = Self {
-            conn,
-            dek,
-            hybrid_seed,
-            public_key,
-            unlocked_via_slot_id: slot_id,
-            unlocked_slot_requires_keyfile: true,
-            chaff_entries: None,
-            last_data_version: None,
-            verified_data_version: std::cell::Cell::new(None),
-            clock: HlcClock::new()?,
-            folder_clocks: std::collections::BTreeMap::new(),
-            hlc_seeded: false,
-        };
-        vault.replace_slots_after_recovery(
-            prepared,
-            enrollment.label.clone(),
-            current_unix_time()?,
-        )?;
-        Ok(vault)
-    }
-
+    /// Mints a fresh 32-byte `recovery_seed`, derives a new blind sync channel, seals a fresh
+    /// Setup Capsule under the verified Master Password, and marks all live records dirty for
+    /// initial pool materialization in the new `<data_dir>/<new_channel_id_hex>/` folder.
     pub fn rotate_recovery_kit(
         &mut self,
         current_slot_verification: UnlockFactors<'_>,
@@ -485,54 +494,32 @@ impl Vault {
                 .to_owned(),
         );
         self.reverify_current_slot(current_slot_verification)?;
+        let old_channel_id_hex = self.sync_channel_id_hex()?;
         let recovery_seed = LockedKey::generate()?;
         let header = read_header(&self.conn)?;
-        let recovery_kdf_params = match profile {
-            crate::sync::BootstrapKdfProfile::Production => KdfParams::new_default()?,
-            crate::sync::BootstrapKdfProfile::Testing => KdfParams::new_for_testing()?,
-        };
-        let wrapped_recovery = wrap_recovery_dek(
-            &recovery_seed,
-            &master_password,
-            &self.dek,
-            &recovery_kdf_params,
-            &header.identity_commitment(),
-        )?;
-        let packed_identity = pack_identity_header(
-            &header.wrapped_identity,
-            &recovery_kdf_params,
-            &wrapped_recovery,
-        )?;
         let slots = read_slots(&self.conn)?;
         let mut manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
         manifest.recovery_seed = *recovery_seed.expose();
-        let mut capsule = None;
-        if manifest
-            .sync_state
-            .as_ref()
-            .is_some_and(|state| state.channel.is_some())
-        {
-            let mut state = sync_engine::empty_sync_state(&recovery_seed)?;
-            let scanned = scan_items_filtered(&self.conn, &self.dek, None, true)?;
-            for (id, _) in scanned.records {
-                state.dirty_record_ids.insert(id);
-            }
-            let pending = sync_engine::new_recovery_capsule(
-                self,
-                &state,
-                &recovery_seed,
-                &master_password,
-                profile,
-            )?;
-            state.capsule_seq = pending.sequence;
-            state.capsule_object_id = pending.object_id;
-            state.sealed_capsule_box = pending.sealed_capsule_box.clone();
-            capsule = Some(crate::sync::CloudSyncFrame {
-                id: pending.object_id,
-                bytes: pending.bytes.clone(),
-            });
-            manifest.sync_state = Some(Box::new(state));
+        let mut state = sync_engine::initial_sync_state(
+            &recovery_seed,
+            &self.hybrid_seed,
+            &master_password,
+            profile,
+        )?;
+        let new_channel_id_hex = state.channel.blind_channel_id_hex()?;
+        let scanned = scan_items_filtered(&self.conn, &self.dek, None, true)?;
+        for (id, _) in scanned.records {
+            state.dirty_record_ids.insert(id);
         }
+        let pending = state
+            .pending_capsule
+            .as_ref()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let capsule = crate::sync::CloudSyncFrame {
+            id: pending.object_id,
+            bytes: pending.bytes.clone(),
+        };
+        *manifest.sync_state = state;
         let slots_manifest = wrap_slots_manifest(
             &self.dek,
             FORMAT_VERSION,
@@ -545,11 +532,9 @@ impl Vault {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "UPDATE vault_header
-             SET wrapped_identity_seed = ?1, slots_manifest_salt = ?2,
-                 slots_manifest_nonce = ?3, wrapped_slots_manifest = ?4
+             SET slots_manifest_salt = ?1, slots_manifest_nonce = ?2, wrapped_slots_manifest = ?3
              WHERE id = 1",
             params![
-                packed_identity.as_slice(),
                 slots_manifest.salt.as_slice(),
                 slots_manifest.nonce.as_slice(),
                 slots_manifest.ciphertext.as_slice()
@@ -560,6 +545,8 @@ impl Vault {
         let recovery_qr = seal_recovery_seed(&recovery_seed)?;
         Ok(RecoveryKitRotation {
             recovery_qr,
+            old_channel_id_hex,
+            new_channel_id_hex,
             capsule,
         })
     }
@@ -607,6 +594,9 @@ impl Vault {
         let existing = read_record_row(&transaction, &self.dek, id)?;
         if existing.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
+        }
+        if existing.trashed_at_unix.is_some() {
+            return Err(VaultError::Crypto("restore item from Trash before editing"));
         }
         let mut history = existing.password_history.clone();
         let history_cleared_hlc = existing.history_cleared_hlc;
@@ -701,16 +691,21 @@ impl Vault {
         remove_random_chaff(&transaction, &mut next_chaff, 2)?;
         let existing_chaff_count = next_chaff.len();
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
-        insert_or_update_record_row(&transaction, &self.dek, id, &updated, true)?;
+        write_record_row(&transaction, &self.dek, id, &updated, true, false)?;
+        let mut dirty_ids = Vec::with_capacity(1 + attachments.len());
+        dirty_ids.push(*id);
         for (attachment_id, attachment) in attachments {
-            insert_or_update_record_row(
+            write_record_row(
                 &transaction,
                 &self.dek,
                 &attachment_id,
                 &attachment,
                 true,
+                false,
             )?;
+            dirty_ids.push(attachment_id);
         }
+        sync_engine::mark_dirty_many(&transaction, &self.dek, &dirty_ids)?;
         churn_existing_chaff(
             &transaction,
             &self.dek,
@@ -726,6 +721,9 @@ impl Vault {
 
     pub fn clear_password_history(&mut self, id: &Uuid) -> Result<u64, VaultError> {
         let mut updated = self.get_item(id)?;
+        if updated.trashed_at_unix.is_some() {
+            return Err(VaultError::Crypto("restore item from Trash before editing"));
+        }
         let tick = self.next_hlc_tick_scoped(updated.folder_id)?;
         updated.password_history.clear();
         updated.history_cleared_hlc = tick;
@@ -1014,6 +1012,7 @@ impl Vault {
         remove_random_chaff(&transaction, &mut next_chaff, 2)?;
         let existing_chaff_count = next_chaff.len();
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        let mut dirty_ids = Vec::with_capacity(affected.len());
         for (record_id, mut record) in affected {
             let tick = next_hlc_tick_from_clocks(
                 &mut self.clock,
@@ -1030,8 +1029,10 @@ impl Vault {
                 .ok_or(VaultError::Crypto("item revision overflow"))?;
             record.hlc = record.max_hlc().max(tick);
             record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
-            insert_or_update_record_row(&transaction, &self.dek, &record_id, &record, true)?;
+            write_record_row(&transaction, &self.dek, &record_id, &record, true, false)?;
+            dirty_ids.push(record_id);
         }
+        sync_engine::mark_dirty_many(&transaction, &self.dek, &dirty_ids)?;
         churn_existing_chaff(
             &transaction,
             &self.dek,
@@ -1084,6 +1085,7 @@ impl Vault {
         remove_random_chaff(&transaction, &mut next_chaff, 2)?;
         let existing_chaff_count = next_chaff.len();
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
+        let mut dirty_ids = Vec::with_capacity(records.len());
         for (id, record) in records {
             let tick = next_hlc_tick_from_clocks(
                 &mut self.clock,
@@ -1105,8 +1107,10 @@ impl Vault {
                 .checked_add(1)
                 .ok_or(VaultError::Crypto("item revision overflow"))?;
             tombstone.updated_at_unix = record.updated_at_unix.max(now);
-            insert_or_update_record_row(&transaction, &self.dek, &id, &tombstone, true)?;
+            write_record_row(&transaction, &self.dek, &id, &tombstone, true, false)?;
+            dirty_ids.push(id);
         }
+        sync_engine::mark_dirty_many(&transaction, &self.dek, &dirty_ids)?;
         churn_existing_chaff(
             &transaction,
             &self.dek,
@@ -1151,6 +1155,9 @@ impl Vault {
         if existing.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
         }
+        if existing.trashed_at_unix.is_some() {
+            return Err(VaultError::Crypto("restore item from Trash before editing"));
+        }
         let tick = next_hlc_tick_from_clocks(
             &mut self.clock,
             &mut self.folder_clocks,
@@ -1175,7 +1182,9 @@ impl Vault {
         remove_random_chaff(&transaction, &mut next_chaff, 2)?;
         let existing_chaff_count = next_chaff.len();
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
-        insert_or_update_record_row(&transaction, &self.dek, id, &tombstone, true)?;
+        write_record_row(&transaction, &self.dek, id, &tombstone, true, false)?;
+        let mut dirty_ids = Vec::with_capacity(1 + attachments.len());
+        dirty_ids.push(*id);
         churn_existing_chaff(
             &transaction,
             &self.dek,
@@ -1203,17 +1212,20 @@ impl Vault {
                 .checked_add(1)
                 .ok_or(VaultError::Crypto("file revision overflow"))?;
             attachment_tombstone.updated_at_unix = tombstone.updated_at_unix;
-            insert_or_update_record_row(
+            write_record_row(
                 &transaction,
                 &self.dek,
                 &attachment_id,
                 &attachment_tombstone,
                 true,
+                false,
             )?;
+            dirty_ids.push(attachment_id);
             for block_id in previous_ids {
                 delete_block_row(&transaction, &block_id)?;
             }
         }
+        sync_engine::mark_dirty_many(&transaction, &self.dek, &dirty_ids)?;
         if has_attachments {
             let (block_header, pool_chaff, previous_block_total) =
                 block_snapshot.ok_or(VaultError::AuthenticationFailed)?;
@@ -1270,9 +1282,10 @@ impl Vault {
             .ok_or(VaultError::Crypto("item count overflow"))?;
         let mut ids = Vec::with_capacity(records.len());
         for (id, imported) in prepared {
-            insert_record_row(&transaction, &self.dek, &id, &imported)?;
+            write_record_row(&transaction, &self.dek, &id, &imported, false, false)?;
             ids.push(id);
         }
+        sync_engine::mark_dirty_many(&transaction, &self.dek, &ids)?;
         adjust_chaff_count(&transaction, &self.dek, &mut next_chaff, target_chaff)?;
         transaction.commit()?;
         checkpoint(&self.conn)?;
@@ -1411,36 +1424,6 @@ impl Vault {
         Ok(slot_id)
     }
 
-    fn replace_slots_after_recovery(
-        &mut self,
-        prepared: KeySlot,
-        label: String,
-        created_at_unix: i64,
-    ) -> Result<(), VaultError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let header = read_header(&transaction)?;
-        let slots = read_slots(&transaction)?;
-        let mut manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
-        transaction.execute("DELETE FROM vault_key_slots", [])?;
-        insert_slot(&transaction, &prepared)?;
-        manifest.slots.clear();
-        manifest.slots.push(SlotMetadata {
-            slot_id: prepared.slot_id,
-            label,
-            created_at_unix,
-        });
-        refresh_slots_manifest(
-            &transaction,
-            &self.dek,
-            &header.identity_commitment(),
-            &manifest,
-        )?;
-        transaction.commit()?;
-        checkpoint(&self.conn)
-    }
-
     pub fn revoke_slot(
         &mut self,
         current_slot_verification: UnlockFactors<'_>,
@@ -1516,33 +1499,10 @@ impl Vault {
         };
         let slot_id = self.reverify_current_slot(verification_factors)?;
         let profile = sync_engine::rotation_profile(&updated_enrollment.kdf_params);
-        let sync_capsule =
+        let (mut rotation_sync_state, sync_capsule) =
             sync_engine::seal_rotation_capsule(self, updated_enrollment.master_password, profile)?;
-        let mut rotation_sync_state = if sync_capsule.is_some() {
-            Some(self.sync_state()?)
-        } else {
-            None
-        };
         let header = read_header(&self.conn)?;
         let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
-        let recovery_seed = self.recovery_seed()?;
-        let recovery_kdf_params = KdfParams::with_costs(
-            updated_enrollment.kdf_params.m_cost_kib,
-            updated_enrollment.kdf_params.t_cost,
-            updated_enrollment.kdf_params.p_cost,
-        )?;
-        let wrapped_recovery = wrap_recovery_dek(
-            &recovery_seed,
-            updated_enrollment.master_password,
-            &self.dek,
-            &recovery_kdf_params,
-            &header.identity_commitment(),
-        )?;
-        let packed_identity = pack_identity_header(
-            &header.wrapped_identity,
-            &recovery_kdf_params,
-            &wrapped_recovery,
-        )?;
         let mut prepared_slots = Vec::new();
         for slot in &slots {
             let Some(metadata) = manifest
@@ -1609,13 +1569,6 @@ impl Vault {
             .find(|slot| slot.slot_id == slot_id)
             .map(|slot| slot.factor_mask & FACTOR_KEYFILE != 0)
             .ok_or(VaultError::AuthenticationFailed)?;
-        if transaction.execute(
-            "UPDATE vault_header SET wrapped_identity_seed = ?1 WHERE id = 1",
-            params![packed_identity.as_slice()],
-        )? != 1
-        {
-            return Err(VaultError::AuthenticationFailed);
-        }
         for prepared in &prepared_slots {
             update_slot(&transaction, prepared)?;
         }
@@ -1626,10 +1579,8 @@ impl Vault {
         {
             metadata.label = updated_enrollment.label.clone();
         }
-        if let Some(state) = &mut rotation_sync_state {
-            state.pending_capsule = sync_capsule.clone();
-            manifest.sync_state = Some(Box::new(state.clone()));
-        }
+        rotation_sync_state.pending_capsule = Some(sync_capsule);
+        *manifest.sync_state = rotation_sync_state;
         refresh_slots_manifest(
             &transaction,
             &self.dek,
@@ -1644,9 +1595,19 @@ impl Vault {
         Ok(CredentialRotation { slot_id })
     }
 
-    pub fn personal_sync_channel_id(&self) -> Result<SyncChannelId, VaultError> {
-        let header = read_header(&self.conn)?;
-        derive_personal_sync_channel_id(&self.dek, &header.identity_commitment())
+    pub fn shared_folder_object_bytes(&self, folder_id: &Uuid) -> Result<u32, VaultError> {
+        let (_, folder) = self.folder_record(folder_id)?;
+        let meta = folder
+            .shared_folder
+            .as_ref()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        if let Some(required_object_bytes) = meta.required_upgrade_object_bytes {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
+        meta.epoch_anchor.validate()?;
+        Ok(meta.epoch_anchor.object_bytes)
     }
 
     pub fn shared_folder_discovery_key(
@@ -1658,12 +1619,17 @@ impl Vault {
             .shared_folder
             .as_ref()
             .ok_or(VaultError::AuthenticationFailed)?;
+        meta.epoch_anchor.validate()?;
         let steps = meta
             .key_epoch
             .checked_sub(1)
             .ok_or(VaultError::AuthenticationFailed)?;
-        let epoch_one_anchor = crate::pqc::advance_epoch_token(&meta.epoch_anchor, steps);
-        crate::sync::shared_channel_discovery_key(folder_id, &epoch_one_anchor)
+        let epoch_one_anchor = crate::pqc::advance_epoch_token(&meta.epoch_anchor.token, steps);
+        crate::sync::shared_channel_discovery_key(
+            folder_id,
+            &epoch_one_anchor,
+            meta.epoch_anchor.object_bytes,
+        )
     }
 
     pub fn shared_folder_sync_channel_id(
@@ -1675,12 +1641,17 @@ impl Vault {
             .shared_folder
             .as_ref()
             .ok_or(VaultError::AuthenticationFailed)?;
+        meta.epoch_anchor.validate()?;
         let steps = meta
             .key_epoch
             .checked_sub(1)
             .ok_or(VaultError::AuthenticationFailed)?;
-        let epoch_one_anchor = crate::pqc::advance_epoch_token(&meta.epoch_anchor, steps);
-        derive_shared_folder_sync_channel_id(folder_id, &epoch_one_anchor)
+        let epoch_one_anchor = crate::pqc::advance_epoch_token(&meta.epoch_anchor.token, steps);
+        derive_shared_folder_sync_channel_id(
+            folder_id,
+            &epoch_one_anchor,
+            meta.epoch_anchor.object_bytes,
+        )
     }
 
     pub fn public_key(&self) -> &HybridPublicKey {
@@ -1881,6 +1852,8 @@ impl Vault {
             }
         }
         Ok(SyncWirePayload {
+            device_metadata: SyncDeviceMetadata::default(),
+            notices: Vec::new(),
             records: std::mem::take(&mut records.0),
             files,
         })
@@ -2493,17 +2466,21 @@ impl Vault {
         let mut next_chaff = scanned.chaff;
         let mut item_ids = Vec::new();
         let mut file_ids = Vec::new();
+        let mut dirty_ids = Vec::with_capacity(entries.len() + incoming_files);
         for (id, record) in prepared_entries {
-            insert_record_row(&transaction, &self.dek, &id, &record)?;
+            write_record_row(&transaction, &self.dek, &id, &record, false, false)?;
             item_ids.push(id);
+            dirty_ids.push(id);
         }
         for (id, record, block_ids, envelopes) in prepared_files {
-            insert_record_row(&transaction, &self.dek, &id, &record)?;
+            write_record_row(&transaction, &self.dek, &id, &record, false, false)?;
             for (block_id, envelope) in block_ids.iter().zip(&envelopes) {
                 insert_block_row(&transaction, block_id, envelope)?;
             }
             file_ids.push(id);
+            dirty_ids.push(id);
         }
+        sync_engine::mark_dirty_many(&transaction, &self.dek, &dirty_ids)?;
         adjust_chaff_count(&transaction, &self.dek, &mut next_chaff, target_chaff)?;
         if incoming_files > 0 {
             let (header, pool_chaff, previous_block_total) =
@@ -2574,6 +2551,9 @@ impl Vault {
             .ok_or(VaultError::ItemNotFound(parent_id))?;
         if parent.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(parent_id));
+        }
+        if parent.trashed_at_unix.is_some() {
+            return Err(VaultError::Crypto("restore item from Trash before editing"));
         }
         if enforce_count_limit
             && self.attachment_count_for(&parent_id, excluding_file_id)? >= MAX_ATTACHMENTS_PER_ITEM
@@ -2699,6 +2679,7 @@ impl Vault {
         let scanned = scan_items_filtered(&transaction, &self.dek, None, true)?;
         let now = current_unix_time()?;
         let mut found = false;
+        let mut dirty_ids = Vec::new();
         for (record_id, mut record) in scanned.records {
             if &record_id == folder_id {
                 if record.kind != RecordKind::PersonalFolder {
@@ -2711,7 +2692,8 @@ impl Vault {
                     .checked_add(1)
                     .ok_or(VaultError::Crypto("item revision overflow"))?;
                 tombstone.updated_at_unix = now.max(record.updated_at_unix);
-                insert_or_update_record_row(&transaction, &self.dek, &record_id, &tombstone, true)?;
+                write_record_row(&transaction, &self.dek, &record_id, &tombstone, true, false)?;
+                dirty_ids.push(record_id);
             } else if record.kind == RecordKind::Real
                 && record.personal_folder_id == Some(*folder_id)
             {
@@ -2730,12 +2712,14 @@ impl Vault {
                 record.hlc = record.max_hlc().max(item_tick);
                 record.updated_at_unix = now.max(record.updated_at_unix);
                 record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
-                insert_or_update_record_row(&transaction, &self.dek, &record_id, &record, true)?;
+                write_record_row(&transaction, &self.dek, &record_id, &record, true, false)?;
+                dirty_ids.push(record_id);
             }
         }
         if !found {
             return Err(VaultError::FolderNotFound(*folder_id));
         }
+        sync_engine::mark_dirty_many(&transaction, &self.dek, &dirty_ids)?;
         remove_random_chaff(&transaction, &mut next_chaff, 2)?;
         let existing_chaff_count = next_chaff.len();
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
@@ -2757,12 +2741,17 @@ impl Vault {
         let folder_id = generate_uuid()?;
         let fek = LockedKey::generate()?;
         let epoch_root = crate::pqc::folder_epoch_root(&self.hybrid_seed, &folder_id)?;
-        let epoch_anchor = crate::pqc::advance_epoch_token(&epoch_root, MAX_FOLDER_EPOCHS - 1);
+        let epoch_anchor = SharedEpochAnchor {
+            token: crate::pqc::advance_epoch_token(&epoch_root, MAX_FOLDER_EPOCHS - 1),
+            object_bytes: SYNC_OBJECT_BYTES_V1,
+        };
         let owner_fingerprint = self.public_key.short_fingerprint();
+        let owner_bundle = RecipientKeyBundle::from_public_key(&self.public_key);
         let owner = crate::sharing::FolderMember {
             label: "owner".into(),
             fingerprint: owner_fingerprint.clone(),
-            bundle: RecipientKeyBundle::from_public_key(&self.public_key),
+            max_supported_object_bytes: owner_bundle.max_supported_object_bytes,
+            bundle: owner_bundle,
         };
         let meta = SharedFolderMeta {
             key_epoch: 1,
@@ -2770,6 +2759,7 @@ impl Vault {
             fek_base64: STANDARD_NO_PAD.encode(fek.expose()),
             epoch_anchor,
             members: vec![owner],
+            required_upgrade_object_bytes: None,
         };
         let record = VaultRecord {
             kind: RecordKind::SharedFolder,
@@ -2823,7 +2813,18 @@ impl Vault {
             .clone()
             .ok_or(VaultError::FolderNotFound(*folder_id))?;
         self.require_folder_owner(&meta)?;
+        if let Some(required_object_bytes) = meta.required_upgrade_object_bytes {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
+        meta.epoch_anchor.validate()?;
         let public_key = recipient.to_public_key()?;
+        if recipient.max_supported_object_bytes < meta.epoch_anchor.object_bytes {
+            return Err(VaultError::Crypto(
+                "recipient does not support this shared folder's storage format",
+            ));
+        }
         let fingerprint = public_key.short_fingerprint();
         if meta.members.len() >= MAX_FOLDER_MEMBERS
             || meta
@@ -2838,15 +2839,17 @@ impl Vault {
         meta.members.push(crate::sharing::FolderMember {
             label: member_label.to_owned(),
             fingerprint,
+            max_supported_object_bytes: recipient.max_supported_object_bytes,
             bundle: recipient.clone(),
         });
+        let object_bytes = meta.epoch_anchor.object_bytes;
         let grant = grant_from_meta(*folder_id, &existing.title, &meta);
         let sealed_grant = crate::sharing::sealed_owner_folder_grant(
             &self.hybrid_seed,
             &self.public_key,
             &public_key,
             &grant,
-            b"coyote:v1:cnsa2:folder-invite-v1",
+            &folder_invite_aad(object_bytes),
         )?;
         let mut updated = existing;
         updated.shared_folder = Some(meta);
@@ -2858,6 +2861,7 @@ impl Vault {
         self.update_covered(&record_id, &updated)?;
         Ok(FolderInviteEnvelope {
             version: FORMAT_VERSION,
+            object_bytes,
             sealed_grant,
         })
     }
@@ -2866,14 +2870,19 @@ impl Vault {
         &mut self,
         invite: &FolderInviteEnvelope,
     ) -> Result<Uuid, VaultError> {
-        if invite.version != FORMAT_VERSION {
+        if invite.version != FORMAT_VERSION || !is_valid_object_bytes_shape(invite.object_bytes) {
             return Err(VaultError::AuthenticationFailed);
         }
-        let padded =
-            self.open_shared_payload(&invite.sealed_grant, b"coyote:v1:cnsa2:folder-invite-v1")?;
+        let padded = self.open_shared_payload(
+            &invite.sealed_grant,
+            &folder_invite_aad(invite.object_bytes),
+        )?;
         let serialized = unpad_payload(&padded)?;
         let grant: FolderKeyGrant =
             serde_json::from_slice(serialized).map_err(|_| VaultError::AuthenticationFailed)?;
+        if grant.object_bytes != invite.object_bytes {
+            return Err(VaultError::AuthenticationFailed);
+        }
         validate_folder_grant(
             &grant,
             &grant.folder_id,
@@ -2905,7 +2914,7 @@ impl Vault {
                         &grant.epoch_token,
                         grant.key_epoch - existing_meta.key_epoch,
                     )
-                    .ct_eq(&existing_meta.epoch_anchor),
+                    .ct_eq(&existing_meta.epoch_anchor.token),
                 )
             {
                 return Err(VaultError::AuthenticationFailed);
@@ -2917,12 +2926,37 @@ impl Vault {
         } else {
             1
         };
+        if let Err(VaultError::UpdateRequired {
+            required_object_bytes,
+        }) = ensure_supported_object_bytes(grant.object_bytes)
+        {
+            if let Some(mut existing) = existing_record
+                && let Some(meta) = existing.shared_folder.as_mut()
+            {
+                meta.required_upgrade_object_bytes = Some(
+                    meta.required_upgrade_object_bytes
+                        .map_or(required_object_bytes, |prev| {
+                            prev.max(required_object_bytes)
+                        }),
+                );
+                existing.revision = next_revision;
+                existing.hlc = self.next_hlc_tick_scoped(Some(folder_id))?;
+                self.update_covered(&folder_id, &existing)?;
+            }
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
         let meta = SharedFolderMeta {
             key_epoch: grant.key_epoch,
             owner_fingerprint: grant.owner_fingerprint.clone(),
             fek_base64: grant.fek_base64.clone(),
-            epoch_anchor: grant.epoch_token,
+            epoch_anchor: SharedEpochAnchor {
+                token: grant.epoch_token,
+                object_bytes: grant.object_bytes,
+            },
             members: grant.members.clone(),
+            required_upgrade_object_bytes: None,
         };
         let record = VaultRecord {
             kind: RecordKind::SharedFolder,
@@ -2968,6 +3002,12 @@ impl Vault {
             .clone()
             .ok_or(VaultError::FolderNotFound(*folder_id))?;
         self.require_folder_owner(&meta)?;
+        if let Some(required_object_bytes) = meta.required_upgrade_object_bytes {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
+        meta.epoch_anchor.validate()?;
         if meta.owner_fingerprint == member_fingerprint {
             return Err(VaultError::Crypto("cannot revoke the folder owner"));
         }
@@ -2987,7 +3027,7 @@ impl Vault {
         let fek = LockedKey::generate()?;
         meta.fek_base64 = STANDARD_NO_PAD.encode(fek.expose());
         let root = crate::pqc::folder_epoch_root(&self.hybrid_seed, folder_id)?;
-        meta.epoch_anchor =
+        meta.epoch_anchor.token =
             crate::pqc::advance_epoch_token(&root, MAX_FOLDER_EPOCHS - meta.key_epoch);
         let mut updated = existing;
         updated.shared_folder = Some(meta);
@@ -3009,6 +3049,13 @@ impl Vault {
             .shared_folder
             .as_ref()
             .ok_or(VaultError::FolderNotFound(*folder_id))?;
+        if let Some(required_object_bytes) = meta.required_upgrade_object_bytes {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
+        meta.epoch_anchor.validate()?;
+        let object_bytes = meta.epoch_anchor.object_bytes;
         let fek = locked_fek(meta)?;
         let grant = grant_from_meta(*folder_id, &folder.title, meta);
         let mut recipient_grants = Vec::with_capacity(meta.members.len());
@@ -3020,7 +3067,7 @@ impl Vault {
                     &self.public_key,
                     &recipient,
                     &grant,
-                    &folder_grant_aad(*folder_id, meta.key_epoch),
+                    &folder_grant_aad(*folder_id, meta.key_epoch, object_bytes),
                 )?);
             }
         }
@@ -3039,10 +3086,17 @@ impl Vault {
             fek.expose(),
             b"coyote:v1:cnsa2:shared-folder-sync-subkey",
             &padded,
-            &shared_sync_aad(FORMAT_VERSION, folder_id, meta.key_epoch, &grant_hash),
+            &shared_sync_aad(
+                FORMAT_VERSION,
+                object_bytes,
+                folder_id,
+                meta.key_epoch,
+                &grant_hash,
+            ),
         )?;
         Ok(SharedFolderSyncBundle {
             version: FORMAT_VERSION,
+            object_bytes,
             folder_id: *folder_id,
             key_epoch: meta.key_epoch,
             recipient_grants,
@@ -3055,6 +3109,7 @@ impl Vault {
         bundle: &SharedFolderSyncBundle,
     ) -> Result<SyncMergeReport, VaultError> {
         if bundle.version != FORMAT_VERSION
+            || !is_valid_object_bytes_shape(bundle.object_bytes)
             || bundle.recipient_grants.len() > MAX_FOLDER_MEMBERS + 1
         {
             return Err(VaultError::AuthenticationFailed);
@@ -3067,11 +3122,17 @@ impl Vault {
             .shared_folder
             .as_ref()
             .ok_or(VaultError::AuthenticationFailed)?;
+        if let Some(required_object_bytes) = local_meta.required_upgrade_object_bytes {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
         if bundle.key_epoch < local_meta.key_epoch {
             return Err(VaultError::AuthenticationFailed);
         }
         let accepted_grant = if bundle.recipient_grants.is_empty() {
             if bundle.key_epoch != local_meta.key_epoch
+                || bundle.object_bytes != local_meta.epoch_anchor.object_bytes
                 || !local_meta
                     .members
                     .iter()
@@ -3086,13 +3147,16 @@ impl Vault {
             for grant in &bundle.recipient_grants {
                 let Ok(padded) = self.open_shared_payload(
                     grant,
-                    &folder_grant_aad(bundle.folder_id, bundle.key_epoch),
+                    &folder_grant_aad(bundle.folder_id, bundle.key_epoch, bundle.object_bytes),
                 ) else {
                     continue;
                 };
                 let serialized = unpad_payload(&padded)?;
                 let candidate: FolderKeyGrant = serde_json::from_slice(serialized)
                     .map_err(|_| VaultError::AuthenticationFailed)?;
+                if candidate.object_bytes != bundle.object_bytes {
+                    return Err(VaultError::AuthenticationFailed);
+                }
                 validate_folder_grant(
                     &candidate,
                     &bundle.folder_id,
@@ -3111,7 +3175,7 @@ impl Vault {
                             &candidate.epoch_token,
                             bundle.key_epoch - local_meta.key_epoch,
                         )
-                        .ct_eq(&local_meta.epoch_anchor),
+                        .ct_eq(&local_meta.epoch_anchor.token),
                     )
                 {
                     return Err(VaultError::AuthenticationFailed);
@@ -3121,7 +3185,22 @@ impl Vault {
             }
             Some(accepted.ok_or(VaultError::AuthenticationFailed)?)
         };
-        let meta = if let Some(grant) = accepted_grant.as_ref() {
+        if !SUPPORTED_OBJECT_BYTES.contains(&bundle.object_bytes) {
+            let mut paused_meta = local_meta.clone();
+            paused_meta.required_upgrade_object_bytes = Some(bundle.object_bytes);
+            let mut paused_record = local_folder_record;
+            paused_record.shared_folder = Some(paused_meta);
+            paused_record.revision = paused_record
+                .revision
+                .checked_add(1)
+                .ok_or(VaultError::Crypto("item revision overflow"))?;
+            paused_record.hlc = self.next_hlc_tick_scoped(Some(bundle.folder_id))?;
+            self.update_covered(&local_folder_id, &paused_record)?;
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes: bundle.object_bytes,
+            });
+        }
+        let mut meta = if let Some(grant) = accepted_grant.as_ref() {
             let members = if bundle.key_epoch == local_meta.key_epoch {
                 let drops_existing = local_meta.members.iter().any(|existing| {
                     grant
@@ -3150,15 +3229,16 @@ impl Vault {
                 key_epoch: grant.key_epoch,
                 owner_fingerprint: grant.owner_fingerprint.clone(),
                 fek_base64: grant.fek_base64.clone(),
-                epoch_anchor: grant.epoch_token,
+                epoch_anchor: SharedEpochAnchor {
+                    token: grant.epoch_token,
+                    object_bytes: grant.object_bytes,
+                },
                 members,
+                required_upgrade_object_bytes: local_meta.required_upgrade_object_bytes,
             }
         } else {
             local_meta.clone()
         };
-        let folder_changed = accepted_grant
-            .as_ref()
-            .is_some_and(|grant| meta != *local_meta || local_folder_record.title != grant.name);
         let fek = locked_fek(&meta)?;
         validate_sync_ciphertext(&bundle.encrypted_items.ciphertext)?;
         let grant_hash = grants_sha384(&bundle.recipient_grants)?;
@@ -3168,6 +3248,7 @@ impl Vault {
             &bundle.encrypted_items,
             &shared_sync_aad(
                 FORMAT_VERSION,
+                bundle.object_bytes,
                 &bundle.folder_id,
                 bundle.key_epoch,
                 &grant_hash,
@@ -3176,6 +3257,35 @@ impl Vault {
         let serialized = unpad_sync_bytes(&padded)?;
         let wire: SyncWirePayload =
             serde_json::from_slice(serialized).map_err(|_| VaultError::AuthenticationFailed)?;
+        wire.device_metadata.validate()?;
+        if wire.notices.len() > 16 {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let mut required_upgrade: Option<u32> = None;
+        for notice in &wire.notices {
+            match notice.validate_supported() {
+                Ok(()) => {}
+                Err(VaultError::UpdateRequired {
+                    required_object_bytes,
+                }) => {
+                    required_upgrade =
+                        Some(required_upgrade.map_or(required_object_bytes, |prev| {
+                            prev.max(required_object_bytes)
+                        }));
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if let Some(req) = required_upgrade {
+            meta.required_upgrade_object_bytes = Some(
+                meta.required_upgrade_object_bytes
+                    .map_or(req, |prev| prev.max(req)),
+            );
+        }
+        let folder_changed = required_upgrade.is_some()
+            || accepted_grant.as_ref().is_some_and(|grant| {
+                meta != *local_meta || local_folder_record.title != grant.name
+            });
         let decoded_files = decode_wire_files(&wire, false)?;
         let mut candidate_personal_clock = self.clock.clone();
         let mut candidate_folder_clocks = self.folder_clocks.clone();
@@ -3250,10 +3360,12 @@ impl Vault {
                 MergeOutcome::Unchanged => report.unchanged += 1,
             }
         }
-        if let (Some(grant), Some(hlc)) = (accepted_grant, folder_hlc) {
+        if let Some(hlc) = folder_hlc {
             let mut folder_record = local_folder_record;
+            if let Some(grant) = accepted_grant {
+                folder_record.title = grant.name.clone();
+            }
             folder_record.shared_folder = Some(meta);
-            folder_record.title = grant.name.clone();
             folder_record.hlc = hlc;
             folder_record.revision = folder_record
                 .revision
@@ -3291,6 +3403,11 @@ impl Vault {
         self.hlc_seeded = true;
         checkpoint(&self.conn)?;
         self.set_chaff_snapshot(next_chaff)?;
+        if let Some(required_object_bytes) = required_upgrade {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
         Ok(report)
     }
 
@@ -3622,11 +3739,15 @@ fn scan_metadata(
         return Err(VaultError::AuthenticationFailed);
     }
     for summary in &mut output.real {
-        summary.attachment_count = output
-            .attachment_parents
-            .iter()
-            .filter(|(parent, trashed)| *parent == Some(summary.id) && !trashed)
-            .count();
+        summary.attachment_count = if summary.trashed_at_unix.is_some() {
+            0
+        } else {
+            output
+                .attachment_parents
+                .iter()
+                .filter(|(parent, trashed)| *parent == Some(summary.id) && !trashed)
+                .count()
+        };
     }
     if output.index.len() + output.chaff.len() == 0
         || !(output.index.len() + output.chaff.len()).is_multiple_of(CHAFF_BUCKET_QUANTUM)
@@ -4295,25 +4416,6 @@ fn sqlite_data_version(conn: &Connection) -> Result<i64, VaultError> {
         .map_err(VaultError::from)
 }
 
-fn pack_identity_header(
-    identity: &DerivedAeadEnvelope,
-    recovery_params: &KdfParams,
-    recovery: &DerivedAeadEnvelope,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let mut packed = Zeroizing::new(Vec::with_capacity(276));
-    packed.extend_from_slice(&identity.salt);
-    packed.extend_from_slice(&identity.nonce);
-    packed.extend_from_slice(&identity.ciphertext);
-    packed.extend_from_slice(&recovery_params.canonical_bytes());
-    packed.extend_from_slice(&recovery.salt);
-    packed.extend_from_slice(&recovery.nonce);
-    packed.extend_from_slice(&recovery.ciphertext);
-    if identity.ciphertext.len() != 112 || recovery.ciphertext.len() != 48 || packed.len() != 276 {
-        return Err(VaultError::Crypto("invalid recovery header length"));
-    }
-    Ok(packed)
-}
-
 fn random_header_bytes(length: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     if length == 0 || length > MAX_RECORD_CIPHERTEXT_BYTES {
         return Err(VaultError::AuthenticationFailed);
@@ -4340,20 +4442,23 @@ fn initialize_with_enrollment(
     path: &Path,
     enrollment: &NewSlotEnrollment<'_>,
 ) -> Result<Vault, VaultError> {
-    initialize_with_identity(
-        path,
-        enrollment,
-        LockedHybridSeed::generate()?,
-        None,
-        LockedKey::generate()?,
-    )
+    let hybrid_seed = LockedHybridSeed::generate()?;
+    let recovery_seed = LockedKey::generate()?;
+    let profile = sync_engine::rotation_profile(&enrollment.kdf_params);
+    let sync_state = sync_engine::initial_sync_state(
+        &recovery_seed,
+        &hybrid_seed,
+        enrollment.master_password,
+        profile,
+    )?;
+    initialize_with_identity(path, enrollment, hybrid_seed, sync_state, recovery_seed)
 }
 
 fn initialize_with_identity(
     path: &Path,
     enrollment: &NewSlotEnrollment<'_>,
     hybrid_seed: LockedHybridSeed,
-    sync_state: Option<crate::sync::CloudSyncState>,
+    sync_state: crate::sync::CloudSyncState,
     recovery_seed: LockedKey,
 ) -> Result<Vault, VaultError> {
     let dek = LockedKey::generate()?;
@@ -4362,20 +4467,6 @@ fn initialize_with_identity(
     let created_at_unix = current_unix_time()?;
     let wrapped_identity = wrap_hybrid_seed(&dek, &hybrid_seed, FORMAT_VERSION)?;
     let commitment = identity_envelope_commitment(FORMAT_VERSION, &wrapped_identity);
-    let recovery_kdf_params = KdfParams::with_costs(
-        enrollment.kdf_params.m_cost_kib,
-        enrollment.kdf_params.t_cost,
-        enrollment.kdf_params.p_cost,
-    )?;
-    let wrapped_recovery = wrap_recovery_dek(
-        &recovery_seed,
-        enrollment.master_password,
-        &dek,
-        &recovery_kdf_params,
-        &commitment,
-    )?;
-    let packed_identity =
-        pack_identity_header(&wrapped_identity, &recovery_kdf_params, &wrapped_recovery)?;
     let slot = prepare_slot(&slot_id, enrollment, &dek, &commitment)?;
     let unlocked_slot_requires_keyfile = slot.factor_mask & FACTOR_KEYFILE != 0;
     let slots = vec![slot];
@@ -4388,7 +4479,7 @@ fn initialize_with_identity(
             label: enrollment.label.clone(),
             created_at_unix,
         }],
-        sync_state: sync_state.map(Box::new),
+        sync_state: Box::new(sync_state),
     };
     let slots_manifest = wrap_slots_manifest(&dek, FORMAT_VERSION, &manifest, &commitment, &hash)?;
     let mut block_ids = Vec::with_capacity(BLOCK_BUCKET_QUANTUM);
@@ -4419,7 +4510,6 @@ fn initialize_with_identity(
         &wrapped_identity,
         &slots_manifest,
         &blocks_manifest,
-        &packed_identity,
     )?;
     for slot in &slots {
         insert_slot(&transaction, slot)?;
@@ -4634,7 +4724,6 @@ fn insert_header(
     wrapped_identity: &DerivedAeadEnvelope,
     slots_manifest: &DerivedAeadEnvelope,
     blocks_manifest: &DerivedAeadEnvelope,
-    packed_identity: &[u8],
 ) -> Result<(), VaultError> {
     transaction.execute(
         "INSERT INTO vault_header (
@@ -4645,7 +4734,7 @@ fn insert_header(
         params![
             wrapped_identity.salt.as_slice(),
             wrapped_identity.nonce.as_slice(),
-            packed_identity,
+            wrapped_identity.ciphertext.as_slice(),
             slots_manifest.salt.as_slice(),
             slots_manifest.nonce.as_slice(),
             slots_manifest.ciphertext,
@@ -4754,58 +4843,18 @@ fn read_header(conn: &Connection) -> Result<Header, VaultError> {
         wrapped_blocks,
     ) = row;
     if version != i64::from(FORMAT_VERSION)
-        || wrapped_identity.len() != 276
+        || wrapped_identity.len() != 96 + 16
         || !valid_manifest_ciphertext(&wrapped_manifest)
         || !valid_manifest_ciphertext(&wrapped_blocks)
     {
         return Err(VaultError::AuthenticationFailed);
     }
-    let packed_salt = bytes_to_array::<32>(
-        wrapped_identity
-            .get(..32)
-            .ok_or(VaultError::AuthenticationFailed)?,
-    )?;
-    let packed_nonce = bytes_to_array::<12>(
-        wrapped_identity
-            .get(32..44)
-            .ok_or(VaultError::AuthenticationFailed)?,
-    )?;
-    if !bool::from(packed_salt.as_slice().ct_eq(identity_salt.as_slice()))
-        || !bool::from(packed_nonce.as_slice().ct_eq(identity_nonce.as_slice()))
-    {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let recovery_kdf_params = KdfParams::from_canonical_bytes(
-        wrapped_identity
-            .get(156..184)
-            .ok_or(VaultError::AuthenticationFailed)?,
-    )?;
     Ok(Header {
         wrapped_identity: DerivedAeadEnvelope {
-            salt: packed_salt,
-            nonce: packed_nonce,
-            ciphertext: wrapped_identity
-                .get(44..156)
-                .ok_or(VaultError::AuthenticationFailed)?
-                .to_vec(),
+            salt: bytes_to_array(&identity_salt)?,
+            nonce: bytes_to_array(&identity_nonce)?,
+            ciphertext: wrapped_identity,
         },
-        wrapped_recovery: DerivedAeadEnvelope {
-            salt: bytes_to_array(
-                wrapped_identity
-                    .get(184..216)
-                    .ok_or(VaultError::AuthenticationFailed)?,
-            )?,
-            nonce: bytes_to_array(
-                wrapped_identity
-                    .get(216..228)
-                    .ok_or(VaultError::AuthenticationFailed)?,
-            )?,
-            ciphertext: wrapped_identity
-                .get(228..276)
-                .ok_or(VaultError::AuthenticationFailed)?
-                .to_vec(),
-        },
-        recovery_kdf_params,
         slots_manifest: DerivedAeadEnvelope {
             salt: bytes_to_array(&manifest_salt)?,
             nonce: bytes_to_array(&manifest_nonce)?,
@@ -5214,10 +5263,11 @@ fn validate_sync_ciphertext(ciphertext: &[u8]) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn folder_grant_aad(folder_id: Uuid, key_epoch: u64) -> Vec<u8> {
+fn folder_grant_aad(folder_id: Uuid, key_epoch: u64, object_bytes: u32) -> Vec<u8> {
     let mut aad = Vec::new();
     aad.extend_from_slice(b"coyote:v1:cnsa2:folder-grant-aad:");
     aad.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    aad.extend_from_slice(&object_bytes.to_le_bytes());
     aad.extend_from_slice(folder_id.as_bytes());
     aad.extend_from_slice(&key_epoch.to_le_bytes());
     aad
@@ -5288,6 +5338,10 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
                 .as_ref()
                 .ok_or(VaultError::AuthenticationFailed)?;
             if !(1..=MAX_FOLDER_EPOCHS).contains(&meta.key_epoch)
+                || !is_valid_object_bytes_shape(meta.epoch_anchor.object_bytes)
+                || meta
+                    .required_upgrade_object_bytes
+                    .is_some_and(|bytes| !is_valid_object_bytes_shape(bytes))
                 || meta.members.is_empty()
                 || meta.members.len() > MAX_FOLDER_MEMBERS
             {
@@ -5297,6 +5351,11 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
             let mut fingerprints = std::collections::BTreeSet::new();
             for member in &meta.members {
                 validate_slot_label(&member.label).map_err(|_| VaultError::AuthenticationFailed)?;
+                if member.max_supported_object_bytes != member.bundle.max_supported_object_bytes
+                    || member.max_supported_object_bytes < meta.epoch_anchor.object_bytes
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
                 let public_key = member
                     .bundle
                     .to_public_key()

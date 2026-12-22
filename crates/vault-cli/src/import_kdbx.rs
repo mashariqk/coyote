@@ -1,6 +1,18 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Hardened KeePassXC (`.kdbx` v3.1 / v4.x) importer for `coyote-vault-cli`.
+//!
+//! Security & DoS-resistance invariants:
+//! - Pre-validates outer `.kdbx` binary headers (`VariantDictionary` KDF memory, iteration,
+//!   parallelism, and AES-KDF round bounds) **before** invoking `keepass::Database::open` so
+//!   crafted `.kdbx` files cannot trigger pre-authentication CPU or OOM exhaustion.
+//! - Rejects path overlap between `.kdbx` inputs/keyfiles and Coyote `.vault` caches, `.key`
+//!   Device Keys, or Vault Data Folders.
+//! - Enforces attachment limits (`<= 8` files per item, `<= 4 MiB` per file, `<= 256 MiB` total),
+//!   strips terminal/bidirectional control characters, and imports all records + attachments in
+//!   one batched transaction (`Vault::import_entries_with_attachments`).
+
 use std::{
     fs::File,
     io::{Cursor, IsTerminal, Read},
@@ -86,6 +98,8 @@ struct ImportStats {
     truncated_fields: usize,
 }
 
+/// Validates that `.kdbx` and optional `.kdbx` keyfile inputs are bounded regular files that do
+/// not overlap the active Coyote SQLite cache or any `.key` Device Key file.
 pub fn validate_kdbx_paths(
     kdbx_path: &Path,
     kdbx_keyfile: Option<&Path>,
@@ -96,11 +110,7 @@ pub fn validate_kdbx_paths(
     if paths_overlap(kdbx_path, vault_path) {
         bail!("KDBX input must not overlap the Coyote vault");
     }
-    let mut protected = cli_keyfiles.to_vec();
-    let default_keyfile = PathBuf::from(crate::DEFAULT_KEYFILE);
-    if default_keyfile.exists() && !protected.contains(&default_keyfile) {
-        protected.push(default_keyfile);
-    }
+    let protected = cli_keyfiles.to_vec();
     for coyote_keyfile in &protected {
         if paths_overlap(kdbx_path, coyote_keyfile) {
             bail!("KDBX input must not overlap a Coyote keyfile");

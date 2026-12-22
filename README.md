@@ -50,13 +50,13 @@ cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --
 ```
 
 ### What You Get in the UI
-- **Two-Factor by Default, Zero Loose `.key` Files:** New vaults generate a 512-bit device key sealed directly into macOS Keychain, Windows DPAPI, or Linux Secret Service (with automatic `.key` fallback on headless Linux).
-- **Permanent Two-Factor Unlock:** Every human and YubiKey slot requires the Master Password and a random 512-bit device key. YubiKeys add hardware presence; they never replace the `.key`. Sealed OS-keychain storage is the default, with an explicit `0600` file fallback.
-- **One Immutable Recovery Kit:** A 37-byte `CYQ1` payload contains a version, a 256-bit recovery seed, and CRC-32—no password-derived material. Password-bound local and Cloud Sync capsules use the current Master Password, so password changes keep the same printed kit valid while rejecting the old password. Recovery-kit rotation changes the seed and cuts over to a new blind sync channel.
-- **Biometric & Hardware Unlock:** Touch ID, Windows Hello, Linux fingerprint/Polkit, YubiKey OTP, and FIDO2 `hmac-secret` add convenience or presence without weakening the mandatory device key.
+- **Mandatory Vault Data Folder & Private Local Cache:** Every vault is created against a user-chosen Vault Data Folder (inside iCloud Drive, Dropbox, OneDrive, Syncthing, a NAS, or a local directory for single-device storage). Coyote manages each `.vault` SQLite file privately inside its local `0700` state directory and watches the Vault Data Folder automatically while unlocked—with zero opt-in sync setup or loose `.vault` file juggling.
+- **Permanent Two-Factor Unlock (`.key` Never Removable):** Every human and YubiKey unlock slot permanently requires both the Master Password and a nonzero 512-bit (`64-byte`) Device Key sealed in macOS Keychain, Windows DPAPI, or Linux Secret Service (or an explicit `0600` `.key` file strictly isolated outside any Vault Data Folder). YubiKey OTP and FIDO2 `hmac-secret` add third-factor hardware presence and never replace `.key`.
+- **One Immutable 37-Byte `CYQ1` Recovery Kit:** A 37-byte `CYQ1` payload (`version = 1` + 256-bit `recovery_seed` + IEEE `CRC-32`, zero password bytes on paper) pairs new devices and recovers from lost local device keys through a single unified `"Connect Existing Vault Folder"` flow (`data_dir` + `CYQ1` + current Master Password). Routine Master Password changes re-wrap the Data Folder's two-layer password-bound Setup Capsule under a fresh `.bin` filename, rejecting the old password immediately while keeping your printed `CYQ1` sheet valid. Rotating the Recovery Kit mints a new seed and cuts over to a new blind channel directory.
+- **Biometric & Hardware Unlock:** Touch ID, Windows Hello, Linux fingerprint/Polkit, YubiKey OTP, and FIDO2 `hmac-secret` add convenience or hardware presence without weakening the mandatory 512-bit Device Key.
 - **Rich Vault Items & Live 2FA:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, live RFC 6238 TOTP codes, and 20-entry CRDT password history.
-- **Encrypted Files & Blind Cloud-Folder Sync:** Store standalone files or login attachments (up to 4 MiB each). Personal and shared sync use flat pools of magic-free, uniformly sized 32 KiB `.bin` objects, quantized to multiples of 16 with random chaff. Providers such as iCloud Drive, Dropbox, Syncthing, or a NAS cannot distinguish capsules, record shards, attachments, and decoys by filename or length.
-- **Emergency Distress PIN:** An optional, human-verified PIN irreversibly deletes local device-key and biometric secrets, clears local sync credentials, and cold-locks the session. It never modifies remote sync objects. Optional header shredding also prevents local recovery; retain an off-device backup or use Cloud Sync plus `CYQ1` on a safe device.
+- **Encrypted Files & Uniform `512 KiB` (`Quantum: 8`) Blind Object Pool:** Store standalone files or login attachments (up to 4 MiB each). Personal and shared sync channels use flat `<blind_channel_id>/<object_id>.bin` pools of magic-free, uniformly sized `512 KiB` (`524,288`-byte) objects quantized to multiples of `8` with at least `3` pure CSPRNG chaff objects (`4 MiB` initial pool) and forward-compatible `u32` `object_bytes` anchors. Cloud providers cannot distinguish Setup Capsules, batched CRDT delta shards, checkpoints, content-addressed attachment slices, and decoys by filename, subdirectory, or byte length.
+- **Emergency Distress PIN:** An optional, human-verified duress PIN cold-locks the session, deletes OS Keychain slot keys, biometric secrets/files, and local `.key` files, clears local relay tokens, pauses directory watching, optionally shreds local SQLite unlock headers (`PRAGMA secure_delete = ON` + `WAL` truncation), self-destructs its own verifier, and returns a standard authentication error—while never touching the Vault Data Folder so recovery remains available on a clean device with `CYQ1` + Master Password.
 - **Zero-Knowledge UI Boundary:** The desktop WebView never holds the Master Vault Key or a SQLite handle; secrets are decrypted on demand by `coyoted` and scrubbed on lock, close, or a configurable clipboard timeout.
 
 ---
@@ -67,7 +67,7 @@ KeePass (KDBX 4.x / KeePassXC) is battle-tested and widely supported, and Coyote
 
 | Layer | KeePass (`.kdbx` 4.x) | Coyote (`.vault` v1) |
 | :--- | :--- | :--- |
-| **Key Hierarchy** | Direct composite key: password + keyfile + YubiKey hash directly into the payload key. Rotating a password re-encrypts the whole file; backup YubiKeys must clone the same static HMAC secret. | **LUKS-style key wrapping (up to 16 slots):** independent slots (OS Keychain, Touch ID / Windows Hello, backup YubiKeys, Recovery QR) each wrap one random `DEK`. Rotate passwords or revoke lost keys without re-encrypting items. |
+| **Key Hierarchy** | Direct composite key: password + keyfile + YubiKey hash directly into the payload key. Rotating a password re-encrypts the whole file; backup YubiKeys must clone the same static HMAC secret. | **LUKS-style key wrapping (up to 16 device-bound slots):** independent local slots (`Master Password + 512-bit .key`, Touch ID / Windows Hello, additive YubiKeys) wrap one random local `DEK`, while `CYQ1` recovery lives strictly in the Data Folder's password-bound Setup Capsule. Rotate passwords or revoke lost keys without re-encrypting items. |
 | **Disk Layout & Metadata** | Single GZip-compressed XML blob behind an unencrypted outer TLV header; file size reflects compressed vault volume. | **4-table SQLite with per-row AEAD:** 512-byte padded records, 64-row quantized decoy chaff, differential write churn, and `WAL` truncation hide item counts and whether you added, edited, or deleted. |
 | **In-Memory Exposure** | Single process: titles, URLs, usernames, and notes sit parsed in plaintext RAM while unlocked. | **Process-isolated daemon (`coyoted`):** UI holds no `DEK` or DB handle; `DEK` is pinned in 64 KiB `mlock`/`VirtualLock` pages, and list queries decrypt and zeroize one row at a time. |
 | **Multi-Device Sync** | Requires identical master credentials on all devices; merges at the **whole-entry** level by wall-clock timestamp. | **Field-level HLC CRDTs:** each device keeps its own unlock slots; concurrent offline edits to different fields converge automatically, and concurrent password edits preserve the loser in encrypted history. |
@@ -127,11 +127,13 @@ gh attestation verify coyote-v0.2.2-x86_64-unknown-linux-musl.tar.gz -R mashariq
 <summary><strong>Expand Full CLI Command Reference</strong> (all secrets prompted via echo-disabled TTY)</summary>
 
 ```bash
-# Vault initialization (OS keychain or disk keyfile)
-coyote init --keychain
-coyote init                                        # creates coyote.vault + coyote.key (0600)
-coyote init --keychain --yubikey-slot 2           # device key + YubiKey OTP slot 2
-coyote init --keychain --yubikey-fido2            # requires --features fido2-hid
+# Vault initialization & unified folder connection (OS keychain or 0600 disk keyfile)
+coyote init --data-dir /path/to/vault-data-folder --keychain
+coyote init --data-dir /path/to/vault-data-folder --no-keychain
+coyote init --data-dir /path/to/vault-data-folder --keychain --yubikey-slot 2
+coyote init --data-dir /path/to/vault-data-folder --keychain --yubikey-fido2  # requires --features fido2-hid
+coyote connect --data-dir /path/to/vault-data-folder [--code-file recovery.txt] [--keychain | --no-keychain]
+coyote profiles
 
 # Everyday item CRUD, TOTP, and password history
 coyote add --title "GitHub" --username "alice" --url "https://github.com" --totp
@@ -142,25 +144,24 @@ coyote get <ITEM_UUID> [--reveal | --password-only]
 coyote update <ITEM_UUID> --title "Renamed" --keep-password
 coyote totp <ITEM_UUID> [--code-only]
 coyote history <ITEM_UUID> [--reveal | --clear]
+coyote trash list | item <ITEM_UUID> | restore <ITEM_UUID> | empty
 coyote delete <ITEM_UUID>
 
-# Unlock slots, master password rotation & Recovery QR
+# Unlock slots, master password rotation, 512-bit .key backup & CYQ1 Recovery Kit
 coyote rotate-password
 coyote slot list
 coyote slot add --label "Backup YubiKey" --yubikey-slot 2 --new-yubikey-serial <SERIAL> --reuse-current-keyfiles
 coyote slot add --label "Emergency Key" --generate-key-file emergency.key
 coyote slot revoke <SLOT_UUID> [--allow-active]
 coyote keyfile generate emergency.key
+coyote keyfile export-backup --out emergency-backup.key
 coyote keyfile qr-export [--out recovery.txt]
-coyote keyfile qr-recover [--code-file recovery.txt] [--keychain | --restore-out coyote.key]
+coyote recovery-kit                         # display the immutable 37-byte CYQ1 QR + text kit
+coyote rotate-recovery-kit                  # mint a new seed + cut over to a fresh 8-file 512 KiB channel
 
-# Sync, PQC shared folders & encrypted files
-coyote sync init --dir /path/to/cloud-sync-folder [--save-kit recovery.txt]
-coyote sync bootstrap --dir /path/to/cloud-sync-folder --vault ./restored.vault
-coyote sync dir /path/to/cloud-sync-folder
-coyote sync compact --dir /path/to/cloud-sync-folder
-coyote recovery-kit                         # display the unified CYQ1 QR + text kit
-coyote rotate-recovery-kit                  # new seed + automatic sync-channel cutover
+# Vault Data Folder sync, Distress PIN, PQC shared folders & encrypted files
+coyote sync now
+coyote sync compact
 coyote distress status
 coyote distress set [--shred-vault-headers]
 coyote distress clear
@@ -169,18 +170,19 @@ coyote folder create --name "Engineering"
 coyote folder invite <FOLDER_UUID> --pubkey bob.pub.json --label "Bob" --out bob.invite.json
 coyote folder accept bob.invite.json
 coyote folder revoke-member <FOLDER_UUID> --fingerprint <FINGERPRINT> --out rotated.folder.json
-coyote folder sync-dir <FOLDER_UUID> --dir /path/to/shared-sync-folder
+coyote folder sync-dir <FOLDER_UUID> [--dir /path/to/shared-data-folder]
 coyote file add ./document.pdf [--name "Runbook.pdf"] [--attach <ITEM_UUID>]
 coyote file list [--attached-to <ITEM_UUID>]
 coyote file save <FILE_UUID> --out ./verified-document.pdf
 coyote file replace <FILE_UUID> ./new-document.pdf
 coyote file delete <FILE_UUID>
 
-# Migrate from KeePass / KeePassXC (.kdbx)
+# Migrate from KeePass / KeePassXC (.kdbx) or 1Password (.1pux)
 coyote import-kdbx Passwords.kdbx [--kdbx-key-file key.bin] [--dry-run] [--include-recycle-bin]
+coyote import-1pux Export.1pux [--dry-run] [--skip-archived] [--skip-trashed]
 
 # Background daemon & biometrics
-coyote daemon start | status | unlock [--biometric] | lock [--hard] | stop
+coyote daemon start | status | profiles | unlock [--biometric] | lock [--hard] | stop
 coyote daemon list | get <ITEM_UUID> [--reveal] | totp <ITEM_UUID>
 coyote biometric status | enroll --label "MacBook" | unlock | revoke <SLOT_UUID>
 ```

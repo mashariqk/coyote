@@ -1,6 +1,14 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Zero-knowledge 1Password (`.1pux`) ZIP/JSON archive importer with strict resource bounds.
+//!
+//! Parses `.1pux` exports in memory with pre-decompression ZIP entry/byte caps, scrubs parsed
+//! `serde_json::Value` trees via [`ZeroizedJson`] on drop, preserves Personal Folders, tags,
+//! password history, TOTP authenticators, SSH keys, cross-item UUID links, trashed state, and
+//! attachments up to Coyote's `8 x 4 MiB` per-item limit, and commits all imported records in a
+//! single batched sync mutation.
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,

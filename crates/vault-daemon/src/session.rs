@@ -1,8 +1,21 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Daemon unlock session state machine, idle/hard-lifetime enforcement, and page-locked soft-lock capsules.
+//!
+//! Tracks the active Vault Profile (`profile_id`, `display_name`, `data_dir`, private SQLite
+//! `vault_path`) across `ColdLocked`, `SoftLocked`, and `Unlocked` states:
+//! - When `allow_soft_biometric` is enabled (and biometric unlock is available & enrolled), idle
+//!   timeout seals credentials inside a 512-byte-padded `AES-256-GCM` `SoftCapsule` protected by a
+//!   64 KiB page-pinned `LockedKey`, dropping the open `Vault` and its `DEK`.
+//! - When `allow_soft_biometric` is `false` (e.g., `"Always require Master Password on lock"` or
+//!   biometric unlock is not enrolled), `soft_capsule` is cleared and idle timeout transitions
+//!   directly to `ColdLocked`.
+//! - Three failed biometric resumes (`MAX_BIOMETRIC_RESUME_FAILURES = 3`) or `hard_max_lifetime`
+//!   expiry immediately drop `SoftCapsule` and force `ColdLocked`.
+
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
@@ -23,13 +36,17 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     biometrics::{BiometricProvider, unlock_with_biometric_slot_for_session},
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
-    ipc::{resolve_path_preserving_leaf, validate_parent_directory, write_new_private_file},
-    keychain::{KeychainProvider, SimulatedKeychainProvider, keychain_directory},
+    ipc::resolve_path_preserving_leaf,
+    keychain::{KeychainProvider, SimulatedKeychainProvider},
+    profiles::VaultProfileEntry,
     protocol::{DaemonStatus, SensitiveString, SessionState},
 };
 
+/// Default idle timeout before auto-locking an inactive unlocked session (`5` minutes).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+/// Default hard session ceiling forcing `ColdLocked` regardless of activity (`8` hours).
 pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 28_800;
+/// Maximum consecutive failed biometric soft-resume attempts before forcing `ColdLocked`.
 pub const MAX_BIOMETRIC_RESUME_FAILURES: u8 = 3;
 const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
 const SOFTLOCK_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-subkey";
@@ -72,7 +89,7 @@ impl SessionStamp {
 enum State {
     ColdLocked,
     SoftLocked {
-        vault_path: PathBuf,
+        profile: VaultProfileEntry,
         slot_id: Uuid,
         requires_yubikey: bool,
         yubikey_serial: Option<u32>,
@@ -85,7 +102,7 @@ enum State {
     },
     Unlocked {
         vault: Box<Vault>,
-        vault_path: PathBuf,
+        profile: VaultProfileEntry,
         active_keyfile_paths: Vec<PathBuf>,
         unlocked_at: SessionStamp,
         last_activity: SessionStamp,
@@ -95,6 +112,7 @@ enum State {
     },
 }
 
+/// Thread-guarded daemon session state machine.
 pub struct Session {
     state: State,
     biometric: Arc<dyn BiometricProvider>,
@@ -165,6 +183,7 @@ impl Session {
         }
     }
 
+    /// Evaluates both monotonic and wall-clock idle/hard timeouts (catching system sleep jumps).
     pub fn enforce_timeouts(&mut self, now: Instant) {
         self.enforce_timeouts_with_wall(now, SystemTime::now());
     }
@@ -187,40 +206,34 @@ impl Session {
             self.state = State::ColdLocked;
             return;
         }
-        let should_soft_lock = matches!(
+        let idle_expired = matches!(
             &self.state,
             State::Unlocked {
                 last_activity,
                 idle_timeout,
-                soft_capsule: Some(_),
                 ..
             } if stamp_expired(now, now_wall, *last_activity, *idle_timeout)
-                && self.biometric.is_available()
         );
-        let should_cold_lock = matches!(
-            &self.state,
-            State::Unlocked {
-                last_activity,
-                idle_timeout,
-                soft_capsule: None,
-                ..
-            } if stamp_expired(now, now_wall, *last_activity, *idle_timeout)
-        ) || matches!(
-            &self.state,
-            State::Unlocked {
-                last_activity,
-                idle_timeout,
-                ..
-            } if stamp_expired(now, now_wall, *last_activity, *idle_timeout)
-                && !self.biometric.is_available()
-        );
-        if should_soft_lock {
+        if !idle_expired {
+            return;
+        }
+        let can_soft_lock = self.allow_soft_biometric
+            && self.biometric.is_available()
+            && matches!(
+                &self.state,
+                State::Unlocked {
+                    soft_capsule: Some(_),
+                    ..
+                }
+            );
+        if can_soft_lock {
             self.transition_to_soft_lock();
-        } else if should_cold_lock {
+        } else {
             self.state = State::ColdLocked;
         }
     }
 
+    /// Builds a baseline [`DaemonStatus`] snapshot after enforcing timeouts.
     pub fn status(&mut self, now: Instant) -> Result<DaemonStatus, VaultError> {
         self.enforce_timeouts(now);
         let mut status = DaemonStatus {
@@ -232,15 +245,16 @@ impl Session {
             keychain_backend: self.keychain.backend_name().to_owned(),
             keychain_available: self.keychain.is_available(),
             relay_helper_available: false,
+            active_profile_id: None,
+            active_profile_name: None,
+            data_dir: None,
             unlocked_slot_id: None,
-            vault_path: None,
             item_count: None,
             public_key_fingerprint: None,
             vault_generation: 0,
-            auto_sync_enabled: false,
-            auto_sync_dir: None,
             last_synced_unix: None,
-            sync_initialized: false,
+            last_sync_error: None,
+            update_required_bytes: None,
             sync_capsule_rekey_pending: false,
             distress_pin_configured: false,
             distress_shreds_vault_headers: false,
@@ -248,18 +262,18 @@ impl Session {
         match &self.state {
             State::ColdLocked => {}
             State::SoftLocked {
-                slot_id,
-                vault_path,
-                ..
+                slot_id, profile, ..
             } => {
+                status.active_profile_id = Some(profile.profile_id);
+                status.active_profile_name = Some(profile.display_name.clone());
+                status.data_dir = Some(profile.data_dir.clone());
                 status.unlocked_slot_id = Some(*slot_id);
-                status.vault_path = Some(vault_path.clone());
             }
-            State::Unlocked {
-                vault, vault_path, ..
-            } => {
+            State::Unlocked { vault, profile, .. } => {
+                status.active_profile_id = Some(profile.profile_id);
+                status.active_profile_name = Some(profile.display_name.clone());
+                status.data_dir = Some(profile.data_dir.clone());
                 status.unlocked_slot_id = Some(vault.unlocked_via_slot_id());
-                status.vault_path = Some(vault_path.clone());
                 status.item_count = Some(vault.list_summaries()?.len());
                 status.public_key_fingerprint = Some(vault.public_key().short_fingerprint());
             }
@@ -275,10 +289,11 @@ impl Session {
         }
     }
 
+    /// Unlocks a profile's private SQLite cache using `Master Password + 512-bit .key` (+ YubiKey).
     #[allow(clippy::too_many_arguments)]
     pub fn unlock_with_factors(
         &mut self,
-        vault_path: PathBuf,
+        profile: VaultProfileEntry,
         master_password: SecretString,
         keyfile_paths: Vec<PathBuf>,
         default_keyfile_path: Option<PathBuf>,
@@ -290,7 +305,7 @@ impl Session {
     ) -> Result<(Uuid, usize, bool), VaultError> {
         self.enforce_timeouts(now);
         validate_master_password(master_password.expose_secret())?;
-        let vault_path = resolve_path_preserving_leaf(&vault_path)?;
+        let vault_path = resolve_path_preserving_leaf(&profile.cache_vault_path)?;
         let explicit_paths = keyfile_paths
             .iter()
             .map(|path| resolve_path_preserving_leaf(path))
@@ -317,8 +332,6 @@ impl Session {
         };
         let fallback_path = if explicit.is_none() {
             default_keyfile_path
-                .map(|path| resolve_path_preserving_leaf(&path))
-                .transpose()?
                 .filter(|path| {
                     std::fs::symlink_metadata(path).is_ok_and(|metadata| {
                         metadata.is_file()
@@ -326,6 +339,7 @@ impl Session {
                             && metadata.len() <= MAX_KEYFILE_BYTES
                     })
                 })
+                .and_then(|path| resolve_path_preserving_leaf(&path).ok())
         } else {
             None
         };
@@ -365,7 +379,7 @@ impl Session {
                 };
                 let (slot_id, item_count) = self.adopt_vault(
                     vault,
-                    vault_path,
+                    profile,
                     master_password,
                     Some(factor),
                     Vec::new(),
@@ -400,12 +414,11 @@ impl Session {
         } else {
             fallback_path.into_iter().collect()
         };
-        let keyfile_factor = Some(keyfile);
         let (slot_id, item_count) = self.adopt_vault(
             vault,
-            vault_path,
+            profile,
             master_password,
-            keyfile_factor,
+            Some(keyfile),
             active_keyfile_paths,
             fido2_pin,
             yubikey_serial,
@@ -414,111 +427,17 @@ impl Session {
         Ok((slot_id, item_count, false))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn unlock_with_recovery_qr(
-        &mut self,
-        vault_path: PathBuf,
-        master_password: SensitiveString,
-        qr_code: SensitiveString,
-        restore_keyfile_path: Option<PathBuf>,
-        enroll_in_keychain: bool,
-        _use_yubikey: bool,
-        yubikey_serial: Option<u32>,
-        fido2_pin: Option<SensitiveString>,
-        _target_slot_id: Option<Uuid>,
-        runtime_dir: &Path,
-        now: Instant,
-    ) -> Result<(Uuid, usize, Option<PathBuf>, bool), VaultError> {
-        self.enforce_timeouts(now);
-        validate_master_password(master_password.as_str())?;
-        if enroll_in_keychain && restore_keyfile_path.is_some() {
-            return Err(VaultError::InvalidKeyfile(
-                "choose either keychain enrollment or a disk keyfile".into(),
-            ));
-        }
-        let vault_path = resolve_path_preserving_leaf(&vault_path)?;
-        let restore_keyfile_path = restore_keyfile_path
-            .as_ref()
-            .map(|path| resolve_path_preserving_leaf(path))
-            .transpose()?;
-        if let Some(destination) = &restore_keyfile_path {
-            validate_parent_directory(destination)?;
-            if destination.symlink_metadata().is_ok()
-                || destination == &vault_path
-                || destination
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_none_or(|extension| !extension.eq_ignore_ascii_case("key"))
-            {
-                return Err(VaultError::InvalidKeyfile(
-                    "recovery destination must be a new .key file".into(),
-                ));
-            }
-            let runtime = resolve_path_preserving_leaf(runtime_dir)?;
-            let biometrics = resolve_path_preserving_leaf(
-                &crate::biometrics::biometric_directory(&self.state_dir),
-            )?;
-            let keychain = resolve_path_preserving_leaf(&keychain_directory(&self.state_dir))?;
-            if destination.starts_with(&runtime)
-                || destination.starts_with(&biometrics)
-                || destination.starts_with(&keychain)
-            {
-                return Err(VaultError::Crypto(
-                    "recovery destination overlaps protected daemon state",
-                ));
-            }
-        }
-        let generated = coyote_vault_core::keyfile::generate_keyfile_bytes()?;
-        let factor =
-            coyote_vault_core::keyfile::derive_keyfile_slices_factor(&[generated.as_bytes()])?;
-        let password = SecretString::from(master_password.as_str().to_owned());
-        let vault = Vault::recover_local_with_recovery_qr(
-            &vault_path,
-            &password,
-            qr_code.as_str(),
-            coyote_vault_core::storage::NewSlotEnrollment {
-                label: "recovered-device".into(),
-                master_password: &password,
-                keyfile_factor: &factor,
-                yubikey: None,
-                kdf_params: coyote_vault_core::crypto::KdfParams::new_default()?,
-            },
-        )?;
-        let slot_id = vault.unlocked_via_slot_id();
-        if enroll_in_keychain {
-            self.keychain.store_slot_key(&slot_id, generated.as_str())?;
-        }
-        if let Some(destination) = &restore_keyfile_path {
-            write_new_private_file(destination, generated.as_bytes())?;
-        }
-        let active_keyfile_paths = restore_keyfile_path.iter().cloned().collect();
-        let (slot_id, item_count) = self.adopt_vault(
-            vault,
-            vault_path,
-            password,
-            Some(factor),
-            active_keyfile_paths,
-            fido2_pin,
-            yubikey_serial,
-            now,
-        )?;
-        Ok((
-            slot_id,
-            item_count,
-            restore_keyfile_path,
-            enroll_in_keychain,
-        ))
-    }
-
+    /// Cold-unlocks a profile's SQLite cache using an enrolled split-secret biometric slot.
     pub fn unlock_with_biometric(
         &mut self,
-        vault_path: PathBuf,
+        profile: VaultProfileEntry,
         slot_id: Option<Uuid>,
         yubikey_serial: Option<u32>,
         fido2_pin: Option<SensitiveString>,
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
+        let vault_path = resolve_path_preserving_leaf(&profile.cache_vault_path)?;
         let pin = fido2_pin
             .as_ref()
             .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
@@ -532,7 +451,7 @@ impl Session {
         )?;
         self.adopt_vault(
             vault,
-            vault_path,
+            profile,
             password,
             Some(keyfile),
             Vec::new(),
@@ -546,7 +465,7 @@ impl Session {
     pub(crate) fn adopt_vault(
         &mut self,
         vault: Vault,
-        vault_path: PathBuf,
+        mut profile: VaultProfileEntry,
         password: SecretString,
         keyfile_factor: Option<LockedKey>,
         active_keyfile_paths: Vec<PathBuf>,
@@ -556,14 +475,14 @@ impl Session {
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
         validate_master_password(password.expose_secret())?;
-        let vault_path = resolve_path_preserving_leaf(&vault_path)?;
+        profile.cache_vault_path = resolve_path_preserving_leaf(&profile.cache_vault_path)?;
         let active_keyfile_paths = active_keyfile_paths
             .iter()
             .map(|path| resolve_path_preserving_leaf(path))
             .collect::<Result<Vec<_>, _>>()?;
         let slot_id = vault.unlocked_via_slot_id();
-        let requires_yubikey = vault
-            .list_slots()?
+        let slots = vault.list_slots()?;
+        let requires_yubikey = slots
             .iter()
             .any(|slot| slot.slot_id == slot_id && slot.yubikey_config.is_some());
         let item_count = vault.list_summaries()?.len();
@@ -586,7 +505,7 @@ impl Session {
         let stamp = SessionStamp::capture(now);
         self.state = State::Unlocked {
             vault: Box::new(vault),
-            vault_path,
+            profile,
             active_keyfile_paths,
             unlocked_at: stamp,
             last_activity: stamp,
@@ -597,26 +516,26 @@ impl Session {
         Ok((slot_id, item_count))
     }
 
+    /// Resumes a `SoftLocked` session after verifying biometric presence.
     pub fn biometric_resume(
         &mut self,
-        requested_path: &Path,
+        requested_profile_id: &Uuid,
         requested_slot: Option<Uuid>,
         yubikey_serial_override: Option<u32>,
         fido2_pin_override: Option<SensitiveString>,
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
-        let requested_path = resolve_path_preserving_leaf(requested_path)?;
         if !matches!(
             &self.state,
-            State::SoftLocked { vault_path, slot_id, .. }
-                if resolve_path_preserving_leaf(vault_path).ok() == Some(requested_path.clone())
+            State::SoftLocked { profile, slot_id, .. }
+                if &profile.profile_id == requested_profile_id
                     && requested_slot.is_none_or(|requested| requested == *slot_id)
         ) {
             return Err(VaultError::AuthenticationFailed);
         }
         let State::SoftLocked {
-            vault_path,
+            profile,
             slot_id,
             requires_yubikey,
             yubikey_serial,
@@ -634,7 +553,7 @@ impl Session {
             failed_biometric_attempts = failed_biometric_attempts.saturating_add(1);
             if failed_biometric_attempts < MAX_BIOMETRIC_RESUME_FAILURES {
                 self.state = State::SoftLocked {
-                    vault_path,
+                    profile,
                     slot_id,
                     requires_yubikey,
                     yubikey_serial,
@@ -676,7 +595,7 @@ impl Session {
                 .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
             let provider = self.hardware_factory.create(effective_serial, pin);
             let vault = Vault::open_with_factors(
-                &vault_path,
+                &profile.cache_vault_path,
                 UnlockFactors {
                     master_password: &password,
                     keyfile_factor: &keyfile.ok_or(VaultError::AuthenticationFailed)?,
@@ -688,23 +607,27 @@ impl Session {
                     target_slot_id: Some(slot_id),
                 },
             )?;
-            let new_capsule = seal_soft_material(
-                &material,
-                slot_id,
-                effective_serial,
-                requires_yubikey,
-                active_keyfile_paths.clone(),
-            )?;
+            let new_capsule = if self.allow_soft_biometric {
+                Some(seal_soft_material(
+                    &material,
+                    slot_id,
+                    effective_serial,
+                    requires_yubikey,
+                    active_keyfile_paths.clone(),
+                )?)
+            } else {
+                None
+            };
             let item_count = vault.list_summaries()?.len();
             self.state = State::Unlocked {
                 vault: Box::new(vault),
-                vault_path,
+                profile,
                 active_keyfile_paths,
                 unlocked_at,
                 last_activity: SessionStamp::capture(now),
                 idle_timeout: self.idle_timeout,
                 hard_max_lifetime,
-                soft_capsule: Some(new_capsule),
+                soft_capsule: new_capsule,
             };
             Ok((slot_id, item_count))
         })();
@@ -714,6 +637,7 @@ impl Session {
         outcome
     }
 
+    /// Updates idle/close soft-lock eligibility (`biometric_enrolled && !lock_requires_password`).
     pub fn set_soft_lock_policy(&mut self, allow_soft_lock: bool) {
         self.allow_soft_biometric = allow_soft_lock;
         if !allow_soft_lock {
@@ -731,23 +655,30 @@ impl Session {
         }
     }
 
-    pub fn clear_active_keyfile_paths(&mut self) {
-        if let State::Unlocked {
-            active_keyfile_paths,
-            soft_capsule,
-            ..
-        } = &mut self.state
-        {
-            active_keyfile_paths.clear();
-            if let Some(capsule) = soft_capsule {
-                capsule.active_keyfile_paths.clear();
+    /// Refreshes the in-memory `VaultProfileEntry` (e.g., after `RotateRecoveryKit` updates `blind_channel_id`).
+    pub fn update_active_profile_channel(&mut self, blind_channel_id: String) {
+        match &mut self.state {
+            State::Unlocked { profile, .. } | State::SoftLocked { profile, .. } => {
+                profile.blind_channel_id = blind_channel_id;
             }
+            State::ColdLocked => {}
+        }
+    }
+
+    /// Returns the active or soft-locked `VaultProfileEntry`.
+    pub fn active_profile(&mut self, now: Instant) -> Result<VaultProfileEntry, VaultError> {
+        self.enforce_timeouts(now);
+        match &self.state {
+            State::Unlocked { profile, .. } | State::SoftLocked { profile, .. } => {
+                Ok(profile.clone())
+            }
+            State::ColdLocked => Err(VaultError::AuthenticationFailed),
         }
     }
 
     pub fn lock(&mut self, hard: bool, now: Instant) -> SessionState {
         self.enforce_timeouts(now);
-        if !hard && self.biometric.is_available() {
+        if !hard && self.allow_soft_biometric && self.biometric.is_available() {
             if matches!(
                 &self.state,
                 State::Unlocked {
@@ -821,15 +752,18 @@ impl Session {
         self.enforce_timeouts(now);
         match &self.state {
             State::SoftLocked {
-                vault_path,
+                profile,
                 active_keyfile_paths,
                 ..
             }
             | State::Unlocked {
-                vault_path,
+                profile,
                 active_keyfile_paths,
                 ..
-            } => Ok((vault_path.clone(), active_keyfile_paths.clone())),
+            } => Ok((
+                profile.cache_vault_path.clone(),
+                active_keyfile_paths.clone(),
+            )),
             State::ColdLocked => Err(VaultError::AuthenticationFailed),
         }
     }
@@ -847,7 +781,7 @@ impl Session {
     fn transition_to_soft_lock(&mut self) {
         let State::Unlocked {
             vault,
-            vault_path,
+            profile,
             active_keyfile_paths: _,
             unlocked_at,
             hard_max_lifetime,
@@ -859,7 +793,7 @@ impl Session {
         };
         drop(vault);
         if let Some(capsule) = soft_capsule {
-            self.state = capsule.into_soft_locked(vault_path, unlocked_at, hard_max_lifetime);
+            self.state = capsule.into_soft_locked(profile, unlocked_at, hard_max_lifetime);
         }
     }
 }
@@ -867,12 +801,12 @@ impl Session {
 impl SoftCapsule {
     fn into_soft_locked(
         self,
-        vault_path: PathBuf,
+        profile: VaultProfileEntry,
         unlocked_at: SessionStamp,
         hard_max_lifetime: Duration,
     ) -> State {
         State::SoftLocked {
-            vault_path,
+            profile,
             slot_id: self.slot_id,
             requires_yubikey: self.requires_yubikey,
             yubikey_serial: self.yubikey_serial,

@@ -1,6 +1,20 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Flat on-disk `BlindSyncPool` (`<data_dir>/<blind_channel_id>/<object_id_hex>.bin`) and
+//! optional out-of-process relay helper transport.
+//!
+//! Directory pool invariants:
+//! - Every `.bin` file in `<data_dir>/<blind_channel_id>/` is checked via `symlink_metadata` to be
+//!   a regular non-symlink file of exact byte length `channel.object_bytes` (`524,288` bytes =
+//!   `512 KiB` in `v1`) **before** allocating heap memory or reading bytes.
+//! - Zero subdirectories exist inside `<blind_channel_id>/`; Setup Capsules, delta shards,
+//!   checkpoint shards, CAS attachment slices, shared-folder shards, and decoy chaff files sit
+//!   flat in `<blind_channel_id>/` and are written via `.tmp-<uuid>.part` + `fsync` + `rename`.
+//! - Pool quantization ([`BlindSyncPool::ensure_pool_quantized`]) pads or trims decoy chaff `.bin`
+//!   files so total `.bin` count is always an exact multiple of `SYNC_POOL_QUANTUM` (`8`) with at
+//!   least `SYNC_MIN_CHAFF_OBJECTS` (`3`) decoy chaff files (`8` files = `4 MiB` initial pool).
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -16,10 +30,11 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
     VaultError,
     sync::{
-        CloudSyncFrame, PendingSyncCapsule, SYNC_BLIND_TAG_BYTES, SYNC_OBJECT_BYTES,
-        SYNC_OUTER_SALT_BYTES, SYNC_POOL_QUANTUM, ShardDescriptor, SyncChannelId,
-        SyncChannelSecrets, bootstrap_capsule_locator, new_chaff_object, personal_shard_locator,
-        shared_shard_locator,
+        CloudSyncFrame, PendingSyncCapsule, SYNC_BLIND_TAG_BYTES, SYNC_CHURN_CHAFF_COUNT,
+        SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES, SYNC_OBJECT_BYTES_V1, SYNC_OUTER_SALT_BYTES,
+        SYNC_POOL_QUANTUM, ShardDescriptor, SyncChannelId, SyncChannelSecrets,
+        blind_channel_id_hex, bootstrap_capsule_locator_with_bytes, ensure_supported_object_bytes,
+        new_chaff_object_with_bytes, personal_shard_locator, shared_shard_locator,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -28,13 +43,17 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{keychain::KeychainProvider, protocol::SensitiveString};
 
+/// Relay helper wire protocol version.
 pub const RELAY_HELPER_PROTOCOL_VERSION: u32 = 1;
+/// Keychain service identifier for optional sync relay bearer tokens.
 pub const RELAY_TOKEN_SERVICE: &str = "coyote.vault.relay-token.v1";
+/// Maximum JSON frame size accepted over stdio from `coyote-sync-relay` (`64 MiB`).
 pub const MAX_RELAY_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCATOR_PREFIX_BYTES: usize = SYNC_OUTER_SALT_BYTES + SYNC_BLIND_TAG_BYTES;
 const MAX_SYNC_POOL_OBJECTS: usize = 8192;
 
+/// Validates an ASCII sync relay token (`1..=512` chars, free of whitespace, quotes, or control chars).
 pub fn validate_relay_token(token: &str) -> Result<Zeroizing<String>, VaultError> {
     let trimmed = token.trim_ascii();
     if !(1..=512).contains(&trimmed.len())
@@ -52,12 +71,14 @@ pub fn validate_relay_token(token: &str) -> Result<Zeroizing<String>, VaultError
     Ok(Zeroizing::new(trimmed.to_owned()))
 }
 
+/// Abstract binary object transport keyed by `(channel_id_hex, object_id_hex)`.
 pub trait SyncTransport: Send + Sync {
     fn transport_name(&self) -> &'static str;
     fn push_object(&self, channel_id_hex: &str, frame: &CloudSyncFrame) -> Result<(), VaultError>;
     fn pull_objects(&self, channel_id_hex: &str) -> Result<Vec<CloudSyncFrame>, VaultError>;
 }
 
+/// Identifies non-fatal peer bundle deserialization/key errors in shared-folder pools.
 pub fn is_invalid_peer_bundle_error(error: &VaultError) -> bool {
     matches!(
         error,
@@ -65,84 +86,46 @@ pub fn is_invalid_peer_bundle_error(error: &VaultError) -> bool {
     )
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AutoSyncSettings {
-    pub enabled: bool,
-    pub sync_dir: Option<PathBuf>,
-}
-
-pub fn load_auto_sync_settings(state_dir: &Path) -> Result<AutoSyncSettings, VaultError> {
-    let path = state_dir.join("auto-sync.json");
-    match fs::symlink_metadata(&path) {
-        Ok(metadata)
-            if !metadata.file_type().is_symlink()
-                && metadata.is_file()
-                && metadata.len() <= 8192 =>
-        {
-            let bytes = Zeroizing::new(fs::read(path)?);
-            Ok(serde_json::from_slice(&bytes).unwrap_or_default())
-        }
-        Ok(_) => Ok(AutoSyncSettings::default()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(AutoSyncSettings::default())
-        }
-        Err(error) => Err(VaultError::Io(error)),
-    }
-}
-
-pub fn store_auto_sync_settings(
-    state_dir: &Path,
-    settings: &AutoSyncSettings,
-) -> Result<(), VaultError> {
-    crate::biometrics::create_private_directory(state_dir)?;
-    let destination = state_dir.join("auto-sync.json");
-    if destination
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_file())
-    {
-        return Err(VaultError::Crypto("invalid auto-sync settings path"));
-    }
-    let bytes =
-        Zeroizing::new(serde_json::to_vec(settings).map_err(|_| VaultError::Serialization)?);
-    let temporary = state_dir.join(format!(".auto-sync.{}.tmp", Uuid::new_v4()));
-    let result = (|| {
-        crate::ipc::write_new_private_file(&temporary, bytes.as_slice())?;
-        #[cfg(windows)]
-        if destination.exists() {
-            fs::remove_file(&destination)?;
-        }
-        fs::rename(&temporary, &destination)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
-}
-
+/// Tracks `(len, mtime, already_inspected)` across watcher ticks so partially-synced cloud files
+/// settle across two consecutive ticks before header/body reads.
 pub type ObservedPeers = BTreeMap<(Option<Uuid>, PathBuf), (u64, Option<SystemTime>, bool)>;
+/// Output of a settled watcher scan: `(settled_frames_with_paths, newly_ignored_object_ids)`.
+pub type StableScanOutput = (Vec<(CloudSyncFrame, PathBuf)>, Vec<[u8; 16]>);
 
+struct ScanFilter<'a> {
+    channel: &'a str,
+    object_bytes: u32,
+    applied: &'a BTreeSet<[u8; 16]>,
+    ignored: &'a BTreeSet<[u8; 16]>,
+    scope: Option<Uuid>,
+}
+
+/// Flat directory-backed `512 KiB` (`Quantum: 8`) blind sync object pool rooted at `data_dir`.
 #[derive(Clone)]
 pub struct BlindSyncPool {
     root: PathBuf,
 }
 
 impl BlindSyncPool {
+    /// Opens a `BlindSyncPool` rooted at an existing non-symlink `data_dir`.
     pub fn new(root: PathBuf) -> Result<Self, VaultError> {
         let metadata = fs::symlink_metadata(&root)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(VaultError::Crypto("sync root must be a real directory"));
+            return Err(VaultError::Crypto(
+                "Vault Data Folder must be a real directory",
+            ));
         }
         Ok(Self {
             root: fs::canonicalize(root)?,
         })
     }
 
+    /// Canonical `data_dir` root path.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// Validates a 64-char lowercase hex `<blind_channel_id>` and returns `<data_dir>/<blind_channel_id>`.
     pub fn channel_path(&self, blind_channel_id: &str) -> Result<PathBuf, VaultError> {
         let _: [u8; 32] = coyote_vault_core::sync::parse_hex_array(blind_channel_id)?;
         if blind_channel_id
@@ -152,12 +135,6 @@ impl BlindSyncPool {
             return Err(VaultError::Serialization);
         }
         Ok(self.root.join(blind_channel_id))
-    }
-
-    fn channel_for_recovery(&self, recovery_key: &[u8; 32]) -> Result<String, VaultError> {
-        Ok(coyote_vault_core::sync::hex_lower(
-            &coyote_vault_core::sync::blind_channel_id(recovery_key)?,
-        ))
     }
 
     fn prepare_directory(&self, path: &Path) -> Result<(), VaultError> {
@@ -179,8 +156,9 @@ impl BlindSyncPool {
             .join(format!("{}.bin", coyote_vault_core::sync::hex_lower(id))))
     }
 
-    fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-        if bytes.len() != SYNC_OBJECT_BYTES {
+    fn write_atomic(path: &Path, bytes: &[u8], object_bytes: u32) -> Result<(), VaultError> {
+        ensure_supported_object_bytes(object_bytes)?;
+        if bytes.len() != object_bytes as usize {
             return Err(VaultError::Serialization);
         }
         let parent = path
@@ -207,8 +185,20 @@ impl BlindSyncPool {
         result
     }
 
+    /// Atomically writes a `512 KiB` (`v1`) object frame via `.tmp-<uuid>.part` + `fsync` + `rename`.
     pub fn write_object(&self, channel: &str, frame: &CloudSyncFrame) -> Result<bool, VaultError> {
-        if frame.bytes.len() != SYNC_OBJECT_BYTES {
+        self.write_object_for_bytes(channel, frame, SYNC_OBJECT_BYTES_V1)
+    }
+
+    /// Atomically writes an object frame of `object_bytes` into `<data_dir>/<channel>/<id_hex>.bin`.
+    pub fn write_object_for_bytes(
+        &self,
+        channel: &str,
+        frame: &CloudSyncFrame,
+        object_bytes: u32,
+    ) -> Result<bool, VaultError> {
+        ensure_supported_object_bytes(object_bytes)?;
+        if frame.bytes.len() != object_bytes as usize {
             return Err(VaultError::Serialization);
         }
         self.prepare_channel(channel)?;
@@ -216,19 +206,19 @@ impl BlindSyncPool {
         if let Ok(metadata) = fs::symlink_metadata(&path) {
             if metadata.is_file()
                 && !metadata.file_type().is_symlink()
-                && metadata.len() == SYNC_OBJECT_BYTES as u64
+                && metadata.len() == u64::from(object_bytes)
             {
                 return Ok(false);
             }
             return Err(VaultError::Crypto("invalid existing sync object"));
         }
-        match Self::write_atomic(&path, &frame.bytes) {
+        match Self::write_atomic(&path, &frame.bytes, object_bytes) {
             Ok(()) => Ok(true),
             Err(_)
                 if fs::symlink_metadata(&path).is_ok_and(|metadata| {
                     metadata.is_file()
                         && !metadata.file_type().is_symlink()
-                        && metadata.len() == SYNC_OBJECT_BYTES as u64
+                        && metadata.len() == u64::from(object_bytes)
                 }) =>
             {
                 Ok(false)
@@ -237,19 +227,31 @@ impl BlindSyncPool {
         }
     }
 
-    pub fn read_capsule(&self, recovery_key: &[u8; 32]) -> Result<CloudSyncFrame, VaultError> {
-        let channel = self.channel_for_recovery(recovery_key)?;
+    /// Locates and reads the highest-sequence Setup Capsule (`kind = 0x01`) in `<data_dir>/<channel>/`.
+    pub fn read_capsule(&self, sync_root_key: &[u8; 32]) -> Result<CloudSyncFrame, VaultError> {
+        self.read_capsule_for_bytes(sync_root_key, SYNC_OBJECT_BYTES_V1)
+    }
+
+    /// Locates and reads the highest-sequence Setup Capsule (`0x01`) for `object_bytes`.
+    pub fn read_capsule_for_bytes(
+        &self,
+        sync_root_key: &[u8; 32],
+        object_bytes: u32,
+    ) -> Result<CloudSyncFrame, VaultError> {
+        ensure_supported_object_bytes(object_bytes)?;
+        let channel = blind_channel_id_hex(sync_root_key, object_bytes)?;
         let mut latest: Option<(u64, [u8; 16])> = None;
-        for path in self.object_paths(&channel)? {
+        for path in self.object_paths_for_bytes(&channel, object_bytes)? {
             let id = object_id_from_path(&path)?;
-            let prefix = match read_object_prefix(&path) {
+            let prefix = match read_object_prefix_for_bytes(&path, object_bytes) {
                 Ok(prefix) => prefix,
                 Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(sequence) = bootstrap_capsule_locator(recovery_key, &id, &prefix)?
+            if let Some(sequence) =
+                bootstrap_capsule_locator_with_bytes(sync_root_key, object_bytes, &id, &prefix)?
                 && latest.is_none_or(|(previous, previous_id)| {
                     sequence > previous || (sequence == previous && id > previous_id)
                 })
@@ -258,7 +260,7 @@ impl BlindSyncPool {
             }
         }
         let (_, id) = latest.ok_or(VaultError::AuthenticationFailed)?;
-        match read_sync_object(&self.object_path(&channel, &id)?, id) {
+        match read_sync_object_for_bytes(&self.object_path(&channel, &id)?, id, object_bytes) {
             Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Err(VaultError::AuthenticationFailed)
             }
@@ -266,26 +268,66 @@ impl BlindSyncPool {
         }
     }
 
-    fn scan_immediate<F>(
+    /// Scans `<data_dir>/<blind_channel_id>/` immediately for unapplied personal `0x02`/`0x03`
+    /// shards, skipping both `applied` and `ignored` object IDs before touching disk headers and
+    /// returning newly discovered non-op IDs for caching in `CloudSyncState.ignored_object_ids`.
+    pub fn personal_frames(
         &self,
-        channel: &str,
-        mut locator: F,
-    ) -> Result<Vec<CloudSyncFrame>, VaultError>
-    where
-        F: FnMut(&[u8; 16], &[u8]) -> Result<Option<ShardDescriptor>, VaultError>,
-    {
+        channel: &SyncChannelSecrets,
+        applied: &BTreeSet<[u8; 16]>,
+        ignored: &BTreeSet<[u8; 16]>,
+    ) -> Result<(Vec<CloudSyncFrame>, Vec<[u8; 16]>), VaultError> {
+        ensure_supported_object_bytes(channel.object_bytes)?;
+        let channel_hex = channel.blind_channel_id_hex()?;
         let mut frames = Vec::new();
-        for path in self.object_paths(channel)? {
+        let mut newly_ignored = Vec::new();
+        for path in self.object_paths_for_bytes(&channel_hex, channel.object_bytes)? {
             let id = object_id_from_path(&path)?;
-            let prefix = match read_object_prefix(&path) {
+            if applied.contains(&id) || ignored.contains(&id) {
+                continue;
+            }
+            let prefix = match read_object_prefix_for_bytes(&path, channel.object_bytes) {
                 Ok(prefix) => prefix,
                 Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            if locator(&id, &prefix)?.is_some() {
-                match read_sync_object(&path, id) {
+            if personal_shard_locator(channel, &id, &prefix)?.is_some() {
+                match read_sync_object_for_bytes(&path, id, channel.object_bytes) {
+                    Ok(frame) => frames.push(frame),
+                    Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            } else {
+                newly_ignored.push(id);
+            }
+        }
+        Ok((frames, newly_ignored))
+    }
+
+    /// Scans a shared-folder channel directory immediately for `0x05`/`0x06` shards.
+    pub fn shared_frames(
+        &self,
+        channel: &str,
+        discovery_key: &[u8; 32],
+        folder_id: &Uuid,
+        object_bytes: u32,
+    ) -> Result<Vec<CloudSyncFrame>, VaultError> {
+        ensure_supported_object_bytes(object_bytes)?;
+        let mut frames = Vec::new();
+        for path in self.object_paths_for_bytes(channel, object_bytes)? {
+            let id = object_id_from_path(&path)?;
+            let prefix = match read_object_prefix_for_bytes(&path, object_bytes) {
+                Ok(prefix) => prefix,
+                Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if shared_shard_locator(discovery_key, folder_id, object_bytes, &id, &prefix)?.is_some()
+            {
+                match read_sync_object_for_bytes(&path, id, object_bytes) {
                     Ok(frame) => frames.push(frame),
                     Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
@@ -295,42 +337,29 @@ impl BlindSyncPool {
         Ok(frames)
     }
 
-    pub fn personal_frames(
-        &self,
-        channel: &SyncChannelSecrets,
-    ) -> Result<Vec<CloudSyncFrame>, VaultError> {
-        self.scan_immediate(&channel.blind_channel_id_hex()?, |id, prefix| {
-            personal_shard_locator(channel, id, prefix)
-        })
-    }
-
-    pub fn shared_frames(
-        &self,
-        channel: &str,
-        discovery_key: &[u8; 32],
-        folder_id: &Uuid,
-    ) -> Result<Vec<CloudSyncFrame>, VaultError> {
-        self.scan_immediate(channel, |id, prefix| {
-            shared_shard_locator(discovery_key, folder_id, id, prefix)
-        })
-    }
-
     fn stable_scan<F>(
         &self,
-        channel: &str,
-        applied: &BTreeSet<[u8; 16]>,
-        scope: Option<Uuid>,
+        filter: ScanFilter<'_>,
         observed: &mut ObservedPeers,
         mut locator: F,
-    ) -> Result<Vec<(CloudSyncFrame, PathBuf)>, VaultError>
+    ) -> Result<StableScanOutput, VaultError>
     where
         F: FnMut(&[u8; 16], &[u8]) -> Result<Option<ShardDescriptor>, VaultError>,
     {
+        let ScanFilter {
+            channel,
+            object_bytes,
+            applied,
+            ignored,
+            scope,
+        } = filter;
+        ensure_supported_object_bytes(object_bytes)?;
         let mut output = Vec::new();
+        let mut newly_ignored = Vec::new();
         let mut seen = BTreeSet::new();
-        for path in self.object_paths(channel)? {
+        for path in self.object_paths_for_bytes(channel, object_bytes)? {
             let id = object_id_from_path(&path)?;
-            if applied.contains(&id) {
+            if applied.contains(&id) || ignored.contains(&id) {
                 continue;
             }
             let key = (scope, path.clone());
@@ -352,51 +381,71 @@ impl BlindSyncPool {
             if state.2 || !stable {
                 continue;
             }
-            match read_object_prefix(&path).and_then(|prefix| locator(&id, &prefix)) {
-                Ok(Some(_)) => match read_sync_object(&path, id) {
+            match read_object_prefix_for_bytes(&path, object_bytes)
+                .and_then(|prefix| locator(&id, &prefix))
+            {
+                Ok(Some(_)) => match read_sync_object_for_bytes(&path, id, object_bytes) {
                     Ok(frame) => output.push((frame, path)),
                     Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                         state.2 = false;
                     }
                     Err(_) => state.2 = true,
                 },
-                Ok(None) => state.2 = true,
+                Ok(None) => {
+                    state.2 = true;
+                    newly_ignored.push(id);
+                }
                 Err(_) => state.2 = true,
             }
         }
         observed.retain(|key, _| key.0 != scope || seen.contains(key));
-        Ok(output)
+        Ok((output, newly_ignored))
     }
 
+    /// Background watcher scan skipping `applied` and `ignored` IDs without opening `.bin` headers.
     pub fn stable_personal_frames(
         &self,
         channel: &SyncChannelSecrets,
         applied: &BTreeSet<[u8; 16]>,
+        ignored: &BTreeSet<[u8; 16]>,
         observed: &mut ObservedPeers,
-    ) -> Result<Vec<(CloudSyncFrame, PathBuf)>, VaultError> {
+    ) -> Result<StableScanOutput, VaultError> {
+        let channel_hex = channel.blind_channel_id_hex()?;
         self.stable_scan(
-            &channel.blind_channel_id_hex()?,
-            applied,
-            None,
+            ScanFilter {
+                channel: &channel_hex,
+                object_bytes: channel.object_bytes,
+                applied,
+                ignored,
+                scope: None,
+            },
             observed,
             |id, prefix| personal_shard_locator(channel, id, prefix),
         )
     }
 
+    /// Background watcher scan for shared-folder `0x05`/`0x06` shards.
     pub fn stable_shared_frames(
         &self,
         channel: &str,
         discovery_key: &[u8; 32],
         folder_id: &Uuid,
+        object_bytes: u32,
         observed: &mut ObservedPeers,
     ) -> Result<Vec<(CloudSyncFrame, PathBuf)>, VaultError> {
+        let empty = BTreeSet::new();
         self.stable_scan(
-            channel,
-            &BTreeSet::new(),
-            Some(*folder_id),
+            ScanFilter {
+                channel,
+                object_bytes,
+                applied: &empty,
+                ignored: &empty,
+                scope: Some(*folder_id),
+            },
             observed,
-            |id, prefix| shared_shard_locator(discovery_key, folder_id, id, prefix),
+            |id, prefix| shared_shard_locator(discovery_key, folder_id, object_bytes, id, prefix),
         )
+        .map(|(frames, _)| frames)
     }
 
     pub fn mark_object_observed(
@@ -410,6 +459,7 @@ impl BlindSyncPool {
         }
     }
 
+    /// Fetches specific CAS attachment slices strictly by `object_id` (from `FileSyncManifest.blob_ids`).
     pub fn read_blobs(
         &self,
         channel: &str,
@@ -435,7 +485,21 @@ impl BlindSyncPool {
         Ok(output)
     }
 
+    /// Enumerates all valid `512 KiB` (`v1`) `.bin` object paths in `<data_dir>/<channel>/`,
+    /// ignoring dot-prefixed temporary files and rejecting any wrong-sized file or subdirectory
+    /// before allocating memory.
     pub fn object_paths(&self, channel: &str) -> Result<Vec<PathBuf>, VaultError> {
+        self.object_paths_for_bytes(channel, SYNC_OBJECT_BYTES_V1)
+    }
+
+    /// Enumerates all `.bin` object paths in `<data_dir>/<channel>/` enforcing exact `object_bytes`
+    /// length pre-read.
+    pub fn object_paths_for_bytes(
+        &self,
+        channel: &str,
+        object_bytes: u32,
+    ) -> Result<Vec<PathBuf>, VaultError> {
+        ensure_supported_object_bytes(object_bytes)?;
         let directory = self.channel_path(channel)?;
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -452,7 +516,7 @@ impl BlindSyncPool {
                 continue;
             }
             if !name.ends_with(".bin") {
-                return Err(VaultError::Serialization);
+                return Err(VaultError::AuthenticationFailed);
             }
             let _ = object_id_from_path(&path)?;
             let metadata = match fs::symlink_metadata(&path) {
@@ -462,7 +526,7 @@ impl BlindSyncPool {
             };
             if metadata.file_type().is_symlink()
                 || !metadata.is_file()
-                || metadata.len() != SYNC_OBJECT_BYTES as u64
+                || metadata.len() != u64::from(object_bytes)
             {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -475,6 +539,7 @@ impl BlindSyncPool {
         Ok(paths)
     }
 
+    /// Returns all 16-byte `.bin` object IDs currently present in `<data_dir>/<channel>/`.
     pub fn object_ids(&self, channel: &str) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         self.object_paths(channel)?
             .iter()
@@ -486,6 +551,8 @@ impl BlindSyncPool {
         self.object_ids(channel)
     }
 
+    /// Unlinks superseded or trimmed `.bin` objects, treating `ErrorKind::NotFound` as success so
+    /// concurrent two-device compactions remain conflict-free.
     pub fn delete_objects(&self, channel: &str, ids: &[[u8; 16]]) -> Result<usize, VaultError> {
         let mut deleted = 0usize;
         for id in ids {
@@ -496,87 +563,158 @@ impl BlindSyncPool {
         Ok(deleted)
     }
 
-    pub fn quantize(&self, channel: &str) -> Result<usize, VaultError> {
+    /// Enforces the `Quantum: 8` (`>= 3` decoy chaff) quantization rule over `<data_dir>/<channel>/`:
+    ///
+    /// ```text
+    /// needed = structured_count + SYNC_MIN_CHAFF_OBJECTS (3)
+    /// target_total = max(ceil(needed / 8) * 8, 8)
+    /// ```
+    ///
+    /// Adds fresh `512 KiB` decoy chaff `.bin` files or trims excess decoy chaff `.bin` files
+    /// (never touching `structured_ids`) and returns newly minted chaff IDs so callers can record
+    /// them in `ignored_object_ids`.
+    pub fn ensure_pool_quantized(
+        &self,
+        channel: &str,
+        structured_ids: &BTreeSet<[u8; 16]>,
+        object_bytes: u32,
+    ) -> Result<Vec<[u8; 16]>, VaultError> {
+        ensure_supported_object_bytes(object_bytes)?;
         self.prepare_channel(channel)?;
-        let current = self.object_paths(channel)?.len();
-        let target = current
-            .max(SYNC_POOL_QUANTUM)
-            .div_ceil(SYNC_POOL_QUANTUM)
-            .checked_mul(SYNC_POOL_QUANTUM)
-            .ok_or(VaultError::Crypto("sync pool size overflow"))?;
-        let mut added = 0usize;
-        while self.object_paths(channel)?.len() < target {
-            let chaff = new_chaff_object()?;
-            if self.write_object(channel, &chaff)? {
-                added = added.saturating_add(1);
+        let mut created_chaff = Vec::new();
+        for _ in 0..8 {
+            let on_disk = self
+                .object_paths_for_bytes(channel, object_bytes)?
+                .iter()
+                .map(|path| object_id_from_path(path))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            let present_structured = on_disk.intersection(structured_ids).count();
+            let chaff_ids = on_disk
+                .difference(structured_ids)
+                .copied()
+                .collect::<Vec<_>>();
+            let needed = present_structured.saturating_add(SYNC_MIN_CHAFF_OBJECTS);
+            let target_total = needed
+                .div_ceil(SYNC_POOL_QUANTUM)
+                .saturating_mul(SYNC_POOL_QUANTUM)
+                .max(SYNC_POOL_QUANTUM);
+            if target_total > MAX_SYNC_POOL_OBJECTS {
+                return Err(VaultError::Crypto("sync object pool exceeds its capacity"));
+            }
+            let target_chaff = target_total.saturating_sub(present_structured);
+            if chaff_ids.len() == target_chaff {
+                return Ok(created_chaff);
+            }
+            if chaff_ids.len() < target_chaff {
+                let to_add = target_chaff - chaff_ids.len();
+                for _ in 0..to_add {
+                    let chaff = new_chaff_object_with_bytes(object_bytes)?;
+                    if self.write_object_for_bytes(channel, &chaff, object_bytes)? {
+                        created_chaff.push(chaff.id);
+                    }
+                }
+            } else {
+                let to_trim = chaff_ids.len() - target_chaff;
+                let victims = chaff_ids.into_iter().take(to_trim).collect::<Vec<_>>();
+                self.delete_objects(channel, &victims)?;
             }
         }
-        Ok(added)
+        Ok(created_chaff)
     }
 
-    pub fn churn_and_quantize(
+    /// Pads a shared-folder pool up to an exact `SYNC_POOL_QUANTUM` (`8`) multiple with `>= 3`
+    /// decoy chaff objects when `structured_hint` is supplied.
+    pub fn quantize_shared(
         &self,
         channel: &str,
-        protected: &BTreeSet<[u8; 16]>,
-    ) -> Result<usize, VaultError> {
-        self.prepare_channel(channel)?;
-        while self.object_ids(channel)?.difference(protected).count() < 2 {
-            let chaff = new_chaff_object()?;
-            self.write_object(channel, &chaff)?;
-        }
-        let candidates = self
-            .object_ids(channel)?
-            .difference(protected)
-            .take(2)
-            .copied()
-            .collect::<Vec<_>>();
-        self.delete_objects(channel, &candidates)?;
-        for _ in 0..candidates.len() {
-            let chaff = new_chaff_object()?;
-            self.write_object(channel, &chaff)?;
-        }
-        self.quantize(channel)
-    }
-
-    pub fn rotate_capsule(
-        &self,
-        channel: &str,
-        previous_id: &[u8; 16],
-        capsule: &PendingSyncCapsule,
-        protected: &BTreeSet<[u8; 16]>,
+        structured_ids: &BTreeSet<[u8; 16]>,
+        object_bytes: u32,
     ) -> Result<(), VaultError> {
-        if capsule.bytes.len() != SYNC_OBJECT_BYTES || capsule.sequence == 0 {
+        let _ = self.ensure_pool_quantized(channel, structured_ids, object_bytes)?;
+        Ok(())
+    }
+
+    /// Write-first Setup Capsule rotation (`RotateMasterPassword`):
+    /// 1. Writes the new `512 KiB` Setup Capsule (`capsule_seq + 1`, new random `.bin` ID) and
+    ///    `SYNC_CHURN_CHAFF_COUNT` (`2`) fresh `512 KiB` decoy chaff files FIRST.
+    /// 2. Unlinks `previous_id.bin` and up to `2` old decoy chaff files.
+    /// 3. Re-quantizes the directory to an exact multiple of `8` (`>= 3` decoys).
+    pub fn rotate_capsule_write_first(
+        &self,
+        channel: &str,
+        previous_id: Option<[u8; 16]>,
+        capsule: &PendingSyncCapsule,
+        structured_ids: &BTreeSet<[u8; 16]>,
+        object_bytes: u32,
+    ) -> Result<Vec<[u8; 16]>, VaultError> {
+        ensure_supported_object_bytes(object_bytes)?;
+        if capsule.bytes.len() != object_bytes as usize || capsule.sequence == 0 {
             return Err(VaultError::Serialization);
         }
-        let frame = CloudSyncFrame {
-            id: capsule.object_id,
-            bytes: capsule.bytes.clone(),
-        };
-        if capsule.object_id == *previous_id || !self.write_object(channel, &frame)? {
+        if previous_id.is_some_and(|prev| prev == capsule.object_id) {
             return Err(VaultError::Crypto(
                 "capsule filename rotation did not occur",
             ));
         }
-        self.delete_objects(channel, &[*previous_id])?;
-        let mut protected = protected.clone();
-        protected.insert(capsule.object_id);
-        protected.remove(previous_id);
-        self.churn_and_quantize(channel, &protected)?;
-        Ok(())
+        let mut next_structured = structured_ids.clone();
+        if let Some(prev) = previous_id {
+            next_structured.remove(&prev);
+        }
+        next_structured.insert(capsule.object_id);
+
+        let before_ids = self.object_ids(channel)?;
+        let old_chaff_victims = before_ids
+            .difference(&next_structured)
+            .filter(|id| Some(**id) != previous_id)
+            .take(SYNC_CHURN_CHAFF_COUNT)
+            .copied()
+            .collect::<Vec<_>>();
+
+        // Step 1 (Write-First): write new capsule + 2 fresh decoy chaff objects BEFORE unlinking.
+        let frame = CloudSyncFrame {
+            id: capsule.object_id,
+            bytes: capsule.bytes.clone(),
+        };
+        self.write_object_for_bytes(channel, &frame, object_bytes)?;
+        let mut created_chaff = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT + SYNC_POOL_QUANTUM);
+        for _ in 0..SYNC_CHURN_CHAFF_COUNT {
+            let chaff = new_chaff_object_with_bytes(object_bytes)?;
+            if self.write_object_for_bytes(channel, &chaff, object_bytes)? {
+                created_chaff.push(chaff.id);
+            }
+        }
+
+        // Step 2 (Unlink Superseded): unlink previous capsule and 2 old decoy chaff files.
+        if let Some(prev) = previous_id {
+            self.delete_objects(channel, &[prev])?;
+        }
+        if !old_chaff_victims.is_empty() {
+            self.delete_objects(channel, &old_chaff_victims)?;
+        }
+
+        // Step 3 (Re-Quantize): enforce Quantum: 8 with >= 3 decoys.
+        created_chaff.extend(self.ensure_pool_quantized(
+            channel,
+            &next_structured,
+            object_bytes,
+        )?);
+        Ok(created_chaff)
     }
 
+    /// Reclaims unreferenced CAS attachment slices older than `grace` (protecting in-flight uploads).
     pub fn garbage_collect_blobs(
         &self,
         channel: &str,
+        candidate_blob_ids: &BTreeSet<[u8; 16]>,
         protected: &BTreeSet<[u8; 16]>,
         grace: Duration,
     ) -> Result<usize, VaultError> {
         let mut reclaimed = 0usize;
-        for path in self.object_paths(channel)? {
-            let id = object_id_from_path(&path)?;
-            if protected.contains(&id) {
+        for id in candidate_blob_ids {
+            if protected.contains(id) {
                 continue;
             }
+            let path = self.object_path(channel, id)?;
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -597,8 +735,12 @@ impl BlindSyncPool {
         Ok(reclaimed)
     }
 
+    /// Removes `<data_dir>/<old_channel>/` after `RotateRecoveryKit` has populated `<new_channel>/`.
     pub fn purge_channel(&self, channel: &str) -> Result<(), VaultError> {
         let directory = self.channel_path(channel)?;
+        if !directory.exists() {
+            return Ok(());
+        }
         for path in self.object_paths(channel)? {
             let _ = unlink_ciphertext(&path)?;
         }
@@ -616,7 +758,7 @@ impl BlindSyncPool {
     }
 }
 
-fn object_id_from_path(path: &Path) -> Result<[u8; 16], VaultError> {
+pub(crate) fn object_id_from_path(path: &Path) -> Result<[u8; 16], VaultError> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("bin") {
         return Err(VaultError::Serialization);
     }
@@ -630,11 +772,11 @@ fn object_id_from_path(path: &Path) -> Result<[u8; 16], VaultError> {
     coyote_vault_core::sync::parse_hex_array::<16>(stem)
 }
 
-fn open_regular_object(path: &Path) -> Result<fs::File, VaultError> {
+fn open_regular_object(path: &Path, object_bytes: u32) -> Result<fs::File, VaultError> {
     let before = fs::symlink_metadata(path)?;
     if before.file_type().is_symlink()
         || !before.is_file()
-        || before.len() != SYNC_OBJECT_BYTES as u64
+        || before.len() != u64::from(object_bytes)
     {
         return Err(VaultError::AuthenticationFailed);
     }
@@ -653,16 +795,33 @@ fn open_regular_object(path: &Path) -> Result<fs::File, VaultError> {
     Ok(file)
 }
 
+/// Reads the 64-byte (`outer_salt || blind_locator`) prefix after verifying exact `512 KiB` length.
 pub fn read_object_prefix(path: &Path) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let mut file = open_regular_object(path)?;
+    read_object_prefix_for_bytes(path, SYNC_OBJECT_BYTES_V1)
+}
+
+pub fn read_object_prefix_for_bytes(
+    path: &Path,
+    object_bytes: u32,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let mut file = open_regular_object(path, object_bytes)?;
     let mut bytes = Zeroizing::new(vec![0u8; LOCATOR_PREFIX_BYTES]);
     file.read_exact(bytes.as_mut_slice())?;
     Ok(bytes)
 }
 
+/// Reads a full `512 KiB` (`524,288`-byte) `.bin` object onto the heap (`Zeroizing<Vec<u8>>`).
 pub fn read_sync_object(path: &Path, id: [u8; 16]) -> Result<CloudSyncFrame, VaultError> {
-    let mut file = open_regular_object(path)?;
-    let mut bytes = Zeroizing::new(vec![0u8; SYNC_OBJECT_BYTES]);
+    read_sync_object_for_bytes(path, id, SYNC_OBJECT_BYTES_V1)
+}
+
+pub fn read_sync_object_for_bytes(
+    path: &Path,
+    id: [u8; 16],
+    object_bytes: u32,
+) -> Result<CloudSyncFrame, VaultError> {
+    let mut file = open_regular_object(path, object_bytes)?;
+    let mut bytes = Zeroizing::new(vec![0u8; object_bytes as usize]);
     file.read_exact(bytes.as_mut_slice())?;
     let mut extra = [0u8; 1];
     if file.read(&mut extra)? != 0 {
@@ -697,6 +856,7 @@ fn unlink_ciphertext(path: &Path) -> Result<bool, VaultError> {
     ))
 }
 
+/// Raw `object_bytes`-sized binary object envelope transported by `RelayHelperTransport`.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct RelayObject {
@@ -748,6 +908,7 @@ pub enum RelayHelperResponse {
     },
 }
 
+/// Verifies ownership and non-group/world-writable permissions on an optional relay helper binary.
 pub fn locate_verified_relay_helper(override_path: Option<&Path>) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "coyote-sync-relay.exe"
@@ -896,6 +1057,7 @@ pub fn invoke_relay_helper(
     }
 }
 
+/// Optional out-of-process relay helper transport carrying uniform `512 KiB` binary objects.
 pub struct RelayHelperTransport {
     helper_path: PathBuf,
     auth_token: Zeroizing<String>,
@@ -1023,7 +1185,7 @@ mod tests {
 
     use super::{
         MAX_RELAY_FRAME_BYTES, RelayHelperRequest, RelayHelperResponse, RelayReasonCode,
-        decode_frame, encode_frame, relay_reason, validate_relay_token,
+        SYNC_OBJECT_BYTES, decode_frame, encode_frame, relay_reason, validate_relay_token,
     };
 
     #[test]
@@ -1034,14 +1196,14 @@ mod tests {
 
         let capabilities = RelayHelperResponse::Capabilities {
             protocol_version: 1,
-            max_object_bytes: 32_768,
+            max_object_bytes: SYNC_OBJECT_BYTES,
             realtime_events: false,
         };
         let frame = encode_frame(&capabilities).unwrap();
         assert!(matches!(
             decode_frame::<RelayHelperResponse>(&mut Cursor::new(frame.as_slice())).unwrap(),
             RelayHelperResponse::Capabilities {
-                max_object_bytes: 32_768,
+                max_object_bytes: SYNC_OBJECT_BYTES,
                 ..
             }
         ));

@@ -1,6 +1,9 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Cross-platform OS Keychain / DPAPI / Secret Service persistence for 32-byte Distress PIN peppers,
+//! falling back to a `0600` file inside `state_dir/keychain/` only when `is_available() == false`.
+
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
@@ -30,15 +33,42 @@ fn fallback_path(state_dir: &Path, locator_id: &str) -> Result<PathBuf, VaultErr
     Ok(keychain_directory(state_dir).join(format!("distress-{locator_id}.bin")))
 }
 
-fn fallback_store(state_dir: &Path, locator_id: &str, pepper: &[u8; 32]) -> Result<(), VaultError> {
-    let path = fallback_path(state_dir, locator_id)?;
-    if let Some(parent) = path.parent() {
-        super::super::biometrics::create_private_directory(parent)?;
+pub(crate) fn fallback_store(
+    state_dir: &Path,
+    locator_id: &str,
+    pepper: &[u8; 32],
+) -> Result<(), VaultError> {
+    let destination = fallback_path(state_dir, locator_id)?;
+    let directory = destination
+        .parent()
+        .ok_or(VaultError::Crypto("invalid distress fallback directory"))?;
+    super::super::biometrics::create_private_directory(directory)?;
+    if destination
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(VaultError::Crypto("invalid distress fallback path"));
     }
-    crate::ipc::write_new_private_file(&path, pepper)
+    let temporary = directory.join(format!(".distress-{}.tmp", uuid::Uuid::new_v4()));
+    let outcome = (|| {
+        crate::ipc::write_new_private_file(&temporary, pepper)?;
+        #[cfg(windows)]
+        if destination.exists() {
+            std::fs::remove_file(&destination)?;
+        }
+        std::fs::rename(&temporary, &destination)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = super::super::biometrics::zero_wipe_and_remove_file(&temporary);
+    }
+    outcome
 }
 
-fn fallback_load(state_dir: &Path, locator_id: &str) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+pub(crate) fn fallback_load(
+    state_dir: &Path,
+    locator_id: &str,
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     let path = fallback_path(state_dir, locator_id)?;
     let metadata = std::fs::symlink_metadata(&path)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != 32 {
@@ -50,7 +80,7 @@ fn fallback_load(state_dir: &Path, locator_id: &str) -> Result<Zeroizing<[u8; 32
     Ok(Zeroizing::new(pepper))
 }
 
-fn fallback_delete(state_dir: &Path, locator_id: &str) -> Result<(), VaultError> {
+pub(crate) fn fallback_delete(state_dir: &Path, locator_id: &str) -> Result<(), VaultError> {
     match super::super::biometrics::zero_wipe_and_remove_file(&fallback_path(
         state_dir, locator_id,
     )?) {
@@ -188,10 +218,21 @@ mod platform {
         locator_id: &str,
         pepper: &[u8; 32],
     ) -> Result<(), VaultError> {
-        super::super::create_private_directory(&keychain_directory(&provider.state_dir))?;
+        let directory = keychain_directory(&provider.state_dir);
+        super::super::create_private_directory(&directory)?;
         let entropy = format!("coyote:v1:cnsa2:distress-pepper-dpapi:{locator_id}");
         let protected = super::super::dpapi_protect(pepper, &entropy)?;
-        crate::ipc::write_new_private_file(&path(provider, locator_id), &protected)
+        let temporary = directory.join(format!(".distress-{}.tmp", uuid::Uuid::new_v4()));
+        crate::ipc::write_new_private_file(&temporary, &protected)?;
+        let destination = path(provider, locator_id);
+        if destination.exists() {
+            let _ = std::fs::remove_file(&destination);
+        }
+        if let Err(error) = std::fs::rename(&temporary, &destination) {
+            let _ = super::super::zero_wipe_and_remove_file(&temporary);
+            return Err(VaultError::Io(error));
+        }
+        Ok(())
     }
 
     pub fn load(

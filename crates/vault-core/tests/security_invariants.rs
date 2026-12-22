@@ -114,6 +114,7 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
 fn folder_grant_aad(folder_id: Uuid, key_epoch: u64) -> Vec<u8> {
     let mut aad = b"coyote:v1:cnsa2:folder-grant-aad:".to_vec();
     aad.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    aad.extend_from_slice(&coyote_vault_core::sync::SYNC_OBJECT_BYTES_V1.to_le_bytes());
     aad.extend_from_slice(folder_id.as_bytes());
     aad.extend_from_slice(&key_epoch.to_le_bytes());
     aad
@@ -147,11 +148,18 @@ fn forge_shared_bundle(
         fek.expose(),
         b"coyote:v1:cnsa2:shared-folder-sync-subkey",
         &padded,
-        &shared_sync_aad(FORMAT_VERSION, &folder_id, key_epoch, &grant_hash),
+        &shared_sync_aad(
+            FORMAT_VERSION,
+            coyote_vault_core::sync::SYNC_OBJECT_BYTES_V1,
+            &folder_id,
+            key_epoch,
+            &grant_hash,
+        ),
     )
     .unwrap();
     SharedFolderSyncBundle {
         version: FORMAT_VERSION,
+        object_bytes: coyote_vault_core::sync::SYNC_OBJECT_BYTES_V1,
         folder_id,
         key_epoch,
         recipient_grants,
@@ -173,18 +181,6 @@ fn init_vault(path: &Path, master_password: &str) -> (Vault, Zeroizing<String>) 
         },
     )
     .unwrap();
-    let mut vault = vault;
-    vault
-        .init_sync_with_profile(
-            UnlockFactors {
-                master_password: &password(master_password),
-                keyfile_factor: &keyfile,
-                hardware_provider: None,
-                target_slot_id: Some(vault.unlocked_via_slot_id()),
-            },
-            coyote_vault_core::sync::BootstrapKdfProfile::Testing,
-        )
-        .unwrap();
     (vault, keyfile_bytes)
 }
 
@@ -473,9 +469,6 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
     .unwrap();
     let slot_id = vault.unlocked_via_slot_id();
     let item_id = vault.add_item(&record("target", "user", "pass")).unwrap();
-    let recovery =
-        coyote_vault_core::recovery_qr::seal_recovery_seed(&vault.recovery_seed().unwrap())
-            .unwrap();
     drop(vault);
     let open = || {
         Vault::open_with_factors(
@@ -591,7 +584,8 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
             .unwrap();
     }
 
-    for offset in [156usize, 184, 216, 228] {
+    // Confirm zero CYQ1/password-only recovery DEK lockbox bytes exist in vault_header.
+    {
         let conn = Connection::open(&path).unwrap();
         let original = conn
             .query_row(
@@ -600,27 +594,16 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .unwrap();
-        let mut tampered = original.clone();
-        let byte = tampered.get_mut(offset).unwrap();
-        *byte ^= 1;
+        assert_eq!(original.len(), 112);
+        let mut oversized = original.clone();
+        oversized.extend_from_slice(&[0xAB; 32]);
         conn.execute(
             "UPDATE vault_header SET wrapped_identity_seed = ?1 WHERE id = 1",
-            params![tampered],
+            params![oversized],
         )
         .unwrap();
         drop(conn);
-        assert_authentication_failed(Vault::recover_local_with_recovery_qr(
-            &path,
-            &password(OLD_PASSWORD),
-            &recovery.grouped_code,
-            NewSlotEnrollment {
-                label: "tampered-recovery".into(),
-                master_password: &password(OLD_PASSWORD),
-                keyfile_factor: &keyfile,
-                yubikey: None,
-                kdf_params: fast_params(),
-            },
-        ));
+        assert_authentication_failed(open());
         let conn = Connection::open(&path).unwrap();
         conn.execute(
             "UPDATE vault_header SET wrapped_identity_seed = ?1 WHERE id = 1",
@@ -1391,11 +1374,21 @@ fn test_slot_dek_aad_rejects_factor_mask_yubikey_mismatch() {
             yubikey,
             identity_commitment: &identity_commitment,
         };
-        assert!(matches!(slot_dek_aad(&binding), Err(VaultError::Crypto(_))));
+        assert_authentication_failed(slot_dek_aad(&binding));
         assert_authentication_failed(unwrap_slot_dek(&kek, &envelope, &binding));
     };
     assert_mismatch(FACTOR_KEYFILE, Some((&config, &challenge)));
-    assert_mismatch(FACTOR_YUBIKEY, None);
+    assert_mismatch(FACTOR_KEYFILE | FACTOR_YUBIKEY, None);
+    let missing_keyfile = SlotBinding {
+        version: 1,
+        slot_id: &slot_id,
+        factor_mask: FACTOR_YUBIKEY,
+        params: &params,
+        yubikey: Some((&config, &challenge)),
+        identity_commitment: &identity_commitment,
+    };
+    assert_authentication_failed(slot_dek_aad(&missing_keyfile));
+    assert_authentication_failed(unwrap_slot_dek(&kek, &envelope, &missing_keyfile));
 }
 
 #[test]
@@ -2354,7 +2347,7 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
     let bob_padded = bob
         .open_shared_payload(
             &bob_invite.sealed_grant,
-            b"coyote:v1:cnsa2:folder-invite-v1",
+            &coyote_vault_core::sharing::folder_invite_aad(bob_invite.object_bytes),
         )
         .unwrap();
     let bob_grant: FolderKeyGrant =
@@ -2362,7 +2355,7 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
     let carol_padded = carol
         .open_shared_payload(
             &carol_invite.sealed_grant,
-            b"coyote:v1:cnsa2:folder-invite-v1",
+            &coyote_vault_core::sharing::folder_invite_aad(carol_invite.object_bytes),
         )
         .unwrap();
     let carol_grant: FolderKeyGrant =
@@ -2397,8 +2390,12 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
             key_epoch: grant.key_epoch,
             owner_fingerprint: grant.owner_fingerprint.clone(),
             fek_base64: grant.fek_base64.clone(),
-            epoch_anchor: grant.epoch_token,
+            epoch_anchor: coyote_vault_core::sharing::SharedEpochAnchor {
+                object_bytes: grant.object_bytes,
+                token: grant.epoch_token,
+            },
             members: grant.members.clone(),
+            required_upgrade_object_bytes: None,
         }),
         file: None,
     };
@@ -2517,7 +2514,7 @@ fn test_pqc_shared_folder_invite_backup_slot_unlock_sync_and_epoch_revocation() 
         bob.shared_folder_sync_channel_id(&folder_id).unwrap(),
         channel_id
     );
-    let personal_hex = bob.personal_sync_channel_id().unwrap().to_hex();
+    let personal_hex = bob.sync_channel_id_hex().unwrap();
     assert_eq!(personal_hex.len(), 64);
     assert_eq!(
         coyote_vault_core::sync::SyncChannelId::from_hex(&personal_hex)
@@ -2621,6 +2618,8 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
             SyncWirePayload {
                 records: vec![(personal, attack)],
                 files: Vec::new(),
+                device_metadata: Default::default(),
+                notices: Vec::new(),
             },
             &fek,
         );
@@ -2638,6 +2637,8 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
         SyncWirePayload {
             records: vec![(other_folder, forged_other_folder)],
             files: Vec::new(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
         },
         &fek,
     );
@@ -2688,6 +2689,8 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
                 sha384: Sha384::digest(payload).into(),
                 data_base64: STANDARD_NO_PAD.encode(payload),
             }],
+            device_metadata: Default::default(),
+            notices: Vec::new(),
         },
         &fek,
     );
@@ -3254,6 +3257,8 @@ fn test_non_owner_and_revoked_member_cannot_forge_epoch_rotation_or_unaccepted_f
         SyncWirePayload {
             records: Vec::new(),
             files: Vec::new(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
         },
         &carol_epoch_one_fek,
     );
@@ -3913,45 +3918,136 @@ fn test_recovery_qr_matrix_independent_iso_18004_decoder_covers_all_masks() {
 }
 
 #[test]
-fn test_immutable_cyq1_roundtrip_and_local_recovery_with_fresh_device_key() {
-    use coyote_vault_core::recovery_qr::{open_recovery_qr, seal_recovery_seed};
+fn test_immutable_cyq1_roundtrip_password_change_survival_and_kit_rotation() {
+    use coyote_vault_core::{
+        recovery_qr::{open_recovery_qr, seal_recovery_seed},
+        sync::{BootstrapKdfProfile, CloudSyncFrame},
+    };
+    use std::collections::BTreeMap;
 
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("unified-local.vault");
-    let (mut vault, _lost_key) = init_vault(&path, OLD_PASSWORD);
+    let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+    let key_factor = derive_keyfile_slices_factor(&[raw_key.as_bytes()]).unwrap();
     let item = vault
-        .add_item(&record("Recovered locally", "alice", "secret"))
+        .add_item(&record("Recovered from data folder", "alice", "secret-v1"))
+        .unwrap();
+    let attachment_bytes = b"critical-attachment-payload-bytes".to_vec();
+    let file_id = vault
+        .add_file(NewFileInput {
+            filename: "passport-scan.bin".into(),
+            mime_type: DEFAULT_MIME_TYPE.into(),
+            notes: Some("verified".into()),
+            updated_at_unix: 1_700_000_050,
+            folder_id: None,
+            parent_id: Some(item),
+            bytes: &attachment_bytes,
+        })
         .unwrap();
     let expected_public = vault.public_key().clone();
-    let bundle = seal_recovery_seed(&vault.recovery_seed().unwrap()).unwrap();
-    assert_eq!(bundle.compact_code.len(), 64);
-    assert_eq!(bundle.grouped_code.len(), 76);
-    assert_eq!(bundle.grouped_code.matches('-').count(), 12);
-    assert!(!bundle.grouped_code.contains(OLD_PASSWORD));
+    let cyq1_initial = seal_recovery_seed(&vault.recovery_seed().unwrap()).unwrap();
+    assert_eq!(cyq1_initial.compact_code.len(), 64);
+    assert_eq!(cyq1_initial.grouped_code.len(), 76);
+    assert_eq!(cyq1_initial.grouped_code.matches('-').count(), 12);
+    assert!(!cyq1_initial.grouped_code.contains(OLD_PASSWORD));
     assert_eq!(
-        qr_test_decode(&bundle.qr_modules, 64).1,
-        bundle.compact_code
+        qr_test_decode(&cyq1_initial.qr_modules, 64).1,
+        cyq1_initial.compact_code
     );
-    let restored = open_recovery_qr(&bundle.grouped_code).unwrap();
-    assert_eq!(restored.expose(), vault.recovery_seed().unwrap().expose());
-    let fresh_key = test_device_key(b"fresh-local-recovery-device");
-    let recovered = Vault::recover_local_with_recovery_qr(
-        &path,
-        &password(OLD_PASSWORD),
-        &bundle.grouped_code,
-        NewSlotEnrollment {
-            label: "recovered-device".into(),
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: &fresh_key,
-            yubikey: None,
+    let restored_seed = open_recovery_qr(&cyq1_initial.grouped_code).unwrap();
+    assert_eq!(
+        restored_seed.expose(),
+        vault.recovery_seed().unwrap().expose()
+    );
+
+    // Commit initial Setup Capsule, then rotate Master Password P1 -> P2 WITHOUT re-exporting CYQ1.
+    let initial_pending = vault.pending_sync_capsule().unwrap().unwrap();
+    let initial_capsule = CloudSyncFrame {
+        id: initial_pending.object_id,
+        bytes: initial_pending.bytes.clone(),
+    };
+    vault.commit_pending_sync_capsule(&initial_pending).unwrap();
+
+    let active = vault.unlocked_via_slot_id();
+    vault
+        .rotate_slot_credentials(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &key_factor,
+                hardware_provider: None,
+                target_slot_id: Some(active),
+            },
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &password(NEW_PASSWORD),
+                keyfile_factor: &key_factor,
+                yubikey: None,
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+
+    // Recovery seed stays bit-for-bit identical across Master Password rotation.
+    assert_eq!(
+        vault.recovery_seed().unwrap().expose(),
+        restored_seed.expose()
+    );
+    let rotated_pending = vault.pending_sync_capsule().unwrap().unwrap();
+    assert_ne!(rotated_pending.object_id, initial_capsule.id);
+    assert_eq!(rotated_pending.sequence, 2);
+    let rotated_capsule = CloudSyncFrame {
+        id: rotated_pending.object_id,
+        bytes: rotated_pending.bytes.clone(),
+    };
+    vault.commit_pending_sync_capsule(&rotated_pending).unwrap();
+    let checkpoint = vault.export_sync_checkpoint(&[]).unwrap();
+
+    // (CYQ1_initial + leaked P1) MUST fail on the Data Folder's rotated Setup Capsule.
+    let fresh_key = test_device_key(b"clean-recovery-device-key");
+    let rejected_path = directory.path().join("rejected.vault");
+    assert_authentication_failed(Vault::create_from_bootstrap_capsule_with_profile(
+        &rejected_path,
+        OLD_PASSWORD.as_bytes(),
+        &restored_seed,
+        &rotated_capsule,
+        coyote_vault_core::storage::BootstrapOptions {
             kdf_params: fast_params(),
+            keyfile_factor: &fresh_key,
+            profile: BootstrapKdfProfile::Testing,
+        },
+    ));
+    assert!(!rejected_path.exists());
+
+    // (CYQ1_initial + P2) MUST connect a clean device with 100% item and attachment fidelity.
+    let recovered_path = directory.path().join("recovered.vault");
+    let mut recovered = Vault::create_from_bootstrap_capsule_with_profile(
+        &recovered_path,
+        NEW_PASSWORD.as_bytes(),
+        &restored_seed,
+        &rotated_capsule,
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: fast_params(),
+            keyfile_factor: &fresh_key,
+            profile: BootstrapKdfProfile::Testing,
         },
     )
     .unwrap();
+    let blobs = checkpoint
+        .blobs
+        .iter()
+        .map(|blob| (blob.blob_id, blob.frame.clone()))
+        .collect::<BTreeMap<_, _>>();
+    recovered
+        .merge_sync_frames(&checkpoint.frames, &blobs)
+        .unwrap();
     assert_eq!(recovered.public_key(), &expected_public);
     assert_eq!(
         recovered.get_item(&item).unwrap().title,
-        "Recovered locally"
+        "Recovered from data folder"
+    );
+    assert_eq!(
+        recovered.get_file(&file_id).unwrap().bytes.as_slice(),
+        attachment_bytes.as_slice()
     );
     assert!(
         recovered
@@ -3960,18 +4056,49 @@ fn test_immutable_cyq1_roundtrip_and_local_recovery_with_fresh_device_key() {
             .iter()
             .all(|slot| slot.requires_keyfile)
     );
-    assert_authentication_failed(Vault::recover_local_with_recovery_qr(
-        &path,
-        &password("wrong password"),
-        &bundle.grouped_code,
-        NewSlotEnrollment {
-            label: "invalid".into(),
-            master_password: &password("wrong password"),
-            keyfile_factor: &fresh_key,
-            yubikey: None,
+
+    // RotateRecoveryKit invalidates CYQ1_initial while CYQ1_rotated + P2 succeeds.
+    let kit_rotation = vault
+        .rotate_recovery_kit(
+            UnlockFactors {
+                master_password: &password(NEW_PASSWORD),
+                keyfile_factor: &key_factor,
+                hardware_provider: None,
+                target_slot_id: Some(vault.unlocked_via_slot_id()),
+            },
+            BootstrapKdfProfile::Testing,
+        )
+        .unwrap();
+    assert_ne!(
+        kit_rotation.new_channel_id_hex,
+        kit_rotation.old_channel_id_hex
+    );
+    let rotated_seed = open_recovery_qr(&kit_rotation.recovery_qr.grouped_code).unwrap();
+    assert_ne!(rotated_seed.expose(), restored_seed.expose());
+    assert_authentication_failed(Vault::create_from_bootstrap_capsule_with_profile(
+        &directory.path().join("stale-kit.vault"),
+        NEW_PASSWORD.as_bytes(),
+        &restored_seed,
+        &kit_rotation.capsule,
+        coyote_vault_core::storage::BootstrapOptions {
             kdf_params: fast_params(),
+            keyfile_factor: &fresh_key,
+            profile: BootstrapKdfProfile::Testing,
         },
     ));
+    let post_rotation = Vault::create_from_bootstrap_capsule_with_profile(
+        &directory.path().join("post-kit-rotation.vault"),
+        NEW_PASSWORD.as_bytes(),
+        &rotated_seed,
+        &kit_rotation.capsule,
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: fast_params(),
+            keyfile_factor: &fresh_key,
+            profile: BootstrapKdfProfile::Testing,
+        },
+    )
+    .unwrap();
+    assert_eq!(post_rotation.public_key(), &expected_public);
 }
 
 #[test]
@@ -4217,7 +4344,12 @@ fn test_rich_item_types_custom_fields_crdt_merge_and_zero_disk_leakage() {
         )
         .unwrap();
     let padded = carol
-        .open_shared_payload(&invite.sealed_grant, b"coyote:v1:cnsa2:folder-invite-v1")
+        .open_shared_payload(
+            &invite.sealed_grant,
+            &coyote_vault_core::sharing::folder_invite_aad(
+                coyote_vault_core::sync::SYNC_OBJECT_BYTES_V1,
+            ),
+        )
         .unwrap();
     let grant: FolderKeyGrant = serde_json::from_slice(unpad_payload(&padded).unwrap()).unwrap();
     let fek = locked_fek_base64(&grant.fek_base64).unwrap();
@@ -4243,6 +4375,8 @@ fn test_rich_item_types_custom_fields_crdt_merge_and_zero_disk_leakage() {
         SyncWirePayload {
             records: vec![(shared_id, mismatched)],
             files: Vec::new(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
         },
         &fek,
     );
@@ -4273,6 +4407,8 @@ fn test_rich_item_types_custom_fields_crdt_merge_and_zero_disk_leakage() {
         SyncWirePayload {
             records: vec![(shared_id, earlier.clone()), (Uuid::new_v4(), invalid)],
             files: Vec::new(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
         },
         &fek,
     );
@@ -4609,6 +4745,8 @@ fn test_shared_folder_peer_clock_drift_is_isolated_from_personal_hlc_items() {
         SyncWirePayload {
             records: vec![(Uuid::new_v4(), shared_item)],
             files: Vec::new(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
         },
         &fek,
     );
@@ -4675,6 +4813,8 @@ fn test_shared_folder_same_epoch_grant_strip_subset_replay_and_reinvite_after_re
         SyncWirePayload {
             records: Vec::new(),
             files: Vec::new(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
         },
         &fek,
     );
@@ -4690,6 +4830,8 @@ fn test_shared_folder_same_epoch_grant_strip_subset_replay_and_reinvite_after_re
         SyncWirePayload {
             records: Vec::new(),
             files: Vec::new(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
         },
         &fek,
     );
@@ -5350,6 +5492,7 @@ fn test_item_links_validate_and_preassigned_graph_import_preserves_links() {
 fn test_bootstrap_payload() -> coyote_vault_core::sync::BootstrapPayload {
     coyote_vault_core::sync::BootstrapPayload {
         format_revision: 1,
+        object_bytes: coyote_vault_core::sync::SYNC_OBJECT_BYTES_V1,
         sync_epoch: 1,
         channel_root_secret: [0x51; 32],
         epoch_key: [0x52; 32],
@@ -5364,33 +5507,45 @@ fn test_bootstrap_payload() -> coyote_vault_core::sync::BootstrapPayload {
 fn test_blind_sync_objects_have_uniform_size_and_authenticate_every_field() {
     use coyote_vault_core::sync::{
         BootstrapKdfProfile, CAS_CHUNK_BYTES, CloudSyncFrame, SYNC_OBJECT_BYTES,
-        SyncChannelSecrets, SyncDeltaPayload, SyncRecord, bootstrap_capsule_locator,
-        new_chaff_object, open_cas_blob, open_personal_objects, personal_shard_locator,
-        seal_cas_blob, seal_delta_op,
+        SYNC_OBJECT_BYTES_V1, SyncChannelSecrets, SyncDeltaPayload, SyncRecord,
+        bootstrap_capsule_locator, derive_sync_root_key, new_chaff_object, open_cas_blob,
+        open_personal_objects, personal_shard_locator, seal_cas_blob, seal_delta_op,
     };
 
-    let recovery = [0x42; 32];
+    let sync_root = *derive_sync_root_key(&[0x42; 32]).unwrap();
     let capsule = seal_bootstrap_capsule_with_profile(
         OLD_PASSWORD.as_bytes(),
-        &recovery,
+        &sync_root,
         &test_bootstrap_payload(),
         1,
         &[0x19; 16],
         BootstrapKdfProfile::Testing,
     )
     .unwrap();
-    assert_eq!(capsule.bytes.len(), SYNC_OBJECT_BYTES);
+    assert_eq!(SYNC_OBJECT_BYTES, 524_288);
+    assert_eq!(capsule.bytes.len(), 524_288);
     assert_eq!(
-        bootstrap_capsule_locator(&recovery, &capsule.id, &capsule.bytes[..64]).unwrap(),
+        bootstrap_capsule_locator(&sync_root, &capsule.id, &capsule.bytes[..64]).unwrap(),
         Some(1)
     );
     assert_eq!(
-        open_bootstrap_capsule(OLD_PASSWORD.as_bytes(), &recovery, &capsule,)
+        open_bootstrap_capsule(OLD_PASSWORD.as_bytes(), &sync_root, &capsule)
             .unwrap()
             .payload
             .channel_root_secret,
         [0x51; 32]
     );
+    // Reject mismatched object_bytes AAD on Setup Capsule.
+    assert!(matches!(
+        coyote_vault_core::sync::open_bootstrap_capsule_at_channel_with_bytes(
+            OLD_PASSWORD.as_bytes(),
+            &sync_root,
+            &[0xAA; 32],
+            SYNC_OBJECT_BYTES_V1,
+            &capsule,
+        ),
+        Err(VaultError::AuthenticationFailed)
+    ));
     for index in [0usize, 32, 64, 100, SYNC_OBJECT_BYTES - 1] {
         let mut tampered = CloudSyncFrame {
             id: capsule.id,
@@ -5399,13 +5554,13 @@ fn test_blind_sync_objects_have_uniform_size_and_authenticate_every_field() {
         tampered.bytes[index] ^= 1;
         assert_authentication_failed(open_bootstrap_capsule(
             OLD_PASSWORD.as_bytes(),
-            &recovery,
+            &sync_root,
             &tampered,
         ));
     }
     assert_authentication_failed(open_bootstrap_capsule(
         OLD_PASSWORD.as_bytes(),
-        &recovery,
+        &sync_root,
         &CloudSyncFrame {
             id: [0x1A; 16],
             bytes: capsule.bytes.clone(),
@@ -5419,6 +5574,8 @@ fn test_blind_sync_objects_have_uniform_size_and_authenticate_every_field() {
             op_id: [0x22; 16],
             sync_epoch: 1,
             emitted_hlc: HlcTimestamp::default(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
             records: vec![SyncRecord {
                 id: Uuid::new_v4(),
                 record: record("blind delta", "alice", "secret"),
@@ -5428,13 +5585,14 @@ fn test_blind_sync_objects_have_uniform_size_and_authenticate_every_field() {
     )
     .unwrap();
     assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].bytes.len(), 524_288);
     assert!(
         personal_shard_locator(&channel, &delta[0].id, &delta[0].bytes[..64])
             .unwrap()
             .is_some()
     );
     assert_eq!(open_personal_objects(&channel, &delta).unwrap().len(), 1);
-    for index in [0usize, 32, 64, 100] {
+    for index in [0usize, 32, 64, 100, SYNC_OBJECT_BYTES - 1] {
         let mut tampered = delta[0].clone();
         tampered.bytes[index] ^= 1;
         assert_authentication_failed(open_personal_objects(&channel, &[tampered]));
@@ -5450,7 +5608,12 @@ fn test_blind_sync_objects_have_uniform_size_and_authenticate_every_field() {
     for length in [1usize, CAS_CHUNK_BYTES] {
         let bytes = vec![0xA5; length];
         let blob = seal_cas_blob(&channel, &bytes).unwrap();
-        assert_eq!(blob.frame.bytes.len(), SYNC_OBJECT_BYTES);
+        assert_eq!(blob.frame.bytes.len(), 524_288);
+        assert!(
+            personal_shard_locator(&channel, &blob.blob_id, &blob.frame.bytes[..64])
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             open_cas_blob(&channel, &blob.blob_id, &blob.frame)
                 .unwrap()
@@ -5461,21 +5624,31 @@ fn test_blind_sync_objects_have_uniform_size_and_authenticate_every_field() {
             seal_cas_blob(&channel, &bytes).unwrap().blob_id,
             blob.blob_id
         );
-        for index in [0usize, 32, 64, 100] {
+        for index in [0usize, 32, 64, 100, SYNC_OBJECT_BYTES - 1] {
             let mut tampered = blob.frame.clone();
             tampered.bytes[index] ^= 1;
             assert_authentication_failed(open_cas_blob(&channel, &blob.blob_id, &tampered));
         }
+        assert_authentication_failed(open_cas_blob(
+            &channel,
+            &[0x55; 16],
+            &CloudSyncFrame {
+                id: [0x55; 16],
+                bytes: blob.frame.bytes.clone(),
+            },
+        ));
     }
     let chaff = new_chaff_object().unwrap();
-    assert_eq!(chaff.bytes.len(), SYNC_OBJECT_BYTES);
+    assert_eq!(chaff.bytes.len(), 524_288);
     assert!(
         personal_shard_locator(&channel, &chaff.id, &chaff.bytes[..64])
             .unwrap()
             .is_none()
     );
+    let magic_coy = [0x43u8, 0x4F, 0x59, 0x32];
     for frame in [capsule, delta[0].clone(), chaff] {
         for needle in [
+            magic_coy.as_slice(),
             b"\"sync_epoch\"".as_slice(),
             b"\"personal\"".as_slice(),
             b"\"grants\"".as_slice(),
@@ -5499,26 +5672,42 @@ fn test_multishard_checkpoint_defers_partial_groups_and_reassembles_out_of_order
     };
 
     let channel = SyncChannelSecrets::from_recovery_seed(&[0x61; 32]).unwrap();
-    let mut large = record("large checkpoint", "alice", "secret");
-    large.notes = Some("N".repeat(SYNC_SHARD_PAYLOAD_BYTES * 3 + 123));
-    let expected_note_len = large.notes.as_ref().unwrap().len();
-    let id = Uuid::new_v4();
+    assert_eq!(SYNC_SHARD_PAYLOAD_BYTES, 524_123);
+    // Build enough encrypted records so the serialized checkpoint exceeds 2 * 524_123 bytes (>= 3 shards).
+    let note_block = "N".repeat(15_000);
+    let records = (0..90)
+        .map(|idx| {
+            let mut item = record(&format!("shard-item-{idx}"), "alice", "secret");
+            item.notes = Some(note_block.clone());
+            SyncRecord {
+                id: Uuid::new_v4(),
+                record: item,
+            }
+        })
+        .collect::<Vec<_>>();
     let frames = seal_checkpoint(
         &channel,
         &SyncCheckpointPayload {
             checkpoint_id: [0x71; 16],
             sync_epoch: 1,
             covered_up_to_hlc: HlcTimestamp::default(),
-            superseded_op_ids: Vec::new(),
-            records: vec![SyncRecord { id, record: large }],
+            superseded_group_ids: Vec::new(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
+            records,
             files: Vec::new(),
         },
     )
     .unwrap();
     assert!(frames.len() >= 3);
-    assert!(frames.iter().all(|frame| frame.bytes.len() == 32_768));
+    assert!(frames.iter().all(|frame| frame.bytes.len() == 524_288));
     assert!(
         open_personal_objects(&channel, &frames[..1])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        open_personal_objects(&channel, &frames[..frames.len() - 1])
             .unwrap()
             .is_empty()
     );
@@ -5533,17 +5722,24 @@ fn test_multishard_checkpoint_defers_partial_groups_and_reassembles_out_of_order
         } => {
             assert_eq!(payload.checkpoint_id, [0x71; 16]);
             assert_eq!(object_ids.len(), frames.len());
+            assert_eq!(payload.records.len(), 90);
             assert_eq!(
                 payload.records[0].record.notes.as_ref().unwrap().len(),
-                expected_note_len
+                15_000
             );
         }
         _ => panic!("expected checkpoint"),
     }
+    // 1-bit tamper in any shard of the multi-shard group rejects reassembly.
+    let mut tampered_group = reversed;
+    tampered_group[1].bytes[120] ^= 1;
+    assert_authentication_failed(open_personal_objects(&channel, &tampered_group));
 }
 
 #[test]
 fn test_shared_folder_blind_objects_roundtrip_and_reject_tampering() {
+    use coyote_vault_core::sync::SYNC_OBJECT_BYTES_V1;
+
     let directory = TempDir::new().unwrap();
     let (mut vault, _key) = init_vault(&directory.path().join("shared.vault"), OLD_PASSWORD);
     let folder = vault.create_shared_folder("Private Shared Folder").unwrap();
@@ -5558,16 +5754,176 @@ fn test_shared_folder_blind_objects_roundtrip_and_reject_tampering() {
         .as_ref()
         .unwrap()
         .epoch_anchor;
-    let discovery = shared_channel_discovery_key(&folder, &anchor).unwrap();
+    assert_eq!(anchor.object_bytes, SYNC_OBJECT_BYTES_V1);
+    let discovery =
+        shared_channel_discovery_key(&folder, &anchor.token, anchor.object_bytes).unwrap();
     let group_id = [0x67; 16];
     let frames = seal_shared_folder_objects(&discovery, &group_id, &bundle, false).unwrap();
-    assert!(frames.iter().all(|frame| frame.bytes.len() == 32_768));
-    let objects = open_shared_folder_objects(&discovery, &folder, &frames).unwrap();
+    assert!(frames.iter().all(|frame| frame.bytes.len() == 524_288));
+    let objects =
+        open_shared_folder_objects(&discovery, &folder, SYNC_OBJECT_BYTES_V1, &frames).unwrap();
     assert_eq!(objects.len(), 1);
     assert_eq!(objects[0].bundle, bundle);
-    let mut tampered = frames[0].clone();
-    tampered.bytes[100] ^= 1;
-    assert_authentication_failed(open_shared_folder_objects(&discovery, &folder, &[tampered]));
+    for offset in [0usize, 32, 64, 100, 524_287] {
+        let mut tampered = frames[0].clone();
+        tampered.bytes[offset] ^= 1;
+        assert_authentication_failed(open_shared_folder_objects(
+            &discovery,
+            &folder,
+            SYNC_OBJECT_BYTES_V1,
+            &[tampered],
+        ));
+    }
+    // Mismatched object_bytes returns UpdateRequired cleanly for valid future block sizes.
+    assert!(matches!(
+        open_shared_folder_objects(&discovery, &folder, 1_048_576, &frames),
+        Err(VaultError::UpdateRequired {
+            required_object_bytes: 1_048_576
+        })
+    ));
+}
+
+#[test]
+fn test_forward_compatible_object_bytes_hooks_return_update_required_and_pause_writes() {
+    use coyote_vault_core::sync::{
+        MAX_SUPPORTED_OBJECT_BYTES, SyncChannelSecrets, SyncControlNotice, SyncDeltaPayload,
+        SyncDeviceMetadata, ensure_supported_object_bytes, seal_delta_op,
+    };
+    use std::collections::BTreeMap;
+
+    assert_eq!(
+        SyncDeviceMetadata::default().max_supported_object_bytes,
+        MAX_SUPPORTED_OBJECT_BYTES
+    );
+    assert!(matches!(
+        ensure_supported_object_bytes(1_048_576),
+        Err(VaultError::UpdateRequired {
+            required_object_bytes: 1_048_576
+        })
+    ));
+
+    let directory = TempDir::new().unwrap();
+    let alice_path = directory.path().join("upgrade-alice.vault");
+    let bob_path = directory.path().join("upgrade-bob.vault");
+    let (mut alice, _alice_key) = init_vault(&alice_path, OLD_PASSWORD);
+    let (mut bob, _bob_key) = init_vault(&bob_path, OLD_PASSWORD);
+
+    // 1. Unauthenticated tampering with invite.object_bytes fails closed, while an
+    // owner-authenticated future 1 MiB invite returns UpdateRequired cleanly without corruption.
+    let folder = alice.create_shared_folder("Future 1MiB Shared").unwrap();
+    let bob_bundle = RecipientKeyBundle::from_public_key(bob.public_key());
+    assert_eq!(bob_bundle.max_supported_object_bytes, 524_288);
+    let mut tampered_invite = alice
+        .invite_folder_member(&folder, "Bob", &bob_bundle)
+        .unwrap();
+    tampered_invite.object_bytes = 1_048_576;
+    assert_authentication_failed(bob.accept_folder_invite(&tampered_invite));
+
+    let owner_seed = LockedHybridSeed::generate().unwrap();
+    let owner_pk = coyote_vault_core::pqc::derive_public_key_from_seed(&owner_seed);
+    let future_folder_id = Uuid::new_v4();
+    let mut bob_future_bundle = bob_bundle.clone();
+    bob_future_bundle.max_supported_object_bytes = 1_048_576;
+    let mut owner_bundle = RecipientKeyBundle::from_public_key(&owner_pk);
+    owner_bundle.max_supported_object_bytes = 1_048_576;
+    let fek = LockedKey::generate().unwrap();
+    let fek_b64 = STANDARD_NO_PAD.encode(fek.expose());
+    let members = vec![
+        coyote_vault_core::sharing::FolderMember {
+            label: "owner".into(),
+            fingerprint: owner_pk.short_fingerprint(),
+            max_supported_object_bytes: 1_048_576,
+            bundle: owner_bundle,
+        },
+        coyote_vault_core::sharing::FolderMember {
+            label: "Bob".into(),
+            fingerprint: bob.public_key().short_fingerprint(),
+            max_supported_object_bytes: 1_048_576,
+            bundle: bob_future_bundle,
+        },
+    ];
+    let future_grant = FolderKeyGrant {
+        folder_id: future_folder_id,
+        name: "Future 1MiB Shared".into(),
+        key_epoch: 1,
+        object_bytes: 1_048_576,
+        owner_fingerprint: owner_pk.short_fingerprint(),
+        fek_base64: fek_b64,
+        epoch_token: [0u8; 48],
+        owner_auth_tag: [0u8; 48],
+        members,
+    };
+    let sealed_grant = coyote_vault_core::sharing::sealed_owner_folder_grant(
+        &owner_seed,
+        &owner_pk,
+        bob.public_key(),
+        &future_grant,
+        &coyote_vault_core::sharing::folder_invite_aad(1_048_576),
+    )
+    .unwrap();
+    let future_invite = coyote_vault_core::sharing::FolderInviteEnvelope {
+        version: FORMAT_VERSION,
+        object_bytes: 1_048_576,
+        sealed_grant,
+    };
+    assert!(matches!(
+        bob.accept_folder_invite(&future_invite),
+        Err(VaultError::UpdateRequired {
+            required_object_bytes: 1_048_576
+        })
+    ));
+    assert!(bob.list_shared_folders().unwrap().is_empty());
+
+    // 2. Receiving a ChannelUpgradeNotice(1_048_576) returns UpdateRequired and pauses outbound writes.
+    let item_id = alice
+        .add_item(&record("pre-upgrade", "alice", "secret"))
+        .unwrap();
+    let state = alice.sync_state().unwrap();
+    let channel: SyncChannelSecrets = state.channel.clone();
+    let upgrade_frames = seal_delta_op(
+        &channel,
+        &SyncDeltaPayload {
+            op_id: [0x9A; 16],
+            sync_epoch: channel.sync_epoch,
+            emitted_hlc: HlcTimestamp {
+                wall_ms: 1_700_000_500_000,
+                logical: 1,
+                node_id: 77,
+            },
+            device_metadata: SyncDeviceMetadata::default(),
+            notices: vec![SyncControlNotice::ChannelUpgradeNotice {
+                next_object_bytes: 1_048_576,
+                cutover_epoch: channel.sync_epoch + 1,
+            }],
+            records: Vec::new(),
+            files: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        alice.merge_sync_frames(&upgrade_frames, &BTreeMap::new()),
+        Err(VaultError::UpdateRequired {
+            required_object_bytes: 1_048_576
+        })
+    ));
+    assert_eq!(
+        alice.sync_state().unwrap().required_upgrade_object_bytes,
+        Some(1_048_576)
+    );
+    // Outbound delta/checkpoint writes are paused cleanly while local vault reads remain intact!
+    assert!(matches!(
+        alice.export_sync_delta(),
+        Err(VaultError::UpdateRequired {
+            required_object_bytes: 1_048_576
+        })
+    ));
+    assert!(matches!(
+        alice.export_sync_checkpoint(&[]),
+        Err(VaultError::UpdateRequired {
+            required_object_bytes: 1_048_576
+        })
+    ));
+    assert_eq!(alice.get_item(&item_id).unwrap().title, "pre-upgrade");
 }
 
 #[test]
@@ -5614,13 +5970,13 @@ fn test_blind_sync_cross_device_checkpoint_and_pending_cas_reassembly() {
         checkpoint
             .frames
             .iter()
-            .all(|frame| frame.bytes.len() == 32_768)
+            .all(|frame| frame.bytes.len() == 524_288)
     );
     assert!(
         checkpoint
             .blobs
             .iter()
-            .all(|blob| blob.frame.bytes.len() == 32_768)
+            .all(|blob| blob.frame.bytes.len() == 524_288)
     );
 
     let opened = coyote_vault_core::sync::open_bootstrap_capsule(
@@ -5692,14 +6048,14 @@ fn test_blind_sync_cross_device_checkpoint_and_pending_cas_reassembly() {
 
 #[test]
 fn test_production_bootstrap_capsule_uses_full_argon2id_profile() {
-    let recovery = [0x73; 32];
+    let recovery = *coyote_vault_core::sync::derive_sync_root_key(&[0x73; 32]).unwrap();
     let capsule = seal_bootstrap_capsule(
         OLD_PASSWORD.as_bytes(),
         &recovery,
         &test_bootstrap_payload(),
     )
     .unwrap();
-    assert_eq!(capsule.bytes.len(), 32_768);
+    assert_eq!(capsule.bytes.len(), 524_288);
     let opened = open_bootstrap_capsule(OLD_PASSWORD.as_bytes(), &recovery, &capsule).unwrap();
     assert_eq!(opened.capsule_seq, 1);
     assert_authentication_failed(open_bootstrap_capsule(
@@ -5844,6 +6200,22 @@ fn test_device_key_is_mandatory_for_creation_yubikeys_rotation_and_unlock() {
     assert!(open_vault(&path, NEW_PASSWORD, &raw_key).is_ok());
 
     let connection = Connection::open(&path).unwrap();
+    let missing_keyfile_slots: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM vault_key_slots WHERE (factor_mask & ?1) == 0",
+            params![FACTOR_KEYFILE],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(missing_keyfile_slots, 0);
+    let identity_len: i64 = connection
+        .query_row(
+            "SELECT length(wrapped_identity_seed) FROM vault_header WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(identity_len, 112);
     connection
         .execute("PRAGMA ignore_check_constraints = ON", [])
         .unwrap();
@@ -5859,8 +6231,6 @@ fn test_device_key_is_mandatory_for_creation_yubikeys_rotation_and_unlock() {
 
 #[test]
 fn test_header_shred_truncates_wal_and_bricks_all_credential_combinations() {
-    use coyote_vault_core::recovery_qr::seal_recovery_seed;
-
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("shred.vault");
     let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
@@ -5887,12 +6257,12 @@ fn test_header_shred_truncates_wal_and_bricks_all_credential_combinations() {
             },
         )
         .unwrap();
-    let recovery = seal_recovery_seed(&vault.recovery_seed().unwrap()).unwrap();
-    let identity = Vault::inspect_preauth_identity_commitment(&path).unwrap();
-    assert_eq!(identity.len(), 48);
+    let identity_before = Vault::inspect_preauth_identity_commitment(&path).unwrap();
+    assert_eq!(identity_before.len(), 48);
     drop(vault);
     Vault::shred_unlock_headers_at_path(&path).unwrap();
-    assert_authentication_failed(Vault::inspect_preauth_identity_commitment(&path));
+    let identity_after = Vault::inspect_preauth_identity_commitment(&path).unwrap();
+    assert_ne!(identity_after, identity_before);
     assert_authentication_failed(open_vault(&path, OLD_PASSWORD, &raw_key));
     assert_authentication_failed(Vault::open_with_factors(
         &path,
@@ -5901,18 +6271,6 @@ fn test_header_shred_truncates_wal_and_bricks_all_credential_combinations() {
             keyfile_factor: &factor,
             hardware_provider: Some(&yubikey),
             target_slot_id: None,
-        },
-    ));
-    assert_authentication_failed(Vault::recover_local_with_recovery_qr(
-        &path,
-        &password(OLD_PASSWORD),
-        &recovery.grouped_code,
-        NewSlotEnrollment {
-            label: "must-not-recover".into(),
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: &factor,
-            yubikey: Some((&config, &yubikey)),
-            kdf_params: fast_params(),
         },
     ));
     let wal = path.with_extension("vault-wal");

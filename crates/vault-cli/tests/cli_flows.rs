@@ -51,33 +51,88 @@ fn keyfile_generate_creates_0600_file_and_refuses_overwrite() {
 #[test]
 fn init_rejects_empty_label_before_prompting_or_creating_files() {
     let directory = TempDir::new().unwrap();
+    let data_dir = directory.path().join("vault-data");
+    fs::create_dir(&data_dir).unwrap();
+    let state_dir = directory.path().join("state");
     let output = Command::new(binary())
         .current_dir(directory.path())
-        .args(["init", "--label", ""])
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("init")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--label", ""])
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid unlock slot label"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("Master Password"));
-    assert!(!directory.path().join("coyote.vault").exists());
-    assert!(!directory.path().join("coyote.key").exists());
+    assert!(!state_dir.exists());
 }
 
 #[test]
-fn init_rejects_missing_parent_directory_before_prompting() {
+fn init_rejects_missing_parent_directory_and_keyfile_inside_data_dir_before_prompting() {
     let directory = TempDir::new().unwrap();
+    let data_dir = directory.path().join("vault-data");
+    fs::create_dir(&data_dir).unwrap();
+    let state_dir = directory.path().join("state");
+    let runtime_dir = directory.path().join("runtime");
     let path = directory.path().join("missing_subdir/coyote.vault");
     let output = Command::new(binary())
         .current_dir(directory.path())
-        .arg("init")
-        .arg("--vault")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--runtime-dir")
+        .arg(&runtime_dir)
+        .arg("--cache-path")
         .arg(&path)
+        .arg("init")
+        .arg("--data-dir")
+        .arg(&data_dir)
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("parent directory"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("Master Password"));
     assert!(!path.exists());
+
+    // Reject .key Device Key inside Vault Data Folder before prompting.
+    let bad_key = data_dir.join("device.key");
+    let key_in_data_dir = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--runtime-dir")
+        .arg(&runtime_dir)
+        .arg("--key-file")
+        .arg(&bad_key)
+        .arg("init")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--generate-key-file", "--no-keychain"])
+        .output()
+        .unwrap();
+    assert!(!key_in_data_dir.status.success());
+    assert!(String::from_utf8_lossy(&key_in_data_dir.stderr).contains("Vault Data Folder"));
+    assert!(!String::from_utf8_lossy(&key_in_data_dir.stderr).contains("Master Password"));
+    assert!(!bad_key.exists());
+
+    // Reject Vault Data Folder resolving inside state_dir before prompting.
+    fs::create_dir_all(&state_dir).unwrap();
+    let nested_data = state_dir.join("vaults");
+    let overlapping_data = Command::new(binary())
+        .current_dir(directory.path())
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--runtime-dir")
+        .arg(&runtime_dir)
+        .arg("init")
+        .arg("--data-dir")
+        .arg(&nested_data)
+        .output()
+        .unwrap();
+    assert!(!overlapping_data.status.success());
+    assert!(!String::from_utf8_lossy(&overlapping_data.stderr).contains("Master Password"));
 }
 
 #[cfg(feature = "kdbx-import")]
@@ -107,7 +162,7 @@ fn import_kdbx_rejects_missing_file_and_directory_before_prompting() {
     fs::create_dir(&vault_directory).unwrap();
     let directory_vault = Command::new(binary())
         .current_dir(directory.path())
-        .arg("--vault")
+        .arg("--cache-path")
         .arg(&vault_directory)
         .arg("import-kdbx")
         .arg(&dummy_kdbx)
@@ -263,9 +318,18 @@ fn file_inputs_and_outputs_fail_before_password_prompts() {
 #[test]
 fn protected_auth_output_fails_before_password_prompt() {
     let directory = TempDir::new().unwrap();
+    let data_dir = directory.path().join("vault-data");
+    fs::create_dir(&data_dir).unwrap();
     let output = Command::new(binary())
         .current_dir(directory.path())
-        .args(["sync", "init", "--dir", ".", "--save-kit", "bad.auth"])
+        .arg("--state-dir")
+        .arg(directory.path().join("state"))
+        .arg("--runtime-dir")
+        .arg(directory.path().join("runtime"))
+        .arg("init")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--save-kit", "bad.auth"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -302,29 +366,45 @@ fn export_pubkey_rejects_symlinked_runtime_parent_before_prompting() {
 }
 
 #[test]
-fn sync_and_folder_paths_fail_before_password_prompts() {
+fn connect_and_folder_paths_fail_before_password_prompts() {
     let directory = TempDir::new().unwrap();
-    let missing_output = directory.path().join("missing/sync.json");
-    let sync_export = Command::new(binary())
+    let data_dir = directory.path().join("vault-data");
+    fs::create_dir(&data_dir).unwrap();
+    let missing_output = directory.path().join("missing/recovery.txt");
+    let init_export = Command::new(binary())
         .current_dir(directory.path())
-        .args(["sync", "init", "--dir", ".", "--save-kit"])
+        .arg("--state-dir")
+        .arg(directory.path().join("state"))
+        .arg("--runtime-dir")
+        .arg(directory.path().join("runtime"))
+        .arg("init")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--save-kit")
         .arg(&missing_output)
         .output()
         .unwrap();
-    assert!(!sync_export.status.success());
-    assert!(String::from_utf8_lossy(&sync_export.stderr).contains("parent directory"));
-    assert!(!String::from_utf8_lossy(&sync_export.stderr).contains("Master Password"));
+    assert!(!init_export.status.success());
+    assert!(String::from_utf8_lossy(&init_export.stderr).contains("parent directory"));
+    assert!(!String::from_utf8_lossy(&init_export.stderr).contains("Master Password"));
 
-    let sync_merge = Command::new(binary())
+    let connect_stdin = Command::new(binary())
         .current_dir(directory.path())
-        .args(["sync", "bootstrap", "--dir", ".", "--stdin"])
+        .arg("--state-dir")
+        .arg(directory.path().join("state"))
+        .arg("--runtime-dir")
+        .arg(directory.path().join("runtime"))
+        .arg("connect")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--stdin")
         .output()
         .unwrap();
-    assert!(!sync_merge.status.success());
+    assert!(!connect_stdin.status.success());
     assert!(
-        String::from_utf8_lossy(&sync_merge.stderr).contains("expected 2 non-empty secret line")
+        String::from_utf8_lossy(&connect_stdin.stderr).contains("expected 2 non-empty secret line")
     );
-    assert!(!String::from_utf8_lossy(&sync_merge.stderr).contains("Master Password"));
+    assert!(!String::from_utf8_lossy(&connect_stdin.stderr).contains("Master Password"));
 
     let folder_invite = Command::new(binary())
         .current_dir(directory.path())
@@ -373,24 +453,41 @@ fn empty_titles_and_zero_yubikey_serials_fail_before_password_prompts() {
 }
 
 #[test]
-fn sync_directory_missing_state_dir_reaches_tty_check_without_side_effects() {
+fn sync_and_distress_commands_require_tty_without_creating_missing_state_dir() {
     let directory = TempDir::new().unwrap();
-    let sync_root = directory.path().join("sync");
-    fs::create_dir(&sync_root).unwrap();
+    let data_dir = directory.path().join("vault-data");
+    fs::create_dir(&data_dir).unwrap();
     let state_dir = directory.path().join("missing/nested/state");
-    let output = Command::new(binary())
+    let runtime_dir = directory.path().join("runtime");
+    let init_output = Command::new(binary())
         .current_dir(directory.path())
         .arg("--state-dir")
         .arg(&state_dir)
-        .args(["sync", "dir"])
-        .arg(&sync_root)
+        .arg("--runtime-dir")
+        .arg(&runtime_dir)
+        .arg("init")
+        .arg("--data-dir")
+        .arg(&data_dir)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!init_output.status.success());
+    let stderr = String::from_utf8_lossy(&init_output.stderr);
     assert!(stderr.contains("failed to read password from TTY"));
-    assert!(!stderr.contains("No such file or directory"));
     assert!(!directory.path().join("missing").exists());
+
+    for subcommand in [vec!["sync", "now"], vec!["distress", "status"]] {
+        let output = Command::new(binary())
+            .current_dir(directory.path())
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .args(subcommand)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("failed to read password from TTY"));
+        assert!(!directory.path().join("missing").exists());
+    }
 }
 
 #[test]

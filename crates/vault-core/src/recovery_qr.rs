@@ -1,6 +1,18 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Immutable 37-byte `CYQ1` Recovery Kit codec and pure-Rust ISO/IEC 18004 QR encoder.
+//!
+//! Wire format (`37` bytes total, zero password bytes on paper):
+//! - `0..1`: `version: u8 = 1`
+//! - `1..33`: `recovery_seed: [u8; 32]` (non-zero CSPRNG root seed)
+//! - `33..37`: `crc32: [u8; 4]` (little-endian IEEE CRC-32 over `0..33`)
+//!
+//! Encoded as `60` uppercase unpadded Base32 characters (`A-Z`, `2-7`) with prefix `CYQ1-` and
+//! 12 hyphen-separated 5-character groups (`76` chars total), plus a 41x41 QR Version 6-M matrix.
+//! All format, version, and CRC-32 checks run pre-KDF before touching disk or running Argon2id.
+
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{VaultError, memory::LockedKey};
@@ -105,9 +117,8 @@ fn normalize_code(raw_code: &str) -> Result<Zeroizing<String>, VaultError> {
     Ok(normalized)
 }
 
-fn base32_decode(code: &str) -> Result<Zeroizing<[u8; RECOVERY_QR_PACKET_BYTES]>, VaultError> {
-    let mut decoded = Zeroizing::new([0u8; RECOVERY_QR_PACKET_BYTES]);
-    let mut output_len = 0usize;
+fn base32_decode(code: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let mut decoded = Zeroizing::new(Vec::with_capacity(RECOVERY_QR_PACKET_BYTES));
     let mut accumulator = 0u32;
     let mut bits = 0usize;
     for character in code.bytes() {
@@ -125,15 +136,15 @@ fn base32_decode(code: &str) -> Result<Zeroizing<[u8; RECOVERY_QR_PACKET_BYTES]>
         while bits >= 8 {
             bits -= 8;
             let byte = ((accumulator >> bits) & 0xff) as u8;
-            let slot = decoded
-                .get_mut(output_len)
-                .ok_or_else(|| invalid_recovery_code("Recovery QR payload is too large"))?;
-            *slot = byte;
-            output_len += 1;
+            if decoded.len() >= RECOVERY_QR_PACKET_BYTES {
+                return Err(invalid_recovery_code("Recovery QR payload is too large"));
+            }
+            decoded.push(byte);
         }
     }
     let unused_bits_mask = (1u32 << bits).saturating_sub(1);
-    if output_len != RECOVERY_QR_PACKET_BYTES || bits >= 5 || accumulator & unused_bits_mask != 0 {
+    if decoded.len() != RECOVERY_QR_PACKET_BYTES || bits >= 5 || accumulator & unused_bits_mask != 0
+    {
         return Err(invalid_recovery_code("invalid Recovery QR decoded length"));
     }
     Ok(decoded)
@@ -161,10 +172,17 @@ fn parse_recovery_packet(raw_code: &str) -> Result<LockedKey, VaultError> {
         seed.as_mut_slice(),
         bytes.get(1..33).ok_or(VaultError::Serialization)?,
     )?;
+    if bool::from(seed.as_slice().ct_eq(&[0u8; 32])) {
+        return Err(invalid_recovery_code("invalid all-zero Recovery Kit seed"));
+    }
     LockedKey::from_mut_array(&mut seed)
 }
 
+/// Encodes a 32-byte page-locked `recovery_seed` into an immutable 37-byte `CYQ1` text + QR bundle.
 pub fn seal_recovery_seed(recovery_seed: &LockedKey) -> Result<RecoveryQrBundle, VaultError> {
+    if bool::from(recovery_seed.expose().as_slice().ct_eq(&[0u8; 32])) {
+        return Err(VaultError::Crypto("invalid all-zero recovery seed"));
+    }
     let mut packet = Zeroizing::new([0u8; RECOVERY_QR_PACKET_BYTES]);
     copy_bytes(packet.get_mut(..1).ok_or(VaultError::Serialization)?, &[1])?;
     copy_bytes(

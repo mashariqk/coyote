@@ -30,7 +30,7 @@ use crate::{
 pub const KEYCHAIN_DIRECTORY: &str = "keychain";
 pub const SLOT_KEY_SERVICE: &str = "coyote.vault.slot-key.v1";
 pub const DISTRESS_PEPPER_SERVICE: &str = "coyote.vault.distress-pepper.v1";
-mod provider_distress;
+pub(crate) mod provider_distress;
 
 macro_rules! system_distress_methods {
     () => {

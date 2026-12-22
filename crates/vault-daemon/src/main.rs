@@ -1,6 +1,12 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Standalone `coyoted` background daemon entrypoint.
+//!
+//! Disables Unix core dumps (`RLIMIT_CORE = 0`) before touching any secret material, binds the
+//! authenticated local IPC endpoint inside `runtime_dir`, and runs session auto-lock and
+//! `BlindSyncPool` directory watching until a graceful shutdown request arrives.
+
 use std::{path::PathBuf, thread, time::Duration};
 
 use anyhow::{Context, bail};

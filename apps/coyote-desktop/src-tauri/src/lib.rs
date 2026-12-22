@@ -1,6 +1,19 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Isolated Tauri v2 thin-client bridge for Coyote Desktop.
+//!
+//! Security boundaries enforced by this crate:
+//! - Never holds an in-memory `Vault`, raw `DEK`, or direct SQLite connection; every vault,
+//!   profile, key-slot, sync, and Distress PIN operation crosses authenticated AEAD IPC to
+//!   `coyoted` via [`DaemonClient`].
+//! - Never passes passwords, PINs, or clipboard secrets through child-process `argv` or
+//!   environment variables; native clipboard helpers read UTF-8 secret bytes over `stdin` and
+//!   mark entries concealed/transient where supported by the host OS.
+//! - Rejects `.key` Device Key and `CYQ1` Recovery Kit exports whose raw or canonicalized paths
+//!   resolve inside any registered or requested Vault Data Folder (`data_dir`) or protected
+//!   daemon state directory.
+
 #![forbid(unsafe_code)]
 
 use std::{
@@ -19,9 +32,10 @@ use coyote_vault_daemon::serde::{Deserialize, Serialize};
 use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, Zeroizing,
     ipc::{default_runtime_dir, default_state_dir},
+    profiles::VaultProfileRegistry,
     protocol::{
-        CustomFieldInput, FactorCredentials, ItemDetailsInput, ItemDetailsView, ItemType,
-        RecipientKeyBundle, SensitiveString,
+        CustomFieldInput, DaemonErrorKind, FactorCredentials, ItemDetailsInput, ItemDetailsView,
+        ItemType, RecipientKeyBundle, SensitiveString,
     },
 };
 #[cfg(target_os = "macos")]
@@ -29,9 +43,16 @@ use tauri::Emitter;
 use tauri::{Manager, State};
 use uuid::Uuid;
 
+/// Maximum UTF-8 character count accepted for single- or multi-line metadata inputs from WebView.
 const MAX_TEXT_CHARS: usize = 64 * 1024;
+/// Maximum byte length accepted for secret inputs crossing from WebView to the daemon.
 const MAX_SECRET_BYTES: usize = 1024 * 1024;
+/// Calm user-facing banner returned whenever a peer channel requires a newer Coyote release.
+const UPDATE_REQUIRED_BANNER: &str =
+    "This vault folder uses a newer Coyote storage format. Update Coyote to continue syncing.";
 
+/// Rejects Unicode bidirectional override/isolate characters to prevent visual spoofing in paths,
+/// labels, URLs, and tags.
 fn is_bidi_control(character: char) -> bool {
     matches!(
         character,
@@ -39,6 +60,8 @@ fn is_bidi_control(character: char) -> bool {
     )
 }
 
+/// Verifies that a candidate `coyoted` binary is a regular non-symlink file without group/world
+/// write bits on Unix.
 fn validate_daemon_binary(path: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return false;
@@ -76,11 +99,14 @@ fn windows_powershell_path() -> Result<PathBuf, String> {
     windows_system_binary(r"System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
+/// Non-secret presentation and lock preferences persisted at `state_dir/desktop-prefs.json`.
+///
+/// Vault contents, keys, and raw SQLite cache paths are never stored here; profile selection
+/// references the local [`VaultProfileRegistry`] by `last_profile_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, crate = "coyote_vault_daemon::serde")]
 pub struct DesktopPreferences {
-    pub last_vault_path: Option<PathBuf>,
-    pub recent_vault_paths: Vec<PathBuf>,
+    pub last_profile_id: Option<Uuid>,
     pub clipboard_clear_seconds: u64,
     pub sidebar_collapsed: bool,
     pub sort_by: String,
@@ -90,8 +116,7 @@ pub struct DesktopPreferences {
 impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
-            last_vault_path: None,
-            recent_vault_paths: Vec::new(),
+            last_profile_id: None,
             clipboard_clear_seconds: 30,
             sidebar_collapsed: false,
             sort_by: "title_asc".into(),
@@ -101,6 +126,7 @@ impl Default for DesktopPreferences {
 }
 
 impl DesktopPreferences {
+    /// Clamps presentation choices to supported enum/interval values.
     fn normalized(mut self) -> Self {
         if ![10, 20, 30, 60, 90].contains(&self.clipboard_clear_seconds) {
             self.clipboard_clear_seconds = 30;
@@ -116,23 +142,11 @@ impl DesktopPreferences {
         {
             self.sort_by = "title_asc".into();
         }
-        self.last_vault_path = self.last_vault_path.filter(|path| is_existing_vault(path));
-        self.recent_vault_paths
-            .retain(|path| is_existing_vault(path));
-        self.recent_vault_paths.dedup();
-        self.recent_vault_paths.truncate(5);
         self
     }
 }
 
-fn is_existing_vault(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("vault"))
-}
-
+/// Loads `desktop-prefs.json` from `state_dir`, falling back to defaults if absent or malformed.
 fn load_desktop_preferences(state_dir: &Path) -> DesktopPreferences {
     std::fs::read(state_dir.join("desktop-prefs.json"))
         .ok()
@@ -141,6 +155,7 @@ fn load_desktop_preferences(state_dir: &Path) -> DesktopPreferences {
         .normalized()
 }
 
+/// Atomically writes `desktop-prefs.json` (`0600` on Unix) via a temporary sibling file + `fsync`.
 fn write_desktop_preferences(
     state_dir: &Path,
     preferences: &DesktopPreferences,
@@ -190,6 +205,7 @@ fn write_desktop_preferences(
     result
 }
 
+/// Countdown metadata returned to the WebView after copying a secret to the OS clipboard.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(crate = "coyote_vault_daemon::serde")]
 pub struct ClipboardCountdownView {
@@ -197,11 +213,14 @@ pub struct ClipboardCountdownView {
     pub generation: u64,
 }
 
+/// Shared Tauri application state coordinating IPC client caching, profile context, and timed
+/// clipboard scrubbing.
 pub struct DesktopInner {
     runtime_dir: PathBuf,
     state_dir: PathBuf,
-    default_vault_path: PathBuf,
-    active_vault_path: Mutex<PathBuf>,
+    active_profile_id: Mutex<Option<Uuid>>,
+    active_vault_path: Mutex<Option<PathBuf>>,
+    active_data_dir: Mutex<Option<PathBuf>>,
     start_daemon: bool,
     spawn_lock: Mutex<()>,
     client_cache: Mutex<Option<Arc<DaemonClient>>>,
@@ -217,6 +236,7 @@ pub struct DesktopInner {
     biometric_enrolled: AtomicBool,
 }
 
+/// Cloneable handle managed by Tauri and passed to `#[tauri::command]` handlers.
 #[derive(Clone)]
 pub struct DesktopState {
     inner: Arc<DesktopInner>,
@@ -231,16 +251,19 @@ impl std::ops::Deref for DesktopState {
 }
 
 impl DesktopState {
+    /// Initializes desktop state from platform `runtime_dir` and `state_dir`.
     fn new() -> Result<Self, String> {
         let runtime_dir = default_runtime_dir().map_err(command_error)?;
         let state_dir = default_state_dir().map_err(command_error)?;
         let preferences = load_desktop_preferences(&state_dir);
+        let initial_profile_id = preferences.last_profile_id;
         Ok(Self {
             inner: Arc::new(DesktopInner {
                 runtime_dir,
-                default_vault_path: state_dir.join("coyote.vault"),
-                active_vault_path: Mutex::new(state_dir.join("coyote.vault")),
                 state_dir,
+                active_profile_id: Mutex::new(initial_profile_id),
+                active_vault_path: Mutex::new(None),
+                active_data_dir: Mutex::new(None),
                 start_daemon: true,
                 spawn_lock: Mutex::new(()),
                 client_cache: Mutex::new(None),
@@ -258,6 +281,8 @@ impl DesktopState {
         })
     }
 
+    /// Returns a verified IPC client to `coyoted`, spawning the background daemon on demand when
+    /// `start_daemon` is enabled.
     fn client(&self) -> Result<Arc<DaemonClient>, String> {
         if let Some(client) = self.cached_client() {
             return Ok(client);
@@ -331,16 +356,40 @@ impl DesktopState {
         }
     }
 
+    /// Sends one authenticated IPC request over a fresh connection channel.
+    ///
+    /// Reconnects only if opening the socket fails prior to writing request bytes so mutating
+    /// requests are never replayed twice. Maps `DaemonErrorKind::UpdateRequired` to the calm
+    /// user-facing forward-compatibility notice.
     fn send(&self, request: DaemonRequest) -> Result<DaemonResponse, String> {
+        let mut reconnected = false;
         let mut channel = match self.client()?.open_channel() {
             Ok(channel) => channel,
             Err(open_error) => {
                 self.invalidate_client();
+                reconnected = true;
                 self.client()?
                     .open_channel()
                     .map_err(|retry| format!("{open_error}; reconnect attempt: {retry}"))?
             }
         };
+        if reconnected
+            && !matches!(
+                request,
+                DaemonRequest::SetSoftLockPolicy { .. } | DaemonRequest::Shutdown
+            )
+            && let Some(client) = self.cached_client()
+        {
+            let enrolled = self.biometric_enrolled.load(Ordering::SeqCst);
+            let required = self
+                .preferences
+                .lock()
+                .map(|preferences| preferences.lock_requires_password)
+                .unwrap_or(true);
+            let _ = client.request_detailed(&DaemonRequest::SetSoftLockPolicy {
+                allow_soft_lock: enrolled && !required,
+            });
+        }
         if let Err(error) = channel.send_request(0, &request) {
             self.invalidate_client();
             return Err(command_error(error));
@@ -348,7 +397,11 @@ impl DesktopState {
         match channel.read_response_detailed(0) {
             Ok(response) => Ok(response),
             Err(DaemonClientError::Remote { kind, message }) => {
-                Err(command_error(DaemonClientError::Remote { kind, message }))
+                if kind == DaemonErrorKind::UpdateRequired {
+                    Err(UPDATE_REQUIRED_BANNER.to_owned())
+                } else {
+                    Err(command_error(DaemonClientError::Remote { kind, message }))
+                }
             }
             Err(DaemonClientError::Vault(error)) => {
                 self.invalidate_client();
@@ -371,6 +424,8 @@ impl DesktopState {
             .unwrap_or(30)
     }
 
+    /// Arms a monotonic clipboard generation timer so older countdowns never overwrite newer user
+    /// clipboard contents.
     fn arm_clipboard_timer(&self) -> ClipboardCountdownView {
         let generation = self.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.clipboard_active.store(true, Ordering::SeqCst);
@@ -399,6 +454,7 @@ impl DesktopState {
         self.set_close_lock_required(required);
     }
 
+    /// Synchronizes `coyoted`'s idle soft-lock policy with `biometric_enrolled && !lock_requires_password`.
     fn apply_soft_lock_policy(&self, enrolled: bool) -> Result<(), String> {
         self.update_biometric_enrolled(enrolled);
         let required = self
@@ -488,6 +544,8 @@ impl DesktopState {
         }
     }
 
+    /// Scrubs any active Coyote clipboard secret and locks `coyoted` when the desktop window hides
+    /// or exits.
     fn lock_and_scrub_on_close(&self) {
         self.scrub_active_clipboard();
         if let Ok(mut active) = self.active_keyfile_path.lock() {
@@ -507,6 +565,8 @@ enum ConnectFailure {
     IncompatibleOrStale,
 }
 
+/// Probes `coyoted` over AEAD IPC and shuts down stale daemon instances if protocol or package
+/// versions differ after an upgrade.
 fn connect_verified(runtime_dir: &Path) -> Result<DaemonClient, ConnectFailure> {
     let (client, status) = DaemonClient::probe_status(runtime_dir, Duration::from_secs(2))
         .map_err(|_| ConnectFailure::Unavailable)?;
@@ -565,6 +625,8 @@ fn workspace_daemon_candidate(
         .find(|candidate| validate_daemon_binary(candidate))
 }
 
+/// Resolves a trusted `coyoted` binary from `COYOTED_BIN`, the app bundle directory, or the
+/// containing Cargo workspace build output.
 fn locate_daemon() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("COYOTED_BIN").map(PathBuf::from) {
         if validate_daemon_binary(&path) {
@@ -741,6 +803,8 @@ macro_rules! desktop_command {
     }};
 }
 
+/// Copies a WebView-supplied secret (such as a generated password or TOTP code) to the OS
+/// clipboard with concealed/transient pasteboard markers and arms automatic timed clearing.
 #[tauri::command]
 async fn copy_secret(
     state: State<'_, DesktopState>,
@@ -759,6 +823,8 @@ async fn copy_secret(
     })
 }
 
+/// Copies a stored item secret directly from `coyoted` into the native OS clipboard without
+/// routing the plaintext through WebView DOM nodes.
 #[tauri::command]
 async fn copy_item_secret(
     state: State<'_, DesktopState>,
@@ -780,6 +846,7 @@ async fn copy_item_secret(
     })
 }
 
+/// Reveals a single secret field on explicit user eye-icon click.
 #[tauri::command]
 async fn reveal_item_secret(
     state: State<'_, DesktopState>,
@@ -794,6 +861,8 @@ async fn reveal_item_secret(
     })
 }
 
+/// Copies public text (username, URL, public key, UUID, or `CYQ1` grouped backup string) and
+/// disarms any active secret-clear timer so public clipboard data is not unexpectedly erased.
 #[tauri::command]
 async fn copy_public_text(state: State<'_, DesktopState>, text: String) -> Result<(), String> {
     desktop_command!(state, {
@@ -1148,23 +1217,25 @@ fn native_directory_dialog(_prompt: String) -> Result<Option<PathBuf>, String> {
     Err("native directory dialogs are unsupported on this platform".into())
 }
 
+/// Opens a native OS directory picker for selecting a Vault Data Folder or shared folder.
 #[tauri::command]
-async fn choose_directory(prompt: Option<String>) -> Result<Option<PathBuf>, String> {
+async fn choose_folder(prompt: Option<String>) -> Result<Option<PathBuf>, String> {
     run_blocking(move || native_directory_dialog(dialog_prompt(prompt, "Select folder"))).await
 }
 
+/// Triggers an immediate sync pass against the active Vault Data Folder (or a shared folder).
 #[tauri::command]
-async fn sync_directory(
+async fn sync_data_directory(
     state: State<'_, DesktopState>,
-    sync_dir: PathBuf,
     folder_id: Option<Uuid>,
+    shared_dir: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         send(
             &state,
-            DaemonRequest::SyncDirectory {
-                sync_dir: path(sync_dir)?,
+            DaemonRequest::SyncDataDirectory {
                 folder_id,
+                shared_dir: shared_dir.map(path).transpose()?,
             },
         )
     })
@@ -1276,6 +1347,8 @@ async fn export_ssh_public_key(
     })
 }
 
+/// Copies an external `.key` file generated during `--no-keychain` creation to an external backup
+/// location while enforcing strict `data_dir` and daemon-state path isolation.
 fn backup_keyfile_impl(
     state: &DesktopState,
     source_path: PathBuf,
@@ -1298,6 +1371,8 @@ fn backup_keyfile_impl(
         state.runtime_dir.clone(),
         state.state_dir.join("biometrics"),
         state.state_dir.join("keychain"),
+        state.state_dir.join("distress"),
+        state.state_dir.join("vaults"),
     ] {
         if let Ok(root) = std::fs::canonicalize(root)
             && resolved_source.starts_with(root)
@@ -1305,6 +1380,7 @@ fn backup_keyfile_impl(
             return Err("the emergency source overlaps protected daemon state".into());
         }
     }
+    reject_path_inside_data_dirs(state, &resolved_source, None, "Emergency Keyfile")?;
     let metadata = std::fs::metadata(&resolved_source).map_err(command_error)?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 64 * 1024 * 1024 {
         return Err("the emergency keyfile is empty, too large, or not a file".into());
@@ -1623,6 +1699,54 @@ fn path(value: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
+fn canonicalize_target(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(file_name)) => std::fs::canonicalize(parent)
+            .map(|parent| parent.join(file_name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Returns `true` when either the raw or canonicalized representation of `candidate` resolves
+/// inside `root` (or equals `root`).
+fn path_overlaps_root(candidate: &Path, root: &Path) -> bool {
+    let resolved_candidate = canonicalize_target(candidate);
+    let resolved_root = canonicalize_target(root);
+    candidate.starts_with(root)
+        || candidate.starts_with(&resolved_root)
+        || resolved_candidate.starts_with(root)
+        || resolved_candidate.starts_with(&resolved_root)
+}
+
+/// Rejects any `.key` or Recovery QR path that resolves inside a Vault Data Folder (`data_dir`),
+/// preventing accidental upload of local Device Keys into cloud-synced blind-pool folders.
+fn reject_path_inside_data_dirs(
+    state: &DesktopState,
+    candidate: &Path,
+    extra_data_dir: Option<&Path>,
+    label: &str,
+) -> Result<(), String> {
+    for data_dir in state.known_data_dirs() {
+        if path_overlaps_root(candidate, &data_dir) {
+            return Err(format!(
+                "{label} cannot be stored inside a Vault Data Folder; choose a separate local folder or USB drive"
+            ));
+        }
+    }
+    if let Some(extra) = extra_data_dir
+        && path_overlaps_root(candidate, extra)
+    {
+        return Err(format!(
+            "{label} cannot be stored inside your Vault Data Folder; choose a separate local folder or USB drive"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_external_read_path(
     state: &DesktopState,
     value: PathBuf,
@@ -1657,22 +1781,16 @@ fn validate_external_read_path(
             return Err(format!("{label} uses a protected extension"));
         }
     }
-    let mut protected_roots = Vec::new();
     for root in [&state.runtime_dir, &state.state_dir] {
-        if let Ok(root) = std::fs::canonicalize(root) {
-            protected_roots.push(root);
+        if path_overlaps_root(&candidate, root) || path_overlaps_root(&resolved, root) {
+            return Err(format!("{label} overlaps protected daemon state"));
         }
     }
-    if protected_roots
-        .iter()
-        .any(|root| candidate.starts_with(root) || resolved.starts_with(root))
-    {
-        return Err(format!("{label} overlaps protected daemon state"));
-    }
-    let active_vault = state.active_vault_path()?;
-    let active_vault = std::fs::canonicalize(&active_vault).unwrap_or(active_vault);
-    if resolved == active_vault {
-        return Err(format!("{label} cannot be the active vault"));
+    if let Some(active_vault) = state.active_vault_path()? {
+        let active_vault = std::fs::canonicalize(&active_vault).unwrap_or(active_vault);
+        if resolved == active_vault {
+            return Err(format!("{label} cannot be the active vault"));
+        }
     }
     if let Some(active_keyfile) = state
         .active_keyfile_path
@@ -1690,18 +1808,6 @@ fn validate_external_read_path(
 
 fn validate_private_key_path(state: &DesktopState, value: PathBuf) -> Result<PathBuf, String> {
     validate_external_read_path(state, value, "private key input")
-}
-
-fn canonicalize_target(path: &Path) -> PathBuf {
-    if let Ok(resolved) = std::fs::canonicalize(path) {
-        return resolved;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(file_name)) => std::fs::canonicalize(parent)
-            .map(|parent| parent.join(file_name))
-            .unwrap_or_else(|_| path.to_path_buf()),
-        _ => path.to_path_buf(),
-    }
 }
 
 fn validate_external_write_path(
@@ -1735,6 +1841,7 @@ fn validate_external_write_path(
         {
             return Err("the backup destination must use the .key extension".into());
         }
+        reject_path_inside_data_dirs(state, &resolved, None, "Device Key (.key) backup")?;
     } else {
         for output in [&candidate, &resolved] {
             let extension = output
@@ -1764,19 +1871,24 @@ fn validate_external_write_path(
         state.runtime_dir.clone(),
         state.state_dir.join("biometrics"),
         state.state_dir.join("keychain"),
+        state.state_dir.join("distress"),
+        state.state_dir.join("vaults"),
+        state.state_dir.join("keys"),
     ] {
-        if let Ok(root) = std::fs::canonicalize(root)
-            && resolved.starts_with(root)
-        {
+        if path_overlaps_root(&resolved, &root) || path_overlaps_root(&candidate, &root) {
             return Err("output overlaps protected daemon state".into());
         }
     }
-    let active_vault = state.active_vault_path()?;
-    let mut protected_files = vec![state.state_dir.join("desktop-prefs.json")];
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = active_vault.as_os_str().to_os_string();
-        name.push(suffix);
-        protected_files.push(PathBuf::from(name));
+    let mut protected_files = vec![
+        state.state_dir.join("desktop-prefs.json"),
+        state.state_dir.join("profiles.json"),
+    ];
+    if let Some(active_vault) = state.active_vault_path()? {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = active_vault.as_os_str().to_os_string();
+            name.push(suffix);
+            protected_files.push(PathBuf::from(name));
+        }
     }
     for protected in protected_files {
         if resolved == canonicalize_target(&protected) {
@@ -1787,6 +1899,7 @@ fn validate_external_write_path(
 }
 
 fn credentials(
+    state: &DesktopState,
     password: SensitiveString,
     keyfile_paths: Vec<PathBuf>,
     default_keyfile_path: Option<PathBuf>,
@@ -1796,8 +1909,12 @@ fn credentials(
 ) -> Result<FactorCredentials, String> {
     let keyfile_paths = keyfile_paths
         .into_iter()
-        .map(path)
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|candidate| {
+            let resolved = path(candidate)?;
+            reject_path_inside_data_dirs(state, &resolved, None, "Device Key (.key)")?;
+            Ok(resolved)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(FactorCredentials {
         master_password: secret(password, false)?,
         keyfile_paths,
@@ -1809,16 +1926,43 @@ fn credentials(
 }
 
 impl DesktopInner {
-    fn active_vault_path(&self) -> Result<PathBuf, String> {
+    fn active_profile_id(&self) -> Result<Option<Uuid>, String> {
+        self.active_profile_id
+            .lock()
+            .map(|id| *id)
+            .map_err(|_| "active profile ID is unavailable".into())
+    }
+
+    fn active_vault_path(&self) -> Result<Option<PathBuf>, String> {
         self.active_vault_path
             .lock()
             .map(|path| path.clone())
             .map_err(|_| "active vault path is unavailable".into())
     }
 
+    fn active_data_dir(&self) -> Option<PathBuf> {
+        self.active_data_dir.lock().ok().and_then(|dir| dir.clone())
+    }
+
+    /// Collects all Vault Data Folders from `profiles.json` plus any in-memory active profile so
+    /// path-isolation checks reject `.key` and Recovery QR saves inside any `data_dir`.
+    fn known_data_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(registry) = VaultProfileRegistry::load(&self.state_dir) {
+            for entry in registry.profiles {
+                dirs.push(entry.data_dir);
+            }
+        }
+        if let Some(active) = self.active_data_dir() {
+            dirs.push(active);
+        }
+        dirs
+    }
+
+    /// Resolves the default disk `.key` path for `--no-keychain` profiles (`state_dir/keys/<profile_id>.key`).
     fn default_keyfile_path(
         &self,
-        vault_path: &Path,
+        profile_id: Option<Uuid>,
         keyfile_paths: &[PathBuf],
     ) -> Option<PathBuf> {
         if !keyfile_paths.is_empty() {
@@ -1829,42 +1973,37 @@ impl DesktopInner {
             .lock()
             .ok()
             .and_then(|active| active.clone());
+        let profile_key = profile_id
+            .or_else(|| self.active_profile_id().ok().flatten())
+            .map(|id| self.state_dir.join("keys").join(format!("{id}.key")));
+        let vault_path = self.active_vault_path().ok().flatten();
         let sibling = vault_path
-            .parent()
-            .map(|parent| parent.join("coyote.key"))
-            .unwrap_or_else(|| PathBuf::from("coyote.key"));
+            .as_deref()
+            .and_then(|vault| vault.parent())
+            .map(|parent| parent.join("coyote.key"));
         [
             active,
-            Some(vault_path.with_extension("key")),
-            Some(sibling),
+            profile_key,
+            vault_path
+                .as_deref()
+                .map(|vault| vault.with_extension("key")),
+            sibling,
             Some(self.state_dir.join("coyote.key")),
         ]
         .into_iter()
         .flatten()
-        .find(|path| path != vault_path && path.is_file())
+        .find(|candidate| vault_path.as_deref() != Some(candidate.as_path()) && candidate.is_file())
     }
-}
-
-fn suggested_vault_path(default_vault_path: &Path, state_dir: &Path) -> PathBuf {
-    if default_vault_path.symlink_metadata().is_err() {
-        return default_vault_path.to_path_buf();
-    }
-    for suffix in 2..=999 {
-        let candidate = state_dir.join(format!("coyote-{suffix}.vault"));
-        if candidate.symlink_metadata().is_err() {
-            return candidate;
-        }
-    }
-    default_vault_path.to_path_buf()
 }
 
 type DesktopBootstrap = serde_json::Value;
 
+/// Initial WebView bootstrap snapshot containing platform capabilities, registered profiles, and
+/// non-secret desktop preferences.
 #[tauri::command]
 async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBootstrap, String> {
     desktop_command!(state, {
         let preferences = state.preferences_snapshot()?;
-        let remembered_vault_path = preferences.last_vault_path.clone();
         let home_dir = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);
@@ -1877,19 +2016,27 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
         } else {
             "other"
         };
-        let suggested_init_vault_path =
-            suggested_vault_path(&state.default_vault_path, &state.state_dir);
-        let (keychain_available, keychain_backend) = match send(&state, DaemonRequest::Status)? {
-            DaemonResponse::Status { ref status } => {
-                (status.keychain_available, status.keychain_backend.clone())
-            }
-            _ => return Err("daemon returned an unexpected status response".into()),
+        let (keychain_available, keychain_backend, active_profile_id) =
+            match send(&state, DaemonRequest::Status)? {
+                DaemonResponse::Status { ref status } => (
+                    status.keychain_available,
+                    status.keychain_backend.clone(),
+                    status.active_profile_id,
+                ),
+                _ => return Err("daemon returned an unexpected status response".into()),
+            };
+        let profiles = match send(&state, DaemonRequest::ListProfiles)? {
+            DaemonResponse::Profiles { ref profiles } => profiles.clone(),
+            _ => Vec::new(),
         };
+        let remembered_profile_id = active_profile_id
+            .or(preferences.last_profile_id)
+            .filter(|id| profiles.iter().any(|entry| entry.profile_id == *id))
+            .or_else(|| profiles.first().map(|entry| entry.profile_id));
         Ok(serde_json::json!({
-            "default_vault_path": state.default_vault_path,
-            "suggested_init_vault_path": suggested_init_vault_path,
-            "default_keyfile_path": state.state_dir.join("coyote.key"),
-            "remembered_vault_path": remembered_vault_path,
+            "remembered_profile_id": remembered_profile_id,
+            "profiles": profiles,
+            "default_keyfile_dir": state.state_dir.join("keys"),
             "home_dir": home_dir,
             "platform": platform,
             "keychain_available": keychain_available,
@@ -1899,29 +2046,55 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
     })
 }
 
-fn set_active_vault(state: &DesktopState, vault_path: PathBuf) -> Result<(), String> {
-    let mut active = state
+fn set_active_profile_context(
+    state: &DesktopState,
+    profile_id: Option<Uuid>,
+    data_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    let mut active_id = state
+        .active_profile_id
+        .lock()
+        .map_err(|_| "active profile ID is unavailable".to_owned())?;
+    *active_id = profile_id;
+    drop(active_id);
+
+    let cache_path = profile_id.and_then(|id| {
+        VaultProfileRegistry::load(&state.state_dir)
+            .ok()
+            .and_then(|registry| {
+                registry
+                    .profiles
+                    .into_iter()
+                    .find(|entry| entry.profile_id == id)
+                    .map(|entry| entry.cache_vault_path)
+            })
+    });
+    let mut active_vault = state
         .active_vault_path
         .lock()
         .map_err(|_| "active vault path is unavailable".to_owned())?;
-    *active = vault_path;
+    *active_vault = cache_path;
+    drop(active_vault);
+
+    let mut active_dir = state
+        .active_data_dir
+        .lock()
+        .map_err(|_| "active data folder is unavailable".to_owned())?;
+    *active_dir = data_dir;
     Ok(())
 }
 
-fn remember_vault(state: &DesktopState, vault_path: &Path) -> Result<(), String> {
-    set_active_vault(state, vault_path.to_path_buf())?;
+fn remember_profile(
+    state: &DesktopState,
+    profile_id: Uuid,
+    data_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    set_active_profile_context(state, Some(profile_id), data_dir)?;
     let mut preferences = state
         .preferences
         .lock()
         .map_err(|_| "desktop preferences are unavailable".to_owned())?;
-    preferences.last_vault_path = Some(vault_path.to_path_buf());
-    preferences
-        .recent_vault_paths
-        .retain(|path| path != vault_path);
-    preferences
-        .recent_vault_paths
-        .insert(0, vault_path.to_path_buf());
-    preferences.recent_vault_paths.truncate(5);
+    preferences.last_profile_id = Some(profile_id);
     write_desktop_preferences(&state.state_dir, &preferences)
 }
 
@@ -1952,16 +2125,22 @@ fn set_active_keyfile(state: &DesktopState, path: Option<PathBuf>) {
     }
 }
 
+/// Lists all locally registered Vault Profiles (`display_name` + `data_dir`).
 #[tauri::command]
-async fn inspect_vault(
+async fn list_profiles(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::ListProfiles) })
+}
+
+/// Inspects pre-authentication unlock capabilities for a registered Vault Profile.
+#[tauri::command]
+async fn inspect_profile(
     state: State<'_, DesktopState>,
-    vault_path: PathBuf,
+    profile_id: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = path(vault_path)?;
-        set_active_vault(&state, vault_path.clone())?;
-        let response = send(&state, DaemonRequest::InspectVault { vault_path })?;
+        let response = send(&state, DaemonRequest::InspectProfile { profile_id })?;
         if let DaemonResponse::VaultInspection { inspection } = &response {
+            set_active_profile_context(&state, inspection.profile_id, inspection.data_dir.clone())?;
             let required = state
                 .preferences
                 .lock()
@@ -2004,9 +2183,10 @@ fn active_credentials(
     yubikey_serial: Option<u32>,
     fido2_pin: Option<SensitiveString>,
 ) -> Result<FactorCredentials, String> {
-    let vault_path = state.active_vault_path()?;
-    let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+    let profile_id = state.active_profile_id()?;
+    let default_keyfile_path = state.default_keyfile_path(profile_id, &keyfile_paths);
     credentials(
+        state,
         current_password,
         keyfile_paths,
         default_keyfile_path,
@@ -2018,74 +2198,175 @@ fn active_credentials(
 
 #[tauri::command]
 async fn daemon_status(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
-    desktop_command!(state, { send(&state, DaemonRequest::Status) })
-}
-
-#[tauri::command]
-async fn init_vault(
-    state: State<'_, DesktopState>,
-    master_password: SensitiveString,
-    label: String,
-    vault_path: Option<PathBuf>,
-    keyfile_path: Option<PathBuf>,
-    generate_keyfile: bool,
-    store_in_keychain: bool,
-) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = match vault_path {
-            Some(selected) => path(selected)?,
-            None => state.default_vault_path.clone(),
-        };
-        let keyfile_path = if store_in_keychain {
-            None
-        } else {
-            keyfile_path
-                .map(path)
-                .transpose()?
-                .or_else(|| Some(state.state_dir.join("coyote.key")))
-        };
-        let response = send(
-            &state,
-            DaemonRequest::InitVault {
-                vault_path: vault_path.clone(),
-                master_password: secret(master_password, false)?,
-                label: required_text(label, "slot label", 64)?,
-                keyfile_path,
-                generate_keyfile,
-                store_in_keychain,
-            },
-        )?;
-        if let DaemonResponse::Initialized { keyfile_path, .. } = &response {
-            set_active_keyfile(&state, keyfile_path.clone());
-            state.apply_soft_lock_policy(false)?;
-            remember_vault(&state, &vault_path)?;
+        let response = send(&state, DaemonRequest::Status)?;
+        if let DaemonResponse::Status { ref status } = response
+            && status.active_profile_id.is_some()
+        {
+            let _ = set_active_profile_context(
+                &state,
+                status.active_profile_id,
+                status.data_dir.clone(),
+            );
         }
         Ok(response)
     })
 }
 
+/// Creates a brand-new Vault Profile backed by a mandatory Vault Data Folder (`data_dir`) and a
+/// private local SQLite cache in `state_dir/vaults/<profile_id>.vault`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn create_vault(
+    state: State<'_, DesktopState>,
+    display_name: Option<String>,
+    data_dir: PathBuf,
+    master_password: SensitiveString,
+    label: String,
+    keyfile_path: Option<PathBuf>,
+    remember_in_keychain: bool,
+    enroll_biometric: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let data_dir = path(data_dir)?;
+        let display_name = match display_name {
+            Some(value) if !value.trim().is_empty() => {
+                required_text(value.trim().to_owned(), "profile name", 64)?
+            }
+            _ => data_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.trim().is_empty())
+                .map(|name| name.chars().take(64).collect::<String>())
+                .unwrap_or_else(|| "Personal Vault".into()),
+        };
+        let keyfile_path = if remember_in_keychain {
+            None
+        } else {
+            let candidate = keyfile_path.map(path).transpose()?;
+            if let Some(ref key_path) = candidate {
+                reject_path_inside_data_dirs(
+                    &state,
+                    key_path,
+                    Some(data_dir.as_path()),
+                    "Device Key (.key)",
+                )?;
+            }
+            candidate
+        };
+        let response = send(
+            &state,
+            DaemonRequest::CreateVault {
+                display_name,
+                data_dir,
+                master_password: secret(master_password, false)?,
+                label: required_text(label, "slot label", 64)?,
+                keyfile_path,
+                remember_in_keychain,
+                enroll_biometric,
+            },
+        )?;
+        if let DaemonResponse::VaultCreated {
+            profile,
+            keyfile_path,
+            biometric_enrolled,
+            ..
+        } = &response
+        {
+            set_active_keyfile(&state, keyfile_path.clone());
+            remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
+            state.apply_soft_lock_policy(*biometric_enrolled)?;
+        }
+        Ok(response)
+    })
+}
+
+/// Connects an existing Vault Data Folder (`data_dir`) or performs clean-device / same-device
+/// disaster recovery using the immutable 37-byte `CYQ1` Recovery Kit + current Master Password.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn connect_vault_data_folder(
+    state: State<'_, DesktopState>,
+    display_name: Option<String>,
+    data_dir: PathBuf,
+    recovery_qr_code: SensitiveString,
+    master_password: SensitiveString,
+    remember_in_keychain: bool,
+    keyfile_path: Option<PathBuf>,
+    enroll_biometric: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let data_dir = path(data_dir)?;
+        let display_name = match display_name {
+            Some(value) if !value.trim().is_empty() => {
+                Some(required_text(value.trim().to_owned(), "profile name", 64)?)
+            }
+            _ => None,
+        };
+        let keyfile_path = if remember_in_keychain {
+            None
+        } else {
+            let candidate = keyfile_path.map(path).transpose()?;
+            if let Some(ref key_path) = candidate {
+                reject_path_inside_data_dirs(
+                    &state,
+                    key_path,
+                    Some(data_dir.as_path()),
+                    "Device Key (.key)",
+                )?;
+            }
+            candidate
+        };
+        let response = send(
+            &state,
+            DaemonRequest::ConnectVaultDataFolder {
+                display_name,
+                data_dir,
+                recovery_qr_code: secret(recovery_qr_code, false)?,
+                master_password: secret(master_password, false)?,
+                remember_in_keychain,
+                keyfile_path,
+                enroll_biometric,
+            },
+        )?;
+        if let DaemonResponse::VaultConnected {
+            profile,
+            biometric_enrolled,
+            keyfile_path,
+            ..
+        } = &response
+        {
+            set_active_keyfile(&state, keyfile_path.clone());
+            remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
+            state.apply_soft_lock_policy(*biometric_enrolled)?;
+        }
+        Ok(response)
+    })
+}
+
+/// Unlocks a registered Vault Profile with `Master Password + 512-bit Device Key` (+ optional
+/// YubiKey). Scrubs any active clipboard secret on failure so Distress PIN execution leaves zero
+/// residual secrets in the OS pasteboard.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn unlock_vault(
     state: State<'_, DesktopState>,
+    profile_id: Option<Uuid>,
     master_password: SensitiveString,
     keyfile_paths: Vec<PathBuf>,
     use_yubikey: bool,
     yubikey_serial: Option<u32>,
     fido2_pin: Option<SensitiveString>,
-    vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = match vault_path {
-            Some(selected) => path(selected)?,
-            None => state.active_vault_path()?,
-        };
-        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+        let target_profile_id = profile_id.or(state.active_profile_id()?);
+        let default_keyfile_path = state.default_keyfile_path(target_profile_id, &keyfile_paths);
         let active_keyfile = keyfile_paths
             .first()
             .cloned()
             .or_else(|| default_keyfile_path.clone());
         let credentials = credentials(
+            &state,
             master_password,
             keyfile_paths,
             default_keyfile_path,
@@ -2096,7 +2377,7 @@ async fn unlock_vault(
         let response = match send(
             &state,
             DaemonRequest::UnlockWithFactors {
-                vault_path: vault_path.clone(),
+                profile_id: target_profile_id,
                 credentials,
                 target_slot_id: None,
             },
@@ -2107,39 +2388,44 @@ async fn unlock_vault(
                 return Err(error);
             }
         };
-        if let DaemonResponse::Unlocked { used_keychain, .. } = &response {
+        if let DaemonResponse::Unlocked {
+            profile,
+            used_keychain,
+            ..
+        } = &response
+        {
             set_active_keyfile(&state, if *used_keychain { None } else { active_keyfile });
-            remember_vault(&state, &vault_path)?;
+            remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             state.apply_soft_lock_policy(state.biometric_enrolled.load(Ordering::SeqCst))?;
         }
         Ok(response)
     })
 }
 
+/// Unlocks a registered Vault Profile using OS biometrics (Touch ID / Windows Hello / Linux
+/// Polkit) and synchronizes the session soft-lock policy.
 #[tauri::command]
 async fn unlock_biometric(
     state: State<'_, DesktopState>,
+    profile_id: Option<Uuid>,
     slot_id: Option<Uuid>,
     yubikey_serial: Option<u32>,
     fido2_pin: Option<SensitiveString>,
-    vault_path: Option<PathBuf>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = match vault_path {
-            Some(selected) => path(selected)?,
-            None => state.active_vault_path()?,
-        };
+        let target_profile_id = profile_id.or(state.active_profile_id()?);
         let response = send(
             &state,
             DaemonRequest::UnlockWithBiometric {
-                vault_path: vault_path.clone(),
+                profile_id: target_profile_id,
                 slot_id,
                 yubikey_serial,
                 fido2_pin: fido2_pin.map(|pin| secret(pin, true)).transpose()?,
             },
         )?;
-        if matches!(response, DaemonResponse::Unlocked { .. }) {
-            remember_vault(&state, &vault_path)?;
+        if let DaemonResponse::Unlocked { ref profile, .. } = response {
+            remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
+            state.apply_soft_lock_policy(true)?;
         }
         Ok(response)
     })
@@ -2152,6 +2438,41 @@ async fn lock_vault(state: State<'_, DesktopState>, hard: bool) -> Result<Daemon
         set_active_keyfile(&state, None);
         state.scrub_active_clipboard();
         response
+    })
+}
+
+/// Exports a verified `0600` `.key` backup copy of the active 512-bit Device Key outside `data_dir`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn export_device_key_backup(
+    state: State<'_, DesktopState>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    out_path: PathBuf,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let out_path = validate_external_write_path(
+            &state,
+            ensure_expected_extension(path(out_path)?, Some("coyote-backup.key")),
+            true,
+        )?;
+        send(
+            &state,
+            DaemonRequest::ExportDeviceKeyBackup {
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+                out_path,
+            },
+        )
     })
 }
 
@@ -2377,99 +2698,8 @@ async fn import_1pux(
     })
 }
 
-#[tauri::command]
-async fn configure_auto_sync(
-    state: State<'_, DesktopState>,
-    sync_dir: Option<PathBuf>,
-    enabled: bool,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        send(
-            &state,
-            DaemonRequest::ConfigureAutoSync {
-                sync_dir: sync_dir.map(path).transpose()?,
-                enabled,
-            },
-        )
-    })
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn init_cloud_sync(
-    state: State<'_, DesktopState>,
-    sync_dir: PathBuf,
-    current_password: SensitiveString,
-    keyfile_paths: Vec<PathBuf>,
-    use_yubikey: bool,
-    yubikey_serial: Option<u32>,
-    fido2_pin: Option<SensitiveString>,
-    enable_auto_sync: bool,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        send(
-            &state,
-            DaemonRequest::InitCloudSync {
-                sync_dir: path(sync_dir)?,
-                current: active_credentials(
-                    &state,
-                    current_password,
-                    keyfile_paths,
-                    use_yubikey,
-                    yubikey_serial,
-                    fido2_pin,
-                )?,
-                enable_auto_sync,
-            },
-        )
-    })
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn bootstrap_vault_from_sync_dir(
-    state: State<'_, DesktopState>,
-    sync_dir: PathBuf,
-    target_vault_path: Option<PathBuf>,
-    recovery_qr_code: SensitiveString,
-    master_password: SensitiveString,
-    remember_in_keychain: bool,
-    keyfile_path: Option<PathBuf>,
-    enroll_biometric: bool,
-    enable_auto_sync: bool,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        let target_vault_path = target_vault_path
-            .map(path)
-            .transpose()?
-            .unwrap_or_else(|| state.default_vault_path.clone());
-        let response = send(
-            &state,
-            DaemonRequest::BootstrapVaultFromSyncDir {
-                sync_dir: path(sync_dir)?,
-                target_vault_path: target_vault_path.clone(),
-                recovery_qr_code: secret(recovery_qr_code, false)?,
-                master_password: secret(master_password, false)?,
-                remember_in_keychain,
-                keyfile_path: keyfile_path.map(path).transpose()?,
-                enroll_biometric,
-                enable_auto_sync,
-            },
-        )?;
-        if let DaemonResponse::VaultBootstrappedFromSync {
-            biometric_enrolled,
-            keyfile_path,
-            ..
-        } = &response
-        {
-            set_active_keyfile(&state, keyfile_path.clone());
-            state.apply_soft_lock_policy(*biometric_enrolled)?;
-            remember_vault(&state, &target_vault_path)?;
-        }
-        Ok(response)
-    })
-}
-
+/// Rotates the immutable `CYQ1` Recovery Kit and cuts the Vault Data Folder over to a fresh
+/// `blind_channel_id` directory (`8` x `512 KiB` initial objects).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn rotate_recovery_kit(
@@ -2481,7 +2711,7 @@ async fn rotate_recovery_kit(
     fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
+        let response = send(
             &state,
             DaemonRequest::RotateRecoveryKit {
                 current: active_credentials(
@@ -2493,24 +2723,23 @@ async fn rotate_recovery_kit(
                     fido2_pin,
                 )?,
             },
-        )
+        )?;
+        if let DaemonResponse::RecoveryKitRotated { ref profile, .. } = response {
+            let _ = set_active_profile_context(
+                &state,
+                Some(profile.profile_id),
+                Some(profile.data_dir.clone()),
+            );
+        }
+        Ok(response)
     })
 }
 
+/// Runs write-first `512 KiB` blind-pool compaction (`Quantum: 8`), password-free Setup Capsule
+/// renaming, and `2`-decoy churn without prompting for the Master Password.
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn compact_sync_directory(
-    state: State<'_, DesktopState>,
-    sync_dir: Option<PathBuf>,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        send(
-            &state,
-            DaemonRequest::CompactSyncDirectory {
-                sync_dir: sync_dir.map(path).transpose()?,
-            },
-        )
-    })
+async fn compact_data_directory(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::CompactDataDirectory) })
 }
 
 #[tauri::command]
@@ -2520,7 +2749,7 @@ async fn load_recovery_kit(
 ) -> Result<SensitiveString, String> {
     let state = state.inner().clone();
     run_blocking(move || {
-        let path = validate_external_read_path(&state, path, "sync recovery kit")?;
+        let path = validate_external_read_path(&state, path, "recovery kit")?;
         let metadata = std::fs::symlink_metadata(&path).map_err(command_error)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 65_536 {
             return Err("recovery kit must be a regular text file no larger than 64 KiB".into());
@@ -2535,11 +2764,6 @@ async fn load_recovery_kit(
             .ok_or_else(|| "no valid CYQ1 recovery code was found in this file".into())
     })
     .await
-}
-
-#[tauri::command]
-async fn get_auto_sync_status(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
-    desktop_command!(state, { send(&state, DaemonRequest::GetAutoSyncStatus) })
 }
 
 #[tauri::command]
@@ -2738,16 +2962,14 @@ async fn enroll_biometric(
     new_fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.active_vault_path()?;
-        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         let response = send(
             &state,
             DaemonRequest::EnrollBiometricSlot {
                 device_label: required_text(device_label, "device label", 64)?,
-                current: credentials(
+                current: active_credentials(
+                    &state,
                     current_password,
                     keyfile_paths,
-                    default_keyfile_path,
                     use_yubikey,
                     yubikey_serial,
                     fido2_pin,
@@ -2765,6 +2987,8 @@ async fn enroll_biometric(
     })
 }
 
+/// Enrolls an additional unlock slot (such as a YubiKey challenge-response or FIDO2 hardware key)
+/// layered on top of `Master Password + 512-bit Device Key`.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn add_unlock_slot(
@@ -2784,21 +3008,23 @@ async fn add_unlock_slot(
     new_fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.active_vault_path()?;
-        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+        let new_keyfile_path = new_keyfile_path.map(path).transpose()?;
+        if let Some(ref candidate) = new_keyfile_path {
+            reject_path_inside_data_dirs(&state, candidate, None, "Device Key (.key)")?;
+        }
         send(
             &state,
             DaemonRequest::AddUnlockSlot {
                 label: required_text(label, "slot label", 64)?,
-                current: credentials(
+                current: active_credentials(
+                    &state,
                     current_password,
                     keyfile_paths,
-                    default_keyfile_path,
                     use_yubikey,
                     yubikey_serial,
                     fido2_pin,
                 )?,
-                new_keyfile_path: new_keyfile_path.map(path).transpose()?,
+                new_keyfile_path,
                 generate_keyfile,
                 reuse_current_keyfiles,
                 yubikey_slot,
@@ -2810,6 +3036,8 @@ async fn add_unlock_slot(
     })
 }
 
+/// Rotates the Master Password across local unlock slots and re-wraps the Vault Data Folder's
+/// Setup Capsule while preserving the user's printed `CYQ1` Recovery Kit.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn rotate_master_password(
@@ -2822,15 +3050,13 @@ async fn rotate_master_password(
     new_password: SensitiveString,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.active_vault_path()?;
-        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         send(
             &state,
             DaemonRequest::RotateMasterPassword {
-                current: credentials(
+                current: active_credentials(
+                    &state,
                     current_password,
                     keyfile_paths,
-                    default_keyfile_path,
                     use_yubikey,
                     yubikey_serial,
                     fido2_pin,
@@ -2841,6 +3067,7 @@ async fn rotate_master_password(
     })
 }
 
+/// Configures an Emergency Distress PIN after single-pass human/YubiKey slot re-verification.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn set_distress_pin(
@@ -2872,6 +3099,7 @@ async fn set_distress_pin(
     })
 }
 
+/// Clears any enrolled Emergency Distress PIN after single-pass human/YubiKey slot re-verification.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn clear_distress_pin(
@@ -2913,12 +3141,10 @@ async fn revoke_slot(
     fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.active_vault_path()?;
-        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
-        let current = credentials(
+        let current = active_credentials(
+            &state,
             current_password,
             keyfile_paths,
-            default_keyfile_path,
             use_yubikey,
             yubikey_serial,
             fido2_pin,
@@ -2970,15 +3196,13 @@ async fn generate_recovery_qr(
     fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let vault_path = state.active_vault_path()?;
-        let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
         send(
             &state,
             DaemonRequest::GenerateRecoveryQr {
-                current: credentials(
+                current: active_credentials(
+                    &state,
                     current_password,
                     keyfile_paths,
-                    default_keyfile_path,
                     use_yubikey,
                     yubikey_serial,
                     fido2_pin,
@@ -2988,6 +3212,7 @@ async fn generate_recovery_qr(
     })
 }
 
+/// Saves a rendered `CYQ1` Recovery QR PNG outside both `state_dir` and all Vault Data Folders.
 fn save_recovery_png_impl(
     state: &DesktopState,
     out_path: PathBuf,
@@ -3010,26 +3235,15 @@ fn save_recovery_png_impl(
     if png_base64.as_str().is_empty() || png_base64.as_str().len() > 8 * 1024 * 1024 {
         return Err("Recovery QR PNG exceeds the 8 MiB size boundary".into());
     }
-    let active_vault = state.active_vault_path()?;
-    let same_directory = match (active_vault.parent(), out_path.parent()) {
-        (Some(vault_parent), Some(output_parent)) => {
-            vault_parent == output_parent
-                || match (
-                    std::fs::canonicalize(vault_parent),
-                    std::fs::canonicalize(output_parent),
-                ) {
-                    (Ok(vault_parent), Ok(output_parent)) => vault_parent == output_parent,
-                    _ => false,
-                }
-        }
-        _ => false,
-    };
-    if same_directory {
+    if path_overlaps_root(&out_path, &state.state_dir)
+        || path_overlaps_root(&out_path, &state.runtime_dir)
+    {
         return Err(
-            "Store the Recovery QR image separately from this device and your shared sync folder."
+            "Store the Recovery QR image separately from this device's Coyote state directory."
                 .into(),
         );
     }
+    reject_path_inside_data_dirs(state, &out_path, None, "Recovery QR image")?;
     let bytes = Zeroizing::new(
         STANDARD
             .decode(png_base64.as_str())
@@ -3083,86 +3297,39 @@ fn is_cloud_component(name: &str) -> bool {
     })
 }
 
+/// Checks whether a candidate manual `.key` save path overlaps a Vault Data Folder (forbidden) or
+/// sits inside a known cloud-synced folder (warned).
 #[tauri::command]
 async fn check_risky_keyfile_path(
-    vault_path: PathBuf,
+    state: State<'_, DesktopState>,
+    data_dir: Option<PathBuf>,
     keyfile_path: PathBuf,
 ) -> Result<Option<String>, String> {
-    let vault_path = path(vault_path)?;
-    let keyfile_path = path(keyfile_path)?;
-    let same_directory = match (vault_path.parent(), keyfile_path.parent()) {
-        (Some(vault_parent), Some(key_parent)) => {
-            vault_parent == key_parent
-                || match (
-                    std::fs::canonicalize(vault_parent),
-                    std::fs::canonicalize(key_parent),
-                ) {
-                    (Ok(vault_parent), Ok(key_parent)) => vault_parent == key_parent,
-                    _ => false,
-                }
-        }
-        _ => false,
-    };
-    if same_directory {
-        return Ok(Some(
-            "This keyfile is next to your vault. Keep them in separate locations so one stolen folder does not contain both factors.".into(),
-        ));
-    }
-    if keyfile_path.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(is_cloud_component)
-    }) {
-        return Ok(Some(
-            "This location appears to sync to cloud storage. A raw keyfile there could be exposed by a cloud-account breach; choose a separate local folder or USB drive.".into(),
-        ));
-    }
-    Ok(None)
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn unlock_with_recovery_qr(
-    state: State<'_, DesktopState>,
-    master_password: SensitiveString,
-    qr_code: SensitiveString,
-    restore_keyfile_path: Option<PathBuf>,
-    use_yubikey: bool,
-    yubikey_serial: Option<u32>,
-    fido2_pin: Option<SensitiveString>,
-    vault_path: Option<PathBuf>,
-    enroll_in_keychain: bool,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        let vault_path = match vault_path {
-            Some(selected) => path(selected)?,
-            None => state.active_vault_path()?,
-        };
-        let response = send(
+    let state = state.inner().clone();
+    run_blocking(move || {
+        let keyfile_path = path(keyfile_path)?;
+        let data_dir = data_dir.map(path).transpose()?;
+        if let Err(reason) = reject_path_inside_data_dirs(
             &state,
-            DaemonRequest::UnlockWithRecoveryQr {
-                vault_path: vault_path.clone(),
-                master_password: secret(master_password, false)?,
-                qr_code: secret(qr_code, false)?,
-                restore_keyfile_path: restore_keyfile_path.map(path).transpose()?,
-                enroll_in_keychain,
-                use_yubikey,
-                yubikey_serial,
-                fido2_pin: fido2_pin.map(|pin| secret(pin, true)).transpose()?,
-                target_slot_id: None,
-            },
-        )?;
-        if let DaemonResponse::UnlockedWithRecoveryQr {
-            restored_keyfile_path,
-            ..
-        } = &response
-        {
-            set_active_keyfile(&state, restored_keyfile_path.clone());
-            remember_vault(&state, &vault_path)?;
+            &keyfile_path,
+            data_dir.as_deref(),
+            "Device Key (.key)",
+        ) {
+            return Ok(Some(reason));
         }
-        Ok(response)
+        if keyfile_path.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(is_cloud_component)
+        }) {
+            return Ok(Some(
+                "This location appears to sync to cloud storage. A raw .key file there could be exposed by a cloud-account breach; choose a separate local folder or USB drive.".into(),
+            ));
+        }
+        Ok(None)
     })
+    .await
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3494,6 +3661,8 @@ async fn decode_qr_png_base64(
     .await
 }
 
+/// Starts the Tauri v2 desktop runtime, wires window close/hide scrubbing, and registers all IPC
+/// bridge commands.
 pub fn run() -> Result<(), tauri::Error> {
     let state = DesktopState::new()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::NotFound, error))?;
@@ -3533,13 +3702,15 @@ pub fn run() -> Result<(), tauri::Error> {
             ensure_daemon,
             desktop_bootstrap,
             save_desktop_preferences,
-            inspect_vault,
+            list_profiles,
+            inspect_profile,
             path_is_regular_file,
             choose_file,
             choose_save_file,
-            choose_directory,
-            sync_directory,
+            choose_folder,
+            sync_data_directory,
             backup_keyfile,
+            export_device_key_backup,
             reveal_in_folder,
             load_public_key,
             save_public_key,
@@ -3553,7 +3724,8 @@ pub fn run() -> Result<(), tauri::Error> {
             save_recovery_png,
             clear_clipboard,
             daemon_status,
-            init_vault,
+            create_vault,
+            connect_vault_data_folder,
             unlock_vault,
             unlock_biometric,
             lock_vault,
@@ -3572,13 +3744,9 @@ pub fn run() -> Result<(), tauri::Error> {
             empty_trash,
             set_item_favorite,
             import_1pux,
-            configure_auto_sync,
-            init_cloud_sync,
-            bootstrap_vault_from_sync_dir,
             rotate_recovery_kit,
-            compact_sync_directory,
+            compact_data_directory,
             load_recovery_kit,
-            get_auto_sync_status,
             list_files,
             add_file,
             save_file,
@@ -3600,7 +3768,6 @@ pub fn run() -> Result<(), tauri::Error> {
             inspect_recovery_qr,
             generate_recovery_qr,
             check_risky_keyfile_path,
-            unlock_with_recovery_qr,
             decode_qr_image_file,
             decode_totp_qr_image_file,
             read_private_key_file,
@@ -3642,16 +3809,17 @@ mod tests {
 
     use coyote_vault_daemon::{DaemonServer, ServerConfig, biometrics::SimulatedBiometricProvider};
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use super::raw_qr_text;
     use super::{
         DesktopInner, DesktopState, backup_keyfile_impl, connect_verified, dialog_output,
         ensure_expected_extension, extracted_recovery_code, linux_clipboard_candidates,
-        list_items_impl, optional_single_line_text, optional_text, path, required_text,
-        save_recovery_png_impl, secret, single_line_text, suggested_vault_path,
-        validate_external_write_path, validate_item_shape, validate_private_key_path,
-        validate_rich_details, workspace_daemon_candidate,
+        list_items_impl, optional_single_line_text, optional_text, path,
+        reject_path_inside_data_dirs, required_text, save_recovery_png_impl, secret,
+        single_line_text, validate_external_write_path, validate_item_shape,
+        validate_private_key_path, validate_rich_details, workspace_daemon_candidate,
     };
     #[cfg(target_os = "macos")]
     use super::{MACOS_CONCEALED_PASTEBOARD_SCRIPT, command_stdout, pipe_clipboard_command};
@@ -3663,14 +3831,16 @@ mod tests {
     fn desktop_state(
         runtime_dir: PathBuf,
         state_dir: PathBuf,
-        vault_path: PathBuf,
+        active_vault: Option<PathBuf>,
+        active_data_dir: Option<PathBuf>,
     ) -> DesktopState {
         DesktopState {
             inner: Arc::new(DesktopInner {
                 runtime_dir,
                 state_dir,
-                default_vault_path: vault_path.clone(),
-                active_vault_path: std::sync::Mutex::new(vault_path),
+                active_profile_id: std::sync::Mutex::new(None),
+                active_vault_path: std::sync::Mutex::new(active_vault),
+                active_data_dir: std::sync::Mutex::new(active_data_dir),
                 start_daemon: false,
                 spawn_lock: std::sync::Mutex::new(()),
                 client_cache: std::sync::Mutex::new(None),
@@ -3689,17 +3859,19 @@ mod tests {
     }
 
     #[test]
-    fn desktop_preferences_survive_vault_changes_and_clipboard_generations_replace() {
+    fn desktop_preferences_survive_profile_changes_and_clipboard_generations_replace() {
         use std::sync::atomic::Ordering;
         let directory = TempDir::new().unwrap();
         let state_dir = directory.path().join("state");
         fs::create_dir(&state_dir).unwrap();
-        let vault = directory.path().join("active.vault");
-        fs::write(&vault, b"vault").unwrap();
+        let data_dir = directory.path().join("data-folder");
+        fs::create_dir(&data_dir).unwrap();
+        let profile_id = Uuid::new_v4();
         let state = desktop_state(
             directory.path().join("runtime"),
             state_dir.clone(),
-            vault.clone(),
+            None,
+            Some(data_dir.clone()),
         );
         {
             let mut preferences = state.preferences.lock().unwrap();
@@ -3708,7 +3880,7 @@ mod tests {
             preferences.sort_by = "updated_desc".into();
             preferences.lock_requires_password = true;
         }
-        super::remember_vault(&state, &vault).unwrap();
+        super::remember_profile(&state, profile_id, Some(data_dir)).unwrap();
         let stored: super::DesktopPreferences =
             serde_json::from_slice(&fs::read(state_dir.join("desktop-prefs.json")).unwrap())
                 .unwrap();
@@ -3716,7 +3888,7 @@ mod tests {
         assert!(stored.sidebar_collapsed);
         assert_eq!(stored.sort_by, "updated_desc");
         assert!(stored.lock_requires_password);
-        assert_eq!(stored.last_vault_path, Some(vault.clone()));
+        assert_eq!(stored.last_profile_id, Some(profile_id));
         let loaded = super::load_desktop_preferences(&state_dir);
         assert_eq!(loaded, stored);
         assert!(!fs::read_dir(&state_dir).unwrap().any(|entry| {
@@ -3727,18 +3899,10 @@ mod tests {
                 .ends_with(".tmp")
         }));
 
-        let recent = (0..7)
-            .map(|index| {
-                let path = directory.path().join(format!("recent-{index}.vault"));
-                fs::write(&path, b"vault").unwrap();
-                path
-            })
-            .collect::<Vec<_>>();
         fs::write(
             state_dir.join("desktop-prefs.json"),
             serde_json::to_vec(&super::DesktopPreferences {
-                last_vault_path: None,
-                recent_vault_paths: recent.clone(),
+                last_profile_id: Some(profile_id),
                 clipboard_clear_seconds: 7,
                 sidebar_collapsed: false,
                 sort_by: "unknown".into(),
@@ -3750,7 +3914,7 @@ mod tests {
         let normalized = super::load_desktop_preferences(&state_dir);
         assert_eq!(normalized.clipboard_clear_seconds, 30);
         assert_eq!(normalized.sort_by, "title_asc");
-        assert_eq!(normalized.recent_vault_paths, recent[..5]);
+        assert_eq!(normalized.last_profile_id, Some(profile_id));
 
         let first = state.arm_clipboard_timer();
         let second = state.arm_clipboard_timer();
@@ -3770,7 +3934,7 @@ mod tests {
         config.set_kdf_costs(19_456, 3, 4).unwrap();
         let _server =
             DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
-        let state = desktop_state(runtime, state_dir, directory.path().join("vault.vault"));
+        let state = desktop_state(runtime, state_dir, None, None);
         state.apply_soft_lock_policy(true).unwrap();
         state.set_close_lock_required(true);
         assert!(state.hard_lock_on_close.load(Ordering::SeqCst));
@@ -3831,11 +3995,7 @@ mod tests {
     #[test]
     fn clipboard_clearing_is_scoped_to_active_coyote_secrets() {
         use std::sync::atomic::Ordering;
-        let state = desktop_state(
-            PathBuf::from("runtime"),
-            PathBuf::from("state"),
-            PathBuf::from("vault"),
-        );
+        let state = desktop_state(PathBuf::from("runtime"), PathBuf::from("state"), None, None);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let call_count = Arc::clone(&calls);
         assert!(
@@ -3879,7 +4039,7 @@ mod tests {
     }
 
     #[test]
-    fn expected_extensions_and_cli_sibling_keyfiles_are_preserved() {
+    fn expected_extensions_and_profile_keyfiles_are_resolved() {
         assert_eq!(
             ensure_expected_extension("coyote", Some("coyote.key")),
             PathBuf::from("coyote.key")
@@ -3889,16 +4049,17 @@ mod tests {
             PathBuf::from("my-key.key")
         );
         let directory = TempDir::new().unwrap();
-        let vault = directory.path().join("cli-created.vault");
-        let sibling = directory.path().join("coyote.key");
-        std::fs::write(&vault, b"vault placeholder").unwrap();
-        std::fs::write(&sibling, b"keyfile placeholder").unwrap();
-        let state = desktop_state(
-            directory.path().join("runtime"),
-            directory.path().join("state"),
-            vault.clone(),
+        let state_dir = directory.path().join("state");
+        let keys_dir = state_dir.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        let profile_id = Uuid::new_v4();
+        let profile_key = keys_dir.join(format!("{profile_id}.key"));
+        std::fs::write(&profile_key, b"keyfile placeholder").unwrap();
+        let state = desktop_state(directory.path().join("runtime"), state_dir, None, None);
+        assert_eq!(
+            state.default_keyfile_path(Some(profile_id), &[]),
+            Some(profile_key)
         );
-        assert_eq!(state.default_keyfile_path(&vault, &[]), Some(sibling));
     }
 
     #[test]
@@ -3936,35 +4097,37 @@ mod tests {
     }
 
     #[test]
-    fn suggested_vault_paths_and_recovery_png_outputs_are_safe() {
+    fn recovery_png_and_keyfile_exports_reject_state_dir_and_data_dir() {
         use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD};
 
         let directory = TempDir::new().unwrap();
         let state_dir = directory.path().join("state");
+        let data_dir = directory.path().join("vault-data-folder");
         std::fs::create_dir_all(&state_dir).unwrap();
-        let default = state_dir.join("coyote.vault");
-        assert_eq!(suggested_vault_path(&default, &state_dir), default);
-        std::fs::write(&default, b"vault").unwrap();
-        let second = state_dir.join("coyote-2.vault");
-        assert_eq!(suggested_vault_path(&default, &state_dir), second);
-        std::fs::write(&second, b"vault").unwrap();
-        assert_eq!(
-            suggested_vault_path(&default, &state_dir),
-            state_dir.join("coyote-3.vault")
-        );
+        std::fs::create_dir_all(&data_dir).unwrap();
 
-        let state = desktop_state(directory.path().join("runtime"), state_dir.clone(), default);
+        let state = desktop_state(
+            directory.path().join("runtime"),
+            state_dir.clone(),
+            None,
+            Some(data_dir.clone()),
+        );
         let png = b"\x89PNG\r\n\x1a\ntest-image";
         let encoded = SensitiveString::new(STANDARD.encode(png));
-        let same_directory = state_dir.join("recovery.png");
+        for forbidden in [
+            state_dir.join("recovery.png"),
+            data_dir.join("recovery.png"),
+        ] {
+            assert!(
+                save_recovery_png_impl(&state, forbidden, SensitiveString::new(encoded.as_str()))
+                    .is_err()
+            );
+        }
         assert!(
-            save_recovery_png_impl(
-                &state,
-                same_directory,
-                SensitiveString::new(encoded.as_str())
-            )
-            .is_err()
+            reject_path_inside_data_dirs(&state, &data_dir.join("backup.key"), None, "Key")
+                .is_err()
         );
+        assert!(validate_external_write_path(&state, data_dir.join("backup.key"), true).is_err());
 
         let separate = directory.path().join("separate");
         std::fs::create_dir_all(&separate).unwrap();
@@ -4022,18 +4185,25 @@ mod tests {
         let state_dir = directory.path().join("state");
         let biometrics = state_dir.join("biometrics");
         let keychain = state_dir.join("keychain");
+        let data_dir = directory.path().join("data-dir");
         let separate = directory.path().join("separate");
-        for path in [&runtime, &biometrics, &keychain, &separate] {
+        for path in [&runtime, &biometrics, &keychain, &data_dir, &separate] {
             fs::create_dir_all(path).unwrap();
         }
         let active_vault = directory.path().join("active.vault");
         fs::write(&active_vault, b"vault").unwrap();
-        let state = desktop_state(runtime.clone(), state_dir.clone(), active_vault.clone());
+        let state = desktop_state(
+            runtime.clone(),
+            state_dir.clone(),
+            Some(active_vault.clone()),
+            Some(data_dir.clone()),
+        );
         for protected in [
             runtime.join("escape.json"),
             biometrics.join("escape.json"),
             keychain.join("escape.json"),
             state_dir.join("desktop-prefs.json"),
+            state_dir.join("profiles.json"),
             directory.path().join("active.vault-wal"),
         ] {
             assert!(validate_external_write_path(&state, protected, false).is_err());
@@ -4043,6 +4213,7 @@ mod tests {
 
         let source = directory.path().join("source.key");
         fs::write(&source, b"key material").unwrap();
+        assert!(backup_keyfile_impl(&state, source.clone(), data_dir.join("backup.key")).is_err());
         let destination =
             backup_keyfile_impl(&state, source.clone(), separate.join("backup.key")).unwrap();
         assert_eq!(fs::read(destination).unwrap(), b"key material");
@@ -4066,6 +4237,11 @@ mod tests {
                     validate_external_write_path(&state, link.join("escape.json"), false).is_err()
                 );
             }
+            let data_link = links.join("data-link");
+            std::os::unix::fs::symlink(&data_dir, &data_link).unwrap();
+            assert!(
+                backup_keyfile_impl(&state, source.clone(), data_link.join("escaped.key")).is_err()
+            );
             let source_link = directory.path().join("source-link.key");
             std::os::unix::fs::symlink(&source, &source_link).unwrap();
             assert!(
@@ -4133,7 +4309,8 @@ mod tests {
         let state = desktop_state(
             directory.path().join("runtime"),
             directory.path().join("state"),
-            directory.path().join("test.vault"),
+            None,
+            None,
         );
         let error = list_items_impl(&state, None).err().unwrap();
         assert_eq!(error, "authentication failed or vault data tampered");
@@ -4154,7 +4331,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let runtime = directory.path().join("runtime");
         let state_dir = directory.path().join("state");
-        let vault_path = directory.path().join("test.vault");
+        let data_dir = directory.path().join("vault-data");
         let keyfile_path = directory.path().join("vault.key");
         let mut config = ServerConfig::new(runtime.clone(), state_dir.clone()).unwrap();
         config.set_kdf_costs(19_456, 3, 4).unwrap();
@@ -4162,17 +4339,24 @@ mod tests {
         let mut first =
             DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
         let client = coyote_vault_daemon::DaemonClient::connect(&runtime).unwrap();
-        client
-            .request(&coyote_vault_daemon::DaemonRequest::InitVault {
-                vault_path: vault_path.clone(),
+        let created = client
+            .request(&coyote_vault_daemon::DaemonRequest::CreateVault {
+                display_name: "Personal".into(),
+                data_dir: data_dir.clone(),
                 master_password: SensitiveString::new("test master password"),
                 label: "primary".into(),
                 keyfile_path: Some(keyfile_path.clone()),
-                generate_keyfile: true,
-                store_in_keychain: false,
+                remember_in_keychain: false,
+                enroll_biometric: false,
             })
             .unwrap();
-        let state = desktop_state(runtime.clone(), state_dir, vault_path.clone());
+        let profile_id = match created {
+            coyote_vault_daemon::DaemonResponse::VaultCreated { ref profile, .. } => {
+                profile.profile_id
+            }
+            _ => panic!("expected VaultCreated"),
+        };
+        let state = desktop_state(runtime.clone(), state_dir, None, Some(data_dir));
         state
             .cache_client(coyote_vault_daemon::DaemonClient::connect(&runtime).unwrap())
             .unwrap();
@@ -4187,7 +4371,7 @@ mod tests {
         coyote_vault_daemon::DaemonClient::connect(&runtime)
             .unwrap()
             .request(&coyote_vault_daemon::DaemonRequest::UnlockWithFactors {
-                vault_path,
+                profile_id: Some(profile_id),
                 credentials: coyote_vault_daemon::protocol::FactorCredentials {
                     master_password: SensitiveString::new("test master password"),
                     keyfile_paths: vec![keyfile_path],
@@ -4276,7 +4460,8 @@ mod tests {
         let state = directory.path().join("state");
         fs::create_dir_all(&runtime).unwrap();
         fs::create_dir_all(&state).unwrap();
-        let state_handle = desktop_state(runtime, state, directory.path().join("active.vault"));
+        let active_vault = directory.path().join("active.vault");
+        let state_handle = desktop_state(runtime, state, Some(active_vault.clone()), None);
         for name in ["protected.key", "protected.auth"] {
             let path = directory.path().join(name);
             fs::write(&path, b"not a private key").unwrap();
@@ -4288,7 +4473,6 @@ mod tests {
         let runtime_file = state_handle.runtime_dir.join("socket.bin");
         fs::write(&runtime_file, b"runtime").unwrap();
         assert!(validate_private_key_path(&state_handle, runtime_file).is_err());
-        let active_vault = state_handle.active_vault_path().unwrap();
         fs::write(&active_vault, b"active vault").unwrap();
         assert!(validate_private_key_path(&state_handle, active_vault).is_err());
         let active_keyfile = directory.path().join("active-keyfile.txt");

@@ -1,6 +1,13 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Mandatory 512-bit (`64`-byte) `.key` Device Key generation, validation, and HKDF derivation.
+//!
+//! Every human and YubiKey unlock slot on a device's local SQLite cache permanently binds a
+//! non-zero 64-byte Device Key (`.key`) stored either in the OS Keychain or in a `0600` file
+//! outside `data_dir`. All-zero `[0u8; 64]` keys are rejected at enrollment and unlock, and Unix
+//! `dev`/`ino` checks guard against TOCTOU file replacement while streaming keyfiles.
+
 use std::{
     collections::BTreeSet,
     fs::File,

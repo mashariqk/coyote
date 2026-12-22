@@ -1,6 +1,12 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! RFC 6238 TOTP authenticator parser (`otpauth://totp/...` & Base32) and code generator.
+//!
+//! Supports `SHA1`, `SHA256`, and `SHA512` HMAC algorithms, `6..=8` digit codes, and `15..=300`
+//! second periods while zeroizing decoded Base32 secrets, intermediate HMAC digests, and generated
+//! OTP strings on [`Drop`].
+
 use std::{
     collections::BTreeMap,
     time::{SystemTime, UNIX_EPOCH},

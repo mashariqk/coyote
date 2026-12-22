@@ -10,6 +10,7 @@ use coyote_vault_core::{
     keyfile::derive_keyfile_slices_factor,
     memory::ISOLATED_PAGE_ALIGN,
     storage::{CHAFF_BUCKET_QUANTUM, FORMAT_VERSION, MIN_CHAFF_RESERVE, NewSlotEnrollment, Vault},
+    sync::{SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES_V1, SYNC_POOL_QUANTUM},
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -201,6 +202,8 @@ fn test_legacy_sync_recovery_and_device_key_removal_paths_are_absent() {
             "CYT1",
             "CYT2",
             "Coy2Directory",
+            "InitCloudSync",
+            "init_cloud_sync",
             "EncryptedSyncBundle",
             "TransportBundleEnvelope",
             "SyncChannelKind",
@@ -211,14 +214,21 @@ fn test_legacy_sync_recovery_and_device_key_removal_paths_are_absent() {
             "rotate_sync_channel",
             "encode_sync_recovery_key",
             "decode_sync_recovery_key",
+            "UnlockWithRecoveryQr",
+            "unlock_with_recovery_qr",
+            "recover_local_with_recovery_qr",
             "RemoveKeyfile",
             "RemoveDeviceKey",
             "UnpairDeviceKey",
             "ForgetDeviceKey",
+            "DeleteSlotKeyfile",
             "remove_keyfile",
             "remove_device_key",
             "unpair_device_key",
             "forget_device_key",
+            "strip_keyfile",
+            "disable_keyfile",
+            "downgrade_slot_factors",
             "--no-key-file",
         ] {
             assert!(!source.contains(forbidden), "{forbidden} found in {path:?}");
@@ -241,6 +251,9 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         assert!(FILE_BLOCK_SIZE == 65_536);
         assert!(BLOCK_BUCKET_QUANTUM >= 16);
         assert!(MIN_BLOCK_CHAFF_RESERVE >= 4);
+        assert!(SYNC_OBJECT_BYTES_V1 == 524_288);
+        assert!(SYNC_POOL_QUANTUM == 8);
+        assert!(SYNC_MIN_CHAFF_OBJECTS == 3);
     }
 
     let directory = TempDir::new().unwrap();
