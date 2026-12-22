@@ -1039,8 +1039,13 @@ function describeElement(el) {
 function createTauriHarness(doc) {
   const calls = [];
   const qrModules41 = Array.from({ length: 41 * 41 }, (_, i) => i % 5 === 0);
-  const validCyt2Key = "CYT2-01234-56789-ABCDE-FGHJK-MNPQR-STVWX-YZ012-34567-89ABC-DEFGH-JKMNP-QRSTV";
-  const validCyq1Grouped = Array.from({ length: 38 }, () => "AAAA").join("-");
+  const validCyq1Key = "CYQ1-INMV-CMIA-ABGA-AAAB-AEAA-CAQD-AQCQ-MBYI-BEFA-WDAN-BYHU-EQSC-IJBE-EQSC-IJBE-EQSC-IJBE-EQSC-IJBE-EQSC-IJBE-EQSC-IJBE-EQQD-GX65-C";
+  const recoveryQr = () => ({
+    compact_code: validCyq1Key.replaceAll("-", ""),
+    grouped_code: validCyq1Key,
+    qr_size: 41,
+    qr_modules: qrModules41,
+  });
 
   const state = {
     sessionState: "cold_locked",
@@ -1049,6 +1054,8 @@ function createTauriHarness(doc) {
     biometricEnrolled: true,
     keychainEnrolled: true,
     syncInitialized: false,
+    distressConfigured: false,
+    distressShreds: false,
     autoSyncEnabled: false,
     autoSyncDir: null,
     vaultGeneration: 1,
@@ -1059,7 +1066,7 @@ function createTauriHarness(doc) {
       clipboard_clear_seconds: 30,
       sidebar_collapsed: false,
       sort_by: "title_asc",
-      recent_vault_paths: ["/Users/test/.coyote/coyote.vault"],
+      recent_vault_paths: ["/Users/test/.coyote/coyote.vault", "/Users/test/Documents/Work.vault"],
       lock_requires_password: false,
     },
     personalFolders: [
@@ -1234,7 +1241,7 @@ function createTauriHarness(doc) {
           status: {
             state: state.sessionState,
             daemon_version: "0.2.2",
-            protocol_revision: 2,
+            protocol_revision: 1,
             biometric_backend: "macos-touch-id",
             biometric_available: state.biometricAvailable,
             keychain_backend: "macos-keychain",
@@ -1252,6 +1259,8 @@ function createTauriHarness(doc) {
             last_synced_unix: state.syncInitialized ? 1700000900 : null,
             sync_initialized: state.syncInitialized,
             sync_capsule_rekey_pending: false,
+            distress_pin_configured: state.sessionState === "unlocked" && state.distressConfigured,
+            distress_shreds_vault_headers: state.sessionState === "unlocked" && state.distressShreds,
           },
         };
       case "inspect_vault":
@@ -1431,12 +1440,10 @@ function createTauriHarness(doc) {
           keyfile_path: args.newKeyfilePath || null,
         };
       case "rotate_master_password":
-        return { slot_id: state.slots[0].slot_id };
+        return { slot_id: state.slots[0].slot_id, qr: recoveryQr() };
       case "inspect_recovery_qr":
         return {
           inspection: {
-            uses_separate_passphrase: false,
-            can_restore_keyfile: true,
             m_cost_kib: 19456,
             t_cost: 1,
             p_cost: 1,
@@ -1445,16 +1452,14 @@ function createTauriHarness(doc) {
       case "generate_recovery_qr":
         return {
           qr: {
-            compact_code: "A".repeat(152),
-            grouped_code: validCyq1Grouped,
-            uses_separate_passphrase: Boolean(args.qrPassphrase),
-            can_restore_keyfile: true,
+            compact_code: validCyq1Key.replaceAll("-", ""),
+            grouped_code: validCyq1Key,
             qr_size: 41,
             qr_modules: qrModules41,
           },
         };
       case "decode_qr_image_file":
-        return "A".repeat(152);
+        return validCyq1Key;
       case "decode_totp_qr_image_file":
         return "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
       case "read_private_key_file":
@@ -1500,29 +1505,19 @@ function createTauriHarness(doc) {
             truncated_fields: 0,
           },
         };
+      case "rotate_recovery_kit":
+        state.syncInitialized = true;
+        return { qr: recoveryQr() };
       case "init_cloud_sync":
-      case "rotate_sync_channel":
         state.syncInitialized = true;
         state.autoSyncDir = args.syncDir;
         state.autoSyncEnabled = args.enableAutoSync ?? state.autoSyncEnabled;
         return {
           sync_dir: args.syncDir,
           blind_channel_id: "01".repeat(32),
-          sync_recovery_key: validCyt2Key,
-          qr_modules: qrModules41,
-          qr_size: 41,
         };
-      case "export_sync_recovery_kit":
-        return {
-          sync_recovery_key: validCyt2Key,
-          qr_modules: qrModules41,
-          qr_size: 41,
-          sync_epoch: 1,
-        };
-      case "inspect_sync_recovery_key":
-        return true;
-      case "load_sync_recovery_kit":
-        return validCyt2Key;
+      case "load_recovery_kit":
+        return validCyq1Key;
       case "bootstrap_vault_from_sync_dir":
         state.sessionState = "unlocked";
         state.syncInitialized = true;
@@ -1534,7 +1529,16 @@ function createTauriHarness(doc) {
           imported_files: 1,
           used_keychain: Boolean(args.rememberInKeychain),
           biometric_enrolled: Boolean(args.enrollBiometric),
+          keyfile_path: null,
         };
+      case "set_distress_pin":
+        state.distressConfigured = true;
+        state.distressShreds = Boolean(args.shredVaultHeaders);
+        return {};
+      case "clear_distress_pin":
+        state.distressConfigured = false;
+        state.distressShreds = false;
+        return {};
       case "configure_auto_sync":
         state.autoSyncEnabled = Boolean(args.enabled);
         state.autoSyncDir = args.syncDir || state.autoSyncDir;
@@ -1596,7 +1600,7 @@ function createTauriHarness(doc) {
   return {
     state,
     calls,
-    validCyt2Key,
+    validCyq1Key,
     invoke,
     tauriEvents,
     flushAsync,
@@ -1778,7 +1782,7 @@ test("auth-screen modals, onboarding forms, and emergency recovery kit execute c
   byId("open-recovery-unlock").click();
   await harness.flushAsync();
   assert.equal(byId("recovery-qr-unlock-modal").hidden, false);
-  byId("recovery-code-input").value = "A".repeat(152);
+  byId("recovery-code-input").value = harness.validCyq1Key;
   byId("recovery-code-input").dispatchEvent(new DomEvent("input"));
   await harness.flushAsync();
   byId("recovery-master-password").value = "correct horse battery staple";
@@ -2014,44 +2018,35 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   byId("finish-recovery-preview").click();
   assert.equal(byId("recovery-qr-preview-modal").hidden, true);
 
-  // 9. Cloud Sync Setup -> Sync Recovery Kit Ack Gate -> View Kit -> Rotate Sync Keys
+  // Unified sync setup and recovery operations share one CYQ1 preview.
   byId("open-sync-setup").click();
   assert.equal(byId("sync-setup-modal").hidden, false);
   byId("choose-setup-sync-dir").click();
   await harness.flushAsync();
-  byId("setup-master-password").value = "new strong master passphrase";
+  byId("current-password").value = "new strong master passphrase";
   byId("setup-sync-submit").click();
   await harness.flushAsync();
-  assert.equal(byId("sync-recovery-kit-modal").hidden, false);
+  assert.ok(harness.calls.some((call) => call.cmd === "init_cloud_sync"));
+  assert.equal(byId("recovery-qr-preview-modal").hidden, true);
 
-  // Attempt premature close before acknowledgement
-  byId("sync-recovery-kit-modal").querySelector("[data-close-modal]").click();
-  assert.equal(byId("sync-recovery-kit-modal").hidden, false, "Sync Recovery Kit must block close until acknowledged");
-  byId("sync-recovery-ack").click();
-  byId("sync-recovery-ack").dispatchEvent(new DomEvent("change"));
-  byId("close-sync-recovery-kit").click();
-  assert.equal(byId("sync-recovery-kit-modal").hidden, true);
-  assert.equal(byId("sync-recovery-key-text").textContent, "");
-
-  byId("view-sync-recovery-kit").click();
-  assert.equal(byId("sync-recovery-auth-modal").hidden, false);
-  byId("sync-recovery-auth-password").value = "new strong master passphrase";
-  byId("sync-recovery-auth-form").querySelector("button[type=submit]").click();
+  byId("view-recovery-kit").click();
+  assert.equal(byId("recovery-view-modal").hidden, false);
+  byId("current-password").value = "new strong master passphrase";
+  byId("recovery-view-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
-  assert.equal(byId("sync-recovery-kit-modal").hidden, false);
-  byId("sync-recovery-kit-modal").querySelector("[data-close-modal]").click();
-  assert.equal(byId("sync-recovery-kit-modal").hidden, true);
+  assert.equal(byId("recovery-qr-preview-modal").hidden, false);
+  byId("finish-recovery-preview").click();
+  assert.equal(byId("recovery-qr-preview-modal").hidden, true);
 
-  byId("rotate-sync-keys").click();
-  assert.equal(byId("sync-rotate-modal").hidden, false);
-  byId("rotate-sync-password").value = "new strong master passphrase";
-  byId("rotate-sync-submit").click();
+  byId("rotate-recovery-kit-open").click();
+  assert.equal(byId("recovery-rotate-modal").hidden, false);
+  byId("current-password").value = "new strong master passphrase";
+  byId("recovery-rotate-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
-  assert.equal(byId("sync-recovery-kit-modal").hidden, false);
-  byId("sync-recovery-ack").click();
-  byId("sync-recovery-ack").dispatchEvent(new DomEvent("change"));
-  byId("close-sync-recovery-kit").click();
-  assert.equal(byId("sync-recovery-kit-modal").hidden, true);
+  assert.ok(harness.calls.some((call) => call.cmd === "rotate_recovery_kit"));
+  assert.equal(byId("recovery-qr-preview-modal").hidden, false);
+  byId("finish-recovery-preview").click();
+  assert.equal(byId("recovery-qr-preview-modal").hidden, true);
 
   // 10. 1Password (.1pux) Dry-Run Preview & Import Modal
   byId("import-1pux-open").click();
@@ -2063,6 +2058,62 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   byId("import-1pux-submit").click();
   await harness.flushAsync();
   assert.equal(byId("import-1pux-modal").hidden, true);
+
+  // Device-key removal is not offered; YubiKey enrollment retains the mandatory key.
+  const securityText = byId("security-view").textContent;
+  assert.equal(securityText.includes("Remove .key"), false);
+  assert.equal(securityText.includes("Remove Device Key"), false);
+  assert.equal(securityText.includes("permanently required"), true);
+
+  // Arrow navigation cannot clobber an open editor or fire while a form control has focus.
+  byId("new-item").click();
+  document.querySelector('[data-new-type="login"]').click();
+  byId("item-title").value = "Unsaved draft";
+  byId("item-title").dispatchEvent(new DomEvent("keydown", { key: "ArrowDown" }));
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-title").value, "Unsaved draft");
+  byId("cancel-item").click();
+
+  // Both distress forms use the shared current-auth fields and park them on close.
+  byId("set-distress-pin-open").click();
+  assert.equal(byId("distress-pin-modal").hidden, false);
+  assert.equal(byId("current-auth-fields").closest("#distress-pin-form"), byId("distress-pin-form"));
+  byId("distress-pin-input").value = "7391";
+  byId("distress-pin-confirm").value = "7391";
+  byId("distress-modal-shred-headers").checked = true;
+  byId("current-password").value = "new strong master passphrase";
+  byId("distress-pin-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((call) => call.cmd === "set_distress_pin" && call.args.distressPin === "7391"));
+  assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+  assert.equal(byId("clear-distress-pin-open").hidden, false);
+  byId("clear-distress-pin-open").click();
+  assert.equal(byId("current-auth-fields").closest("#clear-distress-pin-form"), byId("clear-distress-pin-form"));
+  byId("current-password").value = "new strong master passphrase";
+  byId("clear-distress-pin-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((call) => call.cmd === "clear_distress_pin"));
+  assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+
+  // Unlocked switching opens a safe recent-profile menu, not an immediate native picker.
+  const pickerCallsBeforeMenu = harness.calls.filter((call) => call.cmd === "choose_file").length;
+  assert.equal(byId("vault-switcher").hidden, false);
+  byId("vault-switcher").click();
+  assert.equal(byId("vault-switcher-menu").hidden, false);
+  assert.ok(byId("vault-switcher-menu").children.length >= 4);
+  document.dispatchEvent(new DomEvent("keydown", { key: "Escape" }));
+  assert.equal(byId("vault-switcher-menu").hidden, true);
+  assert.equal(harness.calls.filter((call) => call.cmd === "choose_file").length, pickerCallsBeforeMenu);
+
+  // Locked clicks are inert and never invoke the native file picker.
+  byId("lock-button").click();
+  await harness.flushAsync();
+  assert.equal(byId("vault-switcher").hidden, true);
+  const pickerCallsWhileLocked = harness.calls.filter((call) => call.cmd === "choose_file").length;
+  byId("vault-switcher").click();
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((call) => call.cmd === "choose_file").length, pickerCallsWhileLocked);
+  assert.equal(byId("vault-switcher-menu").hidden, true);
 
   assert.deepEqual(unhandledRejections, []);
 });

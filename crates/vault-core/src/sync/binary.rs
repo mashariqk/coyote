@@ -6,54 +6,64 @@ use std::{
     fmt::Write,
 };
 
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
-use hmac::{Mac, digest::KeyInit};
+use hmac::Mac;
 use serde::{Deserialize, Serialize};
-use sha2::Sha384;
+use sha2::{Digest, Sha384};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
-    crypto::{
-        DerivedAeadEnvelope, MAX_MASTER_PASSWORD_BYTES, aead_open_with_subkey,
-        aead_seal_with_subkey, aead_seal_with_subkey_and_salt, bytes_to_array,
-    },
+    crypto::{MAX_MASTER_PASSWORD_BYTES, bytes_to_array},
     envelope::{RecordKind, VaultRecord},
     sync::HlcTimestamp,
 };
 
-pub const COY2_MAGIC: [u8; 4] = *b"COY2";
-pub const COY2_OUTER_HEADER_BYTES: usize = 48;
-pub const COY2_FRAMING_OVERHEAD: usize = 64;
-pub const BOOTSTRAP_CAPSULE_BYTES: usize = 4096;
-pub const DELTA_OP_BUCKET_BYTES: usize = 4096;
-pub const CHECKPOINT_BUCKET_BYTES: usize = 16_384;
+pub const SYNC_OBJECT_BYTES: usize = 32_768;
+pub const SYNC_OUTER_SALT_BYTES: usize = 32;
+pub const SYNC_BLIND_TAG_BYTES: usize = 32;
+pub const SYNC_NONCE_BYTES: usize = 12;
+pub const SYNC_AEAD_TAG_BYTES: usize = 16;
+pub const SYNC_INNER_BYTES: usize = SYNC_OBJECT_BYTES
+    - SYNC_OUTER_SALT_BYTES
+    - SYNC_BLIND_TAG_BYTES
+    - SYNC_NONCE_BYTES
+    - SYNC_AEAD_TAG_BYTES;
+pub const CAS_CHUNK_BYTES: usize = SYNC_INNER_BYTES - 3;
+pub const SYNC_POOL_QUANTUM: usize = 16;
+pub const SYNC_MIN_CHAFF_OBJECTS: usize = 4;
+pub const SYNC_SHARD_PAYLOAD_BYTES: usize = SYNC_INNER_BYTES - 71;
 pub const MAX_DELTA_OP_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
-pub const CAS_INNER_BYTES: usize = 65_536;
-pub const CAS_BLOB_BYTES: usize = 65_600;
-pub const CAS_CHUNK_BYTES: usize = 65_531;
+pub const MAX_SYNC_RECORDS_PER_FRAME: usize = 32_768;
+pub const MAX_APPLIED_OP_IDS: usize = 65_536;
 pub const BOOTSTRAP_M_COST_KIB: u32 = 262_144;
 pub const BOOTSTRAP_T_COST: u32 = 3;
 pub const BOOTSTRAP_P_COST: u32 = 4;
-pub const SYNC_RECOVERY_KEY_CHARS: usize = 60;
-pub const MAX_SYNC_RECORDS_PER_FRAME: usize = 32_768;
-pub const MAX_APPLIED_OP_IDS: usize = 65_536;
-
-const DISCOVERY_SALT: &[u8] = b"coyote.sync.v1.discovery.v1";
-const CAS_SALT: &[u8] = b"coyote.sync.v1.cas.v1";
-const OP_AEAD_INFO: &[u8] = b"coyote.sync.v1.op.aead.v1";
-const OP_FRAME_INFO: &[u8] = b"coyote.sync.v1.op.frame.v1";
-const OP_AAD: &[u8] = b"coyote.sync.v1.op.aad.v1";
-const BOOTSTRAP_AEAD_INFO: &[u8] = b"coyote.sync.v1.bootstrap.aead.v1";
-const BOOTSTRAP_FRAME_INFO: &[u8] = b"coyote.sync.v1.bootstrap.frame.v1";
-const BOOTSTRAP_AAD: &[u8] = b"coyote.sync.v1.bootstrap.aad.v1";
-const BLOB_AAD: &[u8] = b"coyote.sync.v1.blob.aad.v1";
-const BLOB_INFO: &[u8] = b"coyote.sync.v1.blob.v1";
-const BASE32_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const SYNC_LOCATOR_PREFIX_BYTES: usize = 64;
+const LOCATOR_PLAINTEXT_BYTES: usize = 16;
+const MAX_SYNC_SHARDS: u16 = 2048;
+const CAPSULE_LOCATOR_INFO: &[u8] = b"coyote:v1:cnsa2:sync-capsule-locator:";
+const CAPSULE_LOCATOR_AAD: &[u8] = b"coyote:v1:cnsa2:sync-capsule-locator-aad:";
+const CAPSULE_BODY_INFO: &[u8] = b"coyote:v1:cnsa2:sync-body-capsule:";
+const CAPSULE_BODY_AAD: &[u8] = b"coyote:v1:cnsa2:sync-body-capsule-aad:";
+const OP_LOCATOR_INFO: &[u8] = b"coyote:v1:cnsa2:sync-op-locator:";
+const OP_LOCATOR_AAD: &[u8] = b"coyote:v1:cnsa2:sync-op-locator-aad:";
+const OP_BODY_INFO: &[u8] = b"coyote:v1:cnsa2:sync-body-operation:";
+const OP_BODY_AAD: &[u8] = b"coyote:v1:cnsa2:sync-body-operation-aad:";
+const CAS_BODY_INFO: &[u8] = b"coyote:v1:cnsa2:sync-body-cas:";
+const CAS_BODY_AAD: &[u8] = b"coyote:v1:cnsa2:sync-body-cas-aad:";
+const SHARED_LOCATOR_INFO: &[u8] = b"coyote:v1:cnsa2:sync-shared-locator:";
+const SHARED_LOCATOR_AAD: &[u8] = b"coyote:v1:cnsa2:sync-shared-locator-aad:";
+const SHARED_BODY_INFO: &[u8] = b"coyote:v1:cnsa2:sync-body-shared:";
+const SHARED_BODY_AAD: &[u8] = b"coyote:v1:cnsa2:sync-body-shared-aad:";
 
 mod zeroizing_array32 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
@@ -73,45 +83,36 @@ mod zeroizing_array32 {
     {
         let encoded = crate::pqc::deserialize_bounded_base64_str(deserializer, 32)?;
         let decoded = crate::pqc::decode_base64_bounded(&encoded, 32)
-            .map_err(|_| serde::de::Error::custom("invalid Sync key"))?;
+            .map_err(|_| serde::de::Error::custom("invalid sync key"))?;
         let bytes = <[u8; 32]>::try_from(decoded.as_slice()).map_err(serde::de::Error::custom)?;
         Ok(Zeroizing::new(bytes))
     }
 }
 
-mod zeroizing_optional_bytes {
+mod zeroizing_object_bytes {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
     use zeroize::Zeroizing;
 
-    pub fn serialize<S>(
-        value: &Option<Zeroizing<Vec<u8>>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(value: &Zeroizing<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        match value {
-            Some(bytes) => serializer.serialize_some(&STANDARD_NO_PAD.encode(bytes.as_slice())),
-            None => serializer.serialize_none(),
-        }
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(value.as_slice()))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Zeroizing<Vec<u8>>>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<Vec<u8>>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let encoded = Option::<String>::deserialize(deserializer)?;
-        encoded
-            .map(|encoded| {
-                let decoded = crate::pqc::decode_base64_bounded(&encoded, 4096)
-                    .map_err(|_| serde::de::Error::custom("invalid pending capsule"))?;
-                if decoded.len() != 4096 {
-                    return Err(serde::de::Error::custom("invalid pending capsule length"));
-                }
-                Ok(Zeroizing::new(decoded.to_vec()))
-            })
-            .transpose()
+        let encoded =
+            crate::pqc::deserialize_bounded_base64_str(deserializer, super::SYNC_OBJECT_BYTES)?;
+        let decoded = crate::pqc::decode_base64_bounded(&encoded, super::SYNC_OBJECT_BYTES)
+            .map_err(|_| serde::de::Error::custom("invalid pending capsule"))?;
+        if decoded.len() != super::SYNC_OBJECT_BYTES {
+            return Err(serde::de::Error::custom("invalid pending capsule length"));
+        }
+        Ok(Zeroizing::new(decoded.to_vec()))
     }
 }
 
@@ -135,7 +136,7 @@ impl BootstrapKdfProfile {
 #[serde(deny_unknown_fields)]
 pub struct SyncChannelSecrets {
     #[serde(with = "zeroizing_array32")]
-    pub sync_recovery_key: Zeroizing<[u8; 32]>,
+    pub sync_root_key: Zeroizing<[u8; 32]>,
     #[serde(with = "zeroizing_array32")]
     pub channel_root_secret: Zeroizing<[u8; 32]>,
     pub sync_epoch: u64,
@@ -147,7 +148,7 @@ impl std::fmt::Debug for SyncChannelSecrets {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SyncChannelSecrets")
-            .field("sync_recovery_key", &"[REDACTED]")
+            .field("sync_root_key", &"[REDACTED]")
             .field("channel_root_secret", &"[REDACTED]")
             .field("sync_epoch", &self.sync_epoch)
             .field("epoch_key", &"[REDACTED]")
@@ -156,31 +157,26 @@ impl std::fmt::Debug for SyncChannelSecrets {
 }
 
 impl SyncChannelSecrets {
-    pub fn generate() -> Result<Self, VaultError> {
-        let mut recovery = Zeroizing::new([0u8; 32]);
+    pub fn from_recovery_seed(recovery_seed: &[u8; 32]) -> Result<Self, VaultError> {
+        let sync_root_key = hkdf_sha384_32(recovery_seed, &[], b"coyote:v1:cnsa2:sync-root-key")?;
         let mut root = Zeroizing::new([0u8; 32]);
         let mut epoch = Zeroizing::new([0u8; 32]);
-        getrandom::fill(recovery.as_mut_slice()).map_err(|_| VaultError::Rng)?;
         getrandom::fill(root.as_mut_slice()).map_err(|_| VaultError::Rng)?;
         getrandom::fill(epoch.as_mut_slice()).map_err(|_| VaultError::Rng)?;
         Ok(Self {
-            sync_recovery_key: recovery,
+            sync_root_key,
             channel_root_secret: root,
             sync_epoch: 1,
             epoch_key: epoch,
         })
     }
 
-    pub fn blind_channel_id(&self) -> [u8; 32] {
-        blind_channel_id(&self.sync_recovery_key)
+    pub fn blind_channel_id(&self) -> Result<[u8; 32], VaultError> {
+        blind_channel_id(&self.sync_root_key)
     }
 
-    pub fn blind_channel_id_hex(&self) -> String {
-        hex_lower(&self.blind_channel_id())
-    }
-
-    pub fn capsule_file_id(&self) -> [u8; 16] {
-        capsule_file_id(&self.sync_recovery_key)
+    pub fn blind_channel_id_hex(&self) -> Result<String, VaultError> {
+        Ok(hex_lower(&self.blind_channel_id()?))
     }
 }
 
@@ -191,7 +187,7 @@ pub struct FileSyncManifest {
     pub file_id: Uuid,
     pub record: VaultRecord,
     pub total_size: u32,
-    pub blob_ids: Vec<[u8; 32]>,
+    pub blob_ids: Vec<[u8; 16]>,
     pub file_hmac: [u8; 32],
 }
 
@@ -212,14 +208,6 @@ impl FileSyncManifest {
             .chunks(CAS_CHUNK_BYTES)
             .map(|chunk| cas_blob_id(channel, chunk))
             .collect::<Result<Vec<_>, _>>()?;
-        let expected = if bytes.is_empty() {
-            0
-        } else {
-            bytes.len().div_ceil(CAS_CHUNK_BYTES)
-        };
-        if blob_ids.len() != expected {
-            return Err(VaultError::Serialization);
-        }
         Ok(Self {
             file_id,
             record,
@@ -279,6 +267,15 @@ pub struct SyncCheckpointPayload {
     pub files: Vec<FileSyncManifest>,
 }
 
+#[derive(Clone, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingSyncCapsule {
+    pub sequence: u64,
+    pub object_id: [u8; 16],
+    #[serde(with = "zeroizing_object_bytes")]
+    pub bytes: Zeroizing<Vec<u8>>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudSyncState {
@@ -286,9 +283,9 @@ pub struct CloudSyncState {
     pub dirty_record_ids: BTreeSet<Uuid>,
     pub applied_op_ids: BTreeSet<[u8; 16]>,
     pub pending_file_manifests: BTreeMap<Uuid, FileSyncManifest>,
-    pub capsule_rekey_pending: bool,
-    #[serde(with = "zeroizing_optional_bytes")]
-    pub pending_capsule: Option<Zeroizing<Vec<u8>>>,
+    pub capsule_seq: u64,
+    pub capsule_object_id: [u8; 16],
+    pub pending_capsule: Option<PendingSyncCapsule>,
     pub last_checkpoint_hlc: HlcTimestamp,
     pub channel_created_at_unix: i64,
 }
@@ -297,14 +294,14 @@ impl Zeroize for CloudSyncState {
     fn zeroize(&mut self) {
         self.channel.zeroize();
         self.dirty_record_ids.clear();
-        for id in std::mem::take(&mut self.applied_op_ids) {
-            let mut id = id;
+        for mut id in std::mem::take(&mut self.applied_op_ids) {
             id.zeroize();
         }
         for (_, mut manifest) in std::mem::take(&mut self.pending_file_manifests) {
             manifest.zeroize();
         }
-        self.capsule_rekey_pending.zeroize();
+        self.capsule_seq.zeroize();
+        self.capsule_object_id.zeroize();
         self.pending_capsule.zeroize();
         self.last_checkpoint_hlc.zeroize();
         self.channel_created_at_unix.zeroize();
@@ -324,6 +321,7 @@ impl Drop for CloudSyncState {
 pub struct BootstrapPayload {
     pub format_revision: u16,
     pub sync_epoch: u64,
+    pub capsule_seq: u64,
     pub channel_root_secret: [u8; 32],
     pub epoch_key: [u8; 32],
     pub hybrid_identity_seed: [u8; 32],
@@ -333,17 +331,11 @@ pub struct BootstrapPayload {
 
 impl BootstrapPayload {
     pub fn validate(&self) -> Result<(), VaultError> {
-        if self.format_revision != 2 || self.sync_epoch == 0 {
+        if self.format_revision != 1 || self.sync_epoch == 0 || self.capsule_seq == 0 {
             return Err(VaultError::AuthenticationFailed);
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct SealedCasBlob {
-    pub blob_id: [u8; 32],
-    pub bytes: Zeroizing<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -352,9 +344,17 @@ pub struct CloudSyncFrame {
     pub bytes: Zeroizing<Vec<u8>>,
 }
 
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SealedCasBlob {
+    pub blob_id: [u8; 16],
+    #[zeroize(skip)]
+    pub frame: CloudSyncFrame,
+}
+
 #[derive(Clone, Default)]
 pub struct SyncCommitToken {
     pub frame_id: [u8; 16],
+    pub object_ids: Vec<[u8; 16]>,
     pub record_hlcs: BTreeMap<Uuid, HlcTimestamp>,
 }
 
@@ -362,7 +362,8 @@ pub struct SyncCommitToken {
 pub struct SyncDeltaExport {
     #[zeroize(skip)]
     pub token: SyncCommitToken,
-    pub frame: Zeroizing<Vec<u8>>,
+    #[zeroize(skip)]
+    pub frames: Vec<CloudSyncFrame>,
     pub blobs: Vec<SealedCasBlob>,
 }
 
@@ -371,7 +372,8 @@ pub struct SyncCheckpointExport {
     #[zeroize(skip)]
     pub token: SyncCommitToken,
     pub covered_up_to_hlc: HlcTimestamp,
-    pub frame: Zeroizing<Vec<u8>>,
+    #[zeroize(skip)]
+    pub frames: Vec<CloudSyncFrame>,
     pub blobs: Vec<SealedCasBlob>,
     pub superseded_op_ids: Vec<[u8; 16]>,
 }
@@ -386,6 +388,46 @@ pub struct CloudSyncMergeReport {
     pub applied_frames: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardDescriptor {
+    pub kind: u8,
+    pub shard_index: u16,
+    pub shard_count: u16,
+}
+
+pub enum PersonalSyncObject {
+    Delta {
+        object_ids: Vec<[u8; 16]>,
+        payload: SyncDeltaPayload,
+    },
+    Checkpoint {
+        object_ids: Vec<[u8; 16]>,
+        payload: SyncCheckpointPayload,
+    },
+}
+
+pub struct SharedSyncObject {
+    pub group_id: [u8; 16],
+    pub object_ids: Vec<[u8; 16]>,
+    pub checkpoint: bool,
+    pub bundle: crate::sharing::SharedFolderSyncBundle,
+}
+
+pub fn random_object_id() -> Result<[u8; 16], VaultError> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(|_| VaultError::Rng)?;
+    Ok(id)
+}
+
+pub fn new_chaff_object() -> Result<CloudSyncFrame, VaultError> {
+    let mut bytes = Zeroizing::new(vec![0u8; SYNC_OBJECT_BYTES]);
+    getrandom::fill(bytes.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+    Ok(CloudSyncFrame {
+        id: random_object_id()?,
+        bytes,
+    })
+}
+
 pub fn hkdf_sha384_32(
     ikm: &[u8],
     salt: &[u8],
@@ -398,50 +440,12 @@ pub fn hkdf_sha384_32(
     Ok(output)
 }
 
-pub fn blind_channel_id(k: &[u8; 32]) -> [u8; 32] {
-    let mut output = [0u8; 32];
-    let hkdf = Hkdf::<Sha384>::new(Some(DISCOVERY_SALT), k);
-    if hkdf.expand(b"blind-channel-dir", &mut output).is_err() {
-        return [0u8; 32];
-    }
-    output
-}
-
-pub fn capsule_file_id(k: &[u8; 32]) -> [u8; 16] {
-    let mut output = [0u8; 16];
-    let hkdf = Hkdf::<Sha384>::new(Some(DISCOVERY_SALT), k);
-    if hkdf.expand(b"bootstrap-capsule-id", &mut output).is_err() {
-        return [0u8; 16];
-    }
-    output
-}
-
-pub fn cas_id_key(channel: &SyncChannelSecrets) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    hkdf_sha384_32(
-        channel.channel_root_secret.as_slice(),
-        CAS_SALT,
-        b"blob-hmac-id-key",
-    )
-}
-
-pub fn cas_master_aead_key(
-    channel: &SyncChannelSecrets,
-) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    hkdf_sha384_32(
-        channel.channel_root_secret.as_slice(),
-        CAS_SALT,
-        b"blob-aead-master",
-    )
-}
-
-pub fn op_aead_key(
-    channel: &SyncChannelSecrets,
-    frame_salt: &[u8; 32],
-) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    let mut info = Vec::with_capacity(OP_AEAD_INFO.len() + 8);
-    info.extend_from_slice(OP_AEAD_INFO);
-    info.extend_from_slice(&channel.sync_epoch.to_le_bytes());
-    hkdf_sha384_32(channel.epoch_key.as_slice(), frame_salt, &info)
+pub fn blind_channel_id(sync_root_key: &[u8; 32]) -> Result<[u8; 32], VaultError> {
+    Ok(*hkdf_sha384_32(
+        sync_root_key,
+        &[],
+        b"coyote:v1:cnsa2:sync-blind-channel-id",
+    )?)
 }
 
 pub fn hex_lower(bytes: &[u8]) -> String {
@@ -481,260 +485,251 @@ fn hex_nibble(value: u8) -> Option<u8> {
     }
 }
 
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+fn aes_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, VaultError> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|_| VaultError::Crypto("AES-256-GCM configuration failed"))?;
+    cipher
+        .encrypt(
+            &Nonce::from(*nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| VaultError::Crypto("AES-256-GCM encryption failed"))
 }
 
-pub fn encode_sync_recovery_key(k: &[u8; 32]) -> String {
-    let mut payload = Zeroizing::new([0u8; 33]);
-    if let Some(version) = payload.first_mut() {
-        *version = 2;
-    }
-    if let Some(destination) = payload.get_mut(1..33) {
-        destination.copy_from_slice(k);
-    }
-    let checksum = crc32_ieee(payload.as_slice()).to_le_bytes();
-    let mut encoded = String::with_capacity(SYNC_RECOVERY_KEY_CHARS);
-    let mut accumulator = 0u32;
-    let mut bits = 0u8;
-    for byte in payload.iter().chain(checksum.iter()) {
-        accumulator = (accumulator << 8) | u32::from(*byte);
-        bits = bits.saturating_add(8);
-        while bits >= 5 {
-            bits -= 5;
-            let index = usize::try_from((accumulator >> bits) & 31).unwrap_or(0);
-            if let Some(character) = BASE32_ALPHABET.get(index) {
-                encoded.push(char::from(*character));
-            }
-        }
-        accumulator &= 1u32
-            .checked_shl(u32::from(bits))
-            .unwrap_or(0)
-            .saturating_sub(1);
-    }
-    if bits > 0 {
-        let index = usize::try_from((accumulator << (5 - bits)) & 31).unwrap_or(0);
-        if let Some(character) = BASE32_ALPHABET.get(index) {
-            encoded.push(char::from(*character));
-        }
-    }
-    let mut grouped = String::from("CYT2");
-    for (index, character) in encoded.chars().enumerate() {
-        if index.is_multiple_of(5) {
-            grouped.push('-');
-        }
-        grouped.push(character);
-    }
-    grouped
-}
-
-fn normalize_recovery_key(input: &str) -> Result<Zeroizing<String>, VaultError> {
-    let trimmed = input.trim_ascii();
-    let prefix = trimmed.get(..5).ok_or(VaultError::InvalidSyncRecoveryKey)?;
-    if !prefix.eq_ignore_ascii_case("CYT2-") {
-        return Err(VaultError::InvalidSyncRecoveryKey);
-    }
-    let mut normalized = Zeroizing::new(String::with_capacity(SYNC_RECOVERY_KEY_CHARS));
-    for character in trimmed.get(5..).unwrap_or_default().chars() {
-        if character.is_whitespace() || character == '-' {
-            continue;
-        }
-        let normalized_character = match character.to_ascii_uppercase() {
-            'O' => '0',
-            'I' | 'L' => '1',
-            other => other,
-        };
-        normalized.push(normalized_character);
-    }
-    if normalized.len() != SYNC_RECOVERY_KEY_CHARS {
-        return Err(VaultError::InvalidSyncRecoveryKey);
-    }
-    Ok(normalized)
-}
-
-fn base32_value(character: char) -> Option<u8> {
-    BASE32_ALPHABET
-        .iter()
-        .position(|candidate| char::from(*candidate) == character)
-        .and_then(|index| u8::try_from(index).ok())
-}
-
-pub fn decode_sync_recovery_key(input: &str) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    let normalized = normalize_recovery_key(input)?;
-    let mut decoded = Zeroizing::new(Vec::with_capacity(37));
-    let mut accumulator = 0u32;
-    let mut bits = 0u8;
-    for character in normalized.chars() {
-        let value = base32_value(character).ok_or(VaultError::InvalidSyncRecoveryKey)?;
-        accumulator = (accumulator << 5) | u32::from(value);
-        bits = bits.saturating_add(5);
-        if bits >= 8 {
-            bits -= 8;
-            decoded.push(
-                u8::try_from((accumulator >> bits) & 255)
-                    .map_err(|_| VaultError::InvalidSyncRecoveryKey)?,
-            );
-        }
-        accumulator &= 1u32
-            .checked_shl(u32::from(bits))
-            .unwrap_or(0)
-            .saturating_sub(1);
-    }
-    if decoded.len() != 37 || accumulator != 0 || decoded.first() != Some(&2) {
-        return Err(VaultError::InvalidSyncRecoveryKey);
-    }
-    let expected = u32::from_le_bytes(bytes_to_array::<4>(
-        decoded
-            .get(33..37)
-            .ok_or(VaultError::InvalidSyncRecoveryKey)?,
-    )?);
-    let actual = crc32_ieee(
-        decoded
-            .get(..33)
-            .ok_or(VaultError::InvalidSyncRecoveryKey)?,
-    );
-    if expected != actual {
-        return Err(VaultError::InvalidSyncRecoveryKey);
-    }
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(
-        decoded
-            .get(1..33)
-            .ok_or(VaultError::InvalidSyncRecoveryKey)?,
-    );
-    Ok(key)
-}
-
-fn inner_frame(
-    kind: u8,
-    payload: &[u8],
-    bucket: usize,
-    exact: Option<usize>,
+fn aes_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+    aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let payload_len = u32::try_from(payload.len()).map_err(|_| VaultError::Serialization)?;
-    let minimum = payload
-        .len()
-        .checked_add(5)
-        .ok_or(VaultError::Serialization)?;
-    let inner_len = if let Some(exact) = exact {
-        exact
-    } else {
-        minimum
-            .checked_add(COY2_FRAMING_OVERHEAD)
-            .ok_or(VaultError::Serialization)?
-            .div_ceil(bucket)
-            .checked_mul(bucket)
-            .and_then(|total| total.checked_sub(COY2_FRAMING_OVERHEAD))
-            .ok_or(VaultError::Serialization)?
-    };
-    if inner_len < minimum
-        || (exact.is_none()
-            && !inner_len
-                .checked_add(COY2_FRAMING_OVERHEAD)
-                .is_some_and(|total| total.is_multiple_of(bucket)))
-    {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| VaultError::AuthenticationFailed)?;
+    cipher
+        .decrypt(
+            &Nonce::from(*nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| VaultError::AuthenticationFailed)
+}
+
+fn locator_seal(
+    parent_key: &[u8; 32],
+    salt: &[u8; 32],
+    info: &[u8],
+    aad: &[u8],
+    descriptor: &[u8; LOCATOR_PLAINTEXT_BYTES],
+) -> Result<[u8; SYNC_BLIND_TAG_BYTES], VaultError> {
+    let key = hkdf_sha384_32(parent_key, salt, info)?;
+    let sealed = aes_seal(&key, &[0u8; 12], descriptor, aad)?;
+    bytes_to_array::<32>(&sealed).map_err(|_| VaultError::Crypto("invalid locator length"))
+}
+
+fn locator_open(
+    parent_key: &[u8; 32],
+    salt: &[u8; 32],
+    info: &[u8],
+    aad: &[u8],
+    locator: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let salt = bytes_to_array::<32>(salt)?;
+    let key =
+        hkdf_sha384_32(parent_key, &salt, info).map_err(|_| VaultError::AuthenticationFailed)?;
+    let plaintext = aes_open(&key, &[0u8; 12], locator, aad)?;
+    if plaintext.len() != LOCATOR_PLAINTEXT_BYTES {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(plaintext)
+}
+
+fn append_parts(target: &mut Vec<u8>, parts: &[&[u8]]) {
+    for part in parts {
+        target.extend_from_slice(part);
+    }
+}
+
+fn capsule_locator_parts(
+    channel: &[u8; 32],
+    object_id: &[u8; 16],
+    salt: &[u8; 32],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut info = Vec::new();
+    append_parts(&mut info, &[CAPSULE_LOCATOR_INFO, channel, object_id]);
+    let mut aad = Vec::new();
+    append_parts(&mut aad, &[CAPSULE_LOCATOR_AAD, channel, object_id, salt]);
+    (info, aad)
+}
+
+fn personal_locator_parts(
+    channel: &SyncChannelSecrets,
+    object_id: &[u8; 16],
+    salt: &[u8; 32],
+) -> (Vec<u8>, Vec<u8>) {
+    let epoch = channel.sync_epoch.to_le_bytes();
+    let mut info = Vec::new();
+    append_parts(&mut info, &[OP_LOCATOR_INFO, &epoch, object_id]);
+    let mut aad = Vec::new();
+    append_parts(&mut aad, &[OP_LOCATOR_AAD, &epoch, object_id, salt]);
+    (info, aad)
+}
+
+fn shared_locator_parts(
+    folder_id: &Uuid,
+    object_id: &[u8; 16],
+    salt: &[u8; 32],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut info = Vec::new();
+    append_parts(
+        &mut info,
+        &[SHARED_LOCATOR_INFO, folder_id.as_bytes(), object_id],
+    );
+    let mut aad = Vec::new();
+    append_parts(
+        &mut aad,
+        &[SHARED_LOCATOR_AAD, folder_id.as_bytes(), object_id, salt],
+    );
+    (info, aad)
+}
+
+fn body_aad(
+    prefix: &[u8],
+    context: &[&[u8]],
+    salt: &[u8; 32],
+    locator: &[u8; 32],
+    nonce: &[u8; 12],
+    object_id: &[u8; 16],
+) -> Vec<u8> {
+    let mut aad = Vec::new();
+    aad.extend_from_slice(prefix);
+    for part in context {
+        aad.extend_from_slice(part);
+    }
+    append_parts(&mut aad, &[salt, locator, nonce, object_id]);
+    aad
+}
+
+struct BodyContext<'a> {
+    parent_key: &'a [u8; 32],
+    info: &'a [u8],
+    aad_prefix: &'a [u8],
+    aad_context: &'a [&'a [u8]],
+    object_id: &'a [u8; 16],
+}
+
+struct ObjectParts<'a> {
+    salt: [u8; 32],
+    locator: [u8; 32],
+    nonce: [u8; 12],
+    ciphertext: &'a [u8],
+}
+
+fn seal_body(
+    context: BodyContext<'_>,
+    salt: &[u8; 32],
+    locator: &[u8; 32],
+    inner: &[u8],
+) -> Result<CloudSyncFrame, VaultError> {
+    let BodyContext {
+        parent_key,
+        info,
+        aad_prefix,
+        aad_context,
+        object_id,
+    } = context;
+    if inner.len() != SYNC_INNER_BYTES {
         return Err(VaultError::Serialization);
     }
-    let mut inner = Zeroizing::new(vec![0u8; inner_len]);
-    if let Some(value) = inner.first_mut() {
-        *value = kind;
+    let mut nonce = [0u8; SYNC_NONCE_BYTES];
+    getrandom::fill(&mut nonce).map_err(|_| VaultError::Rng)?;
+    let key = hkdf_sha384_32(parent_key, salt, info)?;
+    let aad = body_aad(aad_prefix, aad_context, salt, locator, &nonce, object_id);
+    let ciphertext = aes_seal(&key, &nonce, inner, &aad)?;
+    if ciphertext.len() != SYNC_INNER_BYTES + SYNC_AEAD_TAG_BYTES {
+        return Err(VaultError::Crypto("invalid sync ciphertext length"));
     }
-    if let Some(destination) = inner.get_mut(1..5) {
-        destination.copy_from_slice(&payload_len.to_le_bytes());
+    let mut bytes = Zeroizing::new(Vec::with_capacity(SYNC_OBJECT_BYTES));
+    append_parts(&mut bytes, &[salt, locator, &nonce, &ciphertext]);
+    if bytes.len() != SYNC_OBJECT_BYTES {
+        return Err(VaultError::Crypto("invalid sync object length"));
     }
-    if let Some(destination) = inner.get_mut(5..minimum) {
-        destination.copy_from_slice(payload);
+    Ok(CloudSyncFrame {
+        id: *object_id,
+        bytes,
+    })
+}
+
+fn split_object(frame: &CloudSyncFrame) -> Result<ObjectParts<'_>, VaultError> {
+    if frame.bytes.len() != SYNC_OBJECT_BYTES {
+        return Err(VaultError::AuthenticationFailed);
     }
-    if let Some(padding) = inner.get_mut(minimum..) {
-        getrandom::fill(padding).map_err(|_| VaultError::Rng)?;
+    let salt = bytes_to_array::<32>(
+        frame
+            .bytes
+            .get(..SYNC_OUTER_SALT_BYTES)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?;
+    let locator = bytes_to_array::<32>(
+        frame
+            .bytes
+            .get(SYNC_OUTER_SALT_BYTES..SYNC_LOCATOR_PREFIX_BYTES)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?;
+    let nonce = bytes_to_array::<12>(
+        frame
+            .bytes
+            .get(SYNC_LOCATOR_PREFIX_BYTES..76)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?;
+    let ciphertext = frame
+        .bytes
+        .get(76..)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    Ok(ObjectParts {
+        salt,
+        locator,
+        nonce,
+        ciphertext,
+    })
+}
+
+fn open_body(
+    context: BodyContext<'_>,
+    parts: &ObjectParts<'_>,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let BodyContext {
+        parent_key,
+        info,
+        aad_prefix,
+        aad_context,
+        object_id,
+    } = context;
+    let ObjectParts {
+        salt,
+        locator,
+        nonce,
+        ciphertext,
+    } = parts;
+    if ciphertext.len() != SYNC_INNER_BYTES + SYNC_AEAD_TAG_BYTES {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let key =
+        hkdf_sha384_32(parent_key, salt, info).map_err(|_| VaultError::AuthenticationFailed)?;
+    let aad = body_aad(aad_prefix, aad_context, salt, locator, nonce, object_id);
+    let inner = aes_open(&key, nonce, ciphertext, &aad)?;
+    if inner.len() != SYNC_INNER_BYTES {
+        return Err(VaultError::AuthenticationFailed);
     }
     Ok(inner)
-}
-
-fn open_inner(inner: &[u8], expected_kind: u8) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    if inner.len() < 5 || inner.first() != Some(&expected_kind) {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let payload_len = u32::from_le_bytes(bytes_to_array::<4>(
-        inner.get(1..5).ok_or(VaultError::AuthenticationFailed)?,
-    )?) as usize;
-    let end = payload_len
-        .checked_add(5)
-        .ok_or(VaultError::AuthenticationFailed)?;
-    if end > inner.len() {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    Ok(Zeroizing::new(
-        inner
-            .get(5..end)
-            .ok_or(VaultError::AuthenticationFailed)?
-            .to_vec(),
-    ))
-}
-
-struct FrameProfile<'a> {
-    bucket: usize,
-    exact_inner: Option<usize>,
-    salt: Option<&'a [u8; 32]>,
-}
-
-fn seal_frame(
-    parent_key: &[u8; 32],
-    domain_info: &[u8],
-    kind: u8,
-    payload: &[u8],
-    caller_aad: &[u8],
-    profile: FrameProfile<'_>,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let inner = inner_frame(kind, payload, profile.bucket, profile.exact_inner)?;
-    let envelope = if let Some(salt) = profile.salt {
-        aead_seal_with_subkey_and_salt(parent_key, domain_info, &inner, caller_aad, salt)?
-    } else {
-        aead_seal_with_subkey(parent_key, domain_info, &inner, caller_aad)?
-    };
-    let capacity = COY2_OUTER_HEADER_BYTES
-        .checked_add(envelope.ciphertext.len())
-        .ok_or(VaultError::Serialization)?;
-    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-    bytes.extend_from_slice(&COY2_MAGIC);
-    bytes.extend_from_slice(&envelope.salt);
-    bytes.extend_from_slice(&envelope.nonce);
-    bytes.extend_from_slice(&envelope.ciphertext);
-    Ok(bytes)
-}
-
-fn open_frame(
-    parent_key: &[u8; 32],
-    domain_info: &[u8],
-    expected_kind: u8,
-    frame: &[u8],
-    maximum: usize,
-    caller_aad: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    if frame.len() < COY2_FRAMING_OVERHEAD
-        || frame.len() > maximum
-        || frame.get(..4) != Some(COY2_MAGIC.as_slice())
-    {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let envelope = DerivedAeadEnvelope {
-        salt: bytes_to_array::<32>(frame.get(4..36).ok_or(VaultError::AuthenticationFailed)?)?,
-        nonce: bytes_to_array::<12>(frame.get(36..48).ok_or(VaultError::AuthenticationFailed)?)?,
-        ciphertext: frame
-            .get(48..)
-            .ok_or(VaultError::AuthenticationFailed)?
-            .to_vec(),
-    };
-    let inner = aead_open_with_subkey(parent_key, domain_info, &envelope, caller_aad)?;
-    open_inner(&inner, expected_kind)
 }
 
 fn derive_bootstrap_key(
@@ -747,7 +742,7 @@ fn derive_bootstrap_key(
         return Err(VaultError::Crypto("invalid master password length"));
     }
     let (m_cost, t_cost, p_cost) = profile.costs();
-    let params = Params::new(m_cost, t_cost, p_cost, Some(64))
+    let params = Params::new(m_cost, t_cost, p_cost, Some(48))
         .map_err(|_| VaultError::Crypto("invalid bootstrap Argon2id parameters"))?;
     let argon2 = Argon2::new_with_secret(recovery_key, Algorithm::Argon2id, Version::V0x13, params)
         .map_err(|_| VaultError::Crypto("invalid bootstrap Argon2id secret"))?;
@@ -755,7 +750,7 @@ fn derive_bootstrap_key(
         argon2::Block::default();
         argon2.params().block_count()
     ]);
-    let mut derived = Zeroizing::new([0u8; 64]);
+    let mut derived = Zeroizing::new([0u8; 48]);
     argon2
         .hash_password_into_with_memory(
             master_password,
@@ -764,26 +759,54 @@ fn derive_bootstrap_key(
             blocks.as_mut_slice(),
         )
         .map_err(|_| VaultError::Crypto("bootstrap Argon2id derivation failed"))?;
-    hkdf_sha384_32(derived.as_slice(), salt, BOOTSTRAP_AEAD_INFO)
+    hkdf_sha384_32(derived.as_slice(), salt, CAPSULE_BODY_INFO)
 }
 
-fn bootstrap_aad(blind_channel: &[u8; 32]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(BOOTSTRAP_AAD.len() + 36);
-    aad.extend_from_slice(BOOTSTRAP_AAD);
-    aad.extend_from_slice(&COY2_MAGIC);
-    aad.extend_from_slice(blind_channel);
-    aad
+pub fn bootstrap_capsule_locator(
+    recovery_key: &[u8; 32],
+    object_id: &[u8; 16],
+    prefix: &[u8],
+) -> Result<Option<u64>, VaultError> {
+    if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let channel = blind_channel_id(recovery_key)?;
+    let salt = bytes_to_array::<32>(
+        prefix
+            .get(..SYNC_OUTER_SALT_BYTES)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?;
+    let locator = prefix
+        .get(SYNC_OUTER_SALT_BYTES..SYNC_LOCATOR_PREFIX_BYTES)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let (info, aad) = capsule_locator_parts(&channel, object_id, &salt);
+    let Ok(descriptor) = locator_open(recovery_key, &salt, &info, &aad, locator) else {
+        return Ok(None);
+    };
+    if descriptor.first() != Some(&0x01) || descriptor.get(1..8) != Some(&[0u8; 7]) {
+        return Ok(None);
+    }
+    let sequence = u64::from_le_bytes(bytes_to_array::<8>(
+        descriptor
+            .get(8..16)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?);
+    if sequence == 0 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(Some(sequence))
 }
 
 pub fn seal_bootstrap_capsule(
     master_password: &[u8],
     recovery_key: &[u8; 32],
     payload: &BootstrapPayload,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+) -> Result<CloudSyncFrame, VaultError> {
     seal_bootstrap_capsule_with_profile(
         master_password,
         recovery_key,
         payload,
+        &random_object_id()?,
         BootstrapKdfProfile::Production,
     )
 }
@@ -792,47 +815,77 @@ pub fn seal_bootstrap_capsule_with_profile(
     master_password: &[u8],
     recovery_key: &[u8; 32],
     payload: &BootstrapPayload,
+    object_id: &[u8; 16],
     profile: BootstrapKdfProfile,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+) -> Result<CloudSyncFrame, VaultError> {
     payload.validate().map_err(|_| VaultError::Serialization)?;
     let serialized =
         Zeroizing::new(serde_json::to_vec(payload).map_err(|_| VaultError::Serialization)?);
+    let mut inner = Zeroizing::new(vec![0u8; SYNC_INNER_BYTES]);
+    let payload_len = u16::try_from(serialized.len()).map_err(|_| VaultError::Serialization)?;
+    let end = serialized
+        .len()
+        .checked_add(3)
+        .ok_or(VaultError::Serialization)?;
+    if end > inner.len() {
+        return Err(VaultError::Serialization);
+    }
+    if let Some(kind) = inner.first_mut() {
+        *kind = 0x01;
+    }
+    if let Some(length) = inner.get_mut(1..3) {
+        length.copy_from_slice(&payload_len.to_le_bytes());
+    }
+    if let Some(destination) = inner.get_mut(3..end) {
+        destination.copy_from_slice(serialized.as_slice());
+    }
+    if let Some(padding) = inner.get_mut(end..) {
+        getrandom::fill(padding).map_err(|_| VaultError::Rng)?;
+    }
+    let channel = blind_channel_id(recovery_key)?;
     let mut salt = [0u8; 32];
     getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
-    let parent = derive_bootstrap_key(master_password, recovery_key, &salt, profile)?;
-    let mut domain = Vec::with_capacity(BOOTSTRAP_FRAME_INFO.len() + 32);
-    domain.extend_from_slice(BOOTSTRAP_FRAME_INFO);
-    domain.extend_from_slice(&salt);
-    let blind = blind_channel_id(recovery_key);
-    let bytes = seal_frame(
-        &parent,
-        &domain,
-        0x01,
-        &serialized,
-        &bootstrap_aad(&blind),
-        FrameProfile {
-            bucket: DELTA_OP_BUCKET_BYTES,
-            exact_inner: Some(BOOTSTRAP_CAPSULE_BYTES - COY2_FRAMING_OVERHEAD),
-            salt: Some(&salt),
-        },
-    )?;
-    if bytes.len() != BOOTSTRAP_CAPSULE_BYTES {
-        return Err(VaultError::Crypto("invalid bootstrap capsule length"));
+    let mut descriptor = Zeroizing::new([0u8; LOCATOR_PLAINTEXT_BYTES]);
+    if let Some(kind) = descriptor.first_mut() {
+        *kind = 0x01;
     }
-    Ok(bytes)
+    if let Some(sequence) = descriptor.get_mut(8..16) {
+        sequence.copy_from_slice(&payload.capsule_seq.to_le_bytes());
+    }
+    let (locator_info, locator_aad) = capsule_locator_parts(&channel, object_id, &salt);
+    let locator = locator_seal(
+        recovery_key,
+        &salt,
+        &locator_info,
+        &locator_aad,
+        &descriptor,
+    )?;
+    let parent = derive_bootstrap_key(master_password, recovery_key, &salt, profile)?;
+    let mut body_info = Vec::new();
+    append_parts(&mut body_info, &[CAPSULE_BODY_INFO, &channel, object_id]);
+    seal_body(
+        BodyContext {
+            parent_key: &parent,
+            info: &body_info,
+            aad_prefix: CAPSULE_BODY_AAD,
+            aad_context: &[&channel],
+            object_id,
+        },
+        &salt,
+        &locator,
+        &inner,
+    )
 }
 
 pub fn open_bootstrap_capsule(
     master_password: &[u8],
     recovery_key: &[u8; 32],
-    capsule: &[u8],
+    frame: &CloudSyncFrame,
 ) -> Result<BootstrapPayload, VaultError> {
-    let blind = blind_channel_id(recovery_key);
-    open_bootstrap_capsule_at_channel(
+    open_bootstrap_capsule_with_profile(
         master_password,
         recovery_key,
-        &blind,
-        capsule,
+        frame,
         BootstrapKdfProfile::Production,
     )
 }
@@ -840,65 +893,336 @@ pub fn open_bootstrap_capsule(
 pub fn open_bootstrap_capsule_with_profile(
     master_password: &[u8],
     recovery_key: &[u8; 32],
-    capsule: &[u8],
+    frame: &CloudSyncFrame,
     profile: BootstrapKdfProfile,
 ) -> Result<BootstrapPayload, VaultError> {
-    let blind = blind_channel_id(recovery_key);
-    open_bootstrap_capsule_at_channel(master_password, recovery_key, &blind, capsule, profile)
+    let channel = blind_channel_id(recovery_key).map_err(|_| VaultError::AuthenticationFailed)?;
+    open_bootstrap_capsule_at_channel(master_password, recovery_key, &channel, frame, profile)
 }
 
 pub fn open_bootstrap_capsule_at_channel(
     master_password: &[u8],
     recovery_key: &[u8; 32],
     expected_blind_channel: &[u8; 32],
-    capsule: &[u8],
+    frame: &CloudSyncFrame,
     profile: BootstrapKdfProfile,
 ) -> Result<BootstrapPayload, VaultError> {
-    if capsule.len() != BOOTSTRAP_CAPSULE_BYTES
-        || !bool::from(blind_channel_id(recovery_key).ct_eq(expected_blind_channel))
-    {
+    let channel = blind_channel_id(recovery_key).map_err(|_| VaultError::AuthenticationFailed)?;
+    if !bool::from(channel.ct_eq(expected_blind_channel)) {
         return Err(VaultError::AuthenticationFailed);
     }
-    let salt = bytes_to_array::<32>(capsule.get(4..36).ok_or(VaultError::AuthenticationFailed)?)?;
+    let parts = split_object(frame)?;
+    let salt = parts.salt;
+    let locator = parts.locator;
+    let mut prefix = Zeroizing::new(Vec::with_capacity(SYNC_LOCATOR_PREFIX_BYTES));
+    append_parts(&mut prefix, &[&salt, &locator]);
+    if bootstrap_capsule_locator(recovery_key, &frame.id, &prefix)?.is_none() {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let parent = derive_bootstrap_key(master_password, recovery_key, &salt, profile)
         .map_err(|_| VaultError::AuthenticationFailed)?;
-    let mut domain = Vec::with_capacity(BOOTSTRAP_FRAME_INFO.len() + 32);
-    domain.extend_from_slice(BOOTSTRAP_FRAME_INFO);
-    domain.extend_from_slice(&salt);
-    let serialized = open_frame(
-        &parent,
-        &domain,
-        0x01,
-        capsule,
-        BOOTSTRAP_CAPSULE_BYTES,
-        &bootstrap_aad(expected_blind_channel),
+    let mut body_info = Vec::new();
+    append_parts(&mut body_info, &[CAPSULE_BODY_INFO, &channel, &frame.id]);
+    let inner = open_body(
+        BodyContext {
+            parent_key: &parent,
+            info: &body_info,
+            aad_prefix: CAPSULE_BODY_AAD,
+            aad_context: &[&channel],
+            object_id: &frame.id,
+        },
+        &parts,
     )?;
+    if inner.first() != Some(&0x01) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let length = u16::from_le_bytes(bytes_to_array::<2>(
+        inner.get(1..3).ok_or(VaultError::AuthenticationFailed)?,
+    )?) as usize;
+    let end = length
+        .checked_add(3)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    if end > inner.len() {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let payload: BootstrapPayload =
-        serde_json::from_slice(&serialized).map_err(|_| VaultError::AuthenticationFailed)?;
+        serde_json::from_slice(inner.get(3..end).ok_or(VaultError::AuthenticationFailed)?)
+            .map_err(|_| VaultError::AuthenticationFailed)?;
     payload.validate()?;
+    let located = bootstrap_capsule_locator(recovery_key, &frame.id, &prefix)?
+        .ok_or(VaultError::AuthenticationFailed)?;
+    if payload.capsule_seq != located {
+        return Err(VaultError::AuthenticationFailed);
+    }
     Ok(payload)
 }
 
-fn op_domain(
-    channel: &SyncChannelSecrets,
-    salt: &[u8; 32],
-) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    op_aead_key(channel, salt)
+fn descriptor_bytes(kind: u8, shard_index: u16, shard_count: u16) -> Zeroizing<[u8; 16]> {
+    let mut descriptor = Zeroizing::new([0u8; 16]);
+    if let Some(value) = descriptor.first_mut() {
+        *value = kind;
+    }
+    if let Some(value) = descriptor.get_mut(2..4) {
+        value.copy_from_slice(&shard_index.to_le_bytes());
+    }
+    if let Some(value) = descriptor.get_mut(4..6) {
+        value.copy_from_slice(&shard_count.to_le_bytes());
+    }
+    descriptor
 }
 
-fn op_aad(sync_epoch: u64, op_id: &[u8; 16]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(OP_AAD.len() + 28);
-    aad.extend_from_slice(OP_AAD);
-    aad.extend_from_slice(&COY2_MAGIC);
-    aad.extend_from_slice(&sync_epoch.to_le_bytes());
-    aad.extend_from_slice(op_id);
-    aad
+fn parse_descriptor(
+    descriptor: &[u8],
+    kinds: &[u8],
+) -> Result<Option<ShardDescriptor>, VaultError> {
+    if descriptor.len() != LOCATOR_PLAINTEXT_BYTES {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let Some(kind) = descriptor.first().copied() else {
+        return Err(VaultError::AuthenticationFailed);
+    };
+    if !kinds.contains(&kind) {
+        return Ok(None);
+    }
+    if descriptor.get(1) != Some(&0) || descriptor.get(6..16) != Some(&[0u8; 10]) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let shard_index = u16::from_le_bytes(bytes_to_array::<2>(
+        descriptor
+            .get(2..4)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?);
+    let shard_count = u16::from_le_bytes(bytes_to_array::<2>(
+        descriptor
+            .get(4..6)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?);
+    if shard_count == 0 || shard_count > MAX_SYNC_SHARDS || shard_index >= shard_count {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(Some(ShardDescriptor {
+        kind,
+        shard_index,
+        shard_count,
+    }))
+}
+
+pub fn personal_shard_locator(
+    channel: &SyncChannelSecrets,
+    object_id: &[u8; 16],
+    prefix: &[u8],
+) -> Result<Option<ShardDescriptor>, VaultError> {
+    if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let salt = bytes_to_array::<32>(
+        prefix
+            .get(..SYNC_OUTER_SALT_BYTES)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?;
+    let locator = prefix
+        .get(SYNC_OUTER_SALT_BYTES..SYNC_LOCATOR_PREFIX_BYTES)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let (info, aad) = personal_locator_parts(channel, object_id, &salt);
+    let Ok(descriptor) = locator_open(&channel.epoch_key, &salt, &info, &aad, locator) else {
+        return Ok(None);
+    };
+    parse_descriptor(&descriptor, &[0x02, 0x03])
+}
+
+pub fn shared_shard_locator(
+    discovery_key: &[u8; 32],
+    folder_id: &Uuid,
+    object_id: &[u8; 16],
+    prefix: &[u8],
+) -> Result<Option<ShardDescriptor>, VaultError> {
+    if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let salt = bytes_to_array::<32>(
+        prefix
+            .get(..SYNC_OUTER_SALT_BYTES)
+            .ok_or(VaultError::AuthenticationFailed)?,
+    )?;
+    let locator = prefix
+        .get(SYNC_OUTER_SALT_BYTES..SYNC_LOCATOR_PREFIX_BYTES)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let (info, aad) = shared_locator_parts(folder_id, object_id, &salt);
+    let Ok(descriptor) = locator_open(discovery_key, &salt, &info, &aad, locator) else {
+        return Ok(None);
+    };
+    parse_descriptor(&descriptor, &[0x05, 0x06])
+}
+
+struct OpenShard<'a> {
+    kind: u8,
+    group_id: [u8; 16],
+    shard_index: u16,
+    shard_count: u16,
+    whole_sha384: [u8; 48],
+    slice: Zeroizing<Vec<u8>>,
+    frame: &'a CloudSyncFrame,
+}
+
+fn parse_shard_inner<'a>(
+    descriptor: ShardDescriptor,
+    inner: &[u8],
+    frame: &'a CloudSyncFrame,
+) -> Result<OpenShard<'a>, VaultError> {
+    if inner.len() != SYNC_INNER_BYTES || inner.first() != Some(&descriptor.kind) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let group_id = bytes_to_array::<16>(inner.get(1..17).ok_or(VaultError::AuthenticationFailed)?)?;
+    let shard_index = u16::from_le_bytes(bytes_to_array::<2>(
+        inner.get(17..19).ok_or(VaultError::AuthenticationFailed)?,
+    )?);
+    let shard_count = u16::from_le_bytes(bytes_to_array::<2>(
+        inner.get(19..21).ok_or(VaultError::AuthenticationFailed)?,
+    )?);
+    let slice_len = u16::from_le_bytes(bytes_to_array::<2>(
+        inner.get(21..23).ok_or(VaultError::AuthenticationFailed)?,
+    )?) as usize;
+    let whole_sha384 =
+        bytes_to_array::<48>(inner.get(23..71).ok_or(VaultError::AuthenticationFailed)?)?;
+    let end = slice_len
+        .checked_add(71)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    if shard_index != descriptor.shard_index
+        || shard_count != descriptor.shard_count
+        || slice_len == 0
+        || slice_len > SYNC_SHARD_PAYLOAD_BYTES
+        || end > inner.len()
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(OpenShard {
+        kind: descriptor.kind,
+        group_id,
+        shard_index,
+        shard_count,
+        whole_sha384,
+        slice: Zeroizing::new(
+            inner
+                .get(71..end)
+                .ok_or(VaultError::AuthenticationFailed)?
+                .to_vec(),
+        ),
+        frame,
+    })
+}
+
+fn seal_sharded_payload(
+    channel: &SyncChannelSecrets,
+    kind: u8,
+    group_id: &[u8; 16],
+    serialized: &[u8],
+    maximum: usize,
+) -> Result<Vec<CloudSyncFrame>, VaultError> {
+    if serialized.is_empty() || serialized.len() > maximum || !matches!(kind, 0x02 | 0x03) {
+        return Err(VaultError::Serialization);
+    }
+    let count = serialized.len().div_ceil(SYNC_SHARD_PAYLOAD_BYTES);
+    let shard_count = u16::try_from(count).map_err(|_| VaultError::Serialization)?;
+    if shard_count > MAX_SYNC_SHARDS {
+        return Err(VaultError::Serialization);
+    }
+    let digest = Sha384::digest(serialized);
+    let mut frames = Vec::with_capacity(count);
+    for (index, slice) in serialized.chunks(SYNC_SHARD_PAYLOAD_BYTES).enumerate() {
+        let shard_index = u16::try_from(index).map_err(|_| VaultError::Serialization)?;
+        let object_id = random_object_id()?;
+        let mut salt = [0u8; 32];
+        getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
+        let descriptor = descriptor_bytes(kind, shard_index, shard_count);
+        let (locator_info, locator_aad) = personal_locator_parts(channel, &object_id, &salt);
+        let locator = locator_seal(
+            &channel.epoch_key,
+            &salt,
+            &locator_info,
+            &locator_aad,
+            &descriptor,
+        )?;
+        let mut inner = Zeroizing::new(vec![0u8; SYNC_INNER_BYTES]);
+        fill_shard_inner(
+            &mut inner,
+            kind,
+            group_id,
+            shard_index,
+            shard_count,
+            slice,
+            &digest,
+        )?;
+        let epoch = channel.sync_epoch.to_le_bytes();
+        let mut body_info = Vec::new();
+        append_parts(&mut body_info, &[OP_BODY_INFO, &epoch, &object_id]);
+        frames.push(seal_body(
+            BodyContext {
+                parent_key: &channel.epoch_key,
+                info: &body_info,
+                aad_prefix: OP_BODY_AAD,
+                aad_context: &[&epoch],
+                object_id: &object_id,
+            },
+            &salt,
+            &locator,
+            &inner,
+        )?);
+    }
+    Ok(frames)
+}
+
+fn fill_shard_inner(
+    inner: &mut [u8],
+    kind: u8,
+    group_id: &[u8; 16],
+    shard_index: u16,
+    shard_count: u16,
+    slice: &[u8],
+    whole_sha384: &[u8],
+) -> Result<(), VaultError> {
+    let slice_len = u16::try_from(slice.len()).map_err(|_| VaultError::Serialization)?;
+    if inner.len() != SYNC_INNER_BYTES
+        || whole_sha384.len() != 48
+        || slice.is_empty()
+        || slice.len() > SYNC_SHARD_PAYLOAD_BYTES
+    {
+        return Err(VaultError::Serialization);
+    }
+    let end = slice
+        .len()
+        .checked_add(71)
+        .ok_or(VaultError::Serialization)?;
+    if let Some(value) = inner.first_mut() {
+        *value = kind;
+    }
+    if let Some(value) = inner.get_mut(1..17) {
+        value.copy_from_slice(group_id);
+    }
+    if let Some(value) = inner.get_mut(17..19) {
+        value.copy_from_slice(&shard_index.to_le_bytes());
+    }
+    if let Some(value) = inner.get_mut(19..21) {
+        value.copy_from_slice(&shard_count.to_le_bytes());
+    }
+    if let Some(value) = inner.get_mut(21..23) {
+        value.copy_from_slice(&slice_len.to_le_bytes());
+    }
+    if let Some(value) = inner.get_mut(23..71) {
+        value.copy_from_slice(whole_sha384);
+    }
+    if let Some(value) = inner.get_mut(71..end) {
+        value.copy_from_slice(slice);
+    }
+    if let Some(padding) = inner.get_mut(end..) {
+        getrandom::fill(padding).map_err(|_| VaultError::Rng)?;
+    }
+    Ok(())
 }
 
 pub fn seal_delta_op(
     channel: &SyncChannelSecrets,
     payload: &SyncDeltaPayload,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+) -> Result<Vec<CloudSyncFrame>, VaultError> {
     if payload.sync_epoch != channel.sync_epoch
         || payload.records.len() > MAX_SYNC_RECORDS_PER_FRAME
         || payload.files.len() > MAX_SYNC_RECORDS_PER_FRAME
@@ -907,63 +1231,19 @@ pub fn seal_delta_op(
     }
     let serialized =
         Zeroizing::new(serde_json::to_vec(payload).map_err(|_| VaultError::Serialization)?);
-    let mut salt = [0u8; 32];
-    getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
-    let parent = op_domain(channel, &salt)?;
-    seal_frame(
-        &parent,
-        OP_FRAME_INFO,
+    seal_sharded_payload(
+        channel,
         0x02,
+        &payload.op_id,
         &serialized,
-        &op_aad(channel.sync_epoch, &payload.op_id),
-        FrameProfile {
-            bucket: DELTA_OP_BUCKET_BYTES,
-            exact_inner: None,
-            salt: Some(&salt),
-        },
-    )
-}
-
-pub fn open_delta_op(
-    channel: &SyncChannelSecrets,
-    expected_op_id: &[u8; 16],
-    frame: &[u8],
-) -> Result<SyncDeltaPayload, VaultError> {
-    if frame.len() < DELTA_OP_BUCKET_BYTES
-        || frame.len() > MAX_DELTA_OP_BYTES
-        || !frame.len().is_multiple_of(DELTA_OP_BUCKET_BYTES)
-    {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let salt = bytes_to_array::<32>(frame.get(4..36).ok_or(VaultError::AuthenticationFailed)?)?;
-    let parent = op_domain(channel, &salt).map_err(|_| VaultError::AuthenticationFailed)?;
-    let serialized = open_frame(
-        &parent,
-        OP_FRAME_INFO,
-        0x02,
-        frame,
         MAX_DELTA_OP_BYTES,
-        &op_aad(channel.sync_epoch, expected_op_id),
-    )?;
-    let payload: SyncDeltaPayload =
-        serde_json::from_slice(&serialized).map_err(|_| VaultError::AuthenticationFailed)?;
-    if payload.sync_epoch != channel.sync_epoch
-        || !bool::from(payload.op_id.ct_eq(expected_op_id))
-        || payload.records.len() > MAX_SYNC_RECORDS_PER_FRAME
-        || payload.files.len() > MAX_SYNC_RECORDS_PER_FRAME
-    {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    for file in &payload.files {
-        file.validate()?;
-    }
-    Ok(payload)
+    )
 }
 
 pub fn seal_checkpoint(
     channel: &SyncChannelSecrets,
     payload: &SyncCheckpointPayload,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+) -> Result<Vec<CloudSyncFrame>, VaultError> {
     if payload.sync_epoch != channel.sync_epoch
         || payload.records.len() > MAX_SYNC_RECORDS_PER_FRAME
         || payload.files.len() > MAX_SYNC_RECORDS_PER_FRAME
@@ -973,58 +1253,200 @@ pub fn seal_checkpoint(
     }
     let serialized =
         Zeroizing::new(serde_json::to_vec(payload).map_err(|_| VaultError::Serialization)?);
-    let mut salt = [0u8; 32];
-    getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
-    let parent = op_domain(channel, &salt)?;
-    seal_frame(
-        &parent,
-        OP_FRAME_INFO,
+    seal_sharded_payload(
+        channel,
         0x03,
+        &payload.checkpoint_id,
         &serialized,
-        &op_aad(channel.sync_epoch, &payload.checkpoint_id),
-        FrameProfile {
-            bucket: CHECKPOINT_BUCKET_BYTES,
-            exact_inner: None,
-            salt: Some(&salt),
-        },
+        MAX_CHECKPOINT_BYTES,
     )
 }
 
-pub fn open_checkpoint(
+fn open_personal_shard<'a>(
     channel: &SyncChannelSecrets,
-    expected_checkpoint_id: &[u8; 16],
-    frame: &[u8],
-) -> Result<SyncCheckpointPayload, VaultError> {
-    if frame.len() < CHECKPOINT_BUCKET_BYTES
-        || frame.len() > MAX_CHECKPOINT_BYTES
-        || !frame.len().is_multiple_of(CHECKPOINT_BUCKET_BYTES)
-    {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let salt = bytes_to_array::<32>(frame.get(4..36).ok_or(VaultError::AuthenticationFailed)?)?;
-    let parent = op_domain(channel, &salt).map_err(|_| VaultError::AuthenticationFailed)?;
-    let serialized = open_frame(
-        &parent,
-        OP_FRAME_INFO,
-        0x03,
-        frame,
-        MAX_CHECKPOINT_BYTES,
-        &op_aad(channel.sync_epoch, expected_checkpoint_id),
+    frame: &'a CloudSyncFrame,
+) -> Result<OpenShard<'a>, VaultError> {
+    let parts = split_object(frame)?;
+    let salt = parts.salt;
+    let locator = parts.locator;
+    let mut prefix = Zeroizing::new(Vec::with_capacity(SYNC_LOCATOR_PREFIX_BYTES));
+    append_parts(&mut prefix, &[&salt, &locator]);
+    let descriptor = personal_shard_locator(channel, &frame.id, &prefix)?
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let epoch = channel.sync_epoch.to_le_bytes();
+    let mut body_info = Vec::new();
+    append_parts(&mut body_info, &[OP_BODY_INFO, &epoch, &frame.id]);
+    let inner = open_body(
+        BodyContext {
+            parent_key: &channel.epoch_key,
+            info: &body_info,
+            aad_prefix: OP_BODY_AAD,
+            aad_context: &[&epoch],
+            object_id: &frame.id,
+        },
+        &parts,
     )?;
-    let payload: SyncCheckpointPayload =
-        serde_json::from_slice(&serialized).map_err(|_| VaultError::AuthenticationFailed)?;
-    if payload.sync_epoch != channel.sync_epoch
-        || !bool::from(payload.checkpoint_id.ct_eq(expected_checkpoint_id))
-        || payload.records.len() > MAX_SYNC_RECORDS_PER_FRAME
-        || payload.files.len() > MAX_SYNC_RECORDS_PER_FRAME
-        || payload.superseded_op_ids.len() > MAX_APPLIED_OP_IDS
-    {
+    parse_shard_inner(descriptor, &inner, frame)
+}
+
+fn open_shared_shard<'a>(
+    discovery_key: &[u8; 32],
+    folder_id: &Uuid,
+    frame: &'a CloudSyncFrame,
+) -> Result<OpenShard<'a>, VaultError> {
+    let parts = split_object(frame)?;
+    let salt = parts.salt;
+    let locator = parts.locator;
+    let mut prefix = Zeroizing::new(Vec::with_capacity(SYNC_LOCATOR_PREFIX_BYTES));
+    append_parts(&mut prefix, &[&salt, &locator]);
+    let descriptor = shared_shard_locator(discovery_key, folder_id, &frame.id, &prefix)?
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let mut body_info = Vec::new();
+    append_parts(
+        &mut body_info,
+        &[SHARED_BODY_INFO, folder_id.as_bytes(), &frame.id],
+    );
+    let inner = open_body(
+        BodyContext {
+            parent_key: discovery_key,
+            info: &body_info,
+            aad_prefix: SHARED_BODY_AAD,
+            aad_context: &[folder_id.as_bytes()],
+            object_id: &frame.id,
+        },
+        &parts,
+    )?;
+    parse_shard_inner(descriptor, &inner, frame)
+}
+
+struct ReassembledGroup {
+    kind: u8,
+    group_id: [u8; 16],
+    object_ids: Vec<[u8; 16]>,
+    payload: Zeroizing<Vec<u8>>,
+}
+
+fn reassemble<'a>(shards: Vec<OpenShard<'a>>) -> Result<Vec<ReassembledGroup>, VaultError> {
+    let mut groups = BTreeMap::<(u8, [u8; 16], u16, [u8; 48]), Vec<OpenShard<'a>>>::new();
+    let mut identities = BTreeMap::<(u8, [u8; 16]), (u16, [u8; 48])>::new();
+    for shard in shards {
+        let identity = (shard.shard_count, shard.whole_sha384);
+        if identities
+            .insert((shard.kind, shard.group_id), identity)
+            .is_some_and(|previous| previous != identity)
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let group = groups
+            .entry((
+                shard.kind,
+                shard.group_id,
+                shard.shard_count,
+                shard.whole_sha384,
+            ))
+            .or_default();
+        if group.iter().any(|existing| {
+            existing.shard_index == shard.shard_index || existing.frame.id == shard.frame.id
+        }) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        group.push(shard);
+    }
+    let mut output = Vec::new();
+    for ((kind, group_id, shard_count, whole_sha384), mut shards) in groups {
+        if shards.len() != usize::from(shard_count) {
+            continue;
+        }
+        shards.sort_by_key(|shard| shard.shard_index);
+        let mut payload = Zeroizing::new(Vec::new());
+        let mut object_ids = Vec::with_capacity(shards.len());
+        for (index, shard) in shards.into_iter().enumerate() {
+            if usize::from(shard.shard_index) != index {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let next = payload
+                .len()
+                .checked_add(shard.slice.len())
+                .ok_or(VaultError::AuthenticationFailed)?;
+            if next > MAX_CHECKPOINT_BYTES {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            payload.extend_from_slice(&shard.slice);
+            object_ids.push(shard.frame.id);
+        }
+        let digest = Sha384::digest(payload.as_slice());
+        if !bool::from(digest.as_slice().ct_eq(&whole_sha384)) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        output.push(ReassembledGroup {
+            kind,
+            group_id,
+            object_ids,
+            payload,
+        });
+    }
+    Ok(output)
+}
+
+fn validate_records(records: &[SyncRecord], files: &[FileSyncManifest]) -> Result<(), VaultError> {
+    if records.len() > MAX_SYNC_RECORDS_PER_FRAME || files.len() > MAX_SYNC_RECORDS_PER_FRAME {
         return Err(VaultError::AuthenticationFailed);
     }
-    for file in &payload.files {
+    for file in files {
         file.validate()?;
     }
-    Ok(payload)
+    Ok(())
+}
+
+pub fn open_personal_objects(
+    channel: &SyncChannelSecrets,
+    frames: &[CloudSyncFrame],
+) -> Result<Vec<PersonalSyncObject>, VaultError> {
+    let mut shards = Vec::new();
+    for frame in frames {
+        shards.push(open_personal_shard(channel, frame)?);
+    }
+    let mut output = Vec::new();
+    for group in reassemble(shards)? {
+        let kind = group.kind;
+        let group_id = group.group_id;
+        let object_ids = group.object_ids;
+        let serialized = group.payload;
+        match kind {
+            0x02 => {
+                if serialized.len() > MAX_DELTA_OP_BYTES {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                let payload: SyncDeltaPayload = serde_json::from_slice(&serialized)
+                    .map_err(|_| VaultError::AuthenticationFailed)?;
+                if payload.op_id != group_id || payload.sync_epoch != channel.sync_epoch {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                validate_records(&payload.records, &payload.files)?;
+                output.push(PersonalSyncObject::Delta {
+                    object_ids,
+                    payload,
+                });
+            }
+            0x03 => {
+                let payload: SyncCheckpointPayload = serde_json::from_slice(&serialized)
+                    .map_err(|_| VaultError::AuthenticationFailed)?;
+                if payload.checkpoint_id != group_id
+                    || payload.sync_epoch != channel.sync_epoch
+                    || payload.superseded_op_ids.len() > MAX_APPLIED_OP_IDS
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                validate_records(&payload.records, &payload.files)?;
+                output.push(PersonalSyncObject::Checkpoint {
+                    object_ids,
+                    payload,
+                });
+            }
+            _ => return Err(VaultError::AuthenticationFailed),
+        }
+    }
+    Ok(output)
 }
 
 fn hmac384(key: &[u8; 32], parts: &[&[u8]]) -> Result<Zeroizing<[u8; 48]>, VaultError> {
@@ -1039,8 +1461,16 @@ fn hmac384(key: &[u8; 32], parts: &[&[u8]]) -> Result<Zeroizing<[u8; 48]>, Vault
     Ok(output)
 }
 
-pub fn cas_blob_id(channel: &SyncChannelSecrets, raw_chunk: &[u8]) -> Result<[u8; 32], VaultError> {
-    if raw_chunk.len() > CAS_CHUNK_BYTES {
+pub fn cas_id_key(channel: &SyncChannelSecrets) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    hkdf_sha384_32(
+        channel.channel_root_secret.as_slice(),
+        b"coyote:v1:cnsa2:sync-cas-id-salt",
+        b"coyote:v1:cnsa2:sync-cas-id-key",
+    )
+}
+
+pub fn cas_blob_id(channel: &SyncChannelSecrets, raw_chunk: &[u8]) -> Result<[u8; 16], VaultError> {
+    if raw_chunk.is_empty() || raw_chunk.len() > CAS_CHUNK_BYTES {
         return Err(VaultError::Serialization);
     }
     let key = cas_id_key(channel)?;
@@ -1048,8 +1478,8 @@ pub fn cas_blob_id(channel: &SyncChannelSecrets, raw_chunk: &[u8]) -> Result<[u8
         .map_err(|_| VaultError::Serialization)?
         .to_le_bytes();
     let tag = hmac384(&key, &[&length, raw_chunk])?;
-    let mut id = [0u8; 32];
-    if let Some(prefix) = tag.get(..32) {
+    let mut id = [0u8; 16];
+    if let Some(prefix) = tag.get(..16) {
         id.copy_from_slice(prefix);
     }
     Ok(id)
@@ -1057,7 +1487,7 @@ pub fn cas_blob_id(channel: &SyncChannelSecrets, raw_chunk: &[u8]) -> Result<[u8
 
 pub fn cas_file_hmac(channel: &SyncChannelSecrets, bytes: &[u8]) -> Result<[u8; 32], VaultError> {
     let key = cas_id_key(channel)?;
-    let tag = hmac384(&key, &[b"file-complete", bytes])?;
+    let tag = hmac384(&key, &[b"coyote:v1:cnsa2:sync-cas-file", bytes])?;
     let mut output = [0u8; 32];
     if let Some(prefix) = tag.get(..32) {
         output.copy_from_slice(prefix);
@@ -1081,65 +1511,89 @@ pub fn verify_cas_file_hmac(
     Ok(())
 }
 
-fn blob_domain(blob_id: &[u8; 32]) -> Vec<u8> {
-    let mut domain = Vec::with_capacity(BLOB_INFO.len() + 32);
-    domain.extend_from_slice(BLOB_INFO);
-    domain.extend_from_slice(blob_id);
-    domain
-}
-
-fn blob_aad(blob_id: &[u8; 32]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(BLOB_AAD.len() + 36);
-    aad.extend_from_slice(BLOB_AAD);
-    aad.extend_from_slice(&COY2_MAGIC);
-    aad.extend_from_slice(blob_id);
-    aad
-}
-
 pub fn seal_cas_blob(
     channel: &SyncChannelSecrets,
     raw_chunk: &[u8],
 ) -> Result<SealedCasBlob, VaultError> {
     let blob_id = cas_blob_id(channel, raw_chunk)?;
-    let master = cas_master_aead_key(channel)?;
-    let bytes = seal_frame(
-        &master,
-        &blob_domain(&blob_id),
-        0x04,
-        raw_chunk,
-        &blob_aad(&blob_id),
-        FrameProfile {
-            bucket: CAS_INNER_BYTES,
-            exact_inner: Some(CAS_INNER_BYTES),
-            salt: None,
-        },
-    )?;
-    if bytes.len() != CAS_BLOB_BYTES {
-        return Err(VaultError::Crypto("invalid CAS blob length"));
+    let mut inner = Zeroizing::new(vec![0u8; SYNC_INNER_BYTES]);
+    let length = u16::try_from(raw_chunk.len()).map_err(|_| VaultError::Serialization)?;
+    let end = raw_chunk
+        .len()
+        .checked_add(3)
+        .ok_or(VaultError::Serialization)?;
+    if let Some(kind) = inner.first_mut() {
+        *kind = 0x04;
     }
-    Ok(SealedCasBlob { blob_id, bytes })
+    if let Some(value) = inner.get_mut(1..3) {
+        value.copy_from_slice(&length.to_le_bytes());
+    }
+    if let Some(value) = inner.get_mut(3..end) {
+        value.copy_from_slice(raw_chunk);
+    }
+    if let Some(padding) = inner.get_mut(end..) {
+        getrandom::fill(padding).map_err(|_| VaultError::Rng)?;
+    }
+    let mut salt = [0u8; 32];
+    let mut locator = [0u8; 32];
+    getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
+    getrandom::fill(&mut locator).map_err(|_| VaultError::Rng)?;
+    let mut info = Vec::new();
+    append_parts(&mut info, &[CAS_BODY_INFO, &blob_id]);
+    let frame = seal_body(
+        BodyContext {
+            parent_key: &channel.channel_root_secret,
+            info: &info,
+            aad_prefix: CAS_BODY_AAD,
+            aad_context: &[&blob_id],
+            object_id: &blob_id,
+        },
+        &salt,
+        &locator,
+        &inner,
+    )?;
+    Ok(SealedCasBlob { blob_id, frame })
 }
 
 pub fn open_cas_blob(
     channel: &SyncChannelSecrets,
-    expected_blob_id: &[u8; 32],
-    frame: &[u8],
+    expected_blob_id: &[u8; 16],
+    frame: &CloudSyncFrame,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    if frame.len() != CAS_BLOB_BYTES {
+    if frame.id != *expected_blob_id {
         return Err(VaultError::AuthenticationFailed);
     }
-    let master = cas_master_aead_key(channel).map_err(|_| VaultError::AuthenticationFailed)?;
-    let raw = open_frame(
-        &master,
-        &blob_domain(expected_blob_id),
-        0x04,
-        frame,
-        CAS_BLOB_BYTES,
-        &blob_aad(expected_blob_id),
+    let parts = split_object(frame)?;
+    let mut info = Vec::new();
+    append_parts(&mut info, &[CAS_BODY_INFO, expected_blob_id]);
+    let inner = open_body(
+        BodyContext {
+            parent_key: &channel.channel_root_secret,
+            info: &info,
+            aad_prefix: CAS_BODY_AAD,
+            aad_context: &[expected_blob_id],
+            object_id: &frame.id,
+        },
+        &parts,
     )?;
-    if raw.len() > CAS_CHUNK_BYTES {
+    if inner.first() != Some(&0x04) {
         return Err(VaultError::AuthenticationFailed);
     }
+    let length = u16::from_le_bytes(bytes_to_array::<2>(
+        inner.get(1..3).ok_or(VaultError::AuthenticationFailed)?,
+    )?) as usize;
+    let end = length
+        .checked_add(3)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    if length == 0 || length > CAS_CHUNK_BYTES || end > inner.len() {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let raw = Zeroizing::new(
+        inner
+            .get(3..end)
+            .ok_or(VaultError::AuthenticationFailed)?
+            .to_vec(),
+    );
     let actual = cas_blob_id(channel, &raw).map_err(|_| VaultError::AuthenticationFailed)?;
     if !bool::from(actual.ct_eq(expected_blob_id)) {
         return Err(VaultError::AuthenticationFailed);
@@ -1164,31 +1618,27 @@ pub fn shared_channel_discovery_key(
     folder_id: &Uuid,
     epoch_one_anchor: &[u8; 48],
 ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    let mut info = Vec::with_capacity(32);
-    info.extend_from_slice(b"shared-folder-discovery");
-    info.extend_from_slice(folder_id.as_bytes());
+    let mut info = Vec::new();
+    append_parts(
+        &mut info,
+        &[
+            b"coyote:v1:cnsa2:sync-shared-discovery:",
+            folder_id.as_bytes(),
+        ],
+    );
     hkdf_sha384_32(
         epoch_one_anchor,
-        b"coyote.sync.v1.shared.discovery.v1",
+        b"coyote:v1:cnsa2:sync-shared-discovery-salt",
         &info,
     )
 }
 
-fn shared_frame_aad(frame_id: &[u8; 16], checkpoint: bool) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(64);
-    aad.extend_from_slice(b"coyote.sync.v1.shared.aad.v1");
-    aad.extend_from_slice(&COY2_MAGIC);
-    aad.extend_from_slice(frame_id);
-    aad.push(u8::from(checkpoint));
-    aad
-}
-
-pub fn seal_shared_folder_frame(
+pub fn seal_shared_folder_objects(
     discovery_key: &[u8; 32],
-    frame_id: &[u8; 16],
+    group_id: &[u8; 16],
     bundle: &crate::sharing::SharedFolderSyncBundle,
     checkpoint: bool,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+) -> Result<Vec<CloudSyncFrame>, VaultError> {
     if bundle.version != crate::storage::FORMAT_VERSION
         || bundle.key_epoch == 0
         || bundle.recipient_grants.len() > crate::sharing::MAX_FOLDER_MEMBERS + 1
@@ -1197,69 +1647,110 @@ pub fn seal_shared_folder_frame(
     }
     let serialized =
         Zeroizing::new(serde_json::to_vec(bundle).map_err(|_| VaultError::Serialization)?);
-    seal_frame(
-        discovery_key,
-        b"coyote.sync.v1.shared.outer.v1",
-        if checkpoint { 0x06 } else { 0x05 },
-        &serialized,
-        &shared_frame_aad(frame_id, checkpoint),
-        FrameProfile {
-            bucket: if checkpoint {
-                CHECKPOINT_BUCKET_BYTES
-            } else {
-                DELTA_OP_BUCKET_BYTES
+    if serialized.is_empty() || serialized.len() > MAX_CHECKPOINT_BYTES {
+        return Err(VaultError::Serialization);
+    }
+    let kind = if checkpoint { 0x06 } else { 0x05 };
+    let count = serialized.len().div_ceil(SYNC_SHARD_PAYLOAD_BYTES);
+    let shard_count = u16::try_from(count).map_err(|_| VaultError::Serialization)?;
+    if shard_count > MAX_SYNC_SHARDS {
+        return Err(VaultError::Serialization);
+    }
+    let digest = Sha384::digest(serialized.as_slice());
+    let mut frames = Vec::with_capacity(count);
+    for (index, slice) in serialized.chunks(SYNC_SHARD_PAYLOAD_BYTES).enumerate() {
+        let shard_index = u16::try_from(index).map_err(|_| VaultError::Serialization)?;
+        let object_id = random_object_id()?;
+        let mut salt = [0u8; 32];
+        getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
+        let descriptor = descriptor_bytes(kind, shard_index, shard_count);
+        let (locator_info, locator_aad) =
+            shared_locator_parts(&bundle.folder_id, &object_id, &salt);
+        let locator = locator_seal(
+            discovery_key,
+            &salt,
+            &locator_info,
+            &locator_aad,
+            &descriptor,
+        )?;
+        let mut inner = Zeroizing::new(vec![0u8; SYNC_INNER_BYTES]);
+        fill_shard_inner(
+            &mut inner,
+            kind,
+            group_id,
+            shard_index,
+            shard_count,
+            slice,
+            &digest,
+        )?;
+        let mut body_info = Vec::new();
+        append_parts(
+            &mut body_info,
+            &[SHARED_BODY_INFO, bundle.folder_id.as_bytes(), &object_id],
+        );
+        frames.push(seal_body(
+            BodyContext {
+                parent_key: discovery_key,
+                info: &body_info,
+                aad_prefix: SHARED_BODY_AAD,
+                aad_context: &[bundle.folder_id.as_bytes()],
+                object_id: &object_id,
             },
-            exact_inner: None,
-            salt: None,
-        },
-    )
+            &salt,
+            &locator,
+            &inner,
+        )?);
+    }
+    Ok(frames)
 }
 
-pub fn open_shared_folder_frame(
+pub fn open_shared_folder_objects(
     discovery_key: &[u8; 32],
-    frame_id: &[u8; 16],
-    frame: &[u8],
-    checkpoint: bool,
-) -> Result<crate::sharing::SharedFolderSyncBundle, VaultError> {
-    let maximum = if checkpoint {
-        MAX_CHECKPOINT_BYTES
-    } else {
-        MAX_DELTA_OP_BYTES
-    };
-    let bucket = if checkpoint {
-        CHECKPOINT_BUCKET_BYTES
-    } else {
-        DELTA_OP_BUCKET_BYTES
-    };
-    if frame.len() < bucket || !frame.len().is_multiple_of(bucket) {
-        return Err(VaultError::AuthenticationFailed);
+    folder_id: &Uuid,
+    frames: &[CloudSyncFrame],
+) -> Result<Vec<SharedSyncObject>, VaultError> {
+    let mut shards = Vec::new();
+    for frame in frames {
+        shards.push(open_shared_shard(discovery_key, folder_id, frame)?);
     }
-    let serialized = open_frame(
-        discovery_key,
-        b"coyote.sync.v1.shared.outer.v1",
-        if checkpoint { 0x06 } else { 0x05 },
-        frame,
-        maximum,
-        &shared_frame_aad(frame_id, checkpoint),
-    )?;
-    let bundle: crate::sharing::SharedFolderSyncBundle =
-        serde_json::from_slice(&serialized).map_err(|_| VaultError::AuthenticationFailed)?;
-    if bundle.version != crate::storage::FORMAT_VERSION
-        || bundle.key_epoch == 0
-        || bundle.recipient_grants.len() > crate::sharing::MAX_FOLDER_MEMBERS + 1
-    {
-        return Err(VaultError::AuthenticationFailed);
+    let mut output = Vec::new();
+    for group in reassemble(shards)? {
+        let kind = group.kind;
+        let group_id = group.group_id;
+        let object_ids = group.object_ids;
+        let serialized = group.payload;
+        if !matches!(kind, 0x05 | 0x06) || serialized.len() > MAX_CHECKPOINT_BYTES {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let bundle: crate::sharing::SharedFolderSyncBundle =
+            serde_json::from_slice(&serialized).map_err(|_| VaultError::AuthenticationFailed)?;
+        if bundle.version != crate::storage::FORMAT_VERSION
+            || &bundle.folder_id != folder_id
+            || bundle.key_epoch == 0
+            || bundle.recipient_grants.len() > crate::sharing::MAX_FOLDER_MEMBERS + 1
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        output.push(SharedSyncObject {
+            group_id,
+            object_ids,
+            checkpoint: kind == 0x06,
+            bundle,
+        });
     }
-    Ok(bundle)
+    Ok(output)
 }
 
 pub fn identity_seed_from_recovery(
     root: &[u8; 32],
 ) -> Result<crate::memory::LockedHybridSeed, VaultError> {
     let mut pq_seed = Zeroizing::new([0u8; 64]);
-    let hkdf = Hkdf::<Sha384>::new(Some(b"coyote.sync.v1.identity.v1"), root);
-    hkdf.expand(b"mlkem1024-keygen-d-z", pq_seed.as_mut_slice())
-        .map_err(|_| VaultError::Crypto("hybrid identity expansion failed"))?;
+    let hkdf = Hkdf::<Sha384>::new(Some(b"coyote:v1:cnsa2:sync-identity-salt"), root);
+    hkdf.expand(
+        b"coyote:v1:cnsa2:sync-identity-mlkem1024",
+        pq_seed.as_mut_slice(),
+    )
+    .map_err(|_| VaultError::Crypto("hybrid identity expansion failed"))?;
     let mut seed = Zeroizing::new([0u8; 96]);
     if let Some(destination) = seed.get_mut(..32) {
         destination.copy_from_slice(root);
@@ -1281,7 +1772,7 @@ pub fn identity_recovery_seed(
     let reconstructed = identity_seed_from_recovery(&root)?;
     if !bool::from(reconstructed.expose().ct_eq(seed.expose())) {
         return Err(VaultError::Crypto(
-            "vault identity requires a Sync recovery seed",
+            "vault identity requires a sync recovery seed",
         ));
     }
     Ok(root)

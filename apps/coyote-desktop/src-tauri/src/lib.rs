@@ -399,6 +399,22 @@ impl DesktopState {
         self.set_close_lock_required(required);
     }
 
+    fn apply_soft_lock_policy(&self, enrolled: bool) -> Result<(), String> {
+        self.update_biometric_enrolled(enrolled);
+        let required = self
+            .preferences
+            .lock()
+            .map(|preferences| preferences.lock_requires_password)
+            .unwrap_or(true);
+        let _ = send(
+            self,
+            DaemonRequest::SetSoftLockPolicy {
+                allow_soft_lock: enrolled && !required,
+            },
+        )?;
+        Ok(())
+    }
+
     fn ensure_clipboard_worker(&self) {
         if self.clipboard_worker_started.swap(true, Ordering::SeqCst) {
             return;
@@ -1924,6 +1940,8 @@ async fn save_desktop_preferences(
         *current = preferences.clone();
         state.set_close_lock_required(preferences.lock_requires_password);
         state.clipboard_condvar.notify_all();
+        drop(current);
+        state.apply_soft_lock_policy(state.biometric_enrolled.load(Ordering::SeqCst))?;
         Ok(preferences)
     })
 }
@@ -1955,6 +1973,7 @@ async fn inspect_vault(
             state
                 .hard_lock_on_close
                 .store(!inspection.biometric_enrolled || required, Ordering::SeqCst);
+            state.apply_soft_lock_policy(inspection.biometric_enrolled)?;
         }
         Ok(response)
     })
@@ -1974,6 +1993,27 @@ async fn path_is_regular_file(target_path: PathBuf) -> Result<bool, String> {
 #[tauri::command]
 async fn ensure_daemon(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
     desktop_command!(state, { send(&state, DaemonRequest::Status) })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn active_credentials(
+    state: &DesktopState,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<FactorCredentials, String> {
+    let vault_path = state.active_vault_path()?;
+    let default_keyfile_path = state.default_keyfile_path(&vault_path, &keyfile_paths);
+    credentials(
+        current_password,
+        keyfile_paths,
+        default_keyfile_path,
+        use_yubikey,
+        yubikey_serial,
+        fido2_pin,
+    )
 }
 
 #[tauri::command]
@@ -2017,7 +2057,7 @@ async fn init_vault(
         )?;
         if let DaemonResponse::Initialized { keyfile_path, .. } = &response {
             set_active_keyfile(&state, keyfile_path.clone());
-            state.update_biometric_enrolled(false);
+            state.apply_soft_lock_policy(false)?;
             remember_vault(&state, &vault_path)?;
         }
         Ok(response)
@@ -2053,17 +2093,24 @@ async fn unlock_vault(
             yubikey_serial,
             fido2_pin,
         )?;
-        let response = send(
+        let response = match send(
             &state,
             DaemonRequest::UnlockWithFactors {
                 vault_path: vault_path.clone(),
                 credentials,
                 target_slot_id: None,
             },
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                state.scrub_active_clipboard();
+                return Err(error);
+            }
+        };
         if let DaemonResponse::Unlocked { used_keychain, .. } = &response {
             set_active_keyfile(&state, if *used_keychain { None } else { active_keyfile });
             remember_vault(&state, &vault_path)?;
+            state.apply_soft_lock_policy(state.biometric_enrolled.load(Ordering::SeqCst))?;
         }
         Ok(response)
     })
@@ -2348,10 +2395,15 @@ async fn configure_auto_sync(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn init_cloud_sync(
     state: State<'_, DesktopState>,
     sync_dir: PathBuf,
-    master_password: SensitiveString,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
     enable_auto_sync: bool,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
@@ -2359,7 +2411,14 @@ async fn init_cloud_sync(
             &state,
             DaemonRequest::InitCloudSync {
                 sync_dir: path(sync_dir)?,
-                master_password: secret(master_password, false)?,
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
                 enable_auto_sync,
             },
         )
@@ -2372,9 +2431,10 @@ async fn bootstrap_vault_from_sync_dir(
     state: State<'_, DesktopState>,
     sync_dir: PathBuf,
     target_vault_path: Option<PathBuf>,
-    sync_recovery_key: SensitiveString,
+    recovery_qr_code: SensitiveString,
     master_password: SensitiveString,
     remember_in_keychain: bool,
+    keyfile_path: Option<PathBuf>,
     enroll_biometric: bool,
     enable_auto_sync: bool,
 ) -> Result<DaemonResponse, String> {
@@ -2388,19 +2448,22 @@ async fn bootstrap_vault_from_sync_dir(
             DaemonRequest::BootstrapVaultFromSyncDir {
                 sync_dir: path(sync_dir)?,
                 target_vault_path: target_vault_path.clone(),
-                sync_recovery_key: secret(sync_recovery_key, false)?,
+                recovery_qr_code: secret(recovery_qr_code, false)?,
                 master_password: secret(master_password, false)?,
                 remember_in_keychain,
+                keyfile_path: keyfile_path.map(path).transpose()?,
                 enroll_biometric,
                 enable_auto_sync,
             },
         )?;
         if let DaemonResponse::VaultBootstrappedFromSync {
-            biometric_enrolled, ..
+            biometric_enrolled,
+            keyfile_path,
+            ..
         } = &response
         {
-            set_active_keyfile(&state, None);
-            state.update_biometric_enrolled(*biometric_enrolled);
+            set_active_keyfile(&state, keyfile_path.clone());
+            state.apply_soft_lock_policy(*biometric_enrolled)?;
             remember_vault(&state, &target_vault_path)?;
         }
         Ok(response)
@@ -2408,64 +2471,63 @@ async fn bootstrap_vault_from_sync_dir(
 }
 
 #[tauri::command]
-async fn export_sync_recovery_kit(
+#[allow(clippy::too_many_arguments)]
+async fn rotate_recovery_kit(
     state: State<'_, DesktopState>,
-    master_password: SensitiveString,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         send(
             &state,
-            DaemonRequest::ExportSyncRecoveryKit {
-                master_password: secret(master_password, false)?,
+            DaemonRequest::RotateRecoveryKit {
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
             },
         )
     })
 }
 
 #[tauri::command]
-async fn rotate_sync_channel(
-    state: State<'_, DesktopState>,
-    sync_dir: PathBuf,
-    master_password: SensitiveString,
-    purge_old_channel: bool,
-) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
-        send(
-            &state,
-            DaemonRequest::RotateSyncChannel {
-                sync_dir: path(sync_dir)?,
-                master_password: secret(master_password, false)?,
-                purge_old_channel,
-            },
-        )
-    })
-}
-
-#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn compact_sync_directory(
     state: State<'_, DesktopState>,
     sync_dir: Option<PathBuf>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         send(
             &state,
             DaemonRequest::CompactSyncDirectory {
                 sync_dir: sync_dir.map(path).transpose()?,
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
             },
         )
     })
 }
 
 #[tauri::command]
-async fn inspect_sync_recovery_key(recovery_key: SensitiveString) -> Result<bool, String> {
-    run_blocking(move || {
-        Ok(coyote_vault_daemon::sync::decode_sync_recovery_key(recovery_key.as_str()).is_ok())
-    })
-    .await
-}
-
-#[tauri::command]
-async fn load_sync_recovery_kit(
+async fn load_recovery_kit(
     state: State<'_, DesktopState>,
     path: PathBuf,
 ) -> Result<SensitiveString, String> {
@@ -2482,59 +2544,10 @@ async fn load_sync_recovery_kit(
                 .map_err(|_| "recovery kit must contain UTF-8 text")?
                 .to_owned(),
         );
-        coyote_vault_daemon::protocol::extract_valid_sync_recovery_key(&text)
-            .ok_or_else(|| "no valid CYT2 recovery key was found in this file".into())
+        coyote_vault_daemon::extract_valid_recovery_qr(&text)
+            .ok_or_else(|| "no valid CYQ1 recovery code was found in this file".into())
     })
     .await
-}
-
-#[tauri::command]
-async fn save_sync_recovery_kit(
-    state: State<'_, DesktopState>,
-    path: PathBuf,
-    sync_recovery_key: SensitiveString,
-    qr_modules: Vec<bool>,
-    qr_size: u16,
-) -> Result<PathBuf, String> {
-    desktop_command!(state, {
-        coyote_vault_daemon::sync::decode_sync_recovery_key(sync_recovery_key.as_str())
-            .map_err(|_| "invalid sync recovery key".to_owned())?;
-        let path = validate_external_write_path(&state, path, false)?;
-        let qr = Zeroizing::new(
-            coyote_vault_daemon::recovery_qr::render_qr_unicode(&qr_modules, qr_size as usize)
-                .map_err(command_error)?,
-        );
-        let text = Zeroizing::new(format!(
-            "Coyote Sync Recovery Kit\n\n{}\n\n{}\nKeep this file separate from your vault and cloud sync folder.\n",
-            sync_recovery_key.as_str(),
-            qr.as_str()
-        ));
-        let temporary = path.with_file_name(format!(".sync-kit-{}.tmp", Uuid::new_v4()));
-        let result = (|| {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temporary).map_err(command_error)?;
-            file.write_all(text.as_bytes()).map_err(command_error)?;
-            file.sync_all().map_err(command_error)?;
-            std::fs::rename(&temporary, &path).map_err(command_error)?;
-            #[cfg(unix)]
-            if let Some(parent) = path.parent() {
-                std::fs::File::open(parent)
-                    .and_then(|directory| directory.sync_all())
-                    .map_err(command_error)?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(temporary);
-        }
-        result.map(|()| path)
-    })
 }
 
 #[tauri::command]
@@ -2759,7 +2772,7 @@ async fn enroll_biometric(
             },
         )?;
         if matches!(response, DaemonResponse::BiometricEnrolled { .. }) {
-            state.update_biometric_enrolled(true);
+            state.apply_soft_lock_policy(true)?;
         }
         Ok(response)
     })
@@ -2847,6 +2860,64 @@ async fn rotate_master_password(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+async fn set_distress_pin(
+    state: State<'_, DesktopState>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    distress_pin: SensitiveString,
+    shred_vault_headers: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::SetDistressPin {
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+                distress_pin: secret(distress_pin, true)?,
+                shred_vault_headers,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn clear_distress_pin(
+    state: State<'_, DesktopState>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::ClearDistressPin {
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn revoke_slot(
     state: State<'_, DesktopState>,
     slot_id: Uuid,
@@ -2884,7 +2955,7 @@ async fn revoke_slot(
         };
         let response = send(&state, request)?;
         if biometric {
-            state.update_biometric_enrolled(false);
+            state.apply_soft_lock_policy(false)?;
         }
         Ok(response)
     })
@@ -2914,7 +2985,6 @@ async fn generate_recovery_qr(
     use_yubikey: bool,
     yubikey_serial: Option<u32>,
     fido2_pin: Option<SensitiveString>,
-    qr_passphrase: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         let vault_path = state.active_vault_path()?;
@@ -2930,9 +3000,6 @@ async fn generate_recovery_qr(
                     yubikey_serial,
                     fido2_pin,
                 )?,
-                qr_passphrase: qr_passphrase
-                    .map(|value| secret(value, false))
-                    .transpose()?,
             },
         )
     })
@@ -3077,7 +3144,6 @@ async fn unlock_with_recovery_qr(
     state: State<'_, DesktopState>,
     master_password: SensitiveString,
     qr_code: SensitiveString,
-    qr_passphrase: Option<SensitiveString>,
     restore_keyfile_path: Option<PathBuf>,
     use_yubikey: bool,
     yubikey_serial: Option<u32>,
@@ -3096,7 +3162,6 @@ async fn unlock_with_recovery_qr(
                 vault_path: vault_path.clone(),
                 master_password: secret(master_password, false)?,
                 qr_code: secret(qr_code, false)?,
-                qr_passphrase: qr_passphrase.map(|value| secret(value, true)).transpose()?,
                 restore_keyfile_path: restore_keyfile_path.map(path).transpose()?,
                 enroll_in_keychain,
                 use_yubikey,
@@ -3527,12 +3592,9 @@ pub fn run() -> Result<(), tauri::Error> {
             configure_auto_sync,
             init_cloud_sync,
             bootstrap_vault_from_sync_dir,
-            export_sync_recovery_kit,
-            rotate_sync_channel,
+            rotate_recovery_kit,
             compact_sync_directory,
-            inspect_sync_recovery_key,
-            load_sync_recovery_kit,
-            save_sync_recovery_kit,
+            load_recovery_kit,
             get_auto_sync_status,
             list_files,
             add_file,
@@ -3564,6 +3626,8 @@ pub fn run() -> Result<(), tauri::Error> {
             generate_ssh_key,
             inspect_ssh_key,
             audit_lookout,
+            set_distress_pin,
+            clear_distress_pin,
             revoke_slot
         ])
         .build(tauri::generate_context!())?;
@@ -3717,17 +3781,19 @@ mod tests {
     fn disabling_password_on_close_is_not_sticky_when_biometrics_are_enrolled() {
         use std::sync::atomic::Ordering;
         let directory = TempDir::new().unwrap();
-        let state = desktop_state(
-            directory.path().join("runtime"),
-            directory.path().join("state"),
-            directory.path().join("vault.vault"),
-        );
-        state.update_biometric_enrolled(true);
+        let runtime = directory.path().join("runtime");
+        let state_dir = directory.path().join("state");
+        let mut config = ServerConfig::new(runtime.clone(), state_dir.clone()).unwrap();
+        config.set_kdf_costs(19_456, 3, 4).unwrap();
+        let _server =
+            DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+        let state = desktop_state(runtime, state_dir, directory.path().join("vault.vault"));
+        state.apply_soft_lock_policy(true).unwrap();
         state.set_close_lock_required(true);
         assert!(state.hard_lock_on_close.load(Ordering::SeqCst));
         state.set_close_lock_required(false);
         assert!(!state.hard_lock_on_close.load(Ordering::SeqCst));
-        state.update_biometric_enrolled(false);
+        state.apply_soft_lock_policy(false).unwrap();
         assert!(state.hard_lock_on_close.load(Ordering::SeqCst));
     }
 
@@ -4344,10 +4410,10 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
 
     #[test]
     fn recovery_extraction_rejects_non_cyq1_and_preserves_valid_codes() {
-        let bundle = coyote_vault_daemon::recovery_qr::seal_keyfile_bytes_to_recovery_qr(
-            &[&[0x24; 64]],
+        let seed = coyote_vault_daemon::memory::LockedKey::generate().unwrap();
+        let bundle = coyote_vault_daemon::recovery_qr::seal_recovery_seed(
+            &seed,
             &coyote_vault_daemon::secrecy::SecretString::from("desktop recovery test"),
-            coyote_vault_daemon::recovery_qr::RecoveryPassphraseMode::MasterPassword,
             &coyote_vault_daemon::crypto::KdfParams::new_for_testing().unwrap(),
         )
         .unwrap();

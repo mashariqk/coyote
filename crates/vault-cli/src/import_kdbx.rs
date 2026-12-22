@@ -890,6 +890,14 @@ mod tests {
     const OTP: &str = "otpauth://totp/AWS?secret=JBSWY3DPEHPK3PXP";
     const RECOVERY_PIN: &str = "RECOVERY-PIN-SECRET-7F3A9C2E-9941";
 
+    fn test_device_key(label: &[u8]) -> coyote_vault_core::memory::LockedKey {
+        let mut raw = [0u8; 64];
+        for (slot, byte) in raw.iter_mut().zip(label.iter().cycle()) {
+            *slot = *byte;
+        }
+        derive_keyfile_slices_factor(&[&raw]).unwrap()
+    }
+
     #[test]
     fn windows_line_endings_and_controls_are_normalized_without_changing_passwords() {
         let mut database = Database::new();
@@ -968,13 +976,13 @@ mod tests {
         create_kdbx_fixture(&kdbx_path, &kdbx_keyfile);
 
         let vault_path = directory.path().join("coyote.vault");
-        let factor = derive_keyfile_slices_factor(&[b"coyote-test-keyfile"]).unwrap();
+        let factor = test_device_key(b"coyote-test-keyfile");
         let mut vault = Vault::init_with_enrollment(
             &vault_path,
             NewSlotEnrollment {
                 label: "primary".into(),
                 master_password: &SecretString::from("vault-password"),
-                keyfile_factor: Some(&factor),
+                keyfile_factor: &factor,
                 yubikey: None,
                 kdf_params: KdfParams::new_for_testing().unwrap(),
             },
@@ -1107,13 +1115,13 @@ mod tests {
         assert_eq!(batch.records[0].password, ENTRY_PASSWORD);
 
         let vault_path = directory.path().join("attachment-import.vault");
-        let factor = derive_keyfile_slices_factor(&[b"attachment-import-keyfile"]).unwrap();
+        let factor = test_device_key(b"attachment-import-keyfile");
         let mut vault = Vault::init_with_enrollment(
             &vault_path,
             NewSlotEnrollment {
                 label: "primary".into(),
                 master_password: &SecretString::from("vault-password"),
-                keyfile_factor: Some(&factor),
+                keyfile_factor: &factor,
                 yubikey: None,
                 kdf_params: KdfParams::new_for_testing().unwrap(),
             },

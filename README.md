@@ -51,9 +51,12 @@ cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --
 
 ### What You Get in the UI
 - **Two-Factor by Default, Zero Loose `.key` Files:** New vaults generate a 512-bit device key sealed directly into macOS Keychain, Windows DPAPI, or Linux Secret Service (with automatic `.key` fallback on headless Linux).
-- **Biometric & Hardware Unlock:** Touch ID, Windows Hello, Linux fingerprint/Polkit, YubiKey OTP, FIDO2 `hmac-secret`, and printable zero-oracle `CYQ1` Recovery QR sheets.
+- **Permanent Two-Factor Unlock:** Every human and YubiKey slot requires the Master Password and a random 512-bit device key. YubiKeys add hardware presence; they never replace the `.key`. Sealed OS-keychain storage is the default, with an explicit `0600` file fallback.
+- **One Recovery Kit:** A single zero-oracle `CYQ1` QR/text kit recovers a local vault and pairs new Cloud Sync devices. Password rotation re-masks the same seed; recovery-kit rotation changes the seed and cuts over to a new blind sync channel.
+- **Biometric & Hardware Unlock:** Touch ID, Windows Hello, Linux fingerprint/Polkit, YubiKey OTP, and FIDO2 `hmac-secret` add convenience or presence without weakening the mandatory device key.
 - **Rich Vault Items & Live 2FA:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, live RFC 6238 TOTP codes, and 20-entry CRDT password history.
-- **Encrypted Files & Cloud-Folder Sync:** Store standalone files or login attachments (up to 4 MiB each) and sync personal or shared folders through iCloud Drive, Dropbox, Syncthing, or a NAS using blind channel IDs.
+- **Encrypted Files & Blind Cloud-Folder Sync:** Store standalone files or login attachments (up to 4 MiB each). Personal and shared sync use flat pools of magic-free, uniformly sized 32 KiB `.bin` objects, quantized to multiples of 16 with random chaff. Providers such as iCloud Drive, Dropbox, Syncthing, or a NAS cannot distinguish capsules, record shards, attachments, and decoys by filename or length.
+- **Emergency Distress PIN:** An optional, human-verified PIN irreversibly deletes local device-key and biometric secrets, clears local sync credentials, and cold-locks the session. It never modifies remote sync objects. Optional header shredding also prevents local recovery; retain an off-device backup or use Cloud Sync plus `CYQ1` on a safe device.
 - **Zero-Knowledge UI Boundary:** The desktop WebView never holds the Master Vault Key or a SQLite handle; secrets are decrypted on demand by `coyoted` and scrubbed on lock, close, or a configurable clipboard timeout.
 
 ---
@@ -127,8 +130,8 @@ gh attestation verify coyote-v0.2.2-x86_64-unknown-linux-musl.tar.gz -R mashariq
 # Vault initialization (OS keychain or disk keyfile)
 coyote init --keychain
 coyote init                                        # creates coyote.vault + coyote.key (0600)
-coyote init --no-key-file --yubikey-slot 2         # YubiKey OTP slot 2
-coyote init --no-key-file --yubikey-fido2          # requires --features fido2-hid
+coyote init --keychain --yubikey-slot 2           # device key + YubiKey OTP slot 2
+coyote init --keychain --yubikey-fido2            # requires --features fido2-hid
 
 # Everyday item CRUD, TOTP, and password history
 coyote add --title "GitHub" --username "alice" --url "https://github.com" --totp
@@ -144,11 +147,11 @@ coyote delete <ITEM_UUID>
 # Unlock slots, master password rotation & Recovery QR
 coyote rotate-password
 coyote slot list
-coyote slot add --label "Backup YubiKey" --yubikey-slot 2 --new-yubikey-serial <SERIAL> --same-password
+coyote slot add --label "Backup YubiKey" --yubikey-slot 2 --new-yubikey-serial <SERIAL> --same-password --reuse-current-keyfiles
 coyote slot add --label "Emergency Key" --generate-key-file emergency.key
 coyote slot revoke <SLOT_UUID> [--allow-active]
 coyote keyfile generate emergency.key
-coyote keyfile qr-export [--separate-passphrase] [--out recovery.txt]
+coyote keyfile qr-export [--out recovery.txt]
 coyote keyfile qr-recover [--code-file recovery.txt] [--keychain | --restore-out coyote.key]
 
 # Sync, PQC shared folders & encrypted files
@@ -156,8 +159,11 @@ coyote sync init --dir /path/to/cloud-sync-folder [--save-kit recovery.txt]
 coyote sync bootstrap --dir /path/to/cloud-sync-folder --vault ./restored.vault
 coyote sync dir /path/to/cloud-sync-folder
 coyote sync compact --dir /path/to/cloud-sync-folder
-coyote sync recovery-kit
-coyote sync rotate --dir /path/to/cloud-sync-folder [--purge-old]
+coyote recovery-kit                         # display the unified CYQ1 QR + text kit
+coyote rotate-recovery-kit                  # new seed + automatic sync-channel cutover
+coyote distress status
+coyote distress set [--shred-vault-headers]
+coyote distress clear
 coyote export-pubkey --out alice.pub.json
 coyote folder create --name "Engineering"
 coyote folder invite <FOLDER_UUID> --pubkey bob.pub.json --label "Bob" --out bob.invite.json

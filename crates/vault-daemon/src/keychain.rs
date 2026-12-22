@@ -29,6 +29,31 @@ use crate::{
 
 pub const KEYCHAIN_DIRECTORY: &str = "keychain";
 pub const SLOT_KEY_SERVICE: &str = "coyote.vault.slot-key.v1";
+pub const DISTRESS_PEPPER_SERVICE: &str = "coyote.vault.distress-pepper.v1";
+mod provider_distress;
+
+macro_rules! system_distress_methods {
+    () => {
+        fn store_distress_pepper(
+            &self,
+            locator_id: &str,
+            pepper: &[u8; 32],
+        ) -> Result<(), VaultError> {
+            provider_distress::store_system(self, locator_id, pepper)
+        }
+
+        fn load_distress_pepper(
+            &self,
+            locator_id: &str,
+        ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+            provider_distress::load_system(self, locator_id)
+        }
+
+        fn delete_distress_pepper(&self, locator_id: &str) -> Result<(), VaultError> {
+            provider_distress::delete_system(self, locator_id)
+        }
+    };
+}
 #[cfg(target_os = "linux")]
 const MISSING_SLOT: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -42,6 +67,9 @@ pub trait KeychainProvider: Send + Sync {
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError>;
     fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError>;
     fn delete_relay_token(&self) -> Result<(), VaultError>;
+    fn store_distress_pepper(&self, locator_id: &str, pepper: &[u8; 32]) -> Result<(), VaultError>;
+    fn load_distress_pepper(&self, locator_id: &str) -> Result<Zeroizing<[u8; 32]>, VaultError>;
+    fn delete_distress_pepper(&self, locator_id: &str) -> Result<(), VaultError>;
 }
 
 pub fn keychain_directory(state_dir: &Path) -> PathBuf {
@@ -78,7 +106,6 @@ pub fn load_slot_locked_key(
 }
 
 pub struct SystemKeychainProvider {
-    #[cfg(target_os = "windows")]
     state_dir: PathBuf,
     #[cfg(target_os = "linux")]
     verified_available: AtomicBool,
@@ -86,10 +113,7 @@ pub struct SystemKeychainProvider {
 
 impl SystemKeychainProvider {
     pub fn new(state_dir: PathBuf) -> Self {
-        #[cfg(not(target_os = "windows"))]
-        let _ = state_dir;
         Self {
-            #[cfg(target_os = "windows")]
             state_dir,
             #[cfg(target_os = "linux")]
             verified_available: AtomicBool::new(false),
@@ -158,6 +182,8 @@ fn verify_stored_relay_token(
 
 #[cfg(target_os = "macos")]
 impl KeychainProvider for SystemKeychainProvider {
+    system_distress_methods!();
+
     fn backend_name(&self) -> &'static str {
         "macos-keychain"
     }
@@ -346,6 +372,8 @@ $stdout.Write($bytes, 0, $bytes.Length);
 
 #[cfg(target_os = "windows")]
 impl KeychainProvider for SystemKeychainProvider {
+    system_distress_methods!();
+
     fn backend_name(&self) -> &'static str {
         "windows-dpapi"
     }
@@ -440,6 +468,8 @@ fn linux_secret_tool_bin() -> Result<&'static str, VaultError> {
 
 #[cfg(target_os = "linux")]
 impl KeychainProvider for SystemKeychainProvider {
+    system_distress_methods!();
+
     fn backend_name(&self) -> &'static str {
         "linux-secret-service"
     }
@@ -572,6 +602,7 @@ pub struct SimulatedKeychainProvider {
     available: AtomicBool,
     slots: Mutex<BTreeMap<Uuid, Zeroizing<String>>>,
     relay_token: Mutex<Option<Zeroizing<String>>>,
+    distress_peppers: Mutex<BTreeMap<String, Zeroizing<[u8; 32]>>>,
 }
 
 impl SimulatedKeychainProvider {
@@ -580,6 +611,7 @@ impl SimulatedKeychainProvider {
             available: AtomicBool::new(true),
             slots: Mutex::new(BTreeMap::new()),
             relay_token: Mutex::new(None),
+            distress_peppers: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -590,6 +622,13 @@ impl SimulatedKeychainProvider {
     pub fn stored_count(&self) -> usize {
         self.slots.lock().map(|slots| slots.len()).unwrap_or(0)
     }
+
+    pub fn stored_distress_pepper_count(&self) -> usize {
+        self.distress_peppers
+            .lock()
+            .map(|peppers| peppers.len())
+            .unwrap_or(0)
+    }
 }
 
 impl Default for SimulatedKeychainProvider {
@@ -599,6 +638,41 @@ impl Default for SimulatedKeychainProvider {
 }
 
 impl KeychainProvider for SimulatedKeychainProvider {
+    fn store_distress_pepper(&self, locator_id: &str, pepper: &[u8; 32]) -> Result<(), VaultError> {
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        self.distress_peppers
+            .lock()
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
+            .insert(locator_id.to_owned(), Zeroizing::new(*pepper));
+        Ok(())
+    }
+
+    fn load_distress_pepper(&self, locator_id: &str) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        self.distress_peppers
+            .lock()
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
+            .get(locator_id)
+            .map(|pepper| Zeroizing::new(**pepper))
+            .ok_or(VaultError::AuthenticationFailed)
+    }
+
+    fn delete_distress_pepper(&self, locator_id: &str) -> Result<(), VaultError> {
+        self.distress_peppers
+            .lock()
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
+            .remove(locator_id);
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str {
         "simulated-keychain"
     }

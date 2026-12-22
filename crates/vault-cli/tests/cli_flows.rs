@@ -49,23 +49,6 @@ fn keyfile_generate_creates_0600_file_and_refuses_overwrite() {
 }
 
 #[test]
-fn init_rejects_no_possession_factor_before_prompting() {
-    let directory = TempDir::new().unwrap();
-    let output = Command::new(binary())
-        .current_dir(directory.path())
-        .arg("init")
-        .arg("--no-key-file")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("requires at least one keyfile or YubiKey")
-    );
-    assert!(!directory.path().join("coyote.vault").exists());
-}
-
-#[test]
 fn init_rejects_empty_label_before_prompting_or_creating_files() {
     let directory = TempDir::new().unwrap();
     let output = Command::new(binary())

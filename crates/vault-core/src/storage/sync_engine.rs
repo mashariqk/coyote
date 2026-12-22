@@ -16,32 +16,45 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     UnlockFactors, Vault, checkpoint, cleanup_vault_files, create_vault_file, current_unix_time,
-    generate_uuid, local_file_blocks, read_header, read_record_optional, read_slots,
-    refresh_slots_manifest, scan_items_filtered, try_unlock_slots, verify_slots_manifest,
+    local_file_blocks, read_record_optional, read_slots, refresh_slots_manifest,
+    scan_items_filtered, verify_slots_manifest,
 };
 use crate::{
     VaultError,
     crypto::KdfParams,
     envelope::RecordKind,
     files::MAX_FILE_BYTES,
-    keyfile::{derive_keyfile_slices_factor, generate_keyfile_bytes},
     memory::LockedKey,
     pqc::derive_public_key_from_seed,
     sync::{
         BootstrapKdfProfile, BootstrapPayload, CAS_CHUNK_BYTES, CloudSyncFrame,
-        CloudSyncMergeReport, CloudSyncState, FileSyncManifest, MAX_APPLIED_OP_IDS, SealedCasBlob,
-        SyncChannelSecrets, SyncCheckpointExport, SyncCheckpointPayload, SyncCommitToken,
-        SyncDeltaExport, SyncDeltaPayload, SyncRecord, SyncWirePayload, SyncedFilePayload,
-        decode_sync_recovery_key, encode_sync_recovery_key, identity_recovery_seed,
+        CloudSyncMergeReport, CloudSyncState, FileSyncManifest, MAX_APPLIED_OP_IDS,
+        PendingSyncCapsule, PersonalSyncObject, SealedCasBlob, SyncChannelSecrets,
+        SyncCheckpointExport, SyncCheckpointPayload, SyncCommitToken, SyncDeltaExport,
+        SyncDeltaPayload, SyncRecord, SyncWirePayload, SyncedFilePayload, identity_recovery_seed,
         identity_seed_from_recovery, open_bootstrap_capsule_with_profile, open_cas_blob,
-        open_checkpoint, open_delta_op, seal_bootstrap_capsule_with_profile, seal_cas_blob,
-        seal_cas_chunks, seal_checkpoint, seal_delta_op, validate_and_observe_record_hlcs,
-        verify_cas_file_hmac,
+        open_personal_objects, random_object_id, seal_bootstrap_capsule_with_profile,
+        seal_cas_blob, seal_cas_chunks, seal_checkpoint, seal_delta_op,
+        validate_and_observe_record_hlcs, verify_cas_file_hmac,
     },
 };
 
+pub struct BootstrapOptions<'a> {
+    pub kdf_params: KdfParams,
+    pub keyfile_factor: &'a LockedKey,
+    pub profile: BootstrapKdfProfile,
+}
+
+struct BootstrapContext<'a> {
+    recovery_seed: &'a LockedKey,
+    kdf_params: KdfParams,
+    keyfile_factor: &'a LockedKey,
+    capsule_object_id: [u8; 16],
+}
+
 const TOMBSTONE_RETENTION_SECS: i64 = 90 * 86_400;
 const MIN_TEST_M_COST_KIB: u32 = crate::crypto::MIN_TEST_M_COST_KIB;
+type BlobFrames = BTreeMap<[u8; 16], CloudSyncFrame>;
 type ExportRecordParts = (
     Vec<SyncRecord>,
     Vec<FileSyncManifest>,
@@ -53,7 +66,7 @@ fn load_sync_state(
     conn: &Connection,
     dek: &LockedKey,
 ) -> Result<Option<CloudSyncState>, VaultError> {
-    let header = read_header(conn)?;
+    let header = super::read_header(conn)?;
     let slots = read_slots(conn)?;
     let mut manifest = verify_slots_manifest(dek, &header, &slots)?;
     let state = manifest.sync_state.take().map(|state| *state);
@@ -64,7 +77,10 @@ fn load_sync_state(
             || state
                 .channel
                 .as_ref()
-                .is_some_and(|channel| channel.sync_epoch == 0))
+                .is_some_and(|channel| channel.sync_epoch == 0 || state.capsule_seq == 0)
+            || state.pending_capsule.as_ref().is_some_and(|capsule| {
+                capsule.sequence == 0 || capsule.bytes.len() != crate::sync::SYNC_OBJECT_BYTES
+            }))
     {
         return Err(VaultError::AuthenticationFailed);
     }
@@ -76,7 +92,7 @@ fn store_sync_state(
     dek: &LockedKey,
     state: CloudSyncState,
 ) -> Result<(), VaultError> {
-    let header = read_header(conn)?;
+    let header = super::read_header(conn)?;
     let slots = read_slots(conn)?;
     let mut manifest = verify_slots_manifest(dek, &header, &slots)?;
     manifest.sync_state = Some(Box::new(state));
@@ -94,7 +110,7 @@ pub(super) fn mark_dirty(conn: &Connection, dek: &LockedKey, id: &Uuid) -> Resul
 }
 
 fn random_frame_id() -> Result<[u8; 16], VaultError> {
-    Ok(*generate_uuid()?.as_bytes())
+    random_object_id()
 }
 
 fn prune_applied(state: &mut CloudSyncState) {
@@ -106,39 +122,71 @@ fn prune_applied(state: &mut CloudSyncState) {
     }
 }
 
-fn capsule_for_state(
+pub(super) fn empty_sync_state(recovery_seed: &LockedKey) -> Result<CloudSyncState, VaultError> {
+    Ok(CloudSyncState {
+        channel: Some(SyncChannelSecrets::from_recovery_seed(
+            recovery_seed.expose(),
+        )?),
+        dirty_record_ids: BTreeSet::new(),
+        applied_op_ids: BTreeSet::new(),
+        pending_file_manifests: BTreeMap::new(),
+        capsule_seq: 0,
+        capsule_object_id: [0u8; 16],
+        pending_capsule: None,
+        last_checkpoint_hlc: crate::sync::HlcTimestamp::default(),
+        channel_created_at_unix: current_unix_time()?,
+    })
+}
+
+fn new_capsule(
     vault: &Vault,
     state: &CloudSyncState,
-    master_password: &[u8],
+    master_password: &SecretString,
     profile: BootstrapKdfProfile,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+) -> Result<PendingSyncCapsule, VaultError> {
     let channel = state
         .channel
         .as_ref()
         .ok_or(VaultError::Crypto("cloud sync has not been initialized"))?;
     let identity = identity_recovery_seed(&vault.hybrid_seed)?;
+    let sequence = state
+        .capsule_seq
+        .checked_add(1)
+        .ok_or(VaultError::Crypto("sync capsule sequence exhausted"))?;
+    let object_id = random_object_id()?;
     let payload = BootstrapPayload {
-        format_revision: 2,
+        format_revision: 1,
         sync_epoch: channel.sync_epoch,
+        capsule_seq: sequence,
         channel_root_secret: *channel.channel_root_secret,
         epoch_key: *channel.epoch_key,
         hybrid_identity_seed: *identity,
         channel_created_at_unix: state.channel_created_at_unix,
         capsule_updated_at_unix: current_unix_time()?,
     };
-    seal_bootstrap_capsule_with_profile(
-        master_password,
-        &channel.sync_recovery_key,
+    let frame = seal_bootstrap_capsule_with_profile(
+        master_password.expose_secret().as_bytes(),
+        &channel.sync_root_key,
         &payload,
+        &object_id,
         profile,
-    )
+    )?;
+    Ok(PendingSyncCapsule {
+        sequence,
+        object_id,
+        bytes: frame.bytes,
+    })
+}
+
+fn copy_password(factors: &UnlockFactors<'_>) -> SecretString {
+    SecretString::from(factors.master_password.expose_secret().to_owned())
 }
 
 impl Vault {
     pub fn sync_status(&self) -> Result<(bool, bool), VaultError> {
         Ok(
             load_sync_state(&self.conn, &self.dek)?.map_or((false, false), |state| {
-                (state.channel.is_some(), state.capsule_rekey_pending)
+                (state.channel.is_some(), state.pending_capsule.is_some())
             }),
         )
     }
@@ -151,24 +199,22 @@ impl Vault {
     pub fn sync_channel_id_hex(&self) -> Result<String, VaultError> {
         self.sync_state()?
             .channel
-            .clone()
-            .map(|channel| channel.blind_channel_id_hex())
-            .ok_or(VaultError::Crypto("cloud sync has not been initialized"))
+            .as_ref()
+            .ok_or(VaultError::Crypto("cloud sync has not been initialized"))?
+            .blind_channel_id_hex()
     }
 
     pub fn sync_capsule_file_id_hex(&self) -> Result<String, VaultError> {
-        self.sync_state()?
-            .channel
-            .clone()
-            .map(|channel| crate::sync::hex_lower(&channel.capsule_file_id()))
-            .ok_or(VaultError::Crypto("cloud sync has not been initialized"))
+        Ok(crate::sync::hex_lower(
+            &self.sync_state()?.capsule_object_id,
+        ))
     }
 
     pub fn sync_applied_op_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         Ok(self.sync_state()?.applied_op_ids.clone())
     }
 
-    pub fn sync_pending_blob_ids(&self) -> Result<BTreeSet<[u8; 32]>, VaultError> {
+    pub fn sync_pending_blob_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         let state = self.sync_state()?;
         let mut ids = BTreeSet::new();
         for manifest in state.pending_file_manifests.values() {
@@ -179,7 +225,7 @@ impl Vault {
 
     pub fn local_dek_fingerprint(&self) -> [u8; 48] {
         let mut hasher = Sha384::new();
-        hasher.update(b"coyote.sync.local-dek-fingerprint.v1");
+        hasher.update(b"coyote:v1:cnsa2:sync-local-dek-fingerprint");
         hasher.update(self.dek.expose());
         let digest = hasher.finalize();
         let mut output = [0u8; 48];
@@ -187,230 +233,110 @@ impl Vault {
         output
     }
 
-    fn verify_human_password(
-        &self,
-        master_password: &[u8],
-        keyfile_factor: Option<&LockedKey>,
-    ) -> Result<(), VaultError> {
-        let password = SecretString::from(
-            std::str::from_utf8(master_password)
-                .map_err(|_| VaultError::AuthenticationFailed)?
-                .to_owned(),
-        );
-        if password.expose_secret().is_empty() {
-            return Err(VaultError::AuthenticationFailed);
-        }
-        let header = read_header(&self.conn)?;
-        let slots = read_slots(&self.conn)?;
-        let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
-        let mut candidates = slots
-            .iter()
-            .filter(|slot| {
-                manifest
-                    .slots
-                    .iter()
-                    .find(|metadata| metadata.slot_id == slot.slot_id)
-                    .is_some_and(|metadata| !metadata.label.starts_with("biometric:"))
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|slot| slot.slot_id != self.unlocked_via_slot_id);
-        for slot in candidates {
-            let factors = UnlockFactors {
-                master_password: &password,
-                keyfile_factor,
-                hardware_provider: None,
-                target_slot_id: Some(slot.slot_id),
-            };
-            if let Ok((_, dek)) = try_unlock_slots(
-                std::slice::from_ref(slot),
-                &header.identity_commitment(),
-                &factors,
-                None,
-            ) && bool::from(dek.expose().ct_eq(self.dek.expose()))
-            {
-                return Ok(());
-            }
-        }
-        Err(VaultError::AuthenticationFailed)
-    }
-
-    pub fn init_sync(&mut self, master_password: &[u8]) -> Result<(String, Vec<u8>), VaultError> {
-        self.init_sync_with_profile(master_password, BootstrapKdfProfile::Production)
+    pub fn init_sync(
+        &mut self,
+        current_slot_verification: UnlockFactors<'_>,
+    ) -> Result<CloudSyncFrame, VaultError> {
+        self.init_sync_with_profile(current_slot_verification, BootstrapKdfProfile::Production)
     }
 
     pub fn init_sync_with_profile(
         &mut self,
-        master_password: &[u8],
+        current_slot_verification: UnlockFactors<'_>,
         profile: BootstrapKdfProfile,
-    ) -> Result<(String, Vec<u8>), VaultError> {
-        self.init_sync_with_keyfile_and_profile(master_password, None, profile)
-    }
-
-    pub fn init_sync_with_keyfile_and_profile(
-        &mut self,
-        master_password: &[u8],
-        keyfile_factor: Option<&LockedKey>,
-        profile: BootstrapKdfProfile,
-    ) -> Result<(String, Vec<u8>), VaultError> {
-        self.verify_human_password(master_password, keyfile_factor)?;
-        if let Some(state) = load_sync_state(&self.conn, &self.dek)?
-            && let Some(channel) = &state.channel
-        {
-            let capsule = capsule_for_state(self, &state, master_password, profile)?;
-            let recovery_key = encode_sync_recovery_key(&channel.sync_recovery_key);
-            return Ok((recovery_key, capsule.to_vec()));
+    ) -> Result<CloudSyncFrame, VaultError> {
+        let password = copy_password(&current_slot_verification);
+        self.reverify_current_slot(current_slot_verification)?;
+        if load_sync_state(&self.conn, &self.dek)?.is_some() {
+            return Err(VaultError::Crypto("cloud sync is already initialized"));
         }
-        let mut state = CloudSyncState {
-            channel: Some(SyncChannelSecrets::generate()?),
-            dirty_record_ids: BTreeSet::new(),
-            applied_op_ids: BTreeSet::new(),
-            pending_file_manifests: BTreeMap::new(),
-            capsule_rekey_pending: false,
-            pending_capsule: None,
-            last_checkpoint_hlc: crate::sync::HlcTimestamp::default(),
-            channel_created_at_unix: current_unix_time()?,
-        };
+        let mut state = empty_sync_state(&self.recovery_seed()?)?;
         let scanned = scan_items_filtered(&self.conn, &self.dek, None, true)?;
         for (id, _) in scanned.records {
             state.dirty_record_ids.insert(id);
         }
-        let capsule = capsule_for_state(self, &state, master_password, profile)?;
-        let recovery_key = encode_sync_recovery_key(
-            &state
-                .channel
-                .as_ref()
-                .ok_or(VaultError::AuthenticationFailed)?
-                .sync_recovery_key,
-        );
+        let capsule = new_capsule(self, &state, &password, profile)?;
+        let object_id = capsule.object_id;
+        state.capsule_seq = capsule.sequence;
+        state.capsule_object_id = capsule.object_id;
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         store_sync_state(&transaction, &self.dek, state)?;
         transaction.commit()?;
         checkpoint(&self.conn)?;
-        Ok((recovery_key, capsule.to_vec()))
-    }
-
-    pub fn export_sync_recovery_key(
-        &self,
-        master_password: &[u8],
-    ) -> Result<(String, u64), VaultError> {
-        self.export_sync_recovery_key_with_keyfile(master_password, None)
-    }
-
-    pub fn export_sync_recovery_key_with_keyfile(
-        &self,
-        master_password: &[u8],
-        keyfile_factor: Option<&LockedKey>,
-    ) -> Result<(String, u64), VaultError> {
-        self.verify_human_password(master_password, keyfile_factor)?;
-        let state = self.sync_state()?;
-        let channel = state
-            .channel
-            .as_ref()
-            .ok_or(VaultError::Crypto("cloud sync has not been initialized"))?;
-        Ok((
-            encode_sync_recovery_key(&channel.sync_recovery_key),
-            channel.sync_epoch,
-        ))
+        Ok(CloudSyncFrame {
+            id: object_id,
+            bytes: capsule.bytes,
+        })
     }
 
     pub fn create_from_bootstrap_capsule(
         vault_path: &Path,
         master_password: &[u8],
-        recovery_key: &str,
-        capsule: &[u8],
+        recovery_seed: &LockedKey,
+        capsule: &CloudSyncFrame,
         kdf_params: KdfParams,
+        keyfile_factor: &LockedKey,
     ) -> Result<Vault, VaultError> {
         Self::create_from_bootstrap_capsule_with_profile(
             vault_path,
             master_password,
-            recovery_key,
+            recovery_seed,
             capsule,
-            kdf_params,
-            BootstrapKdfProfile::Production,
+            BootstrapOptions {
+                kdf_params,
+                keyfile_factor,
+                profile: BootstrapKdfProfile::Production,
+            },
         )
     }
 
     pub fn create_from_bootstrap_capsule_with_profile(
         vault_path: &Path,
         master_password: &[u8],
-        recovery_key: &str,
-        capsule: &[u8],
-        kdf_params: KdfParams,
-        profile: BootstrapKdfProfile,
+        recovery_seed: &LockedKey,
+        capsule: &CloudSyncFrame,
+        options: BootstrapOptions<'_>,
     ) -> Result<Vault, VaultError> {
-        let recovery = decode_sync_recovery_key(recovery_key)?;
-        let payload =
-            open_bootstrap_capsule_with_profile(master_password, &recovery, capsule, profile)?;
-        if vault_path.symlink_metadata().is_ok() {
-            return Err(VaultError::Crypto("vault path already exists"));
-        }
-        let keyfile_path = vault_path.with_extension("key");
-        if keyfile_path.symlink_metadata().is_ok() {
-            return Err(VaultError::Crypto("bootstrap keyfile path already exists"));
-        }
-        let keyfile_bytes = generate_keyfile_bytes()?;
-        let keyfile = derive_keyfile_slices_factor(&[keyfile_bytes.as_bytes()])?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let write_result = options.open(&keyfile_path).and_then(|mut file| {
-            std::io::Write::write_all(&mut file, keyfile_bytes.as_bytes())?;
-            file.sync_all()
-        });
-        if let Err(error) = write_result {
-            let _ = std::fs::remove_file(&keyfile_path);
-            return Err(VaultError::Io(error));
-        }
-        let result = Self::initialize_from_bootstrap(
-            vault_path,
+        let sync_root = crate::sync::hkdf_sha384_32(
+            recovery_seed.expose(),
+            &[],
+            b"coyote:v1:cnsa2:sync-root-key",
+        )?;
+        let payload = open_bootstrap_capsule_with_profile(
             master_password,
-            &recovery,
-            &payload,
-            kdf_params,
-            Some(&keyfile),
-        );
-        if result.is_err() {
-            let _ = std::fs::remove_file(&keyfile_path);
-        }
-        result
-    }
-
-    pub fn create_from_bootstrap_capsule_with_keyfile(
-        vault_path: &Path,
-        master_password: &[u8],
-        recovery_key: &str,
-        capsule: &[u8],
-        kdf_params: KdfParams,
-        profile: BootstrapKdfProfile,
-        keyfile_factor: Option<&LockedKey>,
-    ) -> Result<Vault, VaultError> {
-        let recovery = decode_sync_recovery_key(recovery_key)?;
-        let payload =
-            open_bootstrap_capsule_with_profile(master_password, &recovery, capsule, profile)?;
+            &sync_root,
+            capsule,
+            options.profile,
+        )?;
         Self::initialize_from_bootstrap(
             vault_path,
             master_password,
-            &recovery,
+            &sync_root,
             &payload,
-            kdf_params,
-            keyfile_factor,
+            BootstrapContext {
+                recovery_seed,
+                kdf_params: options.kdf_params,
+                keyfile_factor: options.keyfile_factor,
+                capsule_object_id: capsule.id,
+            },
         )
     }
 
     fn initialize_from_bootstrap(
         vault_path: &Path,
         master_password: &[u8],
-        recovery: &[u8; 32],
+        sync_root: &[u8; 32],
         payload: &BootstrapPayload,
-        kdf_params: KdfParams,
-        keyfile_factor: Option<&LockedKey>,
+        context: BootstrapContext<'_>,
     ) -> Result<Vault, VaultError> {
+        let BootstrapContext {
+            recovery_seed,
+            kdf_params,
+            keyfile_factor,
+            capsule_object_id,
+        } = context;
         if vault_path.symlink_metadata().is_ok() {
             return Err(VaultError::Crypto("vault path already exists"));
         }
@@ -421,7 +347,7 @@ impl Vault {
         let expected_public = derive_public_key_from_seed(&hybrid_seed);
         let state = CloudSyncState {
             channel: Some(SyncChannelSecrets {
-                sync_recovery_key: Zeroizing::new(*recovery),
+                sync_root_key: Zeroizing::new(*sync_root),
                 channel_root_secret: Zeroizing::new(payload.channel_root_secret),
                 sync_epoch: payload.sync_epoch,
                 epoch_key: Zeroizing::new(payload.epoch_key),
@@ -429,7 +355,8 @@ impl Vault {
             dirty_record_ids: BTreeSet::new(),
             applied_op_ids: BTreeSet::new(),
             pending_file_manifests: BTreeMap::new(),
-            capsule_rekey_pending: false,
+            capsule_seq: payload.capsule_seq,
+            capsule_object_id,
             pending_capsule: None,
             last_checkpoint_hlc: crate::sync::HlcTimestamp::default(),
             channel_created_at_unix: payload.channel_created_at_unix,
@@ -446,6 +373,10 @@ impl Vault {
             },
             hybrid_seed,
             Some(state),
+            {
+                let mut seed = Zeroizing::new(*recovery_seed.expose());
+                LockedKey::from_mut_array(&mut seed)?
+            },
         );
         if result.is_err() {
             cleanup_vault_files(vault_path);
@@ -461,7 +392,7 @@ impl Vault {
         &mut self,
         selected: Option<&BTreeSet<Uuid>>,
         checkpoint: bool,
-        existing_blobs: Option<&BTreeSet<[u8; 32]>>,
+        existing_blobs: Option<&BTreeSet<[u8; 16]>>,
     ) -> Result<ExportRecordParts, VaultError> {
         let state = self.sync_state()?;
         let channel = state
@@ -536,13 +467,15 @@ impl Vault {
             records,
             files,
         };
-        let frame = seal_delta_op(channel, &payload)?;
+        let frames = seal_delta_op(channel, &payload)?;
+        let object_ids = frames.iter().map(|frame| frame.id).collect();
         Ok(Some(SyncDeltaExport {
             token: SyncCommitToken {
                 frame_id: payload.op_id,
+                object_ids,
                 record_hlcs,
             },
-            frame,
+            frames,
             blobs,
         }))
     }
@@ -558,8 +491,8 @@ impl Vault {
     pub fn export_sync_checkpoint_skipping_blobs(
         &mut self,
         superseded_op_ids: &[[u8; 16]],
-        existing_blobs: &BTreeSet<[u8; 32]>,
-    ) -> Result<(SyncCheckpointExport, BTreeSet<[u8; 32]>), VaultError> {
+        existing_blobs: &BTreeSet<[u8; 16]>,
+    ) -> Result<(SyncCheckpointExport, BTreeSet<[u8; 16]>), VaultError> {
         let state = self.sync_state()?;
         let (records, files, blobs, record_hlcs) =
             self.collect_export_records(None, true, Some(existing_blobs))?;
@@ -586,14 +519,16 @@ impl Vault {
             records,
             files,
         };
-        let frame = seal_checkpoint(channel, &payload)?;
+        let frames = seal_checkpoint(channel, &payload)?;
+        let object_ids = frames.iter().map(|frame| frame.id).collect();
         let export = SyncCheckpointExport {
             token: SyncCommitToken {
                 frame_id: payload.checkpoint_id,
+                object_ids,
                 record_hlcs,
             },
             covered_up_to_hlc: payload.covered_up_to_hlc,
-            frame,
+            frames,
             blobs,
             superseded_op_ids: superseded_op_ids.to_vec(),
         };
@@ -616,6 +551,9 @@ impl Vault {
         }
         state.applied_op_ids.extend(superseded.iter().copied());
         state.applied_op_ids.insert(token.frame_id);
+        state
+            .applied_op_ids
+            .extend(token.object_ids.iter().copied());
         if let Some(hlc) = checkpoint_hlc {
             state.last_checkpoint_hlc = state.last_checkpoint_hlc.max(hlc);
         }
@@ -649,7 +587,7 @@ impl Vault {
         channel: &SyncChannelSecrets,
         records: Vec<SyncRecord>,
         files: Vec<FileSyncManifest>,
-        blob_frames: &BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>,
+        blob_frames: &BlobFrames,
     ) -> Result<(SyncWirePayload, Vec<FileSyncManifest>, usize), VaultError> {
         let mut unique = BTreeSet::new();
         for entry in &records {
@@ -753,7 +691,7 @@ impl Vault {
         channel: &SyncChannelSecrets,
         records: Vec<SyncRecord>,
         files: Vec<FileSyncManifest>,
-        blob_frames: &BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>,
+        blob_frames: &BlobFrames,
     ) -> Result<(CloudSyncMergeReport, Vec<Uuid>, Vec<FileSyncManifest>), VaultError> {
         let (wire, pending, imported_files) =
             self.prepare_wire(channel, records, files, blob_frames)?;
@@ -797,7 +735,7 @@ impl Vault {
         &mut self,
         completed: &[Uuid],
         pending: Vec<FileSyncManifest>,
-        applied: Option<[u8; 16]>,
+        applied: Option<([u8; 16], Vec<[u8; 16]>)>,
         checkpoint_hlc: Option<crate::sync::HlcTimestamp>,
         superseded: &[[u8; 16]],
     ) -> Result<(), VaultError> {
@@ -811,8 +749,9 @@ impl Vault {
                 .pending_file_manifests
                 .insert(manifest.file_id, manifest);
         }
-        if let Some(id) = applied {
-            state.applied_op_ids.insert(id);
+        if let Some((group_id, object_ids)) = applied {
+            state.applied_op_ids.insert(group_id);
+            state.applied_op_ids.extend(object_ids);
         }
         if let Some(hlc) = checkpoint_hlc {
             state.last_checkpoint_hlc = state.last_checkpoint_hlc.max(hlc);
@@ -830,31 +769,45 @@ impl Vault {
     pub fn merge_sync_frames(
         &mut self,
         frames: &[CloudSyncFrame],
-        blob_frames: &BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>,
+        blob_frames: &BlobFrames,
     ) -> Result<CloudSyncMergeReport, VaultError> {
         let state = self.sync_state()?;
         let channel = state
             .channel
             .as_ref()
             .ok_or(VaultError::AuthenticationFailed)?;
+        let unapplied = frames
+            .iter()
+            .filter(|frame| !state.applied_op_ids.contains(&frame.id))
+            .cloned()
+            .collect::<Vec<_>>();
         let mut checkpoints = Vec::new();
         let mut deltas = Vec::new();
-        for frame in frames {
-            if state.applied_op_ids.contains(&frame.id) {
-                continue;
-            }
-            if let Ok(payload) = open_checkpoint(channel, &frame.id, &frame.bytes) {
-                checkpoints.push((frame.id, payload));
-            } else if let Ok(payload) = open_delta_op(channel, &frame.id, &frame.bytes) {
-                deltas.push((frame.id, payload));
-            } else {
-                return Err(VaultError::AuthenticationFailed);
+        for object in open_personal_objects(channel, &unapplied)? {
+            match object {
+                PersonalSyncObject::Checkpoint {
+                    object_ids,
+                    payload,
+                } => {
+                    if !state.applied_op_ids.contains(&payload.checkpoint_id) {
+                        checkpoints.push((object_ids, payload));
+                    }
+                }
+                PersonalSyncObject::Delta {
+                    object_ids,
+                    payload,
+                } => {
+                    if !state.applied_op_ids.contains(&payload.op_id) {
+                        deltas.push((object_ids, payload));
+                    }
+                }
             }
         }
         checkpoints.sort_by_key(|(_, payload)| payload.covered_up_to_hlc);
         deltas.sort_by_key(|(_, payload)| payload.emitted_hlc);
         let mut total = CloudSyncMergeReport::default();
-        for (id, mut payload) in checkpoints {
+        for (object_ids, mut payload) in checkpoints {
+            let group_id = payload.checkpoint_id;
             let covered = payload.covered_up_to_hlc;
             let superseded = std::mem::take(&mut payload.superseded_op_ids);
             let records = std::mem::take(&mut payload.records);
@@ -862,16 +815,29 @@ impl Vault {
             let (mut report, completed, pending) =
                 self.merge_prepared_payload(channel, records, files, blob_frames)?;
             report.applied_frames = 1;
-            self.record_pending_changes(&completed, pending, Some(id), Some(covered), &superseded)?;
+            self.record_pending_changes(
+                &completed,
+                pending,
+                Some((group_id, object_ids)),
+                Some(covered),
+                &superseded,
+            )?;
             accumulate(&mut total, report);
         }
-        for (id, mut payload) in deltas {
+        for (object_ids, mut payload) in deltas {
+            let group_id = payload.op_id;
             let records = std::mem::take(&mut payload.records);
             let files = std::mem::take(&mut payload.files);
             let (mut report, completed, pending) =
                 self.merge_prepared_payload(channel, records, files, blob_frames)?;
             report.applied_frames = 1;
-            self.record_pending_changes(&completed, pending, Some(id), None, &[])?;
+            self.record_pending_changes(
+                &completed,
+                pending,
+                Some((group_id, object_ids)),
+                None,
+                &[],
+            )?;
             accumulate(&mut total, report);
         }
         if total.applied_frames == 0 {
@@ -882,7 +848,7 @@ impl Vault {
 
     pub fn retry_pending_files(
         &mut self,
-        blob_frames: &BTreeMap<[u8; 32], Zeroizing<Vec<u8>>>,
+        blob_frames: &BlobFrames,
     ) -> Result<CloudSyncMergeReport, VaultError> {
         let state = self.sync_state()?;
         if state.pending_file_manifests.is_empty() {
@@ -892,11 +858,7 @@ impl Vault {
             .channel
             .as_ref()
             .ok_or(VaultError::AuthenticationFailed)?;
-        let files = state
-            .pending_file_manifests
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let files = state.pending_file_manifests.values().cloned().collect();
         let records = Vec::new();
         let (report, completed, pending) =
             self.merge_prepared_payload(channel, records, files, blob_frames)?;
@@ -904,75 +866,44 @@ impl Vault {
         Ok(report)
     }
 
-    pub fn rotate_sync_channel(
-        &mut self,
-        master_password: &[u8],
-        profile: BootstrapKdfProfile,
-    ) -> Result<(String, Vec<u8>), VaultError> {
-        self.rotate_sync_channel_with_keyfile(master_password, None, profile)
-    }
-
-    pub fn rotate_sync_channel_with_keyfile(
-        &mut self,
-        master_password: &[u8],
-        keyfile_factor: Option<&LockedKey>,
-        profile: BootstrapKdfProfile,
-    ) -> Result<(String, Vec<u8>), VaultError> {
-        self.verify_human_password(master_password, keyfile_factor)?;
-        let previous = self.sync_state()?;
-        if !previous.pending_file_manifests.is_empty() {
-            return Err(VaultError::Crypto(
-                "finish pending attachment sync before rotating the channel",
-            ));
-        }
-        let mut state = CloudSyncState {
-            channel: Some(SyncChannelSecrets::generate()?),
-            dirty_record_ids: BTreeSet::new(),
-            applied_op_ids: BTreeSet::new(),
-            pending_file_manifests: BTreeMap::new(),
-            capsule_rekey_pending: false,
-            pending_capsule: None,
-            last_checkpoint_hlc: crate::sync::HlcTimestamp::default(),
-            channel_created_at_unix: current_unix_time()?,
-        };
-        let scanned = scan_items_filtered(&self.conn, &self.dek, None, true)?;
-        for (id, _) in scanned.records {
-            state.dirty_record_ids.insert(id);
-        }
-        let capsule = capsule_for_state(self, &state, master_password, profile)?;
-        let recovery = encode_sync_recovery_key(
-            &state
-                .channel
-                .as_ref()
-                .ok_or(VaultError::AuthenticationFailed)?
-                .sync_recovery_key,
-        );
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        store_sync_state(&transaction, &self.dek, state)?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
-        Ok((recovery, capsule.to_vec()))
-    }
-
-    pub fn pending_sync_capsule(&self) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+    pub fn pending_sync_capsule(&self) -> Result<Option<PendingSyncCapsule>, VaultError> {
         Ok(self.sync_state()?.pending_capsule.clone())
     }
 
-    pub fn set_sync_capsule_rekey_pending(&mut self, pending: bool) -> Result<(), VaultError> {
+    pub fn prepare_sync_capsule_compaction(
+        &self,
+        current_slot_verification: UnlockFactors<'_>,
+        profile: BootstrapKdfProfile,
+    ) -> Result<PendingSyncCapsule, VaultError> {
+        let password = copy_password(&current_slot_verification);
+        self.reverify_current_slot(current_slot_verification)?;
+        new_capsule(self, &self.sync_state()?, &password, profile)
+    }
+
+    pub fn commit_pending_sync_capsule(
+        &mut self,
+        committed: &PendingSyncCapsule,
+    ) -> Result<(), VaultError> {
         let mut state = self.sync_state()?;
-        state.capsule_rekey_pending = pending;
-        if !pending {
-            state.pending_capsule = None;
+        if let Some(pending) = state.pending_capsule.as_ref()
+            && (pending.sequence != committed.sequence || pending.object_id != committed.object_id)
+        {
+            return Err(VaultError::AuthenticationFailed);
         }
+        if committed.sequence != state.capsule_seq.checked_add(1).unwrap_or(0)
+            || committed.bytes.len() != crate::sync::SYNC_OBJECT_BYTES
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        state.capsule_seq = committed.sequence;
+        state.capsule_object_id = committed.object_id;
+        state.pending_capsule = None;
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         store_sync_state(&transaction, &self.dek, state)?;
         transaction.commit()?;
-        checkpoint(&self.conn)?;
-        Ok(())
+        checkpoint(&self.conn)
     }
 }
 
@@ -985,6 +916,15 @@ fn accumulate(total: &mut CloudSyncMergeReport, report: CloudSyncMergeReport) {
     total.applied_frames = total.applied_frames.saturating_add(report.applied_frames);
 }
 
+pub(super) fn new_recovery_capsule(
+    vault: &Vault,
+    state: &CloudSyncState,
+    master_password: &SecretString,
+    profile: BootstrapKdfProfile,
+) -> Result<PendingSyncCapsule, VaultError> {
+    new_capsule(vault, state, master_password, profile)
+}
+
 pub(super) fn rotation_profile(params: &KdfParams) -> BootstrapKdfProfile {
     if params.m_cost_kib == MIN_TEST_M_COST_KIB {
         BootstrapKdfProfile::Testing
@@ -995,14 +935,14 @@ pub(super) fn rotation_profile(params: &KdfParams) -> BootstrapKdfProfile {
 
 pub(super) fn seal_rotation_capsule(
     vault: &Vault,
-    master_password: &[u8],
+    master_password: &SecretString,
     profile: BootstrapKdfProfile,
-) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+) -> Result<Option<PendingSyncCapsule>, VaultError> {
     let Some(state) = load_sync_state(&vault.conn, &vault.dek)? else {
         return Ok(None);
     };
     if state.channel.is_none() {
         return Ok(None);
     }
-    capsule_for_state(vault, &state, master_password, profile).map(Some)
+    new_capsule(vault, &state, master_password, profile).map(Some)
 }

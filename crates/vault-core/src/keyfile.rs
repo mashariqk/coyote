@@ -18,6 +18,7 @@ use crate::{VaultError, memory::LockedKey};
 pub const MAX_KEYFILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_KEYFILES_PER_SLOT: usize = 8;
 pub const GENERATED_KEYFILE_RANDOM_BYTES: usize = 64;
+pub const DEVICE_KEY_BYTES: usize = 64;
 
 const STREAM_DOMAIN: &[u8] = b"coyote:v1:cnsa2:keyfile-stream-v1:";
 const COMBINER_SALT: &[u8] = b"coyote:v1:cnsa2:keyfile-combiner-salt";
@@ -32,6 +33,29 @@ pub fn generate_keyfile_bytes() -> Result<Zeroizing<String>, VaultError> {
     STANDARD_NO_PAD.encode_string(random.as_slice(), &mut encoded);
     encoded.push('\n');
     Ok(encoded)
+}
+
+fn validate_device_key_bytes(bytes: &[u8]) -> Result<(), VaultError> {
+    let decoded = if bytes.len() == DEVICE_KEY_BYTES {
+        None
+    } else {
+        let encoded = std::str::from_utf8(bytes)
+            .map_err(|_| VaultError::Crypto("device key must contain exactly 64 bytes"))?;
+        let decoded = STANDARD_NO_PAD
+            .decode(encoded.trim_ascii())
+            .map_err(|_| VaultError::Crypto("device key must contain exactly 64 bytes"))?;
+        Some(Zeroizing::new(decoded))
+    };
+    let material = decoded.as_ref().map_or(bytes, |bytes| bytes.as_slice());
+    if material.len() != DEVICE_KEY_BYTES {
+        return Err(VaultError::Crypto(
+            "device key must contain exactly 64 bytes",
+        ));
+    }
+    if material.iter().all(|byte| *byte == 0) {
+        return Err(VaultError::Crypto("invalid all-zero device key"));
+    }
+    Ok(())
 }
 
 pub fn check_keyfile_permissions(path: &Path) -> Result<bool, VaultError> {
@@ -133,6 +157,7 @@ pub fn derive_keyfile_slices_factor(blobs: &[&[u8]]) -> Result<LockedKey, VaultE
         if blob.is_empty() {
             return Err(VaultError::InvalidKeyfile("keyfile cannot be empty".into()));
         }
+        validate_device_key_bytes(blob)?;
         if blob.len() as u64 > MAX_KEYFILE_BYTES {
             return Err(VaultError::InvalidKeyfile(
                 "keyfile exceeds 64 MiB limit".into(),
@@ -165,7 +190,7 @@ fn digest_reader_with_candidate(
     let mut hasher = Sha384::new();
     hasher.update(STREAM_DOMAIN);
     let mut buffer = Zeroizing::new([0u8; READ_BUFFER_BYTES]);
-    let mut small_candidate = capture_small.then(|| Zeroizing::new(Vec::with_capacity(128)));
+    let mut small_candidate = Some(Zeroizing::new(Vec::with_capacity(128)));
     let mut total_read = 0u64;
     loop {
         let count = reader.read(buffer.as_mut_slice())?;
@@ -194,6 +219,13 @@ fn digest_reader_with_candidate(
         return Err(VaultError::InvalidKeyfile(
             "keyfile exceeds 64 MiB limit".into(),
         ));
+    }
+    let candidate = small_candidate.as_ref().ok_or(VaultError::Crypto(
+        "device key must contain exactly 64 bytes",
+    ))?;
+    validate_device_key_bytes(candidate.as_slice())?;
+    if !capture_small {
+        small_candidate = None;
     }
     hasher.update(total_read.to_le_bytes());
     let mut digest = Zeroizing::new([0u8; 48]);

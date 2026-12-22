@@ -46,6 +46,8 @@ pub struct DaemonStatus {
     pub last_synced_unix: Option<i64>,
     pub sync_initialized: bool,
     pub sync_capsule_rekey_pending: bool,
+    pub distress_pin_configured: bool,
+    pub distress_shreds_vault_headers: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,8 +77,6 @@ pub struct VaultInspectionView {
 pub struct RecoveryQrExportView {
     pub compact_code: SensitiveString,
     pub grouped_code: SensitiveString,
-    pub uses_separate_passphrase: bool,
-    pub can_restore_keyfile: bool,
     #[zeroize(skip)]
     pub qr_size: usize,
     pub qr_modules: Vec<bool>,
@@ -85,8 +85,6 @@ pub struct RecoveryQrExportView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryQrInspectionView {
-    pub uses_separate_passphrase: bool,
-    pub can_restore_keyfile: bool,
     pub m_cost_kib: u32,
     pub t_cost: u32,
     pub p_cost: u32,
@@ -112,19 +110,11 @@ impl std::fmt::Debug for SensitiveString {
     }
 }
 
-pub fn extract_valid_sync_recovery_key(text: &str) -> Option<SensitiveString> {
-    for (start, _) in text.match_indices("CYT2") {
-        let Some(end) = start.checked_add(76) else {
-            continue;
-        };
-        let Some(candidate) = text.get(start..end) else {
-            continue;
-        };
-        if coyote_vault_core::sync::decode_sync_recovery_key(candidate).is_ok() {
-            return Some(SensitiveString::new(candidate));
-        }
-    }
-    None
+fn canonical_recovery_code(encoded: &str) -> SensitiveString {
+    let mut canonical = Zeroizing::new(String::with_capacity(encoded.len() + 4));
+    canonical.push_str("CYQ1");
+    canonical.push_str(encoded);
+    SensitiveString::new(std::mem::take(&mut *canonical))
 }
 
 pub fn extract_valid_recovery_qr(text: &str) -> Option<SensitiveString> {
@@ -145,7 +135,7 @@ pub fn extract_valid_recovery_qr(text: &str) -> Option<SensitiveString> {
                 .collect::<String>(),
         );
         if normalized.len() == RECOVERY_QR_CODE_CHARS {
-            return Some(SensitiveString::new(normalized.as_str()));
+            return Some(canonical_recovery_code(normalized.as_str()));
         }
     }
 
@@ -182,7 +172,7 @@ pub fn extract_valid_recovery_qr(text: &str) -> Option<SensitiveString> {
             if buffer.len() == RECOVERY_QR_CODE_CHARS
                 && inspect_recovery_qr(buffer.as_str()).is_ok()
             {
-                return Some(SensitiveString::new(buffer.as_str()));
+                return Some(canonical_recovery_code(buffer.as_str()));
             }
             if buffer.len() >= RECOVERY_QR_CODE_CHARS {
                 break;
@@ -549,13 +539,11 @@ pub enum DaemonRequest {
     },
     GenerateRecoveryQr {
         current: FactorCredentials,
-        qr_passphrase: Option<SensitiveString>,
     },
     UnlockWithRecoveryQr {
         vault_path: PathBuf,
         master_password: SensitiveString,
         qr_code: SensitiveString,
-        qr_passphrase: Option<SensitiveString>,
         restore_keyfile_path: Option<PathBuf>,
         enroll_in_keychain: bool,
         use_yubikey: bool,
@@ -576,6 +564,17 @@ pub enum DaemonRequest {
     },
     Lock {
         hard: bool,
+    },
+    SetSoftLockPolicy {
+        allow_soft_lock: bool,
+    },
+    SetDistressPin {
+        current: FactorCredentials,
+        distress_pin: SensitiveString,
+        shred_vault_headers: bool,
+    },
+    ClearDistressPin {
+        current: FactorCredentials,
     },
     Shutdown,
     InitVault {
@@ -792,28 +791,25 @@ pub enum DaemonRequest {
     GetAutoSyncStatus,
     InitCloudSync {
         sync_dir: PathBuf,
-        master_password: SensitiveString,
+        current: FactorCredentials,
         enable_auto_sync: bool,
     },
     BootstrapVaultFromSyncDir {
         sync_dir: PathBuf,
         target_vault_path: PathBuf,
-        sync_recovery_key: SensitiveString,
+        recovery_qr_code: SensitiveString,
         master_password: SensitiveString,
         remember_in_keychain: bool,
+        keyfile_path: Option<PathBuf>,
         enroll_biometric: bool,
         enable_auto_sync: bool,
     },
-    ExportSyncRecoveryKit {
-        master_password: SensitiveString,
-    },
-    RotateSyncChannel {
-        sync_dir: PathBuf,
-        master_password: SensitiveString,
-        purge_old_channel: bool,
+    RotateRecoveryKit {
+        current: FactorCredentials,
     },
     CompactSyncDirectory {
         sync_dir: Option<PathBuf>,
+        current: FactorCredentials,
     },
     CompactTombstones {
         max_age_ms: u64,
@@ -902,6 +898,7 @@ pub enum DaemonResponse {
     },
     PasswordRotated {
         slot_id: Uuid,
+        qr: RecoveryQrExportView,
     },
     BiometricEnrolled {
         slot_id: Uuid,
@@ -968,22 +965,17 @@ pub enum DaemonResponse {
     CloudSyncInitialized {
         sync_dir: PathBuf,
         blind_channel_id: String,
-        sync_recovery_key: SensitiveString,
-        qr_modules: Vec<bool>,
-        qr_size: u16,
     },
     VaultBootstrappedFromSync {
         vault_path: PathBuf,
         imported_items: usize,
         imported_files: usize,
         used_keychain: bool,
+        keyfile_path: Option<PathBuf>,
         biometric_enrolled: bool,
     },
-    SyncRecoveryKitExported {
-        sync_recovery_key: SensitiveString,
-        qr_modules: Vec<bool>,
-        qr_size: u16,
-        sync_epoch: u64,
+    RecoveryKitRotated {
+        qr: RecoveryQrExportView,
     },
     SyncDirectoryCompacted {
         compacted_ops: usize,
@@ -1046,23 +1038,15 @@ impl Drop for DaemonRequest {
         match self {
             Self::UnlockWithFactors { credentials, .. } => credentials.zeroize(),
             Self::InspectRecoveryQr { qr_code } => qr_code.zeroize(),
-            Self::GenerateRecoveryQr {
-                current,
-                qr_passphrase,
-            } => {
-                current.zeroize();
-                qr_passphrase.zeroize();
-            }
+            Self::GenerateRecoveryQr { current } => current.zeroize(),
             Self::UnlockWithRecoveryQr {
                 master_password,
                 qr_code,
-                qr_passphrase,
                 fido2_pin,
                 ..
             } => {
                 master_password.zeroize();
                 qr_code.zeroize();
-                qr_passphrase.zeroize();
                 fido2_pin.zeroize();
             }
             Self::UnlockWithBiometric { fido2_pin, .. } => fido2_pin.zeroize(),
@@ -1187,19 +1171,24 @@ impl Drop for DaemonRequest {
                 new_fido2_pin.zeroize();
             }
             Self::SetRelayToken { token } => token.zeroize(),
-            Self::InitCloudSync {
-                master_password, ..
+            Self::SetDistressPin {
+                current,
+                distress_pin,
+                ..
+            } => {
+                current.zeroize();
+                distress_pin.zeroize();
             }
-            | Self::RotateSyncChannel {
-                master_password, ..
-            }
-            | Self::ExportSyncRecoveryKit { master_password } => master_password.zeroize(),
+            Self::ClearDistressPin { current } => current.zeroize(),
+            Self::InitCloudSync { current, .. }
+            | Self::RotateRecoveryKit { current }
+            | Self::CompactSyncDirectory { current, .. } => current.zeroize(),
             Self::BootstrapVaultFromSyncDir {
-                sync_recovery_key,
+                recovery_qr_code,
                 master_password,
                 ..
             } => {
-                sync_recovery_key.zeroize();
+                recovery_qr_code.zeroize();
                 master_password.zeroize();
             }
             Self::CreatePersonalFolder { name } | Self::RenamePersonalFolder { name, .. } => {
@@ -1228,6 +1217,7 @@ impl Drop for DaemonRequest {
             Self::Status
             | Self::InspectVault { .. }
             | Self::Lock { .. }
+            | Self::SetSoftLockPolicy { .. }
             | Self::Shutdown
             | Self::ListItems { .. }
             | Self::GetItem { .. }
@@ -1259,7 +1249,6 @@ impl Drop for DaemonRequest {
             | Self::Import1PuxFromPath { .. }
             | Self::ConfigureAutoSync { .. }
             | Self::GetAutoSyncStatus
-            | Self::CompactSyncDirectory { .. }
             | Self::CompactTombstones { .. } => {}
         }
     }
@@ -1338,16 +1327,10 @@ impl Drop for DaemonResponse {
             Self::SecretValue { value } => value.zeroize(),
             Self::AutoSyncConfigured { last_error, .. } => last_error.zeroize(),
             Self::CloudSyncInitialized {
-                sync_recovery_key,
-                blind_channel_id,
-                ..
-            } => {
-                sync_recovery_key.zeroize();
-                blind_channel_id.zeroize();
-            }
-            Self::SyncRecoveryKitExported {
-                sync_recovery_key, ..
-            } => sync_recovery_key.zeroize(),
+                blind_channel_id, ..
+            } => blind_channel_id.zeroize(),
+            Self::RecoveryKitRotated { qr } => qr.zeroize(),
+            Self::PasswordRotated { qr, .. } => qr.zeroize(),
             Self::Error { message, .. } => message.zeroize(),
             Self::Unlocked { .. }
             | Self::RecoveryQrInspection { .. }
@@ -1358,7 +1341,6 @@ impl Drop for DaemonResponse {
             | Self::FileAdded { .. }
             | Self::FileUpdated { .. }
             | Self::SlotAdded { .. }
-            | Self::PasswordRotated { .. }
             | Self::BiometricEnrolled { .. }
             | Self::FolderCreated { .. }
             | Self::FolderAccepted { .. }
@@ -1381,8 +1363,7 @@ impl Drop for DaemonResponse {
 mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use coyote_vault_core::{
-        crypto::KdfParams,
-        recovery_qr::{RecoveryPassphraseMode, seal_keyfile_bytes_to_recovery_qr},
+        crypto::KdfParams, memory::LockedKey, recovery_qr::seal_recovery_seed,
     };
     use secrecy::SecretString;
 
@@ -1391,13 +1372,9 @@ mod tests {
     #[test]
     fn recovery_qr_extraction_is_crc_verified_and_ignores_unrelated_text() {
         let passphrase = SecretString::from("recovery parser test passphrase");
-        let bundle = seal_keyfile_bytes_to_recovery_qr(
-            &[&[0x42; 64]],
-            &passphrase,
-            RecoveryPassphraseMode::MasterPassword,
-            &KdfParams::new_for_testing().unwrap(),
-        )
-        .unwrap();
+        let seed = LockedKey::generate().unwrap();
+        let bundle =
+            seal_recovery_seed(&seed, &passphrase, &KdfParams::new_for_testing().unwrap()).unwrap();
         let expected = bundle.compact_code.as_str();
         for input in [
             bundle.grouped_code.clone(),

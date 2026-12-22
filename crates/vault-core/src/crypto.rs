@@ -297,12 +297,13 @@ fn aead_seal_with_subkey_internal(
     caller_aad: &[u8],
     salt_override: Option<[u8; 32]>,
 ) -> Result<DerivedAeadEnvelope, VaultError> {
-    let salt = if let Some(salt) = salt_override {
-        salt
-    } else {
-        let mut salt = [0u8; 32];
-        getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
-        salt
+    let salt = match salt_override {
+        Some(salt) => salt,
+        None => {
+            let mut salt = [0u8; 32];
+            getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
+            salt
+        }
     };
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|_| VaultError::Rng)?;
@@ -356,6 +357,68 @@ pub fn identity_seed_aad(version: u32) -> Vec<u8> {
     aad.extend_from_slice(IDENTITY_SEED_AAD_PREFIX);
     aad.extend_from_slice(&version.to_le_bytes());
     aad
+}
+
+pub fn derive_local_recovery_kek(
+    recovery_seed: &LockedKey,
+    header_recovery_salt: &[u8; 32],
+) -> Result<LockedKey, VaultError> {
+    let hkdf = Hkdf::<Sha384>::new(Some(header_recovery_salt), recovery_seed.expose());
+    let mut key = Zeroizing::new([0u8; 32]);
+    hkdf.expand(b"coyote:v1:cnsa2:recovery-local-kek", key.as_mut_slice())
+        .map_err(|_| VaultError::Crypto("local recovery key expansion failed"))?;
+    LockedKey::from_mut_array(&mut key)
+}
+
+pub fn wrap_recovery_dek(
+    recovery_seed: &LockedKey,
+    dek: &LockedKey,
+    version: u32,
+) -> Result<DerivedAeadEnvelope, VaultError> {
+    let mut salt = [0u8; 32];
+    getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
+    let key = derive_local_recovery_kek(recovery_seed, &salt)?;
+    let aad = [
+        b"coyote:v1:cnsa2:recovery-local-dek-aad:".as_slice(),
+        &version.to_le_bytes(),
+    ]
+    .concat();
+    let envelope = aead_seal_with_subkey_and_salt(
+        key.expose(),
+        b"coyote:v1:cnsa2:recovery-local-dek-subkey",
+        dek.expose(),
+        &aad,
+        &salt,
+    )?;
+    if envelope.salt != salt {
+        return Err(VaultError::Crypto("local recovery salt mismatch"));
+    }
+    Ok(envelope)
+}
+
+pub fn unwrap_recovery_dek(
+    recovery_seed: &LockedKey,
+    envelope: &DerivedAeadEnvelope,
+    version: u32,
+) -> Result<LockedKey, VaultError> {
+    if envelope.ciphertext.len() != 48 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let key = derive_local_recovery_kek(recovery_seed, &envelope.salt)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let aad = [
+        b"coyote:v1:cnsa2:recovery-local-dek-aad:".as_slice(),
+        &version.to_le_bytes(),
+    ]
+    .concat();
+    let plaintext = aead_open_with_subkey(
+        key.expose(),
+        b"coyote:v1:cnsa2:recovery-local-dek-subkey",
+        envelope,
+        &aad,
+    )?;
+    let mut dek = Zeroizing::new(bytes_to_array::<32>(&plaintext)?);
+    LockedKey::from_mut_array(&mut dek).map_err(|_| VaultError::AuthenticationFailed)
 }
 
 pub fn identity_envelope_commitment(
@@ -415,29 +478,19 @@ pub(crate) fn bytes_to_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Va
 
 pub fn derive_composite_pepper(
     salt: &[u8; 16],
-    keyfile_factor: Option<&LockedKey>,
+    keyfile_factor: &LockedKey,
     yubikey_factor: Option<&LockedKey>,
 ) -> Result<(u8, LockedKey), VaultError> {
-    let mut factor_mask = 0u8;
+    let mut factor_mask = FACTOR_KEYFILE;
     let mut ikm = Zeroizing::new(Vec::with_capacity(65));
-    if let Some(keyfile) = keyfile_factor {
-        factor_mask |= FACTOR_KEYFILE;
-        ikm.push(factor_mask);
-        ikm.extend_from_slice(keyfile.expose());
-    }
+    ikm.push(factor_mask);
+    ikm.extend_from_slice(keyfile_factor.expose());
     if let Some(yubikey) = yubikey_factor {
         factor_mask |= FACTOR_YUBIKEY;
-        if factor_mask == FACTOR_YUBIKEY {
-            ikm.push(factor_mask);
-        } else if let Some(first) = ikm.first_mut() {
+        if let Some(first) = ikm.first_mut() {
             *first = factor_mask;
         }
         ikm.extend_from_slice(yubikey.expose());
-    }
-    if factor_mask == 0 {
-        return Err(VaultError::Crypto(
-            "at least one keyfile or YubiKey possession factor is required",
-        ));
     }
     let hkdf = Hkdf::<Sha384>::new(Some(salt), &ikm);
     let mut pepper = Zeroizing::new([0u8; 32]);
@@ -586,6 +639,7 @@ impl std::fmt::Debug for SlotMetadata {
 #[serde(deny_unknown_fields)]
 pub struct SlotsManifest {
     pub version: u32,
+    pub recovery_seed: [u8; 32],
     pub slots: Vec<SlotMetadata>,
     #[zeroize(skip)]
     pub sync_state: Option<Box<crate::sync::CloudSyncState>>,

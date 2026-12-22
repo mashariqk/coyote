@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod biometrics;
+pub mod distress;
 pub mod hardware;
 pub mod import_1pux;
 pub mod ipc;
@@ -13,7 +14,7 @@ pub mod session;
 pub mod sync_transport;
 
 pub use base64;
-pub use coyote_vault_core::{crypto, recovery_qr, sync};
+pub use coyote_vault_core::{crypto, memory, recovery_qr, sync};
 pub use ipc::{DaemonClient, DaemonClientError, DaemonServer, ServerConfig};
 pub use protocol::{
     DaemonRequest, DaemonResponse, DaemonStatus, SessionState, extract_valid_recovery_qr,

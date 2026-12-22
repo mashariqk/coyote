@@ -48,8 +48,11 @@ use coyote_vault_core::{
     },
     storage::{FORMAT_VERSION, NewSlotEnrollment, OwnedSlotEnrollment, UnlockFactors, Vault},
     sync::{
-        FieldClocks, HlcClock, HlcTimestamp, MAX_HLC_DRIFT_MS, MAX_REMOTE_HLC_LOGICAL,
-        SyncWirePayload, SyncedFilePayload, merge_crdt_records, pad_sync_bytes,
+        CAS_CHUNK_BYTES, FieldClocks, HlcClock, HlcTimestamp, MAX_HLC_DRIFT_MS,
+        MAX_REMOTE_HLC_LOGICAL, SyncWirePayload, SyncedFilePayload, merge_crdt_records,
+        open_bootstrap_capsule, open_bootstrap_capsule_with_profile, open_shared_folder_objects,
+        pad_sync_bytes, seal_bootstrap_capsule, seal_bootstrap_capsule_with_profile,
+        seal_shared_folder_objects, shared_channel_discovery_key,
     },
     totp::{TotpAlgorithm, TotpConfig},
 };
@@ -70,6 +73,14 @@ fn password(value: &str) -> SecretString {
 
 fn fast_params() -> KdfParams {
     KdfParams::new_for_testing().unwrap()
+}
+
+fn test_device_key(label: &[u8]) -> LockedKey {
+    let mut raw = [0u8; 64];
+    for (slot, byte) in raw.iter_mut().zip(label.iter().cycle()) {
+        *slot = *byte;
+    }
+    derive_keyfile_slices_factor(&[&raw]).unwrap()
 }
 
 fn record(title: &str, username: &str, password: &str) -> VaultRecord {
@@ -156,12 +167,24 @@ fn init_vault(path: &Path, master_password: &str) -> (Vault, Zeroizing<String>) 
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password(master_password),
-            keyfile_factor: Some(&keyfile),
+            keyfile_factor: &keyfile,
             yubikey: None,
             kdf_params: fast_params(),
         },
     )
     .unwrap();
+    let mut vault = vault;
+    vault
+        .init_sync_with_profile(
+            UnlockFactors {
+                master_password: &password(master_password),
+                keyfile_factor: &keyfile,
+                hardware_provider: None,
+                target_slot_id: Some(vault.unlocked_via_slot_id()),
+            },
+            coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+        )
+        .unwrap();
     (vault, keyfile_bytes)
 }
 
@@ -171,11 +194,27 @@ fn open_vault(path: &Path, master_password: &str, key: &str) -> Result<Vault, Va
         path,
         UnlockFactors {
             master_password: &password(master_password),
-            keyfile_factor: Some(&keyfile),
+            keyfile_factor: &keyfile,
             hardware_provider: None,
             target_slot_id: None,
         },
     )
+}
+
+fn export_test_sync(vault: &mut Vault) -> coyote_vault_core::sync::SyncCheckpointExport {
+    vault.export_sync_checkpoint(&[]).unwrap()
+}
+
+fn merge_test_sync(
+    vault: &mut Vault,
+    export: &coyote_vault_core::sync::SyncCheckpointExport,
+) -> Result<coyote_vault_core::sync::CloudSyncMergeReport, VaultError> {
+    let blobs = export
+        .blobs
+        .iter()
+        .map(|blob| (blob.blob_id, blob.frame.clone()))
+        .collect();
+    vault.merge_sync_frames(&export.frames, &blobs)
 }
 
 fn assert_authentication_failed<T>(result: Result<T, VaultError>) {
@@ -298,14 +337,14 @@ fn test_crud_and_password_rotation_preserves_items_and_pqc_identity() {
         .rotate_slot_credentials(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&keyfile),
+                keyfile_factor: &keyfile,
                 hardware_provider: None,
                 target_slot_id: Some(active_slot),
             },
             NewSlotEnrollment {
                 label: "primary".into(),
                 master_password: &password(NEW_PASSWORD),
-                keyfile_factor: Some(&keyfile),
+                keyfile_factor: &keyfile,
                 yubikey: None,
                 kdf_params: fast_params(),
             },
@@ -426,7 +465,7 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&keyfile),
+            keyfile_factor: &keyfile,
             yubikey: Some((&config, &hardware)),
             kdf_params: fast_params(),
         },
@@ -434,13 +473,19 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
     .unwrap();
     let slot_id = vault.unlocked_via_slot_id();
     let item_id = vault.add_item(&record("target", "user", "pass")).unwrap();
+    let recovery = coyote_vault_core::recovery_qr::seal_recovery_seed(
+        &vault.recovery_seed().unwrap(),
+        &password(OLD_PASSWORD),
+        &fast_params(),
+    )
+    .unwrap();
     drop(vault);
     let open = || {
         Vault::open_with_factors(
             &path,
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&keyfile),
+                keyfile_factor: &keyfile,
                 hardware_provider: Some(&hardware),
                 target_slot_id: Some(slot_id),
             },
@@ -467,7 +512,11 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
         conn.execute(&update, params![tampered]).unwrap();
         drop(conn);
 
-        assert_authentication_failed(open());
+        let result = open();
+        assert!(
+            matches!(result, Err(VaultError::AuthenticationFailed)),
+            "non-opaque or accepted tamper in {column}"
+        );
 
         let conn = Connection::open(&path).unwrap();
         conn.execute(&update, params![original]).unwrap();
@@ -543,6 +592,44 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
         let conn = Connection::open(&path).unwrap();
         conn.execute(&update, params![original, slot_id.to_string()])
             .unwrap();
+    }
+
+    for offset in [156usize, 188, 200] {
+        let conn = Connection::open(&path).unwrap();
+        let original = conn
+            .query_row(
+                "SELECT wrapped_identity_seed FROM vault_header WHERE id = 1",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap();
+        let mut tampered = original.clone();
+        let byte = tampered.get_mut(offset).unwrap();
+        *byte ^= 1;
+        conn.execute(
+            "UPDATE vault_header SET wrapped_identity_seed = ?1 WHERE id = 1",
+            params![tampered],
+        )
+        .unwrap();
+        drop(conn);
+        assert_authentication_failed(Vault::recover_local_with_recovery_qr(
+            &path,
+            &password(OLD_PASSWORD),
+            &recovery.grouped_code,
+            NewSlotEnrollment {
+                label: "tampered-recovery".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &keyfile,
+                yubikey: None,
+                kdf_params: fast_params(),
+            },
+        ));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE vault_header SET wrapped_identity_seed = ?1 WHERE id = 1",
+            params![original],
+        )
+        .unwrap();
     }
 }
 
@@ -881,13 +968,13 @@ fn test_open_missing_vault_does_not_create_file_and_init_sets_0600() {
     );
 
     let original = fs::read(&vault_path).unwrap();
-    let new_keyfile = derive_keyfile_slices_factor(&[b"new-keyfile"]).unwrap();
+    let new_keyfile = test_device_key(b"new-keyfile");
     let result = Vault::init_with_enrollment(
         &vault_path,
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password(NEW_PASSWORD),
-            keyfile_factor: Some(&new_keyfile),
+            keyfile_factor: &new_keyfile,
             yubikey: None,
             kdf_params: fast_params(),
         },
@@ -959,12 +1046,12 @@ fn test_workspace_license_and_notice_files_are_synced_and_directive_free() {
 }
 
 #[test]
-fn test_arbitrary_binary_and_multi_keyfile_order_sensitivity_and_limits() {
+fn test_device_key_length_order_sensitivity_and_limits() {
     let directory = TempDir::new().unwrap();
     let first_path = directory.path().join("first.bin");
     let second_path = directory.path().join("second.bin");
-    let first_bytes = [0x00, 0xff, 0x13, 0x37, 0x80, 0x01];
-    let second_bytes = [0xfe, 0x00, 0x42, 0x99, 0x00, 0x77];
+    let first_bytes = [0x13; 64];
+    let second_bytes = [0x42; 64];
     fs::write(&first_path, first_bytes).unwrap();
     fs::write(&second_path, second_bytes).unwrap();
     let factor = derive_keyfiles_factor(&[&first_path, &second_path]).unwrap();
@@ -974,7 +1061,7 @@ fn test_arbitrary_binary_and_multi_keyfile_order_sensitivity_and_limits() {
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&factor),
+            keyfile_factor: &factor,
             yubikey: None,
             kdf_params: fast_params(),
         },
@@ -1045,7 +1132,7 @@ fn test_arbitrary_binary_and_multi_keyfile_order_sensitivity_and_limits() {
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&generated_factor),
+            keyfile_factor: &generated_factor,
             yubikey: None,
             kdf_params: KdfParams::new_default().unwrap(),
         },
@@ -1057,14 +1144,14 @@ fn test_arbitrary_binary_and_multi_keyfile_order_sensitivity_and_limits() {
         .add_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&generated_factor),
+                keyfile_factor: &generated_factor,
                 hardware_provider: None,
                 target_slot_id: Some(active),
             },
             NewSlotEnrollment {
                 label: "backup".into(),
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&backup_key),
+                keyfile_factor: &backup_key,
                 yubikey: None,
                 kdf_params: fast_params(),
             },
@@ -1081,7 +1168,7 @@ fn test_arbitrary_binary_and_multi_keyfile_order_sensitivity_and_limits() {
         .revoke_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&generated_factor),
+                keyfile_factor: &generated_factor,
                 hardware_provider: None,
                 target_slot_id: Some(active),
             },
@@ -1091,7 +1178,7 @@ fn test_arbitrary_binary_and_multi_keyfile_order_sensitivity_and_limits() {
 }
 
 #[test]
-fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
+fn test_yubikey_otp_and_fido2_require_device_key_and_three_factor_combo() {
     let directory = TempDir::new().unwrap();
     let primary = SimulatedYubiKey::new([0x11; 20], [0x21; 32], Some(1), vec![0x31; 32]).unwrap();
     let wrong = SimulatedYubiKey::new([0x12; 20], [0x22; 32], Some(2), vec![0x32; 32]).unwrap();
@@ -1100,13 +1187,14 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
         serial: Some(1),
     };
 
+    let keyfile = test_device_key(b"otp-device-key");
     let otp_path = directory.path().join("otp.vault");
     let mut otp_vault = Vault::init_with_enrollment(
         &otp_path,
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &keyfile,
             yubikey: Some((&otp_config, &primary)),
             kdf_params: fast_params(),
         },
@@ -1121,7 +1209,7 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
         &otp_path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &keyfile,
             hardware_provider: Some(&primary),
             target_slot_id: None,
         },
@@ -1132,7 +1220,7 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
         &otp_path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &keyfile,
             hardware_provider: Some(&wrong),
             target_slot_id: None,
         },
@@ -1141,7 +1229,7 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
         &otp_path,
         UnlockFactors {
             master_password: &password("wrong"),
-            keyfile_factor: None,
+            keyfile_factor: &keyfile,
             hardware_provider: Some(&primary),
             target_slot_id: None,
         },
@@ -1151,7 +1239,7 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
             &otp_path,
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: None,
+                keyfile_factor: &keyfile,
                 hardware_provider: Some(&NoHardwareProvider),
                 target_slot_id: None,
             },
@@ -1159,19 +1247,20 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
         Err(VaultError::HardwareKey(_))
     ));
 
+    let wrong_device_key = test_device_key(b"wrong-fido-device-key");
     let fido = SimulatedYubiKey::new([0x41; 20], [0x51; 32], Some(3), vec![0x61; 32]).unwrap();
     let fido_config = YubiKeyConfig::Fido2HmacSecret {
         rp_id: "coyote.local".into(),
         credential_id: vec![0x61; 32],
     };
-    let keyfile = derive_keyfile_slices_factor(&[b"binary\x00keyfile"]).unwrap();
+    let keyfile = test_device_key(b"binary\x00keyfile");
     let fido_path = directory.path().join("fido.vault");
     let fido_vault = Vault::init_with_enrollment(
         &fido_path,
         NewSlotEnrollment {
             label: "three-factor".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&keyfile),
+            keyfile_factor: &keyfile,
             yubikey: Some((&fido_config, &fido)),
             kdf_params: fast_params(),
         },
@@ -1184,7 +1273,7 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
         &fido_path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&keyfile),
+            keyfile_factor: &keyfile,
             hardware_provider: Some(&fido),
             target_slot_id: None,
         },
@@ -1195,7 +1284,7 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
         &fido_path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &wrong_device_key,
             hardware_provider: Some(&fido),
             target_slot_id: None,
         },
@@ -1205,7 +1294,7 @@ fn test_yubikey_otp_and_fido2_unlock_without_keyfile_and_three_factor_combo() {
             &fido_path,
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&keyfile),
+                keyfile_factor: &keyfile,
                 hardware_provider: None,
                 target_slot_id: None,
             },
@@ -1235,7 +1324,7 @@ fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
     let rejected = vault.add_slot_with::<VaultError, _>(
         UnlockFactors {
             master_password: &password("wrong password"),
-            keyfile_factor: Some(&current_keyfile),
+            keyfile_factor: &current_keyfile,
             hardware_provider: None,
             target_slot_id: Some(active),
         },
@@ -1244,7 +1333,7 @@ fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
             Ok(OwnedSlotEnrollment {
                 label: "backup".into(),
                 master_password: password(NEW_PASSWORD),
-                keyfile_factor: Some(derive_keyfile_slices_factor(&[b"new-backup-key"])?),
+                keyfile_factor: test_device_key(b"new-backup-key"),
                 yubikey: None,
                 kdf_params: fast_params(),
             })
@@ -1257,7 +1346,7 @@ fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
         .add_slot_with::<VaultError, _>(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&current_keyfile),
+                keyfile_factor: &current_keyfile,
                 hardware_provider: None,
                 target_slot_id: Some(active),
             },
@@ -1266,7 +1355,7 @@ fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
                 Ok(OwnedSlotEnrollment {
                     label: "backup".into(),
                     master_password: password(NEW_PASSWORD),
-                    keyfile_factor: Some(derive_keyfile_slices_factor(&[b"new-backup-key"])?),
+                    keyfile_factor: test_device_key(b"new-backup-key"),
                     yubikey: None,
                     kdf_params: fast_params(),
                 })
@@ -1276,12 +1365,12 @@ fn test_add_slot_with_skips_enrollment_closure_when_reverification_fails() {
     assert!(called.get());
     drop(vault);
 
-    let backup_keyfile = derive_keyfile_slices_factor(&[b"new-backup-key"]).unwrap();
+    let backup_keyfile = test_device_key(b"new-backup-key");
     let reopened = Vault::open_with_factors(
         &path,
         UnlockFactors {
             master_password: &password(NEW_PASSWORD),
-            keyfile_factor: Some(&backup_keyfile),
+            keyfile_factor: &backup_keyfile,
             hardware_provider: None,
             target_slot_id: Some(slot_id),
         },
@@ -1334,7 +1423,7 @@ fn test_hardware_provider_cannot_unlock_keyfile_only_slot() {
         &path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&keyfile),
+            keyfile_factor: &keyfile,
             hardware_provider: Some(&yk),
             target_slot_id: None,
         },
@@ -1358,88 +1447,47 @@ fn test_nonminimal_padding_and_unaligned_ciphertext_fail_closed() {
 }
 
 #[test]
-fn test_default_keyfile_fallback_unlocks_3_factor_and_ignores_unrelated_keyfile_on_2_factor_yubikey()
- {
+fn test_default_keyfile_fallback_requires_the_matching_device_key_with_yubikey() {
     let directory = TempDir::new().unwrap();
     let yk = SimulatedYubiKey::new([0x71; 20], [0x72; 32], Some(1), vec![0x73; 32]).unwrap();
     let config = YubiKeyConfig::OtpHmacSha1 {
         slot: YubiKeyOtpSlot::Slot1,
         serial: Some(1),
     };
-    let keyfile = derive_keyfile_slices_factor(&[b"three-factor-default-keyfile"]).unwrap();
-    let three_factor_path = directory.path().join("three-factor.vault");
+    let keyfile = test_device_key(b"three-factor-default-keyfile");
+    let path = directory.path().join("three-factor.vault");
     Vault::init_with_enrollment(
-        &three_factor_path,
+        &path,
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&keyfile),
+            keyfile_factor: &keyfile,
             yubikey: Some((&config, &yk)),
             kdf_params: fast_params(),
         },
     )
     .unwrap();
-
-    let missing_hardware = Vault::open_with_default_keyfile_fallback(
-        &three_factor_path,
+    let unrelated = test_device_key(b"unrelated-default-keyfile");
+    assert_authentication_failed(Vault::open_with_factors(
+        &path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
-            hardware_provider: None,
-            target_slot_id: None,
-        },
-        Some(&keyfile),
-    );
-    assert!(matches!(missing_hardware, Err(VaultError::HardwareKey(_))));
-    let three_factor = Vault::open_with_default_keyfile_fallback(
-        &three_factor_path,
-        UnlockFactors {
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &unrelated,
             hardware_provider: Some(&yk),
             target_slot_id: None,
         },
-        Some(&keyfile),
-    )
-    .unwrap();
-    assert!(three_factor.unlocked_slot_requires_keyfile());
-
-    let two_factor_path = directory.path().join("two-factor.vault");
-    Vault::init_with_enrollment(
-        &two_factor_path,
-        NewSlotEnrollment {
-            label: "primary".into(),
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
-            yubikey: Some((&config, &yk)),
-            kdf_params: fast_params(),
-        },
-    )
-    .unwrap();
-    let unrelated = derive_keyfile_slices_factor(&[b"unrelated-default-keyfile"]).unwrap();
-    let missing_hardware = Vault::open_with_default_keyfile_fallback(
-        &two_factor_path,
+    ));
+    let unlocked = Vault::open_with_factors(
+        &path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
-            hardware_provider: None,
-            target_slot_id: None,
-        },
-        Some(&unrelated),
-    );
-    assert!(matches!(missing_hardware, Err(VaultError::HardwareKey(_))));
-    let two_factor = Vault::open_with_default_keyfile_fallback(
-        &two_factor_path,
-        UnlockFactors {
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &keyfile,
             hardware_provider: Some(&yk),
             target_slot_id: None,
         },
-        Some(&unrelated),
     )
     .unwrap();
-    assert!(!two_factor.unlocked_slot_requires_keyfile());
+    assert!(unlocked.unlocked_slot_requires_keyfile());
 }
 
 #[test]
@@ -1447,6 +1495,7 @@ fn test_multi_slot_yubikey_prefers_auth_failure_over_earlier_unplugged_slot_erro
  {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("backup-provider.vault");
+    let device_key = test_device_key(b"multi-slot-device-key");
     let first = SimulatedYubiKey::new([0x11; 20], [0x12; 32], Some(1), vec![0x13; 32]).unwrap();
     let second = SimulatedYubiKey::new([0x21; 20], [0x22; 32], Some(2), vec![0x23; 32]).unwrap();
     let first_config = YubiKeyConfig::OtpHmacSha1 {
@@ -1462,7 +1511,7 @@ fn test_multi_slot_yubikey_prefers_auth_failure_over_earlier_unplugged_slot_erro
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &device_key,
             yubikey: Some((&first_config, &first)),
             kdf_params: fast_params(),
         },
@@ -1473,14 +1522,14 @@ fn test_multi_slot_yubikey_prefers_auth_failure_over_earlier_unplugged_slot_erro
         .add_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: None,
+                keyfile_factor: &device_key,
                 hardware_provider: Some(&first),
                 target_slot_id: Some(first_slot),
             },
             NewSlotEnrollment {
                 label: "backup".into(),
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: None,
+                keyfile_factor: &device_key,
                 yubikey: Some((&second_config, &second)),
                 kdf_params: fast_params(),
             },
@@ -1493,7 +1542,7 @@ fn test_multi_slot_yubikey_prefers_auth_failure_over_earlier_unplugged_slot_erro
         &path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &device_key,
             hardware_provider: Some(&provider),
             target_slot_id: None,
         },
@@ -1504,7 +1553,7 @@ fn test_multi_slot_yubikey_prefers_auth_failure_over_earlier_unplugged_slot_erro
         &path,
         UnlockFactors {
             master_password: &password("wrong password"),
-            keyfile_factor: None,
+            keyfile_factor: &device_key,
             hardware_provider: Some(&provider),
             target_slot_id: None,
         },
@@ -1514,7 +1563,7 @@ fn test_multi_slot_yubikey_prefers_auth_failure_over_earlier_unplugged_slot_erro
         &path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &device_key,
             hardware_provider: Some(&MemoryLockProvider),
             target_slot_id: None,
         },
@@ -1525,7 +1574,7 @@ fn test_multi_slot_yubikey_prefers_auth_failure_over_earlier_unplugged_slot_erro
         &path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &device_key,
             hardware_provider: Some(&SerialSkipAndTimeoutProvider),
             target_slot_id: None,
         },
@@ -1545,20 +1594,20 @@ fn test_seal_share_payload_rejects_oversized_plaintext_and_revoke_keeps_original
     ));
 
     let current_keyfile = derive_keyfile_slices_factor(&[key.as_bytes()]).unwrap();
-    let backup_keyfile = derive_keyfile_slices_factor(&[b"share-limit-backup-keyfile"]).unwrap();
+    let backup_keyfile = test_device_key(b"share-limit-backup-keyfile");
     let first_slot = vault.unlocked_via_slot_id();
     vault
         .add_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&current_keyfile),
+                keyfile_factor: &current_keyfile,
                 hardware_provider: None,
                 target_slot_id: Some(first_slot),
             },
             NewSlotEnrollment {
                 label: "backup".into(),
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&backup_keyfile),
+                keyfile_factor: &backup_keyfile,
                 yubikey: None,
                 kdf_params: fast_params(),
             },
@@ -1568,7 +1617,7 @@ fn test_seal_share_payload_rejects_oversized_plaintext_and_revoke_keeps_original
         .revoke_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&current_keyfile),
+                keyfile_factor: &current_keyfile,
                 hardware_provider: None,
                 target_slot_id: Some(first_slot),
             },
@@ -1582,6 +1631,7 @@ fn test_seal_share_payload_rejects_oversized_plaintext_and_revoke_keeps_original
 fn test_multi_slot_backup_yubikey_and_emergency_keyfile_lifecycle_and_revocation() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("slots.vault");
+    let device_key = test_device_key(b"multi-slot-device-key");
     let first_yk = SimulatedYubiKey::new([1; 20], [2; 32], Some(10), vec![3; 32]).unwrap();
     let second_yk = SimulatedYubiKey::new([4; 20], [5; 32], Some(11), vec![6; 32]).unwrap();
     let first_config = YubiKeyConfig::OtpHmacSha1 {
@@ -1597,7 +1647,7 @@ fn test_multi_slot_backup_yubikey_and_emergency_keyfile_lifecycle_and_revocation
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &device_key,
             yubikey: Some((&first_config, &first_yk)),
             kdf_params: fast_params(),
         },
@@ -1613,32 +1663,32 @@ fn test_multi_slot_backup_yubikey_and_emergency_keyfile_lifecycle_and_revocation
         .add_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: None,
+                keyfile_factor: &device_key,
                 hardware_provider: Some(&first_yk),
                 target_slot_id: Some(first_slot),
             },
             NewSlotEnrollment {
                 label: "backup".into(),
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: None,
+                keyfile_factor: &device_key,
                 yubikey: Some((&second_config, &second_yk)),
                 kdf_params: fast_params(),
             },
         )
         .unwrap();
-    let emergency_keyfile = derive_keyfile_slices_factor(&[b"offline-emergency-key"]).unwrap();
+    let emergency_keyfile = test_device_key(b"offline-emergency-key");
     let third_slot = vault
         .add_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: None,
+                keyfile_factor: &device_key,
                 hardware_provider: Some(&first_yk),
                 target_slot_id: Some(first_slot),
             },
             NewSlotEnrollment {
                 label: "emergency".into(),
                 master_password: &password(NEW_PASSWORD),
-                keyfile_factor: Some(&emergency_keyfile),
+                keyfile_factor: &emergency_keyfile,
                 yubikey: None,
                 kdf_params: fast_params(),
             },
@@ -1646,9 +1696,9 @@ fn test_multi_slot_backup_yubikey_and_emergency_keyfile_lifecycle_and_revocation
         .unwrap();
 
     for (slot, provider, keyfile, master) in [
-        (first_slot, Some(&first_yk), None, OLD_PASSWORD),
-        (second_slot, Some(&second_yk), None, OLD_PASSWORD),
-        (third_slot, None, Some(&emergency_keyfile), NEW_PASSWORD),
+        (first_slot, Some(&first_yk), &device_key, OLD_PASSWORD),
+        (second_slot, Some(&second_yk), &device_key, OLD_PASSWORD),
+        (third_slot, None, &emergency_keyfile, NEW_PASSWORD),
     ] {
         let unlocked = Vault::open_with_factors(
             &path,
@@ -1668,7 +1718,7 @@ fn test_multi_slot_backup_yubikey_and_emergency_keyfile_lifecycle_and_revocation
         .revoke_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: None,
+                keyfile_factor: &device_key,
                 hardware_provider: Some(&first_yk),
                 target_slot_id: Some(first_slot),
             },
@@ -1679,7 +1729,7 @@ fn test_multi_slot_backup_yubikey_and_emergency_keyfile_lifecycle_and_revocation
         &path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &device_key,
             hardware_provider: Some(&first_yk),
             target_slot_id: Some(first_slot),
         },
@@ -1689,7 +1739,7 @@ fn test_multi_slot_backup_yubikey_and_emergency_keyfile_lifecycle_and_revocation
         .revoke_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: None,
+                keyfile_factor: &device_key,
                 hardware_provider: Some(&second_yk),
                 target_slot_id: Some(second_slot),
             },
@@ -1699,7 +1749,7 @@ fn test_multi_slot_backup_yubikey_and_emergency_keyfile_lifecycle_and_revocation
     let final_revocation = vault.revoke_slot(
         UnlockFactors {
             master_password: &password(NEW_PASSWORD),
-            keyfile_factor: Some(&emergency_keyfile),
+            keyfile_factor: &emergency_keyfile,
             hardware_provider: None,
             target_slot_id: Some(third_slot),
         },
@@ -1713,14 +1763,14 @@ fn test_rogue_slot_injection_deletion_and_inactive_slot_tamper_detected_by_manif
     for attack in 0..3 {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("manifest.vault");
-        let first_key = derive_keyfile_slices_factor(&[b"first-slot-key"]).unwrap();
-        let second_key = derive_keyfile_slices_factor(&[b"second-slot-key"]).unwrap();
+        let first_key = test_device_key(b"first-slot-key");
+        let second_key = test_device_key(b"second-slot-key");
         let mut vault = Vault::init_with_enrollment(
             &path,
             NewSlotEnrollment {
                 label: "primary".into(),
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&first_key),
+                keyfile_factor: &first_key,
                 yubikey: None,
                 kdf_params: fast_params(),
             },
@@ -1731,14 +1781,14 @@ fn test_rogue_slot_injection_deletion_and_inactive_slot_tamper_detected_by_manif
             .add_slot(
                 UnlockFactors {
                     master_password: &password(OLD_PASSWORD),
-                    keyfile_factor: Some(&first_key),
+                    keyfile_factor: &first_key,
                     hardware_provider: None,
                     target_slot_id: Some(first_slot),
                 },
                 NewSlotEnrollment {
                     label: "backup".into(),
                     master_password: &password(OLD_PASSWORD),
-                    keyfile_factor: Some(&second_key),
+                    keyfile_factor: &second_key,
                     yubikey: None,
                     kdf_params: fast_params(),
                 },
@@ -1789,7 +1839,7 @@ fn test_rogue_slot_injection_deletion_and_inactive_slot_tamper_detected_by_manif
             &path,
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&first_key),
+                keyfile_factor: &first_key,
                 hardware_provider: None,
                 target_slot_id: Some(first_slot),
             },
@@ -2021,7 +2071,7 @@ fn test_zero_preauth_metadata_json_or_pubkey_leakage_on_disk_and_json_exports() 
             &RecipientKeyBundle::from_public_key(bob.public_key()),
         )
         .unwrap();
-    let sync = alice.export_sync_bundle().unwrap();
+    let sync = export_test_sync(&mut alice);
     let folder = alice.export_shared_folder_bundle(&folder_id).unwrap();
     let fingerprint = alice.public_key().short_fingerprint();
     let bob_fingerprint = bob.public_key().short_fingerprint();
@@ -2038,8 +2088,22 @@ fn test_zero_preauth_metadata_json_or_pubkey_leakage_on_disk_and_json_exports() 
     ] {
         assert!(!raw.windows(needle.len()).any(|window| window == needle));
     }
+    for frame in &sync.frames {
+        for needle in [
+            "Secret folder",
+            "metadata-secret-title",
+            "metadata-user",
+            "metadata-password",
+        ] {
+            assert!(
+                !frame
+                    .bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes())
+            );
+        }
+    }
     for json in [
-        serde_json::to_string(&sync).unwrap(),
         serde_json::to_string(&invite).unwrap(),
         serde_json::to_string(&folder).unwrap(),
     ] {
@@ -2060,20 +2124,20 @@ fn test_crdt_concurrent_field_edits_and_tombstones_converge_preserving_disjoint_
     fs::copy(&alice_path, &bob_path).unwrap();
     let mut bob = open_vault(&bob_path, OLD_PASSWORD, &original_key).unwrap();
     let original_keyfile = derive_keyfile_slices_factor(&[original_key.as_bytes()]).unwrap();
-    let alice_backup = derive_keyfile_slices_factor(&[b"alice-offline-backup"]).unwrap();
+    let alice_backup = test_device_key(b"alice-offline-backup");
     let alice_primary_slot = alice.unlocked_via_slot_id();
     alice
         .add_slot(
             UnlockFactors {
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&original_keyfile),
+                keyfile_factor: &original_keyfile,
                 hardware_provider: None,
                 target_slot_id: Some(alice_primary_slot),
             },
             NewSlotEnrollment {
                 label: "alice-backup".into(),
                 master_password: &password(OLD_PASSWORD),
-                keyfile_factor: Some(&alice_backup),
+                keyfile_factor: &alice_backup,
                 yubikey: None,
                 kdf_params: fast_params(),
             },
@@ -2088,14 +2152,14 @@ fn test_crdt_concurrent_field_edits_and_tombstones_converge_preserving_disjoint_
     bob.add_slot(
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&original_keyfile),
+            keyfile_factor: &original_keyfile,
             hardware_provider: None,
             target_slot_id: Some(bob_primary_slot),
         },
         NewSlotEnrollment {
             label: "bob-yubikey".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &original_keyfile,
             yubikey: Some((&bob_config, &bob_yk)),
             kdf_params: fast_params(),
         },
@@ -2105,8 +2169,8 @@ fn test_crdt_concurrent_field_edits_and_tombstones_converge_preserving_disjoint_
     let item_id = alice
         .add_item(&record("original-title", "original-user", "password"))
         .unwrap();
-    let bundle = alice.export_sync_bundle().unwrap();
-    bob.merge_sync_bundle(&bundle).unwrap();
+    let bundle = export_test_sync(&mut alice);
+    merge_test_sync(&mut bob, &bundle).unwrap();
     let mut alice_edit = alice.get_item(&item_id).unwrap();
     alice_edit.title = "alice-title".into();
     alice.update_item(&item_id, &alice_edit).unwrap();
@@ -2114,10 +2178,10 @@ fn test_crdt_concurrent_field_edits_and_tombstones_converge_preserving_disjoint_
     bob_edit.username = "bob-user".into();
     bob.update_item(&item_id, &bob_edit).unwrap();
 
-    let alice_bundle = alice.export_sync_bundle().unwrap();
-    let bob_bundle = bob.export_sync_bundle().unwrap();
-    alice.merge_sync_bundle(&bob_bundle).unwrap();
-    bob.merge_sync_bundle(&alice_bundle).unwrap();
+    let alice_bundle = export_test_sync(&mut alice);
+    let bob_bundle = export_test_sync(&mut bob);
+    merge_test_sync(&mut alice, &bob_bundle).unwrap();
+    merge_test_sync(&mut bob, &alice_bundle).unwrap();
     let alice_item = alice.get_item(&item_id).unwrap();
     let bob_item = bob.get_item(&item_id).unwrap();
     assert_eq!(alice_item, bob_item);
@@ -2134,22 +2198,18 @@ fn test_crdt_concurrent_field_edits_and_tombstones_converge_preserving_disjoint_
         .unwrap() as usize;
     assert_eq!(ciphertext_len, 528);
 
-    let again = bob.export_sync_bundle().unwrap();
-    let report = alice.merge_sync_bundle(&again).unwrap();
+    let again = export_test_sync(&mut bob);
+    let report = merge_test_sync(&mut alice, &again).unwrap();
     assert!(report.merged == 0);
     assert_eq!(alice.get_item(&item_id).unwrap(), alice_item);
     let added_id = bob
         .add_item(&record("bob-addition", "bob", "new-secret"))
         .unwrap();
-    alice
-        .merge_sync_bundle(&bob.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut alice, &export_test_sync(&mut bob)).unwrap();
     assert_eq!(alice.get_item(&added_id).unwrap().title, "bob-addition");
 
     bob.delete_item(&item_id).unwrap();
-    alice
-        .merge_sync_bundle(&bob.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut alice, &export_test_sync(&mut bob)).unwrap();
     assert!(matches!(
         alice.get_item(&item_id),
         Err(VaultError::ItemNotFound(_))
@@ -2167,7 +2227,7 @@ fn test_crdt_concurrent_field_edits_and_tombstones_converge_preserving_disjoint_
         &alice_path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&alice_backup),
+            keyfile_factor: &alice_backup,
             hardware_provider: None,
             target_slot_id: None,
         },
@@ -2177,7 +2237,7 @@ fn test_crdt_concurrent_field_edits_and_tombstones_converge_preserving_disjoint_
         &bob_path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &original_keyfile,
             hardware_provider: Some(&bob_yk),
             target_slot_id: None,
         },
@@ -2190,7 +2250,7 @@ fn test_crdt_concurrent_field_edits_and_tombstones_converge_preserving_disjoint_
 }
 
 #[test]
-fn test_sync_bundle_rejects_wrong_vault_tampering_and_24h_hlc_drift() {
+fn test_sync_objects_reject_wrong_vault_tampering_and_24h_hlc_drift() {
     let directory = TempDir::new().unwrap();
     let source_path = directory.path().join("sync-source.vault");
     let wrong_path = directory.path().join("sync-wrong.vault");
@@ -2199,14 +2259,16 @@ fn test_sync_bundle_rejects_wrong_vault_tampering_and_24h_hlc_drift() {
     source
         .add_item(&record("sync-secret", "user", "password"))
         .unwrap();
-    let bundle = source.export_sync_bundle().unwrap();
+    let bundle = export_test_sync(&mut source);
     let mut wrong = wrong;
-    assert_authentication_failed(wrong.merge_sync_bundle(&bundle));
+    assert_authentication_failed(merge_test_sync(&mut wrong, &bundle));
     let mut tampered = bundle.clone();
-    if let Some(byte) = tampered.envelope.ciphertext.first_mut() {
+    if let Some(frame) = tampered.frames.first_mut()
+        && let Some(byte) = frame.bytes.get_mut(100)
+    {
         *byte ^= 1;
     }
-    assert_authentication_failed(source.merge_sync_bundle(&tampered));
+    assert_authentication_failed(merge_test_sync(&mut source, &tampered));
 
     let mut clock = HlcClock::new().unwrap();
     let now = 1_700_000_000_000u64;
@@ -2252,10 +2314,10 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
             &RecipientKeyBundle::from_public_key(carol.public_key()),
         )
         .unwrap();
-    let a_bundle = device_a.export_sync_bundle().unwrap();
-    let b_bundle = device_b.export_sync_bundle().unwrap();
-    device_a.merge_sync_bundle(&b_bundle).unwrap();
-    device_b.merge_sync_bundle(&a_bundle).unwrap();
+    let a_bundle = export_test_sync(&mut device_a);
+    let b_bundle = export_test_sync(&mut device_b);
+    merge_test_sync(&mut device_a, &b_bundle).unwrap();
+    merge_test_sync(&mut device_b, &a_bundle).unwrap();
 
     let bob_padded = bob
         .open_shared_payload(
@@ -2331,10 +2393,10 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
         }));
     }
 
-    let a_merged = device_a.export_sync_bundle().unwrap();
-    let b_merged = device_b.export_sync_bundle().unwrap();
-    assert_eq!(device_a.merge_sync_bundle(&b_merged).unwrap().merged, 0);
-    assert_eq!(device_b.merge_sync_bundle(&a_merged).unwrap().merged, 0);
+    let a_merged = export_test_sync(&mut device_a);
+    let b_merged = export_test_sync(&mut device_b);
+    assert_eq!(merge_test_sync(&mut device_a, &b_merged).unwrap().merged, 0);
+    assert_eq!(merge_test_sync(&mut device_b, &a_merged).unwrap().merged, 0);
     assert_eq!(
         device_a.list_shared_folders().unwrap(),
         device_b.list_shared_folders().unwrap()
@@ -2373,20 +2435,20 @@ fn test_pqc_shared_folder_invite_backup_slot_unlock_sync_and_epoch_revocation() 
     let (bob, bob_key) = init_vault(&bob_path, OLD_PASSWORD);
     let (mut carol, _carol_key) = init_vault(&carol_path, OLD_PASSWORD);
     let bob_original = derive_keyfile_slices_factor(&[bob_key.as_bytes()]).unwrap();
-    let bob_backup = derive_keyfile_slices_factor(&[b"bob-offline-folder-backup"]).unwrap();
+    let bob_backup = test_device_key(b"bob-offline-folder-backup");
     let bob_slot = bob.unlocked_via_slot_id();
     let mut bob = bob;
     bob.add_slot(
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&bob_original),
+            keyfile_factor: &bob_original,
             hardware_provider: None,
             target_slot_id: Some(bob_slot),
         },
         NewSlotEnrollment {
             label: "bob-offline-backup".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&bob_backup),
+            keyfile_factor: &bob_backup,
             yubikey: None,
             kdf_params: fast_params(),
         },
@@ -2397,7 +2459,7 @@ fn test_pqc_shared_folder_invite_backup_slot_unlock_sync_and_epoch_revocation() 
         &bob_path,
         UnlockFactors {
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&bob_backup),
+            keyfile_factor: &bob_backup,
             hardware_provider: None,
             target_slot_id: None,
         },
@@ -2778,18 +2840,15 @@ fn test_crdt_file_sync_deduplicates_unchanged_blocks_merges_concurrent_attachmen
     let login = a
         .add_item(&record("shared-login", "user", "password"))
         .unwrap();
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
     let f1 = a
         .add_file(file_input("f1.bin", b"first-content", Some(login), None))
         .unwrap();
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
     let f2 = b
         .add_file(file_input("f2.bin", b"second-content", Some(login), None))
         .unwrap();
-    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut a, &export_test_sync(&mut b)).unwrap();
     assert_eq!(a.get_file(&f1).unwrap().bytes.as_slice(), b"first-content");
     assert_eq!(a.get_file(&f2).unwrap().bytes.as_slice(), b"second-content");
 
@@ -2806,8 +2865,7 @@ fn test_crdt_file_sync_deduplicates_unchanged_blocks_merges_concurrent_attachmen
     )
     .unwrap();
     let before = block_snapshot(&b_path);
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
     assert_eq!(block_snapshot(&b_path), before);
     assert_eq!(b.get_file(&f1).unwrap().summary.filename, "renamed.bin");
 
@@ -2815,17 +2873,16 @@ fn test_crdt_file_sync_deduplicates_unchanged_blocks_merges_concurrent_attachmen
         .unwrap();
     b.replace_file(&f1, b"from-b", None, None, 1_700_000_003)
         .unwrap();
-    let a_bundle = a.export_sync_bundle().unwrap();
-    let b_bundle = b.export_sync_bundle().unwrap();
-    a.merge_sync_bundle(&b_bundle).unwrap();
-    b.merge_sync_bundle(&a_bundle).unwrap();
+    let a_bundle = export_test_sync(&mut a);
+    let b_bundle = export_test_sync(&mut b);
+    merge_test_sync(&mut a, &b_bundle).unwrap();
+    merge_test_sync(&mut b, &a_bundle).unwrap();
     assert_eq!(
         a.get_file(&f1).unwrap().bytes,
         b.get_file(&f1).unwrap().bytes
     );
     b.delete_file(&f2).unwrap();
-    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut a, &export_test_sync(&mut b)).unwrap();
     assert!(matches!(a.get_file(&f2), Err(VaultError::FileNotFound(_))));
 }
 
@@ -3064,8 +3121,7 @@ fn test_reopened_vault_hlc_monotonic_after_future_remote_sync_and_rejects_logica
     fs::copy(&a_path, &b_path).unwrap();
     let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
     let item = a.add_item(&record("before", "user", "password")).unwrap();
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
     drop(b);
     let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
     let mut edited = b.get_item(&item).unwrap();
@@ -3073,8 +3129,7 @@ fn test_reopened_vault_hlc_monotonic_after_future_remote_sync_and_rejects_logica
     let revision = b.update_item(&item, &edited).unwrap();
     assert_eq!(revision, 2);
     b.delete_item(&item).unwrap();
-    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut a, &export_test_sync(&mut b)).unwrap();
     assert!(matches!(
         a.get_item(&item),
         Err(VaultError::ItemNotFound(_))
@@ -3098,28 +3153,23 @@ fn test_single_writer_fast_forward_sync_converges_on_exact_revision_and_cleans_r
     fs::copy(&a_path, &b_path).unwrap();
     let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
     let item = a.add_item(&record("original", "user", "password")).unwrap();
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
     let mut edited = a.get_item(&item).unwrap();
     edited.title = "single-writer-edit".into();
     assert_eq!(a.update_item(&item, &edited).unwrap(), 2);
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
     assert_eq!(b.get_item(&item).unwrap().revision, 2);
-    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut a, &export_test_sync(&mut b)).unwrap();
     assert_eq!(a.get_item(&item).unwrap().revision, 2);
 
     let file = a
         .add_file(file_input("replace.bin", b"old-content", None, None))
         .unwrap();
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
     let before = block_snapshot(&b_path);
     a.replace_file(&file, b"new-content", None, None, 1_700_000_001)
         .unwrap();
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
     let after = block_snapshot(&b_path);
     assert_eq!(b.get_file(&file).unwrap().bytes.as_slice(), b"new-content");
     let before_ids: std::collections::BTreeSet<_> = before.iter().map(|row| &row.0).collect();
@@ -3388,8 +3438,7 @@ fn test_moving_login_into_shared_folder_preserves_attachment_filename_clocks_and
     let attachment = a
         .add_file(file_input("orig.bin", b"contents", Some(login), None))
         .unwrap();
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
 
     let mut rename = metadata_patch(&b, &attachment, None);
     rename.filename = "renamed-on-b.bin".into();
@@ -3405,12 +3454,9 @@ fn test_moving_login_into_shared_folder_preserves_attachment_filename_clocks_and
         metadata_patch(&a, &attachment, Some(folder)).folder_id,
         Some(folder)
     );
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
-    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
-        .unwrap();
-    b.merge_sync_bundle(&a.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
+    merge_test_sync(&mut a, &export_test_sync(&mut b)).unwrap();
+    merge_test_sync(&mut b, &export_test_sync(&mut a)).unwrap();
     for vault in [&a, &b] {
         let file = vault.get_file(&attachment).unwrap();
         assert_eq!(file.summary.filename, "renamed-on-b.bin");
@@ -3441,48 +3487,44 @@ fn test_session_hlc_stays_monotonic_when_write_follows_merge_or_compact_on_same_
     fs::copy(&a_path, &b_path).unwrap();
     let first = a.add_item(&record("first", "user", "password")).unwrap();
     let second = a.add_item(&record("second", "user", "password")).unwrap();
-    let initial = a.export_sync_bundle().unwrap();
+    let initial = export_test_sync(&mut a);
 
     let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
-    b.merge_sync_bundle(&initial).unwrap();
+    merge_test_sync(&mut b, &initial).unwrap();
     let previous_hlc = a.get_item(&first).unwrap().hlc;
     let mut edited = b.get_item(&first).unwrap();
     edited.title = "first-updated-on-fresh-handle".into();
     b.update_item(&first, &edited).unwrap();
     assert!(b.get_item(&first).unwrap().hlc > previous_hlc);
-    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut a, &export_test_sync(&mut b)).unwrap();
     assert_eq!(
         a.get_item(&first).unwrap().title,
         "first-updated-on-fresh-handle"
     );
     b.delete_item(&first).unwrap();
-    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut a, &export_test_sync(&mut b)).unwrap();
     assert!(matches!(
         a.get_item(&first),
         Err(VaultError::ItemNotFound(_))
     ));
 
-    let with_tombstone = a.export_sync_bundle().unwrap();
+    let with_tombstone = export_test_sync(&mut a);
     drop(b);
     let mut b = open_vault(&b_path, OLD_PASSWORD, &key).unwrap();
-    b.merge_sync_bundle(&with_tombstone).unwrap();
+    merge_test_sync(&mut b, &with_tombstone).unwrap();
     assert_eq!(b.compact_tombstones(0).unwrap(), 1);
     let previous_hlc = a.get_item(&second).unwrap().hlc;
     let mut edited = b.get_item(&second).unwrap();
     edited.title = "second-updated-after-compact".into();
     b.update_item(&second, &edited).unwrap();
     assert!(b.get_item(&second).unwrap().hlc > previous_hlc);
-    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut a, &export_test_sync(&mut b)).unwrap();
     assert_eq!(
         a.get_item(&second).unwrap().title,
         "second-updated-after-compact"
     );
     b.delete_item(&second).unwrap();
-    a.merge_sync_bundle(&b.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut a, &export_test_sync(&mut b)).unwrap();
     assert!(matches!(
         a.get_item(&second),
         Err(VaultError::ItemNotFound(_))
@@ -3528,6 +3570,7 @@ fn test_inspect_preauth_slots_reports_keyfile_otp_and_fido2_without_creating_vau
     assert!(!keyfile_slots[0].is_fido2);
 
     let otp_path = directory.path().join("otp.vault");
+    let otp_device_key = test_device_key(b"preauth-otp-device-key");
     let hardware = SimulatedYubiKey::new([0x31; 20], [0x32; 32], None, vec![0x33; 32]).unwrap();
     let otp = YubiKeyConfig::OtpHmacSha1 {
         slot: YubiKeyOtpSlot::Slot2,
@@ -3538,7 +3581,7 @@ fn test_inspect_preauth_slots_reports_keyfile_otp_and_fido2_without_creating_vau
         NewSlotEnrollment {
             label: "otp".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: None,
+            keyfile_factor: &otp_device_key,
             yubikey: Some((&otp, &hardware)),
             kdf_params: fast_params(),
         },
@@ -3546,12 +3589,12 @@ fn test_inspect_preauth_slots_reports_keyfile_otp_and_fido2_without_creating_vau
     .unwrap();
     let otp_slots = Vault::inspect_preauth_slots(&otp_path).unwrap();
     assert_eq!(otp_slots.len(), 1);
-    assert!(!otp_slots[0].requires_keyfile);
+    assert!(otp_slots[0].requires_keyfile);
     assert!(otp_slots[0].requires_yubikey);
     assert!(!otp_slots[0].is_fido2);
 
     let fido_path = directory.path().join("fido.vault");
-    let keyfile = derive_keyfile_slices_factor(&[b"three-factor-keyfile"]).unwrap();
+    let keyfile = test_device_key(b"three-factor-keyfile");
     let fido = YubiKeyConfig::Fido2HmacSecret {
         rp_id: "coyote.local".into(),
         credential_id: vec![0x33; 32],
@@ -3561,7 +3604,7 @@ fn test_inspect_preauth_slots_reports_keyfile_otp_and_fido2_without_creating_vau
         NewSlotEnrollment {
             label: "three-factor".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&keyfile),
+            keyfile_factor: &keyfile,
             yubikey: Some((&fido, &hardware)),
             kdf_params: fast_params(),
         },
@@ -3851,124 +3894,77 @@ fn test_recovery_qr_matrix_independent_iso_18004_decoder_covers_all_masks() {
 }
 
 #[test]
-fn test_recovery_qr_zero_oracle_roundtrip_keyfile_restoration_and_custom_binary_fallback() {
-    use coyote_vault_core::recovery_qr::{
-        QR_V6_MODULES, RECOVERY_QR_CODE_CHARS, RecoveryPassphraseMode, open_recovery_qr,
-        render_qr_unicode, seal_keyfile_bytes_to_recovery_qr,
-    };
+fn test_unified_cyq1_recovers_local_vault_without_an_offline_oracle() {
+    use coyote_vault_core::recovery_qr::{open_recovery_qr, seal_recovery_seed};
 
     let directory = TempDir::new().unwrap();
-    let path = directory.path().join("generated.vault");
-    let (vault, keyfile) = init_vault(&path, OLD_PASSWORD);
-    let bundle = seal_keyfile_bytes_to_recovery_qr(
-        &[keyfile.as_bytes()],
-        &password(OLD_PASSWORD),
-        RecoveryPassphraseMode::MasterPassword,
-        &fast_params(),
-    )
-    .unwrap();
-    assert_eq!(bundle.compact_code.len(), RECOVERY_QR_CODE_CHARS);
-    assert_eq!(bundle.qr_size, QR_V6_MODULES);
-    assert_eq!(bundle.qr_modules.len(), QR_V6_MODULES * QR_V6_MODULES);
-    assert_eq!(bundle.grouped_code.split('-').count(), 38);
-    assert!(bundle.header.can_restore_keyfile);
+    let path = directory.path().join("unified-local.vault");
+    let (mut vault, _lost_key) = init_vault(&path, OLD_PASSWORD);
+    let item = vault
+        .add_item(&record("Recovered locally", "alice", "secret"))
+        .unwrap();
+    let expected_public = vault.public_key().clone();
+    let seed = vault.recovery_seed().unwrap();
+    let bundle = seal_recovery_seed(&seed, &password(OLD_PASSWORD), &fast_params()).unwrap();
+    assert!(bundle.grouped_code.starts_with("CYQ1-"));
+    assert!(!bundle.grouped_code.contains(OLD_PASSWORD));
     assert!(
-        !render_qr_unicode(&bundle.qr_modules, bundle.qr_size)
-            .unwrap()
-            .is_empty()
+        !bundle
+            .compact_code
+            .contains(&STANDARD_NO_PAD.encode(seed.expose()))
     );
-    assert!(!bundle.compact_code.contains(keyfile.trim()));
-    for (row, column) in [(0, 0), (0, 34), (34, 0)] {
-        for offset in 0..7 {
-            assert!(bundle.qr_modules[(row + offset) * QR_V6_MODULES + column]);
-            assert!(bundle.qr_modules[(row + offset) * QR_V6_MODULES + column + 6]);
-            assert!(bundle.qr_modules[row * QR_V6_MODULES + column + offset]);
-            assert!(bundle.qr_modules[(row + 6) * QR_V6_MODULES + column + offset]);
-        }
-        assert!(bundle.qr_modules[(row + 3) * QR_V6_MODULES + column + 3]);
-    }
-
     let wrong = open_recovery_qr(&bundle.grouped_code, &password("wrong password")).unwrap();
-    let wrong_text = wrong.restorable_keyfile_bytes.unwrap();
-    assert_ne!(wrong_text.as_str(), keyfile.as_str());
-    assert_authentication_failed(Vault::open_with_factors(
-        &path,
-        UnlockFactors {
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&wrong.factor),
-            hardware_provider: None,
-            target_slot_id: None,
-        },
-    ));
+    assert_ne!(wrong.seed.expose(), seed.expose());
     let restored = open_recovery_qr(&bundle.grouped_code, &password(OLD_PASSWORD)).unwrap();
-    assert_eq!(
-        restored.restorable_keyfile_bytes.as_ref().unwrap().as_str(),
-        keyfile.as_str()
-    );
-    let unlocked = Vault::open_with_factors(
+    assert_eq!(restored.seed.expose(), seed.expose());
+    let fresh_key = test_device_key(b"fresh-local-recovery-device");
+    let recovered = Vault::recover_local_with_recovery_qr(
         &path,
-        UnlockFactors {
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&restored.factor),
-            hardware_provider: None,
-            target_slot_id: None,
-        },
-    )
-    .unwrap();
-    drop(unlocked);
-    drop(vault);
-
-    let custom_path = directory.path().join("custom.vault");
-    let custom = [0x00, 0xff, 0x42, 0x13, 0x37];
-    let custom_factor = derive_keyfile_slices_factor(&[&custom]).unwrap();
-    let _custom_vault = Vault::init_with_enrollment(
-        &custom_path,
+        &password(OLD_PASSWORD),
+        &bundle.grouped_code,
         NewSlotEnrollment {
-            label: "custom".into(),
+            label: "recovered-device".into(),
             master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&custom_factor),
+            keyfile_factor: &fresh_key,
             yubikey: None,
             kdf_params: fast_params(),
         },
     )
     .unwrap();
-    let custom_bundle = seal_keyfile_bytes_to_recovery_qr(
-        &[&custom],
-        &password(OLD_PASSWORD),
-        RecoveryPassphraseMode::SeparatePassphrase,
-        &fast_params(),
-    )
-    .unwrap();
-    assert!(!custom_bundle.header.can_restore_keyfile);
-    let custom_open =
-        open_recovery_qr(&custom_bundle.compact_code, &password(OLD_PASSWORD)).unwrap();
-    assert!(custom_open.restorable_keyfile_bytes.is_none());
-    Vault::open_with_factors(
-        &custom_path,
-        UnlockFactors {
-            master_password: &password(OLD_PASSWORD),
-            keyfile_factor: Some(&custom_open.factor),
-            hardware_provider: None,
-            target_slot_id: None,
+    assert_eq!(recovered.public_key(), &expected_public);
+    assert_eq!(
+        recovered.get_item(&item).unwrap().title,
+        "Recovered locally"
+    );
+    assert!(
+        recovered
+            .list_slots()
+            .unwrap()
+            .iter()
+            .all(|slot| slot.requires_keyfile)
+    );
+    assert_authentication_failed(Vault::recover_local_with_recovery_qr(
+        &path,
+        &password("wrong password"),
+        &bundle.grouped_code,
+        NewSlotEnrollment {
+            label: "invalid".into(),
+            master_password: &password("wrong password"),
+            keyfile_factor: &fresh_key,
+            yubikey: None,
+            kdf_params: fast_params(),
         },
-    )
-    .unwrap();
+    ));
 }
 
 #[test]
 fn test_recovery_qr_rejects_crc_typos_reserved_flags_and_malicious_kdf_costs_pre_argon2() {
     use coyote_vault_core::recovery_qr::{
-        RecoveryPassphraseMode, inspect_recovery_qr, open_recovery_qr,
-        seal_keyfile_bytes_to_recovery_qr,
+        inspect_recovery_qr, open_recovery_qr, seal_recovery_seed,
     };
 
-    let bundle = seal_keyfile_bytes_to_recovery_qr(
-        &[b"recovery typo test keyfile"],
-        &password(OLD_PASSWORD),
-        RecoveryPassphraseMode::MasterPassword,
-        &fast_params(),
-    )
-    .unwrap();
+    let seed = LockedKey::generate().unwrap();
+    let bundle = seal_recovery_seed(&seed, &password(OLD_PASSWORD), &fast_params()).unwrap();
     let mut typo = bundle.grouped_code.clone();
     let replacement = if typo.starts_with('A') { "B" } else { "A" };
     typo.replace_range(0..1, replacement);
@@ -4175,8 +4171,7 @@ fn test_rich_item_types_custom_fields_crdt_merge_and_zero_disk_leakage() {
     for item in [&card, &note, &identity, &ssh, &api] {
         assert!(alice.add_item(item).is_ok());
     }
-    bob.merge_sync_bundle(&alice.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut bob, &export_test_sync(&mut alice)).unwrap();
     assert_eq!(bob.list_summaries().unwrap().len(), 5);
     drop(bob);
     let reopened = open_vault(&bob_path, OLD_PASSWORD, &alice_key).unwrap();
@@ -4357,22 +4352,16 @@ fn test_password_history_rotation_crdt_conflict_capture_clear_floor_and_wal_scru
             .iter()
             .any(|entry| entry.password == loser)
     );
-    alice
-        .merge_sync_bundle(&bob.export_sync_bundle().unwrap())
-        .unwrap();
-    bob.merge_sync_bundle(&alice.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut alice, &export_test_sync(&mut bob)).unwrap();
+    merge_test_sync(&mut bob, &export_test_sync(&mut alice)).unwrap();
     assert_eq!(alice.get_item(&id).unwrap(), bob.get_item(&id).unwrap());
 
     alice.clear_password_history(&id).unwrap();
     let cleared = alice.get_item(&id).unwrap();
     assert!(cleared.password_history.is_empty());
     assert!(!cleared.history_cleared_hlc.is_zero());
-    bob.merge_sync_bundle(&alice.export_sync_bundle().unwrap())
-        .unwrap();
-    alice
-        .merge_sync_bundle(&bob.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut bob, &export_test_sync(&mut alice)).unwrap();
+    merge_test_sync(&mut alice, &export_test_sync(&mut bob)).unwrap();
     assert!(alice.get_item(&id).unwrap().password_history.is_empty());
     assert!(bob.get_item(&id).unwrap().password_history.is_empty());
     drop(alice);
@@ -4472,8 +4461,7 @@ fn test_rich_field_clock_deletion_history_fast_forward_and_clear_regressions() {
     rotated.password = "pw2".into();
     alice.update_item(&id, &rotated).unwrap();
     let before_revision = bob.get_item(&id).unwrap().revision;
-    bob.merge_sync_bundle(&alice.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut bob, &export_test_sync(&mut alice)).unwrap();
     let merged = bob.get_item(&id).unwrap();
     assert_eq!(merged.password, "pw2");
     assert_eq!(merged.password_history.len(), 1);
@@ -4497,9 +4485,7 @@ fn test_rich_field_clock_deletion_history_fast_forward_and_clear_regressions() {
     let mut peer_edit = peer.get_item(&id).unwrap();
     peer_edit.title = "concurrent peer edit".into();
     peer.update_item(&id, &peer_edit).unwrap();
-    local
-        .merge_sync_bundle(&peer.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut local, &export_test_sync(&mut peer)).unwrap();
     assert_eq!(local.get_item(&id).unwrap().title, "concurrent peer edit");
 }
 
@@ -4532,8 +4518,8 @@ fn test_hlc_boundary_65535_steps_wall_clock_and_rejects_nested_subfield_logical_
     fs::copy(&alice_path, &bob_path).unwrap();
     let mut bob = open_vault(&bob_path, OLD_PASSWORD, &key).unwrap();
     let id = alice.add_item(&record("sub-hlc", "user", "pw1")).unwrap();
-    let valid_bundle = alice.export_sync_bundle().unwrap();
-    bob.merge_sync_bundle(&valid_bundle).unwrap();
+    let valid_bundle = export_test_sync(&mut alice);
+    merge_test_sync(&mut bob, &valid_bundle).unwrap();
 
     let now_wall_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4812,9 +4798,7 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
 
 #[test]
 fn test_non_canonical_uuid_low_order_x25519_and_recovery_qr_invariants() {
-    use coyote_vault_core::recovery_qr::{
-        RecoveryPassphraseMode, encode_qr_v6_m, seal_keyfile_bytes_to_recovery_qr,
-    };
+    use coyote_vault_core::recovery_qr::{encode_qr_v6_m, seal_recovery_seed};
 
     // 1. Curve25519 non-zero order-4 low-order point ([1, 0, ..., 0]) must be rejected on public key import.
     let directory = TempDir::new().unwrap();
@@ -4832,20 +4816,9 @@ fn test_non_canonical_uuid_low_order_x25519_and_recovery_qr_invariants() {
     // 2. QR V6-M encoder rejects 155-character alphanumeric strings without panicking, and fresh salts prevent two-time pad reuse.
     assert!(encode_qr_v6_m(&"A".repeat(155)).is_err());
     let params = fast_params();
-    let qr_one = seal_keyfile_bytes_to_recovery_qr(
-        &[key.as_bytes()],
-        &password(OLD_PASSWORD),
-        RecoveryPassphraseMode::MasterPassword,
-        &params,
-    )
-    .unwrap();
-    let qr_two = seal_keyfile_bytes_to_recovery_qr(
-        &[key.as_bytes()],
-        &password(OLD_PASSWORD),
-        RecoveryPassphraseMode::MasterPassword,
-        &params,
-    )
-    .unwrap();
+    let qr_seed = LockedKey::generate().unwrap();
+    let qr_one = seal_recovery_seed(&qr_seed, &password(OLD_PASSWORD), &params).unwrap();
+    let qr_two = seal_recovery_seed(&qr_seed, &password(OLD_PASSWORD), &params).unwrap();
     assert_ne!(qr_one.compact_code, qr_two.compact_code);
 
     // 3. Non-canonical uppercase UUID in vault_items is rejected with AuthenticationFailed.
@@ -5158,8 +5131,7 @@ fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
     fs::copy(&path, &peer_path).unwrap();
     let mut vault = open_vault(&path, OLD_PASSWORD, &_key).unwrap();
     let mut peer = open_vault(&peer_path, OLD_PASSWORD, &_key).unwrap();
-    peer.merge_sync_bundle(&vault.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut peer, &export_test_sync(&mut vault)).unwrap();
     assert_eq!(
         peer.list_personal_folders().unwrap().first().unwrap().name,
         "Work Renamed Sentinel"
@@ -5259,11 +5231,8 @@ fn test_encrypted_trash_cascades_converges_and_purges_without_plaintext_leakage(
     vault.restore_item(&item_id).unwrap();
     peer.restore_item(&item_id).unwrap();
     peer.trash_item(&item_id).unwrap();
-    vault
-        .merge_sync_bundle(&peer.export_sync_bundle().unwrap())
-        .unwrap();
-    peer.merge_sync_bundle(&vault.export_sync_bundle().unwrap())
-        .unwrap();
+    merge_test_sync(&mut vault, &export_test_sync(&mut peer)).unwrap();
+    merge_test_sync(&mut peer, &export_test_sync(&mut vault)).unwrap();
     assert!(vault.get_item(&item_id).unwrap().trashed_at_unix.is_some());
     assert_eq!(
         vault.get_item(&item_id).unwrap(),
@@ -5363,8 +5332,9 @@ fn test_item_links_validate_and_preassigned_graph_import_preserves_links() {
 
 fn test_bootstrap_payload() -> coyote_vault_core::sync::BootstrapPayload {
     coyote_vault_core::sync::BootstrapPayload {
-        format_revision: 2,
+        format_revision: 1,
         sync_epoch: 1,
+        capsule_seq: 1,
         channel_root_secret: [0x51; 32],
         epoch_key: [0x52; 32],
         hybrid_identity_seed: [0x53; 32],
@@ -5373,229 +5343,241 @@ fn test_bootstrap_payload() -> coyote_vault_core::sync::BootstrapPayload {
     }
 }
 
-fn decode_test_base32(input: &str) -> Vec<u8> {
-    let alphabet = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let mut output = Vec::new();
-    let mut accumulator = 0u32;
-    let mut bits = 0u8;
-    for character in input.chars() {
-        let value = alphabet
-            .iter()
-            .position(|candidate| *candidate as char == character)
-            .unwrap() as u32;
-        accumulator = (accumulator << 5) | value;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            output.push(((accumulator >> bits) & 255) as u8);
-        }
-        accumulator &= (1u32 << bits).saturating_sub(1);
-    }
-    output
-}
-
 #[test]
-fn test_sync_recovery_key_is_crc_only_and_binary_frames_hide_metadata() {
+fn test_blind_sync_objects_have_uniform_size_and_authenticate_every_field() {
     use coyote_vault_core::sync::{
-        BootstrapKdfProfile, CAS_BLOB_BYTES, CAS_CHUNK_BYTES, SyncChannelSecrets, SyncDeltaPayload,
-        SyncRecord, decode_sync_recovery_key, encode_sync_recovery_key, open_cas_blob,
-        seal_bootstrap_capsule_with_profile, seal_cas_blob, seal_cas_chunks, seal_delta_op,
+        BootstrapKdfProfile, CAS_CHUNK_BYTES, CloudSyncFrame, SYNC_OBJECT_BYTES,
+        SyncChannelSecrets, SyncDeltaPayload, SyncRecord, bootstrap_capsule_locator,
+        new_chaff_object, open_cas_blob, open_personal_objects, personal_shard_locator,
+        seal_cas_blob, seal_delta_op,
     };
 
-    let key = [0x42; 32];
-    let encoded = encode_sync_recovery_key(&key);
-    assert!(encoded.starts_with("CYT2-"));
-    assert_eq!(encoded.len(), 76);
-    assert_eq!(encoded.matches('-').count(), 12);
-    assert_eq!(decode_sync_recovery_key(&encoded).unwrap().as_slice(), &key);
-    let compact = encoded
-        .strip_prefix("CYT2-")
-        .unwrap()
-        .chars()
-        .filter(|character| *character != '-')
-        .collect::<String>();
-    let payload = decode_test_base32(&compact);
-    assert_eq!(payload.len(), 37);
-    assert_eq!(payload[0], 2);
-    assert_eq!(&payload[1..33], &key);
-    assert_eq!(
-        u32::from_le_bytes(payload[33..37].try_into().unwrap()),
-        test_crc32(&payload[..33])
-    );
-    assert_eq!(test_crc32(b"123456789"), 0xCBF4_3926);
-
-    let mut typo = compact.clone().into_bytes();
-    typo[9] = if typo[9] == b'0' { b'1' } else { b'0' };
-    let typo = String::from_utf8(typo).unwrap();
-    assert!(matches!(
-        decode_sync_recovery_key(&format!("CYT2-{typo}")),
-        Err(VaultError::InvalidSyncRecoveryKey)
-    ));
-    let mut transposed = compact.into_bytes();
-    transposed.swap(8, 9);
-    let transposed = String::from_utf8(transposed).unwrap();
-    assert!(matches!(
-        decode_sync_recovery_key(&format!("CYT2-{transposed}")),
-        Err(VaultError::InvalidSyncRecoveryKey)
-    ));
-    assert!(matches!(
-        decode_sync_recovery_key("CYT2-AAAA"),
-        Err(VaultError::InvalidSyncRecoveryKey)
-    ));
-
+    let recovery = [0x42; 32];
     let capsule = seal_bootstrap_capsule_with_profile(
-        b"correct horse battery staple",
-        &key,
+        OLD_PASSWORD.as_bytes(),
+        &recovery,
         &test_bootstrap_payload(),
+        &[0x19; 16],
         BootstrapKdfProfile::Testing,
     )
     .unwrap();
-    assert_eq!(capsule.len(), 4096);
-    assert_eq!(capsule.get(..4), Some(b"COY2".as_slice()));
+    assert_eq!(capsule.bytes.len(), SYNC_OBJECT_BYTES);
+    assert_eq!(
+        bootstrap_capsule_locator(&recovery, &capsule.id, &capsule.bytes[..64]).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        open_bootstrap_capsule_with_profile(
+            OLD_PASSWORD.as_bytes(),
+            &recovery,
+            &capsule,
+            BootstrapKdfProfile::Testing,
+        )
+        .unwrap()
+        .channel_root_secret,
+        [0x51; 32]
+    );
+    for index in [0usize, 32, 64, 100, SYNC_OBJECT_BYTES - 1] {
+        let mut tampered = CloudSyncFrame {
+            id: capsule.id,
+            bytes: capsule.bytes.clone(),
+        };
+        tampered.bytes[index] ^= 1;
+        assert_authentication_failed(open_bootstrap_capsule_with_profile(
+            OLD_PASSWORD.as_bytes(),
+            &recovery,
+            &tampered,
+            BootstrapKdfProfile::Testing,
+        ));
+    }
+    assert_authentication_failed(open_bootstrap_capsule_with_profile(
+        OLD_PASSWORD.as_bytes(),
+        &recovery,
+        &CloudSyncFrame {
+            id: [0x1A; 16],
+            bytes: capsule.bytes.clone(),
+        },
+        BootstrapKdfProfile::Testing,
+    ));
 
-    let channel = SyncChannelSecrets {
-        sync_recovery_key: Zeroizing::new(key),
-        channel_root_secret: Zeroizing::new([0x61; 32]),
-        sync_epoch: 1,
-        epoch_key: Zeroizing::new([0x62; 32]),
-    };
-    let id = Uuid::new_v4();
+    let channel = SyncChannelSecrets::from_recovery_seed(&[0x61; 32]).unwrap();
     let delta = seal_delta_op(
         &channel,
         &SyncDeltaPayload {
-            op_id: *id.as_bytes(),
+            op_id: [0x22; 16],
             sync_epoch: 1,
             emitted_hlc: HlcTimestamp::default(),
             records: vec![SyncRecord {
-                id,
-                record: record("binary-delta", "alice", "secret"),
+                id: Uuid::new_v4(),
+                record: record("blind delta", "alice", "secret"),
             }],
             files: Vec::new(),
         },
     )
     .unwrap();
-    assert_eq!(delta.len(), 4096);
-    assert_eq!(delta.get(..4), Some(b"COY2".as_slice()));
-    for frame in [capsule.as_slice(), delta.as_slice()] {
-        for needle in [
-            b"\"personal\"".as_slice(),
-            b"\"sender\"".as_slice(),
-            b"\"grants\"".as_slice(),
-            b"\"epoch\"".as_slice(),
-            b"\"bootstrap\"".as_slice(),
-        ] {
-            assert!(!frame.windows(needle.len()).any(|window| window == needle));
-        }
+    assert_eq!(delta.len(), 1);
+    assert!(
+        personal_shard_locator(&channel, &delta[0].id, &delta[0].bytes[..64])
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(open_personal_objects(&channel, &delta).unwrap().len(), 1);
+    for index in [0usize, 32, 64, 100] {
+        let mut tampered = delta[0].clone();
+        tampered.bytes[index] ^= 1;
+        assert_authentication_failed(open_personal_objects(&channel, &[tampered]));
     }
+    assert_authentication_failed(open_personal_objects(
+        &channel,
+        &[CloudSyncFrame {
+            id: [0x44; 16],
+            bytes: delta[0].bytes.clone(),
+        }],
+    ));
 
-    for length in [1usize, 4_000, CAS_CHUNK_BYTES] {
+    for length in [1usize, CAS_CHUNK_BYTES] {
         let bytes = vec![0xA5; length];
         let blob = seal_cas_blob(&channel, &bytes).unwrap();
-        assert_eq!(blob.bytes.len(), CAS_BLOB_BYTES);
+        assert_eq!(blob.frame.bytes.len(), SYNC_OBJECT_BYTES);
         assert_eq!(
-            open_cas_blob(&channel, &blob.blob_id, &blob.bytes)
+            open_cas_blob(&channel, &blob.blob_id, &blob.frame)
                 .unwrap()
                 .as_slice(),
             bytes
         );
-        let duplicate = seal_cas_blob(&channel, &bytes).unwrap();
-        assert_eq!(duplicate.blob_id, blob.blob_id);
-        assert_ne!(duplicate.bytes, blob.bytes);
+        assert_eq!(
+            seal_cas_blob(&channel, &bytes).unwrap().blob_id,
+            blob.blob_id
+        );
+        for index in [0usize, 32, 64, 100] {
+            let mut tampered = blob.frame.clone();
+            tampered.bytes[index] ^= 1;
+            assert_authentication_failed(open_cas_blob(&channel, &blob.blob_id, &tampered));
+        }
     }
-    assert!(seal_cas_chunks(&channel, b"").unwrap().is_empty());
+    let chaff = new_chaff_object().unwrap();
+    assert_eq!(chaff.bytes.len(), SYNC_OBJECT_BYTES);
+    assert!(
+        personal_shard_locator(&channel, &chaff.id, &chaff.bytes[..64])
+            .unwrap()
+            .is_none()
+    );
+    for frame in [capsule, delta[0].clone(), chaff] {
+        for needle in [
+            b"\"sync_epoch\"".as_slice(),
+            b"\"personal\"".as_slice(),
+            b"\"grants\"".as_slice(),
+            b"blind delta".as_slice(),
+        ] {
+            assert!(
+                !frame
+                    .bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle)
+            );
+        }
+    }
 }
 
 #[test]
-fn test_production_bootstrap_capsule_full_cost_and_opaque_tamper_boundary() {
+fn test_multishard_checkpoint_defers_partial_groups_and_reassembles_out_of_order() {
     use coyote_vault_core::sync::{
-        BootstrapKdfProfile, blind_channel_id, open_bootstrap_capsule,
-        open_bootstrap_capsule_at_channel, open_bootstrap_capsule_with_profile,
-        seal_bootstrap_capsule,
+        PersonalSyncObject, SYNC_SHARD_PAYLOAD_BYTES, SyncChannelSecrets, SyncCheckpointPayload,
+        SyncRecord, open_personal_objects, seal_checkpoint,
     };
 
-    let recovery = [0x73; 32];
-    let wrong_recovery = [0x74; 32];
-    let capsule = seal_bootstrap_capsule(
-        OLD_PASSWORD.as_bytes(),
-        &recovery,
-        &test_bootstrap_payload(),
+    let channel = SyncChannelSecrets::from_recovery_seed(&[0x61; 32]).unwrap();
+    let mut large = record("large checkpoint", "alice", "secret");
+    large.notes = Some("N".repeat(SYNC_SHARD_PAYLOAD_BYTES * 3 + 123));
+    let expected_note_len = large.notes.as_ref().unwrap().len();
+    let id = Uuid::new_v4();
+    let frames = seal_checkpoint(
+        &channel,
+        &SyncCheckpointPayload {
+            checkpoint_id: [0x71; 16],
+            sync_epoch: 1,
+            covered_up_to_hlc: HlcTimestamp::default(),
+            superseded_op_ids: Vec::new(),
+            records: vec![SyncRecord { id, record: large }],
+            files: Vec::new(),
+        },
     )
     .unwrap();
-    assert_eq!(capsule.len(), 4096);
-    let opened = open_bootstrap_capsule(OLD_PASSWORD.as_bytes(), &recovery, &capsule).unwrap();
-    assert_eq!(opened.channel_root_secret, [0x51; 32]);
-    assert_authentication_failed(open_bootstrap_capsule_with_profile(
-        NEW_PASSWORD.as_bytes(),
-        &recovery,
-        &capsule,
-        BootstrapKdfProfile::Production,
-    ));
-    assert_authentication_failed(open_bootstrap_capsule_with_profile(
-        OLD_PASSWORD.as_bytes(),
-        &wrong_recovery,
-        &capsule,
-        BootstrapKdfProfile::Production,
-    ));
-    assert_authentication_failed(open_bootstrap_capsule_at_channel(
-        OLD_PASSWORD.as_bytes(),
-        &recovery,
-        &[0x75; 32],
-        &capsule,
-        BootstrapKdfProfile::Production,
-    ));
-    let mut tampered = capsule.clone();
-    tampered[100] ^= 1;
-    assert_authentication_failed(open_bootstrap_capsule_with_profile(
-        OLD_PASSWORD.as_bytes(),
-        &recovery,
-        &tampered,
-        BootstrapKdfProfile::Production,
-    ));
-    assert_ne!(
-        blind_channel_id(&recovery),
-        blind_channel_id(&wrong_recovery)
+    assert!(frames.len() >= 3);
+    assert!(frames.iter().all(|frame| frame.bytes.len() == 32_768));
+    assert!(
+        open_personal_objects(&channel, &frames[..1])
+            .unwrap()
+            .is_empty()
     );
+    let mut reversed = frames.clone();
+    reversed.reverse();
+    let objects = open_personal_objects(&channel, &reversed).unwrap();
+    assert_eq!(objects.len(), 1);
+    match &objects[0] {
+        PersonalSyncObject::Checkpoint {
+            payload,
+            object_ids,
+        } => {
+            assert_eq!(payload.checkpoint_id, [0x71; 16]);
+            assert_eq!(object_ids.len(), frames.len());
+            assert_eq!(
+                payload.records[0].record.notes.as_ref().unwrap().len(),
+                expected_note_len
+            );
+        }
+        _ => panic!("expected checkpoint"),
+    }
 }
 
 #[test]
-fn test_sync_binary_cross_device_independent_dek_and_cas_graph() {
+fn test_shared_folder_blind_objects_roundtrip_and_reject_tampering() {
+    let directory = TempDir::new().unwrap();
+    let (mut vault, _key) = init_vault(&directory.path().join("shared.vault"), OLD_PASSWORD);
+    let folder = vault.create_shared_folder("Private Shared Folder").unwrap();
+    let mut item = record("shared blind item", "shared-user", "shared-secret");
+    item.folder_id = Some(folder);
+    vault.add_item(&item).unwrap();
+    let bundle = vault.export_shared_folder_bundle(&folder).unwrap();
+    let anchor = vault
+        .shared_folder_record(&folder)
+        .unwrap()
+        .shared_folder
+        .as_ref()
+        .unwrap()
+        .epoch_anchor;
+    let discovery = shared_channel_discovery_key(&folder, &anchor).unwrap();
+    let group_id = [0x67; 16];
+    let frames = seal_shared_folder_objects(&discovery, &group_id, &bundle, false).unwrap();
+    assert!(frames.iter().all(|frame| frame.bytes.len() == 32_768));
+    let objects = open_shared_folder_objects(&discovery, &folder, &frames).unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].bundle, bundle);
+    let mut tampered = frames[0].clone();
+    tampered.bytes[100] ^= 1;
+    assert_authentication_failed(open_shared_folder_objects(&discovery, &folder, &[tampered]));
+}
+
+#[test]
+fn test_blind_sync_cross_device_checkpoint_and_pending_cas_reassembly() {
+    use coyote_vault_core::sync::{BootstrapKdfProfile, CloudSyncFrame};
     use std::collections::BTreeMap;
 
-    use coyote_vault_core::{
-        files::NewFileInput,
-        sync::{BootstrapKdfProfile, CloudSyncFrame, decode_sync_recovery_key},
-    };
-
     let directory = TempDir::new().unwrap();
-    let path_a = directory.path().join("a.vault");
-    let path_b = directory.path().join("b.vault");
-    let (mut alice, _alice_key) = init_vault(&path_a, OLD_PASSWORD);
-    let personal = alice.create_personal_folder("Personal Sync").unwrap();
-    let shared = alice.create_shared_folder("Shared Sync").unwrap();
+    let alice_path = directory.path().join("alice.vault");
+    let bob_path = directory.path().join("bob.vault");
+    let (mut alice, alice_key) = init_vault(&alice_path, OLD_PASSWORD);
     let target = alice
-        .add_item(&record("Link Target", "target", "target-secret"))
+        .add_item(&record("Link target", "target", "secret"))
         .unwrap();
-    let mut linked = record("Linked Login", "alice", "linked-secret");
-    linked.personal_folder_id = Some(personal);
-    linked.custom_fields.push(CustomField {
-        label: "Target".into(),
-        kind: CustomFieldKind::ItemLink,
-        value: target.to_string(),
-    });
+    let linked = record("Linked", "alice", "linked-secret");
     let linked_id = alice.add_item(&linked).unwrap();
-    let trashed = alice
-        .add_item(&record("Trashed Login", "trash", "trash-secret"))
-        .unwrap();
-    alice.trash_item(&trashed).unwrap();
-    let mut shared_record = record("Shared Login", "shared", "shared-secret");
-    shared_record.folder_id = Some(shared);
-    alice.add_item(&shared_record).unwrap();
-    let bytes = (0..(200 * 1024))
+    let bytes = (0..(CAS_CHUNK_BYTES + 17))
         .map(|index| (index % 251) as u8)
         .collect::<Vec<_>>();
-    let file_a = alice
+    let file_id = alice
         .add_file(NewFileInput {
-            filename: "graph-a.bin".into(),
+            filename: "evidence.bin".into(),
             mime_type: DEFAULT_MIME_TYPE.into(),
             notes: None,
             updated_at_unix: 1_700_000_000,
@@ -5604,260 +5586,323 @@ fn test_sync_binary_cross_device_independent_dek_and_cas_graph() {
             bytes: &bytes,
         })
         .unwrap();
-    let file_b = alice
-        .add_file(NewFileInput {
-            filename: "graph-b.bin".into(),
-            mime_type: DEFAULT_MIME_TYPE.into(),
-            notes: None,
-            updated_at_unix: 1_700_000_000,
-            folder_id: None,
-            parent_id: Some(target),
-            bytes: &bytes,
-        })
-        .unwrap();
-    let alice_factor = derive_keyfile_slices_factor(&[_alice_key.as_bytes()]).unwrap();
-    let (recovery_key, capsule) = alice
-        .init_sync_with_keyfile_and_profile(
-            OLD_PASSWORD.as_bytes(),
-            Some(&alice_factor),
+    let factor = derive_keyfile_slices_factor(&[alice_key.as_bytes()]).unwrap();
+    let pending = alice
+        .prepare_sync_capsule_compaction(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &factor,
+                hardware_provider: None,
+                target_slot_id: Some(alice.unlocked_via_slot_id()),
+            },
             BootstrapKdfProfile::Testing,
         )
         .unwrap();
-    assert_eq!(capsule.len(), 4096);
-    let resumed = alice
-        .init_sync_with_keyfile_and_profile(
-            OLD_PASSWORD.as_bytes(),
-            Some(&alice_factor),
-            BootstrapKdfProfile::Testing,
-        )
-        .unwrap();
-    assert_eq!(resumed.0, recovery_key);
-    assert_eq!(resumed.1.len(), 4096);
+    let capsule = CloudSyncFrame {
+        id: pending.object_id,
+        bytes: pending.bytes.clone(),
+    };
+    let kit = coyote_vault_core::recovery_qr::seal_recovery_seed(
+        &alice.recovery_seed().unwrap(),
+        &password(OLD_PASSWORD),
+        &fast_params(),
+    )
+    .unwrap();
+    let recovery_seed = coyote_vault_core::recovery_qr::open_recovery_qr(
+        &kit.grouped_code,
+        &password(OLD_PASSWORD),
+    )
+    .unwrap()
+    .seed;
     let checkpoint = alice.export_sync_checkpoint(&[]).unwrap();
-    assert_eq!(checkpoint.frame.len() % 16_384, 0);
-    let unique_blobs = checkpoint
-        .blobs
-        .iter()
-        .map(|blob| blob.blob_id)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(unique_blobs.len(), 4);
-    assert_eq!(checkpoint.blobs.len(), 8);
+    assert!(!checkpoint.frames.is_empty());
+    assert_eq!(checkpoint.blobs.len(), 2);
+    assert!(
+        checkpoint
+            .frames
+            .iter()
+            .all(|frame| frame.bytes.len() == 32_768)
+    );
     assert!(
         checkpoint
             .blobs
             .iter()
-            .all(|blob| blob.bytes.len() == 65_600)
-    );
-    let frame = CloudSyncFrame {
-        id: checkpoint.token.frame_id,
-        bytes: checkpoint.frame.clone(),
-    };
-    let blob_frames = checkpoint
-        .blobs
-        .iter()
-        .map(|blob| (blob.blob_id, blob.bytes.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let alice_fingerprint = alice.local_dek_fingerprint();
-    let alice_public = alice.public_key().clone();
-    let alice_shared = alice.shared_folder_record(&shared).unwrap();
-    let ciphertext_len: i64 = Connection::open(&path_a)
-        .unwrap()
-        .query_row(
-            "SELECT length(ciphertext) FROM vault_items WHERE id = ?1",
-            params![linked_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(ciphertext_len, 528);
-
-    let bob_key_bytes = generate_keyfile_bytes().unwrap();
-    let bob_key = derive_keyfile_slices_factor(&[bob_key_bytes.as_bytes()]).unwrap();
-    let mut bob = Vault::create_from_bootstrap_capsule_with_keyfile(
-        &path_b,
-        OLD_PASSWORD.as_bytes(),
-        &recovery_key,
-        &capsule,
-        fast_params(),
-        BootstrapKdfProfile::Testing,
-        Some(&bob_key),
-    )
-    .unwrap();
-    assert_ne!(bob.local_dek_fingerprint(), alice_fingerprint);
-    assert_eq!(bob.public_key(), &alice_public);
-    assert_eq!(
-        bob.sync_channel_id_hex().unwrap(),
-        alice.sync_channel_id_hex().unwrap()
-    );
-    let report = bob.merge_sync_frames(&[frame], &blob_frames).unwrap();
-    assert!(report.inserted >= 6);
-    assert_eq!(report.imported_files, 2);
-    assert_eq!(
-        bob.get_item(&linked_id).unwrap().custom_fields,
-        linked.custom_fields
-    );
-    assert_eq!(
-        bob.get_item(&trashed).unwrap().trashed_at_unix,
-        alice.get_item(&trashed).unwrap().trashed_at_unix
-    );
-    assert_eq!(bob.get_file(&file_a).unwrap().bytes.as_slice(), bytes);
-    assert_eq!(bob.get_file(&file_b).unwrap().bytes.as_slice(), bytes);
-    assert_eq!(bob.shared_folder_record(&shared).unwrap(), alice_shared);
-    assert_eq!(
-        decode_sync_recovery_key(&recovery_key).unwrap().as_slice(),
-        decode_sync_recovery_key(&recovery_key).unwrap().as_slice()
-    );
-    assert_eq!(FORMAT_VERSION, 1);
-}
-
-#[test]
-fn test_shared_folder_coy2_hides_grants_and_authenticates_frame_context() {
-    use coyote_vault_core::sync::{
-        open_shared_folder_frame, seal_shared_folder_frame, shared_channel_discovery_key,
-    };
-
-    let directory = TempDir::new().unwrap();
-    let (mut vault, _key) = init_vault(&directory.path().join("shared-coy2.vault"), OLD_PASSWORD);
-    let folder = vault.create_shared_folder("COY2 Shared").unwrap();
-    let mut item = record("Shared binary", "shared-user", "shared-secret");
-    item.folder_id = Some(folder);
-    vault.add_item(&item).unwrap();
-    let bundle = vault.export_shared_folder_bundle(&folder).unwrap();
-    let metadata = vault.shared_folder_record(&folder).unwrap();
-    let anchor = metadata.shared_folder.as_ref().unwrap().epoch_anchor;
-    let discovery = shared_channel_discovery_key(&folder, &anchor).unwrap();
-    let frame_id = *Uuid::new_v4().as_bytes();
-    let frame = seal_shared_folder_frame(&discovery, &frame_id, &bundle, false).unwrap();
-    assert_eq!(frame.len() % 4096, 0);
-    assert_eq!(frame.get(..4), Some(b"COY2".as_slice()));
-    for needle in [
-        b"\"grants\"".as_slice(),
-        b"\"recipient_grants\"".as_slice(),
-        b"COY2 Shared".as_slice(),
-    ] {
-        assert!(!frame.windows(needle.len()).any(|window| window == needle));
-    }
-    assert_eq!(
-        open_shared_folder_frame(&discovery, &frame_id, &frame, false).unwrap(),
-        bundle
-    );
-    let checkpoint = seal_shared_folder_frame(&discovery, &frame_id, &bundle, true).unwrap();
-    assert_eq!(checkpoint.len() % 16_384, 0);
-    assert_eq!(
-        open_shared_folder_frame(&discovery, &frame_id, &checkpoint, true).unwrap(),
-        bundle
-    );
-    let mut tampered = frame.clone();
-    tampered[100] ^= 1;
-    assert_authentication_failed(open_shared_folder_frame(
-        &discovery, &frame_id, &tampered, false,
-    ));
-    assert_authentication_failed(open_shared_folder_frame(
-        &[0xA4; 32],
-        &frame_id,
-        &frame,
-        false,
-    ));
-}
-
-#[test]
-fn test_checkpoint_retains_superseded_ids_and_reuses_existing_attachment_blobs() {
-    use coyote_vault_core::sync::{BootstrapKdfProfile, CloudSyncFrame};
-    use std::collections::{BTreeMap, BTreeSet};
-
-    let directory = TempDir::new().unwrap();
-    let alice_path = directory.path().join("alice.vault");
-    let bob_path = directory.path().join("bob.vault");
-    let (mut alice, key) = init_vault(&alice_path, OLD_PASSWORD);
-    let item = alice
-        .add_item(&record("Compacted item", "alice", "original-secret"))
-        .unwrap();
-    let bytes = (0..(200 * 1024))
-        .map(|index| (index % 251) as u8)
-        .collect::<Vec<_>>();
-    alice
-        .add_file(NewFileInput {
-            filename: "retained.bin".into(),
-            mime_type: DEFAULT_MIME_TYPE.into(),
-            notes: None,
-            updated_at_unix: 1_700_000_000,
-            folder_id: None,
-            parent_id: Some(item),
-            bytes: &bytes,
-        })
-        .unwrap();
-    let factor = derive_keyfile_slices_factor(&[key.as_bytes()]).unwrap();
-    let (recovery, capsule) = alice
-        .init_sync_with_keyfile_and_profile(
-            OLD_PASSWORD.as_bytes(),
-            Some(&factor),
-            BootstrapKdfProfile::Testing,
-        )
-        .unwrap();
-    let delta = alice.export_sync_delta().unwrap().unwrap();
-    alice.commit_sync_delta(&delta.token).unwrap();
-    let delta_frame = CloudSyncFrame {
-        id: delta.token.frame_id,
-        bytes: delta.frame.clone(),
-    };
-    let initial = alice.export_sync_checkpoint(&[]).unwrap();
-    let existing = initial
-        .blobs
-        .iter()
-        .map(|blob| blob.blob_id)
-        .collect::<BTreeSet<_>>();
-    assert!(!existing.is_empty());
-    let (checkpoint, referenced) = alice
-        .export_sync_checkpoint_skipping_blobs(&[delta.token.frame_id], &existing)
-        .unwrap();
-    assert!(checkpoint.blobs.is_empty());
-    assert_eq!(referenced, existing);
-    alice.commit_sync_checkpoint(&checkpoint).unwrap();
-    assert!(
-        alice
-            .sync_applied_op_ids()
-            .unwrap()
-            .contains(&delta.token.frame_id)
+            .all(|blob| blob.frame.bytes.len() == 32_768)
     );
 
+    let bob_factor = test_device_key(b"bob sync recovery");
     let mut bob = Vault::create_from_bootstrap_capsule_with_profile(
         &bob_path,
         OLD_PASSWORD.as_bytes(),
-        &recovery,
+        &recovery_seed,
         &capsule,
-        fast_params(),
-        BootstrapKdfProfile::Testing,
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: fast_params(),
+            keyfile_factor: &bob_factor,
+            profile: BootstrapKdfProfile::Testing,
+        },
     )
     .unwrap();
-    let blob_frames = initial
+    assert_ne!(bob.local_dek_fingerprint(), alice.local_dek_fingerprint());
+    assert_eq!(bob.public_key(), alice.public_key());
+    assert!(
+        bob.merge_sync_frames(&checkpoint.frames[..0], &BTreeMap::new())
+            .unwrap()
+            .applied_frames
+            == 0
+    );
+    let report = bob
+        .merge_sync_frames(&checkpoint.frames, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(report.pending_files, 1);
+    let blobs = checkpoint
         .blobs
         .iter()
-        .map(|blob| (blob.blob_id, blob.bytes.clone()))
+        .map(|blob| (blob.blob_id, blob.frame.clone()))
         .collect::<BTreeMap<_, _>>();
-    bob.merge_sync_frames(
-        &[CloudSyncFrame {
-            id: checkpoint.token.frame_id,
-            bytes: checkpoint.frame.clone(),
-        }],
-        &blob_frames,
+    bob.retry_pending_files(&blobs).unwrap();
+    assert_eq!(bob.get_file(&file_id).unwrap().bytes.as_slice(), bytes);
+    assert_eq!(
+        bob.get_item(&target).unwrap(),
+        alice.get_item(&target).unwrap()
+    );
+    let existing = checkpoint.blobs.iter().map(|blob| blob.blob_id).collect();
+    let (next, referenced) = alice
+        .export_sync_checkpoint_skipping_blobs(&[], &existing)
+        .unwrap();
+    assert!(next.blobs.is_empty());
+    assert_eq!(referenced, existing);
+}
+
+#[test]
+fn test_production_bootstrap_capsule_uses_full_argon2id_profile() {
+    let recovery = [0x73; 32];
+    let capsule = seal_bootstrap_capsule(
+        OLD_PASSWORD.as_bytes(),
+        &recovery,
+        &test_bootstrap_payload(),
     )
     .unwrap();
+    assert_eq!(capsule.bytes.len(), 32_768);
+    let opened = open_bootstrap_capsule(OLD_PASSWORD.as_bytes(), &recovery, &capsule).unwrap();
+    assert_eq!(opened.capsule_seq, 1);
+    assert_authentication_failed(open_bootstrap_capsule(
+        NEW_PASSWORD.as_bytes(),
+        &recovery,
+        &capsule,
+    ));
+}
+
+#[test]
+fn test_device_key_is_mandatory_for_creation_yubikeys_rotation_and_unlock() {
+    let directory = TempDir::new().unwrap();
+    assert!(matches!(
+        derive_keyfile_slices_factor(&[&[0u8; 64]]),
+        Err(VaultError::Crypto("invalid all-zero device key"))
+    ));
+    assert!(derive_keyfile_slices_factor(&[&[1u8; 32]]).is_err());
+    let zero_path = directory.path().join("zero.key");
+    fs::write(&zero_path, [0u8; 64]).unwrap();
+    let mut zero_factor_bytes = [0u8; 32];
+    let zero_factor = LockedKey::from_mut_array(&mut zero_factor_bytes).unwrap();
+    let missing_path = directory.path().join("missing.vault");
     assert!(
-        bob.sync_applied_op_ids()
-            .unwrap()
-            .contains(&delta.token.frame_id)
+        Vault::init_with_enrollment(
+            &missing_path,
+            NewSlotEnrollment {
+                label: "invalid".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &zero_factor,
+                yubikey: None,
+                kdf_params: fast_params(),
+            },
+        )
+        .is_err()
     );
-    assert_eq!(
-        bob.merge_sync_frames(&[delta_frame], &blob_frames)
+    assert!(!missing_path.exists());
+
+    let path = directory.path().join("mandatory.vault");
+    let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+    let factor = derive_keyfile_slices_factor(&[raw_key.as_bytes()]).unwrap();
+    let first_yubikey =
+        SimulatedYubiKey::new([0x71; 20], [0x72; 32], Some(71), vec![0x73; 32]).unwrap();
+    let first_config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot2,
+        serial: Some(71),
+    };
+    let backup = test_device_key(b"first yubikey backup");
+    vault
+        .add_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &factor,
+                hardware_provider: None,
+                target_slot_id: Some(vault.unlocked_via_slot_id()),
+            },
+            NewSlotEnrollment {
+                label: "first hardware".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &backup,
+                yubikey: Some((&first_config, &first_yubikey)),
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+    let second_yubikey =
+        SimulatedYubiKey::new([0x81; 20], [0x82; 32], Some(81), vec![0x83; 32]).unwrap();
+    let second_config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot1,
+        serial: Some(81),
+    };
+    vault
+        .add_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &factor,
+                hardware_provider: None,
+                target_slot_id: Some(vault.unlocked_via_slot_id()),
+            },
+            NewSlotEnrollment {
+                label: "second hardware".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &backup,
+                yubikey: Some((&second_config, &second_yubikey)),
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+    assert!(
+        vault
+            .list_slots()
             .unwrap()
-            .applied_frames,
-        0
+            .iter()
+            .all(|slot| slot.requires_keyfile)
     );
-    assert_eq!(bob.get_item(&item).unwrap().password, "original-secret");
-    assert_eq!(
-        bob.get_file(&bob.list_files().unwrap().first().unwrap().id)
-            .unwrap()
-            .bytes
-            .as_slice(),
-        bytes
+    assert!(
+        vault
+            .add_slot(
+                UnlockFactors {
+                    master_password: &password(OLD_PASSWORD),
+                    keyfile_factor: &factor,
+                    hardware_provider: None,
+                    target_slot_id: Some(vault.unlocked_via_slot_id())
+                },
+                NewSlotEnrollment {
+                    label: "invalid hardware".into(),
+                    master_password: &password(OLD_PASSWORD),
+                    keyfile_factor: &zero_factor,
+                    yubikey: Some((&first_config, &first_yubikey)),
+                    kdf_params: fast_params()
+                },
+            )
+            .is_err()
     );
+    drop(vault);
+    assert_authentication_failed(Vault::open_with_keyfiles(
+        &path,
+        &password(OLD_PASSWORD),
+        &[&zero_path],
+    ));
+    assert_authentication_failed(open_vault(&path, NEW_PASSWORD, &raw_key));
+
+    let mut reopened = open_vault(&path, OLD_PASSWORD, &raw_key).unwrap();
+    reopened
+        .rotate_slot_credentials(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &factor,
+                hardware_provider: None,
+                target_slot_id: Some(reopened.unlocked_via_slot_id()),
+            },
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &password(NEW_PASSWORD),
+                keyfile_factor: &factor,
+                yubikey: None,
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+    assert_authentication_failed(open_vault(&path, OLD_PASSWORD, &raw_key));
+    assert!(open_vault(&path, NEW_PASSWORD, &raw_key).is_ok());
+
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute("PRAGMA ignore_check_constraints = ON", [])
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE vault_key_slots SET factor_mask = factor_mask & ?1",
+            params![!FACTOR_KEYFILE],
+        )
+        .unwrap();
+    drop(connection);
+    assert_authentication_failed(open_vault(&path, NEW_PASSWORD, &raw_key));
+}
+
+#[test]
+fn test_header_shred_truncates_wal_and_bricks_all_credential_combinations() {
+    use coyote_vault_core::recovery_qr::seal_recovery_seed;
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("shred.vault");
+    let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+    let factor = derive_keyfile_slices_factor(&[raw_key.as_bytes()]).unwrap();
+    let yubikey = SimulatedYubiKey::new([0x91; 20], [0x92; 32], Some(91), vec![0x93; 32]).unwrap();
+    let config = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot2,
+        serial: Some(91),
+    };
+    vault
+        .add_slot(
+            UnlockFactors {
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &factor,
+                hardware_provider: None,
+                target_slot_id: Some(vault.unlocked_via_slot_id()),
+            },
+            NewSlotEnrollment {
+                label: "hardware".into(),
+                master_password: &password(OLD_PASSWORD),
+                keyfile_factor: &factor,
+                yubikey: Some((&config, &yubikey)),
+                kdf_params: fast_params(),
+            },
+        )
+        .unwrap();
+    let recovery = seal_recovery_seed(
+        &vault.recovery_seed().unwrap(),
+        &password(OLD_PASSWORD),
+        &fast_params(),
+    )
+    .unwrap();
+    let identity = Vault::inspect_preauth_identity_commitment(&path).unwrap();
+    assert_eq!(identity.len(), 48);
+    drop(vault);
+    Vault::shred_unlock_headers_at_path(&path).unwrap();
+    assert_authentication_failed(Vault::inspect_preauth_identity_commitment(&path));
+    assert_authentication_failed(open_vault(&path, OLD_PASSWORD, &raw_key));
+    assert_authentication_failed(Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: &factor,
+            hardware_provider: Some(&yubikey),
+            target_slot_id: None,
+        },
+    ));
+    assert_authentication_failed(Vault::recover_local_with_recovery_qr(
+        &path,
+        &password(OLD_PASSWORD),
+        &recovery.grouped_code,
+        NewSlotEnrollment {
+            label: "must-not-recover".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: &factor,
+            yubikey: Some((&config, &yubikey)),
+            kdf_params: fast_params(),
+        },
+    ));
+    let wal = path.with_extension("vault-wal");
+    assert!(!wal.exists() || fs::metadata(wal).unwrap().len() == 0);
 }

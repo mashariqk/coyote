@@ -1,0 +1,454 @@
+// Copyright 2026 Mashariq Khan and Coyote Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{Seek, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Instant,
+};
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use hkdf::Hkdf;
+use hmac::{KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha384;
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use coyote_vault_core::{
+    VaultError,
+    crypto::{KdfParams, MAX_MASTER_PASSWORD_BYTES, aead_open_with_subkey, aead_seal_with_subkey},
+    memory::LockedKey,
+    storage::Vault,
+};
+
+use crate::{
+    biometrics::{BiometricProvider, biometric_file, create_private_directory},
+    keychain::KeychainProvider,
+    session::Session,
+    sync_transport::{AutoSyncSettings, clear_relay_token},
+};
+
+const DISTRESS_DIRECTORY: &str = "distress";
+const MAX_ENROLLMENT_BYTES: u64 = 65_536;
+const ENROLLMENT_SUBKEY: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-subkey";
+const ENROLLMENT_AAD: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-aad:";
+const VERIFIER_INFO: &[u8] = b"coyote:v1:cnsa2:distress-pin-verifier:";
+const LOCATOR_KEY: &[u8] = b"coyote:v1:cnsa2:distress-locator";
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct DistressEnrollment {
+    version: u32,
+    #[zeroize(skip)]
+    #[serde(with = "coyote_vault_core::files::sha384_base64")]
+    identity_commitment: [u8; 48],
+    #[zeroize(skip)]
+    kdf_params: KdfParams,
+    #[serde(with = "coyote_vault_core::files::sha384_base64")]
+    verifier_hash: [u8; 48],
+    #[zeroize(skip)]
+    shred_vault_headers: bool,
+    #[zeroize(skip)]
+    known_slot_ids: Vec<Uuid>,
+    #[zeroize(skip)]
+    known_keyfile_paths: Vec<PathBuf>,
+}
+
+pub struct DistressRuntime<'a> {
+    pub state_dir: &'a Path,
+    pub keychain: &'a dyn KeychainProvider,
+    pub biometric: &'a dyn BiometricProvider,
+    pub auto_sync: &'a Mutex<AutoSyncSettings>,
+}
+
+pub fn distress_locator_id(identity_commitment: &[u8; 48]) -> Result<String, VaultError> {
+    let mut mac = <hmac::Hmac<Sha384> as KeyInit>::new_from_slice(LOCATOR_KEY)
+        .map_err(|_| VaultError::Crypto("distress locator configuration failed"))?;
+    mac.update(identity_commitment);
+    let output = mac.finalize().into_bytes();
+    let prefix = output
+        .get(..16)
+        .ok_or(VaultError::Crypto("invalid distress locator length"))?;
+    Ok(coyote_vault_core::sync::hex_lower(prefix))
+}
+
+fn enrollment_path(state_dir: &Path, locator_id: &str) -> Result<PathBuf, VaultError> {
+    if locator_id.len() != 32
+        || locator_id
+            .bytes()
+            .any(|byte| !byte.is_ascii_lowercase() && !byte.is_ascii_digit())
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(state_dir
+        .join(DISTRESS_DIRECTORY)
+        .join(format!("{locator_id}.bin")))
+}
+
+fn validate_pin(pin: &str) -> Result<(), VaultError> {
+    if !(4..=MAX_MASTER_PASSWORD_BYTES).contains(&pin.len())
+        || pin.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+    {
+        return Err(VaultError::Crypto("invalid distress PIN"));
+    }
+    Ok(())
+}
+
+fn derive_verifier(
+    pin: &str,
+    pepper: &LockedKey,
+    params: &KdfParams,
+    identity_commitment: &[u8; 48],
+) -> Result<Zeroizing<[u8; 48]>, VaultError> {
+    params.validate()?;
+    let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(48))
+        .map_err(|_| VaultError::Crypto("invalid distress Argon2id parameters"))?;
+    let argon2 = Argon2::new_with_secret(
+        pepper.expose(),
+        Algorithm::Argon2id,
+        Version::V0x13,
+        argon_params,
+    )
+    .map_err(|_| VaultError::Crypto("invalid distress Argon2id secret"))?;
+    let mut blocks = Zeroizing::new(vec![
+        argon2::Block::default();
+        argon2.params().block_count()
+    ]);
+    let mut muk = Zeroizing::new([0u8; 48]);
+    argon2
+        .hash_password_into_with_memory(
+            pin.as_bytes(),
+            &params.salt,
+            muk.as_mut_slice(),
+            blocks.as_mut_slice(),
+        )
+        .map_err(|_| VaultError::Crypto("distress Argon2id derivation failed"))?;
+    let hkdf = Hkdf::<Sha384>::new(Some(&params.salt), muk.as_slice());
+    let mut info = Vec::with_capacity(VERIFIER_INFO.len() + identity_commitment.len());
+    info.extend_from_slice(VERIFIER_INFO);
+    info.extend_from_slice(identity_commitment);
+    let mut verifier = Zeroizing::new([0u8; 48]);
+    hkdf.expand(&info, verifier.as_mut_slice())
+        .map_err(|_| VaultError::Crypto("distress verifier expansion failed"))?;
+    Ok(verifier)
+}
+
+fn enrollment_aad(locator_id: &str, identity_commitment: &[u8; 48]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(ENROLLMENT_AAD.len() + 32 + 48);
+    aad.extend_from_slice(ENROLLMENT_AAD);
+    aad.extend_from_slice(locator_id.as_bytes());
+    aad.extend_from_slice(identity_commitment);
+    aad
+}
+
+fn write_enrollment(
+    state_dir: &Path,
+    locator_id: &str,
+    pepper: &LockedKey,
+    enrollment: &DistressEnrollment,
+) -> Result<(), VaultError> {
+    let path = enrollment_path(state_dir, locator_id)?;
+    let directory = path
+        .parent()
+        .ok_or(VaultError::Crypto("invalid distress enrollment path"))?;
+    create_private_directory(directory)?;
+    if path.symlink_metadata().is_ok() {
+        return Err(VaultError::Crypto("distress PIN is already configured"));
+    }
+    let serialized =
+        Zeroizing::new(serde_json::to_vec(enrollment).map_err(|_| VaultError::Serialization)?);
+    let envelope = aead_seal_with_subkey(
+        pepper.expose(),
+        ENROLLMENT_SUBKEY,
+        &serialized,
+        &enrollment_aad(locator_id, &enrollment.identity_commitment),
+    )?;
+    let bytes =
+        Zeroizing::new(serde_json::to_vec(&envelope).map_err(|_| VaultError::Serialization)?);
+    crate::ipc::write_new_private_file(&path, &bytes)
+}
+
+fn read_enrollment(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    identity_commitment: &[u8; 48],
+) -> Result<Option<(String, DistressEnrollment)>, VaultError> {
+    let locator_id = distress_locator_id(identity_commitment)?;
+    let path = enrollment_path(state_dir, &locator_id)?;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(VaultError::Io(error)),
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() == 0
+        || metadata.len() > MAX_ENROLLMENT_BYTES
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let bytes = Zeroizing::new(fs::read(&path)?);
+    let envelope = serde_json::from_slice(&bytes).map_err(|_| VaultError::AuthenticationFailed)?;
+    let mut pepper = keychain.load_distress_pepper(&locator_id)?;
+    let pepper = LockedKey::from_mut_array(&mut pepper)?;
+    let serialized = aead_open_with_subkey(
+        pepper.expose(),
+        ENROLLMENT_SUBKEY,
+        &envelope,
+        &enrollment_aad(&locator_id, identity_commitment),
+    )?;
+    let enrollment: DistressEnrollment =
+        serde_json::from_slice(&serialized).map_err(|_| VaultError::AuthenticationFailed)?;
+    enrollment
+        .kdf_params
+        .validate()
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    if enrollment.version != 1
+        || !bool::from(enrollment.identity_commitment.ct_eq(identity_commitment))
+        || enrollment.known_slot_ids.is_empty()
+        || enrollment.known_slot_ids.len() > coyote_vault_core::storage::MAX_UNLOCK_SLOTS
+        || enrollment.known_keyfile_paths.len() > 128
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(Some((locator_id, enrollment)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn set_distress_pin(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    vault_path: &Path,
+    current_master_password: &str,
+    distress_pin: &str,
+    shred_vault_headers: bool,
+    kdf_params: KdfParams,
+    known_slot_ids: Vec<Uuid>,
+    known_keyfile_paths: Vec<PathBuf>,
+) -> Result<(), VaultError> {
+    validate_pin(distress_pin)?;
+    if !bool::from(
+        distress_pin
+            .as_bytes()
+            .ct_eq(current_master_password.as_bytes()),
+    ) {
+        let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
+        let locator_id = distress_locator_id(&identity_commitment)?;
+        let mut random = Zeroizing::new([0u8; 32]);
+        getrandom::fill(random.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+        let pepper = LockedKey::from_mut_array(&mut random)?;
+        let verifier = derive_verifier(distress_pin, &pepper, &kdf_params, &identity_commitment)?;
+        let enrollment = DistressEnrollment {
+            version: 1,
+            identity_commitment,
+            kdf_params,
+            verifier_hash: *verifier,
+            shred_vault_headers,
+            known_slot_ids,
+            known_keyfile_paths,
+        };
+        keychain.store_distress_pepper(&locator_id, pepper.expose())?;
+        if let Err(error) = write_enrollment(state_dir, &locator_id, &pepper, &enrollment) {
+            let _ = keychain.delete_distress_pepper(&locator_id);
+            return Err(error);
+        }
+        return Ok(());
+    }
+    Err(VaultError::Crypto(
+        "distress PIN must differ from the Master Password",
+    ))
+}
+
+pub fn clear_distress_pin(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    vault_path: &Path,
+) -> Result<(), VaultError> {
+    let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
+    let Some((locator_id, _)) = read_enrollment(state_dir, keychain, &identity_commitment)? else {
+        return Ok(());
+    };
+    keychain.delete_distress_pepper(&locator_id)?;
+    remove_secret_file(&enrollment_path(state_dir, &locator_id)?)
+}
+
+pub fn configuration_status(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    vault_path: &Path,
+) -> Result<(bool, bool), VaultError> {
+    let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
+    Ok(read_enrollment(state_dir, keychain, &identity_commitment)?
+        .map(|(_, enrollment)| (true, enrollment.shred_vault_headers))
+        .unwrap_or((false, false)))
+}
+
+pub fn reject_distress_password(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    vault_path: &Path,
+    proposed_password: &str,
+) -> Result<(), VaultError> {
+    let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
+    let Some((locator_id, enrollment)) =
+        read_enrollment(state_dir, keychain, &identity_commitment)?
+    else {
+        return Ok(());
+    };
+    let mut random = keychain.load_distress_pepper(&locator_id)?;
+    let pepper = LockedKey::from_mut_array(&mut random)?;
+    let verifier = derive_verifier(
+        proposed_password,
+        &pepper,
+        &enrollment.kdf_params,
+        &identity_commitment,
+    )?;
+    if bool::from(verifier.as_slice().ct_eq(&enrollment.verifier_hash)) {
+        return Err(VaultError::Crypto(
+            "new Master Password must differ from the distress PIN",
+        ));
+    }
+    Ok(())
+}
+
+fn remove_secret_file(path: &Path) -> Result<(), VaultError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(VaultError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Ok(());
+    }
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    let length = file.metadata()?.len();
+    file.rewind()?;
+    let zeros = Zeroizing::new([0u8; 65_536]);
+    let mut remaining = length;
+    while remaining > 0 {
+        let count = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(0);
+        let chunk = zeros
+            .get(..count)
+            .ok_or(VaultError::Crypto("invalid distress wipe length"))?;
+        file.write_all(chunk)?;
+        remaining = remaining.saturating_sub(count as u64);
+    }
+    file.sync_all()?;
+    drop(file);
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+fn path_within(path: &Path, directory: &Path) -> bool {
+    if path.starts_with(directory) {
+        return true;
+    }
+    match (fs::canonicalize(path), fs::canonicalize(directory)) {
+        (Ok(path), Ok(directory)) => path.starts_with(directory),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_and_execute_distress(
+    runtime: &DistressRuntime<'_>,
+    session: &mut Session,
+    vault_path: &Path,
+    candidate: &str,
+    requested_keyfile_paths: &[PathBuf],
+    default_keyfile_path: Option<&Path>,
+    now: Instant,
+) -> Result<bool, VaultError> {
+    if !(4..=MAX_MASTER_PASSWORD_BYTES).contains(&candidate.len()) {
+        return Ok(false);
+    }
+    let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
+    let Some((locator_id, enrollment)) =
+        read_enrollment(runtime.state_dir, runtime.keychain, &identity_commitment)?
+    else {
+        return Ok(false);
+    };
+    let mut pepper_bytes = runtime.keychain.load_distress_pepper(&locator_id)?;
+    let pepper = LockedKey::from_mut_array(&mut pepper_bytes)?;
+    let verifier = derive_verifier(
+        candidate,
+        &pepper,
+        &enrollment.kdf_params,
+        &identity_commitment,
+    )
+    .map_err(|_| VaultError::AuthenticationFailed)?;
+    if !bool::from(verifier.as_slice().ct_eq(&enrollment.verifier_hash)) {
+        return Ok(false);
+    }
+
+    let active_paths = session
+        .protected_paths(now)
+        .map(|(_, paths)| paths)
+        .unwrap_or_default();
+    let auto_sync = runtime
+        .auto_sync
+        .lock()
+        .map(|settings| settings.clone())
+        .unwrap_or_default();
+    let _ = session.lock(true, now);
+    let mut slot_ids = enrollment
+        .known_slot_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if let Ok(slots) = Vault::inspect_preauth_slots(vault_path) {
+        slot_ids.extend(slots.into_iter().map(|slot| slot.slot_id));
+    }
+    for slot_id in slot_ids {
+        let _ = runtime.keychain.delete_slot_key(&slot_id);
+        let _ = runtime.biometric.delete_biometric_secret(&slot_id);
+        let _ = remove_secret_file(&biometric_file(runtime.state_dir, &slot_id));
+    }
+    let mut paths = enrollment.known_keyfile_paths.clone();
+    paths.extend(active_paths);
+    paths.extend_from_slice(requested_keyfile_paths);
+    if let Some(path) = default_keyfile_path {
+        paths.push(path.to_path_buf());
+    }
+    paths.push(vault_path.with_extension("key"));
+    if let Some(parent) = vault_path.parent() {
+        paths.push(parent.join("coyote.key"));
+    }
+    paths.push(runtime.state_dir.join("coyote.key"));
+    for path in paths {
+        if auto_sync
+            .sync_dir
+            .as_ref()
+            .is_some_and(|sync_dir| path_within(&path, sync_dir))
+        {
+            continue;
+        }
+        let _ = remove_secret_file(&path);
+    }
+    let _ = clear_relay_token(runtime.keychain);
+    if let Ok(mut settings) = runtime.auto_sync.lock() {
+        *settings = AutoSyncSettings::default();
+    }
+    let _ = remove_secret_file(&runtime.state_dir.join("auto-sync.json"));
+    if enrollment.shred_vault_headers {
+        let _ = Vault::shred_unlock_headers_at_path(vault_path);
+    }
+    let _ = runtime.keychain.delete_distress_pepper(&locator_id);
+    let _ = remove_secret_file(&enrollment_path(runtime.state_dir, &locator_id)?);
+    Err(VaultError::AuthenticationFailed)
+}

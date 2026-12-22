@@ -13,7 +13,6 @@ use coyote_vault_core::{
     envelope::{pad_payload, unpad_payload},
     keyfile::{MAX_KEYFILE_BYTES, derive_keyfiles_factor},
     memory::LockedKey,
-    recovery_qr::open_recovery_qr,
     storage::{FORMAT_VERSION, UnlockFactors, Vault},
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -243,6 +242,8 @@ impl Session {
             last_synced_unix: None,
             sync_initialized: false,
             sync_capsule_rekey_pending: false,
+            distress_pin_configured: false,
+            distress_shreds_vault_headers: false,
         };
         match &self.state {
             State::ColdLocked => {}
@@ -304,14 +305,14 @@ impl Session {
                 .collect::<Vec<_>>();
             match derive_keyfiles_factor(&refs) {
                 Ok(factor) => Some(factor),
-                Err(error)
+                Err(_)
                     if self.keychain.is_available()
                         && explicit_paths.iter().any(|path| !path.is_file()) =>
                 {
-                    explicit_error = Some(error);
+                    explicit_error = Some(VaultError::AuthenticationFailed);
                     None
                 }
-                Err(error) => return Err(error),
+                Err(_) => return Err(VaultError::AuthenticationFailed),
             }
         };
         let fallback_path = if explicit.is_none() {
@@ -351,7 +352,7 @@ impl Session {
                     &vault_path,
                     UnlockFactors {
                         master_password: &master_password,
-                        keyfile_factor: Some(&factor),
+                        keyfile_factor: &factor,
                         hardware_provider: if use_yubikey || yubikey_serial.is_some() {
                             Some(provider.as_ref())
                         } else {
@@ -378,11 +379,14 @@ impl Session {
         if let Some(error) = explicit_error {
             return Err(error);
         }
-        let vault = Vault::open_with_default_keyfile_fallback(
+        let keyfile = explicit
+            .or(fallback)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let vault = Vault::open_with_factors(
             &vault_path,
             UnlockFactors {
                 master_password: &master_password,
-                keyfile_factor: explicit.as_ref(),
+                keyfile_factor: &keyfile,
                 hardware_provider: if use_yubikey || yubikey_serial.is_some() {
                     Some(provider.as_ref())
                 } else {
@@ -390,18 +394,13 @@ impl Session {
                 },
                 target_slot_id,
             },
-            fallback.as_ref(),
         )?;
-        let requires_keyfile = vault.unlocked_slot_requires_keyfile();
-        let (keyfile_factor, active_keyfile_paths) = if !requires_keyfile {
-            (None, Vec::new())
-        } else if let Some(explicit) = explicit {
-            (Some(explicit), explicit_paths)
-        } else if let (Some(fallback), Some(path)) = (fallback, fallback_path) {
-            (Some(fallback), vec![path])
+        let active_keyfile_paths = if !explicit_paths.is_empty() {
+            explicit_paths
         } else {
-            (None, Vec::new())
+            fallback_path.into_iter().collect()
         };
+        let keyfile_factor = Some(keyfile);
         let (slot_id, item_count) = self.adopt_vault(
             vault,
             vault_path,
@@ -421,13 +420,12 @@ impl Session {
         vault_path: PathBuf,
         master_password: SensitiveString,
         qr_code: SensitiveString,
-        qr_passphrase: Option<SensitiveString>,
         restore_keyfile_path: Option<PathBuf>,
         enroll_in_keychain: bool,
-        use_yubikey: bool,
+        _use_yubikey: bool,
         yubikey_serial: Option<u32>,
         fido2_pin: Option<SensitiveString>,
-        target_slot_id: Option<Uuid>,
+        _target_slot_id: Option<Uuid>,
         runtime_dir: &Path,
         now: Instant,
     ) -> Result<(Uuid, usize, Option<PathBuf>, bool), VaultError> {
@@ -470,55 +468,35 @@ impl Session {
                 ));
             }
         }
-        let effective_qr_secret = qr_passphrase
-            .as_ref()
-            .filter(|passphrase| !passphrase.as_str().is_empty())
-            .unwrap_or(&master_password);
-        let unmasked = open_recovery_qr(
-            qr_code.as_str(),
-            &SecretString::from(effective_qr_secret.as_str().to_owned()),
-        )?;
-        let pin = fido2_pin
-            .as_ref()
-            .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
-        let provider = self.hardware_factory.create(yubikey_serial, pin);
+        let generated = coyote_vault_core::keyfile::generate_keyfile_bytes()?;
+        let factor =
+            coyote_vault_core::keyfile::derive_keyfile_slices_factor(&[generated.as_bytes()])?;
         let password = SecretString::from(master_password.as_str().to_owned());
-        let vault = Vault::open_with_factors(
+        let vault = Vault::recover_local_with_recovery_qr(
             &vault_path,
-            UnlockFactors {
+            &password,
+            qr_code.as_str(),
+            coyote_vault_core::storage::NewSlotEnrollment {
+                label: "recovered-device".into(),
                 master_password: &password,
-                keyfile_factor: Some(&unmasked.factor),
-                hardware_provider: if use_yubikey || yubikey_serial.is_some() {
-                    Some(provider.as_ref())
-                } else {
-                    None
-                },
-                target_slot_id,
+                keyfile_factor: &factor,
+                yubikey: None,
+                kdf_params: coyote_vault_core::crypto::KdfParams::new_default()?,
             },
         )?;
         let slot_id = vault.unlocked_via_slot_id();
         if enroll_in_keychain {
-            let bytes = unmasked.restorable_keyfile_bytes.as_ref().ok_or_else(|| {
-                VaultError::InvalidKeyfile(
-                    "this QR encodes a custom binary keyfile factor and cannot be enrolled in the OS keychain".into(),
-                )
-            })?;
-            self.keychain.store_slot_key(&slot_id, bytes.as_str())?;
+            self.keychain.store_slot_key(&slot_id, generated.as_str())?;
         }
         if let Some(destination) = &restore_keyfile_path {
-            let bytes = unmasked.restorable_keyfile_bytes.as_ref().ok_or_else(|| {
-                VaultError::InvalidKeyfile(
-                    "this QR encodes a custom binary keyfile factor; unlock without restore and create a new Backup Keyfile in Security".into(),
-                )
-            })?;
-            write_new_private_file(destination, bytes.as_bytes())?;
+            write_new_private_file(destination, generated.as_bytes())?;
         }
         let active_keyfile_paths = restore_keyfile_path.iter().cloned().collect();
         let (slot_id, item_count) = self.adopt_vault(
             vault,
             vault_path,
             password,
-            Some(unmasked.factor),
+            Some(factor),
             active_keyfile_paths,
             fido2_pin,
             yubikey_serial,
@@ -701,7 +679,7 @@ impl Session {
                 &vault_path,
                 UnlockFactors {
                     master_password: &password,
-                    keyfile_factor: keyfile.as_ref(),
+                    keyfile_factor: &keyfile.ok_or(VaultError::AuthenticationFailed)?,
                     hardware_provider: if requires_yubikey {
                         Some(provider.as_ref())
                     } else {
@@ -734,6 +712,17 @@ impl Session {
             self.state = State::ColdLocked;
         }
         outcome
+    }
+
+    pub fn set_soft_lock_policy(&mut self, allow_soft_lock: bool) {
+        self.allow_soft_biometric = allow_soft_lock;
+        if !allow_soft_lock {
+            if matches!(self.state, State::SoftLocked { .. }) {
+                self.state = State::ColdLocked;
+            } else {
+                self.clear_soft_capsule();
+            }
+        }
     }
 
     pub fn clear_soft_capsule(&mut self) {

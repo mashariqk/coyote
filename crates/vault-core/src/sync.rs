@@ -16,7 +16,6 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
-    crypto::DerivedAeadEnvelope,
     envelope::{PasswordHistoryEntry, RecordKind, VaultRecord, normalize_password_history},
     memory::LockedKey,
 };
@@ -459,13 +458,6 @@ impl Drop for SyncWirePayload {
             file.data_base64.zeroize();
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EncryptedSyncBundle {
-    pub version: u32,
-    pub envelope: DerivedAeadEnvelope,
 }
 
 pub fn pad_sync_bytes(plaintext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, VaultError> {

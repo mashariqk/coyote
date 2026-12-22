@@ -524,6 +524,7 @@ name = "coyote-vault-daemon"
 version = "0.2.2"
 dependencies = [
  "anyhow",
+ "argon2",
  "base64 0.23.1",
  "clap",
  "coyote-vault-core",
@@ -531,6 +532,8 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "hex",
+ "hkdf",
+ "hmac",
  "libc",
  "rpassword",
  "secrecy",

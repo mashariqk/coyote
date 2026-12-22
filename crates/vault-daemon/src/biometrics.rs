@@ -282,7 +282,7 @@ pub fn enroll_biometric_slot(
             NewSlotEnrollment {
                 label: format!("biometric:{device_label}"),
                 master_password: &master_password,
-                keyfile_factor: Some(&keyfile_factor),
+                keyfile_factor: &keyfile_factor,
                 yubikey,
                 kdf_params,
             },
@@ -380,7 +380,7 @@ pub(crate) fn unlock_with_biometric_slot_for_session(
                 vault_path,
                 UnlockFactors {
                     master_password: &password,
-                    keyfile_factor: Some(&keyfile_factor),
+                    keyfile_factor: &keyfile_factor,
                     hardware_provider: if requires_yubikey {
                         hardware_provider
                     } else {

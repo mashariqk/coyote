@@ -178,6 +178,55 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
 }
 
 #[test]
+fn test_legacy_sync_recovery_and_device_key_removal_paths_are_absent() {
+    let root = workspace();
+    if !is_monorepo(&root) {
+        return;
+    }
+    let mut paths = Vec::new();
+    for directory in [
+        "crates/vault-core/src",
+        "crates/vault-daemon/src",
+        "crates/vault-cli/src",
+        "apps/coyote-desktop/src-tauri/src",
+        "apps/coyote-desktop/ui",
+    ] {
+        paths.extend(all_files(&root.join(directory)));
+    }
+    for path in paths {
+        let source = fs::read_to_string(&path).unwrap();
+        for forbidden in [
+            "COY2",
+            ".cys",
+            "CYT1",
+            "CYT2",
+            "Coy2Directory",
+            "EncryptedSyncBundle",
+            "TransportBundleEnvelope",
+            "SyncChannelKind",
+            "ExportSyncRecoveryKit",
+            "SyncRecoveryKitExported",
+            "export_sync_recovery_kit",
+            "RotateSyncChannel",
+            "rotate_sync_channel",
+            "encode_sync_recovery_key",
+            "decode_sync_recovery_key",
+            "RemoveKeyfile",
+            "RemoveDeviceKey",
+            "UnpairDeviceKey",
+            "ForgetDeviceKey",
+            "remove_keyfile",
+            "remove_device_key",
+            "unpair_device_key",
+            "forget_device_key",
+            "--no-key-file",
+        ] {
+            assert!(!source.contains(forbidden), "{forbidden} found in {path:?}");
+        }
+    }
+}
+
+#[test]
 fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     assert_eq!(FORMAT_VERSION, 1);
     const {
@@ -196,13 +245,13 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
 
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("schema.vault");
-    let keyfile = derive_keyfile_slices_factor(&[b"schema-test-keyfile"]).unwrap();
+    let keyfile = test_device_key(b"schema-test-keyfile");
     let vault = Vault::init_with_enrollment(
         &path,
         NewSlotEnrollment {
             label: "primary".into(),
             master_password: &secrecy::SecretString::from("test password"),
-            keyfile_factor: Some(&keyfile),
+            keyfile_factor: &keyfile,
             yubikey: None,
             kdf_params: KdfParams::new_for_testing().unwrap(),
         },
@@ -272,6 +321,14 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     ] {
         assert!(!raw.windows(needle.len()).any(|window| window == needle));
     }
+}
+
+fn test_device_key(label: &[u8]) -> coyote_vault_core::memory::LockedKey {
+    let mut raw = [0u8; 64];
+    for (slot, byte) in raw.iter_mut().zip(label.iter().cycle()) {
+        *slot = *byte;
+    }
+    derive_keyfile_slices_factor(&[&raw]).unwrap()
 }
 
 fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
