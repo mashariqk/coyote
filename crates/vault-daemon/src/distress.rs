@@ -238,11 +238,7 @@ fn write_enrollment(
     let temporary = directory.join(format!(".{locator_id}.{}.tmp", Uuid::new_v4()));
     let outcome = (|| {
         crate::ipc::write_new_private_file(&temporary, &bytes)?;
-        #[cfg(windows)]
-        if destination.exists() {
-            fs::remove_file(&destination)?;
-        }
-        fs::rename(&temporary, &destination)?;
+        crate::atomic_fs::replace_file(&temporary, &destination)?;
         Ok(())
     })();
     if outcome.is_err() {
@@ -411,23 +407,59 @@ fn remove_secret_file(path: &Path) -> Result<(), VaultError> {
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Ok(());
     }
-    let mut file = fs::OpenOptions::new().write(true).open(path)?;
-    let length = file.metadata()?.len();
-    file.rewind()?;
-    let zeros = Zeroizing::new([0u8; 65_536]);
-    let mut remaining = length;
-    while remaining > 0 {
-        let count = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(0);
-        let chunk = zeros
-            .get(..count)
-            .ok_or(VaultError::Crypto("invalid distress wipe length"))?;
-        file.write_all(chunk)?;
-        remaining = remaining.saturating_sub(count as u64);
+    // Clear any read-only bit best-effort before overwriting/unlinking so read-only `.key` files
+    // are both zero-wiped and unlinked (Windows `DeleteFileW` also rejects `FILE_ATTRIBUTE_READONLY`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    file.sync_all()?;
-    drop(file);
-    fs::remove_file(path)?;
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let mut perms = metadata.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    // Best-effort zero overwrite first; even if the file still cannot be opened for writing we
+    // unlink it below, because removing the name is what makes the key unavailable to unlock.
+    let overwrite = (|| -> Result<(), VaultError> {
+        let mut file = fs::OpenOptions::new().write(true).open(path)?;
+        let length = file.metadata()?.len();
+        file.rewind()?;
+        let zeros = Zeroizing::new([0u8; 65_536]);
+        let mut remaining = length;
+        while remaining > 0 {
+            let count = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(0);
+            let chunk = zeros
+                .get(..count)
+                .ok_or(VaultError::Crypto("invalid distress wipe length"))?;
+            file.write_all(chunk)?;
+            remaining = remaining.saturating_sub(count as u64);
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    let removal = match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(VaultError::Io(error)),
+    };
+    removal.and(match overwrite {
+        // The name is gone, which is what matters for unlock; a failed overwrite of a file we
+        // could not open for writing is not a reason to keep the distress enrollment.
+        Err(_) if fs::symlink_metadata(path).is_err() => Ok(()),
+        other => other,
+    })
+}
+
+/// Returns `true` when `path` still names a regular (non-symlink) file after a wipe attempt,
+/// i.e. device-key material may still be usable from it.
+fn secret_file_survives(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
 }
 
 /// Evaluates `candidate` against any enrolled Distress PIN **before** normal slot authentication.
@@ -435,6 +467,19 @@ fn remove_secret_file(path: &Path) -> Result<(), VaultError> {
 /// On constant-time match, wipes local Keychain slot keys, biometric secrets/files, local `.key`
 /// files (never touching `<data_dir>`), relay tokens, optional SQLite unlock headers, and its own
 /// distress verifier, then returns `Err(VaultError::AuthenticationFailed)`.
+///
+/// # Failure handling (never "fail open")
+/// Every cleanup step is attempted even if an earlier one fails, and each credential deletion is
+/// **verified** afterwards (Keychain entry absent, `.bio`/`.key` file no longer present):
+/// - If any device-key material survives, the local cache's unlock headers are shredded anyway,
+///   even when header shredding was not selected. The cache is only a device-local copy; the
+///   vault stays fully recoverable from the Vault Data Folder with the `CYQ1` kit, so bricking it
+///   is the safe outcome when a credential could not be destroyed.
+/// - The distress pepper and verifier are destroyed **only** once the device is provably bricked
+///   (all credentials destroyed and any requested shred done, or a forced shred succeeded).
+///   Otherwise they are kept so the next Distress PIN entry retries the remaining cleanup.
+///
+/// The caller always receives the same opaque error so an observer cannot tell what happened.
 #[allow(clippy::too_many_arguments)]
 pub fn check_and_execute_distress(
     runtime: &DistressRuntime<'_>,
@@ -481,7 +526,8 @@ pub fn check_and_execute_distress(
         paused.store(true, Ordering::SeqCst);
     }
 
-    // 2. Wipe all OS Keychain slot keys and biometric split-secrets/files.
+    // 2. Wipe all OS Keychain slot keys and biometric split-secrets/files, verifying each.
+    let mut credentials_survive = false;
     let mut slot_ids = enrollment
         .known_slot_ids
         .iter()
@@ -491,9 +537,21 @@ pub fn check_and_execute_distress(
         slot_ids.extend(slots.into_iter().map(|slot| slot.slot_id));
     }
     for slot_id in slot_ids {
-        let _ = runtime.keychain.delete_slot_key(&slot_id);
+        let keychain_deleted = runtime.keychain.delete_slot_key(&slot_id).is_ok();
+        // When the keychain is reachable, trust its own view; otherwise trust the delete result.
+        let keychain_survives = if runtime.keychain.is_available() {
+            runtime.keychain.has_slot_key(&slot_id)
+        } else {
+            !keychain_deleted
+        };
+        credentials_survive |= keychain_survives;
+        // The OS-held biometric secret is useless without the device `.bio` half, so the `.bio`
+        // file is the half we must provably destroy; the OS secret is deleted best-effort
+        // (providers report "not found" as an error for slots that never had one).
         let _ = runtime.biometric.delete_biometric_secret(&slot_id);
-        let _ = remove_secret_file(&biometric_file(runtime.state_dir, &slot_id));
+        let bio_path = biometric_file(runtime.state_dir, &slot_id);
+        let _ = remove_secret_file(&bio_path);
+        credentials_survive |= secret_file_survives(&bio_path);
     }
 
     // 3. Zero-wipe and unlink local .key files while strictly protecting all Vault Data Folders.
@@ -529,19 +587,28 @@ pub fn check_and_execute_distress(
             continue;
         }
         let _ = remove_secret_file(&path);
+        credentials_survive |= secret_file_survives(&path);
     }
 
     // 4. Clear local relay bearer tokens.
     let _ = clear_relay_token(runtime.keychain);
 
-    // 5. Optionally shred local SQLite cache unlock headers and key slots in-place.
-    if enrollment.shred_vault_headers {
-        let _ = Vault::shred_unlock_headers_at_path(vault_path);
-    }
+    // 5. Shred local SQLite cache unlock headers in-place when requested, and ALWAYS when any
+    //    device credential survived step 2/3 (the guaranteed last line of defense).
+    let shred_required = enrollment.shred_vault_headers || credentials_survive;
+    let shredded = shred_required && Vault::shred_unlock_headers_at_path(vault_path).is_ok();
+    let bricked = if credentials_survive {
+        shredded
+    } else {
+        !enrollment.shred_vault_headers || shredded
+    };
 
-    // 6. Self-destruct distress pepper and verifier enrollment file.
-    let _ = delete_pepper(runtime.state_dir, runtime.keychain, &locator_id);
-    let _ = remove_secret_file(&enrollment_path(runtime.state_dir, &locator_id)?);
+    // 6. Self-destruct distress pepper and verifier only once the device is provably bricked;
+    //    otherwise keep them so the next Distress PIN entry retries the remaining cleanup.
+    if bricked {
+        let _ = delete_pepper(runtime.state_dir, runtime.keychain, &locator_id);
+        let _ = remove_secret_file(&enrollment_path(runtime.state_dir, &locator_id)?);
+    }
 
     Err(VaultError::AuthenticationFailed)
 }

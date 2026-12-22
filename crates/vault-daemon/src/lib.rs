@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod atomic_fs;
 pub mod biometrics;
 pub mod distress;
 pub mod export_vault;

@@ -6440,3 +6440,82 @@ fn test_security_state_incident_forensics_zero_plaintext_on_disk_and_rotation_tr
         Some(snoozed_until + 99)
     );
 }
+
+#[test]
+fn test_sync_binary_saturating_helpers_and_provable_local_chaff_persistence() {
+    use coyote_vault_core::sync::{
+        SYNC_OBJECT_BYTES_V1, max_cas_chunk_bytes, max_shard_slice_bytes, sync_inner_bytes,
+    };
+
+    // Unvalidated small block sizes saturate cleanly to zero instead of underflowing.
+    for tiny in [0u32, 1, 91] {
+        assert_eq!(sync_inner_bytes(tiny), 0);
+    }
+    for tiny in [0u32, 1, 96] {
+        assert_eq!(max_cas_chunk_bytes(tiny), 0);
+    }
+    for tiny in [0u32, 1, 164] {
+        assert_eq!(max_shard_slice_bytes(tiny), 0);
+    }
+    assert_eq!(sync_inner_bytes(SYNC_OBJECT_BYTES_V1), 524_196);
+    assert_eq!(max_cas_chunk_bytes(SYNC_OBJECT_BYTES_V1), 524_191);
+    assert_eq!(max_shard_slice_bytes(SYNC_OBJECT_BYTES_V1), 524_123);
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("local-chaff.vault");
+    let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+    let channel_hex = vault
+        .sync_state()
+        .unwrap()
+        .channel
+        .blind_channel_id_hex()
+        .unwrap();
+    assert!(vault.sync_local_chaff_ids(&channel_hex).unwrap().is_empty());
+
+    let c1 = [0xA1; 16];
+    let c2 = [0xB2; 16];
+    let c3 = [0xC3; 16];
+    let c4 = [0xD4; 16];
+    vault
+        .record_sync_pool_maintenance(&channel_hex, &[c1, c2, c3], &[])
+        .unwrap();
+    assert_eq!(
+        vault.sync_local_chaff_ids(&channel_hex).unwrap(),
+        [c1, c2, c3].into_iter().collect()
+    );
+
+    drop(vault);
+    for candidate in [&path, &path.with_extension("vault-wal")] {
+        if candidate.exists() {
+            let raw_disk = fs::read(candidate).unwrap();
+            for needle in [channel_hex.as_bytes(), b"local_chaff_ids".as_slice()] {
+                assert!(
+                    !raw_disk.windows(needle.len()).any(|w| w == needle),
+                    "plaintext chaff metadata leaked in {candidate:?}"
+                );
+            }
+        }
+    }
+
+    let mut reopened = open_vault(&path, OLD_PASSWORD, &raw_key).unwrap();
+    assert_eq!(
+        reopened.sync_local_chaff_ids(&channel_hex).unwrap(),
+        [c1, c2, c3].into_iter().collect()
+    );
+    reopened
+        .record_sync_pool_maintenance(&channel_hex, &[c4], &[c1])
+        .unwrap();
+    assert_eq!(
+        reopened.sync_local_chaff_ids(&channel_hex).unwrap(),
+        [c2, c3, c4].into_iter().collect()
+    );
+    reopened
+        .forget_sync_local_chaff_channel(&channel_hex)
+        .unwrap();
+    assert!(
+        reopened
+            .sync_local_chaff_ids(&channel_hex)
+            .unwrap()
+            .is_empty()
+    );
+}

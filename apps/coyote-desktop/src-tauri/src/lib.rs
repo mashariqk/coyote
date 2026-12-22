@@ -192,11 +192,8 @@ fn write_desktop_preferences(
         let mut file = options.open(&temporary).map_err(command_error)?;
         file.write_all(&json).map_err(command_error)?;
         file.sync_all().map_err(command_error)?;
-        #[cfg(windows)]
-        if destination.exists() {
-            std::fs::remove_file(&destination).map_err(command_error)?;
-        }
-        std::fs::rename(&temporary, &destination).map_err(command_error)?;
+        coyote_vault_daemon::atomic_fs::replace_file(&temporary, &destination)
+            .map_err(command_error)?;
         Ok(())
     })();
     if result.is_err() {
@@ -398,8 +395,11 @@ impl DesktopState {
             Ok(response) => Ok(response),
             Err(DaemonClientError::Remote { kind, message }) => {
                 if kind == DaemonErrorKind::HarvestLocked {
+                    // The daemon already dropped the vault; mirror that locally right away so no
+                    // copied secret or remembered keyfile outlives the lock.
                     self.scrub_active_clipboard();
-                    Err("Security alert: Rapid automated secret access was blocked and your vault was cold-locked. Unlock with your Master Password to review potentially exposed items.".to_owned())
+                    set_active_keyfile(self, None);
+                    Err(HARVEST_LOCKED_MESSAGE.to_owned())
                 } else if kind == DaemonErrorKind::UpdateRequired {
                     Err(UPDATE_REQUIRED_BANNER.to_owned())
                 } else {
@@ -990,15 +990,27 @@ fn dialog_prompt(value: Option<String>, fallback: &str) -> String {
 }
 
 fn ensure_expected_extension(selected: impl Into<PathBuf>, default_name: Option<&str>) -> PathBuf {
-    let mut selected = selected.into();
-    if selected.extension().is_none()
-        && let Some(extension) = default_name
-            .and_then(|name| Path::new(name).extension())
-            .and_then(|extension| extension.to_str())
-    {
-        selected.set_extension(extension);
+    let selected = selected.into();
+    let Some(expected) = default_name
+        .and_then(|name| Path::new(name).extension())
+        .and_then(|extension| extension.to_str())
+    else {
+        return selected;
+    };
+    let matches = selected
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected));
+    if matches {
+        return selected;
     }
-    selected
+    // Append rather than `set_extension`: macOS save panels strip the extension from names that
+    // already contain dots (`github.com.pub` -> `github.com`, `coyote.2026.kdbx` ->
+    // `coyote.2026`), and `set_extension` would clobber `.com` / `.2026` instead of restoring it.
+    let mut appended = selected.into_os_string();
+    appended.push(".");
+    appended.push(expected);
+    PathBuf::from(appended)
 }
 
 fn native_dialog(
@@ -1702,15 +1714,46 @@ fn path(value: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
+/// Canonicalizes `path`, or (for a path that does not exist yet) canonicalizes its nearest
+/// existing ancestor and re-appends the missing components, so symlinked or `..`-laden parents
+/// of a not-yet-created folder still resolve to their real location.
 fn canonicalize_target(path: &Path) -> PathBuf {
     if let Ok(resolved) = std::fs::canonicalize(path) {
         return resolved;
     }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(file_name)) => std::fs::canonicalize(parent)
-            .map(|parent| parent.join(file_name))
-            .unwrap_or_else(|_| path.to_path_buf()),
-        _ => path.to_path_buf(),
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        if let Ok(resolved) = std::fs::canonicalize(parent) {
+            let mut rebuilt = resolved;
+            for component in missing.iter().rev() {
+                rebuilt.push(component);
+            }
+            return rebuilt;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Component-wise `starts_with` that is case-insensitive on macOS (APFS/HFS+) and Windows (NTFS),
+/// whose default filesystems treat `VaultData` and `vaultdata` as the same directory, so a
+/// differently-cased path can never slip past a containment check.
+fn path_starts_with(candidate: &Path, root: &Path) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let mut candidate_components = candidate.components();
+        root.components().all(|root_component| {
+            candidate_components.next().is_some_and(|component| {
+                component.as_os_str().to_string_lossy().to_lowercase()
+                    == root_component.as_os_str().to_string_lossy().to_lowercase()
+            })
+        })
+    } else {
+        candidate.starts_with(root)
     }
 }
 
@@ -1719,10 +1762,10 @@ fn canonicalize_target(path: &Path) -> PathBuf {
 fn path_overlaps_root(candidate: &Path, root: &Path) -> bool {
     let resolved_candidate = canonicalize_target(candidate);
     let resolved_root = canonicalize_target(root);
-    candidate.starts_with(root)
-        || candidate.starts_with(&resolved_root)
-        || resolved_candidate.starts_with(root)
-        || resolved_candidate.starts_with(&resolved_root)
+    path_starts_with(candidate, root)
+        || path_starts_with(candidate, &resolved_root)
+        || path_starts_with(&resolved_candidate, root)
+        || path_starts_with(&resolved_candidate, &resolved_root)
 }
 
 /// Rejects any `.key` or Recovery QR path that resolves inside a Vault Data Folder (`data_dir`),
@@ -1894,7 +1937,10 @@ fn validate_external_write_path(
         }
     }
     for protected in protected_files {
-        if resolved == canonicalize_target(&protected) {
+        let protected = canonicalize_target(&protected);
+        // Exact-file match, case-insensitive where the filesystem is (macOS/Windows), so
+        // `DESKTOP-PREFS.JSON` cannot be used to overwrite `desktop-prefs.json`.
+        if path_starts_with(&resolved, &protected) && path_starts_with(&protected, &resolved) {
             return Err("output overlaps protected daemon state".into());
         }
     }
@@ -3582,9 +3628,13 @@ fn validate_export_write_path(
     value: PathBuf,
     format: coyote_vault_daemon::ExportFormat,
 ) -> Result<PathBuf, String> {
-    let candidate = path(value)?;
+    let mut candidate = path(value)?;
+    if candidate.extension().is_none() {
+        candidate =
+            ensure_expected_extension(candidate, Some(&format!("export.{}", format.extension())));
+    }
     if candidate.symlink_metadata().is_ok() {
-        return Err("refusing to overwrite an existing file".into());
+        return Err(EXPORT_EXISTS_MESSAGE.into());
     }
     let file_name = candidate
         .file_name()
@@ -3598,10 +3648,11 @@ fn validate_export_write_path(
     }
     let resolved = canonical_parent.join(file_name);
     if resolved.symlink_metadata().is_ok() {
-        return Err("refusing to overwrite an existing file".into());
+        return Err(EXPORT_EXISTS_MESSAGE.into());
     }
     coyote_vault_daemon::export_vault::validate_export_extension(&resolved, format)
         .map_err(command_error)?;
+    reject_path_inside_data_dirs(state, &candidate, None, "Vault export")?;
     reject_path_inside_data_dirs(state, &resolved, None, "Vault export")?;
     for root in [&state.runtime_dir, &state.state_dir] {
         if path_overlaps_root(&resolved, root) || path_overlaps_root(&candidate, root) {
@@ -3609,6 +3660,29 @@ fn validate_export_write_path(
         }
     }
     Ok(resolved)
+}
+
+/// Calm, actionable copy for the no-overwrite rule (native save panels may already have asked
+/// "Replace?", but Coyote never overwrites an existing file with decrypted vault data).
+const EXPORT_EXISTS_MESSAGE: &str = "A file already exists at that location. Choose a new file name; Coyote never overwrites existing files with vault exports.";
+
+/// Shown whenever the daemon blocked a burst of secret reads and locked the vault.
+const HARVEST_LOCKED_MESSAGE: &str = "Security alert: Coyote locked your vault after unusual rapid access to your secrets. Unlock with your Master Password to review what was accessed.";
+
+/// After a failed step-up operation, checks whether the daemon is still unlocked. Entering the
+/// Emergency Distress PIN (or an expired session) locks the daemon and returns the same opaque
+/// error as a typo, so the desktop must scrub its clipboard and remembered keyfile immediately
+/// rather than waiting for the next status poll.
+fn scrub_if_session_ended(state: &DesktopState) {
+    let still_unlocked = matches!(
+        send(state, DaemonRequest::Status),
+        Ok(DaemonResponse::Status { ref status })
+            if status.state == coyote_vault_daemon::protocol::SessionState::Unlocked
+    );
+    if !still_unlocked {
+        state.scrub_active_clipboard();
+        set_active_keyfile(state, None);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3632,7 +3706,11 @@ async fn audit_lookout(
             yubikey_serial,
             fido2_pin,
         )?;
-        send(&state, DaemonRequest::AuditLookout { auth })
+        let result = send(&state, DaemonRequest::AuditLookout { auth });
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -3689,7 +3767,7 @@ async fn export_vault(
             yubikey_serial,
             fido2_pin,
         )?;
-        send(
+        let result = send(
             &state,
             DaemonRequest::ExportVaultToPath {
                 auth,
@@ -3698,7 +3776,11 @@ async fn export_vault(
                 kdbx_password,
                 include_trashed,
             },
-        )
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -4746,6 +4828,46 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
             "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
         ] {
             assert!(extracted_recovery_code(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn dotted_filenames_preserve_expected_extensions_and_deep_overlap_checks_hold() {
+        assert_eq!(
+            ensure_expected_extension(PathBuf::from("/tmp/github.com"), Some("github.com.pub")),
+            PathBuf::from("/tmp/github.com.pub")
+        );
+        assert_eq!(
+            ensure_expected_extension(
+                PathBuf::from("/tmp/coyote.2026"),
+                Some("coyote-export.kdbx"),
+            ),
+            PathBuf::from("/tmp/coyote.2026.kdbx")
+        );
+        assert_eq!(
+            ensure_expected_extension(
+                PathBuf::from("/tmp/coyote.2026.KDBX"),
+                Some("coyote-export.kdbx"),
+            ),
+            PathBuf::from("/tmp/coyote.2026.KDBX")
+        );
+
+        let directory = TempDir::new().unwrap();
+        let data_dir = directory.path().join("VaultDataFolder");
+        fs::create_dir_all(&data_dir).unwrap();
+        let deep_missing = data_dir
+            .join("nonexistent-level-1")
+            .join("nonexistent-level-2")
+            .join("leaked.key");
+        assert!(super::path_overlaps_root(&deep_missing, &data_dir));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let case_variant = directory
+                .path()
+                .join("vaultdatafolder")
+                .join("nested")
+                .join("leaked.key");
+            assert!(super::path_overlaps_root(&case_variant, &data_dir));
         }
     }
 }

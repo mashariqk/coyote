@@ -40,7 +40,9 @@ use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use crate::sync_transport::{BlindSyncPool, ObservedPeers, is_invalid_peer_bundle_error};
+use crate::sync_transport::{
+    BlindSyncPool, ObservedPeers, PoolMaintenance, is_invalid_peer_bundle_error,
+};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
     VaultError,
@@ -128,6 +130,7 @@ pub struct ServerConfig {
     pub kdf_params: KdfParams,
     pub relay_helper_path: Option<PathBuf>,
     pub sync_blob_gc_grace: Duration,
+    pub auto_sync_interval: Duration,
 }
 
 impl ServerConfig {
@@ -142,6 +145,7 @@ impl ServerConfig {
             kdf_params: KdfParams::new_default()?,
             relay_helper_path: None,
             sync_blob_gc_grace: Duration::from_secs(86_400),
+            auto_sync_interval: Duration::from_secs(3),
         })
     }
 
@@ -178,6 +182,10 @@ struct ServerInner {
     vault_generation: AtomicU64,
     last_synced_unix: AtomicI64,
     last_sync_error: Mutex<Option<String>>,
+    /// Non-fatal integrity/availability warning raised during the current sync pass (for example
+    /// skipped unverifiable objects). Promoted into `last_sync_error` when the pass completes so
+    /// problems are visible instead of silently swallowed.
+    sync_warning: Mutex<Option<&'static str>>,
 }
 
 pub struct DaemonServer {
@@ -271,6 +279,7 @@ impl DaemonServer {
             vault_generation: AtomicU64::new(0),
             last_synced_unix: AtomicI64::new(0),
             last_sync_error: Mutex::new(None),
+            sync_warning: Mutex::new(None),
         });
         let accept_inner = Arc::clone(&inner);
         let accept_key = Arc::clone(&ipc_key);
@@ -296,9 +305,10 @@ impl DaemonServer {
             })
             .map_err(VaultError::Io)?;
         let auto_sync_inner = Arc::clone(&inner);
+        let auto_sync_interval = config.auto_sync_interval.max(Duration::from_millis(50));
         let auto_sync_thread = thread::Builder::new()
             .name("coyoted-autosync".into())
-            .spawn(move || auto_sync_loop(auto_sync_inner))
+            .spawn(move || auto_sync_loop(auto_sync_inner, auto_sync_interval))
             .map_err(VaultError::Io)?;
         Ok(Self {
             inner,
@@ -2467,33 +2477,51 @@ fn verify_step_up_auth(
                 ));
             }
             let enrolled_ids = enrolled_biometric_slot_ids(&inner.state_dir);
-            let biometric_slots = lock_session(inner)?.with_vault(now, |vault| {
+            let mut biometric_slots = lock_session(inner)?.with_vault(now, |vault| {
                 Ok(vault
                     .list_slots()?
                     .into_iter()
                     .filter(|slot| enrolled_ids.contains(&slot.slot_id))
                     .collect::<Vec<_>>())
             })?;
-            if biometric_slots.is_empty() {
-                return Err(VaultError::AuthenticationFailed);
-            }
-            inner.biometric.verify_presence(purpose)?;
-            if biometric_slots
-                .iter()
-                .all(|slot| slot.yubikey_config.is_some())
-                && let Some(config) = biometric_slots
-                    .iter()
-                    .find_map(|slot| slot.yubikey_config.clone())
-            {
+            // Prefer a slot that needs no hardware key; only one biometric prompt is shown.
+            biometric_slots.sort_by_key(|slot| {
+                (
+                    slot.yubikey_config.is_some(),
+                    slot.created_at_unix,
+                    slot.slot_id,
+                )
+            });
+            let slot = biometric_slots
+                .into_iter()
+                .next()
+                .ok_or(VaultError::AuthenticationFailed)?;
+            // Prompt and unwrap the OS-held half OUTSIDE the session lock so a slow or cancelled
+            // Touch ID / Windows Hello prompt never blocks other daemon requests.
+            let (password, keyfile_factor) = crate::biometrics::load_biometric_slot_factors(
+                &inner.state_dir,
+                inner.biometric.as_ref(),
+                &slot.slot_id,
+                purpose,
+            )?;
+            let provider = slot.yubikey_config.is_some().then(|| {
                 let pin = fido2_pin
                     .as_ref()
                     .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
-                let provider = inner.hardware_factory.create(*yubikey_serial, pin);
-                let mut challenge = [0u8; 32];
-                getrandom::fill(&mut challenge).map_err(|_| VaultError::Rng)?;
-                let _ = provider.challenge_response(&config, &challenge)?;
-            }
-            Ok(())
+                inner.hardware_factory.create(*yubikey_serial, pin)
+            });
+            // Cryptographically re-derive this slot's DEK and compare it (constant time) with the
+            // open session's DEK. Failure leaves the unlocked session untouched.
+            lock_session(inner)?.with_vault(now, |vault| {
+                vault
+                    .verify_slot(UnlockFactors {
+                        master_password: &password,
+                        keyfile_factor: &keyfile_factor,
+                        hardware_provider: provider.as_deref(),
+                        target_slot_id: Some(slot.slot_id),
+                    })
+                    .map(|_| ())
+            })
         }
     }
 }
@@ -2838,9 +2866,17 @@ fn create_vault(
         vault.commit_pending_sync_capsule(&pending_capsule)?;
         let mut structured = BTreeSet::new();
         structured.insert(pending_capsule.object_id);
-        let created_chaff =
-            transport.ensure_pool_quantized(&channel_hex, &structured, object_bytes)?;
-        vault.record_sync_ignored_object_ids(&created_chaff)?;
+        let maintenance = transport.ensure_pool_quantized(
+            &channel_hex,
+            &structured,
+            &BTreeSet::new(),
+            object_bytes,
+        )?;
+        vault.record_sync_pool_maintenance(
+            &channel_hex,
+            &maintenance.created,
+            &maintenance.removed,
+        )?;
 
         let recovery_bundle = seal_recovery_seed(&vault.recovery_seed()?)?;
         let recovery_qr = recovery_qr_view(&recovery_bundle);
@@ -4051,8 +4087,10 @@ fn rotate_recovery_kit(
     let rotation = lock_session(inner)?.with_vault_mut(now, |vault| {
         vault.rotate_recovery_kit(prepared.factors(Some(slot_id))?, kdf_profile)
     })?;
-    let object_bytes = lock_session(inner)?
-        .with_vault(now, |vault| Ok(vault.sync_state()?.channel.object_bytes))?;
+    let (object_bytes, channel_secrets) = lock_session(inner)?.with_vault(now, |vault| {
+        let channel = vault.sync_state()?.channel.clone();
+        Ok((channel.object_bytes, channel))
+    })?;
     let transport = BlindSyncPool::new(data_dir)?;
     transport.write_object_for_bytes(
         &rotation.new_channel_id_hex,
@@ -4062,10 +4100,11 @@ fn rotate_recovery_kit(
     let checkpoint =
         lock_session(inner)?.with_vault_mut(now, |vault| vault.export_sync_checkpoint(&[]))?;
     for blob in &checkpoint.blobs {
-        transport.write_object_for_bytes(
+        transport.write_cas_object_for_bytes(
             &rotation.new_channel_id_hex,
             &blob.frame,
             object_bytes,
+            |existing| open_cas_blob(&channel_secrets, &existing.id, existing).is_ok(),
         )?;
     }
     for frame in &checkpoint.frames {
@@ -4080,10 +4119,18 @@ fn rotate_recovery_kit(
     })?;
     let structured =
         lock_session(inner)?.with_vault(now, |vault| vault.sync_structured_object_ids())?;
-    let created_chaff =
-        transport.ensure_pool_quantized(&rotation.new_channel_id_hex, &structured, object_bytes)?;
+    let maintenance = transport.ensure_pool_quantized(
+        &rotation.new_channel_id_hex,
+        &structured,
+        &BTreeSet::new(),
+        object_bytes,
+    )?;
     lock_session(inner)?.with_vault_mut(now, |vault| {
-        vault.record_sync_ignored_object_ids(&created_chaff)
+        vault.record_sync_pool_maintenance(
+            &rotation.new_channel_id_hex,
+            &maintenance.created,
+            &maintenance.removed,
+        )
     })?;
 
     let mut registry = VaultProfileRegistry::load(&inner.state_dir)?;
@@ -4095,6 +4142,9 @@ fn rotate_recovery_kit(
     lock_session(inner)?.update_active_profile_channel(rotation.new_channel_id_hex.clone());
     if rotation.old_channel_id_hex != rotation.new_channel_id_hex {
         transport.purge_channel(&rotation.old_channel_id_hex)?;
+        lock_session(inner)?.with_vault_mut(now, |vault| {
+            vault.forget_sync_local_chaff_channel(&rotation.old_channel_id_hex)
+        })?;
     }
     inner
         .last_synced_unix
@@ -4141,11 +4191,7 @@ fn overwrite_private_key_file(destination: &Path, bytes: &[u8]) -> Result<(), Va
     let temporary = parent.join(format!(".key-{}.tmp", Uuid::new_v4()));
     let result = (|| {
         write_new_private_file(&temporary, bytes)?;
-        #[cfg(windows)]
-        if destination.exists() {
-            let _ = zero_wipe_and_remove_file(destination);
-        }
-        fs::rename(&temporary, destination)?;
+        crate::atomic_fs::replace_file(&temporary, destination)?;
         Ok(())
     })();
     if result.is_err() {
@@ -4459,7 +4505,20 @@ fn sync_shared_pool(
         ))
     })?;
     let incoming = if let Some(observed) = observed.as_deref_mut() {
-        transport.stable_shared_frames(&channel, &discovery, &folder_id, object_bytes, observed)?
+        let scan = transport.stable_shared_frames(
+            &channel,
+            &discovery,
+            &folder_id,
+            object_bytes,
+            observed,
+        )?;
+        if scan.transient_failures > 0 {
+            record_sync_warning(inner, SYNC_WARNING_TRANSIENT);
+        }
+        if scan.skipped_invalid > 0 {
+            record_sync_warning(inner, SYNC_WARNING_INVALID);
+        }
+        scan.frames
     } else {
         transport
             .shared_frames(&channel, &discovery, &folder_id, object_bytes)?
@@ -4572,7 +4631,14 @@ fn sync_shared_pool(
             .into_iter()
             .map(|frame| frame.id)
             .collect::<BTreeSet<_>>();
-        transport.quantize_shared(&channel, &remaining_shared, object_bytes)?;
+        let local_chaff = sync_read(inner, now, background, |vault| {
+            vault.sync_local_chaff_ids(&channel)
+        })?;
+        let maintenance =
+            transport.quantize_shared(&channel, &remaining_shared, &local_chaff, object_bytes)?;
+        sync_write(inner, now, background, |vault| {
+            vault.record_sync_pool_maintenance(&channel, &maintenance.created, &maintenance.removed)
+        })?;
         if let Some(observed) = observed {
             for frame in frames {
                 let path = transport.channel_path(&channel)?.join(format!(
@@ -4620,24 +4686,38 @@ fn flush_sync_capsule(
         &inner.runtime_dir,
         false,
     )?;
-    let (channel_hex, object_bytes, old_capsule_id, structured) =
+    let (channel_hex, object_bytes, old_capsule_id, structured, local_chaff) =
         sync_read(inner, now, background, |vault| {
             let state = vault.sync_state()?;
+            let channel_hex = state.channel.blind_channel_id_hex()?;
+            let local_chaff = state
+                .local_chaff_ids
+                .get(&channel_hex)
+                .cloned()
+                .unwrap_or_default();
             Ok((
-                state.channel.blind_channel_id_hex()?,
+                channel_hex,
                 state.channel.object_bytes,
                 state.capsule_object_id,
                 vault.sync_structured_object_ids()?,
+                local_chaff,
             ))
         })?;
     let previous = capsule.previous_object_id.or(Some(old_capsule_id));
     let transport = BlindSyncPool::new(data_dir)?;
-    let created_chaff = transport
-        .rotate_capsule_write_first(&channel_hex, previous, &capsule, &structured, object_bytes)
+    let maintenance = transport
+        .rotate_capsule_write_first(
+            &channel_hex,
+            previous,
+            &capsule,
+            &structured,
+            &local_chaff,
+            object_bytes,
+        )
         .map_err(|error| sync_io_stage(error, "rotate sync capsule"))?;
     sync_write(inner, now, background, |vault| {
         vault.commit_pending_sync_capsule(&capsule)?;
-        vault.record_sync_ignored_object_ids(&created_chaff)
+        vault.record_sync_pool_maintenance(&channel_hex, &maintenance.created, &maintenance.removed)
     })?;
     inner
         .last_synced_unix
@@ -4684,10 +4764,19 @@ fn sync_pool(
     })?;
     let pending = sync_read(inner, now, background, Vault::sync_pending_blob_ids)?;
     let blob_frames = transport.read_blobs(&channel_id, &pending)?;
+    let mut skipped_invalid = 0usize;
     let (incoming, newly_ignored) = if let Some(observed) = observed {
-        transport
+        let scan = transport
             .stable_personal_frames(&channel, &applied, &ignored, observed)
-            .map_err(|error| sync_io_stage(error, "scan stable personal objects"))?
+            .map_err(|error| sync_io_stage(error, "scan stable personal objects"))?;
+        skipped_invalid = scan.skipped_invalid;
+        if scan.skipped_invalid > 0 {
+            record_sync_warning(inner, SYNC_WARNING_INVALID);
+        }
+        if scan.transient_failures > 0 {
+            record_sync_warning(inner, SYNC_WARNING_TRANSIENT);
+        }
+        (scan.frames, scan.newly_ignored)
     } else {
         let (frames, newly_ignored) = transport
             .personal_frames(&channel, &applied, &ignored)
@@ -4735,7 +4824,12 @@ fn sync_pool(
         let export = sync_write(inner, now, background, Vault::export_sync_delta)?;
         if let Some(export) = export {
             for blob in &export.blobs {
-                transport.write_object_for_bytes(&channel_id, &blob.frame, channel.object_bytes)?;
+                transport.write_cas_object_for_bytes(
+                    &channel_id,
+                    &blob.frame,
+                    channel.object_bytes,
+                    |existing| open_cas_blob(&channel, &existing.id, existing).is_ok(),
+                )?;
             }
             for frame in &export.frames {
                 transport.write_object_for_bytes(&channel_id, frame, channel.object_bytes)?;
@@ -4745,23 +4839,28 @@ fn sync_pool(
             })?;
         }
     }
-    let mut structured = sync_read(inner, now, background, Vault::sync_structured_object_ids)?;
+    let (mut structured, local_chaff) = sync_read(inner, now, background, |vault| {
+        Ok((
+            vault.sync_structured_object_ids()?,
+            vault.sync_local_chaff_ids(&channel_id)?,
+        ))
+    })?;
     structured.extend(in_flight_peer_shard_ids);
-    let created_chaff = transport
-        .ensure_pool_quantized(&channel_id, &structured, channel.object_bytes)
+    let maintenance = transport
+        .ensure_pool_quantized(&channel_id, &structured, &local_chaff, channel.object_bytes)
         .map_err(|error| sync_io_stage(error, "quantize personal sync pool"))?;
-    if !created_chaff.is_empty() {
-        sync_write(inner, now, background, |vault| {
-            vault.record_sync_ignored_object_ids(&created_chaff)
-        })?;
-    }
+    sync_write(inner, now, background, |vault| {
+        vault.record_sync_pool_maintenance(&channel_id, &maintenance.created, &maintenance.removed)
+    })?;
     if background && inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
         inner.outbound_dirty.store(false, Ordering::SeqCst);
     }
     inner
         .last_synced_unix
         .store(current_unix_seconds()?, Ordering::SeqCst);
-    Ok(binary_report_view(&total))
+    let mut view = binary_report_view(&total);
+    view.skipped_invalid = skipped_invalid;
+    Ok(view)
 }
 
 fn sync_io_stage(error: VaultError, stage: &'static str) -> VaultError {
@@ -4786,15 +4885,22 @@ fn compact_pool(
     prepared_capsule: Option<coyote_vault_core::sync::PendingSyncCapsule>,
 ) -> Result<(usize, usize), VaultError> {
     let now = Instant::now();
-    let (channel_hex, channel_secrets, old_capsule_id, applied, existing_structured) =
+    let (channel_hex, channel_secrets, old_capsule_id, applied, existing_structured, local_chaff) =
         sync_read(inner, now, background, |vault| {
             let state = vault.sync_state()?;
+            let channel_hex = state.channel.blind_channel_id_hex()?;
+            let local_chaff = state
+                .local_chaff_ids
+                .get(&channel_hex)
+                .cloned()
+                .unwrap_or_default();
             Ok((
-                state.channel.blind_channel_id_hex()?,
+                channel_hex,
                 state.channel.clone(),
                 state.capsule_object_id,
                 state.applied_op_ids.clone(),
                 vault.sync_structured_object_ids()?,
+                local_chaff,
             ))
         })?;
     let object_bytes = channel_secrets.object_bytes;
@@ -4833,9 +4939,15 @@ fn compact_pool(
         },
     };
 
+    // Only chaff this device provably minted may be churned; any other unrecognized object could
+    // be a peer's freshly-arrived shard and must survive compaction.
     let old_chaff_victims = on_disk_before
-        .difference(&existing_structured)
-        .filter(|id| !referenced_blobs.contains(*id) && **id != old_capsule_id)
+        .intersection(&local_chaff)
+        .filter(|id| {
+            !existing_structured.contains(*id)
+                && !referenced_blobs.contains(*id)
+                && **id != old_capsule_id
+        })
         .take(SYNC_CHURN_CHAFF_COUNT)
         .copied()
         .collect::<Vec<_>>();
@@ -4843,7 +4955,12 @@ fn compact_pool(
     // Step 2: Write ALL new files (missing CAS slices, Checkpoint shards, renamed Setup Capsule,
     // and 2 fresh decoy chaff objects) BEFORE unlinking anything.
     for blob in &export.blobs {
-        transport.write_object_for_bytes(&channel_hex, &blob.frame, object_bytes)?;
+        transport.write_cas_object_for_bytes(
+            &channel_hex,
+            &blob.frame,
+            object_bytes,
+            |existing| open_cas_blob(&channel_secrets, &existing.id, existing).is_ok(),
+        )?;
     }
     for frame in &export.frames {
         transport.write_object_for_bytes(&channel_hex, frame, object_bytes)?;
@@ -4853,11 +4970,11 @@ fn compact_pool(
         bytes: capsule.bytes.clone(),
     };
     transport.write_object_for_bytes(&channel_hex, &capsule_frame, object_bytes)?;
-    let mut created_chaff = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT + 8);
+    let mut maintenance = PoolMaintenance::default();
     for _ in 0..SYNC_CHURN_CHAFF_COUNT {
         let chaff = new_chaff_object_with_bytes(object_bytes)?;
         if transport.write_object_for_bytes(&channel_hex, &chaff, object_bytes)? {
-            created_chaff.push(chaff.id);
+            maintenance.created.push(chaff.id);
         }
     }
 
@@ -4875,6 +4992,9 @@ fn compact_pool(
     }
     if !old_chaff_victims.is_empty() {
         transport.delete_objects(&channel_hex, &old_chaff_victims)?;
+        maintenance
+            .removed
+            .extend(old_chaff_victims.iter().copied());
     }
 
     let mut protected_ids = BTreeSet::new();
@@ -4914,17 +5034,19 @@ fn compact_pool(
         inner.sync_blob_gc_grace,
     )?;
 
-    // Step 4: Re-quantize directory to exact multiple of 8 (>= 3 decoys) and cache chaff IDs.
-    created_chaff.extend(
-        transport
-            .ensure_pool_quantized(&channel_hex, &protected_ids, object_bytes)
-            .map_err(|error| sync_io_stage(error, "quantize compacted pool"))?,
-    );
-    if !created_chaff.is_empty() {
-        sync_write(inner, now, background, |vault| {
-            vault.record_sync_ignored_object_ids(&created_chaff)
-        })?;
+    // Step 4: Re-quantize directory to exact multiple of 8 (>= 3 decoys), trimming only own chaff.
+    let mut own_chaff = local_chaff;
+    own_chaff.extend(maintenance.created.iter().copied());
+    for id in &maintenance.removed {
+        own_chaff.remove(id);
     }
+    let requantized = transport
+        .ensure_pool_quantized(&channel_hex, &protected_ids, &own_chaff, object_bytes)
+        .map_err(|error| sync_io_stage(error, "quantize compacted pool"))?;
+    maintenance.absorb(requantized);
+    sync_write(inner, now, background, |vault| {
+        vault.record_sync_pool_maintenance(&channel_hex, &maintenance.created, &maintenance.removed)
+    })?;
 
     if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
         inner.outbound_dirty.store(false, Ordering::SeqCst);
@@ -5046,7 +5168,7 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
     Ok(())
 }
 
-fn auto_sync_loop(inner: Arc<ServerInner>) {
+fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
     let mut observed = ObservedPeers::new();
     let mut last_run = Instant::now();
     while !inner.shutdown.load(Ordering::SeqCst) {
@@ -5054,7 +5176,7 @@ fn auto_sync_loop(inner: Arc<ServerInner>) {
         if inner.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        if last_run.elapsed() < Duration::from_secs(3) {
+        if last_run.elapsed() < interval {
             continue;
         }
         if inner.outbound_dirty.load(Ordering::SeqCst)
@@ -5064,18 +5186,45 @@ fn auto_sync_loop(inner: Arc<ServerInner>) {
             continue;
         }
         last_run = Instant::now();
-        match run_auto_sync(&inner, &mut observed) {
-            Ok(()) => {
-                if let Ok(mut error) = inner.last_sync_error.lock() {
-                    *error = None;
-                }
-            }
-            Err(VaultError::AuthenticationFailed) | Err(VaultError::UpdateRequired { .. }) => {}
-            Err(error) => {
-                if let Ok(mut slot) = inner.last_sync_error.lock() {
-                    *slot = Some(error.to_string());
-                }
-            }
+        let outcome = run_auto_sync(&inner, &mut observed);
+        let warning = inner
+            .sync_warning
+            .lock()
+            .ok()
+            .and_then(|mut warning| warning.take());
+        let unlocked =
+            lock_session(&inner).is_ok_and(|session| session.state() == SessionState::Unlocked);
+        let message = match outcome {
+            Ok(()) => warning.map(str::to_owned),
+            // `UpdateRequired` pauses writes and is surfaced via `status.update_required_bytes`.
+            Err(VaultError::UpdateRequired { .. }) => warning.map(str::to_owned),
+            // `AuthenticationFailed` while locked just means "no session"; while unlocked it means
+            // sync data failed verification and must not be hidden from the user.
+            Err(VaultError::AuthenticationFailed) if !unlocked => None,
+            Err(VaultError::AuthenticationFailed) => Some(SYNC_WARNING_AUTH.to_owned()),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Ok(mut slot) = inner.last_sync_error.lock() {
+            *slot = message;
+        }
+    }
+}
+
+/// Some objects could not be read right now and will be retried automatically.
+const SYNC_WARNING_TRANSIENT: &str =
+    "Some files in your Vault Data Folder could not be read yet. Coyote will retry automatically.";
+/// Objects whose header authenticated but whose contents did not; they were skipped.
+const SYNC_WARNING_INVALID: &str = "Some files in your Vault Data Folder could not be verified and were skipped. They may be damaged or still syncing.";
+/// A sync pass failed authentication while the vault was unlocked.
+const SYNC_WARNING_AUTH: &str =
+    "Sync data in your Vault Data Folder failed verification. Your local vault was left unchanged.";
+
+/// Records a non-fatal warning for the current sync pass (see `ServerInner::sync_warning`).
+fn record_sync_warning(inner: &ServerInner, warning: &'static str) {
+    if let Ok(mut slot) = inner.sync_warning.lock() {
+        // Prefer the more serious "could not be verified" warning over "retry later".
+        if slot.is_none() || warning == SYNC_WARNING_INVALID {
+            *slot = Some(warning);
         }
     }
 }
@@ -5194,9 +5343,31 @@ fn client_error_to_vault(error: DaemonClientError) -> VaultError {
                 required_object_bytes: extract_update_required_bytes(message).unwrap_or(1_048_576),
             },
             DaemonErrorKind::InvalidInput => VaultError::Crypto("daemon rejected the request"),
-            DaemonErrorKind::Unavailable => VaultError::Crypto("daemon operation is unavailable"),
-            DaemonErrorKind::Internal => VaultError::Crypto("daemon internal operation failed"),
+            // Keep the daemon's sanitized, non-secret diagnostic (for example the failing I/O
+            // stage) so platform-specific failures are actionable instead of a generic string.
+            DaemonErrorKind::Unavailable => VaultError::Io(std::io::Error::other(
+                sanitize_remote_diagnostic("daemon operation is unavailable", message),
+            )),
+            DaemonErrorKind::Internal => VaultError::Io(std::io::Error::other(
+                sanitize_remote_diagnostic("daemon internal operation failed", message),
+            )),
         },
+    }
+}
+
+/// Bounds a daemon-supplied diagnostic to 240 printable characters, prefixed with `context`.
+/// Daemon error strings never carry secrets (see `error_response`), but they are still treated
+/// as untrusted text and stripped of control characters before reaching terminals or logs.
+fn sanitize_remote_diagnostic(context: &str, message: &str) -> String {
+    let cleaned = message
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(240)
+        .collect::<String>();
+    if cleaned.is_empty() {
+        context.to_owned()
+    } else {
+        format!("{context}: {cleaned}")
     }
 }
 

@@ -6117,3 +6117,899 @@ fn test_step_up_lookout_and_multi_format_export_isolation_and_1pux_csv_roundtrip
     );
     assert_eq!(full_gh.password_history_count, 1);
 }
+
+#[test]
+fn test_distress_pin_fault_injection_forces_header_shred_fallback_and_retries_across_restart() {
+    let directory = TempDir::new().unwrap();
+    let shared = directory.path().join("sync");
+    fs::create_dir_all(&shared).unwrap();
+    let seized_root = directory.path().join("seized");
+    fs::create_dir_all(&seized_root).unwrap();
+    let usb_key_path = directory.path().join("usb-backup.key");
+
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let mut server = DaemonServer::start_with_all_providers(
+        sync_config(&seized_root),
+        biometric.clone(),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let seized_client = client(&seized_root);
+    let keyfile_path = seized_root.join("vault.key");
+    let (profile, primary_slot, recovery_kit) = initialize_in_data_dir(
+        &seized_client,
+        &seized_root,
+        &shared,
+        Some(keyfile_path.clone()),
+        false,
+    );
+    fs::copy(&keyfile_path, &usb_key_path).unwrap();
+    let item_id = add_sync_item(&seized_client, "Distress Fault-Injected Item");
+    sync_dir(&seized_client, &seized_root, &shared, None);
+
+    // Store a slot key in the OS Keychain AND enroll biometrics AND set shred_vault_headers = false.
+    let raw_key = Zeroizing::new(fs::read_to_string(&keyfile_path).unwrap());
+    keychain
+        .store_slot_key(&primary_slot, raw_key.as_str())
+        .unwrap();
+    add_yubikey_slot_for_test(&seized_client, &seized_root, 1);
+    seized_client
+        .request(&DaemonRequest::EnrollBiometricSlot {
+            device_label: "Seized Laptop".into(),
+            current: credentials(&seized_root),
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+    seized_client
+        .request(&DaemonRequest::SetDistressPin {
+            current: credentials(&seized_root),
+            distress_pin: SensitiveString::new("9417"),
+            shred_vault_headers: false,
+        })
+        .unwrap();
+    seized_client
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+
+    // Fault injection 1: mark the local .key file read-only, block Keychain + Biometric secret
+    // deletions, AND make the SQLite cache temporarily read-only so forced header shredding fails.
+    {
+        let mut key_perms = fs::metadata(&keyfile_path).unwrap().permissions();
+        key_perms.set_readonly(true);
+        fs::set_permissions(&keyfile_path, key_perms).unwrap();
+    }
+    keychain.set_slot_deletion_allowed(false);
+    biometric.set_deletion_allowed(false);
+    let cache_vault = active_cache_path(&seized_root);
+    {
+        let mut vault_perms = fs::metadata(&cache_vault).unwrap().permissions();
+        vault_perms.set_readonly(true);
+        fs::set_permissions(&cache_vault, vault_perms).unwrap();
+    }
+
+    // Attempt 1: Distress PIN returns opaque Authentication error, unlinks the read-only .key and
+    // .bio files, sees surviving Keychain slot key + blocked SQLite header shred, and therefore
+    // PRESERVES the distress pepper and encrypted enrollment for retry!
+    assert_authentication_failed(seized_client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile.profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new("9417"),
+            keyfile_paths: vec![keyfile_path.clone()],
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+    assert!(!keyfile_path.exists(), "read-only .key must be unlinked");
+    assert_eq!(
+        fs::read_dir(seized_root.join("state/biometrics"))
+            .unwrap()
+            .count(),
+        0,
+        ".bio device keyfile half must be unlinked"
+    );
+    assert!(
+        keychain.stored_count() > 0,
+        "fault-injected keychain still holds slot key"
+    );
+    assert_eq!(
+        keychain.stored_distress_pepper_count(),
+        1,
+        "distress pepper must survive when bricking is incomplete"
+    );
+    assert_eq!(
+        fs::read_dir(seized_root.join("state/distress"))
+            .unwrap()
+            .count(),
+        1,
+        "distress enrollment file must survive for retry"
+    );
+
+    // Restart DaemonServer on the same state_dir, restore write permission on .vault and any
+    // SQLite WAL/SHM sidecars created during Attempt 1 (while STILL denying Keychain slot-key
+    // deletion!), and re-enter the Distress PIN.
+    server.stop();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut sidecar = cache_vault.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        if !sidecar_path.exists() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(&sidecar_path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(&sidecar_path, perms).unwrap();
+        }
+    }
+    let _restarted = DaemonServer::start_with_all_providers(
+        sync_config(&seized_root),
+        biometric.clone(),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let restarted_client = client(&seized_root);
+    assert_authentication_failed(restarted_client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile.profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new("9417"),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+
+    // Forced header-shred fallback succeeded: distress pepper & enrollment now self-destructed,
+    // and unlocking with the REAL Master Password + surviving Keychain key (or external USB .key
+    // + YubiKey) fails closed!
+    assert_eq!(keychain.stored_distress_pepper_count(), 0);
+    assert_eq!(
+        fs::read_dir(seized_root.join("state/distress"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_authentication_failed(restarted_client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile.profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+    assert_authentication_failed(restarted_client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile.profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: vec![usb_key_path],
+            default_keyfile_path: None,
+            use_yubikey: true,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+
+    // Clean-device recovery from data_dir + CYQ1 + real Master Password remains 100% intact.
+    let clean_root = directory.path().join("clean");
+    fs::create_dir_all(&clean_root).unwrap();
+    let _clean_server = DaemonServer::start(
+        sync_config(&clean_root),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let clean_client = client(&clean_root);
+    assert_eq!(
+        bootstrap_sync(
+            &clean_client,
+            &clean_root,
+            &shared,
+            &recovery_kit,
+            HUMAN_PASSWORD,
+            false,
+        ),
+        (1, 0)
+    );
+    assert!(matches!(
+        clean_client
+            .request(&DaemonRequest::GetItem {
+                id: item_id,
+                reveal: false,
+            })
+            .unwrap(),
+        DaemonResponse::Item { ref item } if item.title == "Distress Fault-Injected Item"
+    ));
+}
+
+#[test]
+fn test_blind_pool_preserves_unrecognized_peer_arrivals_and_verifies_existing_objects() {
+    use coyote_vault_core::sync::{
+        CloudSyncFrame, SYNC_OBJECT_BYTES_V1, new_chaff_object_with_bytes, open_bootstrap_capsule,
+        open_cas_blob, seal_cas_blob,
+    };
+    use coyote_vault_daemon::sync_transport::BlindSyncPool;
+
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let bob = directory.path().join("bob");
+    let shared = directory.path().join("cloud");
+    fs::create_dir_all(&shared).unwrap();
+
+    let mut server_a = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client_a = client(&alice);
+    let (profile_a, _, recovery_kit) = initialize_in_data_dir(
+        &client_a,
+        &alice,
+        &shared,
+        Some(alice.join("vault.key")),
+        false,
+    );
+    let channel = profile_a.blind_channel_id.clone();
+
+    // Pair Bob in an isolated staging folder first so we can capture a real peer delta frame
+    // arriving in Alice's pool AFTER Alice snapshots her structured IDs!
+    let _server_b = DaemonServer::start(
+        sync_config(&bob),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client_b = client(&bob);
+    bootstrap_sync(
+        &client_b,
+        &bob,
+        &shared,
+        &recovery_kit,
+        HUMAN_PASSWORD,
+        false,
+    );
+    let before_ids = BlindSyncPool::new(shared.clone())
+        .unwrap()
+        .object_ids(&channel)
+        .unwrap();
+
+    // Lock Alice so we can inspect her persisted structured + local_chaff snapshot directly.
+    client_a
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    server_a.stop();
+    let alice_cache = active_cache_path(&alice);
+    let (structured_snapshot, mut local_chaff_snapshot, secrets) = {
+        let direct = coyote_vault_core::storage::Vault::open_with_keyfiles(
+            &alice_cache,
+            &secrecy::SecretString::from(HUMAN_PASSWORD),
+            &[&alice.join("vault.key")],
+        )
+        .unwrap();
+        (
+            direct.sync_structured_object_ids().unwrap(),
+            direct.sync_local_chaff_ids(&channel).unwrap(),
+            direct.sync_state().unwrap().channel.clone(),
+        )
+    };
+    assert!(
+        local_chaff_snapshot.len() >= 3,
+        "fresh vault must track its own provable chaff IDs"
+    );
+
+    // Bob emits a brand-new peer item delta into `<shared>/<channel>/` AFTER Alice's snapshot!
+    let bob_item = add_sync_item(&client_b, "Peer Arrival After Snapshot");
+    sync_dir(&client_b, &bob, &shared, None);
+    let pool = BlindSyncPool::new(shared.clone()).unwrap();
+    let after_ids = pool.object_ids(&channel).unwrap();
+    let peer_arrivals = after_ids
+        .difference(&before_ids)
+        .copied()
+        .filter(|id| !local_chaff_snapshot.contains(id))
+        .collect::<Vec<_>>();
+    assert!(!peer_arrivals.is_empty());
+
+    // Also mint 9 extra local chaff objects recorded as Alice's own chaff so quantization MUST
+    // trim excess chaff — proving it trims ONLY Alice's own chaff and NEVER deletes Bob's arrival!
+    for _ in 0..9 {
+        let extra = new_chaff_object_with_bytes(SYNC_OBJECT_BYTES_V1).unwrap();
+        assert!(pool.write_object(&channel, &extra).unwrap());
+        local_chaff_snapshot.insert(extra.id);
+    }
+    let maintenance = pool
+        .ensure_pool_quantized(
+            &channel,
+            &structured_snapshot,
+            &local_chaff_snapshot,
+            SYNC_OBJECT_BYTES_V1,
+        )
+        .unwrap();
+    assert!(
+        !maintenance.removed.is_empty(),
+        "excess own chaff must be trimmed"
+    );
+    let post_quantize_ids = pool.object_ids(&channel).unwrap();
+    assert!(post_quantize_ids.len().is_multiple_of(8));
+    for id in &peer_arrivals {
+        assert!(
+            post_quantize_ids.contains(id),
+            "unrecognized peer object must NEVER be trimmed as chaff"
+        );
+    }
+
+    // Existing-object verification: idempotent byte-equal write returns Ok(false), whereas a
+    // pre-existing same-size file with 1-bit different bytes fails closed!
+    let probe = new_chaff_object_with_bytes(SYNC_OBJECT_BYTES_V1).unwrap();
+    assert!(pool.write_object(&channel, &probe).unwrap());
+    assert!(!pool.write_object(&channel, &probe).unwrap());
+    let mut conflicting = CloudSyncFrame {
+        id: probe.id,
+        bytes: probe.bytes.clone(),
+    };
+    conflicting.bytes[250] ^= 0x01;
+    assert!(
+        pool.write_object(&channel, &conflicting).is_err(),
+        "mismatched existing object bytes must fail closed"
+    );
+    pool.delete_objects(&channel, &[probe.id]).unwrap();
+
+    // CAS slice verification: a corrupted existing CAS slice is detected and atomically replaced,
+    // while a valid differently-salted CAS slice for the same chunk is accepted as idempotent.
+    let cas_plain = b"CAS-VERIFICATION-PAYLOAD-2026";
+    let cas_first = seal_cas_blob(&secrets, cas_plain).unwrap();
+    let cas_second = seal_cas_blob(&secrets, cas_plain).unwrap();
+    assert_eq!(cas_first.blob_id, cas_second.blob_id);
+    assert_ne!(cas_first.frame.bytes, cas_second.frame.bytes);
+    let mut corrupted_cas = cas_first.frame.clone();
+    corrupted_cas.bytes[128] ^= 0x80;
+    assert!(pool.write_object(&channel, &corrupted_cas).unwrap());
+    assert!(
+        pool.write_cas_blob(&channel, &cas_first.frame, &secrets)
+            .unwrap(),
+        "corrupted existing CAS slice must be atomically replaced"
+    );
+    assert!(
+        !pool
+            .write_cas_blob(&channel, &cas_second.frame, &secrets)
+            .unwrap(),
+        "valid differently-salted CAS slice must be accepted without rewrite"
+    );
+    let repaired = pool
+        .read_blobs(&channel, &[cas_first.blob_id].into_iter().collect())
+        .unwrap();
+    assert_eq!(
+        open_cas_blob(&secrets, &cas_first.blob_id, &repaired[&cas_first.blob_id])
+            .unwrap()
+            .as_slice(),
+        cas_plain
+    );
+    pool.delete_objects(&channel, &[cas_first.blob_id]).unwrap();
+
+    // Restart Alice, sync + compact, and verify Bob's peer arrival merged cleanly with zero loss!
+    let _restarted_a = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let restarted_client_a = client(&alice);
+    restarted_client_a
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a.profile_id),
+            credentials: credentials(&alice),
+            target_slot_id: None,
+        })
+        .unwrap();
+    sync_dir(&restarted_client_a, &alice, &shared, None);
+    restarted_client_a
+        .request(&DaemonRequest::CompactDataDirectory)
+        .unwrap();
+    let root_key = sync_root_from_kit(&recovery_kit);
+    assert!(
+        open_bootstrap_capsule(
+            HUMAN_PASSWORD.as_bytes(),
+            &root_key,
+            &pool.read_capsule(&root_key).unwrap(),
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        restarted_client_a
+            .request(&DaemonRequest::GetItem {
+                id: bob_item,
+                reveal: false,
+            })
+            .unwrap(),
+        DaemonResponse::Item { ref item } if item.title == "Peer Arrival After Snapshot"
+    ));
+}
+
+#[test]
+fn test_background_sync_surfaces_corrupt_objects_retries_transient_io_and_completes_partial_shards()
+{
+    use coyote_vault_core::envelope::{ItemType, RecordKind, VaultRecord};
+    use coyote_vault_core::sync::{
+        HlcTimestamp, SyncCheckpointPayload, SyncDeltaPayload, SyncRecord, new_chaff_object,
+        open_personal_objects, seal_checkpoint, seal_delta_op,
+    };
+    use coyote_vault_daemon::sync_transport::{BlindSyncPool, ObservedPeers};
+    use std::collections::BTreeSet;
+
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let shared = directory.path().join("cloud");
+    fs::create_dir_all(&shared).unwrap();
+
+    let mut fast_cfg = sync_config(&alice);
+    fast_cfg.auto_sync_interval = Duration::from_millis(60);
+    let mut server =
+        DaemonServer::start(fast_cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client_a = client(&alice);
+    let (profile, _, _) = initialize_in_data_dir(
+        &client_a,
+        &alice,
+        &shared,
+        Some(alice.join("vault.key")),
+        false,
+    );
+    let channel_hex = profile.blind_channel_id.clone();
+    let secrets = {
+        let cache = active_cache_path(&alice);
+        let direct = coyote_vault_core::storage::Vault::open_with_keyfiles(
+            &cache,
+            &secrecy::SecretString::from(HUMAN_PASSWORD),
+            &[&alice.join("vault.key")],
+        )
+        .unwrap();
+        direct.sync_state().unwrap().channel.clone()
+    };
+
+    // 1. Deterministic scanner verification on an isolated staging pool:
+    //    - chaff / header-flipped object -> newly_ignored
+    //    - multi-shard partial arrival -> deferred cleanly, then completed on final shard arrival
+    //    - transient read error (Unix 0000) -> unsettled retry without permanent suppression
+    let stage_dir = directory.path().join("stage");
+    fs::create_dir_all(&stage_dir).unwrap();
+    let stage_pool = BlindSyncPool::new(stage_dir.clone()).unwrap();
+    let chaff = new_chaff_object().unwrap();
+    stage_pool.write_object(&channel_hex, &chaff).unwrap();
+
+    let big_notes = "S".repeat(16_000);
+    let records = (0..75)
+        .map(|idx| SyncRecord {
+            id: Uuid::new_v4(),
+            record: VaultRecord {
+                kind: RecordKind::Real,
+                title: format!("Multi-Shard-{idx}"),
+                username: "alice".into(),
+                password: "StrongShardPassword!2026".into(),
+                url: None,
+                notes: Some(big_notes.clone()),
+                updated_at_unix: 1_700_000_100,
+                revision: 1,
+                hlc: HlcTimestamp {
+                    wall_ms: 1_700_000_100_000,
+                    logical: idx,
+                    node_id: 9,
+                },
+                clocks: None,
+                folder_id: None,
+                shared_folder: None,
+                file: None,
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: HlcTimestamp::default(),
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+            },
+        })
+        .collect::<Vec<_>>();
+    let shards = seal_checkpoint(
+        &secrets,
+        &SyncCheckpointPayload {
+            checkpoint_id: [0x88; 16],
+            sync_epoch: secrets.sync_epoch,
+            covered_up_to_hlc: HlcTimestamp::default(),
+            superseded_group_ids: Vec::new(),
+            device_metadata: Default::default(),
+            notices: Vec::new(),
+            records,
+            files: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert!(shards.len() >= 3);
+    for shard in &shards[..shards.len() - 1] {
+        stage_pool.write_object(&channel_hex, shard).unwrap();
+    }
+
+    let applied = BTreeSet::new();
+    let mut ignored = BTreeSet::new();
+    let mut observed = ObservedPeers::new();
+    // Tick 1 records initial file signatures; Tick 2 classifies stable objects.
+    let _ = stage_pool
+        .stable_personal_frames(&secrets, &applied, &ignored, &mut observed)
+        .unwrap();
+    let partial_scan = stage_pool
+        .stable_personal_frames(&secrets, &applied, &ignored, &mut observed)
+        .unwrap();
+    assert!(partial_scan.newly_ignored.contains(&chaff.id));
+    ignored.extend(partial_scan.newly_ignored);
+    let partial_frames = partial_scan
+        .frames
+        .into_iter()
+        .map(|(f, _)| f)
+        .collect::<Vec<_>>();
+    assert_eq!(partial_frames.len(), shards.len() - 1);
+    assert!(
+        open_personal_objects(&secrets, &partial_frames)
+            .unwrap()
+            .is_empty(),
+        "incomplete shard group must defer cleanly without error"
+    );
+
+    // Final shard arrives (initially unreadable on Unix to simulate a transient I/O failure).
+    // Earlier unapplied shards remain visible while the unreadable final shard reports a transient
+    // failure (and is NOT permanently marked settled).
+    let last_shard = shards.last().unwrap();
+    stage_pool.write_object(&channel_hex, last_shard).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let last_path = stage_dir.join(&channel_hex).join(format!(
+            "{}.bin",
+            coyote_vault_core::sync::hex_lower(&last_shard.id)
+        ));
+        fs::set_permissions(&last_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let _ = stage_pool
+            .stable_personal_frames(&secrets, &applied, &ignored, &mut observed)
+            .unwrap();
+        let transient = stage_pool
+            .stable_personal_frames(&secrets, &applied, &ignored, &mut observed)
+            .unwrap();
+        assert_eq!(transient.transient_failures, 1);
+        assert_eq!(transient.frames.len(), shards.len() - 1);
+        assert!(transient.frames.iter().all(|(f, _)| f.id != last_shard.id));
+        fs::set_permissions(&last_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let _ = stage_pool
+        .stable_personal_frames(&secrets, &applied, &ignored, &mut observed)
+        .unwrap();
+    let final_scan = stage_pool
+        .stable_personal_frames(&secrets, &applied, &ignored, &mut observed)
+        .unwrap();
+    assert_eq!(final_scan.transient_failures, 0);
+    let all_frames = final_scan
+        .frames
+        .into_iter()
+        .map(|(f, _)| f)
+        .collect::<Vec<_>>();
+    assert_eq!(all_frames.len(), shards.len());
+    assert_eq!(
+        open_personal_objects(&secrets, &all_frames).unwrap().len(),
+        1
+    );
+
+    // 2. Live background loop: inject a personal delta shard with a valid 64-byte header locator
+    //    and a 1-bit flip in its ciphertext body. Confirm auto_sync_loop surfaces a bounded,
+    //    non-secret `last_sync_error` rather than silently discarding `AuthenticationFailed`.
+    let mut corrupt_delta = seal_delta_op(
+        &secrets,
+        &SyncDeltaPayload {
+            op_id: [0x66; 16],
+            sync_epoch: secrets.sync_epoch,
+            emitted_hlc: HlcTimestamp {
+                wall_ms: 1_700_000_200_000,
+                logical: 1,
+                node_id: 12,
+            },
+            device_metadata: Default::default(),
+            notices: Vec::new(),
+            records: Vec::new(),
+            files: Vec::new(),
+        },
+    )
+    .unwrap()
+    .remove(0);
+    corrupt_delta.bytes[200] ^= 0x01;
+    let live_pool = BlindSyncPool::new(shared.clone()).unwrap();
+    live_pool
+        .write_object(&channel_hex, &corrupt_delta)
+        .unwrap();
+
+    let mut surfaced_error = None;
+    for _ in 0..40 {
+        thread::sleep(Duration::from_millis(60));
+        if let DaemonResponse::Status { ref status } =
+            client_a.request(&DaemonRequest::Status).unwrap()
+            && let Some(ref message) = status.last_sync_error
+        {
+            surfaced_error = Some(message.clone());
+            break;
+        }
+    }
+    let message = surfaced_error.expect("background sync must surface corrupt object failure");
+    assert!(message.contains("failed verification"));
+    assert!(!message.contains(HUMAN_PASSWORD));
+
+    // Remove the corrupted shard and restart the daemon to confirm clean recovery across restart.
+    live_pool
+        .delete_objects(&channel_hex, &[corrupt_delta.id])
+        .unwrap();
+    server.stop();
+    let _restarted = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let restarted_client = client(&alice);
+    restarted_client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile.profile_id),
+            credentials: credentials(&alice),
+            target_slot_id: None,
+        })
+        .unwrap();
+    let report = sync_dir(&restarted_client, &alice, &shared, None);
+    assert_eq!(report.skipped_invalid, 0);
+}
+
+#[test]
+fn test_biometric_step_up_cryptographic_verification_and_export_safety_disclosures() {
+    use coyote_vault_core::envelope::{CustomFieldKind, ItemType};
+    use coyote_vault_daemon::biometrics::BiometricProvider;
+    use coyote_vault_daemon::protocol::{CustomFieldInput, ExportFormat, StepUpAuth};
+
+    let directory = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let _server = DaemonServer::start_with_providers(
+        config(directory.path()),
+        biometric.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let daemon_client = client(directory.path());
+    initialize(&daemon_client, directory.path());
+
+    let bio_slot = match daemon_client
+        .request(&DaemonRequest::EnrollBiometricSlot {
+            device_label: "Touch ID".into(),
+            current: credentials(directory.path()),
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::BiometricEnrolled { slot_id } => slot_id,
+        _ => unreachable!(),
+    };
+
+    // Valid split-secret biometric step-up succeeds.
+    assert!(
+        daemon_client
+            .request(&DaemonRequest::AuditLookout {
+                auth: StepUpAuth::Biometric {
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            })
+            .is_ok()
+    );
+
+    // 1a. Malformed `.bio` bytes collapse into opaque `AuthenticationFailed` without dropping the
+    //     open unlocked session.
+    let bio_path = directory
+        .path()
+        .join("state/biometrics")
+        .join(format!("{bio_slot}.bio"));
+    let original_bio = fs::read(&bio_path).unwrap();
+    let mut corrupted_bio = original_bio.clone();
+    corrupted_bio[0] ^= 0xFF;
+    fs::write(&bio_path, &corrupted_bio).unwrap();
+    assert_authentication_failed(daemon_client.request(&DaemonRequest::AuditLookout {
+        auth: StepUpAuth::Biometric {
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+    }));
+
+    // 1b. Well-formed 64-byte `.bio` keyfile material that does NOT match the enrolled slot's
+    //     wrapped DEK fails `Vault::verify_slot` cryptographically even though biometric presence
+    //     and OS secret loading both succeed — while keeping the session unlocked!
+    let wrong_valid_bio = coyote_vault_core::keyfile::generate_keyfile_bytes().unwrap();
+    fs::write(&bio_path, wrong_valid_bio.as_bytes()).unwrap();
+    assert_authentication_failed(daemon_client.request(&DaemonRequest::AuditLookout {
+        auth: StepUpAuth::Biometric {
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+    }));
+    match daemon_client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => {
+            assert_eq!(status.state, SessionState::Unlocked);
+        }
+        _ => unreachable!(),
+    }
+
+    // Restore valid `.bio` bytes, then delete the OS-held biometric secret to simulate an orphaned
+    // `.bio` file: biometric step-up MUST still fail closed while preserving the unlocked session!
+    fs::write(&bio_path, &original_bio).unwrap();
+    assert!(
+        daemon_client
+            .request(&DaemonRequest::AuditLookout {
+                auth: StepUpAuth::Biometric {
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            })
+            .is_ok()
+    );
+    biometric.delete_biometric_secret(&bio_slot).unwrap();
+    assert_authentication_failed(daemon_client.request(&DaemonRequest::AuditLookout {
+        auth: StepUpAuth::Biometric {
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+    }));
+    match daemon_client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => {
+            assert_eq!(status.state, SessionState::Unlocked);
+        }
+        _ => unreachable!(),
+    }
+
+    // Populate formula-leading descriptive fields, a formula-leading password (which MUST remain
+    // byte-exact), password history, and an attached file.
+    let item_id = match daemon_client
+        .request(&DaemonRequest::AddItem {
+            title: "=SUM(1,2) Payroll Portal".into(),
+            username: "+15551234567".into(),
+            password: SensitiveString::new("PriorSecretPassword!111"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: vec![CustomFieldInput {
+                label: "@handle".into(),
+                kind: CustomFieldKind::Text,
+                value: Some(SensitiveString::new("-cmd|' /C calc'!A0")),
+                existing_index: None,
+            }],
+            url: None,
+            notes: Some("=HYPERLINK(\"evil\")".into()),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    daemon_client
+        .request(&DaemonRequest::UpdateItem {
+            id: item_id,
+            title: "=SUM(1,2) Payroll Portal".into(),
+            username: "+15551234567".into(),
+            password: Some(SensitiveString::new("=ExactFormulaPass!1234")),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: None,
+            notes: Some("=HYPERLINK(\"evil\")".into()),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+    let attachment = directory.path().join("w2.pdf");
+    fs::write(&attachment, b"PDF-ATTACHMENT-BYTES").unwrap();
+    daemon_client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: attachment,
+            filename: "w2.pdf".into(),
+            mime_type: "application/pdf".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(item_id),
+        })
+        .unwrap();
+
+    let export_dir = TempDir::new().unwrap();
+
+    // 1. Weak (< 12-char) KDBX archive password is rejected.
+    let kdbx_path = export_dir.path().join("weak.kdbx");
+    assert!(
+        daemon_client
+            .request(&DaemonRequest::ExportVaultToPath {
+                auth: StepUpAuth::HumanCredentials {
+                    credentials: credentials(directory.path()),
+                },
+                format: ExportFormat::Kdbx,
+                out_path: kdbx_path.clone(),
+                kdbx_password: Some(SensitiveString::new("short11char")),
+                include_trashed: false,
+            })
+            .is_err()
+    );
+    assert!(!kdbx_path.exists());
+
+    // 2. Atomic no-overwrite guarantee: pre-existing output file is never replaced or modified.
+    let existing_csv = export_dir.path().join("existing.csv");
+    fs::write(&existing_csv, b"DO-NOT-OVERWRITE-ME").unwrap();
+    assert!(
+        daemon_client
+            .request(&DaemonRequest::ExportVaultToPath {
+                auth: StepUpAuth::HumanCredentials {
+                    credentials: credentials(directory.path()),
+                },
+                format: ExportFormat::Csv,
+                out_path: existing_csv.clone(),
+                kdbx_password: None,
+                include_trashed: false,
+            })
+            .is_err()
+    );
+    assert_eq!(fs::read(&existing_csv).unwrap(), b"DO-NOT-OVERWRITE-ME");
+
+    // 3. CSV omission counts & spreadsheet formula neutralization (without mutating passwords!).
+    let safe_csv = export_dir.path().join("disclosed.csv");
+    let report = match daemon_client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: StepUpAuth::HumanCredentials {
+                credentials: credentials(directory.path()),
+            },
+            format: ExportFormat::Csv,
+            out_path: safe_csv.clone(),
+            kdbx_password: None,
+            include_trashed: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultExported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(report.exported_items, 1);
+    assert_eq!(report.exported_files, 0);
+    assert_eq!(report.omitted_files, 1);
+    assert_eq!(report.omitted_password_history_entries, 1);
+    assert!(report.spreadsheet_neutralized_cells >= 3);
+    assert_eq!(report.formula_like_secret_cells, 1);
+
+    let csv_body = fs::read_to_string(&safe_csv).unwrap();
+    assert!(csv_body.contains("'=SUM(1,2) Payroll Portal"));
+    assert!(csv_body.contains("'+15551234567"));
+    assert!(csv_body.contains("\"'=HYPERLINK(\"\"evil\"\")\""));
+    assert!(
+        csv_body.contains(",=ExactFormulaPass!1234,"),
+        "CSV password column must remain byte-exact without leading quote mutation"
+    );
+}

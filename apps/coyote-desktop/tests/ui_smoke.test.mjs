@@ -1538,6 +1538,7 @@ function createTauriHarness(doc) {
           fingerprint: "SHA256:mockfingerprint",
         };
       case "audit_lookout":
+        state.vaultGeneration += 1;
         state.lastLookoutAtUnix = 1700002000;
         state.lastLookoutHealthScore = 92;
         state.lastLookoutIssueCount = 1;
@@ -1568,14 +1569,19 @@ function createTauriHarness(doc) {
         );
         return {};
       case "export_vault":
+        state.vaultGeneration += 1;
         return {
           report: {
             path: args.outPath,
             format: args.format,
             exported_items: state.items.filter((i) => args.includeTrashed || !i.trashed_at_unix).length,
-            exported_files: 1,
+            exported_files: args.format === "csv" ? 0 : 1,
             exported_folders: 1,
             encrypted: args.format === "kdbx",
+            omitted_files: args.format === "csv" ? 1 : 0,
+            omitted_password_history_entries: args.format === "csv" ? 1 : 0,
+            spreadsheet_neutralized_cells: args.format === "csv" ? 1 : 0,
+            formula_like_secret_cells: 0,
           },
         };
       case "import_1pux":
@@ -2016,7 +2022,23 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   await harness.flushAsync();
   byId("item-list").children[0].click();
   await harness.flushAsync();
-  assert.equal(byId("item-attachment-list").children.length, 1);
+  // 5c. Selecting TOTP-bearing items during rapid browsing never auto-calls generate_totp without an explicit gesture
+  const totpCallsBeforeBrowse = harness.calls.filter((c) => c.cmd === "generate_totp").length;
+  byId("item-list").children[0].click();
+  await harness.flushAsync();
+  assert.equal(byId("live-totp").hidden, false);
+  assert.equal(byId("totp-code").textContent, "••• •••");
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "generate_totp").length,
+    totpCallsBeforeBrowse,
+    "Selecting a TOTP item must not automatically decrypt TOTP material"
+  );
+  byId("reveal-totp").click();
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "generate_totp").length, totpCallsBeforeBrowse + 1);
+  assert.equal(byId("totp-code").textContent, "482 910");
+  byId("reveal-totp").click();
+  assert.equal(byId("totp-code").textContent, "••• •••");
 
   // 6. Shared Folders View, #folder-create-form, and #invite-form
   byId("sidebar-new-shared").click();
@@ -2051,12 +2073,25 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
     byId("current-auth-fields").closest("#step-up-lookout-form"),
     byId("step-up-lookout-form")
   );
+  if (!byId("lookout-use-password").closest("[hidden]")) {
+    byId("lookout-use-password").click();
+  }
   byId("current-password").value = "correct horse battery staple";
   byId("step-up-lookout-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
   assert.equal(byId("step-up-lookout-modal").hidden, true);
   assert.equal(byId("health-score").textContent, "92");
   assert.ok(harness.calls.some((c) => c.cmd === "audit_lookout" && c.args.useBiometric === false));
+
+  // Background generation change while Lookout is active renders persisted report cleanly without throwing or auto-running audit_lookout
+  const lookoutCallsBeforeBgSync = harness.calls.filter((c) => c.cmd === "audit_lookout").length;
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  assert.equal(byId("daemon-error").hidden, true);
+  assert.equal(byId("health-score").textContent, "92");
+  assert.equal(byId("run-lookout-label").textContent, "Run New Scan…");
+  assert.equal(harness.calls.filter((c) => c.cmd === "audit_lookout").length, lookoutCallsBeforeBgSync);
 
   // 8. Security View: All 5 Unlock-Method Modals & Forms + Shared #current-auth-fields Parking
   document.querySelector('[data-view="security"]').click();
@@ -2174,10 +2209,13 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   await harness.flushAsync();
   assert.equal(byId("import-1pux-modal").hidden, true);
 
-  // 10b. Multi-Format Vault Export (.kdbx encrypted, .1pux & .csv with plaintext acknowledgement)
+  // 10b. Multi-Format Vault Export (.kdbx encrypted, .1pux & .csv with plaintext & omission disclosures)
   byId("export-vault-open").click();
   assert.equal(byId("export-vault-modal").hidden, false);
   assert.equal(byId("current-auth-fields").closest("#export-vault-form"), byId("export-vault-form"));
+  if (!byId("export-use-password").closest("[hidden]")) {
+    byId("export-use-password").click();
+  }
   byId("choose-export-path").click();
   await harness.flushAsync();
   assert.ok(byId("export-out-path").value.endsWith(".kdbx"));
@@ -2190,10 +2228,14 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   assert.ok(harness.calls.some((c) => c.cmd === "export_vault" && c.args.format === "kdbx"));
 
   byId("export-vault-open").click();
+  if (!byId("export-use-password").closest("[hidden]")) {
+    byId("export-use-password").click();
+  }
   byId("export-format").value = "1pux";
   byId("export-format").dispatchEvent(new DomEvent("change"));
   assert.equal(byId("export-kdbx-fields").hidden, true);
   assert.equal(byId("export-plaintext-fields").hidden, false);
+  assert.equal(byId("export-csv-omission-box").hidden, true);
   byId("choose-export-path").click();
   await harness.flushAsync();
   assert.ok(byId("export-out-path").value.endsWith(".1pux"));
@@ -2203,6 +2245,25 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   await harness.flushAsync();
   assert.equal(byId("export-vault-modal").hidden, true);
   assert.ok(harness.calls.some((c) => c.cmd === "export_vault" && c.args.format === "one_pux"));
+
+  byId("export-vault-open").click();
+  if (!byId("export-use-password").closest("[hidden]")) {
+    byId("export-use-password").click();
+  }
+  byId("export-format").value = "csv";
+  byId("export-format").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("export-csv-omission-box").hidden, false);
+  assert.ok(byId("export-csv-omission-note").textContent.includes("limited credential table"));
+  byId("choose-export-path").click();
+  await harness.flushAsync();
+  assert.ok(byId("export-out-path").value.endsWith(".csv"));
+  byId("export-csv-omission-ack").checked = true;
+  byId("export-plaintext-ack").checked = true;
+  byId("current-password").value = "new strong master passphrase";
+  byId("export-vault-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("export-vault-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "export_vault" && c.args.format === "csv"));
 
   // 10c. Homepage Advisories (#home-advisories): quiet by default, 6-month nudge + snooze, and harvest incident forensics
   document.querySelector('[data-view="vault"][data-scope="all"]').click();
@@ -2229,7 +2290,26 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
           access_kind: "secret_copy",
           rotated_since_incident: false,
         },
+        {
+          id: harness.state.items[1].id,
+          is_file: false,
+          title: "Metadata Only Item",
+          item_type: "login",
+          accessed_at_unix: 1700002996,
+          access_kind: "metadata_scrape",
+          rotated_since_incident: false,
+        },
       ],
+      acknowledged_at_unix: null,
+    },
+    {
+      incident_id: "99999999-9999-4999-8999-999999999999",
+      detected_at_unix: 1700003010,
+      reason: "secret_burst",
+      window_seconds: 10,
+      blocked_target_id: harness.state.items[0].id,
+      blocked_target_title: "GitHub",
+      exposed_items: [],
       acknowledged_at_unix: null,
     },
   ];
@@ -2237,11 +2317,19 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   await harness.flushAsync();
   assert.equal(byId("home-advisories").hidden, false);
   assert.equal(byId("home-advisories").children.length, 2);
+  // Newer 0-item incident never conceals earlier compromised items
+  assert.ok(byId("home-advisories").textContent.includes("1 still awaiting secret rotation"));
+  assert.equal(byId("home-advisories").textContent.includes("cold-locked"), false);
 
-  // Open Harvest Incident forensic modal and acknowledge it
+  // Open Harvest Incident forensic modal (auto-selects the incident with exposed items), distinguish metadata vs secret exposure, and acknowledge both events
   byId("home-advisories").querySelector("button.danger").click();
   assert.equal(byId("harvest-incident-modal").hidden, false);
+  assert.equal(byId("harvest-incident-switcher").hidden, false);
   assert.ok(byId("harvest-incident-list").textContent.includes("Rotate secret"));
+  assert.ok(byId("harvest-incident-list").textContent.includes("Details viewed"));
+  byId("acknowledge-incident-button").click();
+  await harness.flushAsync();
+  assert.equal(byId("harvest-incident-modal").hidden, false);
   byId("acknowledge-incident-button").click();
   await harness.flushAsync();
   assert.equal(byId("harvest-incident-modal").hidden, true);

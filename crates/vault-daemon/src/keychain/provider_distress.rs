@@ -52,11 +52,7 @@ pub(crate) fn fallback_store(
     let temporary = directory.join(format!(".distress-{}.tmp", uuid::Uuid::new_v4()));
     let outcome = (|| {
         crate::ipc::write_new_private_file(&temporary, pepper)?;
-        #[cfg(windows)]
-        if destination.exists() {
-            std::fs::remove_file(&destination)?;
-        }
-        std::fs::rename(&temporary, &destination)?;
+        crate::atomic_fs::replace_file(&temporary, &destination)?;
         Ok(())
     })();
     if outcome.is_err() {

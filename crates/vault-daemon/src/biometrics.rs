@@ -461,6 +461,35 @@ pub fn biometric_file(state_dir: &Path, slot_id: &Uuid) -> PathBuf {
     biometric_directory(state_dir).join(format!("{slot_id}.{BIOMETRIC_SUFFIX}"))
 }
 
+/// Prompts for biometric presence and reconstructs both halves of an enrolled biometric slot's
+/// split secret: the OS-held 32-byte secret (released only after Touch ID / Windows Hello) and the
+/// device-local `.bio` keyfile factor.
+///
+/// Used by step-up authentication so callers can **cryptographically** verify the slot with
+/// `Vault::verify_slot` instead of trusting a bare presence prompt; a stale `.bio` file whose OS
+/// secret is gone, or an orphaned file for a revoked slot, therefore fails closed.
+pub(crate) fn load_biometric_slot_factors(
+    state_dir: &Path,
+    biometric: &dyn BiometricProvider,
+    slot_id: &Uuid,
+    reason: &str,
+) -> Result<(SecretString, LockedKey), VaultError> {
+    let path = biometric_file(state_dir, slot_id);
+    let metadata = fs::symlink_metadata(&path).map_err(|_| VaultError::AuthenticationFailed)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let keyfile_factor = match derive_keyfiles_factor(&[&path]) {
+        Ok(factor) => factor,
+        Err(VaultError::MemoryLock(message)) => return Err(VaultError::MemoryLock(message)),
+        Err(VaultError::Rng) => return Err(VaultError::Rng),
+        Err(_) => return Err(VaultError::AuthenticationFailed),
+    };
+    let secret = biometric.load_biometric_secret(slot_id, reason)?;
+    let password = SecretString::from(STANDARD_NO_PAD.encode(secret.expose()));
+    Ok((password, keyfile_factor))
+}
+
 fn rollback_slot(vault: &mut Vault, factors: UnlockFactors<'_>, slot_id: &Uuid) {
     let _ = vault.revoke_slot(factors, slot_id);
 }

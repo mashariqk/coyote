@@ -160,11 +160,7 @@ impl VaultProfileRegistry {
         let temporary = state_dir.join(format!(".profiles.{}.tmp", Uuid::new_v4()));
         let outcome = (|| {
             write_new_private_file(&temporary, &serialized)?;
-            #[cfg(windows)]
-            if destination.exists() {
-                fs::remove_file(&destination)?;
-            }
-            fs::rename(&temporary, &destination)?;
+            crate::atomic_fs::replace_file(&temporary, &destination)?;
             Ok(())
         })();
         if outcome.is_err() {

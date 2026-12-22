@@ -600,6 +600,8 @@ impl KeychainProvider for SystemKeychainProvider {
 
 pub struct SimulatedKeychainProvider {
     available: AtomicBool,
+    /// Fault injection: when `false`, `delete_slot_key` fails and leaves the entry in place.
+    slot_deletion_allowed: AtomicBool,
     slots: Mutex<BTreeMap<Uuid, Zeroizing<String>>>,
     relay_token: Mutex<Option<Zeroizing<String>>>,
     distress_peppers: Mutex<BTreeMap<String, Zeroizing<[u8; 32]>>>,
@@ -609,6 +611,7 @@ impl SimulatedKeychainProvider {
     pub fn new() -> Self {
         Self {
             available: AtomicBool::new(true),
+            slot_deletion_allowed: AtomicBool::new(true),
             slots: Mutex::new(BTreeMap::new()),
             relay_token: Mutex::new(None),
             distress_peppers: Mutex::new(BTreeMap::new()),
@@ -617,6 +620,11 @@ impl SimulatedKeychainProvider {
 
     pub fn set_available(&self, available: bool) {
         self.available.store(available, Ordering::SeqCst);
+    }
+
+    /// Simulates an OS keychain that refuses to delete entries (locked keyring, denied ACL).
+    pub fn set_slot_deletion_allowed(&self, allowed: bool) {
+        self.slot_deletion_allowed.store(allowed, Ordering::SeqCst);
     }
 
     pub fn stored_count(&self) -> usize {
@@ -723,6 +731,11 @@ impl KeychainProvider for SimulatedKeychainProvider {
     }
 
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
+        if !self.slot_deletion_allowed.load(Ordering::SeqCst) {
+            return Err(VaultError::Io(std::io::Error::other(
+                "simulated keychain refused deletion",
+            )));
+        }
         self.slots
             .lock()
             .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?

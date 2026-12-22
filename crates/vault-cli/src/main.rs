@@ -2065,22 +2065,26 @@ fn flush_cli_mutation_to_data_dir(session: &mut Session) -> anyhow::Result<()> {
     let object_bytes = state.channel.object_bytes;
     if let Some(pending) = session.vault.pending_sync_capsule()? {
         let structured = session.vault.sync_structured_object_ids()?;
+        let local_chaff = session.vault.sync_local_chaff_ids(&channel_hex)?;
         let previous = pending.previous_object_id.or(Some(state.capsule_object_id));
-        let created_chaff = transport.rotate_capsule_write_first(
+        let maintenance = transport.rotate_capsule_write_first(
             &channel_hex,
             previous,
             &pending,
             &structured,
+            &local_chaff,
             object_bytes,
         )?;
         session.vault.commit_pending_sync_capsule(&pending)?;
-        session
-            .vault
-            .record_sync_ignored_object_ids(&created_chaff)?;
+        session.vault.record_sync_pool_maintenance(
+            &channel_hex,
+            &maintenance.created,
+            &maintenance.removed,
+        )?;
     }
     if let Some(export) = session.vault.export_sync_delta()? {
         for blob in &export.blobs {
-            transport.write_object_for_bytes(&channel_hex, &blob.frame, object_bytes)?;
+            transport.write_cas_blob(&channel_hex, &blob.frame, &state.channel)?;
         }
         for frame in &export.frames {
             transport.write_object_for_bytes(&channel_hex, frame, object_bytes)?;
@@ -2088,12 +2092,12 @@ fn flush_cli_mutation_to_data_dir(session: &mut Session) -> anyhow::Result<()> {
         session.vault.commit_sync_delta(&export.token)?;
     }
     let structured = session.vault.sync_structured_object_ids()?;
-    let created_chaff = transport.ensure_pool_quantized(&channel_hex, &structured, object_bytes)?;
-    if !created_chaff.is_empty() {
-        session
-            .vault
-            .record_sync_ignored_object_ids(&created_chaff)?;
-    }
+    transport.quantize_pool_for_vault(
+        &mut session.vault,
+        &channel_hex,
+        &structured,
+        object_bytes,
+    )?;
     Ok(())
 }
 
@@ -2152,7 +2156,12 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
         .into_iter()
         .map(|frame| frame.id)
         .collect::<BTreeSet<_>>();
-    transport.quantize_shared(&channel, &remaining_shared, object_bytes)?;
+    transport.quantize_pool_for_vault(
+        &mut session.vault,
+        &channel,
+        &remaining_shared,
+        object_bytes,
+    )?;
     println!("Directory sync: {inserted} inserted, {merged} merged, {unchanged} unchanged");
     if skipped > 0 {
         println!("Skipped {skipped} invalid or stale peer object(s)");
@@ -2191,20 +2200,24 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     let channel_id = channel.blind_channel_id_hex()?;
     if let Some(pending) = session.vault.pending_sync_capsule()? {
         let structured = session.vault.sync_structured_object_ids()?;
+        let local_chaff = session.vault.sync_local_chaff_ids(&channel_id)?;
         let previous = pending
             .previous_object_id
             .or(Some(initial_state.capsule_object_id));
-        let created_chaff = transport.rotate_capsule_write_first(
+        let maintenance = transport.rotate_capsule_write_first(
             &channel_id,
             previous,
             &pending,
             &structured,
+            &local_chaff,
             channel.object_bytes,
         )?;
         session.vault.commit_pending_sync_capsule(&pending)?;
-        session
-            .vault
-            .record_sync_ignored_object_ids(&created_chaff)?;
+        session.vault.record_sync_pool_maintenance(
+            &channel_id,
+            &maintenance.created,
+            &maintenance.removed,
+        )?;
     }
     let state = session.vault.sync_state()?;
     let (frames, newly_ignored) = transport.personal_frames(
@@ -2234,7 +2247,7 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     }
     if let Some(export) = session.vault.export_sync_delta()? {
         for blob in &export.blobs {
-            transport.write_object_for_bytes(&channel_id, &blob.frame, channel.object_bytes)?;
+            transport.write_cas_blob(&channel_id, &blob.frame, &channel)?;
         }
         for frame in &export.frames {
             transport.write_object_for_bytes(&channel_id, frame, channel.object_bytes)?;
@@ -2243,13 +2256,12 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     }
     let mut structured = session.vault.sync_structured_object_ids()?;
     structured.extend(in_flight_peer_ids);
-    let created_chaff =
-        transport.ensure_pool_quantized(&channel_id, &structured, channel.object_bytes)?;
-    if !created_chaff.is_empty() {
-        session
-            .vault
-            .record_sync_ignored_object_ids(&created_chaff)?;
-    }
+    transport.quantize_pool_for_vault(
+        &mut session.vault,
+        &channel_id,
+        &structured,
+        channel.object_bytes,
+    )?;
     println!(
         "Directory sync: {} inserted, {} merged, {} unchanged",
         report.inserted, report.merged, report.unchanged
@@ -2267,6 +2279,7 @@ fn compact_cli_pool(
     let object_bytes = channel_secrets.object_bytes;
     let channel = channel_secrets.blind_channel_id_hex()?;
     let existing_structured = vault.sync_structured_object_ids()?;
+    let local_chaff = vault.sync_local_chaff_ids(&channel)?;
     let on_disk_before = transport.object_ids(&channel)?;
     let superseded_shards = on_disk_before
         .iter()
@@ -2291,15 +2304,20 @@ fn compact_cli_pool(
             None => vault.prepare_sync_capsule_compaction()?,
         },
     };
+    // Only chaff this device provably minted may be churned (see `ensure_pool_quantized`).
     let old_chaff_victims = on_disk_before
-        .difference(&existing_structured)
-        .filter(|id| !referenced.contains(*id) && **id != state.capsule_object_id)
+        .intersection(&local_chaff)
+        .filter(|id| {
+            !existing_structured.contains(*id)
+                && !referenced.contains(*id)
+                && **id != state.capsule_object_id
+        })
         .take(SYNC_CHURN_CHAFF_COUNT)
         .copied()
         .collect::<Vec<_>>();
 
     for blob in &export.blobs {
-        transport.write_object_for_bytes(&channel, &blob.frame, object_bytes)?;
+        transport.write_cas_blob(&channel, &blob.frame, &channel_secrets)?;
     }
     for frame in &export.frames {
         transport.write_object_for_bytes(&channel, frame, object_bytes)?;
@@ -2309,7 +2327,7 @@ fn compact_cli_pool(
         bytes: capsule.bytes.clone(),
     };
     transport.write_object_for_bytes(&channel, &capsule_frame, object_bytes)?;
-    let mut created_chaff = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT + 8);
+    let mut created_chaff = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT);
     for _ in 0..SYNC_CHURN_CHAFF_COUNT {
         let chaff = new_chaff_object_with_bytes(object_bytes)?;
         if transport.write_object_for_bytes(&channel, &chaff, object_bytes)? {
@@ -2328,6 +2346,7 @@ fn compact_cli_pool(
     if !old_chaff_victims.is_empty() {
         transport.delete_objects(&channel, &old_chaff_victims)?;
     }
+    vault.record_sync_pool_maintenance(&channel, &created_chaff, &old_chaff_victims)?;
 
     let mut protected = BTreeSet::new();
     protected.insert(capsule.object_id);
@@ -2360,10 +2379,7 @@ fn compact_cli_pool(
         }
     }
     transport.garbage_collect_blobs(&channel, &orphaned_cas, &protected, grace)?;
-    created_chaff.extend(transport.ensure_pool_quantized(&channel, &protected, object_bytes)?);
-    if !created_chaff.is_empty() {
-        vault.record_sync_ignored_object_ids(&created_chaff)?;
-    }
+    transport.quantize_pool_for_vault(vault, &channel, &protected, object_bytes)?;
     Ok(())
 }
 
@@ -2434,11 +2450,7 @@ fn overwrite_cli_private_key(destination: &Path, bytes: &[u8]) -> anyhow::Result
     let temporary = parent.join(format!(".key-{}.tmp", Uuid::new_v4()));
     let result = (|| -> anyhow::Result<()> {
         write_bytes_new(&temporary, bytes)?;
-        #[cfg(windows)]
-        if destination.exists() {
-            zero_wipe_and_remove(destination);
-        }
-        fs::rename(&temporary, destination)?;
+        coyote_vault_daemon::atomic_fs::replace_file(&temporary, destination)?;
         Ok(())
     })();
     if result.is_err() {
@@ -2711,7 +2723,8 @@ fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
         },
         coyote_vault_core::sync::BootstrapKdfProfile::Production,
     )?;
-    let object_bytes = session.vault.sync_state()?.channel.object_bytes;
+    let channel_secrets = session.vault.sync_state()?.channel.clone();
+    let object_bytes = channel_secrets.object_bytes;
     let transport = BlindSyncPool::new(root)?;
     transport.write_object_for_bytes(
         &rotation.new_channel_id_hex,
@@ -2720,11 +2733,7 @@ fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
     )?;
     let checkpoint = session.vault.export_sync_checkpoint(&[])?;
     for blob in &checkpoint.blobs {
-        transport.write_object_for_bytes(
-            &rotation.new_channel_id_hex,
-            &blob.frame,
-            object_bytes,
-        )?;
+        transport.write_cas_blob(&rotation.new_channel_id_hex, &blob.frame, &channel_secrets)?;
     }
     for frame in &checkpoint.frames {
         transport.write_object_for_bytes(&rotation.new_channel_id_hex, frame, object_bytes)?;
@@ -2734,13 +2743,12 @@ fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
         session.vault.commit_pending_sync_capsule(&pending)?;
     }
     let structured = session.vault.sync_structured_object_ids()?;
-    let created_chaff =
-        transport.ensure_pool_quantized(&rotation.new_channel_id_hex, &structured, object_bytes)?;
-    if !created_chaff.is_empty() {
-        session
-            .vault
-            .record_sync_ignored_object_ids(&created_chaff)?;
-    }
+    transport.quantize_pool_for_vault(
+        &mut session.vault,
+        &rotation.new_channel_id_hex,
+        &structured,
+        object_bytes,
+    )?;
     let mut registry = VaultProfileRegistry::load(&state_dir)?;
     registry.update_channel(
         &session.profile.profile_id,
@@ -2749,6 +2757,9 @@ fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
     registry.save(&state_dir)?;
     if rotation.old_channel_id_hex != rotation.new_channel_id_hex {
         transport.purge_channel(&rotation.old_channel_id_hex)?;
+        session
+            .vault
+            .forget_sync_local_chaff_channel(&rotation.old_channel_id_hex)?;
     }
     display_recovery_kit(
         cli,
@@ -3070,9 +3081,7 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
         vault.commit_pending_sync_capsule(&pending_capsule)?;
         let mut structured = BTreeSet::new();
         structured.insert(pending_capsule.object_id);
-        let created_chaff =
-            transport.ensure_pool_quantized(&channel_hex, &structured, object_bytes)?;
-        vault.record_sync_ignored_object_ids(&created_chaff)?;
+        transport.quantize_pool_for_vault(&mut vault, &channel_hex, &structured, object_bytes)?;
 
         if let Some(material) = &keychain_material {
             let slot_id = vault.unlocked_via_slot_id();
@@ -5424,6 +5433,11 @@ fn export_vault_cli(
             format.extension()
         );
     }
+    if format == ExportFormat::Csv {
+        eprintln!(
+            "Note: CSV is a limited credential table, not a full backup. Attachments, encrypted files, and password history are not included; use .kdbx or .1pux for a complete export."
+        );
+    }
     let kdbx_password = if format == ExportFormat::Kdbx {
         let confirmed =
             confirm_master_password("KDBX Export Password: ", "Confirm KDBX Export Password: ")?;
@@ -5479,6 +5493,30 @@ fn export_vault_cli(
             "unencrypted archive — shred after use"
         }
     );
+    if report.omitted_files > 0 || report.omitted_password_history_entries > 0 {
+        println!(
+            "Not included in CSV: {} file(s) and {} password-history entr{}.",
+            report.omitted_files,
+            report.omitted_password_history_entries,
+            if report.omitted_password_history_entries == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        );
+    }
+    if report.spreadsheet_neutralized_cells > 0 {
+        println!(
+            "{} descriptive cell(s) starting with =, +, -, or @ were prefixed with ' so spreadsheet apps show them as text.",
+            report.spreadsheet_neutralized_cells
+        );
+    }
+    if report.formula_like_secret_cells > 0 {
+        eprintln!(
+            "Warning: {} password/TOTP cell(s) start with a formula character and were kept exact. Import this CSV directly into a password manager; do not open it in a spreadsheet app.",
+            report.formula_like_secret_cells
+        );
+    }
     Ok(())
 }
 

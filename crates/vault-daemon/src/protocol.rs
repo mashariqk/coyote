@@ -597,6 +597,21 @@ pub struct ExportVaultReportView {
     pub exported_files: usize,
     pub exported_folders: usize,
     pub encrypted: bool,
+    /// Encrypted files/attachments that the chosen format cannot carry (CSV only).
+    #[serde(default)]
+    pub omitted_files: usize,
+    /// Password-history entries that the chosen format cannot carry (CSV only).
+    #[serde(default)]
+    pub omitted_password_history_entries: usize,
+    /// Descriptive CSV cells starting with `=`, `+`, `-`, `@`, tab, or carriage return that were
+    /// prefixed with `'` so spreadsheet apps display them as text instead of running a formula.
+    /// Password and TOTP cells are never modified.
+    #[serde(default)]
+    pub spreadsheet_neutralized_cells: usize,
+    /// Password or TOTP cells that begin with a formula character and were kept byte-exact;
+    /// the UI warns that this file must not be opened in a spreadsheet app.
+    #[serde(default)]
+    pub formula_like_secret_cells: usize,
 }
 
 pub type LookoutReportView = coyote_vault_core::lookout::LookoutReport;

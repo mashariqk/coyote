@@ -66,7 +66,7 @@ const KDBX_PROD_ARGON2_T_COST: u32 = 3;
 const KDBX_PROD_ARGON2_P_COST: u32 = 4;
 const KDBX_HMAC_BLOCK_SIZE: usize = 1024 * 1024;
 const KDBX_EPOCH_UNIX_OFFSET_SECS: i64 = 62_135_596_800; // Seconds from 0001-01-01T00:00:00Z to 1970-01-01T00:00:00Z
-const MIN_KDBX_EXPORT_PASSWORD_BYTES: usize = 1;
+const MIN_KDBX_EXPORT_PASSWORD_CHARS: usize = 12;
 const MAX_KDBX_EXPORT_PASSWORD_BYTES: usize = 1024 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -86,6 +86,16 @@ struct EncodedExport {
     exported_items: usize,
     exported_files: usize,
     exported_folders: usize,
+    disclosures: CsvDisclosures,
+}
+
+/// What a CSV export could not carry or had to adjust (always zero for `.1pux` / `.kdbx`).
+#[derive(Default)]
+struct CsvDisclosures {
+    omitted_files: usize,
+    omitted_password_history_entries: usize,
+    spreadsheet_neutralized_cells: usize,
+    formula_like_secret_cells: usize,
 }
 
 struct ZeroizingJsonValue(Value);
@@ -116,6 +126,20 @@ impl Drop for ZeroizingJsonValue {
     }
 }
 
+/// Per-vault buckets of decrypted 1PUX item trees. Scrubbed on drop so an early `?` return
+/// (for example a failed attachment read mid-export) never leaves plaintext JSON in the heap.
+struct ZeroizingBuckets(BTreeMap<OnePuxBucket, Vec<Value>>);
+
+impl Drop for ZeroizingBuckets {
+    fn drop(&mut self) {
+        for (_, items) in std::mem::take(&mut self.0) {
+            for mut item in items {
+                ZeroizingJsonValue::scrub(&mut item);
+            }
+        }
+    }
+}
+
 /// Exports the unlocked [`Vault`] to `options.out_path` in the requested [`ExportFormat`], writes
 /// the archive atomically with `0600` permissions, and records `last_export_at_unix` in `SlotsManifest`.
 pub fn export_vault_to_path(
@@ -127,7 +151,7 @@ pub fn export_vault_to_path(
         return Err(VaultError::Crypto("refusing to overwrite an existing path"));
     }
 
-    let encoded = match options.format {
+    let mut encoded = match options.format {
         ExportFormat::OnePux => {
             let password_disallowed = options
                 .kdbx_password
@@ -169,6 +193,7 @@ pub fn export_vault_to_path(
     let exported_items = encoded.exported_items;
     let exported_files = encoded.exported_files;
     let exported_folders = encoded.exported_folders;
+    let disclosures = std::mem::take(&mut encoded.disclosures);
     drop(encoded);
     vault.record_vault_export(options.now_unix)?;
 
@@ -179,6 +204,10 @@ pub fn export_vault_to_path(
         exported_files,
         exported_folders,
         encrypted: options.format.is_encrypted(),
+        omitted_files: disclosures.omitted_files,
+        omitted_password_history_entries: disclosures.omitted_password_history_entries,
+        spreadsheet_neutralized_cells: disclosures.spreadsheet_neutralized_cells,
+        formula_like_secret_cells: disclosures.formula_like_secret_cells,
     })
 }
 
@@ -200,14 +229,17 @@ pub fn validate_export_extension(path: &Path, format: ExportFormat) -> Result<()
 }
 
 fn validate_kdbx_export_password(password: &str) -> Result<(), VaultError> {
-    if !(MIN_KDBX_EXPORT_PASSWORD_BYTES..=MAX_KDBX_EXPORT_PASSWORD_BYTES).contains(&password.len())
+    // The archive leaves Coyote's protection entirely, so its password is the only thing between
+    // an attacker holding the file and every secret in it. Require a real passphrase.
+    if password.chars().count() < MIN_KDBX_EXPORT_PASSWORD_CHARS
+        || password.len() > MAX_KDBX_EXPORT_PASSWORD_BYTES
         || password.chars().all(char::is_whitespace)
         || password
             .chars()
             .any(|ch| ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch))
     {
         return Err(VaultError::Crypto(
-            "KDBX export password must be non-empty and free of control characters",
+            "KeePass archive password must be at least 12 characters and free of control characters",
         ));
     }
     Ok(())
@@ -235,28 +267,68 @@ fn write_atomic_export_file(dest_path: &Path, bytes: &[u8]) -> Result<(), VaultE
     );
     let temp_path: PathBuf = parent.join(temp_name);
     let write_result = (|| -> Result<(), VaultError> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp_path)?;
+        let mut file = private_create_new(&temp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
-        if dest_path.symlink_metadata().is_ok() {
-            return Err(VaultError::Crypto("refusing to overwrite an existing path"));
-        }
-        fs::rename(&temp_path, dest_path)?;
         Ok(())
     })();
     if let Err(error) = write_result {
         let _ = zero_wipe_and_remove_file(&temp_path);
         return Err(error);
     }
-    Ok(())
+    // Publish WITHOUT ever replacing an existing destination. `rename` silently overwrites a file
+    // that appeared after validation, so instead hard-link the finished temp file into place:
+    // `link(2)` / `CreateHardLinkW` fail with `AlreadyExists`, making this an atomic
+    // create-if-absent that also never exposes a half-written export.
+    match fs::hard_link(&temp_path, dest_path) {
+        Ok(()) => {
+            // Same inode as the published export: plain unlink, never a zero-wipe.
+            let _ = fs::remove_file(&temp_path);
+            #[cfg(unix)]
+            if let Ok(directory) = fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = zero_wipe_and_remove_file(&temp_path);
+            Err(VaultError::Crypto("refusing to overwrite an existing path"))
+        }
+        Err(_) => {
+            // Filesystems without hard links (FAT/exFAT, some network shares): fall back to an
+            // exclusive `create_new` directly at the destination, which still cannot overwrite.
+            let _ = zero_wipe_and_remove_file(&temp_path);
+            let mut file = match private_create_new(dest_path) {
+                Ok(file) => file,
+                Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(VaultError::Crypto("refusing to overwrite an existing path"));
+                }
+                Err(error) => return Err(error),
+            };
+            let written = file
+                .write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(VaultError::Io);
+            drop(file);
+            if written.is_err() {
+                // We created this file exclusively above, so removing it cannot touch user data.
+                let _ = fs::remove_file(dest_path);
+            }
+            written
+        }
+    }
+}
+
+/// Opens `path` with `create_new` (fails if it exists) and `0600` permissions on Unix.
+fn private_create_new(path: &Path) -> Result<fs::File, VaultError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
 }
 
 struct CollectedStructure {
@@ -484,12 +556,16 @@ fn build_one_pux_archive(
     );
     zip.add_deflated_file("export.attributes", attributes_bytes.as_slice())?;
 
-    let mut bucket_items: BTreeMap<OnePuxBucket, Vec<Value>> = BTreeMap::new();
+    let mut bucket_items = ZeroizingBuckets(BTreeMap::new());
     for folder_id in structure.personal_folders.keys() {
-        bucket_items.insert(OnePuxBucket::PersonalFolder(*folder_id), Vec::new());
+        bucket_items
+            .0
+            .insert(OnePuxBucket::PersonalFolder(*folder_id), Vec::new());
     }
     for folder_id in structure.shared_folders.keys() {
-        bucket_items.insert(OnePuxBucket::SharedFolder(*folder_id), Vec::new());
+        bucket_items
+            .0
+            .insert(OnePuxBucket::SharedFolder(*folder_id), Vec::new());
     }
 
     let mut exported_items = 0usize;
@@ -520,7 +596,7 @@ fn build_one_pux_archive(
 
         let item_value = one_pux_item_value(&summary.id, &record, &attachment_descriptors);
         drop(record);
-        bucket_items.entry(bucket).or_default().push(item_value);
+        bucket_items.0.entry(bucket).or_default().push(item_value);
         exported_items = exported_items.saturating_add(1);
     }
 
@@ -565,14 +641,14 @@ fn build_one_pux_archive(
             }
         });
         drop(decrypted);
-        bucket_items.entry(bucket).or_default().push(doc_item);
+        bucket_items.0.entry(bucket).or_default().push(doc_item);
         exported_files = exported_files.saturating_add(1);
     }
 
     let mut vaults_array = Vec::new();
     let mut exported_folders = 0usize;
     let root_uuid = Uuid::nil().simple().to_string();
-    if let Some(items) = bucket_items.remove(&OnePuxBucket::PersonalRoot)
+    if let Some(items) = bucket_items.0.remove(&OnePuxBucket::PersonalRoot)
         && (!items.is_empty()
             || (structure.personal_folders.is_empty() && structure.shared_folders.is_empty()))
     {
@@ -589,6 +665,7 @@ fn build_one_pux_archive(
     }
     for (folder_id, name) in &structure.personal_folders {
         let items = bucket_items
+            .0
             .remove(&OnePuxBucket::PersonalFolder(*folder_id))
             .unwrap_or_default();
         vaults_array.push(json!({
@@ -604,6 +681,7 @@ fn build_one_pux_archive(
     }
     for (folder_id, name) in &structure.shared_folders {
         let items = bucket_items
+            .0
             .remove(&OnePuxBucket::SharedFolder(*folder_id))
             .unwrap_or_default();
         vaults_array.push(json!({
@@ -660,6 +738,7 @@ fn build_one_pux_archive(
         exported_items,
         exported_files,
         exported_folders,
+        disclosures: CsvDisclosures::default(),
     })
 }
 
@@ -1376,6 +1455,7 @@ fn build_kdbx4_archive(
         exported_items,
         exported_files,
         exported_folders,
+        disclosures: CsvDisclosures::default(),
     })
 }
 
@@ -1697,6 +1777,16 @@ fn build_csv_export(vault: &Vault, include_trashed: bool) -> Result<EncodedExpor
         .personal_folders
         .len()
         .saturating_add(structure.shared_folders.len());
+    // CSV is a flat credential table, not a backup: report exactly what it cannot carry.
+    let mut disclosures = CsvDisclosures {
+        omitted_files: structure
+            .attached_files
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            .saturating_add(structure.standalone_files.len()),
+        ..CsvDisclosures::default()
+    };
 
     for summary in &structure.summaries {
         let record = vault.get_item(&summary.id)?;
@@ -1730,41 +1820,57 @@ fn build_csv_export(vault: &Vault, include_trashed: bool) -> Result<EncodedExpor
             None => String::new(),
         });
         let custom_json = Zeroizing::new(serialize_custom_fields_csv(&record.custom_fields)?);
+        let tags = Zeroizing::new(record.tags.join(";"));
+        let updated = record.updated_at_unix.to_string();
+        disclosures.omitted_password_history_entries = disclosures
+            .omitted_password_history_entries
+            .saturating_add(record.password_history.len());
 
-        write_csv_field(&mut csv, &folder_label);
-        csv.push(',');
-        write_csv_field(&mut csv, if record.favorite { "1" } else { "0" });
-        csv.push(',');
-        write_csv_field(
-            &mut csv,
-            if record.trashed_at_unix.is_some() {
-                "1"
-            } else {
-                "0"
-            },
-        );
-        csv.push(',');
-        write_csv_field(&mut csv, item_type);
-        csv.push(',');
-        write_csv_field(&mut csv, &record.title);
-        csv.push(',');
-        write_csv_field(&mut csv, &record.username);
-        csv.push(',');
-        write_csv_field(&mut csv, &record.password);
-        csv.push(',');
-        write_csv_field(&mut csv, record.url.as_deref().unwrap_or(""));
-        csv.push(',');
-        write_csv_field(&mut csv, record.totp.as_deref().unwrap_or(""));
-        csv.push(',');
-        write_csv_field(&mut csv, record.notes.as_deref().unwrap_or(""));
-        csv.push(',');
-        write_csv_field(&mut csv, &record.tags.join(";"));
-        csv.push(',');
-        write_csv_field(&mut csv, details_json.as_str());
-        csv.push(',');
-        write_csv_field(&mut csv, custom_json.as_str());
-        csv.push(',');
-        write_csv_field(&mut csv, &record.updated_at_unix.to_string());
+        // `Text` cells are descriptive and neutralized for spreadsheets; `Secret` cells (password
+        // and TOTP) are written byte-exact so a migration never silently changes a credential.
+        let cells: [(&str, CsvCell); 14] = [
+            (folder_label.as_str(), CsvCell::Text),
+            (if record.favorite { "1" } else { "0" }, CsvCell::Text),
+            (
+                if record.trashed_at_unix.is_some() {
+                    "1"
+                } else {
+                    "0"
+                },
+                CsvCell::Text,
+            ),
+            (item_type, CsvCell::Text),
+            (record.title.as_str(), CsvCell::Text),
+            (record.username.as_str(), CsvCell::Text),
+            (record.password.as_str(), CsvCell::Secret),
+            (record.url.as_deref().unwrap_or(""), CsvCell::Text),
+            (record.totp.as_deref().unwrap_or(""), CsvCell::Secret),
+            (record.notes.as_deref().unwrap_or(""), CsvCell::Text),
+            (tags.as_str(), CsvCell::Text),
+            (details_json.as_str(), CsvCell::Text),
+            (custom_json.as_str(), CsvCell::Text),
+            (updated.as_str(), CsvCell::Text),
+        ];
+        for (index, (value, kind)) in cells.iter().enumerate() {
+            if index > 0 {
+                csv.push(',');
+            }
+            let formula_like = is_spreadsheet_formula_prefix(value);
+            match kind {
+                CsvCell::Text if formula_like => {
+                    disclosures.spreadsheet_neutralized_cells =
+                        disclosures.spreadsheet_neutralized_cells.saturating_add(1);
+                    let neutralized = Zeroizing::new(format!("'{value}"));
+                    write_csv_field(&mut csv, neutralized.as_str());
+                }
+                CsvCell::Secret if formula_like => {
+                    disclosures.formula_like_secret_cells =
+                        disclosures.formula_like_secret_cells.saturating_add(1);
+                    write_csv_field(&mut csv, value);
+                }
+                _ => write_csv_field(&mut csv, value),
+            }
+        }
         csv.push_str("\r\n");
 
         drop(record);
@@ -1779,7 +1885,24 @@ fn build_csv_export(vault: &Vault, include_trashed: bool) -> Result<EncodedExpor
         exported_items,
         exported_files: 0,
         exported_folders,
+        disclosures,
     })
+}
+
+/// Whether a CSV cell carries descriptive text (safe to neutralize) or a credential (exact).
+#[derive(Clone, Copy)]
+enum CsvCell {
+    Text,
+    Secret,
+}
+
+/// Returns `true` if spreadsheet apps (Excel, Numbers, LibreOffice, Sheets) would evaluate a cell
+/// starting with this value as a formula (OWASP CSV-injection prefixes).
+fn is_spreadsheet_formula_prefix(value: &str) -> bool {
+    matches!(
+        value.as_bytes().first(),
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+    )
 }
 
 fn serialize_custom_fields_csv(fields: &[CustomField]) -> Result<String, VaultError> {

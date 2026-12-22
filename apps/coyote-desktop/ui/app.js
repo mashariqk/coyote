@@ -41,6 +41,7 @@ let currentSlots = [];
 let allItems = [];
 let allFolders = [];
 let allFiles = [];
+let allVaultFiles = [];
 let activeRefresh = null;
 let refreshQueued = false;
 let noticeTimer = null;
@@ -53,11 +54,14 @@ let authMode = "unlock";
 let userSwitchedVault = false;
 let manualCurrentKeyfileOverride = false;
 let totpTimer = null;
-let totpDebounceTimer = null;
 let totpSnapshot = null;
 let totpExpiresAtMs = 0;
 let totpRefreshing = false;
+let totpRevealed = false;
 let activeIncidentId = null;
+let harvestLockedProfileId = null;
+let stepUpAuthMode = "password";
+let stepUpInFlight = false;
 let historyLoaded = false;
 let detailGeneration = 0;
 let startupComplete = false;
@@ -441,6 +445,12 @@ function scrubDetail() {
   byId("password-history-panel").hidden = true;
   historyLoaded = false;
   revealedInspectorFields.clear();
+  byId("inspector-title").textContent = "";
+  byId("inspector-subtitle").textContent = "";
+  clearChildren(byId("inspector-badges"));
+  clearChildren(byId("inspector-metadata"));
+  clearChildren(byId("linked-items-list"));
+  byId("linked-items-section").hidden = true;
   clearChildren(byId("inspector-fields"));
   clearChildren(byId("item-attachment-list"));
   byId("inspector-content").hidden = true;
@@ -469,9 +479,40 @@ function scrubActiveClipboardState() {
   hideClipboardCountdown();
 }
 
+function scrubLookoutDom() {
+  lookoutReport = null;
+  lookoutFilter = "all";
+  clearChildren(byId("lookout-metrics"));
+  clearChildren(byId("lookout-results"));
+  byId("health-score").textContent = "—";
+  byId("health-ring").style.borderColor = "#36506d";
+  byId("health-caption").textContent = "Run an audit to see your security posture.";
+  byId("lookout-count").hidden = true;
+  byId("lookout-count").textContent = "0";
+  if (byId("run-lookout-label")) byId("run-lookout-label").textContent = "Run Full Scan…";
+}
+
+function scrubHarvestIncidentModal() {
+  activeIncidentId = null;
+  clearChildren(byId("harvest-incident-switcher"));
+  byId("harvest-incident-switcher").hidden = true;
+  byId("harvest-incident-summary").textContent = "";
+  byId("harvest-incident-blocked").textContent = "";
+  byId("harvest-incident-blocked").hidden = true;
+  clearChildren(byId("harvest-incident-list"));
+}
+
+function exitCompactWindowIfNeeded() {
+  if (!compactWindow) return;
+  compactWindow = false;
+  document.body.classList.remove("compact-quick-access");
+  invoke("set_quick_access_window", { compact: false, alwaysOnTop: false }).catch(() => {});
+}
+
 function scrubAllSecrets() {
   onboardingRecoveryQr = null;
   document.querySelectorAll("[data-secret]").forEach((element) => { element.value = ""; });
+  byId("current-yubikey-serial").value = "";
   resetAllPasswordVisibility();
   stopRecoveryCamera();
   scrubRecoveryQr();
@@ -481,16 +522,26 @@ function scrubAllSecrets() {
   scrubActiveClipboardState();
   clearGenerator();
   clearLargeType();
-  lookoutReport = null;
-  activeIncidentId = null;
+  scrubLookoutDom();
+  scrubHarvestIncidentModal();
   revealedInspectorFields.clear();
   allItems = [];
   allFiles = [];
+  allVaultFiles = [];
   allFolders = [];
   allPersonalFolders = [];
+  filteredItems = [];
   currentTags = [];
   quickAccessResults = [];
   byId("item-search").value = "";
+  clearChildren(byId("item-list"));
+  clearChildren(byId("file-list"));
+  clearChildren(byId("folder-list"));
+  clearChildren(byId("slot-list"));
+  clearChildren(byId("import-preview"));
+  byId("import-preview").hidden = true;
+  clearChildren(byId("home-advisories"));
+  byId("home-advisories").hidden = true;
 }
 
 // --- Navigation, Profiles & Session State ---
@@ -559,13 +610,15 @@ async function inspectSelectedProfile() {
 
 function renderAuth() {
   if (!inspection) return;
-  byId("unlock-harvest-banner").hidden = currentStatus?.last_lock_reason?.kind !== "harvest_guard";
-  const profile = findProfile(inspection.profile_id || selectedProfileId());
+  const activeProfileId = inspection.profile_id || selectedProfileId();
+  const harvestLocked = currentStatus?.last_lock_reason?.kind === "harvest_guard" && (!harvestLockedProfileId || activeProfileId === harvestLockedProfileId);
+  byId("unlock-harvest-banner").hidden = !harvestLocked;
+  const profile = findProfile(activeProfileId);
   byId("unlock-vault-name").textContent = profile?.display_name || inspection.display_name || "Personal Vault";
   const dataDir = profile?.data_dir || inspection.data_dir || "";
   byId("unlock-data-dir").textContent = dataDir ? formatFriendlyPath(dataDir) : "";
   const bioName = biometricName();
-  const hero = inspection.biometric_available && inspection.biometric_enrolled && !desktopPreferences.lock_requires_password;
+  const hero = !harvestLocked && inspection.biometric_available && inspection.biometric_enrolled && !desktopPreferences.lock_requires_password;
   byId("biometric-hero").hidden = !hero;
   byId("unlock-form").hidden = hero && !showMasterPassword;
   byId("biometric-title").textContent = `Unlock with ${bioName}`;
@@ -652,18 +705,22 @@ async function refreshStatusOnce() {
     renderDataFolderStatus();
     renderHomeAdvisories();
     if (nextState !== "unlocked") {
-      byId("unlock-harvest-banner").hidden = currentStatus?.last_lock_reason?.kind !== "harvest_guard";
+      exitCompactWindowIfNeeded();
+      if (currentStatus?.last_lock_reason?.kind !== "harvest_guard") harvestLockedProfileId = null;
+      const harvestLocked = currentStatus?.last_lock_reason?.kind === "harvest_guard" && (!harvestLockedProfileId || selectedProfileId() === harvestLockedProfileId);
+      byId("unlock-harvest-banner").hidden = !harvestLocked;
       if (prevState === "unlocked") {
         scrubAllSecrets();
-        showMasterPassword = false;
-        closeAllModals();
+        showMasterPassword = harvestLocked;
+        closeAllModals(true);
       }
       byId("navigation").hidden = true;
       const enteringAuth = currentView !== "auth";
-      showView("auth");
+      showView("auth", true);
       byId("auth-tabs").hidden = false;
       if (stateChanged || enteringAuth) renderAuth();
     } else {
+      harvestLockedProfileId = null;
       byId("unlock-harvest-banner").hidden = true;
       byId("navigation").hidden = false;
       if (prevState !== "unlocked") {
@@ -684,7 +741,9 @@ async function refreshStatusOnce() {
       ? `Distress PIN is configured. It deletes local unlock secrets, .key files, and relay tokens${currentStatus.distress_shreds_vault_headers ? ", and irreversibly randomizes local SQLite cache headers" : ""}. Your Vault Data Folder remains untouched.`
       : "If entered instead of your Master Password, this PIN destroys local unlock secrets and locks the vault. Your Vault Data Folder remains untouched for recovery on a clean device.";
   } catch (_error) {
-    if (sessionState === "unlocked" || currentItem) scrubAllSecrets();
+    exitCompactWindowIfNeeded();
+    scrubAllSecrets();
+    closeAllModals(true);
     sessionState = null;
     currentStatus = null;
     byId("vault-switcher").hidden = true;
@@ -900,37 +959,54 @@ function revealCleanInput(id, value) {
 }
 
 async function revealSelected(inputId) {
-  if (!currentItem) return;
+  if (!currentItem) return false;
   const input = byId(inputId);
   const field = copyFieldNameForInput(input);
-  if (!field) return;
+  if (!field) return false;
   const targetId = currentItem.id;
   const generation = detailGeneration;
   try {
     const value = await invoke("reveal_item_secret", { id: targetId, field });
-    if (generation !== detailGeneration || currentItem?.id !== targetId || sessionState !== "unlocked") return;
+    if (generation !== detailGeneration || currentItem?.id !== targetId || sessionState !== "unlocked") return false;
     revealCleanInput(inputId, value);
-  } catch (error) { notify(friendlyError(error), true); }
+    return true;
+  } catch (error) {
+    notify(friendlyError(error), true);
+    return false;
+  }
 }
 
 // --- Live TOTP & Password History ---
 
+function syncTotpEyeIcon(revealed) {
+  const button = byId("reveal-totp");
+  if (!button) return;
+  button.setAttribute("aria-pressed", String(revealed));
+  button.setAttribute("aria-label", revealed ? "Hide 2FA code" : "Show 2FA code");
+  button.title = revealed ? "Hide 2FA code" : "Show 2FA code";
+  const openIcon = button.querySelector(".eye-open");
+  const offIcon = button.querySelector(".eye-off");
+  if (openIcon) openIcon.hidden = revealed;
+  if (offIcon) offIcon.hidden = !revealed;
+}
+
 function stopTotp() {
-  if (totpDebounceTimer) clearTimeout(totpDebounceTimer);
-  totpDebounceTimer = null;
   if (totpTimer) clearInterval(totpTimer);
   totpTimer = null;
   totpSnapshot = null;
   totpExpiresAtMs = 0;
   totpRefreshing = false;
+  totpRevealed = false;
+  syncTotpEyeIcon(false);
   if (byId("live-totp")) byId("live-totp").hidden = true;
   if (byId("totp-code")) byId("totp-code").textContent = "••• •••";
-  if (byId("totp-issuer")) byId("totp-issuer").textContent = "Authenticator";
-  if (byId("totp-countdown")) byId("totp-countdown").textContent = "30s";
+  if (byId("totp-issuer")) byId("totp-issuer").textContent = "Authenticator · Click eye to show or copy";
+  if (byId("totp-countdown")) byId("totp-countdown").textContent = "2FA";
+  if (byId("totp-progress-bar")) byId("totp-progress-bar").style.width = "0%";
 }
 
 function renderTotpSnapshot() {
-  if (!totpSnapshot) return;
+  if (!totpSnapshot || !totpRevealed) return;
   const code = totpSnapshot.code || "";
   byId("totp-code").textContent = code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code.length === 8 ? `${code.slice(0, 4)} ${code.slice(4)}` : code;
   byId("totp-issuer").textContent = totpSnapshot.issuer || currentItem?.title || "Authenticator";
@@ -939,18 +1015,21 @@ function renderTotpSnapshot() {
 }
 
 async function refreshTotpCode() {
-  if (!currentItem?.has_totp || sessionState !== "unlocked" || totpRefreshing) return;
+  if (!currentItem?.has_totp || sessionState !== "unlocked" || totpRefreshing) return false;
   totpRefreshing = true;
   const id = currentItem.id;
+  const generation = detailGeneration;
   try {
     const snapshot = await invoke("generate_totp", { id });
-    if (!currentItem || currentItem.id !== id || sessionState !== "unlocked") return;
+    if (generation !== detailGeneration || !currentItem || currentItem.id !== id || sessionState !== "unlocked") return false;
     totpSnapshot = snapshot;
     totpExpiresAtMs = Date.now() + snapshot.seconds_remaining * 1000;
-    renderTotpSnapshot();
+    if (totpRevealed) renderTotpSnapshot();
+    return true;
   } catch (error) {
     notify(friendlyError(error), true);
     stopTotp();
+    return false;
   } finally {
     totpRefreshing = false;
   }
@@ -960,12 +1039,31 @@ function startTotp() {
   stopTotp();
   if (!currentItem?.has_totp || sessionState !== "unlocked") return;
   byId("live-totp").hidden = false;
-  totpDebounceTimer = setTimeout(() => {
-    totpDebounceTimer = null;
-    refreshTotpCode();
-  }, 180);
+  byId("totp-issuer").textContent = `${currentItem.title || "Authenticator"} · Click eye to show or copy`;
+}
+
+async function toggleTotpReveal() {
+  if (!currentItem?.has_totp || sessionState !== "unlocked") return;
+  if (totpRevealed) {
+    if (totpTimer) clearInterval(totpTimer);
+    totpTimer = null;
+    totpSnapshot = null;
+    totpExpiresAtMs = 0;
+    totpRevealed = false;
+    syncTotpEyeIcon(false);
+    byId("totp-code").textContent = "••• •••";
+    byId("totp-issuer").textContent = `${currentItem.title || "Authenticator"} · Click eye to show or copy`;
+    byId("totp-countdown").textContent = "2FA";
+    byId("totp-progress-bar").style.width = "0%";
+    return;
+  }
+  totpRevealed = true;
+  syncTotpEyeIcon(true);
+  const ok = await refreshTotpCode();
+  if (!ok || !totpRevealed) return;
+  if (totpTimer) clearInterval(totpTimer);
   totpTimer = setInterval(() => {
-    if (!totpSnapshot || !currentItem?.has_totp || sessionState !== "unlocked") return;
+    if (!totpRevealed || !totpSnapshot || !currentItem?.has_totp || sessionState !== "unlocked") return;
     const remaining = Math.ceil((totpExpiresAtMs - Date.now()) / 1000);
     if (remaining <= 0) refreshTotpCode();
     else {
@@ -975,8 +1073,17 @@ function startTotp() {
   }, 1000);
 }
 
-byId("copy-totp").addEventListener("click", async () => {
-  if (!totpSnapshot) await refreshTotpCode();
+byId("reveal-totp").addEventListener("click", (event) => {
+  event.stopPropagation();
+  toggleTotpReveal();
+});
+
+byId("copy-totp").addEventListener("click", async (event) => {
+  event.stopPropagation();
+  if (!totpSnapshot) {
+    const ok = await refreshTotpCode();
+    if (!ok) return;
+  }
   if (totpSnapshot?.code) await copy_secret(totpSnapshot.code, `2FA code copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
   else notify("No 2FA code is available.", true);
 });
@@ -1059,7 +1166,8 @@ function formatBytes(value) {
 async function refreshFiles() {
   document.querySelectorAll("[data-delete-confirming]").forEach(resetDeleteButton);
   const response = await invoke("list_files", { folderId: null, attachedTo: null });
-  allFiles = response.files.filter((file) => file.trashed_at_unix == null);
+  allVaultFiles = Array.isArray(response.files) ? response.files : [];
+  allFiles = allVaultFiles.filter((file) => file.trashed_at_unix == null);
   const list = byId("file-list");
   clearChildren(list);
   for (const file of allFiles) {
@@ -1100,7 +1208,7 @@ async function refreshFiles() {
       }),
       makeButton("Delete", (event) => {
         requestDelete(event.currentTarget, async () => {
-          try { await invoke("delete_file", { fileId: file.id }); await refreshFiles(); } catch (error) { notify(friendlyError(error), true); }
+          try { await invoke("delete_file", { fileId: file.id }); await Promise.all([refreshFiles(), refreshStatus()]); } catch (error) { notify(friendlyError(error), true); }
         });
       }, "danger")
     );
@@ -1205,14 +1313,49 @@ async function refreshAll() {
   renderLookout();
 }
 
+function handleHarvestLockTransition() {
+  harvestLockedProfileId = currentStatus?.active_profile_id || selectedProfileId();
+  exitCompactWindowIfNeeded();
+  scrubAllSecrets();
+  closeAllModals(true);
+  sessionState = "cold_locked";
+  showMasterPassword = true;
+  if (currentStatus) currentStatus.last_lock_reason = { kind: "harvest_guard", detected_at_unix: Math.floor(Date.now() / 1000) };
+  byId("vault-switcher").hidden = true;
+  closeVaultSwitcherMenu();
+  byId("navigation").hidden = true;
+  byId("lock-button").hidden = true;
+  byId("sidebar-lock").hidden = true;
+  byId("state-label").textContent = "Locked";
+  byId("state-dot").style.background = "#edb163";
+  byId("unlock-harvest-banner").hidden = false;
+  selectAuthMode("unlock");
+  showView("auth", true);
+  byId("auth-tabs").hidden = false;
+  renderAuth();
+  byId("unlock-password").focus();
+  refreshStatus();
+}
+
 function friendlyError(error) {
   const text = String(error);
-  if (text.includes("Rapid automated secret access was blocked") || text.includes("rapid automated secret access blocked")) {
-    refreshStatus();
-    return "Rapid automated secret access was blocked and your vault was cold-locked. Unlock with your Master Password to review potentially exposed items.";
+  if (
+    text.includes("unusual rapid access") ||
+    text.includes("Rapid automated secret access was blocked") ||
+    text.includes("rapid automated secret access blocked")
+  ) {
+    handleHarvestLockTransition();
+    return "Coyote locked this vault after unusual rapid access. Unlock with your Master Password to review what was accessed.";
   }
   if (text.includes("newer Coyote storage format")) return "This vault folder uses a newer Coyote storage format. Update Coyote to continue syncing.";
+  if (text.includes("refusing to overwrite an existing")) {
+    return "A file already exists at that save location. Choose a new file name so Coyote never overwrites existing files.";
+  }
   if (text.includes("authentication failed") || text.includes("vault data tampered")) {
+    if (sessionState === "unlocked") {
+      refreshStatus();
+      return "Verification did not match. Double-check your Master Password and required unlock factors.";
+    }
     return "Couldn't unlock this vault. Double-check your Master Password and make sure the selected Keyfile matches this vault.";
   }
   return text;
@@ -1268,27 +1411,51 @@ function currentAuthArgs() {
 
 // --- Modal Controller ---
 
+function parkCurrentAuthFields() {
+  const fields = byId("current-auth-fields");
+  fields.hidden = true;
+  byId("auth-fields-parking").append(fields);
+  byId("current-password").required = true;
+  byId("current-password").value = "";
+  byId("current-fido-pin").value = "";
+  byId("current-yubikey-serial").value = "";
+  manualCurrentKeyfileOverride = false;
+}
+
+function mountCurrentAuthFields(formId) {
+  const form = byId(formId);
+  const submit = form.querySelector("button[type=submit]");
+  if (submit) submit.before(byId("current-auth-fields"));
+  else form.append(byId("current-auth-fields"));
+  byId("current-auth-fields").hidden = false;
+  byId("current-password").required = true;
+  configureCurrentAuth();
+}
+
+function focusFirstModalControl(modal) {
+  const candidates = modal.querySelectorAll("input:not([readonly]):not([type=checkbox]):not([type=radio]):not([type=hidden]), select, button.primary, button:not(.modal-close)");
+  for (const el of candidates) {
+    if (!el.disabled && !el.closest("[hidden]")) {
+      el.focus();
+      return;
+    }
+  }
+}
+
 function openModal(id, formId) {
-  if (activeModal === "large-type-modal" && id !== "large-type-modal") clearLargeType();
+  if (activeModal && activeModal !== id) {
+    closeModal(true);
+  }
   clearNotices();
   if (id.startsWith("recovery-qr-") && recoveryReturnEmergency) byId("emergency-keyfile-modal").hidden = true;
   activeModal = id;
   byId("modal-backdrop").hidden = false;
   document.querySelectorAll("#modal-backdrop > .modal").forEach((modal) => { modal.hidden = modal.id !== id; });
-  if (formId) {
-    const form = byId(formId);
-    const submit = form.querySelector("button[type=submit]");
-    if (submit) submit.before(byId("current-auth-fields"));
-    else form.append(byId("current-auth-fields"));
-    byId("current-auth-fields").hidden = false;
-    configureCurrentAuth();
-  }
-  const modal = byId(id);
-  const target = modal.querySelector("input:not([readonly]):not([type=checkbox]):not([type=radio]):not([type=hidden]), select, button.primary");
-  if (target) target.focus();
+  if (formId) mountCurrentAuthFields(formId);
+  focusFirstModalControl(byId(id));
 }
 
-function closeModal(transitioningToAnotherModal = false) {
+function closeModal(transitioningToAnotherModal = false, preserveNotices = false) {
   if (activeModal === "generator-modal") clearGenerator();
   if (activeModal === "quick-access-modal") {
     byId("quick-access-search").value = "";
@@ -1297,20 +1464,17 @@ function closeModal(transitioningToAnotherModal = false) {
   }
   if (activeModal === "large-type-modal") clearLargeType();
   if (activeModal === "import-1pux-modal") importPreviewGeneration += 1;
-  clearNotices();
+  if (activeModal === "harvest-incident-modal") scrubHarvestIncidentModal();
+  if (!preserveNotices) clearNotices();
   stopRecoveryCamera();
-  manualCurrentKeyfileOverride = false;
   if (!activeModal) return;
   const closing = activeModal;
   const modal = byId(closing);
   modal.querySelectorAll("[data-secret]").forEach((input) => { input.value = ""; });
+  parkCurrentAuthFields();
   resetAllPasswordVisibility();
   modal.hidden = true;
-  byId("current-auth-fields").hidden = true;
-  byId("auth-fields-parking").append(byId("current-auth-fields"));
-  byId("current-password").value = "";
-  byId("current-fido-pin").value = "";
-  byId("modal-backdrop").hidden = true;
+  if (!transitioningToAnotherModal) byId("modal-backdrop").hidden = true;
   activeModal = null;
   if (closing === "recovery-qr-preview-modal") scrubRecoveryQr();
   if (closing === "connect-vault-modal") {
@@ -1332,10 +1496,10 @@ function closeModal(transitioningToAnotherModal = false) {
   }
 }
 
-function closeAllModals() {
+function closeAllModals(preserveNotices = false) {
   recoveryReturnEmergency = false;
   onboardingRecoveryQr = null;
-  if (activeModal) closeModal(false);
+  if (activeModal) closeModal(false, preserveNotices);
   byId("emergency-keyfile-modal").hidden = true;
   byId("modal-backdrop").hidden = true;
 }
@@ -1552,6 +1716,7 @@ byId("init-form").addEventListener("submit", async (event) => {
 
 byId("lock-button").addEventListener("click", async () => {
   closeVaultSwitcherMenu();
+  exitCompactWindowIfNeeded();
   try {
     await invoke("lock_vault", { hard: !inspection?.biometric_enrolled || Boolean(desktopPreferences.lock_requires_password) });
     scrubAllSecrets();
@@ -1590,8 +1755,8 @@ function bindEyeToggle(button) {
     const input = byId(button.dataset.togglePassword);
     const visible = input instanceof HTMLTextAreaElement ? input.classList.contains("concealed") : input.type === "password";
     if (visible && currentItem && input.dataset.present === "true" && input.dataset.dirty !== "true" && !input.value) {
-      try { await revealSelected(input.id); } catch (error) { notify(friendlyError(error), true); return; }
-      if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
+      const ok = await revealSelected(input.id);
+      if (!ok || generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
     }
     if (!visible && currentItem && input.dataset.dirty !== "true") input.value = "";
     setPasswordVisibility(input, visible);
@@ -1759,9 +1924,10 @@ async function detectTotpDataUrl(dataUrl) {
 }
 
 byId("scan-totp-qr").addEventListener("click", async () => {
+  const generation = detailGeneration;
   try {
     const imagePath = await invoke("choose_file", { prompt: "Select a TOTP QR image" });
-    if (!imagePath) return;
+    if (!imagePath || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     let value;
     try {
       value = await invoke("decode_totp_qr_image_file", { imagePath });
@@ -1769,6 +1935,7 @@ byId("scan-totp-qr").addEventListener("click", async () => {
       const dataUrl = await invoke("read_qr_image_data_url", { imagePath });
       value = await detectTotpDataUrl(dataUrl);
     }
+    if (generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     const input = byId("item-totp");
     input.value = value;
     input.dataset.dirty = "true";
@@ -1779,11 +1946,13 @@ byId("scan-totp-qr").addEventListener("click", async () => {
 });
 
 byId("import-private-key").addEventListener("click", async () => {
+  const generation = detailGeneration;
   try {
     const keyPath = await invoke("choose_file", { prompt: "Import an SSH private key" });
-    if (!keyPath) return;
+    if (!keyPath || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     const value = await invoke("read_private_key_file", { keyPath });
     const inspected = await invoke("inspect_ssh_key", { publicKey: null, privateKey: value });
+    if (generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     byId("ssh-key-type").value = inspected.key_type;
     byId("ssh-public-key").value = inspected.public_key;
     byId("ssh-fingerprint").value = inspected.fingerprint;
@@ -1857,7 +2026,7 @@ byId("item-form").addEventListener("submit", async (event) => {
       const response = await invoke("add_item", args);
       savedId = response.id;
     }
-    await refreshItems();
+    await Promise.all([refreshItems(), refreshStatus()]);
     await selectItem(savedId);
     resetAllPasswordVisibility();
     notify("Item saved with fresh encryption.");
@@ -1867,7 +2036,7 @@ byId("item-form").addEventListener("submit", async (event) => {
 byId("delete-item").addEventListener("click", () => {
   requestDelete(byId("delete-item"), async () => {
     if (!currentItem) return;
-    try { await invoke("delete_item", { id: currentItem.id }); scrubDetail(); await refreshItems(); } catch (error) { notify(friendlyError(error), true); }
+    try { await invoke("delete_item", { id: currentItem.id }); scrubDetail(); await Promise.all([refreshItems(), refreshStatus()]); } catch (error) { notify(friendlyError(error), true); }
   });
 });
 
@@ -1937,6 +2106,10 @@ byId("modal-backdrop").addEventListener("click", (event) => {
 
 byId("enable-biometric-open").addEventListener("click", () => {
   byId("bio-device-label").value = defaultDeviceLabel();
+  byId("bio-advanced-yubikey").checked = false;
+  byId("bio-yubikey-fields").hidden = true;
+  byId("bio-new-hw-mode").value = "otp2";
+  byId("bio-new-serial").value = "";
   byId("enable-biometric-title").textContent = `Enable ${biometricName()}`;
   byId("enable-biometric-form").querySelector("button[type=submit]").textContent = `Verify & Enable ${biometricName()}`;
   openModal("enable-biometric-modal", "enable-biometric-form");
@@ -1963,7 +2136,13 @@ byId("enable-biometric-form").addEventListener("submit", async (event) => {
   });
 });
 
-byId("add-yubikey-open").addEventListener("click", () => openModal("add-yubikey-modal", "add-yubikey-form"));
+byId("add-yubikey-open").addEventListener("click", () => {
+  byId("new-yubikey-label").value = "My YubiKey";
+  byId("new-yubikey-mode").value = "otp2";
+  byId("new-yubikey-pin-row").hidden = true;
+  byId("new-yubikey-serial").value = "";
+  openModal("add-yubikey-modal", "add-yubikey-form");
+});
 byId("new-yubikey-mode").addEventListener("change", () => {
   byId("new-yubikey-pin-row").hidden = byId("new-yubikey-mode").value !== "fido2";
 });
@@ -2100,7 +2279,7 @@ document.addEventListener("keydown", (event) => {
   event.stopPropagation();
   const visibleModals = document.querySelectorAll(".modal-backdrop:not([hidden]) .modal:not([hidden])");
   const container = visibleModals.length ? visibleModals.item(visibleModals.length - 1) : byId("app");
-  const candidates = container.querySelectorAll("input:not([disabled]):not([type=hidden]):not([readonly]), button:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary");
+  const candidates = container.querySelectorAll("input:not([disabled]):not([type=hidden]):not([readonly]), button:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex=\"0\"]:not([disabled])");
   const list = Array.from(candidates).filter((element) => {
     if (element.tabIndex < 0 || element.closest("[hidden]") || element.getClientRects().length === 0) return false;
     const closed = element.closest("details:not([open])");
@@ -2545,6 +2724,7 @@ function quickCopyButton(label, symbol, handler) {
 async function copySshPublicKey(id) {
   try {
     const response = await invoke("get_item", { id, reveal: false });
+    if (sessionState !== "unlocked") return;
     await copyPublicText(response.item.details?.public_key || "", "Public key copied.");
   } catch (error) { notify(friendlyError(error), true); }
 }
@@ -2829,13 +3009,16 @@ function renderInspectorFields() {
 }
 
 function renderInspectorAttachments() {
+  if (!currentItem) return;
+  const itemId = currentItem.id;
+  const generation = detailGeneration;
   const isTrashed = currentItem.trashed_at_unix != null;
   if (isTrashed) {
     byId("item-attachments").hidden = true;
     clearChildren(byId("item-attachment-list"));
     return;
   }
-  const files = allFiles.filter((file) => file.parent_id === currentItem.id && file.trashed_at_unix == null);
+  const files = allFiles.filter((file) => file.parent_id === itemId && file.trashed_at_unix == null);
   byId("item-attachments").hidden = false;
   const list = byId("item-attachment-list");
   clearChildren(list);
@@ -2851,10 +3034,14 @@ function renderInspectorAttachments() {
     description.append(title, size);
     row.append(description, makeButton("Save Copy…", async () => {
       const destPath = await invoke("choose_save_file", { defaultName: file.filename, prompt: "Save a verified copy", enforceDefaultExtension: false });
-      if (!destPath) return;
+      if (!destPath || sessionState !== "unlocked") return;
       try { await invoke("save_file", { fileId: file.id, destPath }); notify("Verified file saved."); } catch (error) { notify(friendlyError(error), true); }
     }), makeButton("Remove", (event) => requestDelete(event.currentTarget, async () => {
-      try { await invoke("delete_file", { fileId: file.id }); await refreshFiles(); await refreshItems(); renderInspectorAttachments(); } catch (error) { notify(friendlyError(error), true); }
+      try {
+        await invoke("delete_file", { fileId: file.id });
+        await Promise.all([refreshFiles(), refreshItems(), refreshStatus()]);
+        if (generation === detailGeneration && currentItem?.id === itemId && sessionState === "unlocked") renderInspectorAttachments();
+      } catch (error) { notify(friendlyError(error), true); }
     }, "danger")));
     list.append(row);
   }
@@ -2954,6 +3141,9 @@ function lookoutMatches(item) {
 function renderLookout() {
   const cards = byId("lookout-metrics");
   const results = byId("lookout-results");
+  if (byId("run-lookout-label")) {
+    byId("run-lookout-label").textContent = lookoutReport ? "Run New Scan…" : "Run Full Scan…";
+  }
   if (!lookoutReport) {
     const persistedScore = currentStatus?.last_lookout_health_score;
     const persistedIssues = currentStatus?.last_lookout_issue_count;
@@ -2978,11 +3168,25 @@ function renderLookout() {
     results.append(gate);
     return;
   }
+  const activeById = new Map(
+    allItems
+      .filter((entry) => entry.trashed_at_unix == null)
+      .map((entry) => [entry.id, entry])
+  );
+  const visibleReportItems = allItems.length > 0
+    ? lookoutReport.items
+        .filter((item) => activeById.has(item.item_id))
+        .map((item) => ({
+          ...item,
+          title: activeById.get(item.item_id)?.title || item.title,
+          item_type: activeById.get(item.item_id)?.item_type || item.item_type
+        }))
+    : lookoutReport.items;
   byId("health-score").textContent = String(lookoutReport.health_score);
-  byId("health-caption").textContent = lookoutReport.items.length ? "A few thoughtful changes can strengthen your vault." : "Excellent. No actionable issues were found in this audit.";
+  byId("health-caption").textContent = visibleReportItems.length ? "A few thoughtful changes can strengthen your vault." : "Excellent. No actionable issues were found in this audit.";
   byId("health-ring").style.borderColor = lookoutReport.health_score >= 80 ? "#64d2ad" : lookoutReport.health_score >= 50 ? "#e6b974" : "#f393a3";
-  byId("lookout-count").hidden = lookoutReport.items.length === 0;
-  byId("lookout-count").textContent = String(lookoutReport.items.length);
+  byId("lookout-count").hidden = visibleReportItems.length === 0;
+  byId("lookout-count").textContent = String(visibleReportItems.length);
   const metrics = [["reused_password", "Reused Passwords", lookoutReport.reused_passwords], ["weak_password", "Weak Passwords", lookoutReport.weak_passwords], ["missing_two_factor", "Missing 2FA", lookoutReport.missing_two_factor], ["expiring_or_expired", "Expiring / Expired", lookoutReport.expiring_or_expired]];
   clearChildren(cards);
   for (const [key, label, count] of metrics) {
@@ -2996,7 +3200,7 @@ function renderLookout() {
     cards.append(card);
   }
   clearChildren(results);
-  for (const item of lookoutReport.items.filter(lookoutMatches)) {
+  for (const item of visibleReportItems.filter(lookoutMatches)) {
     const button = makeButton("", async () => {
       setActiveScope("all");
       await selectItem(item.item_id);
@@ -3011,7 +3215,7 @@ function renderLookout() {
     button.append(text, makeBadge("Review →"));
     results.append(button);
   }
-  if (!lookoutReport.items.some(lookoutMatches)) {
+  if (!visibleReportItems.some(lookoutMatches)) {
     const empty = document.createElement("p");
     empty.className = "subtle-tip";
     empty.textContent = "No items in this category need attention.";
@@ -3023,25 +3227,88 @@ function canUseBiometricStepUp() {
   return Boolean(inspection?.biometric_available && inspection?.biometric_enrolled);
 }
 
-function configureStepUpBiometricBox(boxId, fidoRowId, buttonId, actionVerb, submitId) {
-  const bioReady = canUseBiometricStepUp();
-  byId(boxId).hidden = !bioReady;
-  byId(fidoRowId).hidden = !(bioReady && inspection?.biometric_requires_fido2);
-  byId(buttonId).textContent = `Confirm with ${biometricName()} & ${actionVerb}`;
-  byId(submitId).classList.toggle("secondary", bioReady);
-  byId(submitId).classList.toggle("primary", !bioReady);
+function setStepUpAuthMode(kind, mode) {
+  const bioAvailable = canUseBiometricStepUp();
+  const useBio = bioAvailable && mode === "biometric";
+  stepUpAuthMode = useBio ? "biometric" : "password";
+  const isLookout = kind === "lookout";
+  const boxId = isLookout ? "lookout-biometric-box" : "export-biometric-box";
+  const fidoRowId = isLookout ? "lookout-bio-fido-row" : "export-bio-fido-row";
+  const fidoInputId = isLookout ? "lookout-bio-fido-pin" : "export-bio-fido-pin";
+  const bioButtonId = isLookout ? "lookout-biometric-submit" : "export-biometric-submit";
+  const useBioButtonId = isLookout ? "lookout-use-biometric" : "export-use-biometric";
+  const submitId = isLookout ? "step-up-lookout-submit" : "export-vault-submit";
+  const actionVerb = isLookout ? "Scan" : "Export";
+  const bioName = biometricName();
+
+  byId(boxId).hidden = !useBio;
+  byId(fidoRowId).hidden = !(useBio && inspection?.biometric_requires_fido2);
+  byId(bioButtonId).textContent = `Confirm with ${bioName} & ${actionVerb}`;
+  byId(useBioButtonId).textContent = `Use ${bioName} instead`;
+  byId(useBioButtonId).hidden = !bioAvailable || useBio;
+
+  byId("current-auth-fields").hidden = useBio;
+  byId("current-password").required = !useBio;
+  byId(submitId).hidden = useBio;
+
+  if (useBio) {
+    byId("current-password").value = "";
+    byId("current-fido-pin").value = "";
+    setPasswordVisibility(byId("current-password"), false);
+    setPasswordVisibility(byId("current-fido-pin"), false);
+  } else {
+    byId(fidoInputId).value = "";
+    setPasswordVisibility(byId(fidoInputId), false);
+    configureCurrentAuth();
+  }
 }
 
 function openLookoutStepUpModal() {
   if (sessionState !== "unlocked") return;
-  configureStepUpBiometricBox(
-    "lookout-biometric-box",
-    "lookout-bio-fido-row",
-    "lookout-biometric-submit",
-    "Scan",
-    "step-up-lookout-submit"
-  );
   openModal("step-up-lookout-modal", "step-up-lookout-form");
+  setStepUpAuthMode("lookout", canUseBiometricStepUp() ? "biometric" : "password");
+  focusFirstModalControl(byId("step-up-lookout-modal"));
+}
+
+async function runStepUpModalAction(kind, useBiometric, busyLabel, operation) {
+  if (stepUpInFlight || sessionState !== "unlocked") return;
+  stepUpInFlight = true;
+  const isLookout = kind === "lookout";
+  const bioBtn = byId(isLookout ? "lookout-biometric-submit" : "export-biometric-submit");
+  const pwBtn = byId(isLookout ? "step-up-lookout-submit" : "export-vault-submit");
+  const fidoInput = byId(isLookout ? "lookout-bio-fido-pin" : "export-bio-fido-pin");
+  const prevBioText = bioBtn.textContent;
+  const prevPwText = pwBtn.textContent;
+  bioBtn.disabled = true;
+  pwBtn.disabled = true;
+  if (useBiometric) bioBtn.textContent = busyLabel;
+  else pwBtn.textContent = busyLabel;
+  try {
+    await operation();
+  } catch (error) {
+    const raw = String(error);
+    if (
+      useBiometric &&
+      sessionState === "unlocked" &&
+      (raw.includes("authentication failed") || raw.includes("biometric") || raw.includes("cancelled") || raw.includes("canceled"))
+    ) {
+      fidoInput.value = "";
+      setPasswordVisibility(fidoInput, false);
+      setStepUpAuthMode(kind, "password");
+      byId("current-password").focus();
+      notify(`${biometricName()} confirmation was not completed. Confirm with your Master Password below, or try ${biometricName()} again.`, true);
+      await refreshStatus();
+    } else {
+      notify(friendlyError(error), true);
+    }
+  } finally {
+    resetAllPasswordVisibility();
+    bioBtn.disabled = false;
+    pwBtn.disabled = false;
+    bioBtn.textContent = prevBioText;
+    pwBtn.textContent = prevPwText;
+    stepUpInFlight = false;
+  }
 }
 
 async function executeLookoutScan(useBiometric) {
@@ -3076,16 +3343,20 @@ function accessKindLabel(kind) {
     totp_code: "2FA code",
     password_history: "Password history",
     file_read: "Encrypted file",
-    metadata_scrape: "Item details"
+    metadata_scrape: "Item details (no password returned)"
   })[kind] || "Accessed";
+}
+
+function isSecretExposureKind(kind) {
+  return kind !== "metadata_scrape";
 }
 
 function harvestReasonLabel(reason) {
   return ({
-    secret_burst: "rapid burst secret extraction",
-    secret_sustained: "sustained automated secret harvesting",
-    metadata_burst: "rapid automated item scraping"
-  })[reason] || "automated vault harvesting";
+    secret_burst: "unusual rapid secret access",
+    secret_sustained: "sustained automated secret access",
+    metadata_burst: "rapid automated item browsing"
+  })[reason] || "unusual automated access";
 }
 
 function renderHomeAdvisories() {
@@ -3103,31 +3374,58 @@ function renderHomeAdvisories() {
 
   if (incidents.length > 0) {
     const latest = incidents[incidents.length - 1];
-    const unrotated = latest.exposed_items.filter((entry) => !entry.rotated_since_incident).length;
+    const uniqueExposed = new Map();
+    for (const incident of incidents) {
+      for (const entry of incident.exposed_items || []) {
+        const prev = uniqueExposed.get(entry.id);
+        if (!prev) {
+          uniqueExposed.set(entry.id, { ...entry });
+        } else {
+          prev.rotated_since_incident = Boolean(prev.rotated_since_incident && entry.rotated_since_incident);
+          if (isSecretExposureKind(entry.access_kind)) prev.access_kind = entry.access_kind;
+        }
+      }
+    }
+    const exposedList = [...uniqueExposed.values()];
+    const unrotatedSecrets = exposedList.filter(
+      (entry) => isSecretExposureKind(entry.access_kind) && !entry.rotated_since_incident
+    ).length;
+    const metadataOnlyCount = exposedList.filter((entry) => !isSecretExposureKind(entry.access_kind)).length;
     const card = document.createElement("article");
     card.className = "advisory-card advisory-critical";
     const copy = document.createElement("div");
     const badge = document.createElement("span");
     badge.className = "advisory-pill danger-pill";
-    badge.textContent = "SECURITY INCIDENT";
+    badge.textContent = incidents.length > 1 ? `SECURITY INCIDENTS (${incidents.length})` : "SECURITY INCIDENT";
     const heading = document.createElement("strong");
-    heading.textContent = "Rapid automated access was blocked and your vault was cold-locked";
+    heading.textContent = incidents.length > 1
+      ? `Coyote locked this vault after unusual access (${incidents.length} unreviewed events)`
+      : "Coyote locked this vault after unusual access";
     const detail = document.createElement("p");
-    detail.textContent = latest.exposed_items.length === 0
-      ? `Coyote stopped ${harvestReasonLabel(latest.reason)} before any prior items were exposed.`
-      : `${latest.exposed_items.length} item(s) were accessed in ${latest.window_seconds}s before Coyote cold-locked the vault (${unrotated} still awaiting secret rotation).`;
+    if (exposedList.length === 0) {
+      detail.textContent = `Coyote stopped ${harvestReasonLabel(latest.reason)} before any prior items were returned.`;
+    } else if (unrotatedSecrets === 0 && metadataOnlyCount === exposedList.length) {
+      detail.textContent = `${exposedList.length} item summary record(s) were viewed before Coyote locked the vault (no passwords were returned).`;
+    } else {
+      detail.textContent = `${exposedList.length} item(s) were accessed before Coyote locked the vault (${unrotatedSecrets} still awaiting secret rotation).`;
+    }
     copy.append(badge, heading, detail);
     const actions = document.createElement("div");
     actions.className = "advisory-actions";
+    const preferredIncident = [...incidents].reverse().find((entry) => (entry.exposed_items || []).length > 0) || latest;
     actions.append(
-      makeButton("Review Affected Items…", () => openHarvestIncidentModal(latest), "danger"),
-      makeButton("Acknowledge", async () => {
-        try {
-          await invoke("acknowledge_harvest_incident", { incidentId: latest.incident_id });
-          await refreshStatus();
-        } catch (error) { notify(friendlyError(error), true); }
-      }, "secondary")
+      makeButton("Review Affected Items…", () => openHarvestIncidentModal(preferredIncident), "danger")
     );
+    if (incidents.length === 1) {
+      actions.append(
+        makeButton("Acknowledge", async () => {
+          try {
+            await invoke("acknowledge_harvest_incident", { incidentId: latest.incident_id });
+            await refreshStatus();
+          } catch (error) { notify(friendlyError(error), true); }
+        }, "secondary")
+      );
+    }
     card.append(copy, actions);
     cards.push(card);
   }
@@ -3180,15 +3478,34 @@ function renderHomeAdvisories() {
   container.hidden = false;
 }
 
-function openHarvestIncidentModal(incident) {
+function renderHarvestIncidentDetail(incident) {
   if (!incident) return;
   activeIncidentId = incident.incident_id;
+  const incidents = Array.isArray(currentStatus?.unacknowledged_harvest_incidents)
+    ? currentStatus.unacknowledged_harvest_incidents
+    : [incident];
+  const switcher = byId("harvest-incident-switcher");
+  clearChildren(switcher);
+  if (incidents.length > 1) {
+    switcher.hidden = false;
+    incidents.forEach((entry, index) => {
+      const btn = makeButton(
+        `Event ${index + 1} of ${incidents.length} (${(entry.exposed_items || []).length})`,
+        () => renderHarvestIncidentDetail(entry),
+        entry.incident_id === incident.incident_id ? "active" : "secondary"
+      );
+      switcher.append(btn);
+    });
+  } else {
+    switcher.hidden = true;
+  }
+
   const when = new Date(incident.detected_at_unix * 1000).toLocaleString();
-  byId("harvest-incident-summary").textContent = `Detected on ${when} (${harvestReasonLabel(incident.reason)} within ${incident.window_seconds}s). Coyote immediately cold-locked the vault and wiped soft-lock session keys.`;
+  byId("harvest-incident-summary").textContent = `Detected on ${when} (${harvestReasonLabel(incident.reason)} within ${incident.window_seconds}s). Coyote locked your vault immediately and required your Master Password.`;
   const blocked = byId("harvest-incident-blocked");
   if (incident.blocked_target_title) {
     blocked.hidden = false;
-    blocked.textContent = `Blocked before returning secret: "${incident.blocked_target_title}"`;
+    blocked.textContent = `Blocked before returning data: "${incident.blocked_target_title}"`;
   } else {
     blocked.hidden = true;
     blocked.textContent = "";
@@ -3198,36 +3515,78 @@ function openHarvestIncidentModal(incident) {
   if (!incident.exposed_items.length) {
     const empty = document.createElement("p");
     empty.className = "subtle-tip";
-    empty.textContent = "No items were returned prior to the cold lock.";
+    empty.textContent = "No items were returned before Coyote locked the vault.";
     list.append(empty);
-  } else {
-    for (const item of incident.exposed_items) {
-      const row = document.createElement("div");
-      row.className = "incident-row";
-      const info = document.createElement("div");
-      const title = document.createElement("strong");
-      title.textContent = item.title;
-      const meta = document.createElement("small");
-      meta.textContent = `${accessKindLabel(item.access_kind)} · ${new Date(item.accessed_at_unix * 1000).toLocaleTimeString()}`;
-      info.append(title, meta);
-      const right = document.createElement("div");
-      right.className = "incident-row-actions";
-      const badge = makeBadge(item.rotated_since_incident ? "Rotated ✓" : "Rotate secret");
-      badge.classList.toggle("ready-badge", Boolean(item.rotated_since_incident));
-      badge.classList.toggle("warning-badge", !item.rotated_since_incident);
-      right.append(badge);
-      if (!item.is_file && allItems.some((entry) => entry.id === item.id)) {
+    return;
+  }
+  for (const item of incident.exposed_items) {
+    const row = document.createElement("div");
+    row.className = "incident-row";
+    const info = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = item.title;
+    const meta = document.createElement("small");
+    meta.textContent = `${accessKindLabel(item.access_kind)} · ${new Date(item.accessed_at_unix * 1000).toLocaleTimeString()}`;
+    info.append(title, meta);
+    const right = document.createElement("div");
+    right.className = "incident-row-actions";
+    const secretExposed = isSecretExposureKind(item.access_kind);
+
+    if (item.is_file) {
+      const fileEntry = allVaultFiles.find((entry) => entry.id === item.id);
+      if (!fileEntry) {
+        right.append(makeBadge("Deleted"));
+      } else {
+        const badge = makeBadge(item.rotated_since_incident ? "Replaced ✓" : "Replace file");
+        badge.classList.toggle("ready-badge", Boolean(item.rotated_since_incident));
+        badge.classList.toggle("warning-badge", !item.rotated_since_incident);
+        right.append(badge);
+        if (fileEntry.trashed_at_unix != null) right.append(makeBadge("In Trash"));
+        const parentItem = fileEntry.parent_id ? allItems.find((entry) => entry.id === fileEntry.parent_id) : null;
+        if (parentItem) {
+          right.append(makeButton("Open Item", async () => {
+            closeModal();
+            setActiveScope(parentItem.trashed_at_unix != null ? "trash" : "all");
+            await selectItem(parentItem.id);
+          }, "secondary"));
+        } else if (fileEntry.trashed_at_unix == null) {
+          right.append(makeButton("Open Files", () => {
+            closeModal();
+            showView("files");
+          }, "secondary"));
+        }
+      }
+    } else {
+      const vaultItem = allItems.find((entry) => entry.id === item.id);
+      if (!vaultItem) {
+        right.append(makeBadge("Deleted"));
+      } else {
+        const label = !secretExposed
+          ? "Details viewed"
+          : item.rotated_since_incident
+            ? "Rotated ✓"
+            : "Rotate secret";
+        const badge = makeBadge(label);
+        badge.classList.toggle("ready-badge", Boolean(item.rotated_since_incident));
+        badge.classList.toggle("warning-badge", secretExposed && !item.rotated_since_incident);
+        right.append(badge);
+        if (vaultItem.trashed_at_unix != null) right.append(makeBadge("In Trash"));
         right.append(makeButton("Open Item", async () => {
           closeModal();
-          setActiveScope("all");
-          await selectItem(item.id);
+          setActiveScope(vaultItem.trashed_at_unix != null ? "trash" : "all");
+          await selectItem(vaultItem.id);
         }, "secondary"));
       }
-      row.append(info, right);
-      list.append(row);
     }
+    row.append(info, right);
+    list.append(row);
   }
+}
+
+function openHarvestIncidentModal(incident) {
+  if (!incident) return;
   openModal("harvest-incident-modal");
+  renderHarvestIncidentDetail(incident);
 }
 
 function exportExtensionForFormat(format) {
@@ -3238,15 +3597,52 @@ function exportApiFormat(format) {
   return format === "1pux" ? "one_pux" : format === "csv" ? "csv" : "kdbx";
 }
 
+function csvUnsupportedCounts(includeTrashed) {
+  const files = allVaultFiles.filter((file) => includeTrashed || file.trashed_at_unix == null).length;
+  return { files };
+}
+
+function syncExportCsvOmissionNotice() {
+  const isCsv = byId("export-format").value === "csv";
+  const box = byId("export-csv-omission-box");
+  if (!isCsv) {
+    box.hidden = true;
+    byId("export-csv-omission-row").hidden = true;
+    byId("export-csv-omission-ack").checked = false;
+    return;
+  }
+  box.hidden = false;
+  const includeTrashed = byId("export-include-trashed").checked;
+  const { files } = csvUnsupportedCounts(includeTrashed);
+  byId("export-csv-omission-note").textContent = files > 0
+    ? `CSV is a limited credential table, not a full backup: ${files} encrypted file(s) in this vault and all password history entries will be omitted. Descriptive cells beginning with =, +, -, or @ are prefixed for spreadsheet safety while passwords and TOTP secrets stay byte-exact. Use KeePass (.kdbx) or 1Password (.1pux) for a full-fidelity export.`
+    : "CSV is a limited credential table, not a full backup: encrypted files/attachments and password history entries are not included. Descriptive cells beginning with =, +, -, or @ are prefixed for spreadsheet safety while passwords and TOTP secrets stay byte-exact.";
+  byId("export-csv-omission-row").hidden = false;
+  byId("export-csv-omission-label").textContent = files > 0
+    ? `I understand CSV is not a full backup and will omit ${files} encrypted file(s) and any password history.`
+    : "I understand CSV is a limited credential table (omitting files and password history) and is not a full backup.";
+}
+
 function syncExportModalFormat() {
   const format = byId("export-format").value;
   const isKdbx = format === "kdbx";
   byId("export-kdbx-fields").hidden = !isKdbx;
   byId("export-plaintext-fields").hidden = isKdbx;
+  if (!isKdbx) {
+    byId("export-kdbx-password").value = "";
+    byId("export-kdbx-confirm").value = "";
+    setPasswordVisibility(byId("export-kdbx-password"), false);
+    setPasswordVisibility(byId("export-kdbx-confirm"), false);
+  }
+  byId("export-plaintext-ack").checked = false;
+  byId("export-csv-omission-ack").checked = false;
+  syncExportCsvOmissionNotice();
   const currentPath = pathValue("export-out-path");
   if (currentPath) {
     const ext = exportExtensionForFormat(format);
-    const updated = currentPath.replace(/\.(kdbx|1pux|csv)$/i, `.${ext}`);
+    const updated = /\.(kdbx|1pux|csv)$/i.test(currentPath)
+      ? currentPath.replace(/\.(kdbx|1pux|csv)$/i, `.${ext}`)
+      : `${currentPath}.${ext}`;
     setPathInput("export-out-path", updated);
   }
 }
@@ -3257,17 +3653,13 @@ function openExportVaultModal() {
   byId("export-kdbx-password").value = "";
   byId("export-kdbx-confirm").value = "";
   byId("export-plaintext-ack").checked = false;
+  byId("export-csv-omission-ack").checked = false;
   byId("export-include-trashed").checked = false;
   setPathInput("export-out-path", "");
   syncExportModalFormat();
-  configureStepUpBiometricBox(
-    "export-biometric-box",
-    "export-bio-fido-row",
-    "export-biometric-submit",
-    "Export",
-    "export-vault-submit"
-  );
   openModal("export-vault-modal", "export-vault-form");
+  setStepUpAuthMode("export", canUseBiometricStepUp() ? "biometric" : "password");
+  focusFirstModalControl(byId("export-vault-modal"));
 }
 
 async function executeVaultExport(useBiometric) {
@@ -3281,11 +3673,18 @@ async function executeVaultExport(useBiometric) {
   if (uiFormat === "kdbx") {
     const first = byId("export-kdbx-password").value;
     const second = byId("export-kdbx-confirm").value;
-    if (!first) throw new Error("Enter a password to encrypt the KeePass (.kdbx) archive.");
+    if ([...first].length < 12) {
+      throw new Error("Use a KDBX archive password of at least 12 characters.");
+    }
     if (first !== second) throw new Error("The KDBX archive password entries do not match.");
     kdbxPassword = first;
-  } else if (!byId("export-plaintext-ack").checked) {
-    throw new Error("Confirm that you understand .1pux and .csv exports are unencrypted on disk.");
+  } else {
+    if (uiFormat === "csv" && !byId("export-csv-omission-ack").checked) {
+      throw new Error("Confirm that you understand CSV is a limited credential table and omits files and password history.");
+    }
+    if (!byId("export-plaintext-ack").checked) {
+      throw new Error("Confirm that you understand .1pux and .csv exports are unencrypted on disk.");
+    }
   }
   const authPayload = useBiometric
     ? {
@@ -3310,11 +3709,21 @@ async function executeVaultExport(useBiometric) {
   const report = response.report;
   closeModal();
   await refreshStatus();
-  notify(
-    report.encrypted
-      ? `Encrypted KDBX 4.0 export saved (${report.exported_items} item(s), ${report.exported_files} file(s)).`
-      : `Export saved (${report.exported_items} item(s)). Securely delete this unencrypted file after migration.`
-  );
+  if (report.encrypted) {
+    notify(`Encrypted KDBX 4.0 export saved (${report.exported_items} item(s), ${report.exported_files} file(s)).`);
+  } else if (report.format === "csv") {
+    const details = [];
+    if (report.omitted_files > 0 || report.omitted_password_history_entries > 0) {
+      details.push(`${report.omitted_files} file(s) and ${report.omitted_password_history_entries} history entry/entries omitted`);
+    }
+    if (report.formula_like_secret_cells > 0) {
+      details.push("do not open in spreadsheet software (password/TOTP starts with formula character)");
+    }
+    const suffix = details.length ? ` (${details.join("; ")})` : "";
+    notify(`CSV credential table saved (${report.exported_items} item(s))${suffix}. Delete this unencrypted file after migration.`);
+  } else {
+    notify(`1Password (.1pux) archive saved (${report.exported_items} item(s), ${report.exported_files} file(s)). Securely delete this unencrypted file after migration.`);
+  }
 }
 
 function generateSecret() {
@@ -3408,10 +3817,12 @@ async function applyGeneratedSecret() {
 }
 
 async function inspectSshPublicKey() {
+  const generation = detailGeneration;
   const publicKey = byId("ssh-public-key").value;
   if (!publicKey.trim()) { notify("Paste an OpenSSH public key first.", true); return; }
   try {
     const inspected = await invoke("inspect_ssh_key", { publicKey, privateKey: null });
+    if (generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     byId("ssh-key-type").value = inspected.key_type;
     byId("ssh-public-key").value = inspected.public_key;
     byId("ssh-fingerprint").value = inspected.fingerprint;
@@ -3420,8 +3831,10 @@ async function inspectSshPublicKey() {
 }
 
 async function generateSshKey() {
+  const generation = detailGeneration;
   try {
     const generated = await invoke("generate_ssh_key", { comment: optional(byId("item-title").value) });
+    if (generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     byId("ssh-key-type").value = generated.key_type;
     byId("ssh-public-key").value = generated.public_key;
     byId("ssh-fingerprint").value = generated.fingerprint;
@@ -3549,6 +3962,7 @@ function closeVaultSwitcherMenu() {
 
 async function lockForProfileSwitch() {
   closeVaultSwitcherMenu();
+  exitCompactWindowIfNeeded();
   if (sessionState === "unlocked" || sessionState === "soft_locked") {
     await invoke("lock_vault", { hard: true });
   }
@@ -3633,7 +4047,7 @@ function handleEscape() {
   if (activeModal) { closeModal(); return; }
   if (!byId("emergency-keyfile-modal").hidden) { closeEmergency(); return; }
   if (!byId("item-form").hidden) { scrubDetail(); renderItems(); return; }
-  if (byId("item-search").value || quickFilters.size || activeScope.kind !== "all") resetSearchAndFilters();
+  if (currentView === "vault" && (byId("item-search").value || quickFilters.size || activeScope.kind !== "all")) resetSearchAndFilters();
 }
 
 // --- Workspace Event Bindings ---
@@ -3755,27 +4169,49 @@ byId("mini-pin-toggle").addEventListener("click", async () => {
   try { await invoke("set_quick_access_window", { compact: true, alwaysOnTop: miniAlwaysOnTop }); byId("mini-pin-toggle").textContent = miniAlwaysOnTop ? "Pinned on top" : "Pin on top"; } catch (error) { miniAlwaysOnTop = !miniAlwaysOnTop; notify(friendlyError(error), true); }
 });
 byId("run-lookout").addEventListener("click", openLookoutStepUpModal);
+byId("lookout-use-password").addEventListener("click", () => {
+  setStepUpAuthMode("lookout", "password");
+  byId("current-password").focus();
+});
+byId("lookout-use-biometric").addEventListener("click", () => {
+  setStepUpAuthMode("lookout", "biometric");
+  focusFirstModalControl(byId("step-up-lookout-modal"));
+});
 byId("lookout-biometric-submit").addEventListener("click", async () => {
-  const button = byId("lookout-biometric-submit");
-  button.disabled = true;
-  try { await executeLookoutScan(true); } catch (error) { notify(friendlyError(error), true); } finally { button.disabled = false; }
+  await runStepUpModalAction("lookout", true, "Scanning vault…", () => executeLookoutScan(true));
 });
 byId("step-up-lookout-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  await runForm(event.target, "Scanning vault…", () => executeLookoutScan(false));
+  const useBio = stepUpAuthMode === "biometric" && canUseBiometricStepUp();
+  await runStepUpModalAction("lookout", useBio, "Scanning vault…", () => executeLookoutScan(useBio));
 });
 byId("acknowledge-incident-button").addEventListener("click", async () => {
   if (!activeIncidentId) return;
   const targetId = activeIncidentId;
   try {
     await invoke("acknowledge_harvest_incident", { incidentId: targetId });
-    closeModal();
     await refreshStatus();
-    notify("Security incident acknowledged.");
+    const remaining = currentStatus?.unacknowledged_harvest_incidents || [];
+    if (remaining.length > 0 && activeModal === "harvest-incident-modal") {
+      renderHarvestIncidentDetail(remaining[remaining.length - 1]);
+      notify("Incident acknowledged. Reviewing next unacknowledged event.");
+    } else {
+      closeModal();
+      notify("Security incident acknowledged.");
+    }
   } catch (error) { notify(friendlyError(error), true); }
 });
 byId("export-vault-open").addEventListener("click", openExportVaultModal);
 byId("export-format").addEventListener("change", syncExportModalFormat);
+byId("export-include-trashed").addEventListener("change", syncExportCsvOmissionNotice);
+byId("export-use-password").addEventListener("click", () => {
+  setStepUpAuthMode("export", "password");
+  byId("current-password").focus();
+});
+byId("export-use-biometric").addEventListener("click", () => {
+  setStepUpAuthMode("export", "biometric");
+  focusFirstModalControl(byId("export-vault-modal"));
+});
 byId("choose-export-path").addEventListener("click", async () => {
   const ext = exportExtensionForFormat(byId("export-format").value);
   const button = byId("choose-export-path");
@@ -3790,13 +4226,12 @@ byId("choose-export-path").addEventListener("click", async () => {
   } catch (error) { notify(friendlyError(error), true); } finally { button.disabled = false; }
 });
 byId("export-biometric-submit").addEventListener("click", async () => {
-  const button = byId("export-biometric-submit");
-  button.disabled = true;
-  try { await executeVaultExport(true); } catch (error) { notify(friendlyError(error), true); } finally { button.disabled = false; }
+  await runStepUpModalAction("export", true, "Exporting vault…", () => executeVaultExport(true));
 });
 byId("export-vault-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  await runForm(event.target, "Exporting vault…", () => executeVaultExport(false));
+  const useBio = stepUpAuthMode === "biometric" && canUseBiometricStepUp();
+  await runStepUpModalAction("export", useBio, "Exporting vault…", () => executeVaultExport(useBio));
 });
 
 byId("inspector-export-public").addEventListener("click", async () => {
@@ -3823,6 +4258,13 @@ document.addEventListener("keydown", async (event) => {
     }
   }
   if (sessionState !== "unlocked") return;
+  if (!byId("emergency-keyfile-modal").hidden || recoveryReturnEmergency) {
+    if (mod && !event.shiftKey && event.key.toLocaleLowerCase() === "l") {
+      event.preventDefault();
+      byId("lock-button").click();
+    }
+    return;
+  }
   if (mod && event.key.toLocaleLowerCase() === "k") { event.preventDefault(); activeModal === "quick-access-modal" ? closeModal() : openQuickAccess(); }
   else if (mod && event.key.toLocaleLowerCase() === "f") { event.preventDefault(); if (currentView !== "vault") setActiveScope("all"); byId("item-search").focus(); }
   else if (event.key === "/" && !event.target.closest("input, textarea, select") && !activeModal) { event.preventDefault(); byId("item-search").focus(); }
@@ -4271,7 +4713,17 @@ async function refreshWorkspaceFromBackground() {
   }
   renderSidebar();
   renderItems();
-  if (currentView === "lookout") await runLookout();
+  if (currentView === "lookout") renderLookout();
+}
+
+function primarySecretFieldKeyForItem(item) {
+  if (!item) return null;
+  if (item.item_type === "payment_card" && item.details?.has_card_number) return "card-number";
+  if (item.item_type === "identity" && item.details?.has_id_number) return "identity-id";
+  if (item.item_type === "ssh_key" && item.details?.has_private_key) return "ssh-private";
+  if (item.item_type === "secure_note" && item.notes) return null;
+  if (item.has_password) return "password";
+  return null;
 }
 
 byId("inspector-more-button").addEventListener("click", toggleInspectorMenu);
@@ -4283,8 +4735,14 @@ byId("empty-trash").addEventListener("click", emptyCurrentTrash);
 byId("large-type-menu").addEventListener("click", () => {
   closeInspectorMenu();
   if (!currentItem) return;
-  if (currentItem.username) showLargeType("Username", { value: currentItem.username });
-  else if (itemHasLargeTypeValue()) showLargeType("Primary secret", { secret: true, field: "primary_secret", fieldKey: "large-type-primary" });
+  const secretFieldKey = primarySecretFieldKeyForItem(currentItem);
+  if (secretFieldKey) {
+    showLargeType("Primary secret", { secret: true, field: "primary_secret", fieldKey: secretFieldKey });
+  } else if (currentItem.username) {
+    showLargeType("Username", { value: currentItem.username });
+  } else if (currentItem.notes) {
+    showLargeType("Notes", { value: currentItem.notes });
+  }
 });
 byId("large-type-grouped").addEventListener("change", renderLargeType);
 byId("large-type-copy").addEventListener("click", async () => {
@@ -4549,12 +5007,13 @@ async function start() {
 function syncForegroundState() {
   if (!startupComplete) return;
   refreshStatus();
-  if (sessionState === "unlocked" && currentItem?.has_totp && Date.now() >= totpExpiresAtMs - 1000) refreshTotpCode();
+  if (sessionState === "unlocked" && totpRevealed && currentItem?.has_totp && Date.now() >= totpExpiresAtMs - 1000) refreshTotpCode();
 }
 
 window.__TAURI__?.event?.listen?.("coyote-window-hidden", () => {
+  exitCompactWindowIfNeeded();
   scrubAllSecrets();
-  closeAllModals();
+  closeAllModals(true);
   sessionState = "cold_locked";
   byId("vault-switcher").hidden = true;
   closeVaultSwitcherMenu();

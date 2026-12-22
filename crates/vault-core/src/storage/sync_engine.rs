@@ -90,10 +90,28 @@ fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultError> {
         || state
             .required_upgrade_object_bytes
             .is_some_and(|bytes| !is_valid_object_bytes_shape(bytes))
+        || state.local_chaff_ids.len() > MAX_LOCAL_CHAFF_CHANNELS
+        || state.local_chaff_ids.iter().any(|(channel, ids)| {
+            ids.len() > MAX_LOCAL_CHAFF_PER_CHANNEL || !is_channel_hex(channel)
+        })
     {
         return Err(VaultError::AuthenticationFailed);
     }
     Ok(())
+}
+
+/// Upper bound on distinct channel directories (personal + shared folders) tracked for chaff.
+const MAX_LOCAL_CHAFF_CHANNELS: usize = 256;
+/// Upper bound on locally-minted chaff IDs remembered per channel. Forgetting an ID is always
+/// safe: the object is merely preserved (never trimmed) instead of being deleted.
+const MAX_LOCAL_CHAFF_PER_CHANNEL: usize = 512;
+
+/// Returns `true` for a canonical 64-character lowercase hex channel directory name.
+fn is_channel_hex(channel: &str) -> bool {
+    channel.len() == 64
+        && channel
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn load_sync_state(conn: &Connection, dek: &LockedKey) -> Result<CloudSyncState, VaultError> {
@@ -219,6 +237,7 @@ pub(super) fn initial_sync_state(
         last_checkpoint_hlc: crate::sync::HlcTimestamp::default(),
         channel_created_at_unix: now,
         required_upgrade_object_bytes: None,
+        local_chaff_ids: BTreeMap::new(),
     })
 }
 
@@ -370,6 +389,99 @@ impl Vault {
             return Ok(());
         }
         prune_sync_caches(&mut state);
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        store_sync_state(&transaction, &self.dek, state)?;
+        transaction.commit()?;
+        checkpoint(&self.conn)
+    }
+
+    /// Returns the decoy chaff object IDs this device minted for `channel_hex` (see
+    /// [`CloudSyncState::local_chaff_ids`]). Only these IDs may ever be trimmed by pool maintenance.
+    pub fn sync_local_chaff_ids(
+        &self,
+        channel_hex: &str,
+    ) -> Result<BTreeSet<[u8; 16]>, VaultError> {
+        Ok(self
+            .sync_state()?
+            .local_chaff_ids
+            .get(channel_hex)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Records chaff this device just `created` and forgets chaff it just `removed` for
+    /// `channel_hex`, persisting the result inside the `DEK`-encrypted `CloudSyncState`. For the
+    /// personal channel, newly minted chaff is also added to `ignored_object_ids` so background
+    /// scans never re-read its header.
+    ///
+    /// Bounded by `MAX_LOCAL_CHAFF_PER_CHANNEL` / `MAX_LOCAL_CHAFF_CHANNELS`; overflowing IDs are
+    /// simply forgotten, which can only ever cause an object to be *kept*, never deleted.
+    pub fn record_sync_pool_maintenance(
+        &mut self,
+        channel_hex: &str,
+        created: &[[u8; 16]],
+        removed: &[[u8; 16]],
+    ) -> Result<(), VaultError> {
+        if created.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        if !is_channel_hex(channel_hex) {
+            return Err(VaultError::Serialization);
+        }
+        let mut state = self.sync_state()?;
+        if state.channel.blind_channel_id_hex()? == channel_hex {
+            for id in created {
+                if !state.applied_op_ids.contains(id) {
+                    state.ignored_object_ids.insert(*id);
+                }
+            }
+            prune_sync_caches(&mut state);
+        }
+        let entry = state
+            .local_chaff_ids
+            .entry(channel_hex.to_owned())
+            .or_default();
+        for id in removed {
+            entry.remove(id);
+        }
+        for id in created {
+            if entry.len() >= MAX_LOCAL_CHAFF_PER_CHANNEL {
+                break;
+            }
+            entry.insert(*id);
+        }
+        if entry.is_empty() {
+            state.local_chaff_ids.remove(channel_hex);
+        }
+        // Evict other channels (never the one being updated) if the bound is exceeded.
+        while state.local_chaff_ids.len() > MAX_LOCAL_CHAFF_CHANNELS {
+            let Some(oldest) = state
+                .local_chaff_ids
+                .keys()
+                .find(|key| key.as_str() != channel_hex)
+                .cloned()
+            else {
+                break;
+            };
+            state.local_chaff_ids.remove(&oldest);
+        }
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        store_sync_state(&transaction, &self.dek, state)?;
+        transaction.commit()?;
+        checkpoint(&self.conn)
+    }
+
+    /// Forgets every locally-minted chaff ID for a channel directory that no longer exists (for
+    /// example the superseded `<old_channel>/` purged by `RotateRecoveryKit`).
+    pub fn forget_sync_local_chaff_channel(&mut self, channel_hex: &str) -> Result<(), VaultError> {
+        let mut state = self.sync_state()?;
+        if state.local_chaff_ids.remove(channel_hex).is_none() {
+            return Ok(());
+        }
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -584,6 +696,7 @@ impl Vault {
             last_checkpoint_hlc: crate::sync::HlcTimestamp::default(),
             channel_created_at_unix: payload.channel_created_at_unix,
             required_upgrade_object_bytes: None,
+            local_chaff_ids: BTreeMap::new(),
         };
         create_vault_file(vault_path)?;
         let result = super::initialize_with_identity(

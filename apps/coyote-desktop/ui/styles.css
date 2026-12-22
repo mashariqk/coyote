@@ -182,8 +182,8 @@ textarea { resize: vertical; line-height: 1.6; }
 .hero-symbol { display: block; font-size: 42px; color: #83c7ee; }
 .card-check { border: var(--border-hairline); background: #142132; padding: 12px; border-radius: 9px; }
 #keyfile-required button + button { margin-top: 8px; }
-#vault-view { height: calc(100vh - 88px); }
-#vault-content { height: 100%; }
+#vault-view { height: calc(100vh - 88px); display: flex; flex-direction: column; }
+#vault-content { flex: 1; min-height: 0; }
 .split { display: grid; grid-template-columns: minmax(320px, 390px) minmax(330px, 1fr); border: var(--border-hairline); border-radius: 12px; overflow: hidden; box-shadow: 0 12px 45px #0002; }
 #item-browser { min-width: 0; display: flex; flex-direction: column; background: var(--bg-list); border-right: var(--border-hairline); }
 .browser-toolbar { padding: 14px 13px 9px; display: flex; gap: 8px; align-items: center; }
@@ -541,7 +541,10 @@ tbody tr:hover { background: #1c2b3e; }
 .lookout-gate-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 18px; }
 .lookout-gate-card p { margin: 0; }
 .step-up-biometric-box { padding: 12px; border-radius: 10px; border: var(--border-hairline); background: #132234; margin-bottom: 12px; }
-.step-up-divider { text-align: center; margin: 10px 0 0; }
+.step-up-switch { display: block; margin: 10px auto 6px; font-size: 11px; }
+.incident-switcher { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 6px; }
+.incident-switcher button { padding: 5px 10px; font-size: 10px; border-radius: 999px; border: var(--border-hairline); background: #152538; color: #b7cde6; }
+.incident-switcher button.active { background: #4a2230; border-color: #8f4158; color: #ffe0e8; }
 .incident-list { display: grid; gap: 8px; max-height: 44vh; overflow-y: auto; margin: 12px 0; }
 .incident-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 9px; border: var(--border-hairline); background: #121f30; }
 .incident-row strong, .incident-row small { display: block; }

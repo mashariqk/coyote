@@ -81,18 +81,24 @@ pub const SYNC_MIN_CHAFF_OBJECTS: usize = 3;
 pub const SYNC_CHURN_CHAFF_COUNT: usize = 2;
 
 /// Computes the decrypted inner payload byte length for a given `object_bytes` (`524,196` for `512 KiB`).
+///
+/// These helpers are public and `const`, so they must never underflow when a caller passes an
+/// unvalidated size: an impossibly small `object_bytes` yields `0`, which every downstream length
+/// check then rejects instead of wrapping to a huge `usize`.
 pub const fn sync_inner_bytes(object_bytes: u32) -> usize {
-    (object_bytes as usize) - SYNC_FRAME_OVERHEAD_BYTES
+    (object_bytes as usize).saturating_sub(SYNC_FRAME_OVERHEAD_BYTES)
 }
 
 /// Computes the maximum raw attachment chunk bytes per `0x04` CAS object (`524,191` for `512 KiB`).
+/// Saturates at `0` for invalid sizes (see [`sync_inner_bytes`]).
 pub const fn max_cas_chunk_bytes(object_bytes: u32) -> usize {
-    sync_inner_bytes(object_bytes) - 5
+    sync_inner_bytes(object_bytes).saturating_sub(5)
 }
 
 /// Computes the maximum serialized JSON slice bytes per sharded `0x02`/`0x03`/`0x05`/`0x06` object (`524,123` for `512 KiB`).
+/// Saturates at `0` for invalid sizes (see [`sync_inner_bytes`]).
 pub const fn max_shard_slice_bytes(object_bytes: u32) -> usize {
-    sync_inner_bytes(object_bytes) - 73
+    sync_inner_bytes(object_bytes).saturating_sub(73)
 }
 
 /// Decrypted inner payload size for `v1` (`524,196` bytes).
@@ -529,6 +535,14 @@ pub struct CloudSyncState {
     pub channel_created_at_unix: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_upgrade_object_bytes: Option<u32>,
+    /// Decoy chaff object IDs **this device** minted, keyed by 64-hex channel directory name.
+    ///
+    /// Chaff is uniform random noise, so it can never be authenticated after the fact. Pool
+    /// maintenance therefore only ever trims chaff it can *prove* it created; any other
+    /// unrecognized `.bin` file (a peer's freshly-arriving shard, capsule, CAS slice, or a peer's
+    /// own chaff) is preserved and counted toward quantization instead of being deleted.
+    #[serde(default)]
+    pub local_chaff_ids: BTreeMap<String, BTreeSet<[u8; 16]>>,
 }
 
 impl Zeroize for CloudSyncState {
@@ -552,6 +566,12 @@ impl Zeroize for CloudSyncState {
         self.last_checkpoint_hlc.zeroize();
         self.channel_created_at_unix.zeroize();
         self.required_upgrade_object_bytes.zeroize();
+        for (mut channel, ids) in std::mem::take(&mut self.local_chaff_ids) {
+            channel.zeroize();
+            for mut id in ids {
+                id.zeroize();
+            }
+        }
     }
 }
 
