@@ -7013,3 +7013,96 @@ fn test_biometric_step_up_cryptographic_verification_and_export_safety_disclosur
         "CSV password column must remain byte-exact without leading quote mutation"
     );
 }
+
+#[test]
+fn test_cross_platform_bidirectional_path_isolation_and_deep_protected_targets() {
+    use coyote_vault_daemon::profiles::{
+        reject_key_path_inside_data_dirs, validate_data_dir_isolation,
+    };
+
+    let directory = TempDir::new().unwrap();
+    let runtime = directory.path().join("runtime");
+
+    let enclosing_data = directory.path().join("enclosing-data");
+    fs::create_dir(&enclosing_data).unwrap();
+    let nested_state = enclosing_data.join("state");
+    assert!(validate_data_dir_isolation(&enclosing_data, &nested_state, &runtime, true).is_err());
+    assert!(!nested_state.exists());
+
+    let nested_root = directory.path().join("nested-state");
+    fs::create_dir(&nested_root).unwrap();
+    let nested_data = nested_root.join("deep/new-data");
+    assert!(validate_data_dir_isolation(&nested_data, &nested_root, &runtime, true).is_err());
+    assert!(!nested_data.exists());
+
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let registry = VaultProfileRegistry::load(&directory.path().join("state")).unwrap();
+    let profile = registry.most_recent().unwrap().clone();
+
+    for path in [
+        profile.data_dir.join("missing/../inside.key"),
+        profile.data_dir.join("deep/nonexistent/device.key"),
+    ] {
+        assert!(reject_key_path_inside_data_dirs(&path, None, &registry).is_err());
+        assert!(!path.exists());
+    }
+
+    let state = directory.path().join("state");
+    let mut protected_inputs = vec![state.join("biometrics/deep/nonexistent/input.bin")];
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    protected_inputs.extend([
+        state.join("DESKTOP-PREFS.JSON"),
+        state.join("PROFILES.JSON"),
+        state.join("BIOMETRICS/deep/nonexistent/input.bin"),
+    ]);
+    for input_path in protected_inputs {
+        let before = fs::read(&input_path).ok();
+        let result = client.request(&DaemonRequest::AddFileFromPath {
+            input_path: input_path.clone(),
+            filename: "input.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: None,
+        });
+        assert!(
+            result.is_err(),
+            "protected input was accepted: {input_path:?}"
+        );
+        assert_eq!(fs::read(&input_path).ok(), before);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        use coyote_vault_daemon::{ExportFormat, StepUpAuth};
+
+        let variant = profile.data_dir.parent().unwrap().join(
+            profile
+                .data_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_uppercase(),
+        );
+        let key_path = variant.join("deep/nonexistent/device.key");
+        assert!(reject_key_path_inside_data_dirs(&key_path, None, &registry).is_err());
+        let export_path = variant.join("deep/nonexistent/export.csv");
+        let result = client.request(&DaemonRequest::ExportVaultToPath {
+            auth: StepUpAuth::HumanCredentials {
+                credentials: credentials(directory.path()),
+            },
+            format: ExportFormat::Csv,
+            out_path: export_path.clone(),
+            kdbx_password: None,
+            include_trashed: false,
+        });
+        assert!(result.is_err());
+        assert!(!export_path.exists());
+    }
+}

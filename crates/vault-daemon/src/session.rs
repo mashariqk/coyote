@@ -39,9 +39,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     biometrics::{BiometricProvider, unlock_with_biometric_slot_for_session},
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
-    ipc::resolve_path_preserving_leaf,
     keychain::{KeychainProvider, SimulatedKeychainProvider},
     profiles::VaultProfileEntry,
+    profiles::resolve_with_existing_ancestor,
     protocol::{DaemonStatus, LockReasonView, SensitiveString, SessionState},
 };
 
@@ -567,10 +567,10 @@ impl Session {
     ) -> Result<(Uuid, usize, bool), VaultError> {
         self.enforce_timeouts(now);
         validate_master_password(master_password.expose_secret())?;
-        let vault_path = resolve_path_preserving_leaf(&profile.cache_vault_path)?;
+        let vault_path = resolve_with_existing_ancestor(&profile.cache_vault_path)?;
         let explicit_paths = keyfile_paths
             .iter()
-            .map(|path| resolve_path_preserving_leaf(path))
+            .map(|path| resolve_with_existing_ancestor(path))
             .collect::<Result<Vec<_>, _>>()?;
         let mut explicit_error = None;
         let explicit = if explicit_paths.is_empty() {
@@ -601,7 +601,7 @@ impl Session {
                             && metadata.len() <= MAX_KEYFILE_BYTES
                     })
                 })
-                .and_then(|path| resolve_path_preserving_leaf(&path).ok())
+                .and_then(|path| resolve_with_existing_ancestor(&path).ok())
         } else {
             None
         };
@@ -699,7 +699,7 @@ impl Session {
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
-        let vault_path = resolve_path_preserving_leaf(&profile.cache_vault_path)?;
+        let vault_path = resolve_with_existing_ancestor(&profile.cache_vault_path)?;
         let pin = fido2_pin
             .as_ref()
             .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
@@ -737,10 +737,10 @@ impl Session {
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
         validate_master_password(password.expose_secret())?;
-        profile.cache_vault_path = resolve_path_preserving_leaf(&profile.cache_vault_path)?;
+        profile.cache_vault_path = resolve_with_existing_ancestor(&profile.cache_vault_path)?;
         let active_keyfile_paths = active_keyfile_paths
             .iter()
-            .map(|path| resolve_path_preserving_leaf(path))
+            .map(|path| resolve_with_existing_ancestor(path))
             .collect::<Result<Vec<_>, _>>()?;
         let slot_id = vault.unlocked_via_slot_id();
         let slots = vault.list_slots()?;

@@ -49,6 +49,8 @@ Every vault requires a user-selected Vault Data Folder (`data_dir`). A registry 
 
 Device Keys are stored in the per-slot OS keychain entry or, with explicit opt-out, an isolated `0600` file such as `state_dir/keys/<profile_id>.key`. Raw and canonical containment checks, including case-insensitive component comparison on macOS/Windows, keep `data_dir`, `state_dir`, runtime sockets/auth files, keychain state, and biometric state separate. No `.key` import/export may land in any selected or registered `data_dir`. New vault/key outputs refuse existing paths; existing SQLite caches open without implicit creation.
 
+The shared `coyote_vault_daemon::profiles` helpers are the single path-policy implementation used by daemon, CLI, and Tauri: `resolve_with_existing_ancestor` rejects empty/control/bidi paths, canonicalizes existing prefixes, preserves and normalizes lexical `.`/`..` in missing tails, and follows dangling symlinks with a 40-hop limit. `path_starts_with_mode` provides testable case folding and normalizes raw versus verbatim Windows disk/UNC prefixes; `paths_equal`, `path_overlaps_root`, and `paths_overlap_either_direction` cover raw/resolved equality and containment. Resolution failures fail closed for containment, and folder/state disjointness is checked in both directions before creation and again after final canonicalization.
+
 ### Exactly four SQLite tables
 
 - `vault_header`: `id`, `version = 1`, `identity_salt`, `identity_nonce`, `wrapped_identity_seed`, `slots_manifest_salt`, `slots_manifest_nonce`, `wrapped_slots_manifest`, `blocks_manifest_salt`, `blocks_manifest_nonce`, `wrapped_blocks_manifest`.
@@ -195,6 +197,8 @@ Responses are tagged `result` and likewise reject unknown fields. They include `
 The CLI's default feature is `kdbx-import`; `fido2-hid` is opt-in on daemon and CLI. The package name for feature-boundary checks is `coyote-vault-cli`. Global non-secret options are `--profile`/`-p`, `--key-file`/`-k`, `--yubikey`, `--yubikey-serial`, `--target-slot-id`, `--runtime-dir`, `--state-dir`, plus a hidden cache override for integration testing. Top-level commands are `notice`, `profiles`, `init`, `connect`, `keyfile`, `import-kdbx`, `import-1pux`, `slot`, `sync`, `folder`, `personal-folder`, `file`, `biometric`, `distress`, `daemon`, `add`, `update`, `list`, `get`, `totp`, `history`, `delete`, `trash`, `rotate-password`, `recovery-kit`, `rotate-recovery-kit`, `lookout`, `export`, and `export-pubkey`.
 
 Secrets are read via `rpassword` or an explicitly selected zeroizing `--stdin` flow, never flags/environment variables. `coyote get` redacts by default. Import KDBX is feature-gated; 1PUX import and KDBX/1PUX/CSV export retain their documented format boundaries.
+
+Before any password prompt, CLI export validates format, parent/no-overwrite rules, cache sidecars, keyfiles, state/runtime/data-folder containment, and target-profile readiness; biometric availability/enrollment is checked before a biometric flow. An explicit `--profile` that differs from the daemon's active profile is unlocked/switched before Step-Up, export, Lookout, or import. `.key` backup and 1PUX input validation likewise run before unlock prompts, and KDBX archive-password policy is checked before vault KDF.
 
 ## 9. Desktop UX and zero-knowledge WebView
 

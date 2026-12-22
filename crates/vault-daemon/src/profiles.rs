@@ -18,7 +18,7 @@
 
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use coyote_vault_core::{
@@ -30,10 +30,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{
-    biometrics::create_private_directory,
-    ipc::{resolve_path_preserving_leaf, write_new_private_file},
-};
+use crate::{biometrics::create_private_directory, ipc::write_new_private_file};
 
 /// Subdirectory inside `state_dir` storing private `0600` SQLite `.vault` caches.
 pub const VAULTS_DIRECTORY: &str = "vaults";
@@ -173,7 +170,7 @@ impl VaultProfileRegistry {
     pub fn upsert(&mut self, entry: VaultProfileEntry) {
         if let Some(existing) = self.profiles.iter_mut().find(|candidate| {
             candidate.profile_id == entry.profile_id
-                || (candidate.data_dir == entry.data_dir
+                || (paths_equal(&candidate.data_dir, &entry.data_dir)
                     && candidate.blind_channel_id == entry.blind_channel_id)
         }) {
             *existing = entry;
@@ -195,23 +192,16 @@ impl VaultProfileRegistry {
         data_dir: &Path,
         blind_channel_id: &str,
     ) -> Option<&VaultProfileEntry> {
-        self.profiles
-            .iter()
-            .find(|entry| entry.data_dir == data_dir && entry.blind_channel_id == blind_channel_id)
+        self.profiles.iter().find(|entry| {
+            paths_equal(&entry.data_dir, data_dir) && entry.blind_channel_id == blind_channel_id
+        })
     }
 
     /// Finds a profile by its SQLite cache file path.
     pub fn find_by_cache_path(&self, cache_path: &Path) -> Option<&VaultProfileEntry> {
-        let resolved = resolve_path_preserving_leaf(cache_path).ok();
-        self.profiles.iter().find(|entry| {
-            entry.cache_vault_path == cache_path
-                || resolved.as_ref().is_some_and(|target| {
-                    resolve_path_preserving_leaf(&entry.cache_vault_path)
-                        .ok()
-                        .as_ref()
-                        == Some(target)
-                })
-        })
+        self.profiles
+            .iter()
+            .find(|entry| paths_equal(&entry.cache_vault_path, cache_path))
     }
 
     /// Resolves a CLI/UI selector matching UUID, case-insensitive `display_name`, or `data_dir`.
@@ -233,13 +223,9 @@ impl VaultProfileRegistry {
             return Some(entry);
         }
         let candidate_path = Path::new(trimmed);
-        let canonical = fs::canonicalize(candidate_path).ok();
-        self.profiles.iter().find(|entry| {
-            entry.data_dir == candidate_path
-                || canonical
-                    .as_ref()
-                    .is_some_and(|canon| &entry.data_dir == canon)
-        })
+        self.profiles
+            .iter()
+            .find(|entry| paths_equal(&entry.data_dir, candidate_path))
     }
 
     /// Returns the most recently opened profile, if any.
@@ -291,7 +277,20 @@ impl VaultProfileRegistry {
     }
 }
 
-fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, VaultError> {
+const MAX_SYMLINK_HOPS: u32 = 40;
+
+/// Resolves a path through its existing ancestors, preserving lexical parent components in a
+/// missing tail and following dangling symlinks with a bounded hop count.
+pub fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, VaultError> {
+    if path.as_os_str().is_empty()
+        || path
+            .as_os_str()
+            .to_string_lossy()
+            .chars()
+            .any(|character| character.is_control() || is_bidi_control(character))
+    {
+        return Err(VaultError::Crypto("invalid target path"));
+    }
     if let Ok(canonical) = fs::canonicalize(path) {
         return Ok(canonical);
     }
@@ -300,32 +299,167 @@ fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, VaultError> {
     } else {
         std::env::current_dir()?.join(path)
     };
-    let mut ancestor = absolute.as_path();
-    let mut trailing = Vec::new();
-    loop {
-        if ancestor.exists() {
-            if !ancestor.is_dir() {
+    let mut pending = absolute;
+    let mut symlink_hops = 0u32;
+
+    'resolution: loop {
+        let mut resolved = PathBuf::new();
+        let mut components = pending.components();
+        while let Some(component) = components.next() {
+            match component {
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                    resolved.push(component.as_os_str());
+                }
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    if resolved.has_root() {
+                        let _ = resolved.pop();
+                    } else if !resolved.pop() {
+                        return Err(VaultError::Crypto("path escapes its resolution root"));
+                    }
+                    continue;
+                }
+            }
+
+            let metadata = match fs::symlink_metadata(&resolved) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(VaultError::Io(error)),
+            };
+            if metadata.file_type().is_symlink() {
+                symlink_hops = symlink_hops
+                    .checked_add(1)
+                    .ok_or(VaultError::Crypto("too many symbolic link hops"))?;
+                if symlink_hops > MAX_SYMLINK_HOPS {
+                    return Err(VaultError::Crypto("too many symbolic link hops"));
+                }
+                let target = fs::read_link(&resolved)?;
+                let link_parent = resolved
+                    .parent()
+                    .ok_or(VaultError::Crypto("symbolic link has no resolution parent"))?;
+                let mut next = if target.is_absolute() {
+                    target
+                } else {
+                    link_parent.join(target)
+                };
+                next.push(components.as_path());
+                pending = next;
+                continue 'resolution;
+            }
+            if !metadata.is_dir() && !components.as_path().as_os_str().is_empty() {
                 return Err(VaultError::Crypto(
                     "protected path ancestor is not a directory",
                 ));
             }
-            let mut resolved = fs::canonicalize(ancestor)?;
-            for component in trailing.iter().rev() {
-                resolved.push(component);
+        }
+        if components.as_path().as_os_str().is_empty() {
+            if !resolved.is_absolute() {
+                return Err(VaultError::Crypto(
+                    "path did not resolve to an absolute path",
+                ));
             }
             return Ok(resolved);
         }
-        if let Some(component) = ancestor.file_name() {
-            trailing.push(component.to_os_string());
-        }
-        ancestor = ancestor.parent().ok_or(VaultError::Crypto(
-            "protected path has no existing ancestor",
-        ))?;
     }
 }
 
-fn path_overlaps_protected_root(candidate: &Path, protected_root: &Path) -> bool {
-    candidate == protected_root || candidate.starts_with(protected_root)
+fn folded_prefix(prefix: std::path::Prefix<'_>, case_insensitive: bool) -> String {
+    let text = match prefix {
+        std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
+            format!("windows-drive:{}", drive.to_ascii_lowercase())
+        }
+        std::path::Prefix::UNC(server, share) | std::path::Prefix::VerbatimUNC(server, share) => {
+            format!(
+                "windows-unc:{}/{}",
+                server.to_string_lossy(),
+                share.to_string_lossy()
+            )
+        }
+        _ => format!("{prefix:?}"),
+    };
+    if case_insensitive {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn folded_component(component: Component<'_>, case_insensitive: bool) -> String {
+    let text = match component {
+        Component::Prefix(prefix) => folded_prefix(prefix.kind(), case_insensitive),
+        Component::RootDir => "/".to_owned(),
+        Component::CurDir => ".".to_owned(),
+        Component::ParentDir => "..".to_owned(),
+        Component::Normal(value) => value.to_string_lossy().into_owned(),
+    };
+    if case_insensitive {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+/// Compares path components with optional case folding, normalizing Windows disk/UNC prefix forms.
+pub fn path_starts_with_mode(candidate: &Path, root: &Path, case_insensitive: bool) -> bool {
+    if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
+        return false;
+    }
+    let mut candidate_components = candidate.components();
+    root.components().all(|root_component| {
+        candidate_components.next().is_some_and(|component| {
+            folded_component(component, case_insensitive)
+                == folded_component(root_component, case_insensitive)
+        })
+    })
+}
+
+pub fn path_starts_with(candidate: &Path, root: &Path) -> bool {
+    path_starts_with_mode(
+        candidate,
+        root,
+        cfg!(any(target_os = "macos", target_os = "windows")),
+    )
+}
+
+pub fn paths_equal(left: &Path, right: &Path) -> bool {
+    if path_starts_with(left, right) && path_starts_with(right, left) {
+        return true;
+    }
+    match (
+        resolve_with_existing_ancestor(left),
+        resolve_with_existing_ancestor(right),
+    ) {
+        (Ok(left), Ok(right)) => path_starts_with(&left, &right) && path_starts_with(&right, &left),
+        _ => false,
+    }
+}
+
+/// Checks raw and ancestor-resolved candidate paths against both representations of `root`.
+/// Resolution errors fail closed so an uninspectable path is never treated as safely outside it.
+pub fn path_overlaps_root(candidate: &Path, root: &Path) -> bool {
+    if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
+        return true;
+    }
+    if path_starts_with(candidate, root) {
+        return true;
+    }
+    let raw_candidate = candidate;
+    let raw_root = root;
+    match (
+        resolve_with_existing_ancestor(raw_candidate),
+        resolve_with_existing_ancestor(raw_root),
+    ) {
+        (Ok(candidate), Ok(root)) => {
+            path_starts_with(&candidate, &root)
+                || path_starts_with(raw_candidate, &root)
+                || path_starts_with(&candidate, raw_root)
+        }
+        _ => true,
+    }
+}
+
+pub fn paths_overlap_either_direction(left: &Path, right: &Path) -> bool {
+    path_overlaps_root(left, right) || path_overlaps_root(right, left)
 }
 
 /// Validates and canonicalizes a Vault Data Folder (`data_dir`), rejecting symlinks, non-directory
@@ -336,25 +470,15 @@ pub fn validate_data_dir_isolation(
     runtime_dir: &Path,
     create_if_missing: bool,
 ) -> Result<PathBuf, VaultError> {
-    if raw_data_dir.as_os_str().is_empty()
-        || raw_data_dir
-            .as_os_str()
-            .to_string_lossy()
-            .chars()
-            .any(char::is_control)
-    {
-        return Err(VaultError::Crypto("invalid Vault Data Folder path"));
-    }
-    let resolved_state = resolve_with_existing_ancestor(state_dir)?;
-    let resolved_runtime = resolve_with_existing_ancestor(runtime_dir)?;
-    if path_overlaps_protected_root(raw_data_dir, state_dir)
-        || path_overlaps_protected_root(raw_data_dir, runtime_dir)
-        || path_overlaps_protected_root(raw_data_dir, &resolved_state)
-        || path_overlaps_protected_root(raw_data_dir, &resolved_runtime)
-    {
-        return Err(VaultError::Crypto(
-            "Vault Data Folder cannot be placed inside private daemon state or runtime directories",
-        ));
+    let resolved_data_dir = resolve_with_existing_ancestor(raw_data_dir)?;
+    for protected_root in [state_dir, runtime_dir] {
+        if paths_overlap_either_direction(raw_data_dir, protected_root)
+            || paths_overlap_either_direction(&resolved_data_dir, protected_root)
+        {
+            return Err(VaultError::Crypto(
+                "Vault Data Folder and private daemon state must not overlap in either direction",
+            ));
+        }
     }
     match fs::symlink_metadata(raw_data_dir) {
         Ok(metadata) => {
@@ -365,27 +489,26 @@ pub fn validate_data_dir_isolation(
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
-            let parent = raw_data_dir
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
+            let parent = resolved_data_dir.parent().ok_or(VaultError::Crypto(
+                "Vault Data Folder has no parent directory",
+            ))?;
             let parent_meta = fs::symlink_metadata(parent)?;
             if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
                 return Err(VaultError::Crypto(
                     "Vault Data Folder parent must be an existing directory",
                 ));
             }
-            fs::create_dir(raw_data_dir)?;
+            fs::create_dir(&resolved_data_dir)?;
         }
         Err(error) => return Err(VaultError::Io(error)),
     }
-    let canonical = fs::canonicalize(raw_data_dir)?;
-    if path_overlaps_protected_root(&canonical, &resolved_state)
-        || path_overlaps_protected_root(&canonical, &resolved_runtime)
-    {
-        return Err(VaultError::Crypto(
-            "Vault Data Folder cannot resolve inside private daemon state or runtime directories",
-        ));
+    let canonical = fs::canonicalize(&resolved_data_dir)?;
+    for protected_root in [state_dir, runtime_dir] {
+        if paths_overlap_either_direction(&canonical, protected_root) {
+            return Err(VaultError::Crypto(
+                "Vault Data Folder and private daemon state must not overlap in either direction",
+            ));
+        }
     }
     Ok(canonical)
 }
@@ -450,7 +573,6 @@ pub fn reject_key_path_inside_data_dirs(
     active_data_dir: Option<&Path>,
     registry: &VaultProfileRegistry,
 ) -> Result<(), VaultError> {
-    let resolved_candidate = resolve_with_existing_ancestor(candidate_raw).ok();
     let mut forbidden_roots: Vec<PathBuf> = Vec::with_capacity(registry.profiles.len() + 1);
     if let Some(active) = active_data_dir {
         forbidden_roots.push(active.to_path_buf());
@@ -459,18 +581,7 @@ pub fn reject_key_path_inside_data_dirs(
         forbidden_roots.push(profile.data_dir.clone());
     }
     for root in forbidden_roots {
-        let resolved_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        let raw_overlap = candidate_raw == root
-            || candidate_raw.starts_with(&root)
-            || candidate_raw == resolved_root
-            || candidate_raw.starts_with(&resolved_root);
-        let canonical_overlap = resolved_candidate.as_ref().is_some_and(|cand| {
-            cand == &root
-                || cand.starts_with(&root)
-                || cand == &resolved_root
-                || cand.starts_with(&resolved_root)
-        });
-        if raw_overlap || canonical_overlap {
+        if path_overlaps_root(candidate_raw, &root) {
             return Err(VaultError::InvalidKeyfile(
                 "local .key Device Key and recovery files cannot be stored inside a Vault Data Folder"
                     .into(),
@@ -488,4 +599,120 @@ pub fn is_path_inside_any_data_dir(
     registry: &VaultProfileRegistry,
 ) -> bool {
     reject_key_path_inside_data_dirs(candidate, active_data_dir, registry).is_err()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsStr, path::Prefix};
+
+    use super::{
+        folded_prefix, path_starts_with_mode, paths_equal, resolve_with_existing_ancestor,
+        validate_data_dir_isolation,
+    };
+
+    #[test]
+    fn path_comparison_supports_portable_case_folding_and_windows_prefixes() {
+        let candidate = std::path::Path::new("/tmp/VaultData/Desktop-Prefs.json");
+        let root = std::path::Path::new("/tmp/vaultdata");
+        assert!(path_starts_with_mode(candidate, root, true));
+        assert!(!path_starts_with_mode(root, candidate, true));
+        assert!(!path_starts_with_mode(candidate, root, false));
+        let equal_candidate = std::path::Path::new("/tmp/vaultdata/desktop-prefs.json");
+        assert_eq!(
+            paths_equal(candidate, equal_candidate),
+            cfg!(any(target_os = "macos", target_os = "windows"))
+        );
+
+        let disk = folded_prefix(Prefix::Disk(b'C'), true);
+        let verbatim_disk = folded_prefix(Prefix::VerbatimDisk(b'c'), true);
+        assert_eq!(disk, verbatim_disk);
+        let unc = folded_prefix(Prefix::UNC(OsStr::new("Server"), OsStr::new("Share")), true);
+        let verbatim_unc = folded_prefix(
+            Prefix::VerbatimUNC(OsStr::new("server"), OsStr::new("share")),
+            true,
+        );
+        assert_eq!(unc, verbatim_unc);
+
+        #[cfg(windows)]
+        {
+            assert!(path_starts_with_mode(
+                std::path::Path::new(r"C:\VaultData\file.key"),
+                std::path::Path::new(r"\\?\c:\vaultdata"),
+                true
+            ));
+            assert!(path_starts_with_mode(
+                std::path::Path::new(r"\\server\share\VaultData\file.key"),
+                std::path::Path::new(r"\\?\UNC\SERVER\SHARE\vaultdata"),
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn resolver_preserves_missing_parent_components_and_follows_dangling_symlinks() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let safe = directory.path().join("safe");
+        std::fs::create_dir(&safe).unwrap();
+        let candidate = safe
+            .join("nonexistent")
+            .join("..")
+            .join("VaultData")
+            .join("leaked.key");
+        let expected = std::fs::canonicalize(&safe)
+            .unwrap()
+            .join("VaultData")
+            .join("leaked.key");
+        assert_eq!(
+            resolve_with_existing_ancestor(&candidate).unwrap(),
+            expected
+        );
+        assert!(paths_equal(&candidate, &expected));
+
+        #[cfg(unix)]
+        {
+            let link = safe.join("dangling");
+            std::os::unix::fs::symlink("future/device.key", &link).unwrap();
+            assert_eq!(
+                resolve_with_existing_ancestor(&link).unwrap(),
+                std::fs::canonicalize(&safe)
+                    .unwrap()
+                    .join("future")
+                    .join("device.key")
+            );
+        }
+        assert!(resolve_with_existing_ancestor(std::path::Path::new("")).is_err());
+        assert!(resolve_with_existing_ancestor(std::path::Path::new("bad\u{202e}path")).is_err());
+    }
+
+    #[test]
+    fn data_folder_isolation_is_bidirectional_and_creates_nothing_on_rejection() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let runtime = directory.path().join("runtime");
+        let data_dir = directory.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        let nested_state = data_dir.join("state");
+        assert!(validate_data_dir_isolation(&data_dir, &nested_state, &runtime, true).is_err());
+        assert!(!nested_state.exists());
+
+        let state = directory.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let nested_data = state.join("new-data");
+        assert!(validate_data_dir_isolation(&nested_data, &state, &runtime, true).is_err());
+        assert!(!nested_data.exists());
+
+        assert!(validate_data_dir_isolation(directory.path(), &state, &runtime, false).is_err());
+
+        let safe = directory.path().join("safe");
+        std::fs::create_dir(&safe).unwrap();
+        let normalized = safe.join("nonexistent/../normalized-data");
+        let resolved = validate_data_dir_isolation(&normalized, &state, &runtime, true).unwrap();
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&safe)
+                .unwrap()
+                .join("normalized-data")
+        );
+        assert!(resolved.is_dir());
+        assert!(!safe.join("nonexistent").exists());
+    }
 }

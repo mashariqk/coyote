@@ -16,7 +16,7 @@
 use std::{
     fs::File,
     io::{Cursor, IsTerminal, Read},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -101,28 +101,38 @@ struct ImportStats {
 /// Validates that `.kdbx` and optional `.kdbx` keyfile inputs are bounded regular files that do
 /// not overlap the active Coyote SQLite cache or any `.key` Device Key file.
 pub fn validate_kdbx_paths(
+    cli: &super::Cli,
     kdbx_path: &Path,
     kdbx_keyfile: Option<&Path>,
     vault_path: &Path,
-    cli_keyfiles: &[PathBuf],
 ) -> anyhow::Result<()> {
     validate_input_file(kdbx_path)?;
-    if paths_overlap(kdbx_path, vault_path) {
-        bail!("KDBX input must not overlap the Coyote vault");
+    let registry =
+        coyote_vault_daemon::VaultProfileRegistry::load(&super::cli_sync_state_dir(cli)?)?;
+    super::reject_protected_cli_path(cli, kdbx_path, &registry, false)?;
+    for protected in super::sqlite_path_family(vault_path) {
+        if coyote_vault_daemon::profiles::paths_equal(kdbx_path, &protected) {
+            bail!("KDBX input must not overlap the Coyote vault");
+        }
     }
-    let protected = cli_keyfiles.to_vec();
-    for coyote_keyfile in &protected {
-        if paths_overlap(kdbx_path, coyote_keyfile) {
+    for coyote_keyfile in &cli.key_file {
+        if coyote_vault_daemon::profiles::paths_equal(kdbx_path, coyote_keyfile) {
             bail!("KDBX input must not overlap a Coyote keyfile");
         }
     }
     if let Some(keyfile) = kdbx_keyfile {
         validate_input_file(keyfile)?;
-        if paths_overlap(keyfile, vault_path) || paths_overlap(keyfile, kdbx_path) {
-            bail!("KDBX keyfile overlaps another protected input");
+        super::reject_protected_cli_path(cli, keyfile, &registry, false)?;
+        for protected in super::sqlite_path_family(vault_path) {
+            if coyote_vault_daemon::profiles::paths_equal(keyfile, &protected) {
+                bail!("KDBX keyfile overlaps the Coyote vault");
+            }
         }
-        for coyote_keyfile in &protected {
-            if paths_overlap(keyfile, coyote_keyfile) {
+        if coyote_vault_daemon::profiles::paths_equal(keyfile, kdbx_path) {
+            bail!("KDBX keyfile must differ from its database");
+        }
+        for coyote_keyfile in &cli.key_file {
+            if coyote_vault_daemon::profiles::paths_equal(keyfile, coyote_keyfile) {
                 bail!("KDBX keyfile must not overlap a Coyote keyfile");
             }
         }
@@ -501,29 +511,22 @@ fn validate_kdbx4_kdf_parameters(dict: &[u8]) -> anyhow::Result<()> {
 }
 
 fn validate_input_file(path: &Path) -> anyhow::Result<()> {
-    let metadata = std::fs::metadata(path)
+    let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
     validate_file_metadata(&metadata, path)
 }
 
 fn validate_file_metadata(metadata: &std::fs::Metadata, path: &Path) -> anyhow::Result<()> {
-    if !metadata.is_file() {
-        bail!("input is not a regular file: {}", path.display());
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!(
+            "input is not a regular file or is a symbolic link: {}",
+            path.display()
+        );
     }
     if metadata.len() == 0 || metadata.len() > MAX_KDBX_BYTES {
         bail!("input file is empty or exceeds 128 MiB: {}", path.display());
     }
     Ok(())
-}
-
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
 }
 
 fn current_unix_time() -> anyhow::Result<i64> {

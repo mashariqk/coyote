@@ -228,7 +228,7 @@ pub fn validate_export_extension(path: &Path, format: ExportFormat) -> Result<()
     Ok(())
 }
 
-fn validate_kdbx_export_password(password: &str) -> Result<(), VaultError> {
+pub fn validate_kdbx_export_password(password: &str) -> Result<(), VaultError> {
     // The archive leaves Coyote's protection entirely, so its password is the only thing between
     // an attacker holding the file and every secret in it. Require a real passphrase.
     if password.chars().count() < MIN_KDBX_EXPORT_PASSWORD_CHARS

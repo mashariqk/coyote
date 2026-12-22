@@ -32,7 +32,7 @@ use coyote_vault_daemon::serde::{Deserialize, Serialize};
 use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, Zeroizing,
     ipc::{default_runtime_dir, default_state_dir},
-    profiles::VaultProfileRegistry,
+    profiles::{VaultProfileRegistry, path_overlaps_root, paths_equal},
     protocol::{
         CustomFieldInput, DaemonErrorKind, FactorCredentials, ItemDetailsInput, ItemDetailsView,
         ItemType, RecipientKeyBundle, SensitiveString,
@@ -1389,9 +1389,7 @@ fn backup_keyfile_impl(
         state.state_dir.join("distress"),
         state.state_dir.join("vaults"),
     ] {
-        if let Ok(root) = std::fs::canonicalize(root)
-            && resolved_source.starts_with(root)
-        {
+        if path_overlaps_root(&resolved_source, &root) {
             return Err("the emergency source overlaps protected daemon state".into());
         }
     }
@@ -1405,7 +1403,7 @@ fn backup_keyfile_impl(
         ensure_expected_extension(path(dest_path)?, Some("coyote-backup.key")),
         true,
     )?;
-    if resolved_dest == resolved_source {
+    if paths_equal(&resolved_dest, &resolved_source) {
         return Err("the backup destination already exists or matches the source".into());
     }
     let bytes = coyote_vault_daemon::Zeroizing::new(
@@ -1714,60 +1712,6 @@ fn path(value: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
-/// Canonicalizes `path`, or (for a path that does not exist yet) canonicalizes its nearest
-/// existing ancestor and re-appends the missing components, so symlinked or `..`-laden parents
-/// of a not-yet-created folder still resolve to their real location.
-fn canonicalize_target(path: &Path) -> PathBuf {
-    if let Ok(resolved) = std::fs::canonicalize(path) {
-        return resolved;
-    }
-    let mut missing = Vec::new();
-    let mut cursor = path;
-    while let Some(parent) = cursor.parent() {
-        let Some(name) = cursor.file_name() else {
-            break;
-        };
-        missing.push(name.to_os_string());
-        if let Ok(resolved) = std::fs::canonicalize(parent) {
-            let mut rebuilt = resolved;
-            for component in missing.iter().rev() {
-                rebuilt.push(component);
-            }
-            return rebuilt;
-        }
-        cursor = parent;
-    }
-    path.to_path_buf()
-}
-
-/// Component-wise `starts_with` that is case-insensitive on macOS (APFS/HFS+) and Windows (NTFS),
-/// whose default filesystems treat `VaultData` and `vaultdata` as the same directory, so a
-/// differently-cased path can never slip past a containment check.
-fn path_starts_with(candidate: &Path, root: &Path) -> bool {
-    if cfg!(any(target_os = "macos", target_os = "windows")) {
-        let mut candidate_components = candidate.components();
-        root.components().all(|root_component| {
-            candidate_components.next().is_some_and(|component| {
-                component.as_os_str().to_string_lossy().to_lowercase()
-                    == root_component.as_os_str().to_string_lossy().to_lowercase()
-            })
-        })
-    } else {
-        candidate.starts_with(root)
-    }
-}
-
-/// Returns `true` when either the raw or canonicalized representation of `candidate` resolves
-/// inside `root` (or equals `root`).
-fn path_overlaps_root(candidate: &Path, root: &Path) -> bool {
-    let resolved_candidate = canonicalize_target(candidate);
-    let resolved_root = canonicalize_target(root);
-    path_starts_with(candidate, root)
-        || path_starts_with(candidate, &resolved_root)
-        || path_starts_with(&resolved_candidate, root)
-        || path_starts_with(&resolved_candidate, &resolved_root)
-}
-
 /// Rejects any `.key` or Recovery QR path that resolves inside a Vault Data Folder (`data_dir`),
 /// preventing accidental upload of local Device Keys into cloud-synced blind-pool folders.
 fn reject_path_inside_data_dirs(
@@ -1832,22 +1776,19 @@ fn validate_external_read_path(
             return Err(format!("{label} overlaps protected daemon state"));
         }
     }
-    if let Some(active_vault) = state.active_vault_path()? {
-        let active_vault = std::fs::canonicalize(&active_vault).unwrap_or(active_vault);
-        if resolved == active_vault {
-            return Err(format!("{label} cannot be the active vault"));
-        }
+    if let Some(active_vault) = state.active_vault_path()?
+        && paths_equal(&resolved, &active_vault)
+    {
+        return Err(format!("{label} cannot be the active vault"));
     }
     if let Some(active_keyfile) = state
         .active_keyfile_path
         .lock()
         .map_err(|_| "active keyfile path is unavailable")?
         .clone()
+        && paths_equal(&resolved, &active_keyfile)
     {
-        let active_keyfile = std::fs::canonicalize(&active_keyfile).unwrap_or(active_keyfile);
-        if resolved == active_keyfile {
-            return Err(format!("{label} cannot be the active keyfile"));
-        }
+        return Err(format!("{label} cannot be the active keyfile"));
     }
     Ok(resolved)
 }
@@ -1937,10 +1878,7 @@ fn validate_external_write_path(
         }
     }
     for protected in protected_files {
-        let protected = canonicalize_target(&protected);
-        // Exact-file match, case-insensitive where the filesystem is (macOS/Windows), so
-        // `DESKTOP-PREFS.JSON` cannot be used to overwrite `desktop-prefs.json`.
-        if path_starts_with(&resolved, &protected) && path_starts_with(&protected, &resolved) {
+        if paths_equal(&resolved, &protected) {
             return Err("output overlaps protected daemon state".into());
         }
     }

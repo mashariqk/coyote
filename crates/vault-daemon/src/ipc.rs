@@ -92,8 +92,9 @@ use crate::{
     },
     profiles::{
         VaultProfileEntry, VaultProfileRegistry, default_profile_cache_path,
-        default_profile_key_path, derive_default_display_name, keys_directory, profiles_file_path,
-        reject_key_path_inside_data_dirs, resolve_connect_data_dir, validate_data_dir_isolation,
+        default_profile_key_path, derive_default_display_name, keys_directory, path_overlaps_root,
+        paths_equal, profiles_file_path, reject_key_path_inside_data_dirs,
+        resolve_connect_data_dir, resolve_with_existing_ancestor, validate_data_dir_isolation,
         validate_profile_display_name, vaults_directory,
     },
     protocol::{
@@ -2199,7 +2200,7 @@ fn inspect_profile(
         .parent()
         .is_some_and(|parent| parent.exists())
     {
-        resolve_path_preserving_leaf(&profile.cache_vault_path)?
+        resolve_with_existing_ancestor(&profile.cache_vault_path)?
     } else {
         profile.cache_vault_path.clone()
     };
@@ -2211,7 +2212,7 @@ fn inspect_profile(
     ]
     .into_iter()
     .find(|path| {
-        path != &resolved_vault_path
+        !paths_equal(path, &resolved_vault_path)
             && reject_key_path_inside_data_dirs(path, Some(&profile.data_dir), &registry).is_ok()
             && fs::metadata(path).is_ok_and(|metadata| {
                 metadata.is_file() && metadata.len() > 0 && metadata.len() <= MAX_KEYFILE_BYTES
@@ -2279,6 +2280,28 @@ fn inspect_profile(
     Ok(DaemonResponse::VaultInspection { inspection })
 }
 
+fn flush_profile_before_switch(
+    inner: &Arc<ServerInner>,
+    target_profile_id: Option<Uuid>,
+    now: Instant,
+) -> Result<(), VaultError> {
+    let _sync_guard = lock_sync(inner)?;
+    let previous = {
+        let mut session = lock_session(inner)?;
+        if session.status(now)?.state == SessionState::Unlocked {
+            session.active_profile(now).ok()
+        } else {
+            None
+        }
+    };
+    if let Some(previous) = previous
+        && target_profile_id != Some(previous.profile_id)
+    {
+        let _ = sync_pool(inner, &previous.data_dir, false, None);
+    }
+    Ok(())
+}
+
 fn unlock_with_factors(
     inner: &Arc<ServerInner>,
     profile_id: Option<Uuid>,
@@ -2319,15 +2342,7 @@ fn unlock_with_factors(
             now,
         )?;
     }
-    {
-        let _sync_guard = lock_sync(inner)?;
-        if lock_session(inner)?.status(now)?.state == SessionState::Unlocked
-            && let Ok(previous) = lock_session(inner)?.active_profile(now)
-            && previous.profile_id != profile.profile_id
-        {
-            let _ = sync_pool(inner, &previous.data_dir, false, None);
-        }
-    }
+    flush_profile_before_switch(inner, Some(profile.profile_id), now)?;
     let password = SecretString::from(credentials.master_password.as_str().to_owned());
     let fido2_pin = credentials
         .fido2_pin
@@ -2373,6 +2388,7 @@ fn unlock_with_biometric(
 ) -> Result<DaemonResponse, VaultError> {
     let profile = resolve_requested_profile(&inner.state_dir, profile_id)?
         .ok_or(VaultError::AuthenticationFailed)?;
+    flush_profile_before_switch(inner, Some(profile.profile_id), now)?;
     let (unlocked_slot, item_count) = {
         let mut session = lock_session(inner)?;
         let mut soft = session.status(now)?.state == SessionState::SoftLocked;
@@ -2721,7 +2737,7 @@ fn validate_isolated_key_destination(
     vault_path: &Path,
 ) -> Result<PathBuf, VaultError> {
     reject_key_path_inside_data_dirs(raw_path, Some(active_data_dir), registry)?;
-    let resolved = resolve_path_preserving_leaf(raw_path)?;
+    let resolved = resolve_with_existing_ancestor(raw_path)?;
     reject_key_path_inside_data_dirs(&resolved, Some(active_data_dir), registry)?;
     if resolved
         .extension()
@@ -2732,18 +2748,18 @@ fn validate_isolated_key_destination(
             "device key file path must end in .key".into(),
         ));
     }
-    let runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
+    let runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
     let biometrics =
-        resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
-    let keychain_state = resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?;
-    let distress_state = resolve_path_preserving_leaf(&inner.state_dir.join("distress"))?;
-    let vaults_dir = resolve_path_preserving_leaf(&vaults_directory(&inner.state_dir))?;
-    if resolved == *vault_path
-        || resolved.starts_with(&runtime)
-        || resolved.starts_with(&biometrics)
-        || resolved.starts_with(&keychain_state)
-        || resolved.starts_with(&distress_state)
-        || resolved.starts_with(&vaults_dir)
+        resolve_with_existing_ancestor(&crate::biometrics::biometric_directory(&inner.state_dir))?;
+    let keychain_state = resolve_with_existing_ancestor(&keychain_directory(&inner.state_dir))?;
+    let distress_state = resolve_with_existing_ancestor(&inner.state_dir.join("distress"))?;
+    let vaults_dir = resolve_with_existing_ancestor(&vaults_directory(&inner.state_dir))?;
+    if paths_equal(&resolved, vault_path)
+        || path_overlaps_root(&resolved, &runtime)
+        || path_overlaps_root(&resolved, &biometrics)
+        || path_overlaps_root(&resolved, &keychain_state)
+        || path_overlaps_root(&resolved, &distress_state)
+        || path_overlaps_root(&resolved, &vaults_dir)
     {
         return Err(VaultError::InvalidKeyfile(
             "device key path overlaps protected daemon state".into(),
@@ -2793,7 +2809,7 @@ fn create_vault(
     let profile_id = random_uuid()?;
     create_private_directory(&vaults_directory(&inner.state_dir))?;
     let vault_path =
-        resolve_path_preserving_leaf(&default_profile_cache_path(&inner.state_dir, &profile_id))?;
+        resolve_with_existing_ancestor(&default_profile_cache_path(&inner.state_dir, &profile_id))?;
     let disk_keyfile_path = if options.remember_in_keychain {
         None
     } else if let Some(explicit) = options.keyfile_path {
@@ -2807,7 +2823,7 @@ fn create_vault(
         Some(resolved)
     } else {
         create_private_directory(&keys_directory(&inner.state_dir))?;
-        Some(resolve_path_preserving_leaf(&default_profile_key_path(
+        Some(resolve_with_existing_ancestor(&default_profile_key_path(
             &inner.state_dir,
             &profile_id,
         ))?)
@@ -2888,14 +2904,7 @@ fn create_vault(
             enrolled_keychain_slot = Some(slot_id);
         }
 
-        {
-            let _sync_guard = lock_sync(inner)?;
-            if lock_session(inner)?.status(now)?.state == SessionState::Unlocked
-                && let Ok(previous) = lock_session(inner)?.active_profile(now)
-            {
-                let _ = sync_pool(inner, &previous.data_dir, false, None);
-            }
-        }
+        flush_profile_before_switch(inner, Some(profile_id), now)?;
 
         let now_unix = current_unix_seconds()?;
         let entry = VaultProfileEntry {
@@ -3164,7 +3173,7 @@ fn add_unlock_slot(
         .as_ref()
         .map(|path| {
             reject_key_path_inside_data_dirs(path, Some(&active_profile.data_dir), &registry)?;
-            let resolved = resolve_path_preserving_leaf(path)?;
+            let resolved = resolve_with_existing_ancestor(path)?;
             reject_key_path_inside_data_dirs(&resolved, Some(&active_profile.data_dir), &registry)?;
             Ok::<PathBuf, VaultError>(resolved)
         })
@@ -3219,26 +3228,26 @@ fn add_unlock_slot(
         None
     };
     let mut session = lock_session(inner)?;
-    let vault_path = resolve_path_preserving_leaf(&session.current_vault_path(now)?)?;
-    let runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
+    let vault_path = resolve_with_existing_ancestor(&session.current_vault_path(now)?)?;
+    let runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
     let biometrics =
-        resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
-    let keychain_state = resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?;
-    let distress_state = resolve_path_preserving_leaf(&inner.state_dir.join("distress"))?;
-    let vaults_dir = resolve_path_preserving_leaf(&vaults_directory(&inner.state_dir))?;
+        resolve_with_existing_ancestor(&crate::biometrics::biometric_directory(&inner.state_dir))?;
+    let keychain_state = resolve_with_existing_ancestor(&keychain_directory(&inner.state_dir))?;
+    let distress_state = resolve_with_existing_ancestor(&inner.state_dir.join("distress"))?;
+    let vaults_dir = resolve_with_existing_ancestor(&vaults_directory(&inner.state_dir))?;
     let sidecars = ["-wal", "-shm", "-journal"].map(|suffix| {
         let mut path = vault_path.as_os_str().to_os_string();
         path.push(suffix);
         PathBuf::from(path)
     });
     if let Some(path) = &new_keyfile_path
-        && (path.starts_with(&runtime)
-            || path.starts_with(&biometrics)
-            || path.starts_with(&keychain_state)
-            || path.starts_with(&distress_state)
-            || path.starts_with(&vaults_dir)
-            || path == &vault_path
-            || sidecars.contains(path))
+        && (path_overlaps_root(path, &runtime)
+            || path_overlaps_root(path, &biometrics)
+            || path_overlaps_root(path, &keychain_state)
+            || path_overlaps_root(path, &distress_state)
+            || path_overlaps_root(path, &vaults_dir)
+            || paths_equal(path, &vault_path)
+            || sidecars.iter().any(|sidecar| paths_equal(path, sidecar)))
     {
         return Err(VaultError::Crypto(
             "keyfile path overlaps protected daemon state",
@@ -4259,7 +4268,7 @@ fn connect_vault_data_folder(
         random_uuid()?
     };
     let target_cache_path =
-        resolve_path_preserving_leaf(&default_profile_cache_path(&inner.state_dir, &cache_id))?;
+        resolve_with_existing_ancestor(&default_profile_cache_path(&inner.state_dir, &cache_id))?;
 
     let explicit_disk_key_path = if options.remember_in_keychain {
         None
@@ -4287,7 +4296,7 @@ fn connect_vault_data_folder(
         Some(explicit)
     } else {
         create_private_directory(&keys_directory(&inner.state_dir))?;
-        Some(resolve_path_preserving_leaf(&default_profile_key_path(
+        Some(resolve_with_existing_ancestor(&default_profile_key_path(
             &inner.state_dir,
             &profile_id,
         ))?)
@@ -4405,16 +4414,9 @@ fn connect_vault_data_folder(
         return Err(error);
     }
 
-    {
-        let _sync_guard = lock_sync(inner)?;
-        if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
-            if let Ok(previous) = lock_session(inner)?.active_profile(now)
-                && previous.profile_id != profile_id
-            {
-                let _ = sync_pool(inner, &previous.data_dir, false, None);
-            }
-            lock_session(inner)?.lock(true, now);
-        }
+    flush_profile_before_switch(inner, Some(profile_id), now)?;
+    if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
+        lock_session(inner)?.lock(true, now);
     }
 
     let now_unix = current_unix_seconds()?;
@@ -4430,7 +4432,7 @@ fn connect_vault_data_folder(
     registry.save(&inner.state_dir)?;
 
     if let Some(previous) = existing_profile
-        && previous.cache_vault_path != target_cache_path
+        && !paths_equal(&previous.cache_vault_path, &target_cache_path)
     {
         cleanup_vault_cache_and_sidecars(&previous.cache_vault_path);
     }
@@ -5371,37 +5373,13 @@ fn sanitize_remote_diagnostic(context: &str, message: &str) -> String {
     }
 }
 
-pub(crate) fn resolve_path_preserving_leaf(path: &Path) -> Result<PathBuf, VaultError> {
-    if path.as_os_str().is_empty()
-        || path
-            .as_os_str()
-            .to_string_lossy()
-            .chars()
-            .any(char::is_control)
-    {
-        return Err(VaultError::Crypto("invalid target path"));
-    }
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return Ok(canonical);
-    }
-    let file_name = path
-        .file_name()
-        .ok_or(VaultError::Crypto("invalid target filename"))?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let canonical_parent = fs::canonicalize(parent)?;
-    Ok(canonical_parent.join(file_name))
-}
-
 fn validate_input(
     inner: &Arc<ServerInner>,
     path: &Path,
     now: Instant,
 ) -> Result<PathBuf, VaultError> {
     let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
-    let candidate = resolve_path_preserving_leaf(path)?;
+    let candidate = resolve_with_existing_ancestor(path)?;
     if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
             "input overlaps protected vault material",
@@ -5423,7 +5401,7 @@ fn validate_1pux_input(
             "input overlaps protected vault material",
         ));
     }
-    let candidate = resolve_path_preserving_leaf(path)?;
+    let candidate = resolve_with_existing_ancestor(path)?;
     for input in [path, candidate.as_path()] {
         let metadata = fs::symlink_metadata(input)?;
         if metadata.file_type().is_symlink()
@@ -5460,31 +5438,29 @@ fn validate_export_output(
     if path.symlink_metadata().is_ok() {
         return Err(VaultError::Crypto("refusing to overwrite an existing path"));
     }
-    let candidate = resolve_path_preserving_leaf(path)?;
+    let candidate = resolve_with_existing_ancestor(path)?;
     if candidate.symlink_metadata().is_ok() {
         return Err(VaultError::Crypto("refusing to overwrite an existing path"));
     }
-    let resolved_state = resolve_path_preserving_leaf(&inner.state_dir)?;
-    let resolved_runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
-    if candidate == resolved_state
-        || candidate.starts_with(&resolved_state)
-        || candidate == resolved_runtime
-        || candidate.starts_with(&resolved_runtime)
+    let resolved_state = resolve_with_existing_ancestor(&inner.state_dir)?;
+    let resolved_runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
+    if path_overlaps_root(&candidate, &resolved_state)
+        || path_overlaps_root(&candidate, &resolved_runtime)
     {
         return Err(VaultError::Crypto(
             "export destination must be outside Coyote state and runtime directories",
         ));
     }
-    let active_data_dir = resolve_path_preserving_leaf(&active_profile.data_dir)?;
-    if candidate == active_data_dir || candidate.starts_with(&active_data_dir) {
+    let active_data_dir = resolve_with_existing_ancestor(&active_profile.data_dir)?;
+    if path_overlaps_root(&candidate, &active_data_dir) {
         return Err(VaultError::Crypto(
             "export destination must be outside your synced Vault Data Folder",
         ));
     }
     if let Ok(registry) = VaultProfileRegistry::load(&inner.state_dir) {
         for profile in &registry.profiles {
-            if let Ok(profile_data_dir) = resolve_path_preserving_leaf(&profile.data_dir)
-                && (candidate == profile_data_dir || candidate.starts_with(&profile_data_dir))
+            if let Ok(profile_data_dir) = resolve_with_existing_ancestor(&profile.data_dir)
+                && path_overlaps_root(&candidate, &profile_data_dir)
             {
                 return Err(VaultError::Crypto(
                     "export destination must be outside your synced Vault Data Folder",
@@ -5507,7 +5483,7 @@ fn validate_new_output(
             "output overlaps protected vault material",
         ));
     }
-    let candidate = resolve_path_preserving_leaf(path)?;
+    let candidate = resolve_with_existing_ancestor(path)?;
     if candidate.symlink_metadata().is_ok() {
         return Err(VaultError::Crypto("refusing to overwrite an existing path"));
     }
@@ -5536,19 +5512,19 @@ fn is_protected_path(
     active_keyfiles: &[PathBuf],
     candidate_raw: &Path,
 ) -> Result<bool, VaultError> {
-    let candidate = resolve_path_preserving_leaf(candidate_raw)?;
-    let resolved_vault = resolve_path_preserving_leaf(vault_path)?;
+    let candidate = resolve_with_existing_ancestor(candidate_raw)?;
+    let resolved_vault = resolve_with_existing_ancestor(vault_path)?;
     let resolved_bio =
-        resolve_path_preserving_leaf(&crate::biometrics::biometric_directory(&inner.state_dir))?;
-    let resolved_runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
-    let resolved_keychain = resolve_path_preserving_leaf(&keychain_directory(&inner.state_dir))?;
-    let resolved_distress = resolve_path_preserving_leaf(&inner.state_dir.join("distress"))?;
-    let resolved_vaults_dir = resolve_path_preserving_leaf(&vaults_directory(&inner.state_dir))?;
-    let resolved_keys_dir = resolve_path_preserving_leaf(&keys_directory(&inner.state_dir))?;
-    let resolved_profiles = resolve_path_preserving_leaf(&profiles_file_path(&inner.state_dir))?;
-    let resolved_default_key = resolve_path_preserving_leaf(&inner.state_dir.join("coyote.key"))?;
+        resolve_with_existing_ancestor(&crate::biometrics::biometric_directory(&inner.state_dir))?;
+    let resolved_runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
+    let resolved_keychain = resolve_with_existing_ancestor(&keychain_directory(&inner.state_dir))?;
+    let resolved_distress = resolve_with_existing_ancestor(&inner.state_dir.join("distress"))?;
+    let resolved_vaults_dir = resolve_with_existing_ancestor(&vaults_directory(&inner.state_dir))?;
+    let resolved_keys_dir = resolve_with_existing_ancestor(&keys_directory(&inner.state_dir))?;
+    let resolved_profiles = resolve_with_existing_ancestor(&profiles_file_path(&inner.state_dir))?;
+    let resolved_default_key = resolve_with_existing_ancestor(&inner.state_dir.join("coyote.key"))?;
     let resolved_desktop_prefs =
-        resolve_path_preserving_leaf(&inner.state_dir.join("desktop-prefs.json"))?;
+        resolve_with_existing_ancestor(&inner.state_dir.join("desktop-prefs.json"))?;
     let resolved_vault_sibling_key = resolved_vault.parent().map(|dir| dir.join("coyote.key"));
     let vault_sidecars = ["-wal", "-shm", "-journal"]
         .iter()
@@ -5558,33 +5534,35 @@ fn is_protected_path(
             PathBuf::from(path)
         })
         .collect::<Vec<_>>();
-    if candidate == resolved_vault
-        || vault_sidecars.contains(&candidate)
-        || candidate == resolved_default_key
-        || candidate == resolved_desktop_prefs
-        || candidate == resolved_profiles
+    if paths_equal(&candidate, &resolved_vault)
+        || vault_sidecars
+            .iter()
+            .any(|sidecar| paths_equal(&candidate, sidecar))
+        || paths_equal(&candidate, &resolved_default_key)
+        || paths_equal(&candidate, &resolved_desktop_prefs)
+        || paths_equal(&candidate, &resolved_profiles)
         || resolved_vault_sibling_key
             .as_ref()
-            .is_some_and(|path| candidate == *path)
-        || candidate.starts_with(&resolved_bio)
-        || candidate.starts_with(&resolved_keychain)
-        || candidate.starts_with(&resolved_distress)
-        || candidate.starts_with(&resolved_vaults_dir)
-        || candidate.starts_with(&resolved_keys_dir)
-        || candidate.starts_with(&resolved_runtime)
+            .is_some_and(|path| paths_equal(&candidate, path))
+        || path_overlaps_root(&candidate, &resolved_bio)
+        || path_overlaps_root(&candidate, &resolved_keychain)
+        || path_overlaps_root(&candidate, &resolved_distress)
+        || path_overlaps_root(&candidate, &resolved_vaults_dir)
+        || path_overlaps_root(&candidate, &resolved_keys_dir)
+        || path_overlaps_root(&candidate, &resolved_runtime)
     {
         return Ok(true);
     }
     if let Ok(registry) = VaultProfileRegistry::load(&inner.state_dir) {
         for profile in &registry.profiles {
             let channel_dir = profile.data_dir.join(&profile.blind_channel_id);
-            if candidate == channel_dir || candidate.starts_with(&channel_dir) {
+            if path_overlaps_root(&candidate, &channel_dir) {
                 return Ok(true);
             }
         }
     }
     for keyfile in active_keyfiles {
-        if candidate == resolve_path_preserving_leaf(keyfile)? {
+        if paths_equal(&candidate, &resolve_with_existing_ancestor(keyfile)?) {
             return Ok(true);
         }
     }

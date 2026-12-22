@@ -469,7 +469,28 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(styles.contains(".svg-sprite {"));
     assert!(styles.contains("z-index: 25"));
     assert!(styles.contains("#emergency-keyfile-modal { z-index: 20; }"));
+    let profiles_source =
+        fs::read_to_string(root.join("crates/vault-daemon/src/profiles.rs")).unwrap();
+    for helper in [
+        "pub fn resolve_with_existing_ancestor",
+        "pub fn path_starts_with_mode",
+        "pub fn path_starts_with",
+        "pub fn paths_equal",
+        "pub fn path_overlaps_root",
+        "pub fn paths_overlap_either_direction",
+    ] {
+        assert!(
+            profiles_source.contains(helper),
+            "missing shared path helper: {helper}"
+        );
+    }
+    let ipc_source = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
+    assert!(!ipc_source.contains("resolve_path_preserving_leaf"));
+    let cli_source = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
+    assert!(!cli_source.contains("fn resolve_with_existing_ancestor"));
     let bridge = fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
+    assert!(!bridge.contains("fn path_starts_with"));
+    assert!(!bridge.contains("fn path_overlaps_root"));
     assert!(bridge.contains("tauri::WindowEvent::CloseRequested"));
     assert!(bridge.contains("tauri::RunEvent::Reopen"));
     assert!(

@@ -576,3 +576,471 @@ fn add_defaults_to_login_without_item_type_flag() {
     assert!(stderr.contains("failed to read password from TTY"));
     assert!(!stderr.contains("--item-type"));
 }
+
+fn run_non_tty(arguments: Vec<std::ffi::OsString>) -> std::process::Output {
+    Command::new(binary())
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn path_arg(path: &Path) -> std::ffi::OsString {
+    path.as_os_str().to_owned()
+}
+
+fn assert_fails_before_secret_prompt(output: &std::process::Output) {
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stderr.contains("Master Password"),
+        "unexpected prompt: {stderr}"
+    );
+    assert!(
+        !stdout.contains("Master Password"),
+        "unexpected prompt: {stdout}"
+    );
+    assert!(
+        !stderr.contains("KDBX Export Password"),
+        "unexpected archive prompt: {stderr}"
+    );
+    assert!(
+        !stdout.contains("KDBX Export Password"),
+        "unexpected archive prompt: {stdout}"
+    );
+}
+
+fn export_arguments(
+    state: &Path,
+    runtime: &Path,
+    format: &str,
+    out: &Path,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        "--state-dir".into(),
+        path_arg(state),
+        "--runtime-dir".into(),
+        path_arg(runtime),
+        "export".into(),
+        "--format".into(),
+        format.into(),
+        "--out".into(),
+        path_arg(out),
+    ]
+}
+
+fn backup_arguments(state: &Path, runtime: &Path, out: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "--state-dir".into(),
+        path_arg(state),
+        "--runtime-dir".into(),
+        path_arg(runtime),
+        "keyfile".into(),
+        "export-backup".into(),
+        "--out".into(),
+        path_arg(out),
+    ]
+}
+
+fn write_test_registry(root: &Path) -> coyote_vault_daemon::VaultProfileEntry {
+    let data_dir = root.join("VaultData");
+    fs::create_dir_all(&data_dir).unwrap();
+    let state_dir = root.join("state");
+    let entry = coyote_vault_daemon::VaultProfileEntry {
+        profile_id: uuid::Uuid::new_v4(),
+        display_name: "Profile B".into(),
+        data_dir,
+        blind_channel_id: "a".repeat(64),
+        cache_vault_path: state_dir.join("vaults/profile.vault"),
+        last_opened_unix: 0,
+    };
+    let mut registry = coyote_vault_daemon::VaultProfileRegistry::default();
+    registry.upsert(entry.clone());
+    registry.save(&state_dir).unwrap();
+    entry
+}
+
+#[test]
+fn export_formats_reject_all_invalid_destinations_before_secret_prompts() {
+    for format in ["kdbx", "1pux", "csv"] {
+        let directory = TempDir::new().unwrap();
+        let state = directory.path().join("state");
+        let runtime = directory.path().join("runtime");
+        let extension = format;
+
+        let wrong_extension = directory.path().join("wrong.txt");
+        assert_fails_before_secret_prompt(&run_non_tty(export_arguments(
+            &state,
+            &runtime,
+            format,
+            &wrong_extension,
+        )));
+
+        let existing = directory.path().join(format!("existing.{extension}"));
+        fs::write(&existing, b"preserve-existing-export").unwrap();
+        assert_fails_before_secret_prompt(&run_non_tty(export_arguments(
+            &state, &runtime, format, &existing,
+        )));
+        assert_eq!(fs::read(&existing).unwrap(), b"preserve-existing-export");
+
+        let missing_parent = directory.path().join(format!("missing/output.{extension}"));
+        assert_fails_before_secret_prompt(&run_non_tty(export_arguments(
+            &state,
+            &runtime,
+            format,
+            &missing_parent,
+        )));
+        let file_parent = directory.path().join("not-a-directory");
+        fs::write(&file_parent, b"preserve-parent").unwrap();
+        let file_child = file_parent.join(format!("output.{extension}"));
+        assert_fails_before_secret_prompt(&run_non_tty(export_arguments(
+            &state,
+            &runtime,
+            format,
+            &file_child,
+        )));
+        assert_eq!(fs::read(&file_parent).unwrap(), b"preserve-parent");
+
+        let entry = write_test_registry(directory.path());
+        for protected in [
+            state
+                .join("deep/missing")
+                .join(format!("output.{extension}")),
+            runtime
+                .join("deep/missing")
+                .join(format!("output.{extension}")),
+            entry
+                .data_dir
+                .join("deep/missing")
+                .join(format!("output.{extension}")),
+            entry.cache_vault_path.with_extension("vault-wal"),
+            directory.path().join("device.key"),
+        ] {
+            let mut arguments = export_arguments(&state, &runtime, format, &protected);
+            if protected == directory.path().join("device.key") {
+                arguments.splice(0..0, ["--key-file".into(), path_arg(&protected)]);
+            }
+            assert_fails_before_secret_prompt(&run_non_tty(arguments));
+        }
+
+        let unknown = directory.path().join(format!("unknown.{extension}"));
+        let mut unknown_arguments = vec!["--profile".into(), "unknown-profile".into()];
+        unknown_arguments.extend(export_arguments(&state, &runtime, format, &unknown));
+        assert_fails_before_secret_prompt(&run_non_tty(unknown_arguments));
+
+        let empty_state = directory.path().join("empty-state");
+        let empty_runtime = directory.path().join("empty-runtime");
+        let empty_output = directory.path().join(format!("empty.{extension}"));
+        assert_fails_before_secret_prompt(&run_non_tty(export_arguments(
+            &empty_state,
+            &empty_runtime,
+            format,
+            &empty_output,
+        )));
+        assert!(!empty_output.exists());
+
+        #[cfg(unix)]
+        {
+            let dangling = directory.path().join(format!("dangling.{extension}"));
+            std::os::unix::fs::symlink(directory.path().join("absent-target"), &dangling).unwrap();
+            assert_fails_before_secret_prompt(&run_non_tty(export_arguments(
+                &state, &runtime, format, &dangling,
+            )));
+            assert!(dangling.symlink_metadata().is_ok());
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn export_and_backup_reject_case_variant_data_folder_paths() {
+    let directory = TempDir::new().unwrap();
+    let entry = write_test_registry(directory.path());
+    let parent = entry.data_dir.parent().unwrap();
+    let case_variant = parent.join(
+        entry
+            .data_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_uppercase(),
+    );
+    let state = directory.path().join("state");
+    let runtime = directory.path().join("runtime");
+    let export = case_variant.join("deep/missing/export.csv");
+    assert_fails_before_secret_prompt(&run_non_tty(export_arguments(
+        &state, &runtime, "csv", &export,
+    )));
+    let backup = case_variant.join("deep/missing/device.key");
+    assert_fails_before_secret_prompt(&run_non_tty(backup_arguments(&state, &runtime, &backup)));
+}
+
+#[test]
+fn keyfile_backup_and_1pux_import_validate_paths_before_unlock() {
+    let directory = TempDir::new().unwrap();
+    let state = directory.path().join("state");
+    let runtime = directory.path().join("runtime");
+    let entry = write_test_registry(directory.path());
+
+    let wrong_extension = directory.path().join("backup.txt");
+    assert_fails_before_secret_prompt(&run_non_tty(backup_arguments(
+        &state,
+        &runtime,
+        &wrong_extension,
+    )));
+    let existing = directory.path().join("existing.key");
+    fs::write(&existing, b"preserve-key-backup").unwrap();
+    assert_fails_before_secret_prompt(&run_non_tty(backup_arguments(&state, &runtime, &existing)));
+    assert_eq!(fs::read(&existing).unwrap(), b"preserve-key-backup");
+
+    for protected in [
+        directory.path().join("missing/backup.key"),
+        state.join("deep/missing/backup.key"),
+        runtime.join("deep/missing/backup.key"),
+        entry.data_dir.join("deep/missing/backup.key"),
+        entry.cache_vault_path.with_extension("vault-wal"),
+    ] {
+        assert_fails_before_secret_prompt(&run_non_tty(backup_arguments(
+            &state, &runtime, &protected,
+        )));
+    }
+    let keyfile = directory.path().join("device.key");
+    fs::write(&keyfile, b"test-keyfile").unwrap();
+    let mut keyfile_arguments = vec!["--key-file".into(), path_arg(&keyfile)];
+    keyfile_arguments.extend(backup_arguments(&state, &runtime, &keyfile));
+    assert_fails_before_secret_prompt(&run_non_tty(keyfile_arguments));
+
+    let wrong_import_extension = directory.path().join("input.txt");
+    fs::write(&wrong_import_extension, b"not-a-1pux-archive").unwrap();
+    let wrong_import = Command::new(binary())
+        .arg("import-1pux")
+        .arg(&wrong_import_extension)
+        .output()
+        .unwrap();
+    assert_fails_before_secret_prompt(&wrong_import);
+
+    let protected_import = entry
+        .data_dir
+        .join(&entry.blind_channel_id)
+        .join("input.1pux");
+    fs::create_dir_all(protected_import.parent().unwrap()).unwrap();
+    fs::write(&protected_import, b"protected-pool-input").unwrap();
+    let import = Command::new(binary())
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .arg("import-1pux")
+        .arg(&protected_import)
+        .output()
+        .unwrap();
+    assert_fails_before_secret_prompt(&import);
+
+    #[cfg(unix)]
+    {
+        let dangling_backup = directory.path().join("dangling.key");
+        std::os::unix::fs::symlink(directory.path().join("absent.key"), &dangling_backup).unwrap();
+        assert_fails_before_secret_prompt(&run_non_tty(backup_arguments(
+            &state,
+            &runtime,
+            &dangling_backup,
+        )));
+        assert!(dangling_backup.symlink_metadata().is_ok());
+    }
+}
+
+#[test]
+fn kdbx_archive_password_policy_is_enforced_before_vault_kdf() {
+    use coyote_vault_daemon::export_vault::validate_kdbx_export_password;
+    for invalid in [
+        "short",
+        "            ",
+        "contains\ncontrol",
+        "contains\u{202e}bidi",
+    ] {
+        assert!(validate_kdbx_export_password(invalid).is_err());
+    }
+    assert!(validate_kdbx_export_password("a sufficiently long archive password").is_ok());
+}
+
+#[test]
+fn explicit_profile_b_export_and_lookout_switch_from_unlocked_profile_a() {
+    use coyote_vault_daemon::{
+        DaemonClient, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
+        biometrics::SimulatedBiometricProvider,
+        protocol::{FactorCredentials, SensitiveString, SessionState},
+    };
+    use std::sync::Arc;
+
+    let directory = TempDir::new().unwrap();
+    let state = directory.path().join("state");
+    let runtime = directory.path().join("runtime");
+    let mut config = ServerConfig::new(runtime.clone(), state.clone()).unwrap();
+    config.set_kdf_costs(19_456, 1, 1).unwrap();
+    let _server = DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = DaemonClient::connect(&runtime).unwrap();
+
+    let create = |name: &str, password: &str| {
+        let data_dir = directory.path().join(format!("{name}-data"));
+        fs::create_dir(&data_dir).unwrap();
+        let keyfile = directory.path().join(format!("{name}.key"));
+        match client
+            .request(&DaemonRequest::CreateVault {
+                display_name: name.into(),
+                data_dir,
+                master_password: SensitiveString::new(password),
+                label: "primary".into(),
+                keyfile_path: Some(keyfile.clone()),
+                remember_in_keychain: false,
+                enroll_biometric: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultCreated { ref profile, .. } => (profile.clone(), keyfile),
+            _ => unreachable!(),
+        }
+    };
+    let (profile_a, key_a) = create("ProfileA", "profile-a-password");
+    let (profile_b, key_b) = create("ProfileB", "profile-b-password");
+    for (profile, marker) in [
+        (&profile_a, "Profile A Marker"),
+        (&profile_b, "Profile B Marker"),
+    ] {
+        let (password, keyfile) = if profile.profile_id == profile_a.profile_id {
+            ("profile-a-password", &key_a)
+        } else {
+            ("profile-b-password", &key_b)
+        };
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile.profile_id),
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new(password),
+                    keyfile_paths: vec![keyfile.clone()],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+                target_slot_id: None,
+            })
+            .unwrap();
+        match client
+            .request(&DaemonRequest::AddItem {
+                title: marker.into(),
+                username: "user".into(),
+                password: SensitiveString::new("weak"),
+                item_type: coyote_vault_core::envelope::ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: None,
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { .. } => {}
+            _ => unreachable!(),
+        }
+    }
+
+    client
+        .request(&DaemonRequest::EnrollBiometricSlot {
+            device_label: "Test biometric".into(),
+            current: FactorCredentials {
+                master_password: SensitiveString::new("profile-b-password"),
+                keyfile_paths: vec![key_b],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new("profile-a-password"),
+                keyfile_paths: vec![key_a.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    let output_path = directory.path().join("profile-b.csv");
+    let export = Command::new(binary())
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .arg("--profile")
+        .arg("ProfileB")
+        .args(["export", "--format", "csv", "--biometric"])
+        .arg("--out")
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    if let DaemonResponse::Status { ref status } = client.request(&DaemonRequest::Status).unwrap() {
+        assert_eq!(status.active_profile_id, Some(profile_b.profile_id));
+    }
+    let csv = fs::read_to_string(&output_path).unwrap();
+    assert!(csv.contains("Profile B Marker"));
+    assert!(!csv.contains("Profile A Marker"));
+
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new("profile-a-password"),
+                keyfile_paths: vec![key_a.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+    let lookout = Command::new(binary())
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .arg("--profile")
+        .arg("ProfileB")
+        .args(["lookout", "--biometric"])
+        .output()
+        .unwrap();
+    assert!(
+        lookout.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lookout.stderr)
+    );
+    assert!(String::from_utf8_lossy(&lookout.stdout).contains("Profile B Marker"));
+    match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => {
+            assert_eq!(status.state, SessionState::Unlocked);
+            assert_eq!(status.active_profile_id, Some(profile_b.profile_id));
+        }
+        _ => unreachable!(),
+    }
+}
