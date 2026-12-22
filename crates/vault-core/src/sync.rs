@@ -6,7 +6,8 @@
 //! Combines deterministic per-field HLC timestamps ([`FieldClocks`]) with tombstones, password
 //! history preservation, and the uniform `512 KiB` blind sync object framing in `sync::binary`.
 
-mod binary;
+pub mod binary;
+#[doc(inline)]
 pub use binary::*;
 
 use std::fmt::Write;

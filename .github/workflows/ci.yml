@@ -179,8 +179,11 @@ jobs:
           cargo clippy -p coyote-vault-cli --all-targets --no-default-features --locked -- -D warnings
           cargo test -p coyote-vault-cli --no-default-features --locked --release
       - name: Full hardware feature build
+        env:
+          RUSTDOCFLAGS: -D warnings
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo doc --workspace --no-deps --all-features --locked
           cargo test --workspace --all-features --locked --release
 
   desktop-ui:
@@ -224,4 +227,8 @@ jobs:
           node --input-type=module --eval 'import { PASSPHRASE_WORDS } from "./wordlist.js"; if (PASSPHRASE_WORDS.length < 1024 || new Set(PASSPHRASE_WORDS).size !== PASSPHRASE_WORDS.length) throw new Error("wordlist must contain at least 1,024 unique words");'
       - run: cargo fmt --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Document desktop crate
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --no-deps --locked
       - run: cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release

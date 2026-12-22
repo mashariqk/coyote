@@ -333,7 +333,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
     let directory = TempDir::new().unwrap();
     let biometric = Arc::new(SimulatedBiometricProvider::new());
     let mut server_config = config(directory.path());
-    server_config.idle_timeout = Duration::from_secs(1);
+    server_config.idle_timeout = Duration::from_secs(3);
     let _server = DaemonServer::start(server_config, biometric.clone()).unwrap();
     let client = client(directory.path());
     initialize(&client, directory.path());
@@ -400,7 +400,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
         DaemonResponse::Folders { ref folders } if folders.iter().any(|folder| folder.folder_id == folder_id)
     ));
 
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(Duration::from_millis(3_300));
     assert_authentication_failed(client.request(&DaemonRequest::ListItems { folder_id: None }));
     assert_authentication_failed(client.request(&DaemonRequest::GetItem {
         id: item_id,
@@ -438,7 +438,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
             allow_soft_lock: false,
         })
         .unwrap();
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(Duration::from_millis(3_300));
     let cold_status = match client.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => status.clone(),
         _ => unreachable!(),
@@ -3822,7 +3822,7 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
     let recovery_qr = SensitiveString::new(kit_a.as_str());
     fs::create_dir_all(&second).unwrap();
     let mut second_config = config(&second);
-    second_config.idle_timeout = Duration::from_secs(2);
+    second_config.idle_timeout = Duration::from_secs(3);
     let _server_b =
         DaemonServer::start(second_config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
     let client_b = client(&second);

@@ -78,9 +78,11 @@ struct SessionStamp {
 }
 
 impl SessionStamp {
-    fn capture(mono: Instant) -> Self {
+    /// Captures a fresh monotonic + wall-clock stamp after slow KDF or disk I/O completes, while
+    /// preserving monotonic ordering if a caller passes a synthetic future `floor` in tests.
+    fn capture_fresh(floor: Instant) -> Self {
         Self {
-            mono,
+            mono: Instant::now().max(floor),
             wall: SystemTime::now(),
         }
     }
@@ -502,7 +504,7 @@ impl Session {
         } else {
             None
         };
-        let stamp = SessionStamp::capture(now);
+        let stamp = SessionStamp::capture_fresh(now);
         self.state = State::Unlocked {
             vault: Box::new(vault),
             profile,
@@ -624,7 +626,7 @@ impl Session {
                 profile,
                 active_keyfile_paths,
                 unlocked_at,
-                last_activity: SessionStamp::capture(now),
+                last_activity: SessionStamp::capture_fresh(now),
                 idle_timeout: self.idle_timeout,
                 hard_max_lifetime,
                 soft_capsule: new_capsule,
@@ -774,7 +776,7 @@ impl Session {
 
     fn touch(&mut self, now: Instant) {
         if let State::Unlocked { last_activity, .. } = &mut self.state {
-            *last_activity = SessionStamp::capture(now);
+            *last_activity = SessionStamp::capture_fresh(now);
         }
     }
 
