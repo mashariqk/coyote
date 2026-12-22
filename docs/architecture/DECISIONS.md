@@ -1,0 +1,52 @@
+# Coyote Architecture Decisions
+
+These ADRs lock the current pre-launch architecture. Read them before proposing alternatives. Each change requires live-source verification and corresponding updates to @docs/architecture/CURRENT_ARCHITECTURE.md and @crates/vault-core/tests/architecture_guardrails.rs.
+
+## ADR-001: Delete superseded formats before launch
+
+**Decision:** Coyote has one canonical current implementation; obsolete vault, sync, IPC, CLI, and UI paths are deleted rather than retained.
+**Why:** There are no production users to migrate, and unused parsers/fallbacks enlarge the attack and maintenance surface.
+**Why NOT the alternative:** Compatibility branches add untested privilege/error paths and obscure current invariants without delivering user value.
+**Boundary:** The sole forward hooks are channel size fields, sender capability metadata, authenticated upgrade notices, and the persisted upgrade pause; current sync still supports only 512 KiB objects.
+
+## ADR-002: Mandatory data folder and uniform blind pool
+
+**Decision:** Each profile combines a user-selected `data_dir` with a private local SQLite cache and a flat pool of identical 512 KiB `.bin` objects.
+**Why:** Providers see neither item metadata nor operation type/length; local device caches remain independent of sync folders and device unlock state.
+**Why NOT the alternative:** Standalone vault files expose snapshots and key-management coupling; monolithic JSON/Base64 exports expose transport size and encourage extra parsers.
+**Details:** Pools quantize to multiples of eight with at least three decoys, track only local `local_chaff_ids`, and use write-first compaction with capsule sequence increments.
+
+## ADR-003: Permanent 512-bit Device Key
+
+**Decision:** Every human/YubiKey slot requires a nonzero 64-byte `.key` plus Master Password; YubiKey response is an additional factor.
+**Why:** Password-only slots create avoidable offline attack paths, while substituting hardware for the device key would make factor composition depend on enrollment count.
+**Why NOT the alternative:** Optional/removable keyfiles enable silent downgrades and complicate recovery, revocation, and UI explanations.
+**Storage:** Use the per-slot OS keychain or a private `0600` file outside every `data_dir`; biometric slots instead use their independent OS-held and `.bio` split secrets.
+
+## ADR-004: Immutable passwordless CYQ1 plus password-bound capsule
+
+**Decision:** Paper carries exactly `[0x01 | 32-byte recovery_seed | 4-byte CRC-32]`; password binding stays in the two-layer Setup Capsule.
+**Why:** The printed kit survives routine password changes and contains no password ciphertext, tag, or verifier usable as an offline password oracle.
+**Why NOT the alternative:** Password-masked QR material or an AEAD tag on paper turns a photographed sheet into a guessing oracle and requires reprinting after rotation.
+**Lifecycle:** Capsule inner rewrap handles password changes, outer-only rotation handles compaction without a password, and explicit kit rotation changes seed and channel.
+
+## ADR-005: Pre-slot Distress PIN with verified local destruction
+
+**Decision:** A keychain-peppered Argon2id Distress verifier runs before ordinary unlock, destroys local credentials, and leaves `data_dir` untouched.
+**Why:** The seized device's caches and device factors should become unusable without destroying the clean-device recovery source or revealing that duress occurred.
+**Why NOT the alternative:** Synced wipe tombstones destroy remote recovery data; distinct errors/UI changes expose the distress action; best-effort unverified deletion can fail open.
+**Failure policy:** Force header shredding when requested or credentials survive, retain verifier state until bricking is proven, then self-destruct it and return opaque authentication failure.
+
+## ADR-006: Explicit Step-Up plus Anti-Harvesting Velocity Guard
+
+**Decision:** Sensitive bulk operations require explicit Step-Up; rapid distinct-item secret access triggers blocking, encrypted forensics, and a fresh-unlock requirement.
+**Why:** Possession of an unlocked/soft-locked UI must not silently authorize a full-vault sweep or high-value credential mutation.
+**Why NOT the alternative:** Unattended-session access or a mere presence prompt is weaker than human credential verification or cryptographic biometric slot re-derivation.
+**Scope:** Lookout and KDBX/1PUX/CSV exports accept verified human or biometric Step-Up; credential, slot, recovery, and Distress mutations use the non-biometric human path; TOTP requires explicit reveal/copy.
+
+## ADR-007: Thin Tauri bridge and vanilla WebView
+
+**Decision:** Desktop uses a vanilla ES-module WebView over an isolated Tauri manifest, with `textContent`-only dynamic DOM and direct native concealed copy.
+**Why:** Keeping vault state in `coyoted` reduces secret exposure; a small dependency/UI surface makes DOM, CSP, and lifecycle guardrails auditable.
+**Why NOT the alternative:** HTML-string rendering, remote scripts, duplicate handlers, direct SQLite access, or UI-owned DEKs create injection, race, and secret-lifetime risks.
+**UX policy:** Preserve three-pane inspector/composer separation, lock-isolated profile switching, safe background refreshes, and the product name `Lookout`; use plain `Locked`/`Unlocked` labels.

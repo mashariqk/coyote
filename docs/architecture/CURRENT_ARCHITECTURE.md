@@ -1,0 +1,211 @@
+# Coyote Current Architecture
+
+This is the living reference for the live Coyote `v0.2.2` source, not a historical design proposal. Runtime constants, labels, commands, and invariants were checked against the workspace before this context migration. When source behavior changes, update this file, @docs/architecture/DECISIONS.md, and @crates/vault-core/tests/architecture_guardrails.rs together.
+
+## 1. Processes and trust boundaries
+
+| Component | Package / entry point | Responsibility |
+|---|---|---|
+| `crates/vault-core` | `coyote-vault-core` library | Panic-free, headless cryptography, `CYQ1` codec, local SQLite cache, records/files, HLC/CRDT merge, and blind-sync binary framing |
+| `crates/vault-daemon` | `coyote-vault-daemon`; `coyoted` binary | Session state, authenticated IPC, profile registry, keychain/biometric providers, hardware integration, path-based file/sync work, Velocity Guard, Distress PIN |
+| `crates/vault-cli` | `coyote-vault-cli`; `coyote` binary | Clap commands, echo-disabled TTY interaction, explicit zeroizing stdin, daemon client or standalone vault operations |
+| `apps/coyote-desktop` | `coyote-desktop`; Tauri `app_lib` | Thin daemon client, native dialogs/clipboard, and vanilla ES-module WebView; no `Vault`, DEK, or SQLite ownership |
+
+The root workspace contains core, daemon, and CLI. `apps/coyote-desktop/src-tauri/Cargo.toml` declares its own workspace, has a committed lockfile and release profile, and depends only on `coyote-vault-daemon` among Coyote crates. Core contains no OS keychain, network, environment-variable, subprocess, hardware, terminal, or watcher integration. The daemon owns those boundaries. Only the Unix daemon and CLI binary entry points contain the approved core-dump-suppression unsafe block.
+
+## 2. Cryptographic and memory model
+
+### Primitive and key hierarchy
+
+- `KdfParams` is `m_cost_kib`, `t_cost`, `p_cost`, and a 16-byte salt, canonically encoded as three little-endian `u32` values followed by salt (28 bytes). Production defaults are 256 MiB, 3 passes, and 4 lanes. Bounds are checked before allocation/KDF: 19,456..=1,048,576 KiB, 1..=16 passes/lanes, and aggregate `m_cost * t_cost <= 8 * 1,048,576` KiB.
+- Argon2id V0x13 produces a 48-byte intermediate. Possession factors enter through Argon2's RFC 9106 secret slot; HKDF-SHA384 expands the selected key. Test-only fixtures use the validated 19,456 KiB floor.
+- Every `aead_seal_with_subkey` operation samples a fresh 32-byte salt and 12-byte nonce from `getrandom::fill`, derives a one-time 256-bit AES key with HKDF-SHA384, and authenticates caller AAD plus salt and nonce. Decryption/padding/credential failures collapse to `VaultError::AuthenticationFailed` at the cryptographic boundary.
+- `LockedKey = LockedBuffer<32>` and `LockedHybridSeed = LockedBuffer<96>` allocate dedicated 64 KiB-aligned heap pages pinned with `region::lock`. Drop zeroizes before lock release and deallocation. Transient plaintext, KDF/HKDF output, JSON, decoded material, and sync objects use `Zeroizing` and secret-bearing types implement deterministic cleanup.
+- Hybrid identity uses X25519 plus ML-KEM-1024 (FIPS 203). The 96-byte identity seed is `32-byte X25519 static seed || 64-byte ML-KEM d || z` keygen material. Public keys are derived only after authenticating the local seed. X25519 rejects all-zero shared secrets; ML-KEM validates public keys; HKDF binds the full hybrid transcript.
+- Local records use 512-byte ISO/IEC 7816-4 padding. Each write gets fresh record salt/nonce/subkey and binds the item UUID; revision is inside the encrypted record, not a SQLite metadata column.
+
+### Domain-separation catalog
+
+All strings below occur in `vault-core` under the permanent `coyote:v1:cnsa2:` prefix. A trailing `:` is part of the label. Variable context is appended using the implementation's canonical framing, never by replacing the prefix.
+
+| Area | Exact labels |
+|---|---|
+| Identity and slots | `identity-wrap-subkey`; `identity-seed-aad:`; `identity-envelope:`; `composite-pepper`; `slot-kek`; `slot-dek-aad:`; `slot-dek-wrap-subkey`; `slots-manifest-aad:`; `slots-manifest-subkey` |
+| Records and files | `item-subkey:`; `item-aad:`; `file-block-aad:`; `file-block-subkey`; `chaff-block-aad:`; `chaff-block-subkey`; `blocks-manifest-aad:`; `blocks-manifest-subkey` |
+| Device-key derivation | `keyfile-stream-v1:`; `keyfile-combiner-salt`; `keyfile-factor-v1` |
+| Hybrid sharing | `hybrid-kem:x25519-mlkem1024:`; `share-payload-subkey`; `share-payload-aad:`; `pubkey-fingerprint:`; `folder-epoch-root`; `folder-epoch-step:`; `folder-owner-grant-mac:` |
+| Folder storage/sync | `shared-folder-sync-subkey`; `shared-folder-sync-aad:`; `folder-invite-v1:`; `folder-grant-aad:`; `sync-channel-id:shared-folder-v1:`; `sync-local-dek-fingerprint` |
+| Setup Capsule | `sync-root-key`; `sync-blind-channel-id:`; `sync-capsule-locator:`; `sync-capsule-locator-aad:`; `sync-body-capsule:`; `sync-body-capsule-aad:`; `sync-capsule-inner:`; `sync-capsule-kek` |
+| Personal operations | `sync-op-locator:`; `sync-op-locator-aad:`; `sync-body-operation:`; `sync-body-operation-aad:` |
+| Attachment CAS | `sync-body-cas:`; `sync-body-cas-aad:`; `sync-cas-id-salt`; `sync-cas-id-key`; `sync-cas-file` |
+| Shared-folder frames | `sync-shared-locator:`; `sync-shared-locator-aad:`; `sync-body-shared:`; `sync-body-shared-aad:`; `sync-shared-discovery:`; `sync-shared-discovery-salt` |
+| Hardware factors | `hw-factor:otp-hmac-sha1`; `hw-factor:fido2-hmac-secret` |
+
+Daemon-only labels additionally separate soft-lock, IPC request/response, Distress enrollment/verifier/locator, and relay credential purposes without moving them into core.
+
+## 3. Vault Data Folder, profiles, and local SQLite
+
+Every vault requires a user-selected Vault Data Folder (`data_dir`). A registry at `state_dir/profiles.json` stores `profile_id`, `display_name`, canonical `data_dir`, `blind_channel_id`, `cache_vault_path`, and `last_opened_unix`. The cache is `state_dir/vaults/<profile_id>.vault`, not a user-juggled standalone vault. Registry updates use a private temporary file and the shared atomic replacement path; the registry is capped at 256 profiles and 256 KiB.
+
+Device Keys are stored in the per-slot OS keychain entry or, with explicit opt-out, an isolated `0600` file such as `state_dir/keys/<profile_id>.key`. Raw and canonical containment checks, including case-insensitive component comparison on macOS/Windows, keep `data_dir`, `state_dir`, runtime sockets/auth files, keychain state, and biometric state separate. No `.key` import/export may land in any selected or registered `data_dir`. New vault/key outputs refuse existing paths; existing SQLite caches open without implicit creation.
+
+### Exactly four SQLite tables
+
+- `vault_header`: `id`, `version = 1`, `identity_salt`, `identity_nonce`, `wrapped_identity_seed`, `slots_manifest_salt`, `slots_manifest_nonce`, `wrapped_slots_manifest`, `blocks_manifest_salt`, `blocks_manifest_nonce`, `wrapped_blocks_manifest`.
+- `vault_key_slots`: `slot_id`, `factor_mask`, `kdf_params`, optional `yubikey_challenge`, optional `yubikey_config`, `dek_salt`, `dek_nonce`, `wrapped_dek`.
+- `vault_items`: `id`, `record_salt`, `nonce`, `ciphertext`.
+- `vault_blocks`: `block_id`, `block_salt`, `nonce`, `ciphertext`.
+
+The DEK-encrypted `SlotsManifest` binds the identity commitment and slot hash and carries recovery seed, sync state, security posture, and encrypted slot labels/timestamps. Hybrid public keys are not stored in SQLite. No password-only or `CYQ1` unlock slot exists locally.
+
+Item rows maintain 64-row buckets with at least 16 decoys and one-/two-/six-block encrypted chaff. File blocks are 64 KiB plaintext with 65,552-byte ciphertext; a fresh pool has 16 authenticated blocks. Files are capped at 4 MiB and login attachments at eight files per item. Connections enforce WAL, `synchronous = FULL`, `secure_delete = ON`, foreign keys, memory temporary storage, and busy timeout; mutating flows checkpoint/truncate WAL.
+
+## 4. Blind Sync Pool
+
+### Directory and object layout
+
+A channel is `<data_dir>/<64-lowercase-hex blind_channel_id>/<32-lowercase-hex object_id>.bin`. Capsules, shards, CAS slices, and chaff share one flat directory. Temporary `.tmp-<uuid>.part` files are written/fsynced before rename and ignored during scans.
+
+Current constants:
+
+| Constant | Value |
+|---|---:|
+| `SYNC_OBJECT_BYTES_V1` | `524,288` bytes (512 KiB) |
+| `SYNC_FRAME_OVERHEAD_BYTES` | `92` bytes |
+| `SYNC_INNER_BYTES` | `524,196` bytes |
+| `CAS_CHUNK_BYTES` | `524,191` bytes |
+| `SYNC_SHARD_PAYLOAD_BYTES` | `524,123` bytes |
+| `SYNC_POOL_QUANTUM` | `8` files |
+| `SYNC_MIN_CHAFF_OBJECTS` | `3` files |
+| `SYNC_CHURN_CHAFF_COUNT` | `2` files |
+| `MAX_SYNC_SHARDS` | `2,048` |
+| `MAX_APPLIED_OP_IDS` | `65,536` |
+
+Size helpers saturate at zero for invalid inputs; downstream validation rejects them rather than allowing underflow. `SUPPORTED_OBJECT_BYTES` contains only 524,288. Shape validation permits power-of-two future sizes through 64 MiB, while an unsupported larger valid shape produces typed `VaultError::UpdateRequired`.
+
+The outer frame is:
+
+```text
+0..32        outer_salt: 32 fresh CSPRNG bytes
+32..64       blind_locator: 32-byte encrypted locator, or CSPRNG for CAS/chaff
+64..76       body_nonce: 12 fresh CSPRNG bytes
+76..524288   body ciphertext (524,196 B) || AES-256-GCM tag (16 B)
+```
+
+Every object uses fresh single-use HKDF/AES key material. Locator/body keys and AAD bind channel or epoch/folder context, object ID, outer salt, locator, body nonce, and `u32::to_le_bytes(object_bytes)` as appropriate.
+
+After AEAD authentication, inner payloads are:
+
+- Setup Capsule `0x01`: kind, little-endian `u32` sealed-box length, `sealed_capsule_box`, CSPRNG tail padding.
+- Personal delta `0x02`, personal checkpoint `0x03`, shared delta `0x05`, shared checkpoint `0x06`: kind, 16-byte group ID, `u16` shard index/count, little-endian `u32` slice length, 48-byte whole-payload SHA-384, slice, CSPRNG tail padding. The sharded header is 73 bytes. A complete group is applied only when every shard is present and the digest matches.
+- CAS slice `0x04`: kind, little-endian `u32` raw chunk length, chunk, CSPRNG tail padding. Its locator bytes are random. The 16-byte object ID is the truncated HMAC-SHA384 over object size, chunk length, and raw chunk under the channel CAS key; decryption and whole-file HMAC are still verified.
+
+Deltas are capped at 32 MiB and checkpoints at 64 MiB before sharding. Current pools cap enumeration at 8,192 objects. Scans distinguish valid frames, non-operation objects, invalid objects, and transient failures. Background files must remain stable across observations; concurrent disappearance is skipped, transient I/O is retried, and persistent invalid input is reported without secret detail.
+
+### Four forward-compatibility hooks
+
+1. Channel/payload `object_bytes: u32` fields, including `SyncChannelSecrets` and `BootstrapPayload`, are cryptographically bound to framing and directory derivation.
+2. `SyncDeviceMetadata.max_supported_object_bytes` advertises the largest supported object size.
+3. `SyncControlNotice::ChannelUpgradeNotice { next_object_bytes, cutover_epoch }` communicates an authenticated future cutover.
+4. `CloudSyncState.required_upgrade_object_bytes` persists the outbound-write pause until an appropriate client is used.
+
+These are the only forward-compatibility mechanisms. They do not enable legacy readers or alternative current sizes. Probe candidates are 1, 2, 4, and 8 MiB solely to distinguish a newer channel during connection.
+
+### Quantization and write-first maintenance
+
+The initial pool has eight uniform objects and at least three decoys. Because random chaff cannot later be authenticated, each device stores IDs it minted in DEK-encrypted `CloudSyncState.local_chaff_ids`, keyed by channel. Only this provable local set is eligible for trimming; unknown peer objects are preserved and counted. Maintenance returns created/removed IDs so local state follows disk changes atomically.
+
+Compaction:
+
+1. Build the merged checkpoint and next Setup Capsule (`capsule_seq + 1`) under fresh random object IDs. Compaction reuses the cached password-bound inner box and changes only the fresh outer salt/nonce/padding/filename, requiring no password.
+2. Write and fsync all replacement snapshot, capsule, needed CAS, and two fresh decoy objects before deletion. Commit the new authenticated checkpoint/capsule state.
+3. Delete superseded shards/capsule, selected known local decoys, and eligible unreferenced old CAS slices. Never delete unknown arrivals as chaff.
+4. Re-quantize to `total_files % 8 == 0` with at least three decoys, persist local chaff maintenance, and leave incomplete remote groups pending.
+
+Foreground and background sync serialize through `sync_lock` before taking the session lock. Background calls deliberately do not touch idle activity and atomically advance `vault_generation` when the visible vault changes.
+
+## 5. Unlock slots, biometrics, and Step-Up
+
+Every human/YubiKey slot requires `FACTOR_KEYFILE` plus an optional additive `FACTOR_YUBIKEY`; a missing device-key flag or all-zero factor fails before slot acceptance. The raw Device Key is 64 nonzero bytes, canonically stored as Base64 text in the keychain/file representation. Its digest and domain-separated HKDF combiner feed the Argon2id possession secret. YubiKey OTP HMAC-SHA1 and FIDO2 hmac-secret add hardware presence; they never replace `.key`.
+
+Biometric enrollment creates an independent slot using a random OS-held 32-byte secret plus a separate private device `.bio` half, not the human Master Password. Persistent biometric unlock requires the enrolled provider, both halves, and any configured YubiKey. Soft lock is available only when policy permits (`biometric_enrolled && !lock_requires_password`), drops the open vault, and retains only an authenticated in-memory capsule under a locked random key. Three failed resumes or hard lifetime expiry cold-lock; credential rotation, relevant revocation, hard lock, and shutdown clear the capsule.
+
+`StepUpAuth::HumanCredentials` first runs Distress pre-screening, then selects a non-biometric human/YubiKey slot and calls `Vault::verify_slot` with the supplied password, device factor, and hardware response. This is the daemon path corresponding to core's current-slot `reverify_current_slot` semantics. `StepUpAuth::Biometric` chooses an enrolled biometric slot, loads its split secret, and cryptographically re-derives/compares the open DEK, including hardware if enrolled; presence alone is insufficient. Failed verification leaves the existing unlocked session intact.
+
+Explicit Lookout scans and all KDBX/1PUX/CSV exports require Step-Up and never run merely because a view changed. Password rotation, recovery-kit actions, Distress configuration, and slot enrollment/revocation use the non-biometric human path. KDBX archives require a minimum 12-character password. CSV is explicitly a limited table with omissions disclosed; descriptive spreadsheet-formula cells are neutralized without silently changing passwords. Exports use private no-clobber publication outside synced/state/runtime directories.
+
+### Velocity Guard
+
+Default distinct-logical-item thresholds are six secret reads in 10 seconds, twelve in 60 seconds, and twenty unrevealed metadata reads in 5 seconds. Attached files group under their parent. The triggering item is blocked before its secret is returned; bounded encrypted incidents record prior accesses and rotation status in `SlotsManifest.security_state`. The session cold-locks and the desktop scrubs DOM/clipboard state. TOTP is obtained only on explicit reveal/copy gestures, not merely by selecting items.
+
+## 6. Immutable `CYQ1` and two-layer bootstrap
+
+The Recovery Kit binary payload is exactly 37 bytes:
+
+```text
+0..1       version = 0x01
+1..33      recovery_seed: 32 nonzero CSPRNG bytes
+33..37     little-endian IEEE CRC-32 over bytes 0..33
+```
+
+The payload becomes 60 uppercase no-padding Base32 characters. Compact QR text is `CYQ1` plus those 60 characters; grouped display text is `CYQ1-` plus twelve five-character groups (76 characters). The pure-Rust ISO/IEC 18004 encoder produces a 41x41 Version 6-M QR matrix, with independent round-trip/mask tests. Canonical decoding and CRC validation happen before disk/KDF work. Paper contains no password-derived bytes, AEAD tag, or password-verifying oracle.
+
+`HKDF-SHA384(recovery_seed, info = coyote:v1:cnsa2:sync-root-key)` derives the sync root; the blind channel additionally binds object size. The Setup Capsule has:
+
+- **Inner `sealed_capsule_box`:** validated KDF parameters, fresh nonce, and AES-256-GCM ciphertext of `BootstrapPayload`. The key derives from one Argon2id run over current Master Password with `sync_root_key` as the Argon secret, followed by `sync-capsule-kek` HKDF. AAD binds `sync-capsule-inner`, blind channel, and object size.
+- **Outer 512 KiB object:** root-key-derived, single-use locator/body subkeys, fresh salt/nonce/padding, and an authenticated `capsule_seq` locator. It contains no plaintext JSON envelope visible to the sync provider.
+
+`BootstrapPayload` has `format_revision = 1`, `object_bytes`, `sync_epoch`, `channel_root_secret`, `epoch_key`, `recovery_seed`, 96-byte `hybrid_identity_seed`, `channel_created_at_unix`, and `capsule_updated_at_unix`. Its bounded serialization exists only inside authenticated plaintext.
+
+`ConnectVaultDataFolder` / `coyote connect` validates the kit, resolves the current channel, selects the highest-sequence capsule, runs Argon2id once, verifies payload/seed identity, creates a fresh local cache/DEK and fresh device-key slot, then merges checkpoints/deltas and fetches CAS slices. It never adds a local recovery slot. Biometric enrollment cancellation does not invalidate a successfully connected vault.
+
+Password rotation preserves `recovery_seed`, rewraps human/YubiKey slots under the new password, and rebuilds the inner box under the new password while retaining biometric slots. A new outer filename is written before the old is removed, so the old password stops working with the unchanged kit. Compaction only rewraps the cached inner box. `RotateRecoveryKit` requires human verification, mints a new seed/channel, publishes the new pool, updates the profile/session channel, and purges the old channel only after successful cutover.
+
+## 7. Emergency Distress PIN
+
+Enrollment requires human verification, rejects a PIN equal to the Master Password, and rejects password rotation/add-slot collisions with the enrolled PIN. `identity_commitment` is computed read-only from the authenticated identity envelope shape before slot unlock. The enrollment filename is a 16-byte truncated HMAC-SHA384 locator under `coyote:v1:cnsa2:distress-locator`, stored as `state_dir/distress/<locator>.bin`.
+
+The encrypted enrollment contains the identity commitment, validated KDF parameters, a 48-byte verifier, shred preference, known slots, and known keyfile paths. Verification uses full production Argon2id with a random 256-bit `distress_pepper`, stored in the OS keychain or a private `0600` fallback only when no active keyring exists.
+
+On a match, before normal slot authentication:
+
+1. Cold-lock and pause the watcher, collecting active device-key paths.
+2. Delete/verify keychain slot keys and biometric split-secret files; zero-wipe/unlink known/default/request `.key` files outside every `data_dir`. Clear local relay credentials.
+3. Shred local unlock headers when requested or whenever any device credential survives, with secure deletion and WAL truncation.
+4. Preserve the pepper/verifier for retry if local bricking is not proven. Once proven, self-destruct them.
+5. Return opaque `VaultError::AuthenticationFailed`. Desktop unlock failure scrubs active clipboard state and does not re-poll lock-screen Device Key/Biometric pills.
+
+The blind pool in `data_dir` is never deleted by distress execution, preserving clean-device recovery with folder + kit + current password.
+
+## 8. Daemon IPC and command surface
+
+IPC uses Unix domain sockets or Windows loopback TCP with `TCP_NODELAY`. A private `0600` bootstrap authenticates the per-user endpoint and IPC key. Each connection has a fresh UUID and monotonic sequence; request/response envelopes use fresh HKDF-SHA384/AES-256-GCM subkeys bound to direction, connection, sequence, and format. Requests cap at 4 MiB, responses at 16 MiB, and concurrent clients at 16. The 4-byte little-endian frame length and JSON envelope share one zeroizing write buffer. Request protocol revision is `1`.
+
+`DaemonRequest` is `#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]`. Current variant families are:
+
+- Profiles/session: `Status`, `ListProfiles`, `InspectProfile`, `InspectRecoveryQr`, `GenerateRecoveryQr`, `CreateVault`, `ConnectVaultDataFolder`, `UnlockWithFactors`, `UnlockWithBiometric`, `Lock`, `SetSoftLockPolicy`, `Shutdown`.
+- Items/secrets/Trash: `ListItems`, `GetItem`, `AddItem`, `UpdateItem`, `DeleteItem`, `GenerateTotp`, `GetPasswordHistory`, `ClearPasswordHistory`, `CopyItemSecret`, `RevealItemSecret`, `TrashItem`, `RestoreItem`, `EmptyTrash`, `SetItemFavorite`.
+- Files: `ListFiles`, `AddFileFromPath`, `SaveFileToPath`, `GetFileBytes`, `UpdateFileMetadata`, `ReplaceFileFromPath`, `DeleteFile`, `TrashFile`, `RestoreFile`.
+- Slots/coercion: `ListSlots`, `AddUnlockSlot`, `RotateMasterPassword`, `RevokeSlot`, `EnrollBiometricSlot`, `RevokeBiometricSlot`, `SetDistressPin`, `ClearDistressPin`, `ExportDeviceKeyBackup`.
+- Sharing/folders: `ExportPubkey`, `ListSharedFolders`, `CreateSharedFolder`, `InviteFolderMemberToPath`, `AcceptFolderInviteFromPath`, `RevokeFolderMemberToPath`, `ListPersonalFolders`, `CreatePersonalFolder`, `RenamePersonalFolder`, `DeletePersonalFolder`.
+- Sync/security/migration: `SyncDataDirectory`, `SetRelayToken`, `ClearRelayToken`, `CompactDataDirectory`, `CompactTombstones`, `GenerateSshKey`, `InspectSshKey`, `AuditLookout`, `SnoozeLookoutNudge`, `AcknowledgeHarvestIncident`, `ExportVaultToPath`, `Import1PuxFromPath`, `RotateRecoveryKit`.
+
+Responses are tagged `result` and likewise reject unknown fields. They include `Status`, profile/inspection/recovery views, created/connected/unlocked/locked state, item/file/slot/folder views and mutations, TOTP/history/secret values, Lookout/import/export reports, sync/compaction reports, public keys, `Ack`, `Shutdown`, and structured `Error`. `DaemonErrorKind` is `Authentication`, `InvalidInput`, `Unavailable`, `Internal`, `UpdateRequired`, or `HarvestLocked`. Secret-bearing request/response fields are zeroized on drop; redacted views expose presence rather than secrets until explicitly requested.
+
+The CLI's default feature is `kdbx-import`; `fido2-hid` is opt-in on daemon and CLI. The package name for feature-boundary checks is `coyote-vault-cli`. Global non-secret options are `--profile`/`-p`, `--key-file`/`-k`, `--yubikey`, `--yubikey-serial`, `--target-slot-id`, `--runtime-dir`, `--state-dir`, plus a hidden cache override for integration testing. Top-level commands are `notice`, `profiles`, `init`, `connect`, `keyfile`, `import-kdbx`, `import-1pux`, `slot`, `sync`, `folder`, `personal-folder`, `file`, `biometric`, `distress`, `daemon`, `add`, `update`, `list`, `get`, `totp`, `history`, `delete`, `trash`, `rotate-password`, `recovery-kit`, `rotate-recovery-kit`, `lookout`, `export`, and `export-pubkey`.
+
+Secrets are read via `rpassword` or an explicitly selected zeroizing `--stdin` flow, never flags/environment variables. `coyote get` redacts by default. Import KDBX is feature-gated; 1PUX import and KDBX/1PUX/CSV export retain their documented format boundaries.
+
+## 9. Desktop UX and zero-knowledge WebView
+
+The desktop maintains a collapsible navigation sidebar, deterministic middle-pane item list, and read-only right-hand Inspector; edit mode is a deliberate transition. Trash, folders/tags, linked items, Quick Access, visual item creation, generators, explicit Large Type, and inline encrypted attachments share this layout rather than exposing raw database forms.
+
+`ui/app.js` builds dynamic DOM with `createElement`/`textContent`, has single top-level function declarations, literal form bindings, and no duplicate HTML IDs. UI assets reject HTML-string parsing/evaluation APIs, remote URL literals including SVG namespaces, native browser prompts, and the former audit-product name. Unrevealed stored secrets copy directly from daemon/Rust to the concealed native clipboard; generation-checked timers prevent stale wipes. Explicitly generated/revealed values are scrubbed from DOM on hide, lock, close, and relevant navigation.
+
+The Tauri window has `contentProtected: true`. CSP defaults to none and separately constrains scripts, styles, forms, frames, objects, media, and connections to required local resources. Blocking work uses `spawn_blocking`. The bridge owns path validation and native dialogs but not vault keys/database state.
+
+`#vault-switcher` is hidden/inert while locked. Arrow navigation cannot replace an open editor. Background `vault_generation` refreshes preserve an open form, use generation/session checks for Inspector updates, and re-render Lookout without auto-running its Step-Up scan. Lock/harvest transitions scrub secrets, modals, Large Type, recovery material, and clipboard state. Biometric unlock UI appears only when available and enrolled under policy, and harvest lock requires human credentials. `apps/coyote-desktop/tests/ui_smoke.test.mjs` supplies structural and workflow coverage in addition to Tauri's native tests.
+
+## 10. Verification source of truth
+
+Run @.agents/skills/verify-and-commit/scripts/full-check.sh before implementation commits. It covers root and isolated-desktop formatting, Clippy default/all-feature/minimal-CLI matrices, release tests, rustdoc warnings, packaging, both deny/audit scopes, frontend syntax/wordlist validation, and UI smoke tests. Follow @.agents/skills/update-architecture-state/SKILL.md for any behavior change described here and @.agents/skills/security-audit/SKILL.md for security reviews.

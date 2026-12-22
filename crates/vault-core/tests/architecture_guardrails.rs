@@ -693,3 +693,150 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
             .contains("/security/advisories/new")
     );
 }
+
+fn read_context_markdown(path: &Path, maximum_bytes: u64) -> String {
+    let metadata = fs::metadata(path).unwrap();
+    assert!(metadata.is_file(), "context path is not a file: {path:?}");
+    assert!(metadata.len() > 0, "empty context file: {path:?}");
+    assert!(
+        metadata.len() <= maximum_bytes,
+        "context file exceeds {maximum_bytes} bytes: {path:?}"
+    );
+    let source = fs::read_to_string(path).unwrap();
+    assert!(
+        !source.contains("@["),
+        "inline expansion link found in {path:?}"
+    );
+    source
+}
+
+fn context_frontmatter(source: &str) -> std::collections::BTreeMap<String, String> {
+    let normalized = source.replace("\r\n", "\n");
+    let body = normalized
+        .strip_prefix("---\n")
+        .and_then(|body| {
+            body.split_once("\n---\n")
+                .map(|(frontmatter, _)| frontmatter)
+        })
+        .unwrap();
+    body.lines()
+        .map(|line| {
+            let (key, value) = line.split_once(':').unwrap();
+            assert!(!key.trim().is_empty(), "empty frontmatter key");
+            (key.to_owned(), value.trim().to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn test_antigravity_context_architecture_and_loader_invariants() {
+    let root = workspace();
+    if !is_monorepo(&root) {
+        return;
+    }
+
+    let agents = read_context_markdown(&root.join("AGENTS.md"), 12_000);
+    for stale_marker in [
+        "COY2_MAGIC",
+        "Coy2Directory",
+        "EncryptedSyncBundle",
+        "TransportBundleEnvelope",
+        "CYT1",
+        "CYT2",
+    ] {
+        assert!(
+            !agents.contains(stale_marker),
+            "stale sync marker in AGENTS.md: {stale_marker}"
+        );
+    }
+    assert!(!root.join("GEMINI.md").exists());
+    assert!(!root.join(".agents/workflows").exists());
+
+    let expected_rules = [
+        "vault-core-crypto.md",
+        "daemon-cli-ipc.md",
+        "desktop-webview-tauri.md",
+        "blind-pool-and-cyq1-spec.md",
+        "auth-coercion-and-device-key.md",
+        "security-audit-rubric.md",
+    ];
+    let rules_directory = root.join(".agents/rules");
+    let mut rule_names = Vec::new();
+    for entry in fs::read_dir(&rules_directory).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(!path.is_dir(), "rules must be flat: {path:?}");
+        assert!(path.is_file(), "rules entry is not a file: {path:?}");
+        assert_eq!(
+            path.extension().and_then(|value| value.to_str()),
+            Some("md")
+        );
+        let name = path.file_name().and_then(|value| value.to_str()).unwrap();
+        rule_names.push(name.to_owned());
+        let rule = read_context_markdown(&path, 23_999);
+        let frontmatter = context_frontmatter(&rule);
+        assert!(
+            frontmatter
+                .get("description")
+                .is_some_and(|value| !value.trim_matches(|ch| ch == '"' || ch == '\'').is_empty()),
+            "missing rule description: {path:?}"
+        );
+        let trigger = frontmatter.get("trigger").map(String::as_str).unwrap();
+        assert!(
+            ["always_on", "model_decision", "glob", "manual"].contains(&trigger),
+            "invalid rule trigger in {path:?}: {trigger}"
+        );
+        if trigger == "glob" {
+            let globs = frontmatter.get("globs").map(String::as_str).unwrap();
+            assert!(
+                globs.len() > 2 && globs.starts_with('"') && globs.ends_with('"'),
+                "glob rule needs a quoted, non-empty globs string: {path:?}"
+            );
+        }
+    }
+    for expected in expected_rules {
+        assert!(
+            rule_names.iter().any(|name| name == expected),
+            "missing Antigravity rule: {expected}"
+        );
+    }
+
+    let skills_directory = root.join(".agents/skills");
+    for skill_name in [
+        "verify-and-commit",
+        "update-architecture-state",
+        "security-audit",
+    ] {
+        let skill_directory = skills_directory.join(skill_name);
+        let skill = read_context_markdown(&skill_directory.join("SKILL.md"), 23_999);
+        let frontmatter = context_frontmatter(&skill);
+        let actual_name = frontmatter
+            .get("name")
+            .unwrap()
+            .trim_matches(|ch| ch == '"' || ch == '\'');
+        assert_eq!(actual_name, skill_name);
+        assert!(
+            frontmatter
+                .get("description")
+                .is_some_and(|value| !value.trim_matches(|ch| ch == '"' || ch == '\'').is_empty()),
+            "missing skill description: {skill_name}"
+        );
+    }
+    let full_check = skills_directory.join("verify-and-commit/scripts/full-check.sh");
+    assert!(full_check.is_file());
+    assert!(fs::metadata(&full_check).unwrap().len() > 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            fs::metadata(&full_check).unwrap().permissions().mode() & 0o111,
+            0,
+            "full-check.sh must be executable"
+        );
+    }
+
+    for document in ["CURRENT_ARCHITECTURE.md", "DECISIONS.md"] {
+        let path = root.join("docs/architecture").join(document);
+        assert!(path.is_file(), "missing architecture document: {path:?}");
+        assert!(!fs::read_to_string(path).unwrap().trim().is_empty());
+    }
+}

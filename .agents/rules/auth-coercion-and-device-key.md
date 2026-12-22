@@ -1,0 +1,19 @@
+---
+trigger: model_decision
+description: "Use for unlock slots, Device Keys, keychains, biometrics, YubiKeys, rotation, Velocity Guard, Step-Up, or Distress PIN."
+---
+
+# Authentication, Device Key, Velocity Guard & Distress PIN
+
+Read @docs/architecture/CURRENT_ARCHITECTURE.md and @docs/architecture/DECISIONS.md before changing slot composition or coercion workflows.
+
+- **Universal 512-bit `.key`:** Every human and YubiKey slot cryptographically binds a nonzero 64-byte Device Key with its Master Password, plus YubiKey OTP HMAC-SHA1 or FIDO2 hmac-secret where enrolled. Never make `.key` optional, removable after hardware enrollment, or exportable into `data_dir`.
+- **Slot separation:** Biometric slots use an independent random OS-held secret plus a separate private device-file half; they never store the human Master Password in the OS provider. Revoke only the selected secondary slot and never remove the last human slot.
+- **Distress execution (`check_and_execute_distress`):**
+  - Run before ordinary slot authentication on each password submission and before human Step-Up verification.
+  - Locate enrollment through an HMAC-SHA384-derived `identity_commitment` locator. Verify using a 256-bit OS-keychain `distress_pepper` and validated production Argon2id costs; a private `0600` fallback exists only when no active keyring is available.
+  - Cold-lock, pause watching, destroy and verify removal of keychain/device/biometric credentials, clear local relay credentials, and never touch `data_dir`.
+  - Shred local unlock headers when selected or whenever any device credential survives. Keep verifier artifacts for retry unless local bricking is proven; then self-destruct them. Always return opaque `VaultError::AuthenticationFailed`.
+  - Failed unlock UI must not refresh Device Key/Biometric status pills or otherwise visually distinguish distress execution.
+- **Velocity Guard:** Preserve monotonic sliding windows for distinct-item metadata and secret reads. Block the triggering read before returning its secret, record bounded encrypted forensics, scrub clipboard/DOM state, and require a fresh unlock. TOTP display/copy must be explicit, not automatic on selection.
+- **Step-Up gates:** Lookout and all export formats require explicit user initiation and either non-biometric human credential verification or cryptographic biometric split-secret slot verification. Credential rotation, recovery operations, Distress configuration, and slot enrollment/revocation use the human path. Soft-lock possession or a presence-only biometric prompt is never enough.
