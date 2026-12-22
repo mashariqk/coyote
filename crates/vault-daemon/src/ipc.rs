@@ -154,6 +154,8 @@ impl ServerConfig {
 }
 
 struct ServerInner {
+    /// Serializes foreground and background sync/compaction operations (`sync_lock` -> `session`).
+    sync_lock: Mutex<()>,
     session: Mutex<Session>,
     shutdown: AtomicBool,
     active_clients: AtomicUsize,
@@ -245,6 +247,7 @@ impl DaemonServer {
             Arc::clone(&keychain),
         );
         let inner = Arc::new(ServerInner {
+            sync_lock: Mutex::new(()),
             session: Mutex::new(session),
             shutdown: AtomicBool::new(false),
             active_clients: AtomicUsize::new(0),
@@ -1698,6 +1701,7 @@ fn process_request(
             folder_id,
             ref shared_dir,
         } => {
+            let _sync_guard = lock_sync(inner)?;
             let profile = lock_session(inner)?.active_profile(now)?;
             if let Some(folder_id) = folder_id {
                 let target_dir = shared_dir.as_ref().unwrap_or(&profile.data_dir);
@@ -2127,11 +2131,14 @@ fn unlock_with_factors(
             now,
         )?;
     }
-    if lock_session(inner)?.status(now)?.state == SessionState::Unlocked
-        && let Ok(previous) = lock_session(inner)?.active_profile(now)
-        && previous.profile_id != profile.profile_id
     {
-        let _ = sync_pool(inner, &previous.data_dir, false, None);
+        let _sync_guard = lock_sync(inner)?;
+        if lock_session(inner)?.status(now)?.state == SessionState::Unlocked
+            && let Ok(previous) = lock_session(inner)?.active_profile(now)
+            && previous.profile_id != profile.profile_id
+        {
+            let _ = sync_pool(inner, &previous.data_dir, false, None);
+        }
     }
     let password = SecretString::from(credentials.master_password.as_str().to_owned());
     let fido2_pin = credentials
@@ -2585,10 +2592,13 @@ fn create_vault(
             enrolled_keychain_slot = Some(slot_id);
         }
 
-        if lock_session(inner)?.status(now)?.state == SessionState::Unlocked
-            && let Ok(previous) = lock_session(inner)?.active_profile(now)
         {
-            let _ = sync_pool(inner, &previous.data_dir, false, None);
+            let _sync_guard = lock_sync(inner)?;
+            if lock_session(inner)?.status(now)?.state == SessionState::Unlocked
+                && let Ok(previous) = lock_session(inner)?.active_profile(now)
+            {
+                let _ = sync_pool(inner, &previous.data_dir, false, None);
+            }
         }
 
         let now_unix = current_unix_seconds()?;
@@ -3048,7 +3058,8 @@ fn rotate_master_password(
     let rotation = result?;
     let slot_id = rotation.slot_id;
     drop(session);
-    if let Err(error) = flush_sync_capsule(inner, now, false)
+    if let Ok(_sync_guard) = lock_sync(inner)
+        && let Err(error) = flush_sync_capsule(inner, now, false)
         && let Ok(mut slot) = inner.last_sync_error.lock()
     {
         *slot = Some(error.to_string());
@@ -3676,13 +3687,16 @@ fn note_local_mutation(
     }
     if !matches!(
         response,
-        DaemonResponse::VaultCreated { .. } | DaemonResponse::VaultConnected { .. }
+        DaemonResponse::VaultCreated { .. }
+            | DaemonResponse::VaultConnected { .. }
+            | DaemonResponse::Unlocked { .. }
+            | DaemonResponse::RecoveryKitRotated { .. }
     ) && !inner.watcher_paused.load(Ordering::SeqCst)
     {
-        inner.outbound_dirty.store(true, Ordering::SeqCst);
         inner
             .last_local_mutation_ms
             .store(current_millis(), Ordering::SeqCst);
+        inner.outbound_dirty.store(true, Ordering::SeqCst);
     }
 }
 
@@ -3762,6 +3776,7 @@ fn rotate_recovery_kit(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     validate_master_password(&current.master_password)?;
+    let _sync_guard = lock_sync(inner)?;
     let active_profile = lock_session(inner)?.active_profile(now)?;
     let data_dir = validate_data_dir_isolation(
         &active_profile.data_dir,
@@ -4084,13 +4099,16 @@ fn connect_vault_data_folder(
         return Err(error);
     }
 
-    if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
-        if let Ok(previous) = lock_session(inner)?.active_profile(now)
-            && previous.profile_id != profile_id
-        {
-            let _ = sync_pool(inner, &previous.data_dir, false, None);
+    {
+        let _sync_guard = lock_sync(inner)?;
+        if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
+            if let Ok(previous) = lock_session(inner)?.active_profile(now)
+                && previous.profile_id != profile_id
+            {
+                let _ = sync_pool(inner, &previous.data_dir, false, None);
+            }
+            lock_session(inner)?.lock(true, now);
         }
-        lock_session(inner)?.lock(true, now);
     }
 
     let now_unix = current_unix_seconds()?;
@@ -4661,6 +4679,7 @@ fn compact_data_directory(
     inner: &Arc<ServerInner>,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
+    let _sync_guard = lock_sync(inner)?;
     let profile = lock_session(inner)?.active_profile(now)?;
     let root = validate_data_dir_isolation(
         &profile.data_dir,
@@ -4694,6 +4713,15 @@ fn compact_data_directory(
 
 fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Result<(), VaultError> {
     if inner.watcher_paused.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let Ok(_sync_guard) = inner.sync_lock.try_lock() else {
+        return Ok(());
+    };
+    if inner.outbound_dirty.load(Ordering::SeqCst)
+        && current_millis().saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst))
+            < 1_500
+    {
         return Ok(());
     }
     let now = Instant::now();
@@ -4835,6 +4863,17 @@ fn derive_optional_keyfiles(paths: &[PathBuf]) -> Result<Option<LockedKey>, Vaul
     }
     let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
     derive_keyfiles_factor(&paths).map(Some)
+}
+
+fn lock_sync(inner: &Arc<ServerInner>) -> Result<std::sync::MutexGuard<'_, ()>, VaultError> {
+    let guard = inner
+        .sync_lock
+        .lock()
+        .map_err(|_| VaultError::Crypto("sync pipeline lock unavailable"))?;
+    if inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(guard)
 }
 
 fn lock_session(
