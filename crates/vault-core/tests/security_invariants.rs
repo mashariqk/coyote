@@ -6276,3 +6276,167 @@ fn test_header_shred_truncates_wal_and_bricks_all_credential_combinations() {
     let wal = path.with_extension("vault-wal");
     assert!(!wal.exists() || fs::metadata(wal).unwrap().len() == 0);
 }
+
+#[test]
+fn test_security_state_incident_forensics_zero_plaintext_on_disk_and_rotation_tracking() {
+    use coyote_vault_core::{
+        files::NewFileInput,
+        lookout::{
+            CompromisedItemRef, HarvestIncident, HarvestTriggerReason,
+            LOOKOUT_RECOMMENDED_INTERVAL_SECS, LOOKOUT_SNOOZE_INTERVAL_SECS, SecretAccessKind,
+        },
+    };
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("posture.vault");
+    let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+
+    let alpha_id = vault
+        .add_item(&record(
+            "SENTINEL_INCIDENT_ALPHA",
+            "alice@example.com",
+            "SENTINEL_SECRET_PW_ONE_998877",
+        ))
+        .unwrap();
+    let beta_id = vault
+        .add_item(&record(
+            "SENTINEL_INCIDENT_BETA",
+            "bob@example.com",
+            "SENTINEL_SECRET_PW_TWO_665544",
+        ))
+        .unwrap();
+    let file_id = vault
+        .add_file(NewFileInput {
+            filename: "SENTINEL_SECRET_KEY.pem".into(),
+            mime_type: "application/x-pem-file".into(),
+            notes: None,
+            updated_at_unix: 1_700_000_000,
+            folder_id: None,
+            parent_id: Some(alpha_id),
+            bytes: b"-----BEGIN PRIVATE KEY-----\nSENTINEL_PEM_BODY\n",
+        })
+        .unwrap();
+
+    let state0 = vault.security_state().unwrap();
+    let created = state0.created_at_unix;
+    assert!(!state0.is_lookout_overdue(created + 86_400, 2));
+    assert!(state0.is_lookout_overdue(created + LOOKOUT_RECOMMENDED_INTERVAL_SECS, 2));
+    assert!(!state0.is_lookout_overdue(created + LOOKOUT_RECOMMENDED_INTERVAL_SECS, 0));
+
+    // 30-day snooze suppresses the 6-month checkup nudge until snooze expiry.
+    let overdue_now = created + LOOKOUT_RECOMMENDED_INTERVAL_SECS + 100;
+    let snoozed_until = vault.snooze_lookout_nudge(overdue_now).unwrap();
+    assert_eq!(snoozed_until, overdue_now + LOOKOUT_SNOOZE_INTERVAL_SECS);
+    let state_snoozed = vault.security_state().unwrap();
+    assert!(!state_snoozed.is_lookout_overdue(overdue_now + 86_400, 2));
+    assert!(state_snoozed.is_lookout_overdue(snoozed_until, 2));
+
+    // Running a full Lookout scan records encrypted posture and clears snooze.
+    let report = vault.run_full_lookout_scan(snoozed_until + 10).unwrap();
+    let state_scanned = vault.security_state().unwrap();
+    assert_eq!(state_scanned.last_lookout_at_unix, Some(snoozed_until + 10));
+    assert_eq!(
+        state_scanned.last_lookout_health_score,
+        Some(report.health_score)
+    );
+    assert_eq!(
+        state_scanned.last_lookout_issue_count,
+        Some(report.items.len())
+    );
+    assert!(state_scanned.lookout_nudge_snoozed_until_unix.is_none());
+    assert!(!state_scanned.is_lookout_overdue(snoozed_until + 50, 2));
+
+    // Record an anti-harvesting incident and verify zero plaintext sentinel leakage on disk.
+    let incident_id = Uuid::new_v4();
+    vault
+        .record_harvest_incident(HarvestIncident {
+            incident_id,
+            detected_at_unix: snoozed_until + 20,
+            reason: HarvestTriggerReason::SecretBurst,
+            window_seconds: 10,
+            blocked_target_id: beta_id,
+            blocked_target_title: Some("SENTINEL_BLOCKED_GAMMA".into()),
+            exposed_items: vec![
+                CompromisedItemRef {
+                    id: alpha_id,
+                    is_file: false,
+                    title: "SENTINEL_INCIDENT_ALPHA".into(),
+                    item_type: Some(ItemType::Login),
+                    accessed_at_unix: snoozed_until + 18,
+                    access_kind: SecretAccessKind::SecretCopy,
+                    rotated_since_incident: false,
+                },
+                CompromisedItemRef {
+                    id: beta_id,
+                    is_file: false,
+                    title: "SENTINEL_INCIDENT_BETA".into(),
+                    item_type: Some(ItemType::Login),
+                    accessed_at_unix: snoozed_until + 19,
+                    access_kind: SecretAccessKind::ItemReveal,
+                    rotated_since_incident: false,
+                },
+                CompromisedItemRef {
+                    id: file_id,
+                    is_file: true,
+                    title: "SENTINEL_SECRET_KEY.pem".into(),
+                    item_type: None,
+                    accessed_at_unix: snoozed_until + 19,
+                    access_kind: SecretAccessKind::FileRead,
+                    rotated_since_incident: false,
+                },
+            ],
+            acknowledged_at_unix: None,
+        })
+        .unwrap();
+
+    // Rotating alpha's password and replacing file_id's bytes automatically marks both rotated.
+    let mut updated_alpha = vault.get_item(&alpha_id).unwrap();
+    updated_alpha.password = "ROTATED_ALPHA_SUPER_STRONG_PW_2026!".into();
+    vault.update_item(&alpha_id, &updated_alpha).unwrap();
+    vault
+        .replace_file(
+            &file_id,
+            b"-----BEGIN PRIVATE KEY-----\nROTATED_KEY\n",
+            None,
+            None,
+            1_700_000_500,
+        )
+        .unwrap();
+
+    drop(vault);
+    for candidate in [&path, &path.with_extension("vault-wal")] {
+        if candidate.exists() {
+            let raw_disk = fs::read(candidate).unwrap();
+            for sentinel in [
+                b"SENTINEL_INCIDENT_ALPHA".as_slice(),
+                b"SENTINEL_INCIDENT_BETA".as_slice(),
+                b"SENTINEL_BLOCKED_GAMMA".as_slice(),
+                b"SENTINEL_SECRET_KEY.pem".as_slice(),
+                b"harvest_incidents".as_slice(),
+            ] {
+                assert!(
+                    !raw_disk.windows(sentinel.len()).any(|w| w == sentinel),
+                    "plaintext incident sentinel leaked in {candidate:?}"
+                );
+            }
+        }
+    }
+
+    let mut reopened = open_vault(&path, OLD_PASSWORD, &raw_key).unwrap();
+    let state_after = reopened.security_state().unwrap();
+    assert_eq!(state_after.harvest_incidents.len(), 1);
+    let saved = &state_after.harvest_incidents[0];
+    assert_eq!(saved.incident_id, incident_id);
+    assert!(saved.acknowledged_at_unix.is_none());
+    assert!(saved.exposed_items[0].rotated_since_incident);
+    assert!(!saved.exposed_items[1].rotated_since_incident);
+    assert!(saved.exposed_items[2].rotated_since_incident);
+
+    reopened
+        .acknowledge_harvest_incident(&incident_id, snoozed_until + 99)
+        .unwrap();
+    assert_eq!(
+        reopened.security_state().unwrap().harvest_incidents[0].acknowledged_at_unix,
+        Some(snoozed_until + 99)
+    );
+}

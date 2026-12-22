@@ -53,9 +53,11 @@ let authMode = "unlock";
 let userSwitchedVault = false;
 let manualCurrentKeyfileOverride = false;
 let totpTimer = null;
+let totpDebounceTimer = null;
 let totpSnapshot = null;
 let totpExpiresAtMs = 0;
 let totpRefreshing = false;
+let activeIncidentId = null;
 let historyLoaded = false;
 let detailGeneration = 0;
 let startupComplete = false;
@@ -479,6 +481,8 @@ function scrubAllSecrets() {
   scrubActiveClipboardState();
   clearGenerator();
   clearLargeType();
+  lookoutReport = null;
+  activeIncidentId = null;
   revealedInspectorFields.clear();
   allItems = [];
   allFiles = [];
@@ -505,7 +509,7 @@ function showView(name, preserveNotices = false) {
   for (const view of views) byId(`${view}-view`).hidden = view !== name;
   byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
   renderSidebar();
-  if (name === "lookout" && sessionState === "unlocked") runLookout();
+  if (name === "lookout" && sessionState === "unlocked") renderLookout();
 }
 
 function selectAuthMode(mode) {
@@ -555,6 +559,7 @@ async function inspectSelectedProfile() {
 
 function renderAuth() {
   if (!inspection) return;
+  byId("unlock-harvest-banner").hidden = currentStatus?.last_lock_reason?.kind !== "harvest_guard";
   const profile = findProfile(inspection.profile_id || selectedProfileId());
   byId("unlock-vault-name").textContent = profile?.display_name || inspection.display_name || "Personal Vault";
   const dataDir = profile?.data_dir || inspection.data_dir || "";
@@ -645,7 +650,9 @@ async function refreshStatusOnce() {
     byId("sidebar-lock").hidden = nextState !== "unlocked";
     byId("lock-button").textContent = "Lock";
     renderDataFolderStatus();
+    renderHomeAdvisories();
     if (nextState !== "unlocked") {
+      byId("unlock-harvest-banner").hidden = currentStatus?.last_lock_reason?.kind !== "harvest_guard";
       if (prevState === "unlocked") {
         scrubAllSecrets();
         showMasterPassword = false;
@@ -657,6 +664,7 @@ async function refreshStatusOnce() {
       byId("auth-tabs").hidden = false;
       if (stateChanged || enteringAuth) renderAuth();
     } else {
+      byId("unlock-harvest-banner").hidden = true;
       byId("navigation").hidden = false;
       if (prevState !== "unlocked") {
         for (const id of ["unlock-password", "unlock-fido-pin", "unlock-bio-fido-pin"]) byId(id).value = "";
@@ -666,6 +674,8 @@ async function refreshStatusOnce() {
       } else if (generationChanged) {
         await refreshWorkspaceFromBackground();
       }
+      renderHomeAdvisories();
+      renderLookout();
     }
     byId("public-fingerprint").textContent = currentStatus.public_key_fingerprint || "Unlock to view your fingerprint.";
     const distressConfigured = nextState === "unlocked" && Boolean(currentStatus.distress_pin_configured);
@@ -906,6 +916,8 @@ async function revealSelected(inputId) {
 // --- Live TOTP & Password History ---
 
 function stopTotp() {
+  if (totpDebounceTimer) clearTimeout(totpDebounceTimer);
+  totpDebounceTimer = null;
   if (totpTimer) clearInterval(totpTimer);
   totpTimer = null;
   totpSnapshot = null;
@@ -948,7 +960,10 @@ function startTotp() {
   stopTotp();
   if (!currentItem?.has_totp || sessionState !== "unlocked") return;
   byId("live-totp").hidden = false;
-  refreshTotpCode();
+  totpDebounceTimer = setTimeout(() => {
+    totpDebounceTimer = null;
+    refreshTotpCode();
+  }, 180);
   totpTimer = setInterval(() => {
     if (!totpSnapshot || !currentItem?.has_totp || sessionState !== "unlocked") return;
     const remaining = Math.ceil((totpExpiresAtMs - Date.now()) / 1000);
@@ -1186,10 +1201,16 @@ async function refreshAll() {
   renderItems();
   byId("active-vault-name").textContent = activeProfileTitle();
   renderDataFolderStatus();
+  renderHomeAdvisories();
+  renderLookout();
 }
 
 function friendlyError(error) {
   const text = String(error);
+  if (text.includes("Rapid automated secret access was blocked") || text.includes("rapid automated secret access blocked")) {
+    refreshStatus();
+    return "Rapid automated secret access was blocked and your vault was cold-locked. Unlock with your Master Password to review potentially exposed items.";
+  }
   if (text.includes("newer Coyote storage format")) return "This vault folder uses a newer Coyote storage format. Update Coyote to continue syncing.";
   if (text.includes("authentication failed") || text.includes("vault data tampered")) {
     return "Couldn't unlock this vault. Double-check your Master Password and make sure the selected Keyfile matches this vault.";
@@ -2931,14 +2952,38 @@ function lookoutMatches(item) {
 }
 
 function renderLookout() {
-  if (!lookoutReport) return;
+  const cards = byId("lookout-metrics");
+  const results = byId("lookout-results");
+  if (!lookoutReport) {
+    const persistedScore = currentStatus?.last_lookout_health_score;
+    const persistedIssues = currentStatus?.last_lookout_issue_count;
+    const lastScanUnix = currentStatus?.last_lookout_at_unix;
+    byId("health-score").textContent = persistedScore != null ? String(persistedScore) : "—";
+    byId("health-ring").style.borderColor = persistedScore == null ? "#36506d" : persistedScore >= 80 ? "#64d2ad" : persistedScore >= 50 ? "#e6b974" : "#f393a3";
+    byId("lookout-count").hidden = !(persistedIssues > 0);
+    byId("lookout-count").textContent = persistedIssues > 0 ? String(persistedIssues) : "0";
+    byId("health-caption").textContent = lastScanUnix != null
+      ? `Last full scan: ${new Date(lastScanUnix * 1000).toLocaleDateString()} · ${persistedIssues ?? 0} item(s) flagged. Confirm your identity to run a fresh scan.`
+      : "Full-vault scans require quick Touch ID or Master Password confirmation so background scripts can never sweep your vault unprompted.";
+    clearChildren(cards);
+    clearChildren(results);
+    const gate = document.createElement("div");
+    gate.className = "callout lookout-gate-card";
+    const heading = document.createElement("strong");
+    heading.textContent = currentStatus?.lookout_scan_overdue ? "6-month checkup recommended" : "Ready when you are";
+    const copy = document.createElement("p");
+    copy.textContent = "Run an on-demand zero-knowledge scan across all logins, API credentials, and cards on this device.";
+    const action = makeButton("Run Full Scan…", () => openLookoutStepUpModal(), "primary");
+    gate.append(heading, copy, action);
+    results.append(gate);
+    return;
+  }
   byId("health-score").textContent = String(lookoutReport.health_score);
   byId("health-caption").textContent = lookoutReport.items.length ? "A few thoughtful changes can strengthen your vault." : "Excellent. No actionable issues were found in this audit.";
   byId("health-ring").style.borderColor = lookoutReport.health_score >= 80 ? "#64d2ad" : lookoutReport.health_score >= 50 ? "#e6b974" : "#f393a3";
   byId("lookout-count").hidden = lookoutReport.items.length === 0;
   byId("lookout-count").textContent = String(lookoutReport.items.length);
   const metrics = [["reused_password", "Reused Passwords", lookoutReport.reused_passwords], ["weak_password", "Weak Passwords", lookoutReport.weak_passwords], ["missing_two_factor", "Missing 2FA", lookoutReport.missing_two_factor], ["expiring_or_expired", "Expiring / Expired", lookoutReport.expiring_or_expired]];
-  const cards = byId("lookout-metrics");
   clearChildren(cards);
   for (const [key, label, count] of metrics) {
     const card = makeButton("", () => { lookoutFilter = lookoutFilter === key ? "all" : key; renderLookout(); }, "lookout-metric");
@@ -2950,7 +2995,6 @@ function renderLookout() {
     card.append(number, title);
     cards.append(card);
   }
-  const results = byId("lookout-results");
   clearChildren(results);
   for (const item of lookoutReport.items.filter(lookoutMatches)) {
     const button = makeButton("", async () => {
@@ -2975,12 +3019,302 @@ function renderLookout() {
   }
 }
 
-async function runLookout() {
+function canUseBiometricStepUp() {
+  return Boolean(inspection?.biometric_available && inspection?.biometric_enrolled);
+}
+
+function configureStepUpBiometricBox(boxId, fidoRowId, buttonId, actionVerb, submitId) {
+  const bioReady = canUseBiometricStepUp();
+  byId(boxId).hidden = !bioReady;
+  byId(fidoRowId).hidden = !(bioReady && inspection?.biometric_requires_fido2);
+  byId(buttonId).textContent = `Confirm with ${biometricName()} & ${actionVerb}`;
+  byId(submitId).classList.toggle("secondary", bioReady);
+  byId(submitId).classList.toggle("primary", !bioReady);
+}
+
+function openLookoutStepUpModal() {
   if (sessionState !== "unlocked") return;
-  try {
-    lookoutReport = (await invoke("audit_lookout")).report;
-    renderLookout();
-  } catch (error) { notify(friendlyError(error), true); }
+  configureStepUpBiometricBox(
+    "lookout-biometric-box",
+    "lookout-bio-fido-row",
+    "lookout-biometric-submit",
+    "Scan",
+    "step-up-lookout-submit"
+  );
+  openModal("step-up-lookout-modal", "step-up-lookout-form");
+}
+
+async function executeLookoutScan(useBiometric) {
+  if (sessionState !== "unlocked") return;
+  const authPayload = useBiometric
+    ? {
+        useBiometric: true,
+        currentPassword: null,
+        keyfilePaths: [],
+        useYubikey: Boolean(inspection?.biometric_requires_yubikey),
+        yubikeySerial: null,
+        fido2Pin: byId("lookout-bio-fido-pin").value || null
+      }
+    : {
+        useBiometric: false,
+        ...currentAuthArgs()
+      };
+  const response = await invoke("audit_lookout", authPayload);
+  lookoutReport = response.report;
+  closeModal();
+  if (currentView !== "lookout") showView("lookout", true);
+  renderLookout();
+  await refreshStatus();
+  notify("Full Lookout security scan complete.");
+}
+
+function accessKindLabel(kind) {
+  return ({
+    item_reveal: "Full item secrets",
+    secret_copy: "Copied secret",
+    secret_field_reveal: "Revealed secret field",
+    totp_code: "2FA code",
+    password_history: "Password history",
+    file_read: "Encrypted file",
+    metadata_scrape: "Item details"
+  })[kind] || "Accessed";
+}
+
+function harvestReasonLabel(reason) {
+  return ({
+    secret_burst: "rapid burst secret extraction",
+    secret_sustained: "sustained automated secret harvesting",
+    metadata_burst: "rapid automated item scraping"
+  })[reason] || "automated vault harvesting";
+}
+
+function renderHomeAdvisories() {
+  const container = byId("home-advisories");
+  if (!container) return;
+  clearChildren(container);
+  if (sessionState !== "unlocked" || !currentStatus) {
+    container.hidden = true;
+    return;
+  }
+  const incidents = Array.isArray(currentStatus.unacknowledged_harvest_incidents)
+    ? currentStatus.unacknowledged_harvest_incidents
+    : [];
+  const cards = [];
+
+  if (incidents.length > 0) {
+    const latest = incidents[incidents.length - 1];
+    const unrotated = latest.exposed_items.filter((entry) => !entry.rotated_since_incident).length;
+    const card = document.createElement("article");
+    card.className = "advisory-card advisory-critical";
+    const copy = document.createElement("div");
+    const badge = document.createElement("span");
+    badge.className = "advisory-pill danger-pill";
+    badge.textContent = "SECURITY INCIDENT";
+    const heading = document.createElement("strong");
+    heading.textContent = "Rapid automated access was blocked and your vault was cold-locked";
+    const detail = document.createElement("p");
+    detail.textContent = latest.exposed_items.length === 0
+      ? `Coyote stopped ${harvestReasonLabel(latest.reason)} before any prior items were exposed.`
+      : `${latest.exposed_items.length} item(s) were accessed in ${latest.window_seconds}s before Coyote cold-locked the vault (${unrotated} still awaiting secret rotation).`;
+    copy.append(badge, heading, detail);
+    const actions = document.createElement("div");
+    actions.className = "advisory-actions";
+    actions.append(
+      makeButton("Review Affected Items…", () => openHarvestIncidentModal(latest), "danger"),
+      makeButton("Acknowledge", async () => {
+        try {
+          await invoke("acknowledge_harvest_incident", { incidentId: latest.incident_id });
+          await refreshStatus();
+        } catch (error) { notify(friendlyError(error), true); }
+      }, "secondary")
+    );
+    card.append(copy, actions);
+    cards.push(card);
+  }
+
+  if (currentStatus.update_required_bytes) {
+    const card = document.createElement("article");
+    card.className = "advisory-card advisory-warning";
+    const copy = document.createElement("div");
+    const heading = document.createElement("strong");
+    heading.textContent = "Vault Data Folder format update available";
+    const detail = document.createElement("p");
+    detail.textContent = "This vault folder uses a newer Coyote storage format. Update Coyote to continue syncing.";
+    copy.append(heading, detail);
+    card.append(copy);
+    cards.push(card);
+  } else if (currentStatus.lookout_scan_overdue) {
+    const card = document.createElement("article");
+    card.className = "advisory-card advisory-nudge";
+    const copy = document.createElement("div");
+    const badge = document.createElement("span");
+    badge.className = "advisory-pill";
+    badge.textContent = "6-MONTH CHECKUP";
+    const heading = document.createElement("strong");
+    heading.textContent = "Run a local Lookout password checkup";
+    const detail = document.createElement("p");
+    detail.textContent = currentStatus.last_lookout_at_unix != null
+      ? "It has been over 6 months since your last full Lookout scan. Check for reused or expiring credentials in a few seconds."
+      : "You have not run a full Lookout scan in the past 6 months. Everything stays encrypted and runs locally on this device.";
+    copy.append(badge, heading, detail);
+    const actions = document.createElement("div");
+    actions.className = "advisory-actions";
+    actions.append(
+      makeButton("Run Full Scan…", () => openLookoutStepUpModal(), "primary"),
+      makeButton("Remind me in 30 days", async () => {
+        try {
+          await invoke("snooze_lookout_nudge");
+          await refreshStatus();
+        } catch (error) { notify(friendlyError(error), true); }
+      }, "secondary")
+    );
+    card.append(copy, actions);
+    cards.push(card);
+  }
+
+  if (cards.length === 0) {
+    container.hidden = true;
+    return;
+  }
+  for (const card of cards) container.append(card);
+  container.hidden = false;
+}
+
+function openHarvestIncidentModal(incident) {
+  if (!incident) return;
+  activeIncidentId = incident.incident_id;
+  const when = new Date(incident.detected_at_unix * 1000).toLocaleString();
+  byId("harvest-incident-summary").textContent = `Detected on ${when} (${harvestReasonLabel(incident.reason)} within ${incident.window_seconds}s). Coyote immediately cold-locked the vault and wiped soft-lock session keys.`;
+  const blocked = byId("harvest-incident-blocked");
+  if (incident.blocked_target_title) {
+    blocked.hidden = false;
+    blocked.textContent = `Blocked before returning secret: "${incident.blocked_target_title}"`;
+  } else {
+    blocked.hidden = true;
+    blocked.textContent = "";
+  }
+  const list = byId("harvest-incident-list");
+  clearChildren(list);
+  if (!incident.exposed_items.length) {
+    const empty = document.createElement("p");
+    empty.className = "subtle-tip";
+    empty.textContent = "No items were returned prior to the cold lock.";
+    list.append(empty);
+  } else {
+    for (const item of incident.exposed_items) {
+      const row = document.createElement("div");
+      row.className = "incident-row";
+      const info = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = item.title;
+      const meta = document.createElement("small");
+      meta.textContent = `${accessKindLabel(item.access_kind)} · ${new Date(item.accessed_at_unix * 1000).toLocaleTimeString()}`;
+      info.append(title, meta);
+      const right = document.createElement("div");
+      right.className = "incident-row-actions";
+      const badge = makeBadge(item.rotated_since_incident ? "Rotated ✓" : "Rotate secret");
+      badge.classList.toggle("ready-badge", Boolean(item.rotated_since_incident));
+      badge.classList.toggle("warning-badge", !item.rotated_since_incident);
+      right.append(badge);
+      if (!item.is_file && allItems.some((entry) => entry.id === item.id)) {
+        right.append(makeButton("Open Item", async () => {
+          closeModal();
+          setActiveScope("all");
+          await selectItem(item.id);
+        }, "secondary"));
+      }
+      row.append(info, right);
+      list.append(row);
+    }
+  }
+  openModal("harvest-incident-modal");
+}
+
+function exportExtensionForFormat(format) {
+  return format === "1pux" ? "1pux" : format === "csv" ? "csv" : "kdbx";
+}
+
+function exportApiFormat(format) {
+  return format === "1pux" ? "one_pux" : format === "csv" ? "csv" : "kdbx";
+}
+
+function syncExportModalFormat() {
+  const format = byId("export-format").value;
+  const isKdbx = format === "kdbx";
+  byId("export-kdbx-fields").hidden = !isKdbx;
+  byId("export-plaintext-fields").hidden = isKdbx;
+  const currentPath = pathValue("export-out-path");
+  if (currentPath) {
+    const ext = exportExtensionForFormat(format);
+    const updated = currentPath.replace(/\.(kdbx|1pux|csv)$/i, `.${ext}`);
+    setPathInput("export-out-path", updated);
+  }
+}
+
+function openExportVaultModal() {
+  if (sessionState !== "unlocked") return;
+  byId("export-format").value = "kdbx";
+  byId("export-kdbx-password").value = "";
+  byId("export-kdbx-confirm").value = "";
+  byId("export-plaintext-ack").checked = false;
+  byId("export-include-trashed").checked = false;
+  setPathInput("export-out-path", "");
+  syncExportModalFormat();
+  configureStepUpBiometricBox(
+    "export-biometric-box",
+    "export-bio-fido-row",
+    "export-biometric-submit",
+    "Export",
+    "export-vault-submit"
+  );
+  openModal("export-vault-modal", "export-vault-form");
+}
+
+async function executeVaultExport(useBiometric) {
+  if (sessionState !== "unlocked") return;
+  const uiFormat = byId("export-format").value;
+  const outPath = pathValue("export-out-path");
+  if (!outPath) {
+    throw new Error("Choose where to save the vault export outside your Vault Data Folder.");
+  }
+  let kdbxPassword = null;
+  if (uiFormat === "kdbx") {
+    const first = byId("export-kdbx-password").value;
+    const second = byId("export-kdbx-confirm").value;
+    if (!first) throw new Error("Enter a password to encrypt the KeePass (.kdbx) archive.");
+    if (first !== second) throw new Error("The KDBX archive password entries do not match.");
+    kdbxPassword = first;
+  } else if (!byId("export-plaintext-ack").checked) {
+    throw new Error("Confirm that you understand .1pux and .csv exports are unencrypted on disk.");
+  }
+  const authPayload = useBiometric
+    ? {
+        useBiometric: true,
+        currentPassword: null,
+        keyfilePaths: [],
+        useYubikey: Boolean(inspection?.biometric_requires_yubikey),
+        yubikeySerial: null,
+        fido2Pin: byId("export-bio-fido-pin").value || null
+      }
+    : {
+        useBiometric: false,
+        ...currentAuthArgs()
+      };
+  const response = await invoke("export_vault", {
+    ...authPayload,
+    format: exportApiFormat(uiFormat),
+    outPath,
+    kdbxPassword,
+    includeTrashed: byId("export-include-trashed").checked
+  });
+  const report = response.report;
+  closeModal();
+  await refreshStatus();
+  notify(
+    report.encrypted
+      ? `Encrypted KDBX 4.0 export saved (${report.exported_items} item(s), ${report.exported_files} file(s)).`
+      : `Export saved (${report.exported_items} item(s)). Securely delete this unencrypted file after migration.`
+  );
 }
 
 function generateSecret() {
@@ -3174,7 +3508,7 @@ async function executeQuickAccess(action) {
     if (result.command === "generator") openGenerator();
     if (result.command === "ssh") { openItemComposer("ssh_key"); await generateSshKey(); }
     if (result.command === "import") open1PuxImport();
-    if (result.command === "lookout") showView("lookout");
+    if (result.command === "lookout") { showView("lookout"); openLookoutStepUpModal(); }
     if (result.command === "mini") await toggleCompactWindow();
     if (result.command === "lock") byId("lock-button").click();
     return;
@@ -3420,7 +3754,50 @@ byId("mini-pin-toggle").addEventListener("click", async () => {
   miniAlwaysOnTop = !miniAlwaysOnTop;
   try { await invoke("set_quick_access_window", { compact: true, alwaysOnTop: miniAlwaysOnTop }); byId("mini-pin-toggle").textContent = miniAlwaysOnTop ? "Pinned on top" : "Pin on top"; } catch (error) { miniAlwaysOnTop = !miniAlwaysOnTop; notify(friendlyError(error), true); }
 });
-byId("run-lookout").addEventListener("click", runLookout);
+byId("run-lookout").addEventListener("click", openLookoutStepUpModal);
+byId("lookout-biometric-submit").addEventListener("click", async () => {
+  const button = byId("lookout-biometric-submit");
+  button.disabled = true;
+  try { await executeLookoutScan(true); } catch (error) { notify(friendlyError(error), true); } finally { button.disabled = false; }
+});
+byId("step-up-lookout-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await runForm(event.target, "Scanning vault…", () => executeLookoutScan(false));
+});
+byId("acknowledge-incident-button").addEventListener("click", async () => {
+  if (!activeIncidentId) return;
+  const targetId = activeIncidentId;
+  try {
+    await invoke("acknowledge_harvest_incident", { incidentId: targetId });
+    closeModal();
+    await refreshStatus();
+    notify("Security incident acknowledged.");
+  } catch (error) { notify(friendlyError(error), true); }
+});
+byId("export-vault-open").addEventListener("click", openExportVaultModal);
+byId("export-format").addEventListener("change", syncExportModalFormat);
+byId("choose-export-path").addEventListener("click", async () => {
+  const ext = exportExtensionForFormat(byId("export-format").value);
+  const button = byId("choose-export-path");
+  button.disabled = true;
+  try {
+    const selected = await invoke("choose_save_file", {
+      defaultName: `coyote-export.${ext}`,
+      prompt: `Choose where to save your .${ext} export (outside your Vault Data Folder)`,
+      enforceDefaultExtension: true
+    });
+    if (selected) setPathInput("export-out-path", selected);
+  } catch (error) { notify(friendlyError(error), true); } finally { button.disabled = false; }
+});
+byId("export-biometric-submit").addEventListener("click", async () => {
+  const button = byId("export-biometric-submit");
+  button.disabled = true;
+  try { await executeVaultExport(true); } catch (error) { notify(friendlyError(error), true); } finally { button.disabled = false; }
+});
+byId("export-vault-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await runForm(event.target, "Exporting vault…", () => executeVaultExport(false));
+});
 
 byId("inspector-export-public").addEventListener("click", async () => {
   if (!currentItem?.details?.public_key) return;

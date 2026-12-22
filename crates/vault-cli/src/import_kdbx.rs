@@ -1387,4 +1387,161 @@ mod tests {
         kdbx3.extend_from_slice(b"\r\n\r\n");
         assert!(validate_kdbx_outer_header(&kdbx3).is_err());
     }
+
+    #[test]
+    fn kdbx4_export_opens_in_keepass_crate_and_roundtrips_entries_totp_history_and_attachments() {
+        use coyote_vault_core::{
+            envelope::{CustomField, CustomFieldKind, ItemType},
+            files::NewFileInput,
+        };
+        use coyote_vault_daemon::{
+            ExportFormat,
+            export_vault::{ExportVaultOptions, export_vault_to_path},
+        };
+
+        let directory = TempDir::new().unwrap();
+        let vault_path = directory.path().join("source.vault");
+        let export_path = directory.path().join("exported.kdbx");
+        let factor = derive_keyfile_slices_factor(&[
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ])
+        .unwrap();
+        let master_pw = SecretString::from("coyote-master-password".to_owned());
+        let kdf = KdfParams::new_for_testing().unwrap();
+        let mut vault = Vault::init_with_enrollment(
+            &vault_path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &master_pw,
+                keyfile_factor: &factor,
+                yubikey: None,
+                kdf_params: kdf.clone(),
+            },
+        )
+        .unwrap();
+
+        let folder_id = vault.create_personal_folder("Cloud Ops").unwrap();
+        let mut login = VaultRecord {
+            kind: RecordKind::Real,
+            revision: 1,
+            title: "Production Bastion".into(),
+            username: "root".into(),
+            password: "FirstBastionPassword!1".into(),
+            item_type: ItemType::Login,
+            totp: Some(OTP.into()),
+            details: None,
+            custom_fields: vec![CustomField {
+                label: "Cluster".into(),
+                kind: CustomFieldKind::Hidden,
+                value: "us-west-prod-01".into(),
+            }],
+            password_history: Vec::new(),
+            history_cleared_hlc: coyote_vault_core::sync::HlcTimestamp::default(),
+            url: Some("https://bastion.example.com".into()),
+            notes: Some("Emergency SSH jump host".into()),
+            updated_at_unix: 1_700_000_100,
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: Some(folder_id),
+            tags: vec!["ops".into()],
+            trashed_at_unix: None,
+            hlc: coyote_vault_core::sync::HlcTimestamp::default(),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+        };
+        let item_id = vault.add_item(&login).unwrap();
+        login.password = ENTRY_PASSWORD.into();
+        login.updated_at_unix = 1_700_000_200;
+        vault.update_item(&item_id, &login).unwrap();
+
+        vault
+            .add_file(NewFileInput {
+                filename: "bastion-ca.pem".into(),
+                mime_type: "application/x-pem-file".into(),
+                notes: None,
+                updated_at_unix: 1_700_000_200,
+                folder_id: None,
+                parent_id: Some(item_id),
+                bytes: b"-----BEGIN CERTIFICATE-----\nKDBX4TEST\n-----END CERTIFICATE-----\n",
+            })
+            .unwrap();
+
+        let mut trashed = login.clone();
+        trashed.title = "Old Staging Login".into();
+        trashed.personal_folder_id = None;
+        let trashed_id = vault.add_item(&trashed).unwrap();
+        vault.trash_item(&trashed_id).unwrap();
+
+        let report = export_vault_to_path(
+            &mut vault,
+            ExportVaultOptions {
+                format: ExportFormat::Kdbx,
+                out_path: &export_path,
+                kdbx_password: Some(KDBX_PASSWORD),
+                kdf_params: &kdf,
+                include_trashed: true,
+                now_unix: 1_700_000_300,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.exported_items, 2);
+        assert_eq!(report.exported_files, 1);
+        assert_eq!(report.exported_folders, 1);
+        assert!(report.encrypted);
+
+        let raw = std::fs::read(&export_path).unwrap();
+        validate_kdbx_outer_header(&raw).unwrap();
+        assert!(
+            !raw.windows(ENTRY_PASSWORD.len())
+                .any(|w| w == ENTRY_PASSWORD.as_bytes()),
+            "KDBX export must encrypt entry passwords"
+        );
+
+        // Wrong KDBX password must fail closed.
+        assert!(
+            Database::open(
+                &mut Cursor::new(raw.as_slice()),
+                DatabaseKey::new().with_password("wrong-kdbx-password"),
+            )
+            .is_err()
+        );
+
+        // Real KDBX password opens cleanly in third-party `keepass` crate AND re-imports via Coyote!
+        let opened = Database::open(
+            &mut Cursor::new(raw.as_slice()),
+            DatabaseKey::new().with_password(KDBX_PASSWORD),
+        )
+        .unwrap();
+        assert_eq!(opened.meta.database_name.as_deref(), Some("Coyote Export"));
+
+        let kdbx_secret = SecretString::from(KDBX_PASSWORD.to_owned());
+        let without_trash =
+            extract_kdbx_with_credentials(&export_path, Some(&kdbx_secret), None, false).unwrap();
+        assert_eq!(without_trash.records.len(), 1);
+        assert_eq!(without_trash.skipped_recycle_bin, 1);
+        assert_eq!(without_trash.imported_attachments, 1);
+        assert_eq!(
+            without_trash.records[0].title,
+            "Cloud Ops / Production Bastion"
+        );
+        assert_eq!(without_trash.records[0].password, ENTRY_PASSWORD);
+        assert_eq!(without_trash.records[0].totp.as_deref(), Some(OTP));
+        assert!(
+            without_trash.records[0]
+                .notes
+                .as_deref()
+                .unwrap()
+                .contains("Cluster: us-west-prod-01")
+        );
+        assert_eq!(without_trash.attachments[0][0].0, "bastion-ca.pem");
+        assert_eq!(
+            without_trash.attachments[0][0].1.as_slice(),
+            b"-----BEGIN CERTIFICATE-----\nKDBX4TEST\n-----END CERTIFICATE-----\n"
+        );
+
+        let with_trash =
+            extract_kdbx_with_credentials(&export_path, Some(&kdbx_secret), None, true).unwrap();
+        assert_eq!(with_trash.records.len(), 2);
+    }
 }

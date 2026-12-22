@@ -397,7 +397,10 @@ impl DesktopState {
         match channel.read_response_detailed(0) {
             Ok(response) => Ok(response),
             Err(DaemonClientError::Remote { kind, message }) => {
-                if kind == DaemonErrorKind::UpdateRequired {
+                if kind == DaemonErrorKind::HarvestLocked {
+                    self.scrub_active_clipboard();
+                    Err("Security alert: Rapid automated secret access was blocked and your vault was cold-locked. Unlock with your Master Password to review potentially exposed items.".to_owned())
+                } else if kind == DaemonErrorKind::UpdateRequired {
                     Err(UPDATE_REQUIRED_BANNER.to_owned())
                 } else {
                     Err(command_error(DaemonClientError::Remote { kind, message }))
@@ -3544,9 +3547,159 @@ async fn inspect_ssh_key(
     })
 }
 
+fn step_up_auth_from_args(
+    state: &DesktopState,
+    use_biometric: bool,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<coyote_vault_daemon::StepUpAuth, String> {
+    if use_biometric {
+        return Ok(coyote_vault_daemon::StepUpAuth::Biometric {
+            yubikey_serial,
+            fido2_pin: fido2_pin.map(|pin| secret(pin, true)).transpose()?,
+        });
+    }
+    let current_password = current_password
+        .ok_or_else(|| "Master Password is required for step-up confirmation".to_owned())?;
+    let default_keyfile = state.default_keyfile_path(None, &keyfile_paths);
+    let credentials = credentials(
+        state,
+        current_password,
+        keyfile_paths,
+        default_keyfile,
+        use_yubikey,
+        yubikey_serial,
+        fido2_pin,
+    )?;
+    Ok(coyote_vault_daemon::StepUpAuth::HumanCredentials { credentials })
+}
+
+fn validate_export_write_path(
+    state: &DesktopState,
+    value: PathBuf,
+    format: coyote_vault_daemon::ExportFormat,
+) -> Result<PathBuf, String> {
+    let candidate = path(value)?;
+    if candidate.symlink_metadata().is_ok() {
+        return Err("refusing to overwrite an existing file".into());
+    }
+    let file_name = candidate
+        .file_name()
+        .ok_or_else(|| "export path must include a file name".to_owned())?;
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| "export path must include a parent directory".to_owned())?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(command_error)?;
+    if !canonical_parent.is_dir() {
+        return Err("export parent must be a directory".into());
+    }
+    let resolved = canonical_parent.join(file_name);
+    if resolved.symlink_metadata().is_ok() {
+        return Err("refusing to overwrite an existing file".into());
+    }
+    coyote_vault_daemon::export_vault::validate_export_extension(&resolved, format)
+        .map_err(command_error)?;
+    reject_path_inside_data_dirs(state, &resolved, None, "Vault export")?;
+    for root in [&state.runtime_dir, &state.state_dir] {
+        if path_overlaps_root(&resolved, root) || path_overlaps_root(&candidate, root) {
+            return Err("export destination overlaps protected daemon state".into());
+        }
+    }
+    Ok(resolved)
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
-async fn audit_lookout(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
-    desktop_command!(state, { send(&state, DaemonRequest::AuditLookout) })
+async fn audit_lookout(
+    state: State<'_, DesktopState>,
+    use_biometric: bool,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let auth = step_up_auth_from_args(
+            &state,
+            use_biometric,
+            current_password,
+            keyfile_paths,
+            use_yubikey,
+            yubikey_serial,
+            fido2_pin,
+        )?;
+        send(&state, DaemonRequest::AuditLookout { auth })
+    })
+}
+
+#[tauri::command]
+async fn snooze_lookout_nudge(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::SnoozeLookoutNudge) })
+}
+
+#[tauri::command]
+async fn acknowledge_harvest_incident(
+    state: State<'_, DesktopState>,
+    incident_id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::AcknowledgeHarvestIncident { incident_id },
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn export_vault(
+    state: State<'_, DesktopState>,
+    use_biometric: bool,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    format: coyote_vault_daemon::ExportFormat,
+    out_path: PathBuf,
+    kdbx_password: Option<SensitiveString>,
+    include_trashed: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let out_path = validate_export_write_path(&state, out_path, format)?;
+        let kdbx_password = match format {
+            coyote_vault_daemon::ExportFormat::Kdbx => {
+                let password = kdbx_password.ok_or_else(|| {
+                    "KeePass (.kdbx) export requires an archive password".to_owned()
+                })?;
+                Some(secret(password, false)?)
+            }
+            _ => None,
+        };
+        let auth = step_up_auth_from_args(
+            &state,
+            use_biometric,
+            current_password,
+            keyfile_paths,
+            use_yubikey,
+            yubikey_serial,
+            fido2_pin,
+        )?;
+        send(
+            &state,
+            DaemonRequest::ExportVaultToPath {
+                auth,
+                format,
+                out_path,
+                kdbx_password,
+                include_trashed,
+            },
+        )
+    })
 }
 
 #[tauri::command]
@@ -3776,6 +3929,9 @@ pub fn run() -> Result<(), tauri::Error> {
             generate_ssh_key,
             inspect_ssh_key,
             audit_lookout,
+            snooze_lookout_nudge,
+            acknowledge_harvest_incident,
+            export_vault,
             set_distress_pin,
             clear_distress_pin,
             revoke_slot

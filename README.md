@@ -56,6 +56,9 @@ cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --
 - **Biometric & Hardware Unlock:** Touch ID, Windows Hello, Linux fingerprint/Polkit, YubiKey OTP, and FIDO2 `hmac-secret` add convenience or hardware presence without weakening the mandatory 512-bit Device Key.
 - **Rich Vault Items & Live 2FA:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, live RFC 6238 TOTP codes, and 20-entry CRDT password history.
 - **Encrypted Files & Uniform `512 KiB` (`Quantum: 8`) Blind Object Pool:** Store standalone files or login attachments (up to 4 MiB each). Personal and shared sync channels use flat `<blind_channel_id>/<object_id>.bin` pools of magic-free, uniformly sized `512 KiB` (`524,288`-byte) objects quantized to multiples of `8` with at least `3` pure CSPRNG chaff objects (`4 MiB` initial pool) and forward-compatible `u32` `object_bytes` anchors. Cloud providers cannot distinguish Setup Capsules, batched CRDT delta shards, checkpoints, content-addressed attachment slices, and decoys by filename, subdirectory, or byte length.
+- **Anti-Harvesting Velocity Guard & Compromised-Item Forensics:** Because Coyote decrypts records on demand without holding a decrypted vault blob in RAM, `coyoted` monitors sliding-window item and secret access velocity (`10s` burst / `60s` sustained secret windows + `5s` automated metadata-scraping window, grouped by logical item so viewing multiple fields, TOTP codes, or attachments on one item never causes false positives). If a compromised browser extension or hijacked client attempts rapid vault harvesting, Coyote blocks the triggering item before returning its secret, persists a `DEK`-encrypted forensic incident listing potentially exposed items (automatically tracking `Rotated ✓` as you update passwords or files), scrubs active OS clipboards, and immediately **Cold-Locks** the vault (dropping both `Vault` and `SoftCapsule`).
+- **Step-Up Full-Vault Operations & Sparse Homepage Advisories:** Full-vault operations (`Lookout` password health audits and full-vault `Export`) never auto-run unprompted—they require explicit user initiation plus Touch ID / Windows Hello / Linux Polkit presence or Master Password + `.key` confirmation. A quiet Homepage Advisory section stays completely hidden during normal use and surfaces alerts sparingly when needed (such as an anti-harvesting cold-lock incident or a gentle 6-month Lookout checkup reminder with 30-day snooze).
+- **Portable Multi-Format Import & Export (`.kdbx`, `.1pux`, `.csv`):** Import from KeePass (`.kdbx`) and 1Password (`.1pux`), or export your vault anytime in encrypted **KeePass KDBX 4.0** (`Argon2id` + `ChaCha20` + `HMAC-SHA256` block stream + attachments), **1Password `.1pux`** (full folder/link/history/attachment graph), or **RFC 4180 `.csv`**—strictly isolated outside synced Vault Data Folders.
 - **Emergency Distress PIN:** An optional, human-verified duress PIN cold-locks the session, deletes OS Keychain slot keys, biometric secrets/files, and local `.key` files, clears local relay tokens, pauses directory watching, optionally shreds local SQLite unlock headers (`PRAGMA secure_delete = ON` + `WAL` truncation), self-destructs its own verifier, and returns a standard authentication error—while never touching the Vault Data Folder so recovery remains available on a clean device with `CYQ1` + Master Password.
 - **Zero-Knowledge UI Boundary:** The desktop WebView never holds the Master Vault Key or a SQLite handle; secrets are decrypted on demand by `coyoted` and scrubbed on lock, close, or a configurable clipboard timeout.
 
@@ -177,7 +180,11 @@ coyote file save <FILE_UUID> --out ./verified-document.pdf
 coyote file replace <FILE_UUID> ./new-document.pdf
 coyote file delete <FILE_UUID>
 
-# Migrate from KeePass / KeePassXC (.kdbx) or 1Password (.1pux)
+# Migrate or export (.kdbx v4.0 encrypted, 1Password .1pux, or RFC 4180 .csv) & run step-up Lookout audits
+coyote lookout [--biometric]
+coyote export --format kdbx --out ./coyote-backup.kdbx [--include-trashed] [--biometric]
+coyote export --format 1pux --out ./coyote-export.1pux [--include-trashed] [--biometric]
+coyote export --format csv --out ./coyote-export.csv [--include-trashed] [--biometric]
 coyote import-kdbx Passwords.kdbx [--kdbx-key-file key.bin] [--dry-run] [--include-recycle-bin]
 coyote import-1pux Export.1pux [--dry-run] [--skip-archived] [--skip-trashed]
 

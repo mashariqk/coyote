@@ -3166,7 +3166,13 @@ fn test_personal_folder_ssh_lookout_and_targeted_secret_ipc() {
         DaemonResponse::SecretValue { ref value } if value.as_str() == "ipc entry secret"
     ));
     assert!(matches!(
-        client.request(&DaemonRequest::AuditLookout).unwrap(),
+        client
+            .request(&DaemonRequest::AuditLookout {
+                auth: coyote_vault_daemon::StepUpAuth::HumanCredentials {
+                    credentials: credentials(directory.path()),
+                },
+            })
+            .unwrap(),
         DaemonResponse::Lookout { ref report } if report.health_score <= 100
     ));
     assert!(matches!(
@@ -3182,7 +3188,11 @@ fn test_personal_folder_ssh_lookout_and_targeted_secret_ipc() {
     client
         .request(&DaemonRequest::Lock { hard: false })
         .unwrap();
-    assert_authentication_failed(client.request(&DaemonRequest::AuditLookout));
+    assert_authentication_failed(client.request(&DaemonRequest::AuditLookout {
+        auth: coyote_vault_daemon::StepUpAuth::HumanCredentials {
+            credentials: credentials(directory.path()),
+        },
+    }));
     assert_authentication_failed(client.request(&DaemonRequest::GenerateSshKey { comment: None }));
     assert_authentication_failed(client.request(&DaemonRequest::CopyItemSecret {
         id: item_id,
@@ -4673,7 +4683,13 @@ fn test_lookout_ipc_detects_actionable_issues_without_secret_leakage() {
     client
         .request(&DaemonRequest::TrashItem { id: trashed })
         .unwrap();
-    let response = client.request(&DaemonRequest::AuditLookout).unwrap();
+    let response = client
+        .request(&DaemonRequest::AuditLookout {
+            auth: coyote_vault_daemon::StepUpAuth::HumanCredentials {
+                credentials: credentials(directory.path()),
+            },
+        })
+        .unwrap();
     let report = match &response {
         DaemonResponse::Lookout { report } => report,
         _ => unreachable!(),
@@ -5564,4 +5580,540 @@ fn test_keyfile_inside_data_dir_rejected_and_bulk_mutations_batch_into_single_de
     let decoded =
         coyote_vault_core::sync::open_personal_objects(&channel_secrets, &frames).unwrap();
     assert_eq!(decoded.len(), 1);
+}
+
+#[test]
+fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_tracks_rotation() {
+    use coyote_vault_daemon::{
+        ExportFormat, LockReasonView, StepUpAuth,
+        protocol::{CopySecretField, CustomFieldInput, CustomFieldKind},
+    };
+
+    let directory = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let _server = DaemonServer::start(config(directory.path()), biometric.clone()).unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+
+    // Enroll persistent biometric slot so SoftCapsule is active on normal idle/soft locks.
+    client
+        .request(&DaemonRequest::EnrollBiometricSlot {
+            device_label: "Test MacBook".into(),
+            current: credentials(directory.path()),
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for idx in 1..=7 {
+        let id = match client
+            .request(&DaemonRequest::AddItem {
+                title: format!("Target Service {idx}"),
+                username: format!("user{idx}@example.com"),
+                password: SensitiveString::new(format!("UltraSecretPassword#{idx}!99")),
+                item_type: coyote_vault_core::envelope::ItemType::Login,
+                totp: Some(SensitiveString::new("JBSWY3DPEHPK3PXP")),
+                details: None,
+                custom_fields: vec![CustomFieldInput {
+                    label: "API Token".into(),
+                    kind: CustomFieldKind::Hidden,
+                    value: Some(SensitiveString::new(format!("tok_{idx}"))),
+                    existing_index: None,
+                }],
+                url: Some(format!("https://service{idx}.example")),
+                notes: Some("sensitive notes".into()),
+                folder_id: None,
+                favorite: idx == 1,
+                personal_folder_id: None,
+                tags: vec!["prod".into()],
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => unreachable!(),
+        };
+        ids.push(id);
+    }
+
+    // Attach two files to item #1 and verify heavy single-item activity never trips the guard.
+    let attach_src = directory.path().join("cert.pem");
+    fs::write(&attach_src, b"certificate-payload-bytes").unwrap();
+    let file_a = match client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: attach_src.clone(),
+            filename: "cert-a.pem".into(),
+            mime_type: "application/x-pem-file".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(ids[0]),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let file_b = match client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: attach_src,
+            filename: "cert-b.pem".into(),
+            mime_type: "application/x-pem-file".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(ids[0]),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    for _ in 0..4 {
+        client
+            .request(&DaemonRequest::GetItem {
+                id: ids[0],
+                reveal: true,
+            })
+            .unwrap();
+        client
+            .request(&DaemonRequest::CopyItemSecret {
+                id: ids[0],
+                field: CopySecretField::PrimarySecret,
+            })
+            .unwrap();
+        client
+            .request(&DaemonRequest::RevealItemSecret {
+                id: ids[0],
+                field: CopySecretField::CustomField { index: 0 },
+            })
+            .unwrap();
+        client
+            .request(&DaemonRequest::GenerateTotp { id: ids[0] })
+            .unwrap();
+    }
+    client
+        .request(&DaemonRequest::GetFileBytes { file_id: file_a })
+        .unwrap();
+    client
+        .request(&DaemonRequest::GetFileBytes { file_id: file_b })
+        .unwrap();
+
+    // Accessing distinct items #2..=#5 (bringing distinct secret subjects to 5) still succeeds.
+    for item_id in &ids[1..5] {
+        assert!(matches!(
+            client
+                .request_detailed(&DaemonRequest::CopyItemSecret {
+                    id: *item_id,
+                    field: CopySecretField::PrimarySecret,
+                })
+                .unwrap(),
+            DaemonResponse::SecretValue { .. }
+        ));
+    }
+
+    // Item #6 within the 10s burst window trips HarvestLocked BEFORE returning item #6's secret!
+    let sixth_err = client
+        .request_detailed(&DaemonRequest::CopyItemSecret {
+            id: ids[5],
+            field: CopySecretField::PrimarySecret,
+        })
+        .err()
+        .expect("sixth distinct item in burst window must cold-lock");
+    assert_eq!(sixth_err.kind(), Some(DaemonErrorKind::HarvestLocked));
+
+    // Verify immediate ColdLocked state, non-sensitive lock reason, and hidden incidents while locked.
+    let locked_status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(locked_status.state, SessionState::ColdLocked);
+    assert!(matches!(
+        locked_status.last_lock_reason,
+        Some(LockReasonView::HarvestGuard { .. })
+    ));
+    assert!(locked_status.unacknowledged_harvest_incidents.is_empty());
+
+    // Unlock with human factors and inspect the persisted encrypted HarvestIncident.
+    unlock_human(&client, directory.path());
+    let unlocked_status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert!(unlocked_status.last_lock_reason.is_none());
+    assert_eq!(unlocked_status.unacknowledged_harvest_incidents.len(), 1);
+    let incident = &unlocked_status.unacknowledged_harvest_incidents[0];
+    assert_eq!(incident.blocked_target_id, ids[5]);
+    assert_eq!(
+        incident.blocked_target_title.as_deref(),
+        Some("Target Service 6")
+    );
+    assert!(
+        incident
+            .exposed_items
+            .iter()
+            .all(|item| item.id != ids[5] && item.id != ids[6])
+    );
+    assert!(incident.exposed_items.iter().any(|item| item.id == ids[1]));
+
+    // Rotating item #2's password automatically marks it rotated in the incident report.
+    client
+        .request(&DaemonRequest::UpdateItem {
+            id: ids[1],
+            title: "Target Service 2".into(),
+            username: "user2@example.com".into(),
+            password: Some(SensitiveString::new("BrandNewRotatedPassword!2026")),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: Some("https://service2.example".into()),
+            notes: Some("sensitive notes".into()),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: vec!["prod".into()],
+        })
+        .unwrap();
+
+    let after_rotate = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    let rotated_ref = after_rotate.unacknowledged_harvest_incidents[0]
+        .exposed_items
+        .iter()
+        .find(|entry| entry.id == ids[1])
+        .unwrap();
+    assert!(rotated_ref.rotated_since_incident);
+
+    // Acknowledge dismisses the homepage incident banner.
+    client
+        .request(&DaemonRequest::AcknowledgeHarvestIncident {
+            incident_id: incident.incident_id,
+        })
+        .unwrap();
+    let after_ack = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert!(after_ack.unacknowledged_harvest_incidents.is_empty());
+    let _ = (
+        ExportFormat::Kdbx,
+        StepUpAuth::Biometric {
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+    );
+}
+
+#[test]
+fn test_step_up_lookout_and_multi_format_export_isolation_and_1pux_csv_roundtrip() {
+    use coyote_vault_daemon::{
+        ExportFormat, StepUpAuth,
+        protocol::{CardDetailsInput, CustomFieldInput, CustomFieldKind, ItemDetailsInput},
+    };
+
+    let src_dir = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let _server = DaemonServer::start(config(src_dir.path()), biometric.clone()).unwrap();
+    let src_client = client(src_dir.path());
+    initialize(&src_client, src_dir.path());
+
+    // StepUpAuth::Biometric is rejected when no biometric slot is enrolled on the vault.
+    assert_authentication_failed(src_client.request(&DaemonRequest::AuditLookout {
+        auth: StepUpAuth::Biometric {
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+    }));
+
+    // Wrong Master Password on StepUpAuth::HumanCredentials is rejected.
+    let mut bad_creds = credentials(src_dir.path());
+    bad_creds.master_password = SensitiveString::new("wrong-master-password");
+    assert_authentication_failed(src_client.request(&DaemonRequest::AuditLookout {
+        auth: StepUpAuth::HumanCredentials {
+            credentials: bad_creds,
+        },
+    }));
+
+    // Enroll biometric slot and verify Biometric Step-Up works for both Lookout and Export.
+    src_client
+        .request(&DaemonRequest::EnrollBiometricSlot {
+            device_label: "Touch ID".into(),
+            current: credentials(src_dir.path()),
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+
+    let personal_folder = match src_client
+        .request(&DaemonRequest::CreatePersonalFolder {
+            name: "Engineering".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::PersonalFolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+
+    let primary_login = match src_client
+        .request(&DaemonRequest::AddItem {
+            title: "GitHub Enterprise".into(),
+            username: "alice".into(),
+            password: SensitiveString::new("InitialGitHubSecret!111"),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: Some(SensitiveString::new(
+                "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub",
+            )),
+            details: None,
+            custom_fields: vec![CustomFieldInput {
+                label: "Recovery Code".into(),
+                kind: CustomFieldKind::Hidden,
+                value: Some(SensitiveString::new("rec-9988-7766")),
+                existing_index: None,
+            }],
+            url: Some("https://github.example.com".into()),
+            notes: Some("Primary engineering login\nLine two".into()),
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: Some(personal_folder),
+            tags: vec!["work".into(), "git".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    // Rotate item password once to populate password_history.
+    src_client
+        .request(&DaemonRequest::UpdateItem {
+            id: primary_login,
+            title: "GitHub Enterprise".into(),
+            username: "alice".into(),
+            password: Some(SensitiveString::new("CurrentGitHubSecret!222")),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: Some("https://github.example.com".into()),
+            notes: Some("Primary engineering login\nLine two".into()),
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: Some(personal_folder),
+            tags: vec!["work".into(), "git".into()],
+        })
+        .unwrap();
+
+    let _linked_card = match src_client
+        .request(&DaemonRequest::AddItem {
+            title: "Corporate Visa".into(),
+            username: String::new(),
+            password: SensitiveString::new(""),
+            item_type: coyote_vault_core::envelope::ItemType::PaymentCard,
+            totp: None,
+            details: Some(ItemDetailsInput::PaymentCard(CardDetailsInput {
+                cardholder_name: "Alice Khan".into(),
+                brand: Some("Visa".into()),
+                card_number: Some(SensitiveString::new("4242424242429876")),
+                expiry_month: Some(11),
+                expiry_year: Some(2031),
+                cvv: Some(SensitiveString::new("842")),
+                pin: Some(SensitiveString::new("9134")),
+                billing_zip: Some("78701".into()),
+            })),
+            custom_fields: vec![CustomFieldInput {
+                label: "Billing Portal".into(),
+                kind: CustomFieldKind::ItemLink,
+                value: Some(SensitiveString::new(primary_login.to_string())),
+                existing_index: None,
+            }],
+            url: None,
+            notes: Some("Corporate travel card".into()),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: vec!["finance".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    let attachment_input = src_dir.path().join("recovery-codes.txt");
+    fs::write(&attachment_input, b"backup-1\nbackup-2\n").unwrap();
+    src_client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: attachment_input,
+            filename: "recovery-codes.txt".into(),
+            mime_type: "text/plain".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(primary_login),
+        })
+        .unwrap();
+
+    // Biometric Step-Up Lookout succeeds and stamps last_lookout_at_unix on DaemonStatus.
+    src_client
+        .request(&DaemonRequest::AuditLookout {
+            auth: StepUpAuth::Biometric {
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+        })
+        .unwrap();
+    let status = match src_client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert!(status.last_lookout_at_unix.is_some());
+    assert!(status.last_lookout_health_score.is_some());
+    assert!(!status.lookout_scan_overdue);
+
+    // Path isolation: exporting inside Vault Data Folder or state_dir is strictly rejected.
+    let active_data_dir = status.data_dir.unwrap();
+    assert!(
+        src_client
+            .request(&DaemonRequest::ExportVaultToPath {
+                auth: StepUpAuth::Biometric {
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+                format: ExportFormat::OnePux,
+                out_path: active_data_dir.join("leak.1pux"),
+                kdbx_password: None,
+                include_trashed: false,
+            })
+            .is_err()
+    );
+    assert!(
+        src_client
+            .request(&DaemonRequest::ExportVaultToPath {
+                auth: StepUpAuth::Biometric {
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+                format: ExportFormat::Csv,
+                out_path: src_dir.path().join("state").join("leak.csv"),
+                kdbx_password: None,
+                include_trashed: false,
+            })
+            .is_err()
+    );
+
+    // Export .1pux and .csv to a separate export folder.
+    let export_dir = TempDir::new().unwrap();
+    let onepux_path = export_dir.path().join("coyote-export.1pux");
+    let csv_path = export_dir.path().join("coyote-export.csv");
+
+    let onepux_report = match src_client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: StepUpAuth::Biometric {
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            format: ExportFormat::OnePux,
+            out_path: onepux_path.clone(),
+            kdbx_password: None,
+            include_trashed: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultExported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(onepux_report.exported_items, 2);
+    assert_eq!(onepux_report.exported_files, 1);
+    assert_eq!(onepux_report.exported_folders, 1);
+    assert!(!onepux_report.encrypted);
+
+    let csv_report = match src_client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: StepUpAuth::HumanCredentials {
+                credentials: credentials(src_dir.path()),
+            },
+            format: ExportFormat::Csv,
+            out_path: csv_path.clone(),
+            kdbx_password: None,
+            include_trashed: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultExported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(csv_report.exported_items, 2);
+    let csv_text = fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_text.starts_with("folder,favorite,trashed,type,title,username,password,url,totp,notes,tags,type_details,custom_fields,updated_at_unix\r\n"));
+    assert!(csv_text.contains("GitHub Enterprise"));
+    assert!(csv_text.contains("CurrentGitHubSecret!222"));
+    assert!(csv_text.contains("\"Primary engineering login\nLine two\""));
+
+    // Import the exported .1pux into a completely fresh second vault and verify 100% graph fidelity!
+    let dst_dir = TempDir::new().unwrap();
+    let _dst_server = DaemonServer::start(
+        config(dst_dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let dst_client = client(dst_dir.path());
+    initialize(&dst_client, dst_dir.path());
+
+    let import_report = match dst_client
+        .request(&DaemonRequest::Import1PuxFromPath {
+            input_path: onepux_path,
+            include_archived: true,
+            include_trashed: true,
+            create_vault_folders: true,
+            dry_run: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::OnePuxImported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(import_report.imported_items, 2);
+    assert_eq!(import_report.created_folders, 1);
+    assert_eq!(import_report.resolved_links, 1);
+    assert_eq!(import_report.imported_attachments, 1);
+
+    let dst_items = match dst_client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => items.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(dst_items.len(), 2);
+    let imported_gh = dst_items
+        .iter()
+        .find(|i| i.title == "GitHub Enterprise")
+        .unwrap();
+    assert!(imported_gh.favorite);
+    assert!(imported_gh.has_totp);
+    assert_eq!(imported_gh.attachment_count, 1);
+    let full_gh = match dst_client
+        .request(&DaemonRequest::GetItem {
+            id: imported_gh.id,
+            reveal: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => (**item).clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        full_gh.password.as_ref().map(SensitiveString::as_str),
+        Some("CurrentGitHubSecret!222")
+    );
+    assert_eq!(
+        full_gh.notes.as_deref(),
+        Some("Primary engineering login\nLine two")
+    );
+    assert_eq!(full_gh.password_history_count, 1);
 }

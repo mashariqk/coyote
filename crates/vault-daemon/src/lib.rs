@@ -16,6 +16,7 @@
 
 pub mod biometrics;
 pub mod distress;
+pub mod export_vault;
 pub mod hardware;
 pub mod import_1pux;
 pub mod ipc;
@@ -26,16 +27,18 @@ pub mod session;
 pub mod sync_transport;
 
 pub use base64;
-pub use coyote_vault_core::{crypto, memory, recovery_qr, sync};
+pub use coyote_vault_core::{crypto, lookout, memory, recovery_qr, sync};
 pub use ipc::{DaemonClient, DaemonClientError, DaemonServer, ServerConfig};
 pub use profiles::{VaultProfileEntry, VaultProfileRegistry};
 pub use protocol::{
-    DaemonErrorKind, DaemonRequest, DaemonResponse, DaemonStatus, SessionState, VaultProfileView,
+    DaemonErrorKind, DaemonRequest, DaemonResponse, DaemonStatus, ExportFormat,
+    ExportVaultReportView, LockReasonView, SessionState, StepUpAuth, VaultProfileView,
     extract_valid_recovery_qr,
 };
 pub use secrecy;
 pub use serde;
 pub use session::{
-    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_LIFETIME_SECS, MAX_BIOMETRIC_RESUME_FAILURES,
+    AntiHarvestPolicy, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_LIFETIME_SECS,
+    MAX_BIOMETRIC_RESUME_FAILURES,
 };
 pub use zeroize::Zeroizing;

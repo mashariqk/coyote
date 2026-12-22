@@ -706,6 +706,14 @@ impl Vault {
             dirty_ids.push(attachment_id);
         }
         sync_engine::mark_dirty_many(&transaction, &self.dek, &dirty_ids)?;
+        if existing.password != updated.password
+            || existing.totp != updated.totp
+            || existing.details != updated.details
+            || existing.custom_fields != updated.custom_fields
+            || (existing.item_type == ItemType::SecureNote && existing.notes != updated.notes)
+        {
+            mark_incident_targets_rotated(&transaction, &self.dek, &[*id])?;
+        }
         churn_existing_chaff(
             &transaction,
             &self.dek,
@@ -926,6 +934,114 @@ impl Vault {
         Ok(report)
     }
 
+    /// Runs a full zero-knowledge [`crate::lookout::LookoutReport`] scan and atomically persists
+    /// the encrypted scan timestamp, health score, and issue count inside
+    /// `SlotsManifest.security_state`.
+    pub fn run_full_lookout_scan(
+        &mut self,
+        now_unix: i64,
+    ) -> Result<crate::lookout::LookoutReport, VaultError> {
+        let report = self.audit_lookout(now_unix)?;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        update_security_state(&transaction, &self.dek, |state| {
+            state.last_lookout_at_unix = Some(now_unix);
+            state.last_lookout_health_score = Some(report.health_score);
+            state.last_lookout_issue_count = Some(report.items.len());
+            state.lookout_nudge_snoozed_until_unix = None;
+        })?;
+        transaction.commit()?;
+        checkpoint(&self.conn)?;
+        Ok(report)
+    }
+
+    /// Reads the `DEK`-encrypted [`crate::lookout::VaultSecurityState`] from `SlotsManifest`.
+    pub fn security_state(&self) -> Result<crate::lookout::VaultSecurityState, VaultError> {
+        let header = read_header(&self.conn)?;
+        let slots = read_slots(&self.conn)?;
+        let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
+        Ok(manifest.security_state.clone())
+    }
+
+    /// Snoozes the 6-month Lookout checkup nudge for `30` days (`LOOKOUT_SNOOZE_INTERVAL_SECS`).
+    pub fn snooze_lookout_nudge(&mut self, now_unix: i64) -> Result<i64, VaultError> {
+        let until = now_unix.saturating_add(crate::lookout::LOOKOUT_SNOOZE_INTERVAL_SECS);
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        update_security_state(&transaction, &self.dek, |state| {
+            state.lookout_nudge_snoozed_until_unix = Some(until);
+        })?;
+        transaction.commit()?;
+        checkpoint(&self.conn)?;
+        Ok(until)
+    }
+
+    /// Records the completion timestamp of an authorized full-vault export inside `SlotsManifest`.
+    pub fn record_vault_export(&mut self, now_unix: i64) -> Result<(), VaultError> {
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        update_security_state(&transaction, &self.dek, |state| {
+            state.last_export_at_unix = Some(now_unix);
+        })?;
+        transaction.commit()?;
+        checkpoint(&self.conn)
+    }
+
+    /// Persists an anti-harvesting incident (`DEK`-encrypted inside `SlotsManifest`, bounded to the
+    /// most recent [`crate::lookout::MAX_RECORDED_HARVEST_INCIDENTS`] incidents) and checkpoints WAL.
+    pub fn record_harvest_incident(
+        &mut self,
+        mut incident: crate::lookout::HarvestIncident,
+    ) -> Result<(), VaultError> {
+        if incident.window_seconds == 0 {
+            incident.window_seconds = 1;
+        }
+        incident
+            .exposed_items
+            .truncate(crate::lookout::MAX_EXPOSED_ITEMS_PER_INCIDENT);
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        update_security_state(&transaction, &self.dek, |state| {
+            state.harvest_incidents.push(incident);
+            if state.harvest_incidents.len() > crate::lookout::MAX_RECORDED_HARVEST_INCIDENTS {
+                let excess =
+                    state.harvest_incidents.len() - crate::lookout::MAX_RECORDED_HARVEST_INCIDENTS;
+                state.harvest_incidents.drain(..excess);
+            }
+        })?;
+        transaction.commit()?;
+        checkpoint(&self.conn)
+    }
+
+    /// Marks an anti-harvesting incident acknowledged so it no longer surfaces on the homepage.
+    pub fn acknowledge_harvest_incident(
+        &mut self,
+        incident_id: &Uuid,
+        now_unix: i64,
+    ) -> Result<(), VaultError> {
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut matched = false;
+        update_security_state(&transaction, &self.dek, |state| {
+            for incident in &mut state.harvest_incidents {
+                if &incident.incident_id == incident_id {
+                    incident.acknowledged_at_unix = Some(now_unix);
+                    matched = true;
+                }
+            }
+        })?;
+        if !matched {
+            return Err(VaultError::Crypto("security incident not found"));
+        }
+        transaction.commit()?;
+        checkpoint(&self.conn)
+    }
+
     pub fn trash_item(&mut self, id: &Uuid) -> Result<u64, VaultError> {
         self.change_trash_state(id, RecordKind::Real, true, true)
     }
@@ -1111,6 +1227,7 @@ impl Vault {
             dirty_ids.push(id);
         }
         sync_engine::mark_dirty_many(&transaction, &self.dek, &dirty_ids)?;
+        mark_incident_targets_rotated(&transaction, &self.dek, &dirty_ids)?;
         churn_existing_chaff(
             &transaction,
             &self.dek,
@@ -1226,6 +1343,7 @@ impl Vault {
             }
         }
         sync_engine::mark_dirty_many(&transaction, &self.dek, &dirty_ids)?;
+        mark_incident_targets_rotated(&transaction, &self.dek, &dirty_ids)?;
         if has_attachments {
             let (block_header, pool_chaff, previous_block_total) =
                 block_snapshot.ok_or(VaultError::AuthenticationFailed)?;
@@ -2271,6 +2389,7 @@ impl Vault {
             insert_block_row(&transaction, block_id, envelope)?;
         }
         insert_or_update_record_row(&transaction, &self.dek, file_id, &record, true)?;
+        mark_incident_targets_rotated(&transaction, &self.dek, &[*file_id])?;
         for block_id in previous_ids {
             delete_block_row(&transaction, &block_id)?;
         }
@@ -2324,6 +2443,7 @@ impl Vault {
         let existing_chaff = next_chaff.len();
         insert_fresh_chaff(&transaction, &self.dek, &mut next_chaff, 2)?;
         insert_or_update_record_row(&transaction, &self.dek, file_id, &tombstone, true)?;
+        mark_incident_targets_rotated(&transaction, &self.dek, &[*file_id])?;
         churn_existing_chaff(&transaction, &self.dek, &mut next_chaff, existing_chaff, 1)?;
         let header = read_header(&transaction)?;
         let manifest = verify_blocks_manifest(&transaction, &self.dek, &header)?;
@@ -4325,7 +4445,47 @@ fn verify_slots_manifest(
             validate_slot_label(&metadata.label).map_err(|_| VaultError::AuthenticationFailed)?;
         }
     }
+    manifest.security_state.validate()?;
     Ok(manifest)
+}
+
+fn update_security_state(
+    conn: &Connection,
+    dek: &LockedKey,
+    mutate: impl FnOnce(&mut crate::lookout::VaultSecurityState),
+) -> Result<(), VaultError> {
+    let header = read_header(conn)?;
+    let slots = read_slots(conn)?;
+    let mut manifest = verify_slots_manifest(dek, &header, &slots)?;
+    mutate(&mut manifest.security_state);
+    manifest.security_state.validate()?;
+    refresh_slots_manifest(conn, dek, &header.identity_commitment(), &manifest)
+}
+
+fn mark_incident_targets_rotated(
+    conn: &Connection,
+    dek: &LockedKey,
+    target_ids: &[Uuid],
+) -> Result<(), VaultError> {
+    if target_ids.is_empty() {
+        return Ok(());
+    }
+    let header = read_header(conn)?;
+    let slots = read_slots(conn)?;
+    let mut manifest = verify_slots_manifest(dek, &header, &slots)?;
+    let mut changed = false;
+    for incident in &mut manifest.security_state.harvest_incidents {
+        for item in &mut incident.exposed_items {
+            if !item.rotated_since_incident && target_ids.contains(&item.id) {
+                item.rotated_since_incident = true;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        refresh_slots_manifest(conn, dek, &header.identity_commitment(), &manifest)?;
+    }
+    Ok(())
 }
 
 fn refresh_slots_manifest(
@@ -4471,6 +4631,11 @@ fn initialize_with_identity(
     let unlocked_slot_requires_keyfile = slot.factor_mask & FACTOR_KEYFILE != 0;
     let slots = vec![slot];
     let hash = slots_sha384(&slots);
+    let initial_created = if sync_state.channel_created_at_unix > 0 {
+        sync_state.channel_created_at_unix
+    } else {
+        created_at_unix
+    };
     let manifest = SlotsManifest {
         version: FORMAT_VERSION,
         recovery_seed: *recovery_seed.expose(),
@@ -4480,6 +4645,7 @@ fn initialize_with_identity(
             created_at_unix,
         }],
         sync_state: Box::new(sync_state),
+        security_state: crate::lookout::VaultSecurityState::new(initial_created),
     };
     let slots_manifest = wrap_slots_manifest(&dek, FORMAT_VERSION, &manifest, &commitment, &hash)?;
     let mut block_ids = Vec::with_capacity(BLOCK_BUCKET_QUANTUM);

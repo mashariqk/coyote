@@ -1292,6 +1292,13 @@ function createTauriHarness(doc) {
             last_sync_error: null,
             update_required_bytes: state.updateRequiredBytes,
             sync_capsule_rekey_pending: false,
+            last_lock_reason: state.lastLockReason || null,
+            last_lookout_at_unix: state.sessionState === "unlocked" ? state.lastLookoutAtUnix ?? null : null,
+            last_lookout_health_score: state.sessionState === "unlocked" ? state.lastLookoutHealthScore ?? null : null,
+            last_lookout_issue_count: state.sessionState === "unlocked" ? state.lastLookoutIssueCount ?? null : null,
+            lookout_scan_overdue: state.sessionState === "unlocked" && Boolean(state.lookoutScanOverdue),
+            unacknowledged_harvest_incidents:
+              state.sessionState === "unlocked" ? state.unacknowledgedIncidents || [] : [],
             distress_pin_configured: state.sessionState === "unlocked" && state.distressConfigured,
             distress_shreds_vault_headers: state.sessionState === "unlocked" && state.distressShreds,
           },
@@ -1531,6 +1538,10 @@ function createTauriHarness(doc) {
           fingerprint: "SHA256:mockfingerprint",
         };
       case "audit_lookout":
+        state.lastLookoutAtUnix = 1700002000;
+        state.lastLookoutHealthScore = 92;
+        state.lastLookoutIssueCount = 1;
+        state.lookoutScanOverdue = false;
         return {
           report: {
             health_score: 92,
@@ -1546,6 +1557,25 @@ function createTauriHarness(doc) {
                 issues: ["weak_password"],
               },
             ],
+          },
+        };
+      case "snooze_lookout_nudge":
+        state.lookoutScanOverdue = false;
+        return {};
+      case "acknowledge_harvest_incident":
+        state.unacknowledgedIncidents = (state.unacknowledgedIncidents || []).filter(
+          (entry) => entry.incident_id !== args.incidentId
+        );
+        return {};
+      case "export_vault":
+        return {
+          report: {
+            path: args.outPath,
+            format: args.format,
+            exported_items: state.items.filter((i) => args.includeTrashed || !i.trashed_at_unix).length,
+            exported_files: 1,
+            exported_folders: 1,
+            encrypted: args.format === "kdbx",
           },
         };
       case "import_1pux":
@@ -1675,6 +1705,9 @@ const windowStub = {
   print() {},
   addEventListener(type, cb, opts) {
     document.addEventListener(`window:${type}`, cb, opts);
+  },
+  dispatchEvent(event) {
+    return document.dispatchEvent(new DomEvent(`window:${event.type}`));
   },
 };
 
@@ -2002,11 +2035,28 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   await harness.flushAsync();
   assert.ok(harness.calls.some((c) => c.cmd === "invite_folder_member"));
 
-  // 7. Lookout View
+  // 7. Lookout View requires explicit Step-Up Auth (never auto-runs on view switch)
+  const lookoutCallsBeforeSwitch = harness.calls.filter((c) => c.cmd === "audit_lookout").length;
   document.querySelector('[data-view="lookout"]').click();
   await harness.flushAsync();
   assert.equal(byId("lookout-view").hidden, false);
+  assert.equal(byId("health-score").textContent, "—");
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "audit_lookout").length,
+    lookoutCallsBeforeSwitch
+  );
+  byId("run-lookout").click();
+  assert.equal(byId("step-up-lookout-modal").hidden, false);
+  assert.equal(
+    byId("current-auth-fields").closest("#step-up-lookout-form"),
+    byId("step-up-lookout-form")
+  );
+  byId("current-password").value = "correct horse battery staple";
+  byId("step-up-lookout-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("step-up-lookout-modal").hidden, true);
   assert.equal(byId("health-score").textContent, "92");
+  assert.ok(harness.calls.some((c) => c.cmd === "audit_lookout" && c.args.useBiometric === false));
 
   // 8. Security View: All 5 Unlock-Method Modals & Forms + Shared #current-auth-fields Parking
   document.querySelector('[data-view="security"]').click();
@@ -2123,6 +2173,90 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   byId("import-1pux-submit").click();
   await harness.flushAsync();
   assert.equal(byId("import-1pux-modal").hidden, true);
+
+  // 10b. Multi-Format Vault Export (.kdbx encrypted, .1pux & .csv with plaintext acknowledgement)
+  byId("export-vault-open").click();
+  assert.equal(byId("export-vault-modal").hidden, false);
+  assert.equal(byId("current-auth-fields").closest("#export-vault-form"), byId("export-vault-form"));
+  byId("choose-export-path").click();
+  await harness.flushAsync();
+  assert.ok(byId("export-out-path").value.endsWith(".kdbx"));
+  byId("export-kdbx-password").value = "portable-kdbx-passphrase";
+  byId("export-kdbx-confirm").value = "portable-kdbx-passphrase";
+  byId("current-password").value = "new strong master passphrase";
+  byId("export-vault-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("export-vault-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "export_vault" && c.args.format === "kdbx"));
+
+  byId("export-vault-open").click();
+  byId("export-format").value = "1pux";
+  byId("export-format").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("export-kdbx-fields").hidden, true);
+  assert.equal(byId("export-plaintext-fields").hidden, false);
+  byId("choose-export-path").click();
+  await harness.flushAsync();
+  assert.ok(byId("export-out-path").value.endsWith(".1pux"));
+  byId("export-plaintext-ack").checked = true;
+  byId("current-password").value = "new strong master passphrase";
+  byId("export-vault-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("export-vault-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "export_vault" && c.args.format === "one_pux"));
+
+  // 10c. Homepage Advisories (#home-advisories): quiet by default, 6-month nudge + snooze, and harvest incident forensics
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  assert.equal(byId("home-advisories").hidden, true);
+
+  harness.state.lookoutScanOverdue = true;
+  harness.state.vaultGeneration += 1;
+  harness.state.unacknowledgedIncidents = [
+    {
+      incident_id: "88888888-8888-4888-8888-888888888888",
+      detected_at_unix: 1700003000,
+      reason: "secret_burst",
+      window_seconds: 10,
+      blocked_target_id: harness.state.items[0].id,
+      blocked_target_title: "GitHub",
+      exposed_items: [
+        {
+          id: harness.state.items[0].id,
+          is_file: false,
+          title: "GitHub",
+          item_type: "login",
+          accessed_at_unix: 1700002995,
+          access_kind: "secret_copy",
+          rotated_since_incident: false,
+        },
+      ],
+      acknowledged_at_unix: null,
+    },
+  ];
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  assert.equal(byId("home-advisories").hidden, false);
+  assert.equal(byId("home-advisories").children.length, 2);
+
+  // Open Harvest Incident forensic modal and acknowledge it
+  byId("home-advisories").querySelector("button.danger").click();
+  assert.equal(byId("harvest-incident-modal").hidden, false);
+  assert.ok(byId("harvest-incident-list").textContent.includes("Rotate secret"));
+  byId("acknowledge-incident-button").click();
+  await harness.flushAsync();
+  assert.equal(byId("harvest-incident-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "acknowledge_harvest_incident"));
+  assert.equal(byId("home-advisories").children.length, 1);
+
+  // Snooze the 6-month Lookout nudge -> #home-advisories returns to completely hidden
+  const snoozeBtn = [...byId("home-advisories").querySelectorAll("button")].find((b) =>
+    b.textContent.includes("Remind me in 30 days")
+  );
+  assert.ok(snoozeBtn);
+  snoozeBtn.click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "snooze_lookout_nudge"));
+  assert.equal(byId("home-advisories").hidden, true);
 
   // Device-key removal is never offered, even when multiple YubiKey slots are enrolled.
   harness.state.slots.push(

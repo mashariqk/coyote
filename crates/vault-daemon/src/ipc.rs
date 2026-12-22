@@ -96,13 +96,14 @@ use crate::{
     },
     protocol::{
         ApiCredentialDetailsView, AuthBootstrapFile, CardDetailsView, CustomFieldView,
-        DaemonErrorKind, DaemonRequest, DaemonResponse, FactorCredentials, FileSummaryView,
-        IdentityDetailsView, ItemDetailsInput, ItemDetailsView, ItemSummaryView, ItemView,
-        KeySlotView, PasswordHistoryEntryView, RecoveryQrExportView, RecoveryQrInspectionView,
-        SensitiveString, SessionState, SharedFolderView, SshKeyDetailsView, SyncReportView,
-        VaultInspectionView, VaultProfileView,
+        DaemonErrorKind, DaemonRequest, DaemonResponse, ExportFormat, FactorCredentials,
+        FileSummaryView, IdentityDetailsView, ItemDetailsInput, ItemDetailsView, ItemSummaryView,
+        ItemView, KeySlotView, PasswordHistoryEntryView, RecoveryQrExportView,
+        RecoveryQrInspectionView, SecretAccessKind, SensitiveString, SessionState,
+        SharedFolderView, SshKeyDetailsView, StepUpAuth, SyncReportView, VaultInspectionView,
+        VaultProfileView,
     },
-    session::Session,
+    session::{AntiHarvestPolicy, MonitoredAccessError, Session},
 };
 
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -123,6 +124,7 @@ pub struct ServerConfig {
     pub idle_timeout: Duration,
     pub max_lifetime: Duration,
     pub allow_soft_biometric: bool,
+    pub anti_harvest_policy: AntiHarvestPolicy,
     pub kdf_params: KdfParams,
     pub relay_helper_path: Option<PathBuf>,
     pub sync_blob_gc_grace: Duration,
@@ -136,6 +138,7 @@ impl ServerConfig {
             idle_timeout: Duration::from_secs(crate::DEFAULT_IDLE_TIMEOUT_SECS),
             max_lifetime: Duration::from_secs(crate::DEFAULT_MAX_LIFETIME_SECS),
             allow_soft_biometric: true,
+            anti_harvest_policy: AntiHarvestPolicy::default(),
             kdf_params: KdfParams::new_default()?,
             relay_helper_path: None,
             sync_blob_gc_grace: Duration::from_secs(86_400),
@@ -237,7 +240,7 @@ impl DaemonServer {
                 .as_slice(),
         )?;
         let auto_compact_threshold = random_auto_compact_threshold()?;
-        let session = Session::with_all_providers(
+        let mut session = Session::with_all_providers(
             config.state_dir.clone(),
             Arc::clone(&biometric),
             config.idle_timeout,
@@ -246,6 +249,7 @@ impl DaemonServer {
             Arc::clone(&hardware_factory),
             Arc::clone(&keychain),
         );
+        session.set_anti_harvest_policy(config.anti_harvest_policy);
         let inner = Arc::new(ServerInner {
             sync_lock: Mutex::new(()),
             session: Mutex::new(session),
@@ -526,7 +530,16 @@ fn serve_connection(
         let shutdown = matches!(request, DaemonRequest::Shutdown);
         let response = match process_request(&inner, request) {
             Ok(response) => response,
-            Err(error) => error_response(error),
+            Err(RequestError::HarvestLocked) => {
+                inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+                DaemonResponse::Error {
+                    kind: DaemonErrorKind::HarvestLocked,
+                    message:
+                        "rapid automated secret access blocked; vault cold-locked for protection"
+                            .to_owned(),
+                }
+            }
+            Err(RequestError::Vault(error)) => error_response(error),
         };
         if shutdown {
             inner.shutdown.store(true, Ordering::SeqCst);
@@ -1064,12 +1077,39 @@ pub fn default_runtime_dir() -> Result<PathBuf, VaultError> {
     }
 }
 
+enum RequestError {
+    Vault(VaultError),
+    HarvestLocked,
+}
+
+impl From<VaultError> for RequestError {
+    fn from(error: VaultError) -> Self {
+        Self::Vault(error)
+    }
+}
+
+impl From<MonitoredAccessError> for RequestError {
+    fn from(error: MonitoredAccessError) -> Self {
+        match error {
+            MonitoredAccessError::Vault(error) => Self::Vault(error),
+            MonitoredAccessError::HarvestLocked => Self::HarvestLocked,
+        }
+    }
+}
+
 fn process_request(
     inner: &Arc<ServerInner>,
     request: DaemonRequest,
-) -> Result<DaemonResponse, VaultError> {
+) -> Result<DaemonResponse, RequestError> {
     let now = Instant::now();
     let local_mutation = request_mutates_vault(&request);
+    let local_posture_mutation = matches!(
+        &request,
+        DaemonRequest::AuditLookout { .. }
+            | DaemonRequest::SnoozeLookoutNudge
+            | DaemonRequest::AcknowledgeHarvestIncident { .. }
+            | DaemonRequest::ExportVaultToPath { .. }
+    );
     let shared_mutation = if local_mutation {
         shared_folder_mutation(inner, &request, now)?
     } else {
@@ -1082,7 +1122,7 @@ fn process_request(
             | DaemonRequest::UnlockWithFactors { .. }
             | DaemonRequest::UnlockWithBiometric { .. }
     );
-    let response = match request {
+    let response: Result<DaemonResponse, RequestError> = match request {
         DaemonRequest::Status => {
             let mut status = lock_session(inner)?.status(now)?;
             status.relay_helper_available = crate::sync_transport::locate_verified_relay_helper(
@@ -1098,7 +1138,8 @@ fn process_request(
                     .lock()
                     .ok()
                     .and_then(|value| value.clone());
-                let ((_initialized, rekey_pending), upgrade_bytes) = lock_session(inner)?
+                let now_unix = current_unix_seconds()?;
+                let ((_initialized, rekey_pending), upgrade_bytes, posture) = lock_session(inner)?
                     .with_vault_background(now, |vault| {
                         let mut upgrade = vault.required_sync_upgrade_bytes()?;
                         if let Ok(folders) = vault.list_shared_folders() {
@@ -1113,10 +1154,32 @@ fn process_request(
                                 }
                             }
                         }
-                        Ok((vault.sync_status()?, upgrade))
+                        let active_items = vault
+                            .list_summaries()?
+                            .iter()
+                            .filter(|item| item.trashed_at_unix.is_none())
+                            .count();
+                        let security_state = vault.security_state()?;
+                        Ok((
+                            vault.sync_status()?,
+                            upgrade,
+                            (active_items, security_state),
+                        ))
                     })?;
                 status.sync_capsule_rekey_pending = rekey_pending;
                 status.update_required_bytes = upgrade_bytes;
+                let (active_item_count, security_state) = posture;
+                status.last_lookout_at_unix = security_state.last_lookout_at_unix;
+                status.last_lookout_health_score = security_state.last_lookout_health_score;
+                status.last_lookout_issue_count = security_state.last_lookout_issue_count;
+                status.lookout_scan_overdue =
+                    security_state.is_lookout_overdue(now_unix, active_item_count);
+                status.unacknowledged_harvest_incidents = security_state
+                    .harvest_incidents
+                    .iter()
+                    .filter(|incident| incident.acknowledged_at_unix.is_none())
+                    .cloned()
+                    .collect();
                 let vault_path = lock_session(inner)?.current_vault_path(now)?;
                 let (configured, shreds) = distress::configuration_status(
                     &inner.state_dir,
@@ -1128,8 +1191,8 @@ fn process_request(
             }
             Ok(DaemonResponse::Status { status })
         }
-        DaemonRequest::ListProfiles => list_profiles(inner, now),
-        DaemonRequest::InspectProfile { profile_id } => inspect_profile(inner, profile_id),
+        DaemonRequest::ListProfiles => Ok(list_profiles(inner, now)?),
+        DaemonRequest::InspectProfile { profile_id } => Ok(inspect_profile(inner, profile_id)?),
         DaemonRequest::InspectRecoveryQr { ref qr_code } => {
             let version = inspect_recovery_qr(qr_code.as_str())?;
             Ok(DaemonResponse::RecoveryQrInspection {
@@ -1137,7 +1200,7 @@ fn process_request(
             })
         }
         DaemonRequest::GenerateRecoveryQr { ref current } => {
-            generate_recovery_qr(inner, current, now)
+            Ok(generate_recovery_qr(inner, current, now)?)
         }
         DaemonRequest::CreateVault {
             ref display_name,
@@ -1147,7 +1210,7 @@ fn process_request(
             ref keyfile_path,
             remember_in_keychain,
             enroll_biometric,
-        } => create_vault(
+        } => Ok(create_vault(
             inner,
             CreateVaultOptions {
                 display_name,
@@ -1159,7 +1222,7 @@ fn process_request(
                 enroll_biometric_requested: enroll_biometric,
             },
             now,
-        ),
+        )?),
         DaemonRequest::ConnectVaultDataFolder {
             ref display_name,
             ref data_dir,
@@ -1168,7 +1231,7 @@ fn process_request(
             remember_in_keychain,
             ref keyfile_path,
             enroll_biometric,
-        } => connect_vault_data_folder(
+        } => Ok(connect_vault_data_folder(
             inner,
             ConnectVaultOptions {
                 display_name: display_name.as_deref(),
@@ -1180,18 +1243,31 @@ fn process_request(
                 enroll_biometric_requested: enroll_biometric,
             },
             now,
-        ),
+        )?),
         DaemonRequest::UnlockWithFactors {
             profile_id,
             ref credentials,
             target_slot_id,
-        } => unlock_with_factors(inner, profile_id, credentials, target_slot_id, now),
+        } => Ok(unlock_with_factors(
+            inner,
+            profile_id,
+            credentials,
+            target_slot_id,
+            now,
+        )?),
         DaemonRequest::UnlockWithBiometric {
             profile_id,
             slot_id,
             yubikey_serial,
             ref fido2_pin,
-        } => unlock_with_biometric(inner, profile_id, slot_id, yubikey_serial, fido2_pin, now),
+        } => Ok(unlock_with_biometric(
+            inner,
+            profile_id,
+            slot_id,
+            yubikey_serial,
+            fido2_pin,
+            now,
+        )?),
         DaemonRequest::Lock { hard } => Ok(DaemonResponse::Locked {
             state: lock_session(inner)?.lock(hard, now),
         }),
@@ -1203,12 +1279,20 @@ fn process_request(
             ref current,
             ref distress_pin,
             shred_vault_headers,
-        } => set_distress_pin(inner, current, distress_pin, shred_vault_headers, now),
-        DaemonRequest::ClearDistressPin { ref current } => clear_distress_pin(inner, current, now),
+        } => Ok(set_distress_pin(
+            inner,
+            current,
+            distress_pin,
+            shred_vault_headers,
+            now,
+        )?),
+        DaemonRequest::ClearDistressPin { ref current } => {
+            Ok(clear_distress_pin(inner, current, now)?)
+        }
         DaemonRequest::ExportDeviceKeyBackup {
             ref current,
             ref out_path,
-        } => export_device_key_backup(inner, current, out_path, now),
+        } => Ok(export_device_key_backup(inner, current, out_path, now)?),
         DaemonRequest::Shutdown => {
             let mut session = lock_session(inner)?;
             session.lock(true, now);
@@ -1247,47 +1331,58 @@ fn process_request(
             Ok(DaemonResponse::Items { items })
         }
         DaemonRequest::GetItem { id, reveal } => {
-            let item = lock_session(inner)?.with_vault(now, |vault| {
-                let record = vault.get_item(&id)?;
-                Ok(ItemView {
-                    id,
-                    revision: record.revision,
-                    title: record.title.clone(),
-                    username: record.username.clone(),
-                    item_type: record.item_type,
-                    subtitle: record.subtitle(),
-                    has_password: !record.password.is_empty(),
-                    password: reveal.then(|| SensitiveString::new(record.password.as_str())),
-                    has_totp: record.totp.is_some(),
-                    totp: record
-                        .totp
-                        .as_ref()
-                        .filter(|_| reveal)
-                        .map(|value| SensitiveString::new(value.as_str())),
-                    details: details_view(record.details.as_ref(), reveal),
-                    custom_fields: record
-                        .custom_fields
-                        .iter()
-                        .map(|field| CustomFieldView {
-                            label: field.label.clone(),
-                            kind: field.kind,
-                            has_secret: field.kind == CustomFieldKind::Hidden
-                                && !field.value.is_empty(),
-                            value: (reveal || field.kind != CustomFieldKind::Hidden)
-                                .then(|| SensitiveString::new(field.value.as_str())),
-                        })
-                        .collect(),
-                    password_history_count: record.password_history.len(),
-                    url: record.url.clone(),
-                    notes: record.notes.clone(),
-                    updated_at_unix: record.updated_at_unix,
-                    folder_id: record.folder_id,
-                    favorite: record.favorite,
-                    personal_folder_id: record.personal_folder_id,
-                    tags: record.tags.clone(),
-                    trashed_at_unix: record.trashed_at_unix,
-                })
-            })?;
+            let now_unix = current_unix_seconds()?;
+            let access_kind = if reveal {
+                SecretAccessKind::ItemReveal
+            } else {
+                SecretAccessKind::MetadataScrape
+            };
+            let item = lock_session(inner)?.with_vault_monitored_item(
+                now,
+                now_unix,
+                id,
+                access_kind,
+                |_vault, record| {
+                    Ok(ItemView {
+                        id,
+                        revision: record.revision,
+                        title: record.title.clone(),
+                        username: record.username.clone(),
+                        item_type: record.item_type,
+                        subtitle: record.subtitle(),
+                        has_password: !record.password.is_empty(),
+                        password: reveal.then(|| SensitiveString::new(record.password.as_str())),
+                        has_totp: record.totp.is_some(),
+                        totp: record
+                            .totp
+                            .as_ref()
+                            .filter(|_| reveal)
+                            .map(|value| SensitiveString::new(value.as_str())),
+                        details: details_view(record.details.as_ref(), reveal),
+                        custom_fields: record
+                            .custom_fields
+                            .iter()
+                            .map(|field| CustomFieldView {
+                                label: field.label.clone(),
+                                kind: field.kind,
+                                has_secret: field.kind == CustomFieldKind::Hidden
+                                    && !field.value.is_empty(),
+                                value: (reveal || field.kind != CustomFieldKind::Hidden)
+                                    .then(|| SensitiveString::new(field.value.as_str())),
+                            })
+                            .collect(),
+                        password_history_count: record.password_history.len(),
+                        url: record.url.clone(),
+                        notes: record.notes.clone(),
+                        updated_at_unix: record.updated_at_unix,
+                        folder_id: record.folder_id,
+                        favorite: record.favorite,
+                        personal_folder_id: record.personal_folder_id,
+                        tags: record.tags.clone(),
+                        trashed_at_unix: record.trashed_at_unix,
+                    })
+                },
+            )?;
             Ok(DaemonResponse::Item {
                 item: Box::new(item),
             })
@@ -1396,8 +1491,20 @@ fn process_request(
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::GenerateTotp { id } => {
-            let snapshot =
-                lock_session(inner)?.with_vault(now, |vault| vault.generate_totp(&id))?;
+            let now_unix = current_unix_seconds()?;
+            let snapshot = lock_session(inner)?.with_vault_monitored_item(
+                now,
+                now_unix,
+                id,
+                SecretAccessKind::TotpCode,
+                |_vault, record| {
+                    let config =
+                        coyote_vault_core::totp::TotpConfig::parse(record.totp.as_deref().ok_or(
+                            VaultError::Crypto("item has no TOTP authenticator configured"),
+                        )?)?;
+                    config.generate_now()
+                },
+            )?;
             Ok(DaemonResponse::TotpCode {
                 code: SensitiveString::new(snapshot.code.as_str()),
                 period: snapshot.period,
@@ -1408,17 +1515,23 @@ fn process_request(
             })
         }
         DaemonRequest::GetPasswordHistory { id } => {
-            let entries = lock_session(inner)?.with_vault(now, |vault| {
-                Ok(vault
-                    .get_item(&id)?
-                    .password_history
-                    .iter()
-                    .map(|entry| PasswordHistoryEntryView {
-                        password: SensitiveString::new(entry.password.as_str()),
-                        replaced_at_unix: entry.replaced_at_unix,
-                    })
-                    .collect())
-            })?;
+            let now_unix = current_unix_seconds()?;
+            let entries = lock_session(inner)?.with_vault_monitored_item(
+                now,
+                now_unix,
+                id,
+                SecretAccessKind::PasswordHistory,
+                |_vault, record| {
+                    Ok(record
+                        .password_history
+                        .iter()
+                        .map(|entry| PasswordHistoryEntryView {
+                            password: SensitiveString::new(entry.password.as_str()),
+                            replaced_at_unix: entry.replaced_at_unix,
+                        })
+                        .collect())
+                },
+            )?;
             Ok(DaemonResponse::PasswordHistory { entries })
         }
         DaemonRequest::ClearPasswordHistory { id } => {
@@ -1480,16 +1593,26 @@ fn process_request(
             ref dest_path,
         } => {
             let dest_path = validate_new_output(inner, dest_path, now)?;
-            let bytes = lock_session(inner)?
-                .with_vault(now, |vault| Ok(vault.get_file(&file_id)?.bytes.clone()))?;
+            let now_unix = current_unix_seconds()?;
+            let bytes = lock_session(inner)?.with_vault_monitored_file(
+                now,
+                now_unix,
+                file_id,
+                SecretAccessKind::FileRead,
+                |file| Ok(file.bytes.clone()),
+            )?;
             write_new_private_file(&dest_path, &bytes)?;
             Ok(DaemonResponse::PathWritten { path: dest_path })
         }
         DaemonRequest::GetFileBytes { file_id } => {
-            let (summary, bytes) = lock_session(inner)?.with_vault(now, |vault| {
-                let file = vault.get_file(&file_id)?;
-                Ok((file_view(file.summary.clone()), file.bytes.clone()))
-            })?;
+            let now_unix = current_unix_seconds()?;
+            let (summary, bytes) = lock_session(inner)?.with_vault_monitored_file(
+                now,
+                now_unix,
+                file_id,
+                SecretAccessKind::FileRead,
+                |file| Ok((file_view(file.summary.clone()), file.bytes.clone())),
+            )?;
             Ok(DaemonResponse::FileBytes {
                 summary,
                 data_base64: SensitiveString::new(STANDARD_NO_PAD.encode(bytes.as_slice())),
@@ -1585,7 +1708,7 @@ fn process_request(
             yubikey_fido2,
             new_yubikey_serial,
             ref new_fido2_pin,
-        } => add_unlock_slot(
+        } => Ok(add_unlock_slot(
             inner,
             label,
             current,
@@ -1597,11 +1720,11 @@ fn process_request(
             new_yubikey_serial,
             new_fido2_pin,
             now,
-        ),
+        )?),
         DaemonRequest::RotateMasterPassword {
             ref current,
             ref new_password,
-        } => rotate_master_password(inner, current, new_password, now),
+        } => Ok(rotate_master_password(inner, current, new_password, now)?),
         DaemonRequest::RevokeSlot {
             slot_id,
             allow_active,
@@ -1625,7 +1748,7 @@ fn process_request(
             yubikey_fido2,
             new_yubikey_serial,
             ref new_fido2_pin,
-        } => enroll_biometric(
+        } => Ok(enroll_biometric(
             inner,
             device_label,
             current,
@@ -1634,7 +1757,7 @@ fn process_request(
             new_yubikey_serial,
             new_fido2_pin,
             now,
-        ),
+        )?),
         DaemonRequest::ExportPubkey => {
             let public_key = lock_session(inner)?.with_vault(now, |vault| {
                 Ok(RecipientKeyBundle::from_public_key(vault.public_key()))
@@ -1715,9 +1838,9 @@ fn process_request(
                 Ok(DaemonResponse::SyncReport { report })
             } else {
                 if shared_dir.is_some() {
-                    return Err(VaultError::Crypto(
+                    return Err(RequestError::Vault(VaultError::Crypto(
                         "personal sync always uses the active Vault Data Folder",
-                    ));
+                    )));
                 }
                 let data_dir = validate_data_dir_isolation(
                     &profile.data_dir,
@@ -1798,57 +1921,110 @@ fn process_request(
                 fingerprint: metadata.fingerprint,
             })
         }
-        DaemonRequest::AuditLookout => {
+        DaemonRequest::AuditLookout { ref auth } => {
+            verify_step_up_auth(inner, auth, "run a full Lookout security scan", now)?;
+            let now_unix = current_unix_seconds()?;
             let report = lock_session(inner)?
-                .with_vault(now, |vault| vault.audit_lookout(current_unix_seconds()?))?;
+                .with_vault_mut(now, |vault| vault.run_full_lookout_scan(now_unix))?;
             Ok(DaemonResponse::Lookout { report })
         }
-        DaemonRequest::CopyItemSecret { id, field }
-        | DaemonRequest::RevealItemSecret { id, field } => {
-            let value = lock_session(inner)?.with_vault(now, |vault| {
-                let record = vault.get_item(&id)?;
-                let value = match field {
-                    crate::protocol::CopySecretField::PrimarySecret => match record.item_type {
-                        ItemType::Login | ItemType::ApiCredential => record.password.clone(),
-                        ItemType::SecureNote => record.notes.clone().unwrap_or_default(),
-                        ItemType::PaymentCard => match &record.details {
-                            Some(ItemDetails::PaymentCard(card)) => card.card_number.clone(),
-                            _ => return Err(VaultError::Crypto("item has no card number")),
-                        },
-                        ItemType::Identity => match &record.details {
-                            Some(ItemDetails::Identity(identity)) => {
-                                identity.id_number.clone().unwrap_or_default()
-                            }
-                            _ => return Err(VaultError::Crypto("item has no identity number")),
-                        },
-                        ItemType::SshKey => match &record.details {
-                            Some(ItemDetails::SshKey(ssh)) => ssh.private_key.clone(),
-                            _ => return Err(VaultError::Crypto("item has no private key")),
-                        },
-                    },
-                    crate::protocol::CopySecretField::CardCvv
-                    | crate::protocol::CopySecretField::CardPin => match &record.details {
-                        Some(ItemDetails::PaymentCard(card)) => {
-                            if matches!(field, crate::protocol::CopySecretField::CardCvv) {
-                                card.cvv.clone().unwrap_or_default()
-                            } else {
-                                card.pin.clone().unwrap_or_default()
-                            }
-                        }
-                        _ => return Err(VaultError::Crypto("item has no card secret")),
-                    },
-                    crate::protocol::CopySecretField::CustomField { index } => record
-                        .custom_fields
-                        .get(index)
-                        .ok_or(VaultError::Crypto("custom field not found"))?
-                        .value
-                        .clone(),
-                };
-                if value.is_empty() {
-                    return Err(VaultError::Crypto("requested secret is empty"));
-                }
-                Ok(value)
+        DaemonRequest::SnoozeLookoutNudge => {
+            let now_unix = current_unix_seconds()?;
+            lock_session(inner)?.with_vault_mut(now, |vault| {
+                vault.snooze_lookout_nudge(now_unix).map(|_| ())
             })?;
+            Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::AcknowledgeHarvestIncident { incident_id } => {
+            let now_unix = current_unix_seconds()?;
+            lock_session(inner)?.with_vault_mut(now, |vault| {
+                vault.acknowledge_harvest_incident(&incident_id, now_unix)
+            })?;
+            Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::ExportVaultToPath {
+            ref auth,
+            format,
+            ref out_path,
+            ref kdbx_password,
+            include_trashed,
+        } => {
+            let out_path = validate_export_output(inner, out_path, format, now)?;
+            verify_step_up_auth(inner, auth, "export your Coyote vault", now)?;
+            let now_unix = current_unix_seconds()?;
+            let kdf_params = fresh_kdf_params(inner)?;
+            let report = lock_session(inner)?.with_vault_mut(now, |vault| {
+                crate::export_vault::export_vault_to_path(
+                    vault,
+                    crate::export_vault::ExportVaultOptions {
+                        format,
+                        out_path: &out_path,
+                        kdbx_password: kdbx_password.as_ref().map(SensitiveString::as_str),
+                        kdf_params: &kdf_params,
+                        include_trashed,
+                        now_unix,
+                    },
+                )
+            })?;
+            Ok(DaemonResponse::VaultExported { report })
+        }
+        ref secret_req @ (DaemonRequest::CopyItemSecret { id, field }
+        | DaemonRequest::RevealItemSecret { id, field }) => {
+            let now_unix = current_unix_seconds()?;
+            let access_kind = if matches!(secret_req, DaemonRequest::CopyItemSecret { .. }) {
+                SecretAccessKind::SecretCopy
+            } else {
+                SecretAccessKind::SecretFieldReveal
+            };
+            let value = lock_session(inner)?.with_vault_monitored_item(
+                now,
+                now_unix,
+                id,
+                access_kind,
+                |_vault, record| {
+                    let value = match field {
+                        crate::protocol::CopySecretField::PrimarySecret => match record.item_type {
+                            ItemType::Login | ItemType::ApiCredential => record.password.clone(),
+                            ItemType::SecureNote => record.notes.clone().unwrap_or_default(),
+                            ItemType::PaymentCard => match &record.details {
+                                Some(ItemDetails::PaymentCard(card)) => card.card_number.clone(),
+                                _ => return Err(VaultError::Crypto("item has no card number")),
+                            },
+                            ItemType::Identity => match &record.details {
+                                Some(ItemDetails::Identity(identity)) => {
+                                    identity.id_number.clone().unwrap_or_default()
+                                }
+                                _ => return Err(VaultError::Crypto("item has no identity number")),
+                            },
+                            ItemType::SshKey => match &record.details {
+                                Some(ItemDetails::SshKey(ssh)) => ssh.private_key.clone(),
+                                _ => return Err(VaultError::Crypto("item has no private key")),
+                            },
+                        },
+                        crate::protocol::CopySecretField::CardCvv
+                        | crate::protocol::CopySecretField::CardPin => match &record.details {
+                            Some(ItemDetails::PaymentCard(card)) => {
+                                if matches!(field, crate::protocol::CopySecretField::CardCvv) {
+                                    card.cvv.clone().unwrap_or_default()
+                                } else {
+                                    card.pin.clone().unwrap_or_default()
+                                }
+                            }
+                            _ => return Err(VaultError::Crypto("item has no card secret")),
+                        },
+                        crate::protocol::CopySecretField::CustomField { index } => record
+                            .custom_fields
+                            .get(index)
+                            .ok_or(VaultError::Crypto("custom field not found"))?
+                            .value
+                            .clone(),
+                    };
+                    if value.is_empty() {
+                        return Err(VaultError::Crypto("requested secret is empty"));
+                    }
+                    Ok(value)
+                },
+            )?;
             Ok(DaemonResponse::SecretValue {
                 value: SensitiveString::new(value),
             })
@@ -1912,9 +2088,9 @@ fn process_request(
             Ok(DaemonResponse::OnePuxImported { report })
         }
         DaemonRequest::RotateRecoveryKit { ref current } => {
-            rotate_recovery_kit(inner, current, now)
+            Ok(rotate_recovery_kit(inner, current, now)?)
         }
-        DaemonRequest::CompactDataDirectory => compact_data_directory(inner, now),
+        DaemonRequest::CompactDataDirectory => Ok(compact_data_directory(inner, now)?),
         DaemonRequest::CompactTombstones { max_age_ms } => {
             let count = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.compact_tombstones(max_age_ms))?;
@@ -1926,6 +2102,8 @@ fn process_request(
             && let Ok(response) = &response
         {
             note_local_mutation(inner, &shared_mutation, response);
+        } else if local_posture_mutation {
+            inner.vault_generation.fetch_add(1, Ordering::SeqCst);
         }
         if let Ok(DaemonResponse::SyncReport { report }) = &response {
             note_sync_report(inner, report);
@@ -2236,6 +2414,88 @@ fn unlock_with_biometric(
         state: SessionState::Unlocked,
         used_keychain: false,
     })
+}
+
+/// Verifies explicit step-up authentication (`Biometric` presence on an enrolled biometric vault,
+/// or `HumanCredentials` with Distress PIN pre-screening) before running full-vault scans or exports.
+fn verify_step_up_auth(
+    inner: &Arc<ServerInner>,
+    auth: &StepUpAuth,
+    purpose: &str,
+    now: Instant,
+) -> Result<(), VaultError> {
+    let active_profile = lock_session(inner)?.active_profile(now)?;
+    lock_session(inner)?.with_vault(now, |_| Ok(()))?;
+
+    match auth {
+        StepUpAuth::HumanCredentials { credentials } => {
+            let effective_default_key = credentials.default_keyfile_path.clone().or_else(|| {
+                let candidate =
+                    default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
+                candidate.is_file().then_some(candidate)
+            });
+            let runtime = DistressRuntime {
+                state_dir: &inner.state_dir,
+                keychain: inner.keychain.as_ref(),
+                biometric: inner.biometric.as_ref(),
+                watcher_paused: Some(&inner.watcher_paused),
+            };
+            {
+                let mut session = lock_session(inner)?;
+                let _ = distress::check_and_execute_distress(
+                    &runtime,
+                    &mut session,
+                    &active_profile.cache_vault_path,
+                    Some(active_profile.data_dir.as_path()),
+                    Some(active_profile.profile_id),
+                    credentials.master_password.as_str(),
+                    &credentials.keyfile_paths,
+                    effective_default_key.as_deref(),
+                    now,
+                )?;
+            }
+            let _verified = verify_human_credentials_for_security_op(inner, credentials, now)?;
+            Ok(())
+        }
+        StepUpAuth::Biometric {
+            yubikey_serial,
+            fido2_pin,
+        } => {
+            if !inner.biometric.is_available() {
+                return Err(VaultError::Crypto(
+                    "biometric authentication is unavailable",
+                ));
+            }
+            let enrolled_ids = enrolled_biometric_slot_ids(&inner.state_dir);
+            let biometric_slots = lock_session(inner)?.with_vault(now, |vault| {
+                Ok(vault
+                    .list_slots()?
+                    .into_iter()
+                    .filter(|slot| enrolled_ids.contains(&slot.slot_id))
+                    .collect::<Vec<_>>())
+            })?;
+            if biometric_slots.is_empty() {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            inner.biometric.verify_presence(purpose)?;
+            if biometric_slots
+                .iter()
+                .all(|slot| slot.yubikey_config.is_some())
+                && let Some(config) = biometric_slots
+                    .iter()
+                    .find_map(|slot| slot.yubikey_config.clone())
+            {
+                let pin = fido2_pin
+                    .as_ref()
+                    .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
+                let provider = inner.hardware_factory.create(*yubikey_serial, pin);
+                let mut challenge = [0u8; 32];
+                getrandom::fill(&mut challenge).map_err(|_| VaultError::Rng)?;
+                let _ = provider.challenge_response(&config, &challenge)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 enum VerifiedKeyfileSource {
@@ -4927,7 +5187,9 @@ fn client_error_to_vault(error: DaemonClientError) -> VaultError {
     match error {
         DaemonClientError::Vault(error) => error,
         DaemonClientError::Remote { kind, ref message } => match kind {
-            DaemonErrorKind::Authentication => VaultError::AuthenticationFailed,
+            DaemonErrorKind::Authentication | DaemonErrorKind::HarvestLocked => {
+                VaultError::AuthenticationFailed
+            }
             DaemonErrorKind::UpdateRequired => VaultError::UpdateRequired {
                 required_object_bytes: extract_update_required_bytes(message).unwrap_or(1_048_576),
             },
@@ -5007,6 +5269,59 @@ fn validate_1pux_input(
     {
         return Err(VaultError::Crypto("input must be a .1pux file"));
     }
+    Ok(candidate)
+}
+
+fn validate_export_output(
+    inner: &Arc<ServerInner>,
+    path: &Path,
+    format: ExportFormat,
+    now: Instant,
+) -> Result<PathBuf, VaultError> {
+    let active_profile = lock_session(inner)?.active_profile(now)?;
+    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+    if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
+        return Err(VaultError::Crypto(
+            "export destination overlaps protected vault material",
+        ));
+    }
+    validate_parent_directory(path)?;
+    if path.symlink_metadata().is_ok() {
+        return Err(VaultError::Crypto("refusing to overwrite an existing path"));
+    }
+    let candidate = resolve_path_preserving_leaf(path)?;
+    if candidate.symlink_metadata().is_ok() {
+        return Err(VaultError::Crypto("refusing to overwrite an existing path"));
+    }
+    let resolved_state = resolve_path_preserving_leaf(&inner.state_dir)?;
+    let resolved_runtime = resolve_path_preserving_leaf(&inner.runtime_dir)?;
+    if candidate == resolved_state
+        || candidate.starts_with(&resolved_state)
+        || candidate == resolved_runtime
+        || candidate.starts_with(&resolved_runtime)
+    {
+        return Err(VaultError::Crypto(
+            "export destination must be outside Coyote state and runtime directories",
+        ));
+    }
+    let active_data_dir = resolve_path_preserving_leaf(&active_profile.data_dir)?;
+    if candidate == active_data_dir || candidate.starts_with(&active_data_dir) {
+        return Err(VaultError::Crypto(
+            "export destination must be outside your synced Vault Data Folder",
+        ));
+    }
+    if let Ok(registry) = VaultProfileRegistry::load(&inner.state_dir) {
+        for profile in &registry.profiles {
+            if let Ok(profile_data_dir) = resolve_path_preserving_leaf(&profile.data_dir)
+                && (candidate == profile_data_dir || candidate.starts_with(&profile_data_dir))
+            {
+                return Err(VaultError::Crypto(
+                    "export destination must be outside your synced Vault Data Folder",
+                ));
+            }
+        }
+    }
+    crate::export_vault::validate_export_extension(&candidate, format)?;
     Ok(candidate)
 }
 

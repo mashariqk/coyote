@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 pub use coyote_vault_core::{
     envelope::{CustomFieldKind, ItemType},
+    lookout::{CompromisedItemRef, HarvestIncident, HarvestTriggerReason, SecretAccessKind},
     pqc::RecipientKeyBundle,
 };
 use coyote_vault_core::{
@@ -43,7 +44,14 @@ pub struct VaultProfileView {
     pub active: bool,
 }
 
-/// Live daemon session, hardware capability, sync, and unlocked-only Distress PIN status.
+/// Non-sensitive reason explaining why the session most recently transitioned to `ColdLocked`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LockReasonView {
+    HarvestGuard { detected_at_unix: i64 },
+}
+
+/// Live daemon session, hardware capability, sync, security posture, and unlocked-only Distress PIN status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonStatus {
@@ -66,6 +74,18 @@ pub struct DaemonStatus {
     pub last_sync_error: Option<String>,
     pub update_required_bytes: Option<u32>,
     pub sync_capsule_rekey_pending: bool,
+    /// Populated when the vault was automatically cold-locked by a defensive guard; cleared on next unlock.
+    pub last_lock_reason: Option<LockReasonView>,
+    /// Unlocked-only timestamp of the last user-authorized full Lookout scan (`None` when locked).
+    pub last_lookout_at_unix: Option<i64>,
+    /// Unlocked-only health score (`0..=100`) from the last full Lookout scan (`None` when locked).
+    pub last_lookout_health_score: Option<u8>,
+    /// Unlocked-only count of items flagged during the last full Lookout scan (`None` when locked).
+    pub last_lookout_issue_count: Option<usize>,
+    /// Unlocked-only nudge flag (`true` when active items exist and `>= 180` days elapsed without a scan).
+    pub lookout_scan_overdue: bool,
+    /// Unlocked-only unacknowledged anti-harvesting incidents (`Vec::new()` when locked).
+    pub unacknowledged_harvest_incidents: Vec<HarvestIncident>,
     /// Exposed strictly as `false` when locked so pre-auth observers cannot detect enrollment.
     pub distress_pin_configured: bool,
     /// Exposed strictly as `false` when locked so pre-auth observers cannot detect header-shred mode.
@@ -508,6 +528,77 @@ pub enum CopySecretField {
     CustomField { index: usize },
 }
 
+/// Explicit user presence / credential re-verification required before running full-vault scans
+/// (`AuditLookout`) or full-vault exports (`ExportVaultToPath`).
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StepUpAuth {
+    Biometric {
+        #[zeroize(skip)]
+        yubikey_serial: Option<u32>,
+        fido2_pin: Option<SensitiveString>,
+    },
+    HumanCredentials {
+        credentials: FactorCredentials,
+    },
+}
+
+impl std::fmt::Debug for StepUpAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Biometric {
+                yubikey_serial,
+                fido2_pin,
+            } => formatter
+                .debug_struct("StepUpAuth::Biometric")
+                .field("yubikey_serial", yubikey_serial)
+                .field("fido2_pin", &fido2_pin.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::HumanCredentials { credentials } => formatter
+                .debug_struct("StepUpAuth::HumanCredentials")
+                .field("credentials", credentials)
+                .finish(),
+        }
+    }
+}
+
+/// Supported archive formats for authorized full-vault exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    OnePux,
+    Kdbx,
+    Csv,
+}
+
+impl ExportFormat {
+    /// Canonical lowercase file extension without leading dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::OnePux => "1pux",
+            Self::Kdbx => "kdbx",
+            Self::Csv => "csv",
+        }
+    }
+
+    /// Returns `true` when the exported file is encrypted at rest (`KDBX 4.0`).
+    pub fn is_encrypted(self) -> bool {
+        matches!(self, Self::Kdbx)
+    }
+}
+
+/// Summary of a completed full-vault export operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportVaultReportView {
+    pub path: PathBuf,
+    pub format: ExportFormat,
+    pub exported_items: usize,
+    pub exported_files: usize,
+    pub exported_folders: usize,
+    pub encrypted: bool,
+}
+
 pub type LookoutReportView = coyote_vault_core::lookout::LookoutReport;
 pub type OnePuxImportReportView = crate::import_1pux::OnePuxImportReport;
 
@@ -550,6 +641,7 @@ pub enum DaemonErrorKind {
     Unavailable,
     Internal,
     UpdateRequired,
+    HarvestLocked,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -780,7 +872,20 @@ pub enum DaemonRequest {
         public_key: Option<String>,
         private_key: Option<SensitiveString>,
     },
-    AuditLookout,
+    AuditLookout {
+        auth: StepUpAuth,
+    },
+    SnoozeLookoutNudge,
+    AcknowledgeHarvestIncident {
+        incident_id: Uuid,
+    },
+    ExportVaultToPath {
+        auth: StepUpAuth,
+        format: ExportFormat,
+        out_path: PathBuf,
+        kdbx_password: Option<SensitiveString>,
+        include_trashed: bool,
+    },
     CopyItemSecret {
         id: Uuid,
         field: CopySecretField,
@@ -969,6 +1074,9 @@ pub enum DaemonResponse {
     },
     OnePuxImported {
         report: OnePuxImportReportView,
+    },
+    VaultExported {
+        report: ExportVaultReportView,
     },
     RecoveryKitRotated {
         profile: VaultProfileView,
@@ -1202,6 +1310,15 @@ impl Drop for DaemonRequest {
             Self::RevokeFolderMemberToPath {
                 member_fingerprint, ..
             } => member_fingerprint.zeroize(),
+            Self::AuditLookout { auth } => auth.zeroize(),
+            Self::ExportVaultToPath {
+                auth,
+                kdbx_password,
+                ..
+            } => {
+                auth.zeroize();
+                kdbx_password.zeroize();
+            }
             Self::Status
             | Self::ListProfiles
             | Self::InspectProfile { .. }
@@ -1226,7 +1343,8 @@ impl Drop for DaemonRequest {
             | Self::ClearRelayToken
             | Self::ListPersonalFolders
             | Self::DeletePersonalFolder { .. }
-            | Self::AuditLookout
+            | Self::SnoozeLookoutNudge
+            | Self::AcknowledgeHarvestIncident { .. }
             | Self::CopyItemSecret { .. }
             | Self::RevealItemSecret { .. }
             | Self::TrashItem { .. }
@@ -1252,6 +1370,7 @@ impl Drop for DaemonResponse {
                 status.active_profile_name.zeroize();
                 status.public_key_fingerprint.zeroize();
                 status.last_sync_error.zeroize();
+                status.unacknowledged_harvest_incidents.zeroize();
             }
             Self::Profiles { profiles } => {
                 for profile in profiles {
@@ -1361,6 +1480,7 @@ impl Drop for DaemonResponse {
             | Self::PersonalFolderUpdated { .. }
             | Self::TrashEmptied { .. }
             | Self::OnePuxImported { .. }
+            | Self::VaultExported { .. }
             | Self::DataDirectoryCompacted { .. }
             | Self::Ack
             | Self::Shutdown => {}

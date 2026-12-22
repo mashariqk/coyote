@@ -625,6 +625,7 @@ pub struct SlotsManifest {
     pub recovery_seed: [u8; 32],
     pub slots: Vec<SlotMetadata>,
     pub sync_state: Box<crate::sync::CloudSyncState>,
+    pub security_state: crate::lookout::VaultSecurityState,
 }
 
 impl std::fmt::Debug for SlotsManifest {

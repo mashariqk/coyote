@@ -15,6 +15,7 @@
 //!   expiry immediately drop `SoftCapsule` and force `ColdLocked`.
 
 use std::{
+    collections::{BTreeSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -23,8 +24,10 @@ use std::{
 use coyote_vault_core::{
     VaultError,
     crypto::{DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey},
-    envelope::{pad_payload, unpad_payload},
+    envelope::{ItemType, VaultRecord, pad_payload, unpad_payload},
+    files::DecryptedFile,
     keyfile::{MAX_KEYFILE_BYTES, derive_keyfiles_factor},
+    lookout::{CompromisedItemRef, HarvestIncident, HarvestTriggerReason, SecretAccessKind},
     memory::LockedKey,
     storage::{FORMAT_VERSION, UnlockFactors, Vault},
 };
@@ -39,7 +42,7 @@ use crate::{
     ipc::resolve_path_preserving_leaf,
     keychain::{KeychainProvider, SimulatedKeychainProvider},
     profiles::VaultProfileEntry,
-    protocol::{DaemonStatus, SensitiveString, SessionState},
+    protocol::{DaemonStatus, LockReasonView, SensitiveString, SessionState},
 };
 
 /// Default idle timeout before auto-locking an inactive unlocked session (`5` minutes).
@@ -88,6 +91,247 @@ impl SessionStamp {
     }
 }
 
+/// Sliding-window velocity thresholds guarding unlocked sessions against automated vault harvesting
+/// (such as a compromised browser extension or hijacked client enumerating secrets sequentially).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AntiHarvestPolicy {
+    /// Short burst window for secret reads (`reveal: true`, `CopyItemSecret`, `RevealItemSecret`,
+    /// `GenerateTotp`, `GetPasswordHistory`, `GetFileBytes`, `SaveFileToPath`).
+    pub secret_burst_window: Duration,
+    /// Distinct logical items accessed inside `secret_burst_window` that trigger cold lock (`0` disables).
+    pub secret_burst_distinct_items: usize,
+    /// Sustained window catching throttled low-and-slow secret harvesting.
+    pub secret_sustained_window: Duration,
+    /// Distinct logical items accessed inside `secret_sustained_window` that trigger cold lock (`0` disables).
+    pub secret_sustained_distinct_items: usize,
+    /// Short burst window for unrevealed inspector reads (`GetItem { reveal: false }`).
+    pub metadata_burst_window: Duration,
+    /// Distinct logical items scraped inside `metadata_burst_window` that trigger cold lock (`0` disables).
+    pub metadata_burst_distinct_items: usize,
+}
+
+impl Default for AntiHarvestPolicy {
+    fn default() -> Self {
+        Self {
+            secret_burst_window: Duration::from_secs(10),
+            secret_burst_distinct_items: 6,
+            secret_sustained_window: Duration::from_secs(60),
+            secret_sustained_distinct_items: 12,
+            metadata_burst_window: Duration::from_secs(5),
+            metadata_burst_distinct_items: 20,
+        }
+    }
+}
+
+/// Error returned when a monitored item/file read either fails in `Vault` or trips the anti-harvest guard.
+pub enum MonitoredAccessError {
+    Vault(VaultError),
+    HarvestLocked,
+}
+
+impl From<VaultError> for MonitoredAccessError {
+    fn from(error: VaultError) -> Self {
+        Self::Vault(error)
+    }
+}
+
+struct HarvestAccessEvent {
+    at: Instant,
+    at_unix: i64,
+    subject_id: Uuid,
+    record_id: Uuid,
+    title: String,
+    item_type: Option<ItemType>,
+    is_file: bool,
+    access_kind: SecretAccessKind,
+}
+
+impl Drop for HarvestAccessEvent {
+    fn drop(&mut self) {
+        self.title.zeroize();
+    }
+}
+
+#[derive(Default)]
+struct HarvestMonitor {
+    secret_events: VecDeque<HarvestAccessEvent>,
+    metadata_events: VecDeque<HarvestAccessEvent>,
+}
+
+impl HarvestMonitor {
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_and_record(
+        &mut self,
+        policy: AntiHarvestPolicy,
+        now: Instant,
+        now_unix: i64,
+        subject_id: Uuid,
+        record_id: Uuid,
+        title: String,
+        item_type: Option<ItemType>,
+        is_file: bool,
+        access_kind: SecretAccessKind,
+    ) -> Result<(), HarvestIncident> {
+        let max_secret_window = policy
+            .secret_burst_window
+            .max(policy.secret_sustained_window);
+        while self
+            .secret_events
+            .front()
+            .is_some_and(|ev| now.saturating_duration_since(ev.at) > max_secret_window)
+        {
+            self.secret_events.pop_front();
+        }
+        while self
+            .metadata_events
+            .front()
+            .is_some_and(|ev| now.saturating_duration_since(ev.at) > policy.metadata_burst_window)
+        {
+            self.metadata_events.pop_front();
+        }
+
+        if access_kind == SecretAccessKind::MetadataScrape {
+            if policy.metadata_burst_distinct_items > 0 {
+                let mut subjects = BTreeSet::new();
+                for ev in &self.metadata_events {
+                    subjects.insert(ev.subject_id);
+                }
+                subjects.insert(subject_id);
+                if subjects.len() >= policy.metadata_burst_distinct_items {
+                    let exposed = self
+                        .collect_exposed(self.metadata_events.iter().chain(&self.secret_events));
+                    return Err(build_harvest_incident(
+                        now_unix,
+                        HarvestTriggerReason::MetadataBurst,
+                        policy.metadata_burst_window,
+                        exposed,
+                        record_id,
+                        title,
+                    ));
+                }
+            }
+            self.metadata_events.push_back(HarvestAccessEvent {
+                at: now,
+                at_unix: now_unix,
+                subject_id,
+                record_id,
+                title,
+                item_type,
+                is_file,
+                access_kind,
+            });
+            return Ok(());
+        }
+
+        if policy.secret_burst_distinct_items > 0 {
+            let mut burst_subjects = BTreeSet::new();
+            for ev in &self.secret_events {
+                if now.saturating_duration_since(ev.at) <= policy.secret_burst_window {
+                    burst_subjects.insert(ev.subject_id);
+                }
+            }
+            burst_subjects.insert(subject_id);
+            if burst_subjects.len() >= policy.secret_burst_distinct_items {
+                let exposed = self.collect_exposed(self.secret_events.iter().filter(|ev| {
+                    now.saturating_duration_since(ev.at) <= policy.secret_burst_window
+                }));
+                return Err(build_harvest_incident(
+                    now_unix,
+                    HarvestTriggerReason::SecretBurst,
+                    policy.secret_burst_window,
+                    exposed,
+                    record_id,
+                    title,
+                ));
+            }
+        }
+
+        if policy.secret_sustained_distinct_items > 0 {
+            let mut sustained_subjects = BTreeSet::new();
+            for ev in &self.secret_events {
+                if now.saturating_duration_since(ev.at) <= policy.secret_sustained_window {
+                    sustained_subjects.insert(ev.subject_id);
+                }
+            }
+            sustained_subjects.insert(subject_id);
+            if sustained_subjects.len() >= policy.secret_sustained_distinct_items {
+                let exposed = self.collect_exposed(self.secret_events.iter().filter(|ev| {
+                    now.saturating_duration_since(ev.at) <= policy.secret_sustained_window
+                }));
+                return Err(build_harvest_incident(
+                    now_unix,
+                    HarvestTriggerReason::SecretSustained,
+                    policy.secret_sustained_window,
+                    exposed,
+                    record_id,
+                    title,
+                ));
+            }
+        }
+
+        self.secret_events.push_back(HarvestAccessEvent {
+            at: now,
+            at_unix: now_unix,
+            subject_id,
+            record_id,
+            title,
+            item_type,
+            is_file,
+            access_kind,
+        });
+        Ok(())
+    }
+
+    fn collect_exposed<'a>(
+        &self,
+        events: impl Iterator<Item = &'a HarvestAccessEvent>,
+    ) -> Vec<CompromisedItemRef> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for ev in events {
+            if seen.insert(ev.record_id) {
+                out.push(CompromisedItemRef {
+                    id: ev.record_id,
+                    title: ev.title.clone(),
+                    item_type: ev.item_type,
+                    is_file: ev.is_file,
+                    access_kind: ev.access_kind,
+                    accessed_at_unix: ev.at_unix,
+                    rotated_since_incident: false,
+                });
+            }
+        }
+        out
+    }
+}
+
+fn build_harvest_incident(
+    detected_at_unix: i64,
+    reason: HarvestTriggerReason,
+    window: Duration,
+    exposed_items: Vec<CompromisedItemRef>,
+    blocked_id: Uuid,
+    blocked_title: String,
+) -> HarvestIncident {
+    let mut random_bytes = [0u8; 16];
+    let incident_id = if getrandom::fill(&mut random_bytes).is_ok() {
+        uuid::Builder::from_random_bytes(random_bytes).into_uuid()
+    } else {
+        Uuid::new_v4()
+    };
+    let window_seconds = u32::try_from(window.as_secs().max(1)).unwrap_or(u32::MAX);
+    HarvestIncident {
+        incident_id,
+        detected_at_unix,
+        reason,
+        window_seconds,
+        exposed_items,
+        blocked_target_id: blocked_id,
+        blocked_target_title: Some(blocked_title),
+        acknowledged_at_unix: None,
+    }
+}
+
 enum State {
     ColdLocked,
     SoftLocked {
@@ -111,6 +355,7 @@ enum State {
         idle_timeout: Duration,
         hard_max_lifetime: Duration,
         soft_capsule: Option<SoftCapsule>,
+        harvest_monitor: HarvestMonitor,
     },
 }
 
@@ -122,6 +367,8 @@ pub struct Session {
     idle_timeout: Duration,
     hard_max_lifetime: Duration,
     allow_soft_biometric: bool,
+    anti_harvest_policy: AntiHarvestPolicy,
+    last_lock_reason: Option<LockReasonView>,
     hardware_factory: Arc<dyn HardwareProviderFactory>,
     keychain: Arc<dyn KeychainProvider>,
 }
@@ -180,9 +427,16 @@ impl Session {
             idle_timeout,
             hard_max_lifetime,
             allow_soft_biometric,
+            anti_harvest_policy: AntiHarvestPolicy::default(),
+            last_lock_reason: None,
             hardware_factory,
             keychain,
         }
+    }
+
+    /// Configures the anti-harvesting velocity policy enforced on unlocked sessions.
+    pub fn set_anti_harvest_policy(&mut self, policy: AntiHarvestPolicy) {
+        self.anti_harvest_policy = policy;
     }
 
     /// Evaluates both monotonic and wall-clock idle/hard timeouts (catching system sleep jumps).
@@ -258,6 +512,12 @@ impl Session {
             last_sync_error: None,
             update_required_bytes: None,
             sync_capsule_rekey_pending: false,
+            last_lock_reason: self.last_lock_reason,
+            last_lookout_at_unix: None,
+            last_lookout_health_score: None,
+            last_lookout_issue_count: None,
+            lookout_scan_overdue: false,
+            unacknowledged_harvest_incidents: Vec::new(),
             distress_pin_configured: false,
             distress_shreds_vault_headers: false,
         };
@@ -505,6 +765,7 @@ impl Session {
             None
         };
         let stamp = SessionStamp::capture_fresh(now);
+        self.last_lock_reason = None;
         self.state = State::Unlocked {
             vault: Box::new(vault),
             profile,
@@ -514,6 +775,7 @@ impl Session {
             idle_timeout: self.idle_timeout,
             hard_max_lifetime: self.hard_max_lifetime,
             soft_capsule,
+            harvest_monitor: HarvestMonitor::default(),
         };
         Ok((slot_id, item_count))
     }
@@ -621,6 +883,7 @@ impl Session {
                 None
             };
             let item_count = vault.list_summaries()?.len();
+            self.last_lock_reason = None;
             self.state = State::Unlocked {
                 vault: Box::new(vault),
                 profile,
@@ -630,6 +893,7 @@ impl Session {
                 idle_timeout: self.idle_timeout,
                 hard_max_lifetime,
                 soft_capsule: new_capsule,
+                harvest_monitor: HarvestMonitor::default(),
             };
             Ok((slot_id, item_count))
         })();
@@ -696,6 +960,104 @@ impl Session {
             self.state = State::ColdLocked;
         }
         self.state()
+    }
+
+    /// Evaluates anti-harvesting velocity bounds before returning an item record or secret; if
+    /// tripped, persists encrypted incident forensics into `SlotsManifest` and immediately
+    /// transitions to `ColdLocked` (dropping both `Vault` and `SoftCapsule`) without returning data.
+    pub fn with_vault_monitored_item<T>(
+        &mut self,
+        now: Instant,
+        now_unix: i64,
+        item_id: Uuid,
+        access_kind: SecretAccessKind,
+        operation: impl FnOnce(&Vault, VaultRecord) -> Result<T, VaultError>,
+    ) -> Result<T, MonitoredAccessError> {
+        self.enforce_timeouts(now);
+        let policy = self.anti_harvest_policy;
+        let State::Unlocked {
+            vault,
+            harvest_monitor,
+            ..
+        } = &mut self.state
+        else {
+            return Err(MonitoredAccessError::Vault(
+                VaultError::AuthenticationFailed,
+            ));
+        };
+        let record = vault.get_item(&item_id)?;
+        if let Err(incident) = harvest_monitor.evaluate_and_record(
+            policy,
+            now,
+            now_unix,
+            item_id,
+            item_id,
+            record.title.clone(),
+            Some(record.item_type),
+            false,
+            access_kind,
+        ) {
+            drop(record);
+            let _ = vault.record_harvest_incident(incident);
+            self.last_lock_reason = Some(LockReasonView::HarvestGuard {
+                detected_at_unix: now_unix,
+            });
+            self.state = State::ColdLocked;
+            return Err(MonitoredAccessError::HarvestLocked);
+        }
+        let result = operation(vault, record)?;
+        self.touch(now);
+        Ok(result)
+    }
+
+    /// Evaluates anti-harvesting velocity bounds before returning decrypted file bytes; attached
+    /// files share their parent item's logical subject ID so downloading attachments of a single
+    /// item never triggers a false positive.
+    pub fn with_vault_monitored_file<T>(
+        &mut self,
+        now: Instant,
+        now_unix: i64,
+        file_id: Uuid,
+        access_kind: SecretAccessKind,
+        operation: impl FnOnce(DecryptedFile) -> Result<T, VaultError>,
+    ) -> Result<T, MonitoredAccessError> {
+        self.enforce_timeouts(now);
+        let policy = self.anti_harvest_policy;
+        let State::Unlocked {
+            vault,
+            harvest_monitor,
+            ..
+        } = &mut self.state
+        else {
+            return Err(MonitoredAccessError::Vault(
+                VaultError::AuthenticationFailed,
+            ));
+        };
+        let file = vault.get_file(&file_id)?;
+        let subject_id = file.summary.parent_id.unwrap_or(file_id);
+        let filename = file.summary.filename.clone();
+        if let Err(incident) = harvest_monitor.evaluate_and_record(
+            policy,
+            now,
+            now_unix,
+            subject_id,
+            file_id,
+            filename,
+            None,
+            true,
+            access_kind,
+        ) {
+            drop(file);
+            let _ = vault.record_harvest_incident(incident);
+            self.last_lock_reason = Some(LockReasonView::HarvestGuard {
+                detected_at_unix: now_unix,
+            });
+            self.state = State::ColdLocked;
+            return Err(MonitoredAccessError::HarvestLocked);
+        }
+        let result = operation(file)?;
+        self.touch(now);
+        Ok(result)
     }
 
     pub fn with_vault<T>(

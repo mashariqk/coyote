@@ -59,8 +59,8 @@ use coyote_vault_core::{
     },
 };
 use coyote_vault_daemon::{
-    DaemonClient, DaemonErrorKind, DaemonRequest, DaemonResponse, VaultProfileEntry,
-    VaultProfileRegistry,
+    DaemonClient, DaemonErrorKind, DaemonRequest, DaemonResponse, ExportFormat, StepUpAuth,
+    VaultProfileEntry, VaultProfileRegistry,
     biometrics::{
         BiometricProvider, SystemBiometricProvider, create_private_directory,
         enroll_biometric_slot, revoke_biometric_slot, unlock_with_biometric_slot,
@@ -140,6 +140,24 @@ impl ItemTypeArg {
             Self::Identity => ItemType::Identity,
             Self::SshKey => ItemType::SshKey,
             Self::ApiCredential => ItemType::ApiCredential,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ExportFormatArg {
+    #[value(name = "1pux")]
+    OnePux,
+    Kdbx,
+    Csv,
+}
+
+impl ExportFormatArg {
+    fn into_daemon(self) -> ExportFormat {
+        match self {
+            Self::OnePux => ExportFormat::OnePux,
+            Self::Kdbx => ExportFormat::Kdbx,
+            Self::Csv => ExportFormat::Csv,
         }
     }
 }
@@ -400,6 +418,24 @@ enum Command {
     RotatePassword,
     RecoveryKit,
     RotateRecoveryKit,
+    #[command(about = "Run a step-up authenticated full-vault Lookout security scan")]
+    Lookout {
+        #[arg(long)]
+        biometric: bool,
+    },
+    #[command(
+        about = "Export the full vault in 1Password (.1pux), KeePass (.kdbx), or CSV (.csv) format"
+    )]
+    Export {
+        #[arg(long)]
+        format: ExportFormatArg,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        include_trashed: bool,
+        #[arg(long)]
+        biometric: bool,
+    },
     ExportPubkey {
         #[arg(long)]
         out: Option<PathBuf>,
@@ -670,6 +706,14 @@ fn main() -> anyhow::Result<()> {
     disable_core_dumps()?;
     let cli = Cli::parse();
     if let Err(error) = run_cli(&cli) {
+        if error
+            .downcast_ref::<DaemonClientError>()
+            .is_some_and(|err| err.kind() == Some(DaemonErrorKind::HarvestLocked))
+        {
+            const HARVEST_BANNER: &str = "Security alert: Rapid automated secret access was blocked and your vault was immediately cold-locked. Unlock with your Master Password to review affected items.";
+            eprintln!("{HARVEST_BANNER}");
+            bail!("{HARVEST_BANNER}");
+        }
         if error
             .downcast_ref::<VaultError>()
             .is_some_and(|err| matches!(err, VaultError::UpdateRequired { .. }))
@@ -1022,6 +1066,13 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
         Command::RotatePassword => rotate_password(cli),
         Command::RecoveryKit => export_recovery_qr(cli, None, true),
         Command::RotateRecoveryKit => rotate_recovery_cli(cli),
+        Command::Lookout { biometric } => lookout_cli(cli, *biometric),
+        Command::Export {
+            format,
+            out,
+            include_trashed,
+            biometric,
+        } => export_vault_cli(cli, format.into_daemon(), out, *include_trashed, *biometric),
         Command::ExportPubkey { out } => {
             if let Some(path) = out {
                 validate_json_output(cli, path)?;
@@ -1448,6 +1499,17 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 }
                 if status.update_required_bytes.is_some() {
                     println!("{UPDATE_REQUIRED_BANNER}");
+                }
+                if !status.unacknowledged_harvest_incidents.is_empty() {
+                    println!(
+                        "Security alert: {} unacknowledged anti-harvesting cold-lock incident(s); review and rotate listed items.",
+                        status.unacknowledged_harvest_incidents.len()
+                    );
+                }
+                if status.lookout_scan_overdue {
+                    println!(
+                        "Advisory: Full Lookout checkup recommended (last scan over 6 months ago; run `coyote lookout`)."
+                    );
                 }
             }
             Ok(())
@@ -5154,6 +5216,270 @@ fn make_record(
         shared_folder: None,
         file: None,
     })
+}
+
+fn collect_daemon_step_up_auth(
+    cli: &Cli,
+    client: &DaemonClient,
+    biometric: bool,
+) -> anyhow::Result<StepUpAuth> {
+    let status = match client.request_detailed(&DaemonRequest::Status)? {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => bail!("unexpected daemon status response"),
+    };
+    let requested_profile_id = if cli.profile.is_some() || cli.cache_path.is_some() {
+        Some(resolve_cli_profile(cli)?.profile_id)
+    } else {
+        status.active_profile_id
+    };
+
+    if biometric {
+        if status.state != coyote_vault_daemon::protocol::SessionState::Unlocked {
+            client.request_detailed(&DaemonRequest::UnlockWithBiometric {
+                profile_id: requested_profile_id,
+                slot_id: cli.target_slot_id,
+                yubikey_serial: cli.yubikey_serial,
+                fido2_pin: None,
+            })?;
+        }
+        return Ok(StepUpAuth::Biometric {
+            yubikey_serial: cli.yubikey_serial,
+            fido2_pin: None,
+        });
+    }
+
+    let prompt = if status.state == coyote_vault_daemon::protocol::SessionState::Unlocked {
+        "Confirm Master Password: "
+    } else {
+        "Master Password: "
+    };
+    let password = read_password(prompt)?;
+    let credentials = FactorCredentials {
+        master_password: coyote_vault_daemon::protocol::SensitiveString::new(
+            password.expose_secret(),
+        ),
+        keyfile_paths: daemon_keyfile_paths(cli),
+        default_keyfile_path: daemon_default_keyfile_path(cli, requested_profile_id),
+        use_yubikey: cli.yubikey,
+        yubikey_serial: cli.yubikey_serial,
+        fido2_pin: None,
+    };
+    if status.state != coyote_vault_daemon::protocol::SessionState::Unlocked {
+        let unlock_creds = FactorCredentials {
+            master_password: coyote_vault_daemon::protocol::SensitiveString::new(
+                password.expose_secret(),
+            ),
+            keyfile_paths: daemon_keyfile_paths(cli),
+            default_keyfile_path: daemon_default_keyfile_path(cli, requested_profile_id),
+            use_yubikey: cli.yubikey,
+            yubikey_serial: cli.yubikey_serial,
+            fido2_pin: None,
+        };
+        client.request_detailed(&DaemonRequest::UnlockWithFactors {
+            profile_id: requested_profile_id,
+            credentials: unlock_creds,
+            target_slot_id: cli.target_slot_id,
+        })?;
+    }
+    Ok(StepUpAuth::HumanCredentials { credentials })
+}
+
+fn unlock_standalone_vault_with_step_up(
+    cli: &Cli,
+    biometric: bool,
+    reason: &str,
+) -> anyhow::Result<Vault> {
+    if biometric {
+        let state_dir = cli_sync_state_dir(cli)?;
+        let profile = resolve_cli_profile(cli)?;
+        let bio = SystemBiometricProvider::new(state_dir.clone());
+        if !bio.is_available() {
+            bail!("biometric authentication is unavailable on this device");
+        }
+        let hardware = SystemHardwareProvider::new(cli.yubikey_serial);
+        let hardware_ref: Option<&dyn HardwareKeyProvider> =
+            if cli.yubikey || cli.yubikey_serial.is_some() {
+                Some(&hardware)
+            } else {
+                None
+            };
+        let _ = reason;
+        return unlock_with_biometric_slot(
+            &profile.cache_vault_path,
+            &state_dir,
+            &bio,
+            cli.target_slot_id,
+            hardware_ref,
+        )
+        .map_err(Into::into);
+    }
+    Ok(unlock_session(cli)?.vault)
+}
+
+fn lookout_cli(cli: &Cli, biometric: bool) -> anyhow::Result<()> {
+    let report = if cli.cache_path.is_none()
+        && let Ok(client) = connect_cli_daemon(cli)
+    {
+        let auth = collect_daemon_step_up_auth(cli, &client, biometric)?;
+        match client.request_detailed(&DaemonRequest::AuditLookout { auth })? {
+            DaemonResponse::Lookout { ref report } => report.clone(),
+            _ => bail!("unexpected Lookout response from daemon"),
+        }
+    } else {
+        let mut vault =
+            unlock_standalone_vault_with_step_up(cli, biometric, "run a full Lookout scan")?;
+        vault.run_full_lookout_scan(current_unix_seconds()?)?
+    };
+
+    println!("Lookout Health Score: {}/100", report.health_score);
+    println!(
+        "Findings: {} reused password(s), {} weak password(s), {} missing 2FA, {} expiring/expired",
+        report.reused_passwords,
+        report.weak_passwords,
+        report.missing_two_factor,
+        report.expiring_or_expired
+    );
+    for item in &report.items {
+        let issues = item
+            .issues
+            .iter()
+            .map(|issue| match issue {
+                coyote_vault_core::lookout::LookoutIssue::ReusedPassword => "reused password",
+                coyote_vault_core::lookout::LookoutIssue::WeakPassword => "weak password",
+                coyote_vault_core::lookout::LookoutIssue::MissingTwoFactor => "missing 2FA",
+                coyote_vault_core::lookout::LookoutIssue::ExpiringSoon => "expiring soon",
+                coyote_vault_core::lookout::LookoutIssue::Expired => "expired",
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            " - {} | {}{} | {}",
+            item.item_id,
+            sanitize_terminal_line(&item.title),
+            item_type_tag(item.item_type),
+            issues
+        );
+    }
+    Ok(())
+}
+
+fn validate_cli_export_destination(
+    cli: &Cli,
+    out_path: &Path,
+    format: ExportFormat,
+) -> anyhow::Result<PathBuf> {
+    coyote_vault_daemon::export_vault::validate_export_extension(out_path, format)?;
+    if out_path.symlink_metadata().is_ok() {
+        bail!(
+            "refusing to overwrite existing path: {}",
+            out_path.display()
+        );
+    }
+    validate_parent_dir(out_path)?;
+    let resolved = resolve_with_existing_ancestor(out_path)?;
+    if resolved.symlink_metadata().is_ok() {
+        bail!(
+            "refusing to overwrite existing path: {}",
+            resolved.display()
+        );
+    }
+    let state_dir = cli_sync_state_dir(cli)?;
+    let resolved_state = resolve_with_existing_ancestor(&state_dir).unwrap_or(state_dir.clone());
+    if resolved == resolved_state || resolved.starts_with(&resolved_state) {
+        bail!("export path must be outside Coyote state directory");
+    }
+    if let Ok(runtime_dir) = cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)
+        && let Ok(resolved_runtime) = resolve_with_existing_ancestor(&runtime_dir)
+        && (resolved == resolved_runtime || resolved.starts_with(&resolved_runtime))
+    {
+        bail!("export path must be outside Coyote runtime directory");
+    }
+    if let Ok(registry) = VaultProfileRegistry::load(&state_dir) {
+        for profile in &registry.profiles {
+            if let Ok(data_dir) = resolve_with_existing_ancestor(&profile.data_dir)
+                && (resolved == data_dir || resolved.starts_with(&data_dir))
+            {
+                bail!("export path must be outside your synced Vault Data Folder");
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn export_vault_cli(
+    cli: &Cli,
+    format: ExportFormat,
+    out_path: &Path,
+    include_trashed: bool,
+    biometric: bool,
+) -> anyhow::Result<()> {
+    let resolved_out = validate_cli_export_destination(cli, out_path, format)?;
+    if !format.is_encrypted() {
+        eprintln!(
+            "Warning: .{} exports store decrypted credentials on disk. Store only on encrypted media and shred immediately after migration.",
+            format.extension()
+        );
+    }
+    let kdbx_password = if format == ExportFormat::Kdbx {
+        let confirmed =
+            confirm_master_password("KDBX Export Password: ", "Confirm KDBX Export Password: ")?;
+        Some(coyote_vault_daemon::protocol::SensitiveString::new(
+            confirmed.expose_secret(),
+        ))
+    } else {
+        None
+    };
+
+    let report = if cli.cache_path.is_none()
+        && let Ok(client) = connect_cli_daemon(cli)
+    {
+        let auth = collect_daemon_step_up_auth(cli, &client, biometric)?;
+        match client.request_detailed(&DaemonRequest::ExportVaultToPath {
+            auth,
+            format,
+            out_path: resolved_out,
+            kdbx_password,
+            include_trashed,
+        })? {
+            DaemonResponse::VaultExported { ref report } => report.clone(),
+            _ => bail!("unexpected vault export response from daemon"),
+        }
+    } else {
+        let mut vault =
+            unlock_standalone_vault_with_step_up(cli, biometric, "export your Coyote vault")?;
+        let kdf_params = coyote_vault_core::crypto::KdfParams::new_default()?;
+        coyote_vault_daemon::export_vault::export_vault_to_path(
+            &mut vault,
+            coyote_vault_daemon::export_vault::ExportVaultOptions {
+                format,
+                out_path: &resolved_out,
+                kdbx_password: kdbx_password
+                    .as_ref()
+                    .map(coyote_vault_daemon::protocol::SensitiveString::as_str),
+                kdf_params: &kdf_params,
+                include_trashed,
+                now_unix: current_unix_seconds()?,
+            },
+        )?
+    };
+
+    println!(
+        "Exported {} item(s), {} file(s), and {} folder(s) to {} ({})",
+        report.exported_items,
+        report.exported_files,
+        report.exported_folders,
+        sanitize_terminal_line(&report.path.display().to_string()),
+        if report.encrypted {
+            "encrypted KDBX 4.0"
+        } else {
+            "unencrypted archive — shred after use"
+        }
+    );
+    Ok(())
 }
 
 #[cfg(unix)]

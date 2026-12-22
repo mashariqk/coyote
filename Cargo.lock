@@ -326,6 +326,7 @@ dependencies = [
  "cipher",
  "cpufeatures",
  "rand_core",
+ "zeroize",
 ]
 
 [[package]]
@@ -376,6 +377,7 @@ dependencies = [
  "block-buffer",
  "crypto-common",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -526,6 +528,8 @@ dependencies = [
  "anyhow",
  "argon2",
  "base64 0.23.1",
+ "chacha20",
+ "cipher",
  "clap",
  "coyote-vault-core",
  "ctap-hid-fido2",
@@ -1031,6 +1035,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]

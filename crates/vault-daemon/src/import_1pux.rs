@@ -895,6 +895,14 @@ fn apply_category(
             }
         }
     }
+    if record.notes.is_none()
+        && let Some(notes) = direct_value(details, &["notesPlain", "notes"])
+    {
+        let sanitized = sanitize_text(&notes, 65_536, true);
+        if !sanitized.is_empty() {
+            record.notes = Some(sanitized);
+        }
+    }
     for key in [
         "username",
         "password",
@@ -1295,12 +1303,16 @@ fn convert_item(
         title
     });
     record.personal_folder_id = personal_folder_id;
-    record.favorite = overview
+    record.favorite = item
         .get("favIndex")
+        .or_else(|| overview.get("favIndex"))
         .and_then(value_text)
         .and_then(|value| value.parse::<u64>().ok())
         .is_some_and(|value| value > 0);
-    record.updated_at_unix = direct_value(&overview, &["updatedAt", "createdAt"])
+    record.updated_at_unix = item
+        .as_object()
+        .and_then(|object| direct_value(object, &["updatedAt", "createdAt"]))
+        .or_else(|| direct_value(&overview, &["updatedAt", "createdAt"]))
         .and_then(|value| value.parse().ok())
         .unwrap_or_default();
     record.trashed_at_unix = (item.get("state").and_then(Value::as_str) == Some("trashed")
@@ -1492,7 +1504,13 @@ fn plan_folders(
             128,
             false,
         );
-        let folder = if options.create_vault_folders && !name.is_empty() {
+        let is_default_personal = attributes
+            .get("default")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && direct_value(&attributes, &["type"])
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("P"));
+        let folder = if options.create_vault_folders && !name.is_empty() && !is_default_personal {
             if let Some(existing) = existing
                 .iter()
                 .find(|folder| folder.name.to_lowercase() == name.to_lowercase())
