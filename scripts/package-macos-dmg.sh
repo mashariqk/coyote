@@ -54,6 +54,7 @@ PRODUCT_NAME="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], 
 BUNDLE_ID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["identifier"])' "${TAURI_CONF}")"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/coyote-dmg.XXXXXX")"
+DMG_MNT="${WORK_DIR}/mnt"
 TEMP_KEYCHAIN=""
 EXISTING_KEYCHAINS=()
 while IFS= read -r line; do
@@ -64,6 +65,9 @@ while IFS= read -r line; do
 done < <(security list-keychains -d user)
 
 cleanup() {
+  if [[ -n "${DMG_MNT:-}" && -d "${DMG_MNT}" ]]; then
+    /usr/bin/hdiutil detach "${DMG_MNT}" -force >/dev/null 2>&1 || true
+  fi
   if [[ -n "${TEMP_KEYCHAIN}" ]]; then
     if [[ "${#EXISTING_KEYCHAINS[@]}" -gt 0 ]]; then
       security list-keychains -d user -s "${EXISTING_KEYCHAINS[@]}" >/dev/null 2>&1 || true
@@ -138,6 +142,7 @@ EOF
 
 /usr/bin/plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
 /usr/bin/plutil -lint "${ENTITLEMENTS_PLIST}" >/dev/null
+/usr/bin/xattr -cr "${APP_DIR}"
 
 REQUIRE_APPLE_SIGNING="${REQUIRE_APPLE_SIGNING:-0}"
 HAS_APPLE_CERT=0
@@ -232,32 +237,45 @@ fi
 
 /usr/bin/codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
 
-ln -s /Applications "${DMG_STAGE}/Applications"
 DMG_FILENAME="coyote-${VERSION_LABEL}-${TARGET}.dmg"
 DMG_PATH="${OUT_DIR}/${DMG_FILENAME}"
 rm -f "${DMG_PATH}"
 
-printf '==> Building compressed disk image %s\n' "${DMG_PATH}"
-hdiutil_ok=0
+printf '==> Building compressed disk image %s (isolated temp mountpoint)\n' "${DMG_PATH}"
+SPARSE_DMG="${WORK_DIR}/staging.sparseimage"
+mkdir -p "${DMG_MNT}"
+/usr/bin/hdiutil create \
+  -size 128m \
+  -fs HFS+ \
+  -volname "${PRODUCT_NAME}" \
+  -type SPARSE \
+  "${SPARSE_DMG}" >/dev/null
+/usr/bin/hdiutil attach \
+  "${SPARSE_DMG}" \
+  -nobrowse \
+  -noverify \
+  -noautoopen \
+  -mountpoint "${DMG_MNT}" >/dev/null
+cp -pR "${APP_DIR}" "${DMG_MNT}/"
+ln -s /Applications "${DMG_MNT}/Applications"
+/usr/bin/xattr -d com.apple.FinderInfo "${DMG_MNT}/${PRODUCT_NAME}.app" >/dev/null 2>&1 || true
+sync
+detach_ok=0
 for attempt in 1 2 3; do
-  if /usr/bin/hdiutil create \
-    -volname "${PRODUCT_NAME}" \
-    -srcfolder "${DMG_STAGE}" \
-    -ov \
-    -fs HFS+ \
-    -format UDZO \
-    "${DMG_PATH}"; then
-    hdiutil_ok=1
+  if /usr/bin/hdiutil detach "${DMG_MNT}" >/dev/null; then
+    detach_ok=1
     break
   fi
-  printf 'hdiutil create attempt %s failed; retrying after 3s...\n' "${attempt}" >&2
-  rm -f "${DMG_PATH}"
-  sleep 3
+  sleep 2
 done
-if [[ "${hdiutil_ok}" -ne 1 ]]; then
-  printf 'Error: failed to create DMG after 3 attempts.\n' >&2
-  exit 1
+if [[ "${detach_ok}" -ne 1 ]]; then
+  /usr/bin/hdiutil detach "${DMG_MNT}" -force >/dev/null
 fi
+/usr/bin/hdiutil convert \
+  "${SPARSE_DMG}" \
+  -format UDZO \
+  -o "${DMG_PATH}" >/dev/null
+rm -f "${SPARSE_DMG}"
 
 if [[ "${HAS_APPLE_CERT}" == "1" ]]; then
   printf '==> Signing disk image %s\n' "${DMG_PATH}"
