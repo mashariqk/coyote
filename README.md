@@ -18,11 +18,24 @@ Coyote is an open-source, local-first password manager written in Rust. It pairs
 
 ---
 
-## Launch the Desktop App (Quickstart)
+## Install or Build the Desktop App (Quickstart)
+
+### Install on macOS (`.dmg`)
+Download the signed and Apple-notarized disk image for your Mac from [GitHub Releases](https://github.com/mashariqk/coyote/releases):
+- **Apple Silicon (M1–M4):** `coyote-v0.2.3-aarch64-apple-darwin.dmg`
+- **Intel Mac:** `coyote-v0.2.3-x86_64-apple-darwin.dmg`
+
+Open the `.dmg` and drag **Coyote Vault** to `/Applications`. Both the background daemon (`coyoted`) and full-hardware `coyote` CLI are bundled inside `Coyote Vault.app/Contents/MacOS/`—no separate daemon download is required. To expose the bundled `coyote` CLI on your terminal `PATH`, create a symlink:
+
+```bash
+ln -sf "/Applications/Coyote Vault.app/Contents/MacOS/coyote" /usr/local/bin/coyote
+```
+
+### Build from Source
 
 The desktop app runs in an isolated Cargo workspace (`apps/coyote-desktop/src-tauri`) with **zero `npm` or Node.js dependencies** and automatically launches `coyoted` in the background.
 
-### Prerequisites
+#### Prerequisites
 - **Rust `1.92+`** (Edition 2024). SQLite is bundled statically.
 - **Linux only:** install WebKitGTK/Tauri system headers, `zenity` (or `kdialog`) for native file dialogs, and `wl-clipboard` (Wayland) or `xclip` (X11) for clipboard scrubbing:
   ```bash
@@ -55,7 +68,7 @@ cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --
 - **One Immutable 37-Byte `CYQ1` Recovery Kit:** A 37-byte `CYQ1` payload (`version = 1` + 256-bit `recovery_seed` + IEEE `CRC-32`, zero password bytes on paper) pairs new devices and recovers from lost local device keys through a single unified `"Connect Existing Vault Folder"` flow (`data_dir` + `CYQ1` + current Master Password). Routine Master Password changes re-wrap the Data Folder's two-layer password-bound Setup Capsule under a fresh `.bin` filename, rejecting the old password immediately while keeping your printed `CYQ1` sheet valid. Rotating the Recovery Kit mints a new seed and cuts over to a new blind channel directory.
 - **Biometric & Hardware Unlock:** Touch ID, Windows Hello, Linux fingerprint/Polkit, YubiKey OTP, and FIDO2 `hmac-secret` add convenience or hardware presence without weakening the mandatory 512-bit Device Key.
 - **Rich Vault Items & Live 2FA:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, live RFC 6238 TOTP codes, and 20-entry CRDT password history.
-- **1Password-Grade Spatial UX, Dark / Light / System Themes & Menu Bar Backgrounding:** A tactile 3-pane workspace with elevated grouped field cards, vibrant category squircles, 1-click **Auto / Light / Dark** appearance modes, and a resident macOS Menu Bar / Windows & Linux System Tray icon (`Open Coyote Vault`, `Quick Access`, `Lock Vault`, `Quit Coyote Completely`). Like 1Password, pressing `⌘Q` (or closing the window) scrubs transient revealed fields and keeps Coyote ready in the menu bar—staying unlocked while you actively work on your computer and locking automatically once system-wide keyboard/mouse/trackpad activity ceases for your configured inactivity limit (`20` minutes by default, with optional immediate lock-on-close or fixed time ceilings in Desktop Preferences, and `⌥⌘Q` to quit completely).
+- **Native 3-Pane Spatial UX, Dark / Light / System Themes & Menu Bar Backgrounding:** A tactile 3-pane workspace with elevated grouped field cards, vibrant category squircles, 1-click **Auto / Light / Dark** appearance modes, and a resident macOS Menu Bar / Windows & Linux System Tray icon (`Open Coyote Vault`, `Quick Access`, `Lock Vault`, `Quit Coyote Completely`). Pressing `⌘Q` (or closing the window) scrubs transient revealed fields and keeps Coyote ready in the menu bar—staying unlocked while you actively work on your computer and locking automatically once system-wide keyboard/mouse/trackpad activity ceases for your configured inactivity limit (`20` minutes by default, with optional immediate lock-on-close or fixed time ceilings in Desktop Preferences, and `⌥⌘Q` to quit completely).
 - **Instant Structured Search & Sort by Size:** Pre-indexed multi-token search matches titles, website domains/URLs, usernames, tags (`tag:` / `#`), personal & shared folders (`in:`), item categories (`type:`), custom-field labels, and live credential status (`has:2fa`, `has:files`, `is:fav`, `is:active`, `is:expired`)—badging expired Payment Cards and API Credentials automatically, excluding trashed records and expired Quick Access hits by default, and supporting deterministic sorting by title, update date, item type, or exact byte size (`Size (Largest First)` / `Size (Smallest First)`).
 - **Encrypted Files (Up to 12 MB) & Uniform `512 KiB` (`Quantum: 8`) Blind Object Pool:** Store standalone files or login attachments (up to 12 MB each in 64 KiB AEAD blocks). Personal and shared sync channels use flat `<blind_channel_id>/<object_id>.bin` pools of magic-free, uniformly sized `512 KiB` (`524,288`-byte) objects quantized to multiples of `8` with at least `3` pure CSPRNG chaff objects (`4 MiB` initial pool) and forward-compatible `u32` `object_bytes` anchors. Cloud providers cannot distinguish Setup Capsules, batched CRDT delta shards, checkpoints, content-addressed attachment slices, and decoys by filename, subdirectory, or byte length.
 - **Anti-Harvesting Velocity Guard & Compromised-Item Forensics:** Because Coyote decrypts records on demand without holding a decrypted vault blob in RAM, `coyoted` monitors sliding-window item and secret access velocity (`10s` burst / `60s` sustained secret windows + `5s` automated metadata-scraping window, grouped by logical item, with live TOTP codes fetched only on explicit reveal or copy gestures so normal browsing never triggers false positives). If a compromised browser extension or hijacked client attempts rapid vault harvesting, Coyote blocks the triggering item before returning its secret, persists a `DEK`-encrypted forensic incident distinguishing metadata vs. secret reads (automatically tracking `Rotated ✓` as you update passwords or files), scrubs active OS clipboards and DOM nodes, and immediately locks the vault so your Master Password is required.
@@ -121,11 +134,12 @@ cargo install coyote-vault-daemon --locked
 # Add --features fido2-hid on both commands if using direct USB HID --yubikey-fido2
 ```
 
-Verify downloaded release archives before running:
+Verify downloaded release installers and archives before running:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify coyote-v0.2.2-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
+gh attestation verify coyote-v0.2.3-aarch64-apple-darwin.dmg -R mashariqk/coyote
+gh attestation verify coyote-v0.2.3-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
 ```
 
 <details>

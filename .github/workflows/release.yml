@@ -285,9 +285,95 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  build-macos-dmg:
+    needs: verify-release
+    environment: release
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          CHECKOUT_SHA: ${{ github.sha }}
+          VERIFIED_COMMIT: ${{ needs.verify-release.outputs.verified_commit }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
+            git checkout --force "refs/tags/$REF_NAME"
+          else
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              '+refs/heads/*:refs/remotes/origin/*'
+            git checkout --force "$CHECKOUT_SHA"
+          fi
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Test and build Coyote Desktop + bundled daemon and CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release --target "${{ matrix.target }}"
+          cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${{ matrix.target }}"
+          cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${{ matrix.target }}"
+          cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${{ matrix.target }}"
+          "target/${{ matrix.target }}/release/coyote" notice >/dev/null
+          "target/${{ matrix.target }}/release/coyoted" --version >/dev/null
+
+      - name: Sign, package, notarize, and staple macOS DMG
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+          REQUIRE_APPLE_SIGNING: "1"
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          version_label="$REF_NAME"
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            version_label="dryrun-${SHORT_SHA:0:12}"
+          fi
+          bash scripts/package-macos-dmg.sh "$TARGET" "$version_label" release-out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7
+        with:
+          name: asset-macos-dmg-${{ matrix.target }}
+          path: release-out/*.dmg
+          if-no-files-found: error
+          retention-days: 5
+
   publish:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [verify-release, build-archives]
+    needs: [verify-release, build-archives, build-macos-dmg]
     runs-on: ubuntu-24.04
     environment: release
     timeout-minutes: 25
@@ -327,8 +413,8 @@ jobs:
           set -euo pipefail
           cd release-assets
           archive_count="$(find . -maxdepth 1 -type f -name 'coyote-*' | wc -l | tr -d ' ')"
-          if [[ "$archive_count" -ne 10 ]]; then
-            printf 'Expected 10 release archives, found %s.\n' "$archive_count" >&2
+          if [[ "$archive_count" -ne 12 ]]; then
+            printf 'Expected 12 release archives, found %s.\n' "$archive_count" >&2
             ls -la >&2
             exit 1
           fi
@@ -387,13 +473,14 @@ jobs:
           set -euo pipefail
           notes_file="$RUNNER_TEMP/release-header.md"
           {
-            printf '### Choosing Your Binary\n'
-            printf -- '- **Standard (`coyote-%s-<target>`)**: Recommended default. Includes keyfile/multi-keyfile unlock, YubiKey OTP (`ykman`), and KeePassXC `.kdbx` import. Linux archives are static `musl` binaries with no external shared-library dependencies.\n' "$TAG_NAME"
-            printf -- '- **Full Hardware (`coyote-%s-<target>-fido2`)**: Adds direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links `libudev` dynamically on Linux (`gnu`) and typically requires Linux FIDO `udev` rules or an elevated Administrator shell on Windows.\n\n' "$TAG_NAME"
+            printf '### Choosing Your Download\n'
+            printf -- '- **macOS Desktop Installer (`coyote-%s-aarch64-apple-darwin.dmg` for Apple Silicon, `coyote-%s-x86_64-apple-darwin.dmg` for Intel)**: Signed and Apple-notarized `.dmg` containing **Coyote Vault.app** (bundling `coyote-desktop`, `coyoted`, and the full-hardware `coyote` CLI inside `Contents/MacOS/`). Drag **Coyote Vault** to `/Applications` and launch.\n' "$TAG_NAME" "$TAG_NAME"
+            printf -- '- **Standard CLI & Daemon (`coyote-%s-<target>`)**: Recommended headless archive. Includes keyfile/multi-keyfile unlock, YubiKey OTP (`ykman`), and KeePassXC `.kdbx` import. Linux archives are static `musl` binaries with no external shared-library dependencies.\n' "$TAG_NAME"
+            printf -- '- **Full Hardware CLI & Daemon (`coyote-%s-<target>-fido2`)**: Adds direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links `libudev` dynamically on Linux (`gnu`) and typically requires Linux FIDO `udev` rules or an elevated Administrator shell on Windows.\n\n' "$TAG_NAME"
             printf '### Verify Checksums & Build Provenance\n'
             printf '```bash\n'
             printf 'sha256sum -c SHA256SUMS.txt --ignore-missing\n'
-            printf 'gh attestation verify <ARCHIVE_FILE> -R %s\n' "$REPO"
+            printf 'gh attestation verify <RELEASE_FILE> -R %s\n' "$REPO"
             printf '```\n'
           } > "$notes_file"
 

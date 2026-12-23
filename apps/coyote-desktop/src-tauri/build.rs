@@ -4,6 +4,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.png");
     println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/icon.icns");
 
     let icon = std::path::Path::new("icons/icon.png");
     let bytes = std::fs::read(icon).expect("icons/icon.png must be present");
@@ -28,6 +29,11 @@ fn main() {
     assert!(
         ico.get(..4) == Some(b"\0\0\x01\0"),
         "icons/icon.ico must be a valid icon"
+    );
+    let icns = std::fs::read("icons/icon.icns").expect("icons/icon.icns must be present");
+    assert!(
+        icns.get(..4) == Some(b"icns"),
+        "icons/icon.icns must be a valid macOS ICNS container"
     );
     tauri_build::build()
 }

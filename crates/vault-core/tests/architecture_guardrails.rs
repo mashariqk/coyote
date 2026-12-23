@@ -523,6 +523,37 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         root.join("apps/coyote-desktop/src-tauri/icons/icon.ico")
             .is_file()
     );
+    assert!(
+        root.join("apps/coyote-desktop/src-tauri/icons/icon.icns")
+            .is_file()
+    );
+    assert!(
+        root.join("apps/coyote-desktop/src-tauri/entitlements.plist")
+            .is_file()
+    );
+    assert!(root.join("scripts/package-macos-dmg.sh").is_file());
+    for doc_path in [
+        root.join("README.md"),
+        root.join("SECURITY.md"),
+        root.join("docs/architecture/CURRENT_ARCHITECTURE.md"),
+        root.join("docs/architecture/DECISIONS.md"),
+        root.join("apps/coyote-desktop/ui/styles.css"),
+    ] {
+        let content = fs::read_to_string(&doc_path).unwrap().to_ascii_lowercase();
+        for forbidden_brand_ux in [
+            "1password-grade",
+            "1password-style",
+            "like 1password",
+            "vault 1password",
+            "1password grouped",
+            "1password elevated",
+        ] {
+            assert!(
+                !content.contains(forbidden_brand_ux),
+                "non-import/export brand UX wording ({forbidden_brand_ux}) in {doc_path:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -649,7 +680,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
                 .and_then(|line| line.strip_suffix('"'))
         })
         .unwrap();
-    assert_eq!(workspace_version, "0.2.2");
+    assert_eq!(workspace_version, "0.2.3");
     let daemon_manifest = fs::read_to_string(root.join("crates/vault-daemon/Cargo.toml")).unwrap();
     assert!(daemon_manifest.contains(&format!(
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
@@ -664,6 +695,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let desktop_manifest =
         fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
     assert!(desktop_manifest.contains(&format!("version = \"{workspace_version}\"")));
+    assert!(desktop_manifest.contains("\"custom-protocol\""));
     assert!(desktop_manifest.contains(&format!(
         "coyote-vault-daemon = {{ path = \"../../../crates/vault-daemon\", version = \"{workspace_version}\" }}"
     )));
@@ -731,7 +763,9 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(release.contains("environment: release"));
     assert!(release.contains("cargo publish --workspace --locked"));
     assert!(release.contains("github-token: ${{ github.token }}"));
-    assert!(release.contains("Expected 10 release archives"));
+    assert!(release.contains("build-macos-dmg:"));
+    assert!(release.contains("scripts/package-macos-dmg.sh"));
+    assert!(release.contains("Expected 12 release archives"));
 
     let codeowners_path = root.join(".github/CODEOWNERS");
     assert!(codeowners_path.exists());
