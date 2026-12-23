@@ -883,28 +883,27 @@ const TRUSTED_LINUX_CLIPBOARD_DIRS: &[&str] = &[
     "/run/current-system/sw/bin",
 ];
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 fn validate_trusted_linux_helper(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     if validate_daemon_binary(candidate) {
         return true;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if candidate.starts_with("/run/current-system/sw/bin")
-            && std::fs::symlink_metadata(candidate).is_ok_and(|meta| meta.file_type().is_symlink())
-        {
-            return std::fs::canonicalize(candidate).is_ok_and(|resolved| {
-                resolved.starts_with("/nix/store/")
-                    && std::fs::symlink_metadata(&resolved).is_ok_and(|meta| {
-                        meta.is_file()
-                            && !meta.file_type().is_symlink()
-                            && meta.permissions().mode() & 0o022 == 0
-                    })
-            });
-        }
-    }
-    false
+    candidate.starts_with("/run/current-system/sw/bin")
+        && std::fs::symlink_metadata(candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+        && std::fs::canonicalize(candidate).is_ok_and(|resolved| {
+            resolved.starts_with("/nix/store/")
+                && std::fs::symlink_metadata(&resolved).is_ok_and(|meta| {
+                    meta.is_file()
+                        && !meta.file_type().is_symlink()
+                        && meta.permissions().mode() & 0o022 == 0
+                })
+        })
+}
+
+#[cfg(all(not(unix), test))]
+fn validate_trusted_linux_helper(candidate: &Path) -> bool {
+    validate_daemon_binary(candidate)
 }
 
 #[cfg(any(target_os = "linux", test))]

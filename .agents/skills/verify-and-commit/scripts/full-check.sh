@@ -31,8 +31,16 @@ for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-appl
   fi
 done
 
-echo "==> [4/10] Isolated Tauri desktop Clippy"
+echo "==> [4/10] Isolated Tauri desktop Clippy (host + cross-target Windows cfg/type gates)"
 cargo clippy --manifest-path "${TAURI_MANIFEST}" --all-targets --locked -- -D warnings
+if [ "x86_64-pc-windows-msvc" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "x86_64-pc-windows-msvc"; then
+  echo "    -> Checking Tauri desktop target x86_64-pc-windows-msvc"
+  WINRES_STUB_DIR="$(mktemp -d)"
+  trap 'rm -rf "${WINRES_STUB_DIR}"' EXIT
+  ln -sf /usr/bin/true "${WINRES_STUB_DIR}/llvm-rc"
+  PATH="${WINRES_STUB_DIR}:${PATH}" LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
+    cargo clippy --manifest-path "${TAURI_MANIFEST}" --lib --bins --tests --target x86_64-pc-windows-msvc --locked -- -D warnings
+fi
 
 echo "==> [5/10] Workspace release tests (default, all features, minimal CLI)"
 cargo test --workspace --locked --release
