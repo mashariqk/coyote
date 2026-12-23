@@ -22,7 +22,7 @@ tauri-build = { version = "2.5", features = [] }
 
 [dependencies]
 coyote-vault-daemon = { path = "../../../crates/vault-daemon", version = "0.2.2" }
-tauri = { version = "2.13", features = [] }
+tauri = { version = "2.13", features = ["tray-icon"] }
 serde_json = "1.0"
 uuid = { version = "1.29", features = ["v4", "serde"] }
 

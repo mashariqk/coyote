@@ -247,7 +247,7 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         assert!(ISOLATED_PAGE_ALIGN >= 65_536);
         assert!(CHAFF_BUCKET_QUANTUM >= 64);
         assert!(MIN_CHAFF_RESERVE >= 16);
-        assert!(MAX_FILE_BYTES == 4 * 1024 * 1024);
+        assert!(MAX_FILE_BYTES == 12 * 1024 * 1024);
         assert!(FILE_BLOCK_SIZE == 65_536);
         assert!(BLOCK_BUCKET_QUANTUM >= 16);
         assert!(MIN_BLOCK_CHAFF_RESERVE >= 4);
@@ -567,6 +567,11 @@ fn test_frontend_module_structure_and_consumer_features() {
         "generate_ssh_key",
         "set_quick_access_window",
         "save_desktop_preferences",
+        "send_to_background",
+        "quit_application",
+        "applyThemeMode",
+        "rebuildSearchIndex",
+        "size_desc",
         "crypto.getRandomValues",
     ] {
         assert!(app.contains(feature), "missing frontend feature: {feature}");
@@ -580,6 +585,11 @@ fn test_frontend_module_structure_and_consumer_features() {
         "clipboard-timer-pill",
         "shared-step-up-modal",
         "toggle-item-notes",
+        "theme-switcher",
+        "pref-theme",
+        "pref-keep-in-background",
+        "quit-app-completely",
+        "sort-files",
     ] {
         assert!(ids.contains(id), "missing consumer surface: {id}");
     }

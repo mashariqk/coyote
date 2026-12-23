@@ -829,7 +829,7 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 )?;
                 if batch.skipped_oversized_attachments > 0 {
                     eprintln!(
-                        "Warning: skipped {} attachment(s) over 4 MiB; retain your .kdbx backup for those files",
+                        "Warning: skipped {} attachment(s) over 12 MiB; retain your .kdbx backup for those files",
                         batch.skipped_oversized_attachments
                     );
                 }
@@ -4237,7 +4237,7 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
         || !pre_metadata.is_file()
         || pre_metadata.len() > MAX_FILE_BYTES as u64
     {
-        bail!("input must be a regular file no larger than 4 MiB");
+        bail!("input must be a regular file no larger than 12 MiB");
     }
     reject_protected_extension(path)?;
     let canonical_path = resolve_with_existing_ancestor(path)?;
@@ -4250,7 +4250,7 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
     let file = fs::File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
-        bail!("input must be a regular file no larger than 4 MiB");
+        bail!("input must be a regular file no larger than 12 MiB");
     }
     #[cfg(unix)]
     {
@@ -4263,7 +4263,7 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_FILE_BYTES {
-        bail!("input exceeds 4 MiB after reading");
+        bail!("input exceeds 12 MiB after reading");
     }
     Ok(bytes)
 }

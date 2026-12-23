@@ -6,7 +6,7 @@
 //! Parses `.1pux` exports in memory with pre-decompression ZIP entry/byte caps, scrubs parsed
 //! `serde_json::Value` trees via `ZeroizedJson` on drop, preserves Personal Folders, tags,
 //! password history, TOTP authenticators, SSH keys, cross-item UUID links, trashed state, and
-//! attachments up to Coyote's `8 x 4 MiB` per-item limit, and commits all imported records in a
+//! attachments up to Coyote's `8 x 12 MiB` per-item limit, and commits all imported records in a
 //! single batched sync mutation.
 
 use std::{

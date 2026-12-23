@@ -1086,6 +1086,8 @@ function createTauriHarness(doc) {
       sidebar_collapsed: false,
       sort_by: "title_asc",
       lock_requires_password: false,
+      theme_mode: "system",
+      keep_in_background: true,
     },
     personalFolders: [
       {
@@ -1388,6 +1390,11 @@ function createTauriHarness(doc) {
         state.sessionState = args.hard ? "cold_locked" : "soft_locked";
         return { state: state.sessionState };
       case "list_items":
+        if (state.pendingListItemsHook) {
+          const hook = state.pendingListItemsHook;
+          state.pendingListItemsHook = null;
+          return hook();
+        }
         return { items: state.items.map((item) => ({ ...item })) };
       case "get_item": {
         const found = state.items.find((entry) => entry.id === args.id) || state.items[0];
@@ -1444,6 +1451,8 @@ function createTauriHarness(doc) {
       case "print_window":
       case "set_quick_access_window":
       case "reveal_in_folder":
+      case "send_to_background":
+      case "quit_application":
         return null;
       case "empty_trash":
         return { purged: 1 };
@@ -1705,6 +1714,9 @@ const rawHtml = fs.readFileSync(INDEX_HTML_PATH, "utf8");
 const document = parseHtmlDocument(rawHtml);
 const harness = createTauriHarness(document);
 
+let prefersLightScheme = false;
+const mediaChangeListeners = new Set();
+
 const windowStub = {
   __TAURI__: {
     core: { invoke: (cmd, args) => harness.invoke(cmd, args) },
@@ -1714,6 +1726,20 @@ const windowStub = {
         return Promise.resolve(() => harness.tauriEvents.delete(name));
       },
     },
+  },
+  matchMedia(query) {
+    return {
+      media: query,
+      get matches() {
+        return query.includes("light") ? prefersLightScheme : !prefersLightScheme;
+      },
+      addEventListener(type, cb) {
+        if (type === "change") mediaChangeListeners.add(cb);
+      },
+      removeEventListener(type, cb) {
+        if (type === "change") mediaChangeListeners.delete(cb);
+      },
+    };
   },
   crypto: webcrypto,
   devicePixelRatio: 2,
@@ -2602,5 +2628,230 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   );
   assert.equal(byId("vault-switcher-menu").hidden, true);
 
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/expiry search, history restore, and async race guards", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  // 1. Dark / Light / System (Auto) theme switching & live OS media query reactivity
+  assert.equal(document.documentElement.dataset.themeMode, "system");
+  assert.equal(document.documentElement.dataset.theme, "dark");
+
+  document.querySelector('[data-theme-mode="light"]').click();
+  await harness.flushAsync();
+  assert.equal(document.documentElement.dataset.themeMode, "light");
+  assert.equal(document.documentElement.dataset.theme, "light");
+  assert.equal(byId("pref-theme").value, "light");
+  assert.equal(harness.state.preferences.theme_mode, "light");
+
+  document.querySelector('[data-theme-mode="dark"]').click();
+  await harness.flushAsync();
+  assert.equal(document.documentElement.dataset.theme, "dark");
+
+  document.querySelector('[data-theme-mode="system"]').click();
+  await harness.flushAsync();
+  prefersLightScheme = true;
+  for (const listener of mediaChangeListeners) listener();
+  assert.equal(document.documentElement.dataset.theme, "light");
+  prefersLightScheme = false;
+  for (const listener of mediaChangeListeners) listener();
+  assert.equal(document.documentElement.dataset.theme, "dark");
+
+  // 2. Cmd+Q sends to background instead of quitting; Opt+Cmd+Q invokes explicit quit
+  const bgBefore = harness.calls.filter((c) => c.cmd === "send_to_background").length;
+  const quitBefore = harness.calls.filter((c) => c.cmd === "quit_application").length;
+  document.dispatchEvent(new DomEvent("keydown", { key: "q", metaKey: true }));
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "send_to_background").length, bgBefore + 1);
+  assert.equal(harness.calls.filter((c) => c.cmd === "quit_application").length, quitBefore);
+
+  document.dispatchEvent(new DomEvent("keydown", { key: "q", metaKey: true, altKey: true }));
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "quit_application").length, quitBefore + 1);
+
+  // Unlock vault to test workspace search, size sorting, tray events, history restore, and race guards
+  byId("show-password-unlock").click();
+  byId("unlock-password").value = "new strong master passphrase";
+  byId("unlock-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("vault-view").hidden, false);
+
+  // Seed deterministic size + expiration metadata across active items
+  harness.state.items[0].attachment_bytes = 9 * 1024 * 1024;
+  harness.state.items[0].total_size_bytes = 9 * 1024 * 1024 + 512;
+  harness.state.items[0].custom_field_labels = ["Deploy token", "SSH key"];
+  harness.state.items[1].attachment_bytes = 0;
+  harness.state.items[1].total_size_bytes = 2048;
+  harness.state.items.push({
+    id: "34343434-3434-4434-8434-343434343434",
+    revision: 1,
+    title: "Legacy GitHub Token",
+    username: "ci-bot",
+    item_type: "api_credential",
+    subtitle: "ci-bot",
+    has_password: true,
+    has_totp: false,
+    password_history_count: 0,
+    url: "https://api.github.com",
+    notes: null,
+    updated_at_unix: 1700000100,
+    folder_id: null,
+    favorite: false,
+    personal_folder_id: null,
+    tags: ["legacy"],
+    trashed_at_unix: null,
+    attachment_count: 0,
+    attachment_bytes: 0,
+    total_size_bytes: 320,
+    expires_at_unix: 1600000000, // Expired in the past
+    custom_field_labels: ["CI Pipeline"],
+    linked_item_ids: [],
+    custom_fields: [],
+    details: {
+      kind: "api_credential",
+      access_key_id: "AKIALEGACY",
+      scope: "repo",
+      expires_at_unix: 1600000000,
+    },
+  });
+  harness.state.files.push({
+    id: "56565656-5656-4656-8656-565656565656",
+    revision: 1,
+    filename: "aaa-large-archive.tar.zst",
+    mime_type: "application/octet-stream",
+    byte_len: 11 * 1024 * 1024,
+    notes: null,
+    updated_at_unix: 1700000950,
+    folder_id: null,
+    parent_id: null,
+    trashed_at_unix: null,
+  });
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+
+  // 3. Sort by Size (size_desc & size_asc) on vault items and encrypted files
+  byId("sort-items").value = "size_desc";
+  byId("sort-items").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.sort_by, "size_desc");
+  assert.equal(byId("item-list").children[0].dataset.itemId, harness.state.items[0].id);
+
+  byId("sort-items").value = "size_asc";
+  byId("sort-items").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  const lastSizeDescId = byId("item-list").children[byId("item-list").children.length - 1].dataset.itemId;
+  assert.equal(lastSizeDescId, harness.state.items[0].id);
+
+  document.querySelector('[data-category="files"]').click();
+  assert.equal(byId("files-view").hidden, false);
+  byId("sort-files").value = "size_desc";
+  byId("sort-files").dispatchEvent(new DomEvent("change"));
+  assert.ok(byId("file-list").children[0].textContent.includes("aaa-large-archive.tar.zst"));
+  byId("sort-files").value = "size_asc";
+  byId("sort-files").dispatchEvent(new DomEvent("change"));
+  assert.ok(byId("file-list").children[0].textContent.includes("recovery-codes.txt"));
+
+  // 4. Fast, accurate multi-token & domain/expiry search (never shows trashed or unmatched items)
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+
+  // Searching by URL domain ("github.com") finds GitHub even though its subtitle is "alice",
+  // and ranks active GitHub ahead of expired Legacy GitHub Token while never showing trashed Old Staging Login.
+  byId("item-search").value = "github.com";
+  byId("item-search").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("clear-search").hidden, false);
+  const domainMatches = byId("item-list").children.map((el) => el.dataset.itemId);
+  assert.equal(domainMatches[0], harness.state.items[0].id);
+  assert.equal(domainMatches.includes("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"), false);
+
+  // Multi-token conjunctive search ("github work") requires ALL tokens to match
+  byId("item-search").value = "github work";
+  byId("item-search").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("item-list").children.length, 1);
+  assert.equal(byId("item-list").children[0].dataset.itemId, harness.state.items[0].id);
+
+  // Structured custom-field label & expiry tokens (`is:expired`, `is:active`, `Active` chip)
+  byId("item-search").value = "is:expired pipeline";
+  byId("item-search").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("item-list").children.length, 1);
+  assert.equal(byId("item-list").children[0].dataset.itemId, "34343434-3434-4434-8434-343434343434");
+  assert.ok(byId("item-list").children[0].textContent.includes("Expired"));
+
+  byId("clear-search").click();
+  assert.equal(byId("item-search").value, "");
+  assert.equal(byId("clear-search").hidden, true);
+
+  document.querySelector('[data-quick-filter="active_only"]').click();
+  assert.equal(
+    byId("item-list").children.some((el) => el.dataset.itemId === "34343434-3434-4434-8434-343434343434"),
+    false,
+    "Active quick-filter must exclude expired items"
+  );
+  document.querySelector('[data-quick-filter="active_only"]').click();
+
+  // Quick Access (⌘K & Tray event) excludes expired items by default so Enter never copies an expired token
+  harness.tauriEvents.get("coyote-tray-quick-access")?.();
+  assert.equal(byId("quick-access-modal").hidden, false);
+  byId("quick-access-search").value = "github";
+  byId("quick-access-search").dispatchEvent(new DomEvent("input"));
+  assert.equal(
+    byId("quick-access-results").textContent.includes("Legacy GitHub Token"),
+    false,
+    "Quick Access must exclude expired credentials by default"
+  );
+  byId("quick-access-search").value = "is:expired github";
+  byId("quick-access-search").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("quick-access-results").textContent.includes("Legacy GitHub Token"), true);
+  document.dispatchEvent(new DomEvent("keydown", { key: "Escape" }));
+
+  // 5. Inspector password-history Restore opens #item-form visibly so Save is immediately actionable
+  const githubRow = document.querySelector(`[data-item-id="${harness.state.items[0].id}"]`);
+  githubRow.click();
+  await harness.flushAsync();
+  assert.equal(byId("inspector-content").hidden, false);
+  assert.equal(byId("item-form").hidden, true);
+  byId("password-history-panel").open = true;
+  await harness.flushAsync();
+  const restoreBtn = [...byId("password-history-list").querySelectorAll("button")].find(
+    (b) => b.textContent === "Restore"
+  );
+  assert.ok(restoreBtn, "Expected Restore button in password history");
+  restoreBtn.click();
+  assert.equal(byId("item-form").hidden, false, "Restore must switch from read-only Inspector into #item-form");
+  assert.equal(byId("item-password").value, "previous-secret-password");
+  byId("cancel-item").click();
+
+  // 6. Desktop Preferences background toggle & Quit Coyote Completely button
+  document.querySelector('[data-view="security"]').click();
+  byId("pref-keep-in-background").checked = false;
+  byId("save-preferences").click();
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.keep_in_background, false);
+  byId("pref-keep-in-background").checked = true;
+  byId("pref-keep-in-background").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.keep_in_background, true);
+  byId("quit-app-completely").click();
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "quit_application").length, quitBefore + 2);
+
+  // 7. Out-of-order async list_items race guard: an in-flight list_items resolving after tray lock cannot repopulate items
+  let resolveDelayedItems;
+  harness.state.pendingListItemsHook = () =>
+    new Promise((resolve) => {
+      resolveDelayedItems = resolve;
+    });
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  // Wait a microtask so refreshItems() issues list_items, then lock via tray event before it resolves
+  await Promise.resolve();
+  harness.state.sessionState = "cold_locked";
+  harness.tauriEvents.get("coyote-tray-locked")?.();
+  resolveDelayedItems?.({ items: harness.state.items.map((item) => ({ ...item })) });
+  await harness.flushAsync();
+  assert.equal(byId("auth-view").hidden, false);
+  assert.equal(byId("item-list").children.length, 0, "Stale list_items after lock must be discarded");
   assert.deepEqual(unhandledRejections, []);
 });

@@ -3417,7 +3417,7 @@ fn graph_archive_entries() -> Vec<ZipTestEntry> {
         },
         ZipTestEntry {
             name: "files/doc-two__oversized.bin".into(),
-            data: Zeroizing::new(vec![0x41; 4 * 1024 * 1024 + 1]),
+            data: Zeroizing::new(vec![0x41; coyote_vault_core::files::MAX_FILE_BYTES + 1]),
             deflate: true,
         },
     ]
@@ -8466,4 +8466,189 @@ fn export_vault_preserves_active_attachment_when_parent_item_is_trashed() {
         personal_folders.is_empty(),
         "failed .1pux import left orphan personal folders: {personal_folders:?}"
     );
+}
+
+#[test]
+fn test_twelve_mib_file_attachment_ipc_roundtrip_and_item_size_expiry_metadata() {
+    use coyote_vault_core::files::MAX_FILE_BYTES;
+    use coyote_vault_daemon::protocol::{
+        ApiCredentialDetailsInput, CardDetailsInput, CustomFieldInput, CustomFieldKind,
+        ItemDetailsInput,
+    };
+
+    assert_eq!(MAX_FILE_BYTES, 12 * 1024 * 1024);
+
+    let dir = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(dir.path());
+    initialize(&client, dir.path());
+
+    let login_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Large Archive Login".into(),
+            username: "ops@example.com".into(),
+            password: SensitiveString::new("StrongVaultPass!99"),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: vec![CustomFieldInput {
+                label: "Deployment Region".into(),
+                kind: CustomFieldKind::Text,
+                value: Some(SensitiveString::new("us-west-2")),
+                existing_index: None,
+            }],
+            url: Some("https://console.example.com/login".into()),
+            notes: Some("Carries a full 12 MiB encrypted bundle".into()),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: vec!["release".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    let card_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Leap Year Card".into(),
+            username: String::new(),
+            password: SensitiveString::new(""),
+            item_type: coyote_vault_core::envelope::ItemType::PaymentCard,
+            totp: None,
+            details: Some(ItemDetailsInput::PaymentCard(CardDetailsInput {
+                cardholder_name: "Alice".into(),
+                brand: Some("Visa".into()),
+                card_number: Some(SensitiveString::new("4242424242424242")),
+                expiry_month: Some(2),
+                expiry_year: Some(2028),
+                cvv: Some(SensitiveString::new("123")),
+                pin: None,
+                billing_zip: None,
+            })),
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    let api_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Expiring API Key".into(),
+            username: String::new(),
+            password: SensitiveString::new("tok_live_secret_123"),
+            item_type: coyote_vault_core::envelope::ItemType::ApiCredential,
+            totp: None,
+            details: Some(ItemDetailsInput::ApiCredential(ApiCredentialDetailsInput {
+                access_key_id: "AKIAEXAMPLE".into(),
+                scope: Some("read:packages".into()),
+                expires_at_unix: Some(1_893_455_999),
+            })),
+            custom_fields: Vec::new(),
+            url: Some("https://api.example.com".into()),
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    let exact_12_mib_path = dir.path().join("exact-12mib.bin");
+    let payload: Vec<u8> = (0..MAX_FILE_BYTES)
+        .map(|index| ((index * 31 + 17) & 0xff) as u8)
+        .collect();
+    fs::write(&exact_12_mib_path, &payload).unwrap();
+
+    let file_id = match client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: exact_12_mib_path,
+            filename: "exact-12mib.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(login_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    // GetFileBytes on a 12 MiB file crosses the 32 MiB AEAD IPC response frame ceiling cleanly.
+    let fetched = match client
+        .request(&DaemonRequest::GetFileBytes { file_id })
+        .unwrap()
+    {
+        DaemonResponse::FileBytes {
+            ref summary,
+            ref data_base64,
+        } => {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            assert_eq!(summary.byte_len, MAX_FILE_BYTES as u32);
+            STANDARD.decode(data_base64.as_str()).unwrap()
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(fetched.len(), MAX_FILE_BYTES);
+    assert_eq!(fetched, payload);
+
+    // 12 MiB + 1 byte is rejected before block commitment.
+    let too_large_path = dir.path().join("too-large.bin");
+    fs::write(&too_large_path, vec![0x5au8; MAX_FILE_BYTES + 1]).unwrap();
+    assert!(
+        client
+            .request(&DaemonRequest::AddFileFromPath {
+                input_path: too_large_path,
+                filename: "too-large.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                notes: None,
+                folder_id: None,
+                parent_id: Some(login_id),
+            })
+            .is_err()
+    );
+
+    // Verify ItemSummaryView size, expiration, and custom_field_labels metadata.
+    let items = match client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => items.clone(),
+        _ => unreachable!(),
+    };
+    let login_summary = items.iter().find(|item| item.id == login_id).unwrap();
+    assert_eq!(login_summary.attachment_count, 1);
+    assert_eq!(login_summary.attachment_bytes, MAX_FILE_BYTES as u64);
+    assert!(login_summary.total_size_bytes > MAX_FILE_BYTES as u64);
+    assert_eq!(login_summary.expires_at_unix, None);
+    assert_eq!(
+        login_summary.custom_field_labels,
+        vec!["Deployment Region".to_owned()]
+    );
+
+    // 2028 is a leap year -> 02/2028 expires at 2028-02-29T23:59:59Z = 1_835_481_599.
+    let card_summary = items.iter().find(|item| item.id == card_id).unwrap();
+    assert_eq!(card_summary.expires_at_unix, Some(1_835_481_599));
+    assert!(card_summary.total_size_bytes > 0);
+
+    let api_summary = items.iter().find(|item| item.id == api_id).unwrap();
+    assert_eq!(api_summary.expires_at_unix, Some(1_893_455_999));
 }

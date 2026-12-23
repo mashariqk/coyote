@@ -152,6 +152,10 @@ pub struct ItemSummary {
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
     pub attachment_count: usize,
+    pub attachment_bytes: u64,
+    pub total_size_bytes: u64,
+    pub expires_at_unix: Option<i64>,
+    pub custom_field_labels: Vec<String>,
     pub trashed_at_unix: Option<i64>,
     #[zeroize(skip)]
     pub linked_item_ids: Vec<Uuid>,
@@ -3618,8 +3622,131 @@ struct MetadataScan {
     personal_folders: Vec<PersonalFolderSummary>,
     tombstones: Vec<(Uuid, i64, u64)>,
     index: Vec<(Uuid, RecordKind, Option<Uuid>, Option<Uuid>)>,
-    attachment_parents: Vec<(Option<Uuid>, bool)>,
+    attachment_parents: Vec<(Option<Uuid>, bool, u64)>,
     chaff: Vec<(Uuid, u64)>,
+}
+
+fn days_from_civil_utc(year: i64, month: u8, day: u8) -> i64 {
+    let adjusted_year = if month <= 2 {
+        year.saturating_sub(1)
+    } else {
+        year
+    };
+    let era = if adjusted_year >= 0 {
+        adjusted_year / 400
+    } else {
+        adjusted_year.saturating_sub(399) / 400
+    };
+    let year_of_era = adjusted_year.saturating_sub(era.saturating_mul(400));
+    let adjusted_month = if month > 2 {
+        i64::from(month).saturating_sub(3)
+    } else {
+        i64::from(month).saturating_add(9)
+    };
+    let day_of_year = adjusted_month
+        .saturating_mul(153)
+        .saturating_add(2)
+        .div_euclid(5)
+        .saturating_add(i64::from(day))
+        .saturating_sub(1);
+    let day_of_era = year_of_era
+        .saturating_mul(365)
+        .saturating_add(year_of_era.div_euclid(4))
+        .saturating_sub(year_of_era.div_euclid(100))
+        .saturating_add(day_of_year);
+    era.saturating_mul(146_097)
+        .saturating_add(day_of_era)
+        .saturating_sub(719_468)
+}
+
+fn record_expires_at_unix(record: &VaultRecord) -> Option<i64> {
+    match record.details.as_ref() {
+        Some(crate::envelope::ItemDetails::ApiCredential(api)) => api.expires_at_unix,
+        Some(crate::envelope::ItemDetails::PaymentCard(card)) => {
+            let month = card.expiry_month?;
+            let year = card.expiry_year?;
+            if !(1..=12).contains(&month) || !(2000..=2200).contains(&year) {
+                return None;
+            }
+            let (next_year, next_month) = if month == 12 {
+                (i64::from(year).saturating_add(1), 1)
+            } else {
+                (i64::from(year), month.saturating_add(1))
+            };
+            Some(
+                days_from_civil_utc(next_year, next_month, 1)
+                    .saturating_mul(86_400)
+                    .saturating_sub(1),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn opt_str_bytes(value: Option<&String>) -> u64 {
+    value.map_or(0, |text| text.len() as u64)
+}
+
+fn record_logical_size_bytes(record: &VaultRecord) -> u64 {
+    let mut total = (record.title.len() as u64)
+        .saturating_add(record.username.len() as u64)
+        .saturating_add(record.password.len() as u64)
+        .saturating_add(opt_str_bytes(record.totp.as_ref()))
+        .saturating_add(opt_str_bytes(record.url.as_ref()))
+        .saturating_add(opt_str_bytes(record.notes.as_ref()));
+    for tag in &record.tags {
+        total = total.saturating_add(tag.len() as u64);
+    }
+    for field in &record.custom_fields {
+        total = total
+            .saturating_add(field.label.len() as u64)
+            .saturating_add(field.value.len() as u64);
+    }
+    for entry in &record.password_history {
+        total = total.saturating_add(entry.password.len() as u64);
+    }
+    match record.details.as_ref() {
+        Some(crate::envelope::ItemDetails::PaymentCard(card)) => {
+            total = total
+                .saturating_add(card.cardholder_name.len() as u64)
+                .saturating_add(opt_str_bytes(card.brand.as_ref()))
+                .saturating_add(card.card_number.len() as u64)
+                .saturating_add(opt_str_bytes(card.cvv.as_ref()))
+                .saturating_add(opt_str_bytes(card.pin.as_ref()))
+                .saturating_add(opt_str_bytes(card.billing_zip.as_ref()));
+        }
+        Some(crate::envelope::ItemDetails::Identity(identity)) => {
+            for value in [
+                Some(&identity.full_name),
+                identity.email.as_ref(),
+                identity.phone.as_ref(),
+                identity.company.as_ref(),
+                identity.address_line1.as_ref(),
+                identity.address_line2.as_ref(),
+                identity.city.as_ref(),
+                identity.state_or_region.as_ref(),
+                identity.postal_code.as_ref(),
+                identity.country.as_ref(),
+                identity.id_number.as_ref(),
+            ] {
+                total = total.saturating_add(opt_str_bytes(value));
+            }
+        }
+        Some(crate::envelope::ItemDetails::SshKey(ssh)) => {
+            total = total
+                .saturating_add(ssh.public_key.len() as u64)
+                .saturating_add(ssh.private_key.len() as u64)
+                .saturating_add(opt_str_bytes(ssh.fingerprint.as_ref()))
+                .saturating_add(opt_str_bytes(ssh.key_type.as_ref()));
+        }
+        Some(crate::envelope::ItemDetails::ApiCredential(api)) => {
+            total = total
+                .saturating_add(api.access_key_id.len() as u64)
+                .saturating_add(opt_str_bytes(api.scope.as_ref()));
+        }
+        None => {}
+    }
+    total
 }
 
 struct ChaffCacheSync<'a> {
@@ -3803,9 +3930,15 @@ fn scan_metadata(
             .index
             .push((id, record.kind, record.folder_id, parent_id));
         if record.kind == RecordKind::File {
-            output
-                .attachment_parents
-                .push((parent_id, record.trashed_at_unix.is_some()));
+            let file_bytes = record
+                .file
+                .as_ref()
+                .map_or(0, |meta| u64::from(meta.byte_len));
+            output.attachment_parents.push((
+                parent_id,
+                record.trashed_at_unix.is_some(),
+                file_bytes,
+            ));
         }
         if record.kind == RecordKind::Tombstone {
             output
@@ -3813,6 +3946,7 @@ fn scan_metadata(
                 .push((id, record.updated_at_unix, record.hlc.wall_ms));
         }
         if record.kind == RecordKind::Real {
+            let record_bytes = record_logical_size_bytes(&record);
             output.real.push(ItemSummary {
                 id,
                 revision: record.revision,
@@ -3836,6 +3970,15 @@ fn scan_metadata(
                     .collect(),
                 folder_id: record.folder_id,
                 attachment_count: 0,
+                attachment_bytes: 0,
+                total_size_bytes: record_bytes,
+                expires_at_unix: record_expires_at_unix(&record),
+                custom_field_labels: record
+                    .custom_fields
+                    .iter()
+                    .filter(|field| field.kind != CustomFieldKind::ItemLink)
+                    .map(|field| field.label.clone())
+                    .collect(),
             });
         }
         if let Some(summary) = file_summary(id, &record) {
@@ -3868,15 +4011,23 @@ fn scan_metadata(
         summary.personal_folder_id = summary
             .personal_folder_id
             .filter(|folder_id| personal_folder_ids.contains(folder_id));
-        summary.attachment_count = if summary.trashed_at_unix.is_some() {
-            0
-        } else {
-            output
-                .attachment_parents
-                .iter()
-                .filter(|(parent, trashed)| *parent == Some(summary.id) && !trashed)
-                .count()
-        };
+        let item_is_trashed = summary.trashed_at_unix.is_some();
+        let mut attached_count = 0usize;
+        let mut attached_bytes = 0u64;
+        for (parent, file_trashed, byte_len) in &output.attachment_parents {
+            if *parent != Some(summary.id) {
+                continue;
+            }
+            if !item_is_trashed && !file_trashed {
+                attached_count = attached_count.saturating_add(1);
+                attached_bytes = attached_bytes.saturating_add(*byte_len);
+            } else if item_is_trashed {
+                attached_bytes = attached_bytes.saturating_add(*byte_len);
+            }
+        }
+        summary.attachment_count = attached_count;
+        summary.attachment_bytes = attached_bytes;
+        summary.total_size_bytes = summary.total_size_bytes.saturating_add(attached_bytes);
     }
     if output.index.len() + output.chaff.len() == 0
         || !(output.index.len() + output.chaff.len()).is_multiple_of(CHAFF_BUCKET_QUANTUM)

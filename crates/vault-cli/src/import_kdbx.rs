@@ -9,7 +9,7 @@
 //!   crafted `.kdbx` files cannot trigger pre-authentication CPU or OOM exhaustion.
 //! - Rejects path overlap between `.kdbx` inputs/keyfiles and Coyote `.vault` caches, `.key`
 //!   Device Keys, or Vault Data Folders.
-//! - Enforces attachment limits (`<= 8` files per item, `<= 4 MiB` per file, `<= 256 MiB` total),
+//! - Enforces attachment limits (`<= 8` files per item, `<= 12 MiB` per file, `<= 256 MiB` total),
 //!   strips terminal/bidirectional control characters, and imports all records + attachments in
 //!   one batched transaction (`Vault::import_entries_with_attachments`).
 

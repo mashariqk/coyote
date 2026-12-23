@@ -109,7 +109,7 @@ use crate::{
     session::{AntiHarvestPolicy, MonitoredAccessError, Session},
 };
 
-pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
 const MAX_INPUT_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -1339,6 +1339,10 @@ fn process_request(
                         updated_at_unix: summary.updated_at_unix,
                         folder_id: summary.folder_id,
                         attachment_count: summary.attachment_count,
+                        attachment_bytes: summary.attachment_bytes,
+                        total_size_bytes: summary.total_size_bytes,
+                        expires_at_unix: summary.expires_at_unix,
+                        custom_field_labels: summary.custom_field_labels.clone(),
                         trashed_at_unix: summary.trashed_at_unix,
                         linked_item_ids: summary.linked_item_ids.clone(),
                     })

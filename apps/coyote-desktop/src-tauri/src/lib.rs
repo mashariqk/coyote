@@ -39,8 +39,12 @@ use coyote_vault_daemon::{
     },
 };
 #[cfg(target_os = "macos")]
-use tauri::Emitter;
-use tauri::{Manager, State};
+use tauri::menu::Submenu;
+use tauri::{
+    Emitter, Manager, State,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 use uuid::Uuid;
 
 /// Maximum UTF-8 character count accepted for single- or multi-line metadata inputs from WebView.
@@ -111,6 +115,8 @@ pub struct DesktopPreferences {
     pub sidebar_collapsed: bool,
     pub sort_by: String,
     pub lock_requires_password: bool,
+    pub theme_mode: String,
+    pub keep_in_background: bool,
 }
 
 impl Default for DesktopPreferences {
@@ -121,6 +127,8 @@ impl Default for DesktopPreferences {
             sidebar_collapsed: false,
             sort_by: "title_asc".into(),
             lock_requires_password: false,
+            theme_mode: "system".into(),
+            keep_in_background: true,
         }
     }
 }
@@ -137,10 +145,15 @@ impl DesktopPreferences {
             "updated_desc",
             "updated_asc",
             "type_asc",
+            "size_desc",
+            "size_asc",
         ]
         .contains(&self.sort_by.as_str())
         {
             self.sort_by = "title_asc".into();
+        }
+        if !["system", "dark", "light"].contains(&self.theme_mode.as_str()) {
+            self.theme_mode = "system".into();
         }
         self
     }
@@ -231,6 +244,7 @@ pub struct DesktopInner {
     active_keyfile_path: Mutex<Option<PathBuf>>,
     hard_lock_on_close: AtomicBool,
     biometric_enrolled: AtomicBool,
+    explicit_quit_requested: AtomicBool,
 }
 
 /// Cloneable handle managed by Tauri and passed to `#[tauri::command]` handlers.
@@ -269,6 +283,7 @@ impl DesktopState {
                 clipboard_io_lock: Mutex::new(()),
                 hard_lock_on_close: AtomicBool::new(preferences.lock_requires_password),
                 biometric_enrolled: AtomicBool::new(false),
+                explicit_quit_requested: AtomicBool::new(false),
                 preferences: Mutex::new(preferences),
                 clipboard_signal: Mutex::new(()),
                 clipboard_condvar: Condvar::new(),
@@ -560,6 +575,21 @@ impl DesktopState {
             });
         }
     }
+
+    fn keep_in_background(&self) -> bool {
+        self.preferences
+            .lock()
+            .map(|preferences| preferences.keep_in_background)
+            .unwrap_or(true)
+    }
+
+    fn request_explicit_quit(&self) {
+        self.explicit_quit_requested.store(true, Ordering::SeqCst);
+    }
+
+    fn is_explicit_quit(&self) -> bool {
+        self.explicit_quit_requested.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -769,6 +799,15 @@ fn resolve_trusted_linux_clipboard_binary(program: &str, search_dirs: &[&Path]) 
         .iter()
         .map(|dir| dir.join(program))
         .find(|candidate| validate_daemon_binary(candidate))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_trusted_linux_system_binary(program: &str) -> Option<PathBuf> {
+    let search_dirs: Vec<&Path> = TRUSTED_LINUX_CLIPBOARD_DIRS
+        .iter()
+        .map(|dir| Path::new(*dir))
+        .collect();
+    resolve_trusted_linux_clipboard_binary(program, &search_dirs)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1152,36 +1191,39 @@ fn native_dialog_for_platform(
     prompt: String,
 ) -> Result<Option<PathBuf>, String> {
     let default_name = default_name.unwrap_or_else(|| "coyote-output".into());
-    let mut zenity = Command::new("zenity");
-    zenity.arg("--file-selection").arg("--title").arg(&prompt);
-    if save {
-        zenity
-            .arg("--save")
-            .arg(format!("--filename={default_name}"));
-    }
-    match zenity.output() {
-        Ok(output) => dialog_output(output),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut kdialog = Command::new("kdialog");
-            kdialog.arg("--title").arg(&prompt);
-            kdialog.arg(if save {
-                "--getsavefilename"
-            } else {
-                "--getopenfilename"
-            });
-            if save {
-                let default_path = std::env::current_dir()
-                    .unwrap_or_else(|_| PathBuf::from("/tmp"))
-                    .join(&default_name);
-                kdialog.arg(default_path);
-            }
-            kdialog
-                .output()
-                .map_err(command_error)
-                .and_then(dialog_output)
+    if let Some(zenity_bin) = resolve_trusted_linux_system_binary("zenity") {
+        let mut zenity = Command::new(zenity_bin);
+        zenity.arg("--file-selection").arg("--title").arg(&prompt);
+        if save {
+            zenity
+                .arg("--save")
+                .arg(format!("--filename={default_name}"));
         }
-        Err(error) => Err(command_error(error)),
+        return zenity
+            .output()
+            .map_err(command_error)
+            .and_then(dialog_output);
     }
+    if let Some(kdialog_bin) = resolve_trusted_linux_system_binary("kdialog") {
+        let mut kdialog = Command::new(kdialog_bin);
+        kdialog.arg("--title").arg(&prompt);
+        kdialog.arg(if save {
+            "--getsavefilename"
+        } else {
+            "--getopenfilename"
+        });
+        if save {
+            let default_path = std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("/tmp"))
+                .join(&default_name);
+            kdialog.arg(default_path);
+        }
+        return kdialog
+            .output()
+            .map_err(command_error)
+            .and_then(dialog_output);
+    }
+    Err("no trusted native file dialog helper (zenity or kdialog) is available".into())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -1238,28 +1280,29 @@ $dialog.Dispose();
 
 #[cfg(target_os = "linux")]
 fn native_directory_dialog(prompt: String) -> Result<Option<PathBuf>, String> {
-    match Command::new("zenity")
-        .args(["--file-selection", "--directory", "--title"])
-        .arg(&prompt)
-        .output()
-    {
-        Ok(output) => dialog_output(output),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let start_dir = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("/tmp"));
-            Command::new("kdialog")
-                .arg("--title")
-                .arg(&prompt)
-                .arg("--getexistingdirectory")
-                .arg(start_dir)
-                .output()
-                .map_err(command_error)
-                .and_then(dialog_output)
-        }
-        Err(error) => Err(command_error(error)),
+    if let Some(zenity_bin) = resolve_trusted_linux_system_binary("zenity") {
+        return Command::new(zenity_bin)
+            .args(["--file-selection", "--directory", "--title"])
+            .arg(&prompt)
+            .output()
+            .map_err(command_error)
+            .and_then(dialog_output);
     }
+    if let Some(kdialog_bin) = resolve_trusted_linux_system_binary("kdialog") {
+        let start_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        return Command::new(kdialog_bin)
+            .arg("--title")
+            .arg(&prompt)
+            .arg("--getexistingdirectory")
+            .arg(start_dir)
+            .output()
+            .map_err(command_error)
+            .and_then(dialog_output);
+    }
+    Err("no trusted native directory dialog helper (zenity or kdialog) is available".into())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -1491,7 +1534,9 @@ async fn reveal_in_folder(target_path: PathBuf) -> Result<(), String> {
         }
         #[cfg(target_os = "linux")]
         {
-            command = Command::new("xdg-open");
+            let xdg_open = resolve_trusted_linux_system_binary("xdg-open")
+                .ok_or_else(|| "trusted xdg-open binary is unavailable".to_owned())?;
+            command = Command::new(xdg_open);
             command.arg(target_path.parent().unwrap_or_else(|| Path::new(".")));
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -4036,16 +4081,219 @@ async fn decode_qr_png_base64(
     .await
 }
 
-/// Starts the Tauri v2 desktop runtime, wires window close/hide scrubbing, and registers all IPC
-/// bridge commands.
+/// Restores the main Coyote window from the menu bar / system tray and focuses it.
+fn show_and_focus_main_window(app_handle: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Locks/scrubs active secret state and hides the main window into the menu bar / system tray.
+fn send_window_to_background(app_handle: &tauri::AppHandle) {
+    app_handle.state::<DesktopState>().lock_and_scrub_on_close();
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.emit("coyote-window-hidden", ());
+        let _ = window.hide();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+}
+
+/// Performs an explicit full quit, locking `coyoted` and scrubbing any active clipboard secret.
+fn quit_coyote_completely(app_handle: &tauri::AppHandle) {
+    let state = app_handle.state::<DesktopState>();
+    state.request_explicit_quit();
+    state.lock_and_scrub_on_close();
+    app_handle.exit(0);
+}
+
+/// Hides the window into the menu bar / system tray (or exits if background mode is disabled).
+#[tauri::command]
+fn send_to_background(app_handle: tauri::AppHandle, state: State<'_, DesktopState>) {
+    if state.keep_in_background() {
+        send_window_to_background(&app_handle);
+    } else {
+        quit_coyote_completely(&app_handle);
+    }
+}
+
+/// Explicitly terminates Coyote Desktop after scrubbing the clipboard and locking `coyoted`.
+#[tauri::command]
+fn quit_application(app_handle: tauri::AppHandle) {
+    quit_coyote_completely(&app_handle);
+}
+
+fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, "tray_open", "Open Coyote Vault", true, None::<&str>)?;
+    let quick_access_item =
+        MenuItem::with_id(app, "tray_quick_access", "Quick Access", true, None::<&str>)?;
+    let lock_item = MenuItem::with_id(app, "tray_lock", "Lock Vault", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "tray_quit",
+        "Quit Coyote Completely",
+        true,
+        None::<&str>,
+    )?;
+    let tray_menu = Menu::with_items(
+        app,
+        &[
+            &open_item,
+            &quick_access_item,
+            &lock_item,
+            &separator,
+            &quit_item,
+        ],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id("coyote-tray")
+        .menu(&tray_menu)
+        .tooltip("Coyote Vault")
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "tray_open" => {
+                show_and_focus_main_window(app_handle);
+            }
+            "tray_quick_access" => {
+                show_and_focus_main_window(app_handle);
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.emit("coyote-tray-quick-access", ());
+                }
+            }
+            "tray_lock" => {
+                app_handle.state::<DesktopState>().lock_and_scrub_on_close();
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.emit("coyote-tray-locked", ());
+                }
+            }
+            "tray_quit" => {
+                quit_coyote_completely(app_handle);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if !cfg!(target_os = "macos")
+                && let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+            {
+                show_and_focus_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _ = builder.build(app)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
+    let app_name = app.package_info().name.clone();
+    let background_item = MenuItem::with_id(
+        app,
+        "app_cmd_q",
+        "Keep Running in Menu Bar",
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "app_quit_completely",
+        "Quit Coyote Completely",
+        true,
+        Some("CmdOrCtrl+Alt+Q"),
+    )?;
+    let app_submenu = Submenu::with_items(
+        app,
+        app_name,
+        true,
+        &[
+            &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &background_item,
+            &quit_item,
+        ],
+    )?;
+    let edit_submenu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+    let view_submenu = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[&PredefinedMenuItem::fullscreen(app, None)?],
+    )?;
+    let window_submenu = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+    Menu::with_items(
+        app,
+        &[&app_submenu, &edit_submenu, &view_submenu, &window_submenu],
+    )
+}
+
+/// Starts the Tauri v2 desktop runtime, wires menu bar / system tray backgrounding and window
+/// close/hide scrubbing, and registers all IPC bridge commands.
 pub fn run() -> Result<(), tauri::Error> {
     let state = DesktopState::new()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::NotFound, error))?;
     let app = tauri::Builder::default()
         .manage(state)
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "app_cmd_q" => {
+                if app_handle.state::<DesktopState>().keep_in_background() {
+                    send_window_to_background(app_handle);
+                } else {
+                    quit_coyote_completely(app_handle);
+                }
+            }
+            "app_quit_completely" => {
+                quit_coyote_completely(app_handle);
+            }
+            _ => {}
+        })
         .setup(|app| {
             #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Regular);
+            {
+                app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                let menu = build_macos_app_menu(app)?;
+                let _ = app.set_menu(menu)?;
+            }
+            build_system_tray(app)?;
             let window = app.get_webview_window("main").ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "main window was not created")
             })?;
@@ -4053,20 +4301,31 @@ pub fn run() -> Result<(), tauri::Error> {
                 let _ = window.set_icon(icon);
             }
             let app_handle = app.app_handle().clone();
-            #[cfg(target_os = "macos")]
             let event_window = window.clone();
             window.on_window_event(move |event| {
-                #[cfg(target_os = "macos")]
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    app_handle.state::<DesktopState>().lock_and_scrub_on_close();
-                    api.prevent_close();
-                    let _ = event_window.emit("coyote-window-hidden", ());
-                    let _ = event_window.hide();
-                }
-                #[cfg(not(target_os = "macos"))]
-                if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                    app_handle.state::<DesktopState>().lock_and_scrub_on_close();
-                    app_handle.exit(0);
+                    let state = app_handle.state::<DesktopState>();
+                    if state.is_explicit_quit() {
+                        state.lock_and_scrub_on_close();
+                        return;
+                    }
+                    if state.keep_in_background() {
+                        api.prevent_close();
+                        send_window_to_background(&app_handle);
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        {
+                            state.lock_and_scrub_on_close();
+                            api.prevent_close();
+                            let _ = event_window.emit("coyote-window-hidden", ());
+                            let _ = event_window.hide();
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = &event_window;
+                            quit_coyote_completely(&app_handle);
+                        }
+                    }
                 }
             });
             window.show()?;
@@ -4077,6 +4336,8 @@ pub fn run() -> Result<(), tauri::Error> {
             ensure_daemon,
             desktop_bootstrap,
             save_desktop_preferences,
+            send_to_background,
+            quit_application,
             list_profiles,
             inspect_profile,
             path_is_regular_file,
@@ -4163,21 +4424,24 @@ pub fn run() -> Result<(), tauri::Error> {
         .build(tauri::generate_context!())?;
     app.run(|app_handle, event| {
         #[cfg(target_os = "macos")]
+        if matches!(event, tauri::RunEvent::Reopen { .. }) {
+            show_and_focus_main_window(app_handle);
+            return;
+        }
         match event {
-            tauri::RunEvent::Reopen { .. } => {
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                let state = app_handle.state::<DesktopState>();
+                if !state.is_explicit_quit() && code.is_none() && state.keep_in_background() {
+                    api.prevent_exit();
+                    send_window_to_background(app_handle);
+                } else {
+                    state.lock_and_scrub_on_close();
                 }
             }
             tauri::RunEvent::Exit => {
                 app_handle.state::<DesktopState>().lock_and_scrub_on_close();
             }
             _ => {}
-        }
-        #[cfg(not(target_os = "macos"))]
-        if matches!(event, tauri::RunEvent::Exit) {
-            app_handle.state::<DesktopState>().lock_and_scrub_on_close();
         }
     });
     Ok(())
@@ -4233,6 +4497,7 @@ mod tests {
                 active_keyfile_path: std::sync::Mutex::new(None),
                 hard_lock_on_close: std::sync::atomic::AtomicBool::new(false),
                 biometric_enrolled: std::sync::atomic::AtomicBool::new(false),
+                explicit_quit_requested: std::sync::atomic::AtomicBool::new(false),
                 clipboard_io_lock: std::sync::Mutex::new(()),
             }),
         }
@@ -4257,8 +4522,10 @@ mod tests {
             let mut preferences = state.preferences.lock().unwrap();
             preferences.clipboard_clear_seconds = 90;
             preferences.sidebar_collapsed = true;
-            preferences.sort_by = "updated_desc".into();
+            preferences.sort_by = "size_desc".into();
             preferences.lock_requires_password = true;
+            preferences.theme_mode = "light".into();
+            preferences.keep_in_background = false;
         }
         super::remember_profile(&state, profile_id, Some(data_dir)).unwrap();
         let stored: super::DesktopPreferences =
@@ -4266,8 +4533,10 @@ mod tests {
                 .unwrap();
         assert_eq!(stored.clipboard_clear_seconds, 90);
         assert!(stored.sidebar_collapsed);
-        assert_eq!(stored.sort_by, "updated_desc");
+        assert_eq!(stored.sort_by, "size_desc");
         assert!(stored.lock_requires_password);
+        assert_eq!(stored.theme_mode, "light");
+        assert!(!stored.keep_in_background);
         assert_eq!(stored.last_profile_id, Some(profile_id));
         let loaded = super::load_desktop_preferences(&state_dir);
         assert_eq!(loaded, stored);
@@ -4287,6 +4556,8 @@ mod tests {
                 sidebar_collapsed: false,
                 sort_by: "unknown".into(),
                 lock_requires_password: true,
+                theme_mode: "neon".into(),
+                keep_in_background: true,
             })
             .unwrap(),
         )
@@ -4294,7 +4565,14 @@ mod tests {
         let normalized = super::load_desktop_preferences(&state_dir);
         assert_eq!(normalized.clipboard_clear_seconds, 30);
         assert_eq!(normalized.sort_by, "title_asc");
+        assert_eq!(normalized.theme_mode, "system");
+        assert!(normalized.keep_in_background);
         assert_eq!(normalized.last_profile_id, Some(profile_id));
+
+        assert!(!state.keep_in_background());
+        assert!(!state.is_explicit_quit());
+        state.request_explicit_quit();
+        assert!(state.is_explicit_quit());
 
         let first = state.arm_clipboard_timer();
         let second = state.arm_clipboard_timer();

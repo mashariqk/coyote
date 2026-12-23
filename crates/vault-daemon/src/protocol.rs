@@ -416,6 +416,14 @@ pub struct ItemSummaryView {
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
     pub attachment_count: usize,
+    #[serde(default)]
+    pub attachment_bytes: u64,
+    #[serde(default)]
+    pub total_size_bytes: u64,
+    #[serde(default)]
+    pub expires_at_unix: Option<i64>,
+    #[serde(default)]
+    pub custom_field_labels: Vec<String>,
     pub trashed_at_unix: Option<i64>,
     #[zeroize(skip)]
     pub linked_item_ids: Vec<Uuid>,

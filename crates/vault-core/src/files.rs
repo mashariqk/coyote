@@ -3,7 +3,7 @@
 
 //! Encrypted file attachments and standalone vault files (`vault_blocks` 64 KiB pool).
 //!
-//! Files up to `4 MiB` are split into `64 KiB` blocks with CSPRNG tail padding, encrypted under a
+//! Files up to `12 MiB` are split into `64 KiB` blocks with CSPRNG tail padding, encrypted under a
 //! dedicated per-file [`LockedKey`] (`coyote:v1:cnsa2:file-block-subkey`), and bound to a
 //! whole-file `SHA-384` digest plus chunk index/count in AEAD Associated Data. On disk,
 //! `vault_blocks` maintains 16-block pool quantization with authenticated decoy chaff blocks and
@@ -28,7 +28,7 @@ use crate::{
 
 pub const FILE_BLOCK_SIZE: usize = 65_536;
 pub const FILE_BLOCK_CIPHERTEXT_BYTES: usize = FILE_BLOCK_SIZE + 16;
-pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_BLOCKS_PER_FILE: usize = MAX_FILE_BYTES / FILE_BLOCK_SIZE;
 pub const MAX_VAULT_BLOCKS: usize = 65_536;
 pub const BLOCK_BUCKET_QUANTUM: usize = 16;

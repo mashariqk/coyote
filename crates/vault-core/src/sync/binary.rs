@@ -110,8 +110,8 @@ pub const SYNC_SHARD_PAYLOAD_BYTES: usize = max_shard_slice_bytes(SYNC_OBJECT_BY
 
 /// Maximum serialized delta payload size (`32 MiB`).
 pub const MAX_DELTA_OP_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum serialized checkpoint payload size (`64 MiB`).
-pub const MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum serialized checkpoint or shared-folder bundle payload size (`192 MiB`).
+pub const MAX_CHECKPOINT_BYTES: usize = 192 * 1024 * 1024;
 /// Maximum record or file manifest entries permitted inside a single sync payload.
 pub const MAX_SYNC_RECORDS_PER_FRAME: usize = 32_768;
 /// Sliding-window cap on tracked applied/ignored 16-byte object and group IDs.
