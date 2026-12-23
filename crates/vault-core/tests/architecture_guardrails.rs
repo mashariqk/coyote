@@ -688,8 +688,14 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(ci.contains("desktop-ui:"));
     assert!(ci.contains("os: [ubuntu-latest, windows-latest]"));
     assert!(!ci.contains("macos-latest"));
+    assert!(ci.contains(
+        "if: runner.os == 'Windows'\n        shell: bash\n        run: echo \"RUST_TEST_THREADS=1\" >> \"$GITHUB_ENV\""
+    ));
 
-    let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let release = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(release.contains("export RUST_TEST_THREADS=1"));
     assert!(release.contains("--verify-tag"));
     assert!(release.contains("cp LICENSE NOTICE README.md"));
     assert!(release.contains("uses: actions/attest@"));

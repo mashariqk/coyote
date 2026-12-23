@@ -215,6 +215,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            export RUST_TEST_THREADS=1
+          fi
           cargo test --workspace --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
           cargo build -p coyote-vault-cli --bin coyote --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
           cargo build -p coyote-vault-daemon --bin coyoted --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}

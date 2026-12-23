@@ -3874,7 +3874,7 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
     let recovery_qr = SensitiveString::new(kit_a.as_str());
     fs::create_dir_all(&second).unwrap();
     let mut second_config = config(&second);
-    second_config.idle_timeout = Duration::from_secs(3);
+    second_config.idle_timeout = Duration::from_secs(6);
     let _server_b =
         DaemonServer::start(second_config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
     let client_b = client(&second);
@@ -3997,7 +3997,7 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
         _ => unreachable!(),
     };
     assert!(generation_after > generation_before);
-    thread::sleep(Duration::from_millis(4_200));
+    thread::sleep(Duration::from_millis(7_000));
     let state = match client_b.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => status.state,
         _ => unreachable!(),
@@ -5159,7 +5159,7 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
     fs::create_dir(&seized_root).unwrap();
     let biometric = Arc::new(SimulatedBiometricProvider::new());
     let keychain = Arc::new(SimulatedKeychainProvider::new());
-    let _server = DaemonServer::start_with_all_providers(
+    let mut server = DaemonServer::start_with_all_providers(
         sync_config(&seized_root),
         biometric.clone(),
         keychain.clone(),
@@ -5316,6 +5316,10 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
             target_slot_id: None,
         }));
     }
+
+    drop(client);
+    server.stop();
+    drop(server);
 
     let recovered_root = directory.path().join("clean-device");
     fs::create_dir(&recovered_root).unwrap();

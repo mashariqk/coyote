@@ -170,6 +170,7 @@ jobs:
           components: rustfmt, clippy
       - name: Bound Windows physical-memory test concurrency
         if: runner.os == 'Windows'
+        shell: bash
         run: echo "RUST_TEST_THREADS=1" >> "$GITHUB_ENV"
       - name: Default build without system development packages
         run: |
