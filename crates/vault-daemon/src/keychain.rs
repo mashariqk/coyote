@@ -412,7 +412,7 @@ impl KeychainProvider for SystemKeychainProvider {
         let destination = slot_blob_path(&self.state_dir, slot_id);
         if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
             let _ = zero_wipe_and_remove_file(&temporary);
-            return Err(error);
+            return Err(VaultError::Io(error));
         }
         verify_stored_material(self, slot_id, &canonical)
     }
@@ -444,7 +444,7 @@ impl KeychainProvider for SystemKeychainProvider {
         let destination = relay_token_path(&self.state_dir);
         if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
             let _ = zero_wipe_and_remove_file(&temporary);
-            return Err(error);
+            return Err(VaultError::Io(error));
         }
         verify_stored_relay_token(self, &canonical)
     }

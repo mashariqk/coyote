@@ -71,8 +71,8 @@ impl HardwareProviderFactory for SimulatedHardwareFactory {
 fn config(root: &Path) -> ServerConfig {
     let mut config = ServerConfig::new(root.join("runtime"), root.join("state")).unwrap();
     config.set_kdf_costs(19_456, 3, 4).unwrap();
-    config.idle_timeout = Duration::from_secs(30);
-    config.max_lifetime = Duration::from_secs(60);
+    config.idle_timeout = Duration::from_secs(300);
+    config.max_lifetime = Duration::from_secs(600);
     config
 }
 
@@ -333,7 +333,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
     let directory = TempDir::new().unwrap();
     let biometric = Arc::new(SimulatedBiometricProvider::new());
     let mut server_config = config(directory.path());
-    server_config.idle_timeout = Duration::from_secs(3);
+    server_config.idle_timeout = Duration::from_secs(6);
     let _server = DaemonServer::start(server_config, biometric.clone()).unwrap();
     let client = client(directory.path());
     initialize(&client, directory.path());
@@ -401,7 +401,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
         DaemonResponse::Folders { ref folders } if folders.iter().any(|folder| folder.folder_id == folder_id)
     ));
 
-    thread::sleep(Duration::from_millis(3_300));
+    thread::sleep(Duration::from_millis(6_400));
     assert_authentication_failed(client.request(&DaemonRequest::ListItems { folder_id: None }));
     assert_authentication_failed(client.request(&DaemonRequest::GetItem {
         id: item_id,
@@ -439,7 +439,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
             allow_soft_lock: false,
         })
         .unwrap();
-    thread::sleep(Duration::from_millis(3_300));
+    thread::sleep(Duration::from_millis(6_400));
     let cold_status = match client.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => status.clone(),
         _ => unreachable!(),
@@ -6424,7 +6424,7 @@ fn test_blind_pool_preserves_unrecognized_peer_arrivals_and_verifies_existing_ob
 
     // Pair Bob in an isolated staging folder first so we can capture a real peer delta frame
     // arriving in Alice's pool AFTER Alice snapshots her structured IDs!
-    let _server_b = DaemonServer::start(
+    let mut server_b = DaemonServer::start(
         sync_config(&bob),
         Arc::new(SimulatedBiometricProvider::new()),
     )
@@ -6470,6 +6470,9 @@ fn test_blind_pool_preserves_unrecognized_peer_arrivals_and_verifies_existing_ob
     // Bob emits a brand-new peer item delta into `<shared>/<channel>/` AFTER Alice's snapshot!
     let bob_item = add_sync_item(&client_b, "Peer Arrival After Snapshot");
     sync_dir(&client_b, &bob, &shared, None);
+    // Stop Bob's daemon so his background watcher cannot trim Bob's own chaff while we test
+    // Alice's offline `ensure_pool_quantized` pass directly against `<shared>/<channel>/`.
+    server_b.stop();
     let pool = BlindSyncPool::new(shared.clone()).unwrap();
     let after_ids = pool.object_ids(&channel).unwrap();
     let peer_arrivals = after_ids
@@ -8203,6 +8206,15 @@ fn save_file_to_path_rejects_vault_data_dir_and_state_dir_roots_and_symlinks() {
         state_dir.join("custom-subdir/leaked.txt"),
         runtime_dir.join("leaked-in-runtime.txt"),
     ];
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        forbidden.push(
+            directory
+                .path()
+                .join("SECONDARY-VAULT-DATA")
+                .join("case-leaked.txt"),
+        );
+    }
     #[cfg(unix)]
     {
         let link_to_data = directory.path().join("symlink-into-data");

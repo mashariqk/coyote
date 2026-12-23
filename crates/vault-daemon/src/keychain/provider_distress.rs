@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::VaultError;
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-use super::{
-    DISTRESS_PEPPER_SERVICE, KeychainProvider, SystemKeychainProvider, keychain_directory,
-};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::DISTRESS_PEPPER_SERVICE;
+use super::{KeychainProvider, SystemKeychainProvider, keychain_directory};
 
 const ENCODED_DISTRESS_PEPPER_LEN: usize = 43;
 
@@ -159,6 +159,8 @@ pub(super) fn delete_system(
 mod platform {
     use std::process::Command;
 
+    use zeroize::Zeroize;
+
     use super::*;
 
     pub fn store(
@@ -243,7 +245,7 @@ mod platform {
         let destination = path(provider, locator_id);
         if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
             let _ = super::super::zero_wipe_and_remove_file(&temporary);
-            return Err(error);
+            return Err(VaultError::Io(error));
         }
         Ok(())
     }
