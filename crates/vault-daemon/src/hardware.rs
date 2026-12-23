@@ -27,25 +27,23 @@ fn is_trusted_ykman_binary(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0
-            || metadata.permissions().mode() & 0o002 != 0
-            || std::fs::symlink_metadata(path)
+        metadata.is_file()
+            && metadata.permissions().mode() & 0o111 != 0
+            && metadata.permissions().mode() & 0o002 == 0
+            && !std::fs::symlink_metadata(path)
                 .is_ok_and(|raw| raw.permissions().mode() & 0o002 != 0)
-            || path
+            && path
                 .parent()
                 .and_then(|parent| std::fs::metadata(parent).ok())
-                .is_none_or(|parent| parent.permissions().mode() & 0o002 != 0)
-        {
-            return false;
-        }
+                .is_some_and(|parent| parent.permissions().mode() & 0o002 == 0)
     }
-    true
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
 }
 
 pub trait HardwareProviderFactory: Send + Sync {

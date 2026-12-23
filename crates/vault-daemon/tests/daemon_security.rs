@@ -4099,6 +4099,11 @@ fn pool_object_paths(sync_dir: &Path, channel: &str) -> Vec<std::path::PathBuf> 
     let mut paths = fs::read_dir(sync_dir.join(channel))
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !name.starts_with('.') && name.ends_with(".bin"))
+        })
         .collect::<Vec<_>>();
     paths.sort();
     paths
@@ -6809,10 +6814,40 @@ fn test_background_sync_surfaces_corrupt_objects_retries_transient_io_and_comple
     assert!(message.contains("failed verification"));
     assert!(!message.contains(HUMAN_PASSWORD));
 
-    // Remove the corrupted shard and restart the daemon to confirm clean recovery across restart.
+    // Subsequent watcher ticks must NOT clear `last_sync_error` while the corrupt `.bin` file
+    // remains on disk, and must clear it once the corrupt file is removed.
+    thread::sleep(Duration::from_millis(350));
+    if let DaemonResponse::Status { ref status } = client_a.request(&DaemonRequest::Status).unwrap()
+    {
+        assert!(
+            status
+                .last_sync_error
+                .as_deref()
+                .is_some_and(|err| err.contains("failed verification")),
+            "subsequent watcher tick wiped active corrupt-object warning: {:?}",
+            status.last_sync_error
+        );
+    }
+
+    // Remove the corrupted shard and confirm the warning clears on subsequent ticks and across restart.
     live_pool
         .delete_objects(&channel_hex, &[corrupt_delta.id])
         .unwrap();
+    let mut cleared = false;
+    for _ in 0..40 {
+        thread::sleep(Duration::from_millis(60));
+        if let DaemonResponse::Status { ref status } =
+            client_a.request(&DaemonRequest::Status).unwrap()
+            && status.last_sync_error.is_none()
+        {
+            cleared = true;
+            break;
+        }
+    }
+    assert!(
+        cleared,
+        "removing corrupt shard must clear background sync warning"
+    );
     server.stop();
     let _restarted = DaemonServer::start(
         sync_config(&alice),

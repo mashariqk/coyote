@@ -41,7 +41,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::sync_transport::{
-    BlindSyncPool, ObservedPeers, PoolMaintenance, is_invalid_peer_bundle_error,
+    BlindSyncPool, ObservedPeerState, ObservedPeers, PoolMaintenance, is_invalid_peer_bundle_error,
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
@@ -4644,7 +4644,7 @@ fn sync_shared_pool(
                 if let Some(path) = paths.get(id)
                     && !path.as_os_str().is_empty()
                 {
-                    transport.mark_object_observed(observed, Some(folder_id), path);
+                    transport.mark_object_invalid(observed, Some(folder_id), path);
                 }
             }
         }
@@ -4724,7 +4724,7 @@ fn sync_shared_pool(
                         if let Some(path) = paths.get(id)
                             && !path.as_os_str().is_empty()
                         {
-                            transport.mark_object_observed(observed, Some(folder_id), path);
+                            transport.mark_object_invalid(observed, Some(folder_id), path);
                         }
                     }
                 }
@@ -4778,7 +4778,12 @@ fn sync_shared_pool(
                 if let Ok(metadata) = fs::symlink_metadata(&path) {
                     observed.insert(
                         (Some(folder_id), path),
-                        (metadata.len(), metadata.modified().ok(), true),
+                        ObservedPeerState {
+                            len: metadata.len(),
+                            modified: metadata.modified().ok(),
+                            settled: true,
+                            rejected_invalid: false,
+                        },
                     );
                 }
             }
@@ -4944,7 +4949,7 @@ fn sync_pool(
                 if let Some(path) = incoming_paths.get(id)
                     && !path.as_os_str().is_empty()
                 {
-                    transport.mark_object_observed(observed, None, path);
+                    transport.mark_object_invalid(observed, None, path);
                 }
             }
         }
@@ -5342,6 +5347,9 @@ fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
             .and_then(|mut warning| warning.take());
         let unlocked =
             lock_session(&inner).is_ok_and(|session| session.state() == SessionState::Unlocked);
+        if !unlocked {
+            observed.clear();
+        }
         let message = match outcome {
             Ok(()) => warning.map(str::to_owned),
             // `UpdateRequired` pauses writes and is surfaced via `status.update_required_bytes`.

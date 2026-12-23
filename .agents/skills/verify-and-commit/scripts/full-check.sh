@@ -8,34 +8,48 @@ TAURI_MANIFEST="apps/coyote-desktop/src-tauri/Cargo.toml"
 TAURI_DIR="apps/coyote-desktop/src-tauri"
 CLI_PACKAGE="coyote-vault-cli"
 
-echo "==> [1/9] Formatting checks (workspace + isolated Tauri desktop)"
+HOST_TRIPLE="$(rustc -vV | awk '/^host: / { print $2 }')"
+INSTALLED_TARGETS="$(rustup target list --installed 2>/dev/null || true)"
+
+echo "==> [1/10] Formatting checks (workspace + isolated Tauri desktop)"
 cargo fmt --all -- --check
 cargo fmt --manifest-path "${TAURI_MANIFEST}" --all -- --check
 
-echo "==> [2/9] Workspace Clippy (default, all features, minimal CLI)"
+echo "==> [2/10] Workspace Clippy (default, all features, minimal CLI)"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p "${CLI_PACKAGE}" --all-targets --no-default-features --locked -- -D warnings
 
-echo "==> [3/9] Isolated Tauri desktop Clippy"
+echo "==> [3/10] Cross-target workspace Clippy (Windows & Linux cfg/type gates)"
+for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+  if [ "${cross_target}" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "${cross_target}"; then
+    echo "    -> Checking target ${cross_target}"
+    LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
+      cargo clippy --workspace --lib --bins --tests --target "${cross_target}" --locked -- -D warnings
+    LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
+      cargo clippy -p "${CLI_PACKAGE}" --bins --tests --no-default-features --target "${cross_target}" --locked -- -D warnings
+  fi
+done
+
+echo "==> [4/10] Isolated Tauri desktop Clippy"
 cargo clippy --manifest-path "${TAURI_MANIFEST}" --all-targets --locked -- -D warnings
 
-echo "==> [4/9] Workspace release tests (default, all features, minimal CLI)"
+echo "==> [5/10] Workspace release tests (default, all features, minimal CLI)"
 cargo test --workspace --locked --release
 cargo test --workspace --all-features --locked --release
 cargo test -p "${CLI_PACKAGE}" --no-default-features --locked --release
 
-echo "==> [5/9] Isolated Tauri desktop release tests"
+echo "==> [6/10] Isolated Tauri desktop release tests"
 cargo test --manifest-path "${TAURI_MANIFEST}" --locked --release
 
-echo "==> [6/9] Rustdoc zero-warning gates"
+echo "==> [7/10] Rustdoc zero-warning gates"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "${TAURI_MANIFEST}" --no-deps --locked
 
-echo "==> [7/9] Crate packaging verification"
+echo "==> [8/10] Crate packaging verification"
 cargo package --workspace --list --allow-dirty --locked >/dev/null
 
-echo "==> [8/9] Supply-chain and advisory audits"
+echo "==> [9/10] Supply-chain and advisory audits"
 cargo deny check
 cargo deny --manifest-path "${TAURI_MANIFEST}" check
 cargo audit
@@ -44,7 +58,7 @@ cargo audit
   cargo audit
 )
 
-echo "==> [9/9] Frontend syntax, curated wordlist, and UI smoke tests"
+echo "==> [10/10] Frontend syntax, curated wordlist, and UI smoke tests"
 (
   cd apps/coyote-desktop/ui
   for js_file in *.js *.mjs; do

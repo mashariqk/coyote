@@ -853,6 +853,13 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
     let full_check = skills_directory.join("verify-and-commit/scripts/full-check.sh");
     assert!(full_check.is_file());
     assert!(fs::metadata(&full_check).unwrap().len() > 0);
+    let full_check_source = fs::read_to_string(&full_check).unwrap();
+    for required_target in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"] {
+        assert!(
+            full_check_source.contains(required_target),
+            "full-check.sh missing cross-target Clippy gate for {required_target}"
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

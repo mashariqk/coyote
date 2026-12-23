@@ -86,9 +86,19 @@ pub fn is_invalid_peer_bundle_error(error: &VaultError) -> bool {
     )
 }
 
-/// Tracks `(len, mtime, already_inspected)` across watcher ticks so partially-synced cloud files
-/// settle across two consecutive ticks before header/body reads.
-pub type ObservedPeers = BTreeMap<(Option<Uuid>, PathBuf), (u64, Option<SystemTime>, bool)>;
+/// Per-file background watcher state across consecutive ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedPeerState {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    pub settled: bool,
+    pub rejected_invalid: bool,
+}
+
+/// Tracks `(scope, path) -> ObservedPeerState` across watcher ticks so partially-synced cloud files
+/// settle across two consecutive ticks before header/body reads, and corrupt objects keep their
+/// warning surfaced until removed or replaced without re-reading 512 KiB bodies on every tick.
+pub type ObservedPeers = BTreeMap<(Option<Uuid>, PathBuf), ObservedPeerState>;
 
 /// Output of a settled watcher scan.
 ///
@@ -528,26 +538,50 @@ impl BlindSyncPool {
         let mut seen = BTreeSet::new();
         for path in self.object_paths_for_bytes(channel, object_bytes)? {
             let id = object_id_from_path(&path)?;
+            let key = (scope, path.clone());
+            if let Some(&previous) = observed.get(&key)
+                && previous.rejected_invalid
+            {
+                let Ok(metadata) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let signature = (metadata.len(), metadata.modified().ok());
+                if previous.len == signature.0 && previous.modified == signature.1 {
+                    seen.insert(key);
+                    output.skipped_invalid += 1;
+                    continue;
+                }
+            }
             if applied.contains(&id) || ignored.contains(&id) {
                 continue;
             }
-            let key = (scope, path.clone());
             seen.insert(key.clone());
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
             };
             let signature = (metadata.len(), metadata.modified().ok());
-            let stable = observed
-                .get(&key)
-                .is_some_and(|previous| previous.0 == signature.0 && previous.1 == signature.1);
-            let state = observed
-                .entry(key)
-                .or_insert((signature.0, signature.1, false));
-            if state.0 != signature.0 || state.1 != signature.1 {
-                *state = (signature.0, signature.1, false);
+            let stable = observed.get(&key).is_some_and(|previous| {
+                previous.len == signature.0 && previous.modified == signature.1
+            });
+            let state = observed.entry(key).or_insert(ObservedPeerState {
+                len: signature.0,
+                modified: signature.1,
+                settled: false,
+                rejected_invalid: false,
+            });
+            if state.len != signature.0 || state.modified != signature.1 {
+                *state = ObservedPeerState {
+                    len: signature.0,
+                    modified: signature.1,
+                    settled: false,
+                    rejected_invalid: false,
+                };
                 continue;
             }
-            if state.2 || !stable {
+            if state.settled || !stable {
+                if state.rejected_invalid {
+                    output.skipped_invalid += 1;
+                }
                 continue;
             }
             match read_object_prefix_for_bytes(&path, object_bytes)
@@ -560,18 +594,20 @@ impl BlindSyncPool {
                     Err(VaultError::Io(_)) => output.transient_failures += 1,
                     // Authenticated header, malformed body: settle it and report it.
                     Err(_) => {
-                        state.2 = true;
+                        state.settled = true;
+                        state.rejected_invalid = true;
                         output.skipped_invalid += 1;
                     }
                 },
                 Ok(None) => {
-                    state.2 = true;
+                    state.settled = true;
                     output.newly_ignored.push(id);
                 }
                 Err(error) if is_vanished(&error) => {}
                 Err(VaultError::Io(_)) => output.transient_failures += 1,
                 Err(_) => {
-                    state.2 = true;
+                    state.settled = true;
+                    state.rejected_invalid = true;
                     output.skipped_invalid += 1;
                 }
             }
@@ -632,7 +668,20 @@ impl BlindSyncPool {
         path: &Path,
     ) {
         if let Some(state) = observed.get_mut(&(scope, path.to_path_buf())) {
-            state.2 = true;
+            state.settled = true;
+            state.rejected_invalid = false;
+        }
+    }
+
+    pub fn mark_object_invalid(
+        &self,
+        observed: &mut ObservedPeers,
+        scope: Option<Uuid>,
+        path: &Path,
+    ) {
+        if let Some(state) = observed.get_mut(&(scope, path.to_path_buf())) {
+            state.settled = true;
+            state.rejected_invalid = true;
         }
     }
 
