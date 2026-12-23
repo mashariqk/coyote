@@ -376,6 +376,8 @@ fn collect_vault_structure(
         if let Some(parent_id) = file.parent_id {
             if included_item_ids.contains(&parent_id) {
                 attached_files.entry(parent_id).or_default().push(file);
+            } else {
+                standalone_files.push(file);
             }
         } else {
             standalone_files.push(file);

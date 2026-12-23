@@ -507,7 +507,7 @@ impl Vault {
             profile,
         )?;
         let new_channel_id_hex = state.channel.blind_channel_id_hex()?;
-        let scanned = scan_items_filtered(&self.conn, &self.dek, None, true)?;
+        let scanned = scan_items_filtered_inner(&self.conn, &self.dek, None, true, false)?;
         for (id, _) in scanned.records {
             state.dirty_record_ids.insert(id);
         }
@@ -748,9 +748,16 @@ impl Vault {
 
     pub fn get_item(&self, id: &Uuid) -> Result<VaultRecord, VaultError> {
         self.ensure_pool_verified()?;
-        let record = read_record_row(&self.conn, &self.dek, id)?;
+        let mut record = read_record_row(&self.conn, &self.dek, id)?;
         if record.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
+        }
+        if let Some(personal_folder_id) = record.personal_folder_id {
+            let folder_exists = read_record_optional(&self.conn, &self.dek, &personal_folder_id)?
+                .is_some_and(|folder| folder.kind == RecordKind::PersonalFolder);
+            if !folder_exists {
+                record.personal_folder_id = None;
+            }
         }
         Ok(record)
     }
@@ -1168,7 +1175,7 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scanned = scan_items_filtered(&transaction, &self.dek, None, false)?;
+        let scanned = scan_items_filtered_inner(&transaction, &self.dek, None, false, false)?;
         let records = scanned
             .records
             .into_iter()
@@ -2039,6 +2046,11 @@ impl Vault {
                 &mut candidate_personal_clock,
                 &mut candidate_folder_clocks,
             )?;
+            reconcile_post_merge_personal_folders(
+                &transaction,
+                &self.dek,
+                &mut candidate_personal_clock,
+            )?;
         }
         let new_non_chaff = original_non_chaff + report.inserted;
         let target_total = quantized_total(new_non_chaff, current_total)?;
@@ -2796,7 +2808,7 @@ impl Vault {
                 hlc_seeded: &mut self.hlc_seeded,
             },
         )?;
-        let scanned = scan_items_filtered(&transaction, &self.dek, None, true)?;
+        let scanned = scan_items_filtered_inner(&transaction, &self.dek, None, true, false)?;
         let now = current_unix_time()?;
         let mut found = false;
         let mut dirty_ids = Vec::new();
@@ -3192,7 +3204,8 @@ impl Vault {
             }
         }
         let need_blocks = !self.is_pool_verified()?;
-        let scanned = scan_items_filtered(&self.conn, &self.dek, Some(*folder_id), need_blocks)?;
+        let scanned =
+            scan_items_filtered_inner(&self.conn, &self.dek, Some(*folder_id), need_blocks, false)?;
         if need_blocks {
             self.mark_pool_verified()?;
         }
@@ -3851,14 +3864,10 @@ fn scan_metadata(
         }
         drop(record);
     }
-    if output.real.iter().any(|record| {
-        record
-            .personal_folder_id
-            .is_some_and(|folder_id| !personal_folder_ids.contains(&folder_id))
-    }) {
-        return Err(VaultError::AuthenticationFailed);
-    }
     for summary in &mut output.real {
+        summary.personal_folder_id = summary
+            .personal_folder_id
+            .filter(|folder_id| personal_folder_ids.contains(folder_id));
         summary.attachment_count = if summary.trashed_at_unix.is_some() {
             0
         } else {
@@ -3895,11 +3904,12 @@ struct ScannedItems {
     records: Vec<(Uuid, VaultRecord)>,
 }
 
-fn scan_items_filtered(
+fn scan_items_filtered_inner(
     conn: &Connection,
     dek: &LockedKey,
     folder_filter: Option<Uuid>,
     verify_blocks: bool,
+    sanitize_unresolved_folders: bool,
 ) -> Result<ScannedItems, VaultError> {
     let mut statement =
         conn.prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items ORDER BY id")?;
@@ -3955,12 +3965,12 @@ fn scan_items_filtered(
             drop(record);
         }
     }
-    if records.iter().any(|(_, record)| {
-        record
-            .personal_folder_id
-            .is_some_and(|folder_id| !personal_folder_ids.contains(&folder_id))
-    }) {
-        return Err(VaultError::AuthenticationFailed);
+    if sanitize_unresolved_folders {
+        for (_, record) in &mut records {
+            record.personal_folder_id = record
+                .personal_folder_id
+                .filter(|folder_id| personal_folder_ids.contains(folder_id));
+        }
     }
     let total = non_chaff_count.saturating_add(chaff_count);
     if total == 0 || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM) || chaff_count < MIN_CHAFF_RESERVE
@@ -5759,10 +5769,42 @@ fn validate_incoming_parent_relations(
     existing_records: &[(Uuid, RecordKind, Option<Uuid>, Option<Uuid>)],
     folder_scope: Option<Uuid>,
 ) -> Result<(), VaultError> {
-    for (file_id, record) in incoming_records {
+    for (record_id, record) in incoming_records {
+        if record.kind == RecordKind::Real {
+            if record.folder_id.is_some() && record.personal_folder_id.is_some() {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if let Some(personal_folder_id) = record.personal_folder_id {
+                if folder_scope.is_some() || personal_folder_id == *record_id {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                if let Some((_, incoming_parent)) = incoming_records
+                    .iter()
+                    .find(|(id, _)| id == &personal_folder_id)
+                    && !matches!(
+                        incoming_parent.kind,
+                        RecordKind::PersonalFolder | RecordKind::Tombstone
+                    )
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                if let Some((_, existing_kind, _, _)) = existing_records
+                    .iter()
+                    .find(|(id, _, _, _)| id == &personal_folder_id)
+                    && !matches!(
+                        existing_kind,
+                        RecordKind::PersonalFolder | RecordKind::Tombstone
+                    )
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+            }
+            continue;
+        }
         if record.kind != RecordKind::File {
             continue;
         }
+        let file_id = record_id;
         let Some(parent_id) = record.file.as_ref().and_then(|meta| meta.parent_id) else {
             continue;
         };
@@ -5794,6 +5836,106 @@ fn validate_incoming_parent_relations(
                 return Err(VaultError::AuthenticationFailed);
             }
         }
+    }
+    Ok(())
+}
+
+fn deterministic_hlc_step(
+    base: HlcTimestamp,
+    fallback_node_id: u64,
+) -> Result<HlcTimestamp, VaultError> {
+    let node_id = if base.node_id == 0 {
+        fallback_node_id.max(1)
+    } else {
+        base.node_id
+    };
+    if base.logical < crate::sync::MAX_REMOTE_HLC_LOGICAL {
+        Ok(HlcTimestamp {
+            wall_ms: base.wall_ms,
+            logical: base.logical.saturating_add(1),
+            node_id,
+        })
+    } else {
+        let wall_ms = base
+            .wall_ms
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("HLC timestamp overflow"))?;
+        Ok(HlcTimestamp {
+            wall_ms,
+            logical: 0,
+            node_id,
+        })
+    }
+}
+
+fn reconcile_post_merge_personal_folders(
+    conn: &Connection,
+    dek: &LockedKey,
+    personal_clock: &mut HlcClock,
+) -> Result<(), VaultError> {
+    let mut statement =
+        conn.prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items ORDER BY id")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+    let mut tombstones = std::collections::BTreeMap::<Uuid, (HlcTimestamp, i64)>::new();
+    let mut filed_items = Vec::<(Uuid, VaultRecord)>::new();
+    for row in rows {
+        let (raw_id, salt, nonce, ciphertext) = row?;
+        let id = parse_canonical_uuid(&raw_id)?;
+        let record = decrypt_record(
+            dek,
+            &id,
+            &DerivedAeadEnvelope {
+                salt: bytes_to_array(&salt)?,
+                nonce: bytes_to_array(&nonce)?,
+                ciphertext,
+            },
+        )?;
+        match record.kind {
+            RecordKind::Tombstone => {
+                tombstones.insert(id, (record.max_hlc(), record.updated_at_unix));
+            }
+            RecordKind::Real if record.personal_folder_id.is_some() => {
+                filed_items.push((id, record));
+            }
+            _ => {}
+        }
+    }
+    if tombstones.is_empty() || filed_items.is_empty() {
+        return Ok(());
+    }
+    let mut unfiled_ids = Vec::new();
+    for (item_id, mut record) in filed_items {
+        let Some(personal_folder_id) = record.personal_folder_id else {
+            continue;
+        };
+        let Some(&(tomb_clock, tomb_ts)) = tombstones.get(&personal_folder_id) else {
+            continue;
+        };
+        let mut clocks = FieldClocks::for_record(&record);
+        let next_org_clock =
+            deterministic_hlc_step(clocks.organization.max(tomb_clock), record.hlc.node_id)?;
+        record.personal_folder_id = None;
+        clocks.organization = next_org_clock;
+        record.hlc = record.max_hlc().max(next_org_clock);
+        record.updated_at_unix = record.updated_at_unix.max(tomb_ts);
+        record.revision = record
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("item revision overflow"))?;
+        record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
+        personal_clock.observe_local(&record.max_hlc());
+        insert_or_update_remote_record_row(conn, dek, &item_id, &record, true)?;
+        unfiled_ids.push(item_id);
+    }
+    if !unfiled_ids.is_empty() {
+        sync_engine::mark_dirty_many(conn, dek, &unfiled_ids)?;
     }
     Ok(())
 }

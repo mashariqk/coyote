@@ -110,6 +110,9 @@ struct Cli {
     yubikey: bool,
     #[arg(long, global = true, value_parser = clap::value_parser!(u32).range(1..))]
     yubikey_serial: Option<u32>,
+    /// Read the YubiKey FIDO2 PIN as a single zeroized line from standard input.
+    #[arg(long, global = true)]
+    fido2_pin_stdin: bool,
     #[arg(long, global = true)]
     target_slot_id: Option<Uuid>,
     #[arg(long, global = true)]
@@ -852,6 +855,11 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                     );
                     return Ok(());
                 }
+                if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                    bail!(
+                        "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before running direct KDBX cache import"
+                    );
+                }
                 let mut session = unlock_session(cli)?;
                 let imported_count = batch.records.len();
                 let imported_attachments = batch.imported_attachments;
@@ -1056,6 +1064,11 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
         Command::Totp { id, code_only } => totp_cli_item(cli, id, *code_only),
         Command::History { id, reveal, clear } => history_cli_item(cli, id, *reveal, *clear),
         Command::Delete { id } => {
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                client.request_detailed(&DaemonRequest::DeleteItem { id: *id })?;
+                println!("Deleted {id}");
+                return Ok(());
+            }
             let mut session = unlock_session(cli)?;
             session.vault.delete_item(id)?;
             flush_cli_mutation_to_data_dir(&mut session)?;
@@ -1128,7 +1141,13 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                     allow_active,
                 },
         } => {
+            if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                bail!(
+                    "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before modifying unlock slots from the standalone CLI"
+                );
+            }
             let mut session = unlock_session(cli)?;
+            cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
             let active = session.vault.unlocked_via_slot_id();
             if *slot_id == active && !*allow_active {
                 bail!(
@@ -1235,9 +1254,19 @@ fn resolve_cli_profile(cli: &Cli) -> anyhow::Result<VaultProfileEntry> {
 }
 
 fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> {
+    if !matches!(command, DistressCommand::Status)
+        && probe_unlocked_daemon_for_cli_profile(cli)?.is_some()
+    {
+        bail!(
+            "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before updating Distress PIN settings from the standalone CLI"
+        );
+    }
     let state_dir = cli_sync_state_dir(cli)?;
     let keychain = SystemKeychainProvider::new(state_dir.clone());
     let session = unlock_session(cli)?;
+    if !matches!(command, DistressCommand::Status) {
+        cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
+    }
     let vault_path = &session.profile.cache_vault_path;
     match command {
         DistressCommand::Status => {
@@ -1315,7 +1344,13 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
             {
                 bail!("invalid biometric device label");
             }
+            if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                bail!(
+                    "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before enrolling biometric slots from the standalone CLI"
+                );
+            }
             let mut session = unlock_session(cli)?;
+            cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
             let new_pin = if *yubikey_fido2 {
                 Some(read_tty_line_hidden(
                     "New YubiKey FIDO2 PIN (leave empty if none): ",
@@ -1366,7 +1401,13 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
             slot_id,
             allow_active,
         } => {
+            if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                bail!(
+                    "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before revoking biometric slots from the standalone CLI"
+                );
+            }
             let mut session = unlock_session(cli)?;
+            cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
             let active = session.vault.unlocked_via_slot_id();
             if slot_id == &active && !allow_active {
                 bail!("revoking the active slot requires --allow-active");
@@ -1539,11 +1580,8 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let pin = if *yubikey_fido2 {
-                let raw_pin = read_tty_line_hidden("YubiKey FIDO2 PIN (leave empty if none): ")?;
-                Some(coyote_vault_daemon::protocol::SensitiveString::new(
-                    raw_pin.as_str(),
-                ))
+            let pin = if *yubikey_fido2 || cli.fido2_pin_stdin {
+                read_cli_fido2_pin(cli)?
             } else {
                 None
             };
@@ -1655,9 +1693,11 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 println!("Type: {}", item_type_name(item.item_type));
                 println!("Details: {}", sanitize_terminal_line(&item.subtitle));
                 println!("Username: {}", sanitize_terminal_line(&item.username));
-                if let Some(password) = &item.password {
+                if let Some(password) = &item.password
+                    && (!password.as_str().is_empty() || item.item_type != ItemType::SecureNote)
+                {
                     println!("Password: {}", sanitize_terminal_line(password.as_str()));
-                } else if item.has_password {
+                } else if item.has_password && item.item_type != ItemType::SecureNote {
                     println!("Password: [REDACTED — pass --reveal or --password-only]");
                 } else {
                     println!("Password: [NOT SET]");
@@ -1667,10 +1707,13 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                     "URL: {}",
                     sanitize_terminal_line(item.url.as_deref().unwrap_or(""))
                 );
-                println!(
-                    "Notes: {}",
-                    sanitize_terminal_multiline(item.notes.as_deref().unwrap_or(""))
-                );
+                if let Some(notes) = &item.notes {
+                    println!("Notes: {}", sanitize_terminal_multiline(notes));
+                } else if item.item_type == ItemType::SecureNote && item.has_password {
+                    println!("Notes: [REDACTED — pass --reveal]");
+                } else {
+                    println!("Notes:");
+                }
                 for field in &item.custom_fields {
                     if let Some(value) = &field.value {
                         print_optional(&field.label, Some(value.as_str()));
@@ -1838,6 +1881,20 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
             let mime = mime.clone().unwrap_or_else(|| DEFAULT_MIME_TYPE.into());
             validate_filename(&filename)?;
             validate_mime_type(&mime)?;
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                let response = client.request_detailed(&DaemonRequest::AddFileFromPath {
+                    input_path: absolute_path(input),
+                    filename,
+                    mime_type: mime,
+                    notes: notes.clone(),
+                    folder_id: *folder,
+                    parent_id: *attach,
+                })?;
+                if let DaemonResponse::FileAdded { id } = response {
+                    println!("{id}");
+                }
+                return Ok(());
+            }
             let mut session = unlock_session(cli)?;
             let folder_id = if folder.is_none() && attach.is_some() {
                 session
@@ -1916,7 +1973,22 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
         }
         FileCommand::Save { file_id, out } => {
             validate_json_output(cli, out)?;
+            let resolved = resolve_with_existing_ancestor(out)?;
+            if let Some((client, profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                if path_overlaps_root(&resolved, &profile.data_dir) {
+                    bail!("path overlaps a protected Vault Data Folder");
+                }
+                client.request_detailed(&DaemonRequest::SaveFileToPath {
+                    file_id: *file_id,
+                    dest_path: absolute_path(out),
+                })?;
+                println!("Saved verified file: {}", out.display());
+                return Ok(());
+            }
             let session = unlock_session(cli)?;
+            if path_overlaps_root(&resolved, &session.profile.data_dir) {
+                bail!("path overlaps a protected Vault Data Folder");
+            }
             let file = session.vault.get_file(file_id)?;
             write_bytes_new(out, &file.bytes)?;
             println!("Saved verified file: {}", out.display());
@@ -1938,6 +2010,62 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
             }
             if let Some(mime) = mime {
                 validate_mime_type(mime)?;
+            }
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                let files = match client.request_detailed(&DaemonRequest::ListFiles {
+                    folder_id: None,
+                    attached_to: None,
+                })? {
+                    DaemonResponse::Files { ref files } => files.clone(),
+                    _ => bail!("unexpected file list response from daemon"),
+                };
+                let existing = files
+                    .into_iter()
+                    .find(|file| &file.id == file_id)
+                    .context("file not found")?;
+                let parent_id = if *detach {
+                    None
+                } else {
+                    attach.or(existing.parent_id)
+                };
+                let mut folder_id = if *clear_folder {
+                    None
+                } else {
+                    folder.or(existing.folder_id)
+                };
+                if let Some(parent_target) = *attach
+                    && folder.is_none()
+                    && !clear_folder
+                    && let DaemonResponse::Item { ref item } =
+                        client.request_detailed(&DaemonRequest::GetItem {
+                            id: parent_target,
+                            reveal: false,
+                        })?
+                {
+                    folder_id = item.folder_id;
+                }
+                let step_up_auth = if existing.folder_id.is_none() && folder_id.is_some() {
+                    Some(collect_daemon_step_up_auth(cli, &client, false)?)
+                } else {
+                    None
+                };
+                let response = client.request_detailed(&DaemonRequest::UpdateFileMetadata {
+                    file_id: *file_id,
+                    filename: name.clone().unwrap_or_else(|| existing.filename.clone()),
+                    mime_type: mime.clone().unwrap_or_else(|| existing.mime_type.clone()),
+                    notes: if *clear_notes {
+                        None
+                    } else {
+                        notes.clone().or_else(|| existing.notes.clone())
+                    },
+                    folder_id,
+                    parent_id,
+                    step_up_auth,
+                })?;
+                if let DaemonResponse::FileUpdated { revision } = response {
+                    println!("Updated {file_id} to revision {revision}");
+                }
+                return Ok(());
             }
             let mut session = unlock_session(cli)?;
             let existing = session
@@ -1994,6 +2122,18 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
             if let Some(mime) = mime {
                 validate_mime_type(mime)?;
             }
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                let response = client.request_detailed(&DaemonRequest::ReplaceFileFromPath {
+                    file_id: *file_id,
+                    input_path: absolute_path(input),
+                    filename: name.clone(),
+                    mime_type: mime.clone(),
+                })?;
+                if let DaemonResponse::FileUpdated { revision } = response {
+                    println!("Replaced {file_id} at revision {revision}");
+                }
+                return Ok(());
+            }
             let mut session = unlock_session(cli)?;
             let revision = session.vault.replace_file(
                 file_id,
@@ -2007,6 +2147,11 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
             Ok(())
         }
         FileCommand::Delete { file_id } => {
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                client.request_detailed(&DaemonRequest::DeleteFile { file_id: *file_id })?;
+                println!("Deleted file {file_id}");
+                return Ok(());
+            }
             let mut session = unlock_session(cli)?;
             session.vault.delete_file(file_id)?;
             flush_cli_mutation_to_data_dir(&mut session)?;
@@ -2087,35 +2232,44 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
     let mut merged = 0usize;
     let mut unchanged = 0usize;
     let mut skipped = 0usize;
-    match coyote_vault_core::sync::open_shared_folder_objects(
+    let batch = coyote_vault_core::sync::open_shared_folder_objects_isolated(
         &discovery,
         &folder_id,
         object_bytes,
         &frames,
-    ) {
-        Ok(objects) => {
-            let mut objects = objects;
-            objects.sort_by_key(|object| {
-                (
-                    object.bundle.recipient_grants.is_empty(),
-                    object.bundle.key_epoch,
-                )
-            });
-            for object in objects {
-                match session.vault.merge_shared_folder_bundle(&object.bundle) {
-                    Ok(report) => {
-                        inserted = inserted.saturating_add(report.inserted);
-                        merged = merged.saturating_add(report.merged);
-                        unchanged = unchanged.saturating_add(report.unchanged);
-                    }
-                    Err(error) if is_invalid_peer_bundle_error(&error) => {
-                        skipped = skipped.saturating_add(1);
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
+    )?;
+    skipped = skipped.saturating_add(batch.rejected_object_ids.len());
+    let mut objects = batch.objects;
+    objects.sort_by_key(|object| {
+        (
+            object.bundle.recipient_grants.is_empty(),
+            object.bundle.key_epoch,
+        )
+    });
+    let mut local_epoch = session
+        .vault
+        .shared_folder_record(&folder_id)?
+        .shared_folder
+        .as_ref()
+        .map(|metadata| metadata.key_epoch)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    for object in objects {
+        if object.bundle.key_epoch < local_epoch {
+            continue;
         }
-        Err(_) => skipped = skipped.saturating_add(1),
+        match session.vault.merge_shared_folder_bundle(&object.bundle) {
+            Ok(report) => {
+                local_epoch = local_epoch.max(object.bundle.key_epoch);
+                inserted = inserted.saturating_add(report.inserted);
+                merged = merged.saturating_add(report.merged);
+                unchanged = unchanged.saturating_add(report.unchanged);
+            }
+            Err(VaultError::AuthenticationFailed) => {}
+            Err(error) if is_invalid_peer_bundle_error(&error) => {
+                skipped = skipped.saturating_add(object.object_ids.len().max(1));
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     let bundle = session.vault.export_shared_folder_bundle(&folder_id)?;
     let group_id = coyote_vault_core::sync::random_object_id()?;
@@ -2147,6 +2301,30 @@ fn sync_directory(
     directory: Option<&Path>,
     folder_id: Option<Uuid>,
 ) -> anyhow::Result<()> {
+    if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+        let shared_dir = match directory {
+            Some(explicit) => Some(validate_sync_root_cli(cli, explicit)?),
+            None => None,
+        };
+        if let DaemonResponse::SyncReport { ref report } =
+            client.request_detailed(&DaemonRequest::SyncDataDirectory {
+                folder_id,
+                shared_dir,
+            })?
+        {
+            println!(
+                "Directory sync: {} inserted, {} merged, {} unchanged",
+                report.inserted, report.merged, report.unchanged
+            );
+            if report.skipped_invalid > 0 {
+                println!(
+                    "Skipped {} invalid or stale peer object(s)",
+                    report.skipped_invalid
+                );
+            }
+        }
+        return Ok(());
+    }
     let mut session = unlock_session(cli)?;
     let root = match directory {
         Some(explicit) => validate_sync_root_cli(cli, explicit)?,
@@ -2206,7 +2384,14 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     let in_flight_peer_ids = frames.iter().map(|frame| frame.id).collect::<Vec<_>>();
     let pending = session.vault.sync_pending_blob_ids()?;
     let blobs = transport.read_blobs(&channel_id, &pending)?;
-    let report = session.vault.merge_sync_frames(&frames, &blobs)?;
+    let isolated = session.vault.merge_sync_frames_isolated(&frames, &blobs)?;
+    if !isolated.rejected_object_ids.is_empty() {
+        session
+            .vault
+            .record_sync_ignored_object_ids(&isolated.rejected_object_ids)?;
+    }
+    let skipped_invalid = isolated.rejected_object_ids.len();
+    let report = isolated.report;
     let pending = session.vault.sync_pending_blob_ids()?;
     let blobs = transport.read_blobs(&channel_id, &pending)?;
     let has_empty_pending = session
@@ -2239,6 +2424,9 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
         "Directory sync: {} inserted, {} merged, {} unchanged",
         report.inserted, report.merged, report.unchanged
     );
+    if skipped_invalid > 0 {
+        println!("Skipped {skipped_invalid} invalid or stale peer object(s)");
+    }
     Ok(())
 }
 
@@ -2570,8 +2758,13 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
         )?;
         vault.record_sync_ignored_object_ids(&newly_ignored)?;
         let empty = BTreeMap::new();
-        match vault.merge_sync_frames(&frames, &empty) {
-            Ok(_) | Err(VaultError::UpdateRequired { .. }) => {}
+        match vault.merge_sync_frames_isolated(&frames, &empty) {
+            Ok(isolated) => {
+                if !isolated.rejected_object_ids.is_empty() {
+                    vault.record_sync_ignored_object_ids(&isolated.rejected_object_ids)?;
+                }
+            }
+            Err(VaultError::UpdateRequired { .. }) => {}
             Err(error) => return Err(error.into()),
         }
         let pending = vault.sync_pending_blob_ids()?;
@@ -2593,12 +2786,13 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
                 &folder.folder_id,
                 folder_bytes,
             )?;
-            if let Ok(mut objects) = coyote_vault_core::sync::open_shared_folder_objects(
+            if let Ok(batch) = coyote_vault_core::sync::open_shared_folder_objects_isolated(
                 &discovery,
                 &folder.folder_id,
                 folder_bytes,
                 &shared_frames,
             ) {
+                let mut objects = batch.objects;
                 objects.sort_by_key(|obj| {
                     (obj.bundle.recipient_grants.is_empty(), obj.bundle.key_epoch)
                 });
@@ -2670,6 +2864,11 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
 }
 
 fn sync_compact_cli(cli: &Cli) -> anyhow::Result<()> {
+    if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+        client.request_detailed(&DaemonRequest::CompactDataDirectory)?;
+        println!("Compacted the Vault Data Folder pool and rotated its Setup Capsule");
+        return Ok(());
+    }
     let mut session = unlock_session(cli)?;
     let root = validate_sync_root_cli(cli, &session.profile.data_dir)?;
     sync_pool_cli(&mut session, &root)?;
@@ -2681,8 +2880,40 @@ fn sync_compact_cli(cli: &Cli) -> anyhow::Result<()> {
 }
 
 fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
+    if let Some((client, profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+        let credentials = collect_daemon_human_credentials(cli, &client)?;
+        let response = client.request_detailed(&DaemonRequest::RotateRecoveryKit {
+            current: credentials,
+        })?;
+        if let DaemonResponse::RecoveryKitRotated {
+            ref profile,
+            ref qr,
+        } = response
+        {
+            let modules = qr.qr_modules.clone();
+            let rendered = Zeroizing::new(render_qr_unicode(&modules, qr.qr_size)?);
+            println!("Recovery Kit (CYQ1): {}", qr.grouped_code.as_str());
+            println!("{}", rendered.as_str());
+            println!(
+                "Rotated Recovery Kit and blind sync channel: {}",
+                profile.blind_channel_id
+            );
+        } else {
+            let _ = profile;
+            bail!("unexpected recovery kit rotation response from daemon");
+        }
+        return Ok(());
+    }
+    rotate_recovery_standalone_with_password(cli, read_password("Master Password: ")?)
+}
+
+fn rotate_recovery_standalone_with_password(
+    cli: &Cli,
+    current_password: SecretString,
+) -> anyhow::Result<()> {
     let state_dir = cli_sync_state_dir(cli)?;
-    let mut session = unlock_session(cli)?;
+    let mut session = unlock_session_with_password(cli, current_password)?;
+    cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
     let root = validate_sync_root_cli(cli, &session.profile.data_dir)?;
     let rotation = session.vault.rotate_recovery_kit(
         UnlockFactors {
@@ -2755,6 +2986,48 @@ fn sync_command(cli: &Cli, command: Option<&SyncCommand>) -> anyhow::Result<()> 
 }
 
 fn personal_folder_command(cli: &Cli, command: &PersonalFolderCommand) -> anyhow::Result<()> {
+    if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+        match command {
+            PersonalFolderCommand::Create { name } => {
+                if let DaemonResponse::PersonalFolderCreated { folder_id } = client
+                    .request_detailed(&DaemonRequest::CreatePersonalFolder { name: name.clone() })?
+                {
+                    println!("Created personal folder {folder_id}");
+                }
+            }
+            PersonalFolderCommand::List => {
+                if let DaemonResponse::PersonalFolders { ref folders } =
+                    client.request_detailed(&DaemonRequest::ListPersonalFolders)?
+                {
+                    for folder in folders {
+                        println!(
+                            "{} | rev {} | {}",
+                            folder.folder_id,
+                            folder.revision,
+                            sanitize_terminal_line(&folder.name)
+                        );
+                    }
+                }
+            }
+            PersonalFolderCommand::Rename { folder_id, name } => {
+                if let DaemonResponse::PersonalFolderUpdated { revision } = client
+                    .request_detailed(&DaemonRequest::RenamePersonalFolder {
+                        folder_id: *folder_id,
+                        name: name.clone(),
+                    })?
+                {
+                    println!("Renamed personal folder {folder_id} at revision {revision}");
+                }
+            }
+            PersonalFolderCommand::Delete { folder_id } => {
+                client.request_detailed(&DaemonRequest::DeletePersonalFolder {
+                    folder_id: *folder_id,
+                })?;
+                println!("Deleted personal folder {folder_id}; items were unfiled safely");
+            }
+        }
+        return Ok(());
+    }
     let mut session = unlock_session(cli)?;
     match command {
         PersonalFolderCommand::Create { name } => {
@@ -2790,6 +3063,14 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
     match command {
         FolderCommand::Create { name } => {
             validate_folder_name(name)?;
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                if let DaemonResponse::FolderCreated { folder_id } = client
+                    .request_detailed(&DaemonRequest::CreateSharedFolder { name: name.clone() })?
+                {
+                    println!("{folder_id}");
+                }
+                return Ok(());
+            }
             let mut session = unlock_session(cli)?;
             let folder_id = session.vault.create_shared_folder(name)?;
             flush_cli_mutation_to_data_dir(&mut session)?;
@@ -2797,6 +3078,23 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             Ok(())
         }
         FolderCommand::List => {
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                if let DaemonResponse::Folders { ref folders } =
+                    client.request_detailed(&DaemonRequest::ListSharedFolders)?
+                {
+                    for folder in folders {
+                        println!(
+                            "{} | {} | epoch {} | {} member(s){}",
+                            folder.folder_id,
+                            sanitize_terminal_line(&folder.name),
+                            folder.key_epoch,
+                            folder.member_count,
+                            if folder.is_owner { " | OWNER" } else { "" }
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let session = unlock_session(cli)?;
             for folder in session.vault.list_shared_folders()? {
                 println!(
@@ -2820,6 +3118,18 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             let bytes = read_json_input(pubkey)?;
             let recipient: RecipientKeyBundle = serde_json::from_slice(&bytes)?;
             validate_json_output(cli, out)?;
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                let step_up_auth = Some(collect_daemon_step_up_auth(cli, &client, false)?);
+                client.request_detailed(&DaemonRequest::InviteFolderMemberToPath {
+                    folder_id: *folder_id,
+                    member_label: label.clone(),
+                    recipient,
+                    out_path: absolute_path(out),
+                    step_up_auth,
+                })?;
+                println!("Wrote encrypted folder invite: {}", out.display());
+                return Ok(());
+            }
             let mut session = unlock_session(cli)?;
             let invite = session
                 .vault
@@ -2833,6 +3143,16 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
         FolderCommand::Accept { path } => {
             let bytes = read_json_input(path)?;
             let invite: FolderInviteEnvelope = serde_json::from_slice(&bytes)?;
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                if let DaemonResponse::FolderAccepted { folder_id } =
+                    client.request_detailed(&DaemonRequest::AcceptFolderInviteFromPath {
+                        input_path: absolute_path(path),
+                    })?
+                {
+                    println!("Accepted folder invite: {folder_id}");
+                }
+                return Ok(());
+            }
             let mut session = unlock_session(cli)?;
             let folder_id = session.vault.accept_folder_invite(&invite)?;
             flush_cli_mutation_to_data_dir(&mut session)?;
@@ -2845,6 +3165,20 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             out,
         } => {
             validate_json_output(cli, out)?;
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                let step_up_auth = Some(collect_daemon_step_up_auth(cli, &client, false)?);
+                client.request_detailed(&DaemonRequest::RevokeFolderMemberToPath {
+                    folder_id: *folder_id,
+                    member_fingerprint: fingerprint.clone(),
+                    out_path: absolute_path(out),
+                    step_up_auth,
+                })?;
+                println!(
+                    "Rotated folder key and wrote sync bundle: {}",
+                    out.display()
+                );
+                return Ok(());
+            }
             let mut session = unlock_session(cli)?;
             let bundle = session.vault.revoke_folder_member(folder_id, fingerprint)?;
             flush_cli_mutation_to_data_dir(&mut session)?;
@@ -2871,6 +3205,11 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
         FolderCommand::SyncIn { path } => {
             let bytes = read_json_input(path)?;
             let bundle: SharedFolderSyncBundle = serde_json::from_slice(&bytes)?;
+            if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                bail!(
+                    "coyoted currently has this vault profile unlocked; use 'coyote folder sync-dir' or lock coyoted before importing a standalone shared bundle"
+                );
+            }
             let mut session = unlock_session(cli)?;
             let report = session.vault.merge_shared_folder_bundle(&bundle)?;
             println!(
@@ -3166,6 +3505,11 @@ fn check_cli_distress(
     default_keyfile_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     let state_dir = cli_sync_state_dir(cli)?;
+    let runtime_dir = cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)?;
     let keychain = SystemKeychainProvider::new(state_dir.clone());
     let biometric = SystemBiometricProvider::new(state_dir.clone());
     let runtime = coyote_vault_daemon::distress::DistressRuntime {
@@ -3173,6 +3517,7 @@ fn check_cli_distress(
         keychain: &keychain,
         biometric: &biometric,
         watcher_paused: None,
+        external_runtime_dir: Some(runtime_dir.as_path()),
     };
     let mut session = coyote_vault_daemon::session::Session::with_all_providers(
         state_dir.clone(),
@@ -3390,7 +3735,13 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
         None
     };
 
+    if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+        bail!(
+            "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before adding unlock slots from the standalone CLI"
+        );
+    }
     let mut session = unlock_session(cli)?;
+    cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
     coyote_vault_daemon::distress::reject_distress_password(
         &state_dir,
         &SystemKeychainProvider::new(state_dir.clone()),
@@ -3486,8 +3837,34 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
 }
 
 fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
+    if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+        let credentials = collect_daemon_human_credentials(cli, &client)?;
+        let new_password =
+            confirm_master_password("New Master Password: ", "Confirm New Master Password: ")?;
+        client.request_detailed(&DaemonRequest::RotateMasterPassword {
+            current: credentials,
+            new_password: coyote_vault_daemon::protocol::SensitiveString::new(
+                new_password.expose_secret(),
+            ),
+        })?;
+        println!("Master password rotated; printed CYQ1 Recovery Kit remains valid");
+        return Ok(());
+    }
+    rotate_password_standalone_with_inputs(cli, read_password("Master Password: ")?, || {
+        confirm_master_password("New Master Password: ", "Confirm New Master Password: ")
+    })
+}
+
+fn rotate_password_standalone_with_inputs<F>(
+    cli: &Cli,
+    current_password: SecretString,
+    read_new_password: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> anyhow::Result<SecretString>,
+{
     let state_dir = cli_sync_state_dir(cli)?;
-    let mut session = unlock_session(cli)?;
+    let mut session = unlock_session_with_password(cli, current_password)?;
     let active = session.vault.unlocked_via_slot_id();
     let slots = session.vault.list_slots()?;
     let current = slots
@@ -3495,8 +3872,7 @@ fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
         .find(|slot| slot.slot_id == active)
         .ok_or(VaultError::AuthenticationFailed)?;
     let fingerprint_before = session.vault.public_key().short_fingerprint();
-    let new_password =
-        confirm_master_password("New Master Password: ", "Confirm New Master Password: ")?;
+    let new_password = read_new_password()?;
     let provider = session.hardware_provider.as_ref();
     let hardware_provider = if current.yubikey_config.is_some() {
         Some(
@@ -3513,6 +3889,7 @@ fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
         &session.profile.cache_vault_path,
         new_password.expose_secret(),
     )?;
+    cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
     let updated = NewSlotEnrollment {
         label: current.label.clone(),
         master_password: &new_password,
@@ -3824,7 +4201,8 @@ fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
     }
     let state_dir = cli_sync_state_dir(cli)?;
     let registry = VaultProfileRegistry::load(&state_dir)?;
-    reject_protected_cli_path(cli, path, &registry, false)
+    reject_protected_cli_path(cli, path, &registry, true)?;
+    reject_protected_cli_path(cli, &resolved, &registry, true)
 }
 
 fn reject_protected_extension(path: &Path) -> anyhow::Result<()> {
@@ -4514,6 +4892,65 @@ fn add_cli_item(
     if generate_ssh_key && item_type != ItemType::SshKey {
         bail!("--generate-ssh-key requires --item-type ssh-key");
     }
+    if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+        let password = if generate_ssh_key
+            || (!options.prompt_password
+                && matches!(
+                    item_type,
+                    ItemType::SecureNote | ItemType::PaymentCard | ItemType::Identity
+                )) {
+            SecretString::from(String::new())
+        } else {
+            read_password("Entry Password / Secret: ")?
+        };
+        let totp = if options.totp {
+            Some(coyote_vault_daemon::protocol::SensitiveString::new(
+                read_password("TOTP Secret or otpauth:// URI: ")?.expose_secret(),
+            ))
+        } else {
+            None
+        };
+        let mut generated_public = None;
+        let details = if generate_ssh_key {
+            let generated = coyote_vault_core::ssh::generate_ed25519_openssh_keypair(Some(title))?;
+            generated_public = Some((generated.public_key.clone(), generated.fingerprint.clone()));
+            Some(ItemDetails::SshKey(SshKeyDetails {
+                public_key: generated.public_key,
+                private_key: generated.private_key.as_str().to_owned(),
+                fingerprint: Some(generated.fingerprint),
+                key_type: Some(generated.key_type),
+            }))
+        } else {
+            build_details(cli, item_type, options, None, false, true)?
+        };
+        let custom_fields = build_custom_fields(options, &[])?;
+        let response = client.request_detailed(&DaemonRequest::AddItem {
+            title: title.to_owned(),
+            username: username.unwrap_or("").to_owned(),
+            password: coyote_vault_daemon::protocol::SensitiveString::new(password.expose_secret()),
+            item_type,
+            totp,
+            details: details.as_ref().map(core_details_to_daemon_input),
+            custom_fields: custom_fields
+                .iter()
+                .map(core_custom_field_to_daemon_input)
+                .collect(),
+            url: url.clone(),
+            notes: notes.clone(),
+            folder_id: folder,
+            favorite,
+            personal_folder_id: personal_folder,
+            tags: tags.to_vec(),
+        })?;
+        if let DaemonResponse::ItemAdded { id } = response {
+            println!("{id}");
+            if let Some((public_key, fingerprint)) = generated_public {
+                println!("Public key: {public_key}");
+                println!("Fingerprint: {fingerprint}");
+            }
+        }
+        return Ok(());
+    }
     let mut session = unlock_session(cli)?;
     let password = if generate_ssh_key
         || (!options.prompt_password
@@ -4599,6 +5036,141 @@ fn update_cli_item(
     validate_tag_list(tags)?;
     let links = parse_link_fields(link_fields)?;
     validate_cli_item_text(title, username, url.as_deref(), notes.as_deref())?;
+    if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+        let existing = match client.request_detailed(&DaemonRequest::GetItem {
+            id: *id,
+            reveal: false,
+        })? {
+            DaemonResponse::Item { ref item } => item.clone(),
+            _ => bail!("unexpected item response from daemon"),
+        };
+        if existing.trashed_at_unix.is_some() {
+            bail!("restore item from Trash before editing");
+        }
+        let item_type_supplied = item_type.is_some();
+        let effective_type = item_type
+            .map(ItemTypeArg::core)
+            .unwrap_or(existing.item_type);
+        let target_folder_id = if clear_folder {
+            None
+        } else {
+            folder.or(existing.folder_id)
+        };
+        let step_up_auth = if existing.folder_id.is_none() && target_folder_id.is_some() {
+            Some(collect_daemon_step_up_auth(cli, &client, false)?)
+        } else {
+            None
+        };
+        let password = if keep_password
+            || (!existing.has_password
+                && !options.prompt_password
+                && matches!(
+                    effective_type,
+                    ItemType::SecureNote | ItemType::PaymentCard | ItemType::Identity
+                )) {
+            None
+        } else {
+            Some(coyote_vault_daemon::protocol::SensitiveString::new(
+                read_password("Entry Password / Secret: ")?.expose_secret(),
+            ))
+        };
+        let update_details =
+            item_type_supplied || options.prompt_secrets || rich_metadata_requested(options);
+        let details = if update_details {
+            build_details(
+                cli,
+                effective_type,
+                options,
+                None,
+                true,
+                options.prompt_secrets || item_type_supplied,
+            )?
+            .as_ref()
+            .map(core_details_to_daemon_input)
+        } else {
+            None
+        };
+        let custom_fields = if options.fields.is_empty()
+            && options.url_fields.is_empty()
+            && options.secret_fields.is_empty()
+            && links.is_empty()
+        {
+            None
+        } else {
+            let mut merged: Vec<coyote_vault_daemon::protocol::CustomFieldInput> = existing
+                .custom_fields
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, field)| coyote_vault_daemon::protocol::CustomFieldInput {
+                        label: field.label.clone(),
+                        kind: field.kind,
+                        value: field.value.clone(),
+                        existing_index: Some(index),
+                    },
+                )
+                .collect();
+            for added in build_custom_fields(options, &[])? {
+                let input = core_custom_field_to_daemon_input(&added);
+                if let Some(slot) = merged.iter_mut().find(|entry| entry.label == input.label) {
+                    *slot = input;
+                } else {
+                    merged.push(input);
+                }
+            }
+            for link in &links {
+                let input = core_custom_field_to_daemon_input(link);
+                merged.retain(|entry| entry.label != input.label);
+                merged.push(input);
+            }
+            Some(merged)
+        };
+        let totp = if clear_totp {
+            Some(coyote_vault_daemon::protocol::SensitiveString::new(""))
+        } else if options.totp {
+            Some(coyote_vault_daemon::protocol::SensitiveString::new(
+                read_password("TOTP Secret or otpauth:// URI: ")?.expose_secret(),
+            ))
+        } else {
+            None
+        };
+        let response = client.request_detailed(&DaemonRequest::UpdateItem {
+            id: *id,
+            title: title.unwrap_or(&existing.title).to_owned(),
+            username: username.unwrap_or(&existing.username).to_owned(),
+            password,
+            item_type: effective_type,
+            totp,
+            details,
+            custom_fields,
+            url: url.clone().or_else(|| existing.url.clone()),
+            notes: notes.clone(),
+            keep_existing_notes: notes.is_none(),
+            folder_id: target_folder_id,
+            favorite: if unfavorite {
+                false
+            } else {
+                favorite || existing.favorite
+            },
+            personal_folder_id: if clear_personal_folder {
+                None
+            } else {
+                personal_folder.or(existing.personal_folder_id)
+            },
+            tags: if clear_tags {
+                Vec::new()
+            } else if tags.is_empty() {
+                existing.tags.clone()
+            } else {
+                tags.to_vec()
+            },
+            step_up_auth,
+        })?;
+        if let DaemonResponse::ItemUpdated { revision } = response {
+            println!("Updated {id} to revision {revision}");
+        }
+        return Ok(());
+    }
     let mut session = unlock_session(cli)?;
     let existing = session.vault.get_item(id)?;
     if existing.trashed_at_unix.is_some() {
@@ -4730,6 +5302,62 @@ fn parse_link_fields(inputs: &[String]) -> anyhow::Result<Vec<CustomField>> {
 }
 
 fn trash_cli_command(cli: &Cli, command: &TrashCommand) -> anyhow::Result<()> {
+    if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+        match command {
+            TrashCommand::List => {
+                if let DaemonResponse::Items { ref items } =
+                    client.request_detailed(&DaemonRequest::ListItems { folder_id: None })?
+                {
+                    for item in items.iter().filter(|item| item.trashed_at_unix.is_some()) {
+                        println!(
+                            "{} | rev {} | {} | trashed {}",
+                            item.id,
+                            item.revision,
+                            sanitize_terminal_line(&item.title),
+                            item.trashed_at_unix.unwrap_or_default()
+                        );
+                    }
+                }
+                if let DaemonResponse::Files { ref files } =
+                    client.request_detailed(&DaemonRequest::ListFiles {
+                        folder_id: None,
+                        attached_to: None,
+                    })?
+                {
+                    for file in files.iter().filter(|file| file.trashed_at_unix.is_some()) {
+                        println!(
+                            "{} | rev {} | {} | trashed file",
+                            file.id,
+                            file.revision,
+                            sanitize_terminal_line(&file.filename)
+                        );
+                    }
+                }
+            }
+            TrashCommand::Item { id } => {
+                if let DaemonResponse::ItemUpdated { revision } =
+                    client.request_detailed(&DaemonRequest::TrashItem { id: *id })?
+                {
+                    println!("Moved {id} to Trash at revision {revision}");
+                }
+            }
+            TrashCommand::Restore { id } => {
+                if let DaemonResponse::ItemUpdated { revision } =
+                    client.request_detailed(&DaemonRequest::RestoreItem { id: *id })?
+                {
+                    println!("Restored {id} at revision {revision}");
+                }
+            }
+            TrashCommand::Empty => {
+                if let DaemonResponse::TrashEmptied { purged } =
+                    client.request_detailed(&DaemonRequest::EmptyTrash)?
+                {
+                    println!("Permanently purged {purged} trashed record(s)");
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut session = unlock_session(cli)?;
     match command {
         TrashCommand::List => {
@@ -4780,6 +5408,149 @@ fn trash_cli_command(cli: &Cli, command: &TrashCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn read_cli_fido2_pin(
+    cli: &Cli,
+) -> anyhow::Result<Option<coyote_vault_daemon::protocol::SensitiveString>> {
+    let raw_pin = if cli.fido2_pin_stdin {
+        let mut line = Zeroizing::new(String::new());
+        std::io::stdin().take(4096 + 1).read_to_string(&mut line)?;
+        if line.len() > 4096 {
+            bail!("FIDO2 PIN input exceeds the size limit");
+        }
+        let first = line.lines().next().unwrap_or_default();
+        Zeroizing::new(first.strip_suffix('\r').unwrap_or(first).to_owned())
+    } else {
+        read_tty_line_hidden("YubiKey FIDO2 PIN (leave empty if none): ")?
+    };
+    Ok((!raw_pin.is_empty())
+        .then(|| coyote_vault_daemon::protocol::SensitiveString::new(raw_pin.as_str())))
+}
+
+fn inspect_daemon_profile_for_cli(
+    client: &DaemonClient,
+    profile_id: Option<Uuid>,
+) -> anyhow::Result<coyote_vault_daemon::protocol::VaultInspectionView> {
+    match client.request_detailed(&DaemonRequest::InspectProfile { profile_id })? {
+        DaemonResponse::VaultInspection { ref inspection } => Ok(inspection.clone()),
+        _ => bail!("unexpected daemon profile inspection response"),
+    }
+}
+
+fn probe_unlocked_daemon_for_cli_profile(
+    cli: &Cli,
+) -> anyhow::Result<Option<(DaemonClient, VaultProfileEntry)>> {
+    if cli.cache_path.is_some() {
+        return Ok(None);
+    }
+    let runtime_dir = match cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)
+    {
+        Ok(dir) => dir,
+        Err(_) => return Ok(None),
+    };
+    let Ok((client, status)) = DaemonClient::probe_status(&runtime_dir, Duration::from_secs(2))
+    else {
+        return Ok(None);
+    };
+    if status.state != coyote_vault_daemon::protocol::SessionState::Unlocked {
+        return Ok(None);
+    }
+    let target = resolve_cli_profile(cli)?;
+    if status.active_profile_id == Some(target.profile_id) {
+        Ok(Some((client, target)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn cold_lock_soft_locked_daemon_for_cli_profile(cli: &Cli, profile_id: Uuid) -> anyhow::Result<()> {
+    if cli.cache_path.is_some() {
+        return Ok(());
+    }
+    let runtime_dir = match cli
+        .runtime_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_runtime_dir)
+    {
+        Ok(dir) => dir,
+        Err(_) => return Ok(()),
+    };
+    let Ok((client, status)) = DaemonClient::probe_status(&runtime_dir, Duration::from_secs(2))
+    else {
+        return Ok(());
+    };
+    if status.state == coyote_vault_daemon::protocol::SessionState::SoftLocked
+        && (status.active_profile_id.is_none() || status.active_profile_id == Some(profile_id))
+    {
+        let _ = client.request_detailed(&DaemonRequest::Lock { hard: true })?;
+    }
+    Ok(())
+}
+
+fn core_details_to_daemon_input(
+    details: &ItemDetails,
+) -> coyote_vault_daemon::protocol::ItemDetailsInput {
+    use coyote_vault_daemon::protocol::{
+        ApiCredentialDetailsInput, CardDetailsInput, IdentityDetailsInput, ItemDetailsInput,
+        SensitiveString, SshKeyDetailsInput,
+    };
+    match details {
+        ItemDetails::PaymentCard(card) => ItemDetailsInput::PaymentCard(CardDetailsInput {
+            cardholder_name: card.cardholder_name.clone(),
+            brand: card.brand.clone(),
+            card_number: Some(SensitiveString::new(&card.card_number)),
+            expiry_month: card.expiry_month,
+            expiry_year: card.expiry_year,
+            cvv: card.cvv.as_deref().map(SensitiveString::new),
+            pin: card.pin.as_deref().map(SensitiveString::new),
+            billing_zip: card.billing_zip.clone(),
+        }),
+        ItemDetails::Identity(identity) => ItemDetailsInput::Identity(IdentityDetailsInput {
+            full_name: identity.full_name.clone(),
+            email: identity.email.clone(),
+            phone: identity.phone.clone(),
+            company: identity.company.clone(),
+            address_line1: identity.address_line1.clone(),
+            address_line2: identity.address_line2.clone(),
+            city: identity.city.clone(),
+            state_or_region: identity.state_or_region.clone(),
+            postal_code: identity.postal_code.clone(),
+            country: identity.country.clone(),
+            id_number: identity.id_number.as_deref().map(SensitiveString::new),
+        }),
+        ItemDetails::SshKey(ssh) => ItemDetailsInput::SshKey(SshKeyDetailsInput {
+            public_key: ssh.public_key.clone(),
+            private_key: Some(SensitiveString::new(&ssh.private_key)),
+            fingerprint: ssh.fingerprint.clone(),
+            key_type: ssh.key_type.clone(),
+        }),
+        ItemDetails::ApiCredential(api) => {
+            ItemDetailsInput::ApiCredential(ApiCredentialDetailsInput {
+                access_key_id: api.access_key_id.clone(),
+                scope: api.scope.clone(),
+                expires_at_unix: api.expires_at_unix,
+            })
+        }
+    }
+}
+
+fn core_custom_field_to_daemon_input(
+    field: &CustomField,
+) -> coyote_vault_daemon::protocol::CustomFieldInput {
+    coyote_vault_daemon::protocol::CustomFieldInput {
+        label: field.label.clone(),
+        kind: field.kind,
+        value: Some(coyote_vault_daemon::protocol::SensitiveString::new(
+            &field.value,
+        )),
+        existing_index: None,
+    }
+}
+
 fn connect_cli_daemon(cli: &Cli) -> anyhow::Result<DaemonClient> {
     let runtime_dir = cli
         .runtime_dir
@@ -4808,7 +5579,15 @@ fn unlock_cli_daemon(cli: &Cli, client: &DaemonClient) -> anyhow::Result<()> {
     {
         return Ok(());
     }
+    let inspection = inspect_daemon_profile_for_cli(client, requested_profile_id)?;
+    let use_yubikey =
+        cli.yubikey || cli.yubikey_serial.is_some() || inspection.password_only_yubikey;
     let password = read_password("Master Password: ")?;
+    let fido2_pin = if cli.fido2_pin_stdin || (use_yubikey && inspection.has_fido2_slot) {
+        read_cli_fido2_pin(cli)?
+    } else {
+        None
+    };
     client.request_detailed(&DaemonRequest::UnlockWithFactors {
         profile_id: requested_profile_id,
         credentials: FactorCredentials {
@@ -4817,9 +5596,9 @@ fn unlock_cli_daemon(cli: &Cli, client: &DaemonClient) -> anyhow::Result<()> {
             ),
             keyfile_paths: daemon_keyfile_paths(cli),
             default_keyfile_path: daemon_default_keyfile_path(cli, requested_profile_id),
-            use_yubikey: cli.yubikey,
+            use_yubikey,
             yubikey_serial: cli.yubikey_serial,
-            fido2_pin: None,
+            fido2_pin,
         },
         target_slot_id: cli.target_slot_id,
     })?;
@@ -4915,6 +5694,14 @@ fn totp_cli_item(cli: &Cli, id: &Uuid, code_only: bool) -> anyhow::Result<()> {
 }
 
 fn history_cli_item(cli: &Cli, id: &Uuid, reveal: bool, clear: bool) -> anyhow::Result<()> {
+    if clear && let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+        if let DaemonResponse::ItemUpdated { revision } =
+            client.request_detailed(&DaemonRequest::ClearPasswordHistory { id: *id })?
+        {
+            println!("Cleared password history for {id} at revision {revision}");
+        }
+        return Ok(());
+    }
     let mut session = unlock_session(cli)?;
     if clear {
         let revision = session.vault.clear_password_history(id)?;
@@ -5147,10 +5934,22 @@ fn print_record_details(
         record.password_history.len()
     );
     print_optional("URL", record.url.as_deref());
-    println!(
-        "Notes: {}",
-        sanitize_terminal_multiline(record.notes.as_deref().unwrap_or(""))
-    );
+    if record.item_type == ItemType::SecureNote && !reveal {
+        if record
+            .notes
+            .as_deref()
+            .is_some_and(|notes| !notes.is_empty())
+        {
+            println!("Notes: [REDACTED — pass --reveal]");
+        } else {
+            println!("Notes: [NOT SET]");
+        }
+    } else {
+        println!(
+            "Notes: {}",
+            sanitize_terminal_multiline(record.notes.as_deref().unwrap_or(""))
+        );
+    }
     if let Some(folder_id) = record.folder_id {
         println!("Folder: {folder_id}");
     }
@@ -5215,37 +6014,122 @@ fn collect_daemon_step_up_auth(
     };
     let needs_unlock = status.state != coyote_vault_daemon::protocol::SessionState::Unlocked
         || status.active_profile_id != requested_profile_id;
+    let inspection = inspect_daemon_profile_for_cli(client, requested_profile_id)?;
 
     if biometric {
+        let fido2_pin = if cli.fido2_pin_stdin || inspection.biometric_requires_fido2 {
+            read_cli_fido2_pin(cli)?
+        } else {
+            None
+        };
         if needs_unlock {
             client.request_detailed(&DaemonRequest::UnlockWithBiometric {
                 profile_id: requested_profile_id,
                 slot_id: cli.target_slot_id,
                 yubikey_serial: cli.yubikey_serial,
-                fido2_pin: None,
+                fido2_pin: fido2_pin.clone(),
             })?;
         }
         return Ok(StepUpAuth::Biometric {
             yubikey_serial: cli.yubikey_serial,
-            fido2_pin: None,
+            fido2_pin,
         });
     }
 
+    let active_slot_uses_yubikey = if !needs_unlock
+        && let Ok(DaemonResponse::Slots { ref slots }) =
+            client.request_detailed(&DaemonRequest::ListSlots)
+    {
+        slots
+            .iter()
+            .find(|slot| slot.active && !slot.label.starts_with("biometric:"))
+            .is_some_and(|slot| slot.has_yubikey)
+    } else {
+        false
+    };
+    let credentials = collect_daemon_human_credentials_inner(
+        cli,
+        client,
+        requested_profile_id,
+        needs_unlock,
+        &inspection,
+        active_slot_uses_yubikey,
+    )?;
+    Ok(StepUpAuth::HumanCredentials { credentials })
+}
+
+fn collect_daemon_human_credentials(
+    cli: &Cli,
+    client: &DaemonClient,
+) -> anyhow::Result<FactorCredentials> {
+    let status = match client.request_detailed(&DaemonRequest::Status)? {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => bail!("unexpected daemon status response"),
+    };
+    let requested_profile_id = if cli.profile.is_some()
+        || cli.cache_path.is_some()
+        || status.active_profile_id.is_none()
+    {
+        Some(resolve_cli_profile(cli)?.profile_id)
+    } else {
+        status.active_profile_id
+    };
+    let needs_unlock = status.state != coyote_vault_daemon::protocol::SessionState::Unlocked
+        || status.active_profile_id != requested_profile_id;
+    let inspection = inspect_daemon_profile_for_cli(client, requested_profile_id)?;
+    let active_slot_uses_yubikey = if !needs_unlock
+        && let Ok(DaemonResponse::Slots { ref slots }) =
+            client.request_detailed(&DaemonRequest::ListSlots)
+    {
+        slots
+            .iter()
+            .find(|slot| slot.active && !slot.label.starts_with("biometric:"))
+            .is_some_and(|slot| slot.has_yubikey)
+    } else {
+        false
+    };
+    collect_daemon_human_credentials_inner(
+        cli,
+        client,
+        requested_profile_id,
+        needs_unlock,
+        &inspection,
+        active_slot_uses_yubikey,
+    )
+}
+
+fn collect_daemon_human_credentials_inner(
+    cli: &Cli,
+    client: &DaemonClient,
+    requested_profile_id: Option<Uuid>,
+    needs_unlock: bool,
+    inspection: &coyote_vault_daemon::protocol::VaultInspectionView,
+    active_slot_uses_yubikey: bool,
+) -> anyhow::Result<FactorCredentials> {
+    let use_yubikey = cli.yubikey
+        || cli.yubikey_serial.is_some()
+        || inspection.password_only_yubikey
+        || active_slot_uses_yubikey;
     let prompt = if needs_unlock {
         "Master Password: "
     } else {
         "Confirm Master Password: "
     };
     let password = read_password(prompt)?;
+    let fido2_pin = if cli.fido2_pin_stdin || (use_yubikey && inspection.has_fido2_slot) {
+        read_cli_fido2_pin(cli)?
+    } else {
+        None
+    };
     let credentials = FactorCredentials {
         master_password: coyote_vault_daemon::protocol::SensitiveString::new(
             password.expose_secret(),
         ),
         keyfile_paths: daemon_keyfile_paths(cli),
         default_keyfile_path: daemon_default_keyfile_path(cli, requested_profile_id),
-        use_yubikey: cli.yubikey,
+        use_yubikey,
         yubikey_serial: cli.yubikey_serial,
-        fido2_pin: None,
+        fido2_pin: fido2_pin.clone(),
     };
     if needs_unlock {
         let unlock_creds = FactorCredentials {
@@ -5254,9 +6138,9 @@ fn collect_daemon_step_up_auth(
             ),
             keyfile_paths: daemon_keyfile_paths(cli),
             default_keyfile_path: daemon_default_keyfile_path(cli, requested_profile_id),
-            use_yubikey: cli.yubikey,
+            use_yubikey,
             yubikey_serial: cli.yubikey_serial,
-            fido2_pin: None,
+            fido2_pin,
         };
         client.request_detailed(&DaemonRequest::UnlockWithFactors {
             profile_id: requested_profile_id,
@@ -5264,7 +6148,7 @@ fn collect_daemon_step_up_auth(
             target_slot_id: cli.target_slot_id,
         })?;
     }
-    Ok(StepUpAuth::HumanCredentials { credentials })
+    Ok(credentials)
 }
 
 fn unlock_standalone_vault_with_step_up(
@@ -5616,6 +6500,126 @@ mod tests {
         assert_eq!(
             sanitize_terminal_multiline("\x1b[31mFirst\nSecond\tThird\x07"),
             "\u{FFFD}[31mFirst\nSecond\tThird\u{FFFD}"
+        );
+    }
+
+    #[test]
+    fn cli_credential_rotation_cold_locks_soft_locked_daemon_capsule() {
+        use std::sync::Arc;
+
+        use coyote_vault_daemon::{
+            DaemonClient, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
+            biometrics::SimulatedBiometricProvider,
+            protocol::{FactorCredentials, SensitiveString, SessionState},
+        };
+        use secrecy::SecretString;
+        use tempfile::TempDir;
+
+        let directory = TempDir::new().unwrap();
+        let state_dir = directory.path().join("state");
+        let runtime_dir = directory.path().join("runtime");
+        let data_dir = directory.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mut config = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+        config.set_kdf_costs(19_456, 1, 1).unwrap();
+        let _server =
+            DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+        let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+        let keyfile_path = directory.path().join("device.key");
+        let created = client
+            .request(&DaemonRequest::CreateVault {
+                display_name: "Rotation Test".into(),
+                data_dir,
+                master_password: SensitiveString::new("old-master-passphrase"),
+                label: "primary".into(),
+                keyfile_path: Some(keyfile_path.clone()),
+                remember_in_keychain: false,
+                enroll_biometric: true,
+            })
+            .unwrap();
+        let profile_id = match created {
+            DaemonResponse::VaultCreated {
+                ref profile,
+                biometric_enrolled,
+                ..
+            } => {
+                assert!(biometric_enrolled);
+                profile.profile_id
+            }
+            _ => unreachable!(),
+        };
+
+        // Soft-lock the daemon so it holds an active SoftCapsule in RAM.
+        match client
+            .request(&DaemonRequest::Lock { hard: false })
+            .unwrap()
+        {
+            DaemonResponse::Locked { state } => assert_eq!(state, SessionState::SoftLocked),
+            _ => unreachable!(),
+        }
+
+        // Run standalone CLI password rotation while `coyoted` is SoftLocked.
+        let cli = super::Cli {
+            profile: Some(profile_id.to_string()),
+            cache_path: None,
+            key_file: vec![keyfile_path.clone()],
+            yubikey: false,
+            yubikey_serial: None,
+            fido2_pin_stdin: false,
+            target_slot_id: None,
+            runtime_dir: Some(runtime_dir.clone()),
+            state_dir: Some(state_dir),
+            command: super::Command::RotatePassword,
+        };
+        super::rotate_password_standalone_with_inputs(
+            &cli,
+            SecretString::from("old-master-passphrase".to_owned()),
+            || Ok(SecretString::from("new-master-passphrase".to_owned())),
+        )
+        .unwrap();
+
+        // Daemon SoftCapsule must now be ColdLocked (dropped & zeroized), not SoftLocked.
+        match client.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => {
+                assert_eq!(status.state, SessionState::ColdLocked);
+            }
+            _ => unreachable!(),
+        }
+
+        // Old password fails; new password unlocks cleanly.
+        assert!(
+            client
+                .request(&DaemonRequest::UnlockWithFactors {
+                    profile_id: Some(profile_id),
+                    credentials: FactorCredentials {
+                        master_password: SensitiveString::new("old-master-passphrase"),
+                        keyfile_paths: vec![keyfile_path.clone()],
+                        default_keyfile_path: None,
+                        use_yubikey: false,
+                        yubikey_serial: None,
+                        fido2_pin: None,
+                    },
+                    target_slot_id: None,
+                })
+                .is_err()
+        );
+        assert!(
+            client
+                .request(&DaemonRequest::UnlockWithFactors {
+                    profile_id: Some(profile_id),
+                    credentials: FactorCredentials {
+                        master_password: SensitiveString::new("new-master-passphrase"),
+                        keyfile_paths: vec![keyfile_path],
+                        default_keyfile_path: None,
+                        use_yubikey: false,
+                        yubikey_serial: None,
+                        fido2_pin: None,
+                    },
+                    target_slot_id: None,
+                })
+                .is_ok()
         );
     }
 }

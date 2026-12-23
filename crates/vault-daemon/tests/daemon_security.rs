@@ -337,6 +337,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
     let _server = DaemonServer::start(server_config, biometric.clone()).unwrap();
     let client = client(directory.path());
     initialize(&client, directory.path());
+    enroll_without_hardware(&client, &directory.path().join("vault.key"), "this-device");
 
     let item_id = match client
         .request(&DaemonRequest::AddItem {
@@ -444,12 +445,12 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
         _ => unreachable!(),
     };
     assert_eq!(cold_status.state, SessionState::ColdLocked);
-    unlock_human(&client, directory.path());
     client
         .request(&DaemonRequest::SetSoftLockPolicy {
             allow_soft_lock: true,
         })
         .unwrap();
+    unlock_human(&client, directory.path());
 
     client
         .request(&DaemonRequest::Lock { hard: false })
@@ -1115,6 +1116,7 @@ fn test_attached_file_inherits_shared_folder_from_parent_item_over_ipc() {
                 notes: None,
                 folder_id: None,
                 parent_id: Some(login_id),
+                step_up_auth: None,
             })
             .unwrap(),
         DaemonResponse::FileUpdated { .. }
@@ -1956,10 +1958,12 @@ fn update_item_fields(
             )),
             url: item.url.clone(),
             notes: item.notes.clone(),
+            keep_existing_notes: false,
             folder_id: item.folder_id,
             favorite: item.favorite,
             personal_folder_id: item.personal_folder_id,
             tags: item.tags.clone(),
+            step_up_auth: None,
         })
         .unwrap();
 }
@@ -2106,6 +2110,9 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
             member_label: "Bob".into(),
             recipient: bob_public,
             out_path: invite_path.clone(),
+            step_up_auth: Some(coyote_vault_daemon::StepUpAuth::HumanCredentials {
+                credentials: credentials(&alice),
+            }),
         })
         .unwrap();
     bob_client
@@ -2258,6 +2265,9 @@ fn test_shared_folder_directory_sync_survives_member_revocation_epoch_rotation_a
                 member_label: label.into(),
                 recipient: public.clone(),
                 out_path: path.to_path_buf(),
+                step_up_auth: Some(coyote_vault_daemon::StepUpAuth::HumanCredentials {
+                    credentials: credentials(&alice),
+                }),
             })
             .unwrap();
         member
@@ -2315,6 +2325,9 @@ fn test_shared_folder_directory_sync_survives_member_revocation_epoch_rotation_a
             folder_id,
             member_fingerprint: carol_fingerprint,
             out_path: directory.path().join("rotation.json"),
+            step_up_auth: Some(coyote_vault_daemon::StepUpAuth::HumanCredentials {
+                credentials: credentials(&alice),
+            }),
         })
         .unwrap();
     let alice_report = sync_dir(&alice_client, &alice, &sync, Some(folder_id));
@@ -2571,10 +2584,12 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
         custom_fields: None,
         url: None,
         notes: None,
+        keep_existing_notes: false,
         folder_id: None,
         favorite: false,
         personal_folder_id: None,
         tags: Vec::new(),
+        step_up_auth: None,
     });
     assert!(matches!(
         invalid_conversion,
@@ -2605,10 +2620,12 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             custom_fields: None,
             url: None,
             notes: None,
+            keep_existing_notes: false,
             folder_id: None,
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            step_up_auth: None,
         })
         .unwrap();
     assert!(matches!(
@@ -2652,10 +2669,12 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             custom_fields: None,
             url: Some("cards.example.test".into()),
             notes: None,
+            keep_existing_notes: false,
             folder_id: None,
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            step_up_auth: None,
         })
         .unwrap();
     assert!(matches!(preserved, DaemonResponse::ItemUpdated { .. }));
@@ -2696,10 +2715,12 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             }]),
             url: Some("cards.example.test".into()),
             notes: None,
+            keep_existing_notes: false,
             folder_id: None,
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            step_up_auth: None,
         })
         .unwrap();
     let updated = match client
@@ -2748,10 +2769,12 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             }]),
             url: Some("cards.example.test".into()),
             notes: None,
+            keep_existing_notes: false,
             folder_id: None,
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            step_up_auth: None,
         })
         .unwrap();
     let renamed = match client
@@ -2866,10 +2889,12 @@ fn test_custom_field_explicit_index_never_cross_wires_hidden_secrets() {
                 custom_fields: Some(fields),
                 url: None,
                 notes: None,
+                keep_existing_notes: false,
                 folder_id: None,
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                step_up_auth: None,
             })
             .unwrap();
     };
@@ -2921,7 +2946,7 @@ fn test_session_timeouts_enforce_wall_clock_across_os_sleep_and_clock_rollback()
     let biometric = Arc::new(SimulatedBiometricProvider::new());
     let mut session = Session::new(
         directory.path().join("state"),
-        biometric,
+        biometric.clone(),
         Duration::from_secs(300),
         Duration::from_secs(3_600),
         true,
@@ -2931,7 +2956,7 @@ fn test_session_timeouts_enforce_wall_clock_across_os_sleep_and_clock_rollback()
     fs::write(&keyfile_path, [7u8; 64]).unwrap();
     let factor =
         coyote_vault_core::keyfile::derive_keyfiles_factor(&[keyfile_path.as_path()]).unwrap();
-    let vault = coyote_vault_core::storage::Vault::init_with_enrollment(
+    let mut vault = coyote_vault_core::storage::Vault::init_with_enrollment(
         &vault_path,
         NewSlotEnrollment {
             label: "primary".into(),
@@ -2940,6 +2965,21 @@ fn test_session_timeouts_enforce_wall_clock_across_os_sleep_and_clock_rollback()
             yubikey: None,
             kdf_params: KdfParams::new_for_testing().unwrap(),
         },
+    )
+    .unwrap();
+    coyote_vault_daemon::biometrics::enroll_biometric_slot(
+        &mut vault,
+        coyote_vault_core::storage::UnlockFactors {
+            master_password: &secrecy::SecretString::from(HUMAN_PASSWORD),
+            keyfile_factor: &factor,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+        &directory.path().join("state"),
+        biometric.as_ref(),
+        "Sleep Bio",
+        None,
+        KdfParams::new_for_testing().unwrap(),
     )
     .unwrap();
     drop(vault);
@@ -3770,10 +3810,12 @@ fn test_trash_favorite_and_empty_trash_require_unlocked_ipc_sessions() {
             custom_fields: None,
             url: None,
             notes: None,
+            keep_existing_notes: false,
             folder_id: None,
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            step_up_auth: None,
         }),
         Err(DaemonClientError::Remote {
             kind: DaemonErrorKind::InvalidInput,
@@ -3911,10 +3953,12 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
             custom_fields: None,
             url: original.url.clone(),
             notes: original.notes.clone(),
+            keep_existing_notes: false,
             folder_id: None,
             favorite: original.favorite,
             personal_folder_id: original.personal_folder_id,
             tags: original.tags.clone(),
+            step_up_auth: None,
         })
         .unwrap();
     let mut updated = false;
@@ -4039,10 +4083,12 @@ fn update_sync_password(client: &DaemonClient, id: Uuid, password: &str) {
                 custom_fields: None,
                 url: current.url.clone(),
                 notes: current.notes.clone(),
+                keep_existing_notes: false,
                 folder_id: current.folder_id,
                 favorite: current.favorite,
                 personal_folder_id: current.personal_folder_id,
                 tags: current.tags.clone(),
+                step_up_auth: None,
             })
             .unwrap(),
         DaemonResponse::ItemUpdated { revision: 2 }
@@ -5770,10 +5816,12 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
             custom_fields: None,
             url: Some("https://service2.example".into()),
             notes: Some("sensitive notes".into()),
+            keep_existing_notes: false,
             folder_id: None,
             favorite: false,
             personal_folder_id: None,
             tags: vec!["prod".into()],
+            step_up_auth: None,
         })
         .unwrap();
 
@@ -5902,10 +5950,12 @@ fn test_step_up_lookout_and_multi_format_export_isolation_and_1pux_csv_roundtrip
             custom_fields: None,
             url: Some("https://github.example.com".into()),
             notes: Some("Primary engineering login\nLine two".into()),
+            keep_existing_notes: false,
             folder_id: None,
             favorite: true,
             personal_folder_id: Some(personal_folder),
             tags: vec!["work".into(), "git".into()],
+            step_up_auth: None,
         })
         .unwrap();
 
@@ -6924,10 +6974,12 @@ fn test_biometric_step_up_cryptographic_verification_and_export_safety_disclosur
             custom_fields: None,
             url: None,
             notes: Some("=HYPERLINK(\"evil\")".into()),
+            keep_existing_notes: false,
             folder_id: None,
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            step_up_auth: None,
         })
         .unwrap();
     let attachment = directory.path().join("w2.pdf");
@@ -7109,4 +7161,1258 @@ fn test_cross_platform_bidirectional_path_isolation_and_deep_protected_targets()
         assert!(result.is_err());
         assert!(!export_path.exists());
     }
+}
+
+#[test]
+fn set_distress_pin_generates_fresh_argon2id_salt() {
+    use coyote_vault_core::{
+        crypto::{DerivedAeadEnvelope, aead_open_with_subkey},
+        storage::Vault,
+    };
+
+    let directory = TempDir::new().unwrap();
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let _server = DaemonServer::start_with_all_providers(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+
+    let state_dir = directory.path().join("state");
+    let cache_path = active_cache_path(directory.path());
+    let commitment = Vault::inspect_preauth_identity_commitment(&cache_path).unwrap();
+    let locator_id = coyote_vault_daemon::distress::distress_locator_id(&commitment).unwrap();
+    let enrollment_file = state_dir.join("distress").join(format!("{locator_id}.bin"));
+
+    let read_distress_salt = || -> [u8; 16] {
+        let pepper = keychain.load_distress_pepper(&locator_id).unwrap();
+        let envelope: DerivedAeadEnvelope =
+            serde_json::from_slice(&fs::read(&enrollment_file).unwrap()).unwrap();
+        let mut aad = b"coyote:v1:cnsa2:distress-enrollment-aad:".to_vec();
+        aad.extend_from_slice(locator_id.as_bytes());
+        aad.extend_from_slice(&commitment);
+        let decrypted = aead_open_with_subkey(
+            &pepper,
+            b"coyote:v1:cnsa2:distress-enrollment-subkey",
+            &envelope,
+            &aad,
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&decrypted).unwrap();
+        let salt_arr = json
+            .pointer("/kdf_params/salt")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        let mut salt = [0u8; 16];
+        for (slot, val) in salt.iter_mut().zip(salt_arr) {
+            *slot = u8::try_from(val.as_u64().unwrap()).unwrap();
+        }
+        salt
+    };
+
+    // Reject distress PIN equal to Master Password in constant time.
+    assert!(
+        client
+            .request(&DaemonRequest::SetDistressPin {
+                current: credentials(directory.path()),
+                distress_pin: SensitiveString::new(HUMAN_PASSWORD),
+                shred_vault_headers: false,
+            })
+            .is_err()
+    );
+
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: credentials(directory.path()),
+            distress_pin: SensitiveString::new("9182-duress-alpha"),
+            shred_vault_headers: false,
+        })
+        .unwrap();
+    let first_salt = read_distress_salt();
+
+    // Primary vault slot KDF salt (stored unencrypted in `vault_key_slots.kdf_params`) must differ
+    // from distress verifier salt, and consecutive SetDistressPin enrollments must mint fresh salts.
+    let raw_vault_bytes = fs::read(&cache_path).unwrap();
+    assert!(
+        !raw_vault_bytes
+            .windows(first_salt.len())
+            .any(|window| window == first_salt),
+        "distress verifier salt reused primary vault KDF salt"
+    );
+
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: credentials(directory.path()),
+            distress_pin: SensitiveString::new("9182-duress-beta"),
+            shred_vault_headers: true,
+        })
+        .unwrap();
+    let second_salt = read_distress_salt();
+    assert_ne!(first_salt, second_salt);
+}
+
+#[test]
+fn shared_folder_promotion_and_invite_require_human_step_up() {
+    use coyote_vault_core::envelope::ItemType;
+    use coyote_vault_daemon::StepUpAuth;
+
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let bob = directory.path().join("bob");
+    let _alice_server =
+        DaemonServer::start(config(&alice), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let _bob_server =
+        DaemonServer::start(config(&bob), Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let alice_client = client(&alice);
+    let bob_client = client(&bob);
+    initialize(&alice_client, &alice);
+    initialize(&bob_client, &bob);
+    enroll_without_hardware(&alice_client, &alice.join("vault.key"), "alice-bio");
+
+    let folder_id = match alice_client
+        .request(&DaemonRequest::CreateSharedFolder {
+            name: "Security Team".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+    let bob_pub = match bob_client.request(&DaemonRequest::ExportPubkey).unwrap() {
+        DaemonResponse::PublicKey { ref public_key } => public_key.clone(),
+        _ => unreachable!(),
+    };
+    let bob_fp = bob_pub.to_public_key().unwrap().short_fingerprint();
+
+    let bio_step_up = || {
+        Some(StepUpAuth::Biometric {
+            yubikey_serial: None,
+            fido2_pin: None,
+        })
+    };
+    let human_step_up = || {
+        Some(StepUpAuth::HumanCredentials {
+            credentials: credentials(&alice),
+        })
+    };
+
+    // 1. InviteFolderMemberToPath rejects None and Biometric step-up, succeeds with HumanCredentials.
+    let invite_out = directory.path().join("bob-invite.json");
+    for rejected in [None, bio_step_up()] {
+        let res = alice_client.request_detailed(&DaemonRequest::InviteFolderMemberToPath {
+            folder_id,
+            member_label: "Bob".into(),
+            recipient: bob_pub.clone(),
+            out_path: invite_out.clone(),
+            step_up_auth: rejected,
+        });
+        assert!(matches!(
+            res,
+            Err(DaemonClientError::Remote {
+                kind: DaemonErrorKind::StepUpRequired,
+                ..
+            })
+        ));
+        assert!(!invite_out.exists());
+    }
+    alice_client
+        .request(&DaemonRequest::InviteFolderMemberToPath {
+            folder_id,
+            member_label: "Bob".into(),
+            recipient: bob_pub,
+            out_path: invite_out.clone(),
+            step_up_auth: human_step_up(),
+        })
+        .unwrap();
+    assert!(invite_out.is_file());
+
+    // 2. Personal item & standalone file: routine personal edits stay zero-prompt, but promotion
+    //    into `Some(folder_id)` rejects None and Biometric step-up!
+    let item_id = match alice_client
+        .request(&DaemonRequest::AddItem {
+            title: "Personal Secret".into(),
+            username: "alice".into(),
+            password: SensitiveString::new("personal-pw"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let raw_file = directory.path().join("doc.txt");
+    fs::write(&raw_file, b"personal file bytes").unwrap();
+    let file_id = match alice_client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: raw_file,
+            filename: "doc.txt".into(),
+            mime_type: "text/plain".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    // Routine personal edit (`None -> None`) succeeds with `step_up_auth: None`.
+    alice_client
+        .request(&DaemonRequest::UpdateItem {
+            id: item_id,
+            title: "Personal Secret Edited".into(),
+            username: "alice".into(),
+            password: None,
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: None,
+            notes: None,
+            keep_existing_notes: false,
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            step_up_auth: None,
+        })
+        .unwrap();
+
+    for use_bio in [false, true] {
+        let make_rejected = || if use_bio { bio_step_up() } else { None };
+        assert!(matches!(
+            alice_client.request_detailed(&DaemonRequest::UpdateItem {
+                id: item_id,
+                title: "Personal Secret Edited".into(),
+                username: "alice".into(),
+                password: None,
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: None,
+                url: None,
+                notes: None,
+                keep_existing_notes: false,
+                folder_id: Some(folder_id),
+                favorite: true,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                step_up_auth: make_rejected(),
+            }),
+            Err(DaemonClientError::Remote {
+                kind: DaemonErrorKind::StepUpRequired,
+                ..
+            })
+        ));
+        assert!(matches!(
+            alice_client.request_detailed(&DaemonRequest::UpdateFileMetadata {
+                file_id,
+                filename: "doc.txt".into(),
+                mime_type: "text/plain".into(),
+                notes: None,
+                folder_id: Some(folder_id),
+                parent_id: None,
+                step_up_auth: make_rejected(),
+            }),
+            Err(DaemonClientError::Remote {
+                kind: DaemonErrorKind::StepUpRequired,
+                ..
+            })
+        ));
+    }
+
+    // Valid HumanCredentials promotes item and file, and subsequent edits inside the same shared
+    // folder remain zero-prompt.
+    alice_client
+        .request(&DaemonRequest::UpdateItem {
+            id: item_id,
+            title: "Shared Secret Promoted".into(),
+            username: "alice".into(),
+            password: None,
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: None,
+            notes: None,
+            keep_existing_notes: false,
+            folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            step_up_auth: human_step_up(),
+        })
+        .unwrap();
+    alice_client
+        .request(&DaemonRequest::UpdateItem {
+            id: item_id,
+            title: "Shared Secret Edited In-Place".into(),
+            username: "alice".into(),
+            password: None,
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: None,
+            notes: None,
+            keep_existing_notes: false,
+            folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            step_up_auth: None,
+        })
+        .unwrap();
+    alice_client
+        .request(&DaemonRequest::UpdateFileMetadata {
+            file_id,
+            filename: "doc-shared.txt".into(),
+            mime_type: "text/plain".into(),
+            notes: None,
+            folder_id: Some(folder_id),
+            parent_id: None,
+            step_up_auth: human_step_up(),
+        })
+        .unwrap();
+
+    // 3. RevokeFolderMemberToPath rejects None and Biometric, succeeds with HumanCredentials.
+    let revoke_out = directory.path().join("revoke-bob.json");
+    for rejected in [None, bio_step_up()] {
+        assert!(matches!(
+            alice_client.request_detailed(&DaemonRequest::RevokeFolderMemberToPath {
+                folder_id,
+                member_fingerprint: bob_fp.clone(),
+                out_path: revoke_out.clone(),
+                step_up_auth: rejected,
+            }),
+            Err(DaemonClientError::Remote {
+                kind: DaemonErrorKind::StepUpRequired,
+                ..
+            })
+        ));
+        assert!(!revoke_out.exists());
+    }
+    alice_client
+        .request(&DaemonRequest::RevokeFolderMemberToPath {
+            folder_id,
+            member_fingerprint: bob_fp,
+            out_path: revoke_out.clone(),
+            step_up_auth: human_step_up(),
+        })
+        .unwrap();
+    assert!(revoke_out.is_file());
+}
+
+#[test]
+fn unlocked_security_modal_ops_trigger_distress_wipe_and_cold_lock() {
+    let directory = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let _server = DaemonServer::start(config(directory.path()), biometric).unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+    let bio_slot =
+        enroll_without_hardware(&client, &directory.path().join("vault.key"), "duress-bio");
+
+    let distress_pin = "7744-emergency-duress";
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: credentials(directory.path()),
+            distress_pin: SensitiveString::new(distress_pin),
+            shred_vault_headers: false,
+        })
+        .unwrap();
+
+    let key_path = directory.path().join("vault.key");
+    let bio_path =
+        coyote_vault_daemon::biometrics::biometric_file(&directory.path().join("state"), &bio_slot);
+    assert!(key_path.is_file());
+    assert!(bio_path.is_file());
+
+    // Enter the Distress PIN inside an unlocked security modal (`GenerateRecoveryQr`).
+    let mut duress_creds = credentials(directory.path());
+    duress_creds.master_password = SensitiveString::new(distress_pin);
+    assert_authentication_failed(client.request(&DaemonRequest::GenerateRecoveryQr {
+        current: duress_creds,
+    }));
+
+    // Session must immediately transition to ColdLocked (destroying Vault + SoftCapsule in RAM),
+    // and local .key and .bio credentials must be wiped while Vault Data Folder remains intact.
+    let status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(status.state, SessionState::ColdLocked);
+    assert!(!key_path.exists());
+    assert!(!bio_path.exists());
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithBiometric {
+        profile_id: None,
+        slot_id: None,
+        yubikey_serial: None,
+        fido2_pin: None,
+    }));
+    let data_dir = directory.path().join("vault-data");
+    assert!(data_dir.is_dir());
+}
+
+#[test]
+fn standalone_distress_cold_locks_live_daemon_and_destroys_soft_capsule() {
+    use coyote_vault_daemon::{
+        distress::{DistressRuntime, check_and_execute_distress},
+        session::Session,
+    };
+    use std::time::Instant;
+
+    let directory = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let _server = DaemonServer::start_with_all_providers(
+        config(directory.path()),
+        biometric.clone(),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let (profile, _, _) = initialize_full(&client, directory.path());
+    enroll_without_hardware(&client, &directory.path().join("vault.key"), "live-bio");
+
+    let distress_pin = "8821-standalone-duress";
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: credentials(directory.path()),
+            distress_pin: SensitiveString::new(distress_pin),
+            shred_vault_headers: false,
+        })
+        .unwrap();
+
+    // Soft-lock the daemon so it holds a live SoftCapsule in RAM.
+    let locked = client
+        .request(&DaemonRequest::Lock { hard: false })
+        .unwrap();
+    assert!(matches!(
+        locked,
+        DaemonResponse::Locked {
+            state: SessionState::SoftLocked
+        }
+    ));
+
+    let state_dir = directory.path().join("state");
+    let runtime_dir = directory.path().join("runtime");
+    let cache_path = active_cache_path(directory.path());
+    let key_path = directory.path().join("vault.key");
+    let mut standalone_session = Session::new(
+        state_dir.clone(),
+        biometric.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        false,
+    );
+    let runtime = DistressRuntime {
+        state_dir: &state_dir,
+        keychain: keychain.as_ref(),
+        biometric: biometric.as_ref(),
+        watcher_paused: None,
+        external_runtime_dir: Some(&runtime_dir),
+    };
+
+    // 1. An ordinary CLI password typo MUST NOT cold-lock the running daemon's SoftCapsule!
+    let typo = check_and_execute_distress(
+        &runtime,
+        &mut standalone_session,
+        &cache_path,
+        Some(&profile.data_dir),
+        Some(profile.profile_id),
+        "ordinary-cli-typo",
+        std::slice::from_ref(&key_path),
+        None,
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(!typo);
+    assert!(matches!(
+        client.request(&DaemonRequest::Status).unwrap(),
+        DaemonResponse::Status { ref status } if status.state == SessionState::SoftLocked
+    ));
+
+    // 2. Matching standalone Distress PIN MUST cold-lock the live daemon and destroy SoftCapsule!
+    assert_authentication_failed(check_and_execute_distress(
+        &runtime,
+        &mut standalone_session,
+        &cache_path,
+        Some(&profile.data_dir),
+        Some(profile.profile_id),
+        distress_pin,
+        std::slice::from_ref(&key_path),
+        None,
+        Instant::now(),
+    ));
+    assert!(matches!(
+        client.request(&DaemonRequest::Status).unwrap(),
+        DaemonResponse::Status { ref status } if status.state == SessionState::ColdLocked
+    ));
+    assert!(!key_path.exists());
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithBiometric {
+        profile_id: Some(profile.profile_id),
+        slot_id: None,
+        yubikey_serial: None,
+        fido2_pin: None,
+    }));
+}
+
+#[test]
+fn biometric_resume_drops_soft_capsule_when_bio_or_key_files_wiped_externally() {
+    for wipe_bio_instead_of_key in [true, false] {
+        let directory = TempDir::new().unwrap();
+        let biometric = Arc::new(SimulatedBiometricProvider::new());
+        let _server = DaemonServer::start(config(directory.path()), biometric.clone()).unwrap();
+        let client = client(directory.path());
+        let (profile, _, _) = initialize_full(&client, directory.path());
+        let bio_slot =
+            enroll_without_hardware(&client, &directory.path().join("vault.key"), "ext-wipe-bio");
+
+        // Soft-lock the daemon so it holds SoftCapsule in RAM.
+        assert!(matches!(
+            client
+                .request(&DaemonRequest::Lock { hard: false })
+                .unwrap(),
+            DaemonResponse::Locked {
+                state: SessionState::SoftLocked
+            }
+        ));
+
+        if wipe_bio_instead_of_key {
+            let bio_path = coyote_vault_daemon::biometrics::biometric_file(
+                &directory.path().join("state"),
+                &bio_slot,
+            );
+            fs::remove_file(&bio_path).unwrap();
+        } else {
+            fs::remove_file(directory.path().join("vault.key")).unwrap();
+        }
+
+        // Biometric resume must fail closed immediately AND transition SoftLocked -> ColdLocked
+        // (dropping SoftCapsule in RAM on the very first attempt, not waiting for 3 prompts).
+        assert_authentication_failed(client.request(&DaemonRequest::UnlockWithBiometric {
+            profile_id: Some(profile.profile_id),
+            slot_id: None,
+            yubikey_serial: None,
+            fido2_pin: None,
+        }));
+        assert!(matches!(
+            client.request(&DaemonRequest::Status).unwrap(),
+            DaemonResponse::Status { ref status } if status.state == SessionState::ColdLocked
+        ));
+    }
+}
+
+#[test]
+fn revoked_member_poisoned_shard_does_not_block_valid_shared_sync_or_push() {
+    use coyote_vault_core::{
+        envelope::ItemType,
+        sync::{hex_lower, seal_shared_folder_objects, shared_channel_discovery_key},
+    };
+    use coyote_vault_daemon::StepUpAuth;
+
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let bob = directory.path().join("bob");
+    let mallory = directory.path().join("mallory");
+    let sync = directory.path().join("shared-pool");
+    fs::create_dir_all(&sync).unwrap();
+
+    let _alice_s = DaemonServer::start(
+        sync_config(&alice),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let _bob_s = DaemonServer::start(
+        sync_config(&bob),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let _mallory_s = DaemonServer::start(
+        sync_config(&mallory),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let alice_client = client(&alice);
+    let bob_client = client(&bob);
+    let mallory_client = client(&mallory);
+    initialize(&alice_client, &alice);
+    initialize(&bob_client, &bob);
+    initialize(&mallory_client, &mallory);
+
+    let folder_id = match alice_client
+        .request(&DaemonRequest::CreateSharedFolder {
+            name: "Fault Isolated Vault".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+    let alice_step_up = || {
+        Some(StepUpAuth::HumanCredentials {
+            credentials: credentials(&alice),
+        })
+    };
+    for (peer_client, label) in [(&bob_client, "Bob"), (&mallory_client, "Mallory")] {
+        let pubkey = match peer_client.request(&DaemonRequest::ExportPubkey).unwrap() {
+            DaemonResponse::PublicKey { ref public_key } => public_key.clone(),
+            _ => unreachable!(),
+        };
+        let inv = directory.path().join(format!("{label}.inv.json"));
+        alice_client
+            .request(&DaemonRequest::InviteFolderMemberToPath {
+                folder_id,
+                member_label: label.into(),
+                recipient: pubkey,
+                out_path: inv.clone(),
+                step_up_auth: alice_step_up(),
+            })
+            .unwrap();
+        peer_client
+            .request(&DaemonRequest::AcceptFolderInviteFromPath { input_path: inv })
+            .unwrap();
+    }
+    let mallory_fp = match mallory_client
+        .request(&DaemonRequest::ExportPubkey)
+        .unwrap()
+    {
+        DaemonResponse::PublicKey { ref public_key } => {
+            public_key.to_public_key().unwrap().short_fingerprint()
+        }
+        _ => unreachable!(),
+    };
+
+    // Initial sync across all 3 members, then revoke Mallory (advancing to epoch 2).
+    let item_id = match alice_client
+        .request(&DaemonRequest::AddItem {
+            title: "Epoch 1 Shared".into(),
+            username: "team".into(),
+            password: SensitiveString::new("s1"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    for c in [&alice_client, &bob_client, &mallory_client] {
+        c.request(&DaemonRequest::SyncDataDirectory {
+            folder_id: Some(folder_id),
+            shared_dir: Some(sync.clone()),
+        })
+        .unwrap();
+    }
+    alice_client
+        .request(&DaemonRequest::RevokeFolderMemberToPath {
+            folder_id,
+            member_fingerprint: mallory_fp,
+            out_path: directory.path().join("revoke-mallory.json"),
+            step_up_auth: alice_step_up(),
+        })
+        .unwrap();
+    alice_client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: Some(folder_id),
+            shared_dir: Some(sync.clone()),
+        })
+        .unwrap();
+    bob_client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: Some(folder_id),
+            shared_dir: Some(sync.clone()),
+        })
+        .unwrap();
+
+    // Revoked Mallory retains `discovery_key` (derived from `epoch_one_anchor`) and plants a
+    // 512 KiB `.bin` shard with a valid 64-byte outer locator but corrupted AEAD body ciphertext!
+    mallory_client
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    let mallory_vault = coyote_vault_core::storage::Vault::open_with_keyfiles(
+        &active_cache_path(&mallory),
+        &secrecy::SecretString::from(HUMAN_PASSWORD),
+        &[mallory.join("vault.key").as_path()],
+    )
+    .unwrap();
+    let anchor = mallory_vault
+        .shared_folder_record(&folder_id)
+        .unwrap()
+        .shared_folder
+        .clone()
+        .unwrap()
+        .epoch_anchor;
+    let discovery_key =
+        shared_channel_discovery_key(&folder_id, &anchor.token, anchor.object_bytes).unwrap();
+    let stale_bundle = mallory_vault
+        .export_shared_folder_bundle(&folder_id)
+        .unwrap();
+    let mut poisoned =
+        seal_shared_folder_objects(&discovery_key, &[0xAB; 16], &stale_bundle, false)
+            .unwrap()
+            .remove(0);
+    poisoned.bytes[256] ^= 0xFF;
+    let channel_dir = fs::read_dir(&sync).unwrap().next().unwrap().unwrap().path();
+    fs::write(
+        channel_dir.join(format!("{}.bin", hex_lower(&poisoned.id))),
+        poisoned.bytes.as_slice(),
+    )
+    .unwrap();
+
+    // Meanwhile Alice edits `item_id` and pushes, and Bob edits a new item and syncs + pushes!
+    update_item_fields(&alice_client, item_id, Some("Epoch 2 Alice Update"), None);
+    let alice_sync = match alice_client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: Some(folder_id),
+            shared_dir: Some(sync.clone()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::SyncReport { report } => report,
+        _ => unreachable!(),
+    };
+    assert!(alice_sync.skipped_invalid >= 1);
+
+    let bob_new = match bob_client
+        .request(&DaemonRequest::AddItem {
+            title: "Bob Outbound Push Under Poison".into(),
+            username: "bob".into(),
+            password: SensitiveString::new("bob-pw"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let bob_sync = match bob_client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: Some(folder_id),
+            shared_dir: Some(sync.clone()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::SyncReport { report } => report,
+        _ => unreachable!(),
+    };
+    assert!(bob_sync.skipped_invalid >= 1);
+    assert_item_fields(&bob_client, item_id, "Epoch 2 Alice Update", "team");
+
+    // Verify Bob's outbound push still executed despite `skipped_invalid > 0`!
+    alice_client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: Some(folder_id),
+            shared_dir: Some(sync),
+        })
+        .unwrap();
+    assert_item_fields(
+        &alice_client,
+        bob_new,
+        "Bob Outbound Push Under Poison",
+        "bob",
+    );
+}
+
+#[test]
+fn get_item_unrevealed_redacts_secure_note_and_preserves_note_on_metadata_edit() {
+    use coyote_vault_core::envelope::ItemType;
+
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+
+    let secret_body = "TOP-SECRET-RECOVERY-PHRASE-DO-NOT-LEAK-UNREVEALED";
+    let note_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Offline Seed Phrase".into(),
+            username: String::new(),
+            password: SensitiveString::new(""),
+            item_type: ItemType::SecureNote,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: Some(secret_body.into()),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: vec!["seed".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    // 1. Unrevealed GetItem MUST omit `notes` while setting `has_password == true`.
+    let unrevealed = match client
+        .request(&DaemonRequest::GetItem {
+            id: note_id,
+            reveal: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert!(unrevealed.has_password);
+    assert!(
+        unrevealed.notes.is_none(),
+        "SecureNote plaintext leaked on unrevealed GetItem"
+    );
+
+    // 2. Metadata edit (`title`, `favorite`, `tags`) with `keep_existing_notes: true` and `notes: None`
+    //    MUST preserve the encrypted `SecureNote` body untouched!
+    client
+        .request(&DaemonRequest::UpdateItem {
+            id: note_id,
+            title: "Offline Seed Phrase (Renamed)".into(),
+            username: String::new(),
+            password: None,
+            item_type: ItemType::SecureNote,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: None,
+            notes: None,
+            keep_existing_notes: true,
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: None,
+            tags: vec!["seed".into(), "cold-storage".into()],
+            step_up_auth: None,
+        })
+        .unwrap();
+
+    let revealed = match client
+        .request(&DaemonRequest::GetItem {
+            id: note_id,
+            reveal: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(revealed.title, "Offline Seed Phrase (Renamed)");
+    assert!(revealed.favorite);
+    assert_eq!(revealed.notes.as_deref(), Some(secret_body));
+}
+
+#[test]
+fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
+    use coyote_vault_core::{envelope::ItemType, lookout::HarvestTriggerReason};
+    use coyote_vault_daemon::protocol::CopySecretField;
+
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+
+    let mut note_ids = Vec::new();
+    for idx in 0..7usize {
+        let id = match client
+            .request(&DaemonRequest::AddItem {
+                title: format!("Secret Note {idx}"),
+                username: String::new(),
+                password: SensitiveString::new(""),
+                item_type: ItemType::SecureNote,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: None,
+                notes: Some(format!("Confidential note payload #{idx}")),
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => unreachable!(),
+        };
+        note_ids.push(id);
+    }
+
+    // 7 unrevealed GetItem calls on SecureNote count only as MetadataScrape (< 20 threshold), NOT
+    // tripping the 6-item SecretBurst guard during ordinary list browsing.
+    for id in &note_ids {
+        let view = match client
+            .request(&DaemonRequest::GetItem {
+                id: *id,
+                reveal: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::Item { ref item } => item.clone(),
+            _ => unreachable!(),
+        };
+        assert!(view.notes.is_none());
+    }
+
+    // Revealing/copying 6 distinct SecureNotes in rapid succession MUST trip SecretBurst cold-lock!
+    for (idx, id) in note_ids.iter().take(5).enumerate() {
+        if idx % 2 == 0 {
+            client
+                .request(&DaemonRequest::RevealItemSecret {
+                    id: *id,
+                    field: CopySecretField::PrimarySecret,
+                })
+                .unwrap();
+        } else {
+            client
+                .request(&DaemonRequest::CopyItemSecret {
+                    id: *id,
+                    field: CopySecretField::PrimarySecret,
+                })
+                .unwrap();
+        }
+    }
+    let sixth = client.request_detailed(&DaemonRequest::RevealItemSecret {
+        id: note_ids[5],
+        field: CopySecretField::PrimarySecret,
+    });
+    assert!(matches!(
+        sixth,
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::HarvestLocked,
+            ..
+        })
+    ));
+    assert!(matches!(
+        client.request(&DaemonRequest::Status).unwrap(),
+        DaemonResponse::Status { ref status } if status.state == SessionState::ColdLocked
+    ));
+
+    unlock_human(&client, directory.path());
+    let status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(status.unacknowledged_harvest_incidents.len(), 1);
+    assert_eq!(
+        status.unacknowledged_harvest_incidents[0].reason,
+        HarvestTriggerReason::SecretBurst
+    );
+}
+
+#[test]
+fn save_file_to_path_rejects_vault_data_dir_and_state_dir_roots_and_symlinks() {
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    let (primary_profile, _, _) = initialize_full(&client, directory.path());
+
+    // Register a second profile with its own `data_dir` to prove secondary profile roots are
+    // protected even while `primary_profile` is active!
+    let secondary_data = directory.path().join("secondary-vault-data");
+    fs::create_dir_all(&secondary_data).unwrap();
+    client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Secondary".into(),
+            data_dir: secondary_data.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "secondary".into(),
+            keyfile_path: Some(directory.path().join("secondary.key")),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(primary_profile.profile_id),
+            credentials: credentials(directory.path()),
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    let src = directory.path().join("secret-doc.txt");
+    fs::write(&src, b"RAW-DECRYPTED-ATTACHMENT-BYTES").unwrap();
+    let file_id = match client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: src,
+            filename: "secret-doc.txt".into(),
+            mime_type: "text/plain".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    let state_dir = directory.path().join("state");
+    let runtime_dir = directory.path().join("runtime");
+    let mut forbidden = vec![
+        primary_profile.data_dir.join("leaked-in-data-root.txt"),
+        primary_profile
+            .data_dir
+            .join("subdir/../leaked-traversal.txt"),
+        secondary_data.join("leaked-in-secondary-data-root.txt"),
+        state_dir.join("leaked-in-state-root.txt"),
+        state_dir.join("custom-subdir/leaked.txt"),
+        runtime_dir.join("leaked-in-runtime.txt"),
+    ];
+    #[cfg(unix)]
+    {
+        let link_to_data = directory.path().join("symlink-into-data");
+        std::os::unix::fs::symlink(&primary_profile.data_dir, &link_to_data).unwrap();
+        forbidden.push(link_to_data.join("via-symlink.txt"));
+
+        let link_to_state = directory.path().join("symlink-into-state");
+        std::os::unix::fs::symlink(&state_dir, &link_to_state).unwrap();
+        forbidden.push(link_to_state.join("via-symlink.txt"));
+    }
+
+    for dest_path in forbidden {
+        assert!(
+            client
+                .request(&DaemonRequest::SaveFileToPath {
+                    file_id,
+                    dest_path: dest_path.clone(),
+                })
+                .is_err(),
+            "SaveFileToPath accepted protected destination {dest_path:?}"
+        );
+        assert!(!dest_path.exists());
+    }
+
+    // Control: saving outside state_dir, runtime_dir, and all data_dir roots succeeds cleanly.
+    let safe_out = directory.path().join("safe-export-copy.txt");
+    client
+        .request(&DaemonRequest::SaveFileToPath {
+            file_id,
+            dest_path: safe_out.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read(&safe_out).unwrap(),
+        b"RAW-DECRYPTED-ATTACHMENT-BYTES"
+    );
+}
+
+#[test]
+fn export_vault_preserves_active_attachment_when_parent_item_is_trashed() {
+    use coyote_vault_core::envelope::ItemType;
+    use coyote_vault_daemon::{ExportFormat, StepUpAuth};
+
+    let directory = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(directory.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(directory.path());
+    initialize(&client, directory.path());
+
+    let parent_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Trashed Parent Login".into(),
+            username: "alice".into(),
+            password: SensitiveString::new("parent-pw"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let raw_file = directory.path().join("active-child.txt");
+    let payload = b"ACTIVE-ATTACHMENT-WITH-TRASHED-PARENT";
+    fs::write(&raw_file, payload).unwrap();
+    let file_id = match client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: raw_file,
+            filename: "active-child.txt".into(),
+            mime_type: "text/plain".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(parent_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    // Trash parent (cascading to child), then explicitly restore ONLY the attachment so the
+    // attachment is active while its parent item remains in Trash!
+    client
+        .request(&DaemonRequest::TrashItem { id: parent_id })
+        .unwrap();
+    client
+        .request(&DaemonRequest::RestoreFile { file_id })
+        .unwrap();
+
+    let out_dir = TempDir::new().unwrap();
+    let step_up = || StepUpAuth::HumanCredentials {
+        credentials: credentials(directory.path()),
+    };
+
+    // 1. `.1pux` export (`include_trashed: false`) preserves the active attachment as standalone
+    //    and round-trips its bytes on re-import!
+    let onepux_out = out_dir.path().join("orphan-parent.1pux");
+    let onepux_report = match client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: step_up(),
+            format: ExportFormat::OnePux,
+            out_path: onepux_out.clone(),
+            kdbx_password: None,
+            include_trashed: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultExported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(onepux_report.exported_files, 1);
+
+    // 2. `.kdbx` export (`include_trashed: false`) also preserves `exported_files == 1`.
+    let kdbx_out = out_dir.path().join("orphan-parent.kdbx");
+    let kdbx_report = match client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: step_up(),
+            format: ExportFormat::Kdbx,
+            out_path: kdbx_out,
+            kdbx_password: Some(SensitiveString::new("StrongKdbxArchivePass!2026")),
+            include_trashed: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultExported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(kdbx_report.exported_files, 1);
+
+    // 3. `.csv` export (`include_trashed: false`) counts it in `omitted_files == 1`.
+    let csv_out = out_dir.path().join("orphan-parent.csv");
+    let csv_report = match client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: step_up(),
+            format: ExportFormat::Csv,
+            out_path: csv_out,
+            kdbx_password: None,
+            include_trashed: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultExported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(csv_report.omitted_files, 1);
+
+    // 4. Also verify validation-first `.1pux` import: if a later item references a missing document
+    //    attachment, zero orphan personal folders are committed to SQLite!
+    let bad_data = serde_json::json!({
+        "accounts": [{
+            "vaults": [{
+                "attrs": { "uuid": "v-rollback", "name": "Should Not Persist Folder", "type": "U" },
+                "items": [{
+                    "uuid": "item-bad-doc",
+                    "categoryUuid": "001",
+                    "state": "active",
+                    "overview": { "title": "Broken Doc Item", "updatedAt": 1_700_000_000 },
+                    "details": {
+                        "loginFields": [],
+                        "sections": [{
+                            "title": "Files",
+                            "fields": [{
+                                "id": "f1",
+                                "title": "Missing",
+                                "value": { "file": { "documentId": "missing-doc-id", "fileName": "missing.bin" } }
+                            }]
+                        }]
+                    }
+                }]
+            }]
+        }]
+    });
+    let bad_archive = build_test_zip(
+        &[ZipTestEntry {
+            name: "export.data".into(),
+            data: Zeroizing::new(serde_json::to_vec(&bad_data).unwrap()),
+            deflate: false,
+        }],
+        false,
+    );
+    let bad_1pux_path = out_dir.path().join("broken.1pux");
+    fs::write(&bad_1pux_path, bad_archive.as_slice()).unwrap();
+    assert!(
+        client
+            .request(&DaemonRequest::Import1PuxFromPath {
+                input_path: bad_1pux_path,
+                include_archived: true,
+                include_trashed: true,
+                create_vault_folders: true,
+                dry_run: false,
+            })
+            .is_err()
+    );
+    let personal_folders = match client.request(&DaemonRequest::ListPersonalFolders).unwrap() {
+        DaemonResponse::PersonalFolders { ref folders } => folders.clone(),
+        _ => unreachable!(),
+    };
+    assert!(
+        personal_folders.is_empty(),
+        "failed .1pux import left orphan personal folders: {personal_folders:?}"
+    );
 }

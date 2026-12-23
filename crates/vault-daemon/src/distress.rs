@@ -23,7 +23,7 @@ use std::{
     io::{Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -84,6 +84,7 @@ pub struct DistressRuntime<'a> {
     pub keychain: &'a dyn KeychainProvider,
     pub biometric: &'a dyn BiometricProvider,
     pub watcher_paused: Option<&'a AtomicBool>,
+    pub external_runtime_dir: Option<&'a Path>,
 }
 
 /// Computes `hex(HMAC-SHA384("coyote:v1:cnsa2:distress-locator", identity_commitment)[..16])`.
@@ -268,7 +269,8 @@ fn read_enrollment(
     }
     let bytes = Zeroizing::new(fs::read(&path)?);
     let envelope = serde_json::from_slice(&bytes).map_err(|_| VaultError::AuthenticationFailed)?;
-    let mut pepper = load_pepper(state_dir, keychain, &locator_id)?;
+    let mut pepper = load_pepper(state_dir, keychain, &locator_id)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
     let pepper = LockedKey::from_mut_array(&mut pepper)?;
     let serialized = aead_open_with_subkey(
         pepper.expose(),
@@ -455,6 +457,45 @@ fn remove_secret_file(path: &Path) -> Result<(), VaultError> {
     })
 }
 
+/// Connects to an external live `coyoted` instance (when Distress PIN is triggered from a
+/// standalone CLI command), forces `Lock { hard: true }` (dropping any open `Vault` and
+/// `SoftCapsule` in daemon RAM), and confirms `DaemonStatus.state == SessionState::ColdLocked`.
+///
+/// Returns `true` when either no daemon endpoint exists in `runtime_dir` or `ColdLocked` is
+/// confirmed; returns `false` if a daemon endpoint/auth file exists and `ColdLocked` could not be
+/// verified (escalating local SQLite unlock-header shredding).
+fn neutralize_external_daemon(runtime_dir: &Path) -> bool {
+    let has_auth = crate::ipc::auth_file_path(runtime_dir)
+        .symlink_metadata()
+        .is_ok();
+    #[cfg(unix)]
+    let has_socket = crate::ipc::socket_path(runtime_dir)
+        .symlink_metadata()
+        .is_ok();
+    #[cfg(not(unix))]
+    let has_socket = false;
+    if !has_auth && !has_socket {
+        return true;
+    }
+    let timeout = Duration::from_secs(2);
+    let Ok(client) = crate::ipc::DaemonClient::connect(runtime_dir) else {
+        return false;
+    };
+    let Ok(mut lock_channel) = client.open_channel_with_timeout(timeout, timeout) else {
+        return false;
+    };
+    if lock_channel
+        .send_request(0, &crate::protocol::DaemonRequest::Lock { hard: true })
+        .is_err()
+    {
+        return false;
+    }
+    let _ = lock_channel.read_response(0);
+    drop(lock_channel);
+    crate::ipc::DaemonClient::probe_status(runtime_dir, timeout)
+        .is_ok_and(|(_, status)| status.state == crate::protocol::SessionState::ColdLocked)
+}
+
 /// Returns `true` when `path` still names a regular (non-symlink) file after a wipe attempt,
 /// i.e. device-key material may still be usable from it.
 fn secret_file_survives(path: &Path) -> bool {
@@ -503,7 +544,8 @@ pub fn check_and_execute_distress(
     else {
         return Ok(false);
     };
-    let mut pepper_bytes = load_pepper(runtime.state_dir, runtime.keychain, &locator_id)?;
+    let mut pepper_bytes = load_pepper(runtime.state_dir, runtime.keychain, &locator_id)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
     let pepper = LockedKey::from_mut_array(&mut pepper_bytes)?;
     let verifier = derive_verifier(
         candidate,
@@ -517,6 +559,8 @@ pub fn check_and_execute_distress(
     }
 
     // 1. Cold-lock open session and pause background directory watching in memory.
+    //    When invoked from a standalone CLI process, also cold-lock any live `coyoted` instance
+    //    before wiping credentials or self-destructing the distress verifier.
     let active_paths = session
         .protected_paths(now)
         .map(|(_, paths)| paths)
@@ -525,6 +569,9 @@ pub fn check_and_execute_distress(
     if let Some(paused) = runtime.watcher_paused {
         paused.store(true, Ordering::SeqCst);
     }
+    let daemon_neutralized = runtime
+        .external_runtime_dir
+        .is_none_or(neutralize_external_daemon);
 
     // 2. Wipe all OS Keychain slot keys and biometric split-secrets/files, verifying each.
     let mut credentials_survive = false;
@@ -594,10 +641,11 @@ pub fn check_and_execute_distress(
     let _ = clear_relay_token(runtime.keychain);
 
     // 5. Shred local SQLite cache unlock headers in-place when requested, and ALWAYS when any
-    //    device credential survived step 2/3 (the guaranteed last line of defense).
-    let shred_required = enrollment.shred_vault_headers || credentials_survive;
+    //    device credential survived step 2/3 or a live daemon endpoint could not confirm ColdLocked.
+    let shred_required =
+        enrollment.shred_vault_headers || credentials_survive || !daemon_neutralized;
     let shredded = shred_required && Vault::shred_unlock_headers_at_path(vault_path).is_ok();
-    let bricked = if credentials_survive {
+    let bricked = if credentials_survive || !daemon_neutralized {
         shredded
     } else {
         !enrollment.shred_vault_headers || shredded

@@ -15,7 +15,7 @@
 //!   expiry immediately drop `SoftCapsule` and force `ColdLocked`.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -369,6 +369,8 @@ pub struct Session {
     allow_soft_biometric: bool,
     anti_harvest_policy: AntiHarvestPolicy,
     last_lock_reason: Option<LockReasonView>,
+    biometric_locked_profiles: BTreeSet<Uuid>,
+    biometric_cold_failures: BTreeMap<Uuid, u8>,
     hardware_factory: Arc<dyn HardwareProviderFactory>,
     keychain: Arc<dyn KeychainProvider>,
 }
@@ -429,6 +431,8 @@ impl Session {
             allow_soft_biometric,
             anti_harvest_policy: AntiHarvestPolicy::default(),
             last_lock_reason: None,
+            biometric_locked_profiles: BTreeSet::new(),
+            biometric_cold_failures: BTreeMap::new(),
             hardware_factory,
             keychain,
         }
@@ -639,6 +643,7 @@ impl Session {
                 ) else {
                     continue;
                 };
+                let profile_id = profile.profile_id;
                 let (slot_id, item_count) = self.adopt_vault(
                     vault,
                     profile,
@@ -649,6 +654,8 @@ impl Session {
                     yubikey_serial,
                     now,
                 )?;
+                self.biometric_locked_profiles.remove(&profile_id);
+                self.biometric_cold_failures.remove(&profile_id);
                 return Ok((slot_id, item_count, true));
             }
         }
@@ -676,6 +683,7 @@ impl Session {
         } else {
             fallback_path.into_iter().collect()
         };
+        let profile_id = profile.profile_id;
         let (slot_id, item_count) = self.adopt_vault(
             vault,
             profile,
@@ -686,6 +694,8 @@ impl Session {
             yubikey_serial,
             now,
         )?;
+        self.biometric_locked_profiles.remove(&profile_id);
+        self.biometric_cold_failures.remove(&profile_id);
         Ok((slot_id, item_count, false))
     }
 
@@ -699,18 +709,42 @@ impl Session {
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
+        if self.biometric_locked_profiles.contains(&profile.profile_id)
+            || matches!(
+                self.last_lock_reason,
+                Some(LockReasonView::HarvestGuard { .. })
+            )
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let vault_path = resolve_with_existing_ancestor(&profile.cache_vault_path)?;
         let pin = fido2_pin
             .as_ref()
             .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
         let provider = self.hardware_factory.create(yubikey_serial, pin);
-        let (vault, password, keyfile, _keyfile_path) = unlock_with_biometric_slot_for_session(
+        let (vault, password, keyfile, _keyfile_path) = match unlock_with_biometric_slot_for_session(
             &vault_path,
             &self.state_dir,
             self.biometric.as_ref(),
             slot_id,
             Some(provider.as_ref()),
-        )?;
+        ) {
+            Ok(unlocked) => {
+                self.biometric_cold_failures.remove(&profile.profile_id);
+                unlocked
+            }
+            Err(error) => {
+                let count = self
+                    .biometric_cold_failures
+                    .entry(profile.profile_id)
+                    .or_insert(0);
+                *count = count.saturating_add(1);
+                if *count >= MAX_BIOMETRIC_RESUME_FAILURES {
+                    self.biometric_locked_profiles.insert(profile.profile_id);
+                }
+                return Err(error);
+            }
+        };
         self.adopt_vault(
             vault,
             profile,
@@ -753,17 +787,23 @@ impl Session {
             keyfile_key: keyfile_factor.as_ref().map(|factor| *factor.expose()),
             fido2_pin,
         };
-        let soft_capsule = if self.allow_soft_biometric && self.biometric.is_available() {
-            Some(seal_soft_material(
-                &material,
-                slot_id,
-                yubikey_serial,
-                requires_yubikey,
-                active_keyfile_paths.clone(),
-            )?)
-        } else {
-            None
-        };
+        let enrolled_bio_ids = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
+        let has_enrolled_biometric = slots
+            .iter()
+            .any(|slot| enrolled_bio_ids.contains(&slot.slot_id));
+        let soft_capsule =
+            if self.allow_soft_biometric && self.biometric.is_available() && has_enrolled_biometric
+            {
+                Some(seal_soft_material(
+                    &material,
+                    slot_id,
+                    yubikey_serial,
+                    requires_yubikey,
+                    active_keyfile_paths.clone(),
+                )?)
+            } else {
+                None
+            };
         let stamp = SessionStamp::capture_fresh(now);
         self.last_lock_reason = None;
         self.state = State::Unlocked {
@@ -790,6 +830,17 @@ impl Session {
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
+        if self
+            .biometric_locked_profiles
+            .contains(requested_profile_id)
+            || matches!(
+                self.last_lock_reason,
+                Some(LockReasonView::HarvestGuard { .. })
+            )
+        {
+            self.state = State::ColdLocked;
+            return Err(VaultError::AuthenticationFailed);
+        }
         if !matches!(
             &self.state,
             State::SoftLocked { profile, slot_id, .. }
@@ -813,6 +864,40 @@ impl Session {
         else {
             return Err(VaultError::AuthenticationFailed);
         };
+        let enrolled_bio_ids = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
+        let preauth_slots = Vault::inspect_preauth_slots(&profile.cache_vault_path)
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let has_enrolled_biometric = preauth_slots
+            .iter()
+            .any(|slot| enrolled_bio_ids.contains(&slot.slot_id));
+        let disk_keyfiles_intact = active_keyfile_paths.iter().all(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && meta.len() > 0
+                    && meta.len() <= MAX_KEYFILE_BYTES
+            })
+        });
+        let default_profile_key =
+            crate::profiles::default_profile_key_path(&self.state_dir, &profile.profile_id);
+        let has_default_profile_key =
+            std::fs::symlink_metadata(&default_profile_key).is_ok_and(|meta| {
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && meta.len() > 0
+                    && meta.len() <= MAX_KEYFILE_BYTES
+            });
+        let backing_key_intact = if !active_keyfile_paths.is_empty() {
+            disk_keyfiles_intact
+        } else {
+            (self.keychain.is_available() && self.keychain.has_slot_key(&slot_id))
+                || enrolled_bio_ids.contains(&slot_id)
+                || has_default_profile_key
+        };
+        if !has_enrolled_biometric || !disk_keyfiles_intact || !backing_key_intact {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let profile_id = profile.profile_id;
         if let Err(error) = self.biometric.verify_presence("unlock your vault") {
             failed_biometric_attempts = failed_biometric_attempts.saturating_add(1);
             if failed_biometric_attempts < MAX_BIOMETRIC_RESUME_FAILURES {
@@ -828,6 +913,8 @@ impl Session {
                     hard_max_lifetime,
                     failed_biometric_attempts,
                 };
+            } else {
+                self.biometric_locked_profiles.insert(profile_id);
             }
             return Err(error);
         }
@@ -871,7 +958,15 @@ impl Session {
                     target_slot_id: Some(slot_id),
                 },
             )?;
-            let new_capsule = if self.allow_soft_biometric {
+            let enrolled_after = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
+            let still_has_biometric = vault
+                .list_slots()?
+                .iter()
+                .any(|slot| enrolled_after.contains(&slot.slot_id));
+            let new_capsule = if self.allow_soft_biometric
+                && self.biometric.is_available()
+                && still_has_biometric
+            {
                 Some(seal_soft_material(
                     &material,
                     slot_id,
@@ -898,6 +993,7 @@ impl Session {
             Ok((slot_id, item_count))
         })();
         if outcome.is_err() {
+            self.biometric_locked_profiles.insert(profile_id);
             self.state = State::ColdLocked;
         }
         outcome
@@ -919,6 +1015,69 @@ impl Session {
         if let State::Unlocked { soft_capsule, .. } = &mut self.state {
             *soft_capsule = None;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_soft_capsule_after_enrollment(
+        &mut self,
+        slot_id: Uuid,
+        password: &str,
+        keyfile_factor: Option<&LockedKey>,
+        fido2_pin: Option<SensitiveString>,
+        yubikey_serial: Option<u32>,
+        requires_yubikey: bool,
+    ) -> Result<(), VaultError> {
+        if !self.allow_soft_biometric || !self.biometric.is_available() {
+            return Ok(());
+        }
+        let enrolled_bio_ids = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
+        let State::Unlocked {
+            vault,
+            active_keyfile_paths,
+            soft_capsule,
+            ..
+        } = &mut self.state
+        else {
+            return Ok(());
+        };
+        let has_enrolled = vault
+            .list_slots()?
+            .iter()
+            .any(|slot| enrolled_bio_ids.contains(&slot.slot_id));
+        if has_enrolled && soft_capsule.is_none() {
+            let material = SoftMaterial {
+                master_password: SensitiveString::new(password),
+                keyfile_key: keyfile_factor.map(|factor| *factor.expose()),
+                fido2_pin,
+            };
+            *soft_capsule = Some(seal_soft_material(
+                &material,
+                slot_id,
+                yubikey_serial,
+                requires_yubikey,
+                active_keyfile_paths.clone(),
+            )?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_soft_capsule_if_no_enrolled_biometric(&mut self) -> Result<(), VaultError> {
+        let enrolled_bio_ids = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
+        if let State::Unlocked {
+            vault,
+            soft_capsule,
+            ..
+        } = &mut self.state
+        {
+            let has_enrolled = vault
+                .list_slots()?
+                .iter()
+                .any(|slot| enrolled_bio_ids.contains(&slot.slot_id));
+            if !has_enrolled {
+                *soft_capsule = None;
+            }
+        }
+        Ok(())
     }
 
     /// Refreshes the in-memory `VaultProfileEntry` (e.g., after `RotateRecoveryKit` updates `blind_channel_id`).

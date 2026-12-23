@@ -23,7 +23,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{
     Vault, checkpoint, cleanup_vault_files, create_vault_file, current_unix_time,
     local_file_blocks, read_record_optional, read_slots, refresh_slots_manifest,
-    scan_items_filtered, verify_slots_manifest,
+    verify_slots_manifest,
 };
 use crate::{
     VaultError,
@@ -52,6 +52,14 @@ pub struct BootstrapOptions<'a> {
     pub kdf_params: KdfParams,
     pub keyfile_factor: &'a LockedKey,
     pub profile: BootstrapKdfProfile,
+}
+
+/// Output of fault-isolated personal blind-pool merge (`merge_sync_frames_isolated`).
+#[derive(Debug, Default)]
+pub struct CloudSyncIsolatedMergeReport {
+    pub report: CloudSyncMergeReport,
+    pub rejected_object_ids: Vec<[u8; 16]>,
+    pub deferred_object_ids: Vec<[u8; 16]>,
 }
 
 struct BootstrapContext<'a> {
@@ -378,7 +386,10 @@ impl Vault {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut state = self.sync_state()?;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = load_sync_state(&transaction, &self.dek)?;
         let mut changed = false;
         for id in ids {
             if !state.applied_op_ids.contains(id) && state.ignored_object_ids.insert(*id) {
@@ -389,9 +400,6 @@ impl Vault {
             return Ok(());
         }
         prune_sync_caches(&mut state);
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         store_sync_state(&transaction, &self.dek, state)?;
         transaction.commit()?;
         checkpoint(&self.conn)
@@ -430,7 +438,10 @@ impl Vault {
         if !is_channel_hex(channel_hex) {
             return Err(VaultError::Serialization);
         }
-        let mut state = self.sync_state()?;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = load_sync_state(&transaction, &self.dek)?;
         if state.channel.blind_channel_id_hex()? == channel_hex {
             for id in created {
                 if !state.applied_op_ids.contains(id) {
@@ -467,9 +478,6 @@ impl Vault {
             };
             state.local_chaff_ids.remove(&oldest);
         }
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         store_sync_state(&transaction, &self.dek, state)?;
         transaction.commit()?;
         checkpoint(&self.conn)
@@ -478,13 +486,13 @@ impl Vault {
     /// Forgets every locally-minted chaff ID for a channel directory that no longer exists (for
     /// example the superseded `<old_channel>/` purged by `RotateRecoveryKit`).
     pub fn forget_sync_local_chaff_channel(&mut self, channel_hex: &str) -> Result<(), VaultError> {
-        let mut state = self.sync_state()?;
-        if state.local_chaff_ids.remove(channel_hex).is_none() {
-            return Ok(());
-        }
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = load_sync_state(&transaction, &self.dek)?;
+        if state.local_chaff_ids.remove(channel_hex).is_none() {
+            return Ok(());
+        }
         store_sync_state(&transaction, &self.dek, state)?;
         transaction.commit()?;
         checkpoint(&self.conn)
@@ -505,7 +513,10 @@ impl Vault {
         if !is_valid_object_bytes_shape(required_object_bytes) {
             return Err(VaultError::AuthenticationFailed);
         }
-        let mut state = self.sync_state()?;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = load_sync_state(&transaction, &self.dek)?;
         let next = state
             .required_upgrade_object_bytes
             .map_or(required_object_bytes, |prev| {
@@ -515,9 +526,6 @@ impl Vault {
             return Ok(());
         }
         state.required_upgrade_object_bytes = Some(next);
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         store_sync_state(&transaction, &self.dek, state)?;
         transaction.commit()?;
         checkpoint(&self.conn)
@@ -548,7 +556,7 @@ impl Vault {
             ids.extend(manifest.blob_ids.iter().copied());
         }
         let chunk_cap = max_cas_chunk_bytes(state.channel.object_bytes);
-        let scanned = scan_items_filtered(&self.conn, &self.dek, None, true)?;
+        let scanned = super::scan_items_filtered_inner(&self.conn, &self.dek, None, true, false)?;
         for (id, mut record) in scanned.records {
             if record.kind == RecordKind::File
                 && let Some(meta) = record.file.as_ref()
@@ -735,7 +743,7 @@ impl Vault {
         check_outbound_channel_writable(&state)?;
         let channel = &state.channel;
         let chunk_cap = max_cas_chunk_bytes(channel.object_bytes);
-        let scanned = scan_items_filtered(&self.conn, &self.dek, None, true)?;
+        let scanned = super::scan_items_filtered_inner(&self.conn, &self.dek, None, true, false)?;
         let cutoff = current_unix_time()?.saturating_sub(TOMBSTONE_RETENTION_SECS);
         let mut records = Vec::new();
         let mut files = Vec::new();
@@ -877,9 +885,12 @@ impl Vault {
         superseded: &[[u8; 16]],
         checkpoint_hlc: Option<crate::sync::HlcTimestamp>,
     ) -> Result<(), VaultError> {
-        let mut state = self.sync_state()?;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = load_sync_state(&transaction, &self.dek)?;
         for (id, hlc) in &token.record_hlcs {
-            let unchanged = read_record_optional(&self.conn, &self.dek, id)?
+            let unchanged = read_record_optional(&transaction, &self.dek, id)?
                 .is_none_or(|record| record.max_hlc() == *hlc);
             if unchanged {
                 state.dirty_record_ids.remove(id);
@@ -897,9 +908,6 @@ impl Vault {
             state.applied_delta_groups = state.applied_delta_groups.saturating_add(1);
         }
         prune_sync_caches(&mut state);
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         store_sync_state(&transaction, &self.dek, state)?;
         transaction.commit()?;
         checkpoint(&self.conn)?;
@@ -1084,7 +1092,10 @@ impl Vault {
         superseded: &[[u8; 16]],
         required_upgrade_bytes: Option<u32>,
     ) -> Result<(), VaultError> {
-        let mut state = self.sync_state()?;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = load_sync_state(&transaction, &self.dek)?;
         state.applied_op_ids.extend(superseded.iter().copied());
         for id in completed {
             state.pending_file_manifests.remove(id);
@@ -1114,13 +1125,149 @@ impl Vault {
             );
         }
         prune_sync_caches(&mut state);
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         store_sync_state(&transaction, &self.dek, state)?;
         transaction.commit()?;
         checkpoint(&self.conn)?;
         Ok(())
+    }
+
+    /// Decrypts, reassembles, and merges complete personal checkpoints and deltas in HLC order
+    /// with per-shard and per-group fault isolation so malformed/poisoned frames or partial
+    /// in-flight multi-shard groups never block valid peer updates.
+    pub fn merge_sync_frames_isolated(
+        &mut self,
+        frames: &[CloudSyncFrame],
+        blob_frames: &BlobFrames,
+    ) -> Result<CloudSyncIsolatedMergeReport, VaultError> {
+        let state = self.sync_state()?;
+        if let Some(required_object_bytes) = state.required_upgrade_object_bytes {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
+        ensure_supported_object_bytes(state.channel.object_bytes)?;
+        let channel = state.channel.clone();
+        let unapplied = frames
+            .iter()
+            .filter(|frame| !state.applied_op_ids.contains(&frame.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let batch = crate::sync::open_personal_objects_isolated(&channel, &unapplied)?;
+        let mut rejected_object_ids = batch.rejected_object_ids;
+        let deferred_object_ids = batch.deferred_object_ids;
+        let mut checkpoints = Vec::new();
+        let mut deltas = Vec::new();
+        for object in batch.objects {
+            match object {
+                PersonalSyncObject::Checkpoint {
+                    object_ids,
+                    payload,
+                } => {
+                    if !state.applied_op_ids.contains(&payload.checkpoint_id) {
+                        checkpoints.push((object_ids, payload));
+                    }
+                }
+                PersonalSyncObject::Delta {
+                    object_ids,
+                    payload,
+                } => {
+                    if !state.applied_op_ids.contains(&payload.op_id) {
+                        deltas.push((object_ids, payload));
+                    }
+                }
+            }
+        }
+        checkpoints.sort_by_key(|(_, payload)| payload.covered_up_to_hlc);
+        deltas.sort_by_key(|(_, payload)| payload.emitted_hlc);
+        let mut total = CloudSyncMergeReport::default();
+        let mut required_upgrade: Option<u32> = None;
+        for (object_ids, mut payload) in checkpoints {
+            let notice_req = match inspect_notices(&payload.notices) {
+                Ok(req) => req,
+                Err(_) => {
+                    rejected_object_ids.extend(object_ids);
+                    continue;
+                }
+            };
+            let group_id = payload.checkpoint_id;
+            let covered = payload.covered_up_to_hlc;
+            let superseded = std::mem::take(&mut payload.superseded_group_ids);
+            let records = std::mem::take(&mut payload.records);
+            let files = std::mem::take(&mut payload.files);
+            match self.merge_prepared_payload(&channel, records, files, blob_frames) {
+                Ok((mut report, completed, pending)) => {
+                    if let Some(req) = notice_req {
+                        required_upgrade = Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+                    }
+                    report.applied_frames = 1;
+                    self.record_pending_changes(
+                        &completed,
+                        pending,
+                        Some((group_id, object_ids)),
+                        Some(covered),
+                        &superseded,
+                        required_upgrade,
+                    )?;
+                    accumulate(&mut total, report);
+                }
+                Err(_) => {
+                    rejected_object_ids.extend(object_ids);
+                }
+            }
+        }
+        for (object_ids, mut payload) in deltas {
+            let notice_req = match inspect_notices(&payload.notices) {
+                Ok(req) => req,
+                Err(_) => {
+                    rejected_object_ids.extend(object_ids);
+                    continue;
+                }
+            };
+            let group_id = payload.op_id;
+            let records = std::mem::take(&mut payload.records);
+            let files = std::mem::take(&mut payload.files);
+            match self.merge_prepared_payload(&channel, records, files, blob_frames) {
+                Ok((mut report, completed, pending)) => {
+                    if let Some(req) = notice_req {
+                        required_upgrade = Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+                    }
+                    report.applied_frames = 1;
+                    self.record_pending_changes(
+                        &completed,
+                        pending,
+                        Some((group_id, object_ids)),
+                        None,
+                        &[],
+                        required_upgrade,
+                    )?;
+                    accumulate(&mut total, report);
+                }
+                Err(_) => {
+                    rejected_object_ids.extend(object_ids);
+                }
+            }
+        }
+        if !rejected_object_ids.is_empty() {
+            self.record_sync_ignored_object_ids(&rejected_object_ids)?;
+        }
+        if let Some(required_object_bytes) = required_upgrade {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
+        if total.applied_frames == 0 {
+            let retry = self.retry_pending_files(blob_frames)?;
+            return Ok(CloudSyncIsolatedMergeReport {
+                report: retry,
+                rejected_object_ids,
+                deferred_object_ids,
+            });
+        }
+        Ok(CloudSyncIsolatedMergeReport {
+            report: total,
+            rejected_object_ids,
+            deferred_object_ids,
+        })
     }
 
     /// Decrypts, reassembles, and merges complete personal checkpoints and deltas in HLC order.
@@ -1280,7 +1427,10 @@ impl Vault {
         &mut self,
         committed: &PendingSyncCapsule,
     ) -> Result<(), VaultError> {
-        let mut state = self.sync_state()?;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = load_sync_state(&transaction, &self.dek)?;
         if committed.sequence == 0
             || committed.bytes.len() != state.channel.object_bytes as usize
             || committed.sealed_capsule_box.is_empty()
@@ -1321,9 +1471,6 @@ impl Vault {
         state.capsule_object_id = committed.object_id;
         state.sealed_capsule_box = committed.sealed_capsule_box.clone();
         state.pending_capsule = None;
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         store_sync_state(&transaction, &self.dek, state)?;
         transaction.commit()?;
         checkpoint(&self.conn)

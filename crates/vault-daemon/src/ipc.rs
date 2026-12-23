@@ -550,6 +550,10 @@ fn serve_connection(
                             .to_owned(),
                 }
             }
+            Err(RequestError::StepUpRequired(message)) => DaemonResponse::Error {
+                kind: DaemonErrorKind::StepUpRequired,
+                message: message.to_owned(),
+            },
             Err(RequestError::Vault(error)) => error_response(error),
         };
         if shutdown {
@@ -1091,6 +1095,7 @@ pub fn default_runtime_dir() -> Result<PathBuf, VaultError> {
 enum RequestError {
     Vault(VaultError),
     HarvestLocked,
+    StepUpRequired(&'static str),
 }
 
 impl From<VaultError> for RequestError {
@@ -1354,6 +1359,16 @@ fn process_request(
                 id,
                 access_kind,
                 |_vault, record| {
+                    let has_password = if record.item_type == ItemType::SecureNote {
+                        record.notes.as_deref().is_some_and(|note| !note.is_empty())
+                    } else {
+                        !record.password.is_empty()
+                    };
+                    let notes = if !reveal && record.item_type == ItemType::SecureNote {
+                        None
+                    } else {
+                        record.notes.clone()
+                    };
                     Ok(ItemView {
                         id,
                         revision: record.revision,
@@ -1361,7 +1376,7 @@ fn process_request(
                         username: record.username.clone(),
                         item_type: record.item_type,
                         subtitle: record.subtitle(),
-                        has_password: !record.password.is_empty(),
+                        has_password,
                         password: reveal.then(|| SensitiveString::new(record.password.as_str())),
                         has_totp: record.totp.is_some(),
                         totp: record
@@ -1384,7 +1399,7 @@ fn process_request(
                             .collect(),
                         password_history_count: record.password_history.len(),
                         url: record.url.clone(),
-                        notes: record.notes.clone(),
+                        notes,
                         updated_at_unix: record.updated_at_unix,
                         folder_id: record.folder_id,
                         favorite: record.favorite,
@@ -1445,11 +1460,18 @@ fn process_request(
             ref custom_fields,
             ref url,
             ref notes,
+            keep_existing_notes,
             folder_id,
             favorite,
             personal_folder_id,
             ref tags,
+            ref step_up_auth,
         } => {
+            let existing_folder =
+                lock_session(inner)?.with_vault(now, |vault| Ok(vault.get_item(&id)?.folder_id))?;
+            if existing_folder.is_none() && folder_id.is_some() {
+                require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
+            }
             let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
                 let existing = vault.get_item(&id)?;
                 if existing.trashed_at_unix.is_some() {
@@ -1459,12 +1481,17 @@ fn process_request(
                     .as_ref()
                     .map(|value| value.as_str())
                     .unwrap_or(existing.password.as_str());
+                let effective_notes = if keep_existing_notes {
+                    existing.notes.clone()
+                } else {
+                    notes.clone()
+                };
                 let mut record = new_record(
                     title.clone(),
                     username.clone(),
                     SensitiveString::new(password),
                     url.clone(),
-                    notes.clone(),
+                    effective_notes,
                     folder_id,
                 )?;
                 record.item_type = item_type;
@@ -1636,17 +1663,30 @@ fn process_request(
             ref notes,
             folder_id,
             parent_id,
+            ref step_up_auth,
         } => {
             validate_filename(filename)?;
             validate_mime_type(mime_type)?;
+            let (existing_folder, effective_folder_id) =
+                lock_session(inner)?.with_vault(now, |vault| {
+                    let existing_file = vault
+                        .list_files()?
+                        .into_iter()
+                        .find(|file| file.id == file_id)
+                        .ok_or(VaultError::FileNotFound(file_id))?;
+                    let effective = if folder_id.is_none()
+                        && let Some(parent) = parent_id
+                    {
+                        vault.get_item(&parent)?.folder_id
+                    } else {
+                        folder_id
+                    };
+                    Ok((existing_file.folder_id, effective))
+                })?;
+            if existing_folder.is_none() && effective_folder_id.is_some() {
+                require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
+            }
             let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
-                let effective_folder_id = if folder_id.is_none()
-                    && let Some(parent) = parent_id
-                {
-                    vault.get_item(&parent)?.folder_id
-                } else {
-                    folder_id
-                };
                 vault.update_file_metadata(
                     &file_id,
                     FileMetadataPatch {
@@ -1802,7 +1842,9 @@ fn process_request(
             ref member_label,
             ref recipient,
             ref out_path,
+            ref step_up_auth,
         } => {
+            require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
             validate_slot_label(member_label)?;
             recipient.to_public_key()?;
             let out_path = validate_new_output(inner, out_path, now)?;
@@ -1823,7 +1865,9 @@ fn process_request(
             folder_id,
             ref member_fingerprint,
             ref out_path,
+            ref step_up_auth,
         } => {
+            require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
             let out_path = validate_new_output(inner, out_path, now)?;
             let bundle = lock_session(inner)?.with_vault_mut(now, |vault| {
                 vault.revoke_folder_member(&folder_id, member_fingerprint)
@@ -2327,6 +2371,7 @@ fn unlock_with_factors(
         keychain: inner.keychain.as_ref(),
         biometric: inner.biometric.as_ref(),
         watcher_paused: Some(&inner.watcher_paused),
+        external_runtime_dir: None,
     };
     {
         let mut session = lock_session(inner)?;
@@ -2442,6 +2487,25 @@ fn unlock_with_biometric(
     })
 }
 
+fn require_human_step_up_for_shared_boundary(
+    inner: &Arc<ServerInner>,
+    step_up_auth: Option<&StepUpAuth>,
+    now: Instant,
+) -> Result<(), RequestError> {
+    match step_up_auth {
+        Some(StepUpAuth::HumanCredentials { credentials }) => {
+            let _verified = verify_human_credentials_for_security_op(inner, credentials, now)?;
+            Ok(())
+        }
+        Some(StepUpAuth::Biometric { .. }) => Err(RequestError::StepUpRequired(
+            "shared-vault membership and item promotion require Master Password verification",
+        )),
+        None => Err(RequestError::StepUpRequired(
+            "human step-up authentication is required for shared-vault boundary changes",
+        )),
+    }
+}
+
 /// Verifies explicit step-up authentication (`Biometric` presence on an enrolled biometric vault,
 /// or `HumanCredentials` with Distress PIN pre-screening) before running full-vault scans or exports.
 fn verify_step_up_auth(
@@ -2450,36 +2514,10 @@ fn verify_step_up_auth(
     purpose: &str,
     now: Instant,
 ) -> Result<(), VaultError> {
-    let active_profile = lock_session(inner)?.active_profile(now)?;
     lock_session(inner)?.with_vault(now, |_| Ok(()))?;
 
     match auth {
         StepUpAuth::HumanCredentials { credentials } => {
-            let effective_default_key = credentials.default_keyfile_path.clone().or_else(|| {
-                let candidate =
-                    default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
-                candidate.is_file().then_some(candidate)
-            });
-            let runtime = DistressRuntime {
-                state_dir: &inner.state_dir,
-                keychain: inner.keychain.as_ref(),
-                biometric: inner.biometric.as_ref(),
-                watcher_paused: Some(&inner.watcher_paused),
-            };
-            {
-                let mut session = lock_session(inner)?;
-                let _ = distress::check_and_execute_distress(
-                    &runtime,
-                    &mut session,
-                    &active_profile.cache_vault_path,
-                    Some(active_profile.data_dir.as_path()),
-                    Some(active_profile.profile_id),
-                    credentials.master_password.as_str(),
-                    &credentials.keyfile_paths,
-                    effective_default_key.as_deref(),
-                    now,
-                )?;
-            }
             let _verified = verify_human_credentials_for_security_op(inner, credentials, now)?;
             Ok(())
         }
@@ -2560,6 +2598,31 @@ fn verify_human_credentials_for_security_op(
     now: Instant,
 ) -> Result<VerifiedHumanCredentials, VaultError> {
     let active_profile = lock_session(inner)?.active_profile(now)?;
+    if !current.master_password.as_str().is_empty() {
+        let effective_default_key = current.default_keyfile_path.clone().or_else(|| {
+            let candidate = default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
+            candidate.is_file().then_some(candidate)
+        });
+        let runtime = DistressRuntime {
+            state_dir: &inner.state_dir,
+            keychain: inner.keychain.as_ref(),
+            biometric: inner.biometric.as_ref(),
+            watcher_paused: Some(&inner.watcher_paused),
+            external_runtime_dir: None,
+        };
+        let mut session = lock_session(inner)?;
+        let _ = distress::check_and_execute_distress(
+            &runtime,
+            &mut session,
+            &active_profile.cache_vault_path,
+            Some(active_profile.data_dir.as_path()),
+            Some(active_profile.profile_id),
+            current.master_password.as_str(),
+            &current.keyfile_paths,
+            effective_default_key.as_deref(),
+            now,
+        )?;
+    }
     let registry = VaultProfileRegistry::load(&inner.state_dir)?;
     for path in &current.keyfile_paths {
         reject_key_path_inside_data_dirs(path, Some(&active_profile.data_dir), &registry)?;
@@ -3453,6 +3516,8 @@ fn revoke_slot(
     });
     if targets_active_slot {
         session.clear_soft_capsule();
+    } else if target_is_biometric {
+        let _ = session.clear_soft_capsule_if_no_enrolled_biometric();
     }
     result?;
     if !target_is_biometric {
@@ -3488,20 +3553,36 @@ fn enroll_biometric(
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let prepared = verified.prepared;
     let human_slot_id = verified.slot.slot_id;
-    let slot_id = lock_session(inner)?.with_vault_mut(now, |vault| {
-        let factors = prepared.factors(Some(human_slot_id))?;
-        enroll_biometric_slot(
-            vault,
-            factors,
-            &inner.state_dir,
-            inner.biometric.as_ref(),
-            device_label,
-            config
+    let human_slot_requires_yubikey = verified.slot.yubikey_config.is_some();
+    let slot_id = {
+        let mut session = lock_session(inner)?;
+        let created = session.with_vault_mut(now, |vault| {
+            let factors = prepared.factors(Some(human_slot_id))?;
+            enroll_biometric_slot(
+                vault,
+                factors,
+                &inner.state_dir,
+                inner.biometric.as_ref(),
+                device_label,
+                config
+                    .as_ref()
+                    .map(|(config, provider)| (config, provider.as_ref())),
+                fresh_kdf_params(inner)?,
+            )
+        })?;
+        let _ = session.refresh_soft_capsule_after_enrollment(
+            human_slot_id,
+            current.master_password.as_str(),
+            prepared.keyfile.as_ref(),
+            current
+                .fido2_pin
                 .as_ref()
-                .map(|(config, provider)| (config, provider.as_ref())),
-            fresh_kdf_params(inner)?,
-        )
-    })?;
+                .map(|pin| SensitiveString::new(pin.as_str())),
+            current.yubikey_serial,
+            human_slot_requires_yubikey,
+        );
+        created
+    };
     Ok(DaemonResponse::BiometricEnrolled { slot_id })
 }
 
@@ -4030,6 +4111,15 @@ fn set_distress_pin(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    if bool::from(
+        pin.as_str()
+            .as_bytes()
+            .ct_eq(current.master_password.as_str().as_bytes()),
+    ) {
+        return Err(VaultError::Crypto(
+            "distress PIN must differ from the Master Password",
+        ));
+    }
     let active_profile = lock_session(inner)?.active_profile(now)?;
     let (vault_path, mut paths) = lock_session(inner)?.protected_paths(now)?;
     paths.push(default_profile_key_path(
@@ -4047,6 +4137,7 @@ fn set_distress_pin(
             .map(|slot| slot.slot_id)
             .collect::<Vec<_>>())
     })?;
+    let kdf_params = fresh_kdf_params(inner)?;
     distress::set_distress_pin(
         &inner.state_dir,
         inner.keychain.as_ref(),
@@ -4054,7 +4145,7 @@ fn set_distress_pin(
         current.master_password.as_str(),
         pin.as_str(),
         shred_vault_headers,
-        inner.kdf_params.clone(),
+        kdf_params,
         slots,
         paths,
     )?;
@@ -4536,29 +4627,36 @@ fn sync_shared_pool(
         .into_iter()
         .map(|(frame, _)| frame)
         .collect::<Vec<_>>();
-    let objects = match coyote_vault_core::sync::open_shared_folder_objects(
+    let mut total = SyncReportView::default();
+    let batch = coyote_vault_core::sync::open_shared_folder_objects_isolated(
         &discovery,
         &folder_id,
         object_bytes,
         &frames,
-    ) {
-        Ok(objects) => objects,
-        Err(_) => {
-            return Ok(SyncReportView {
-                skipped_invalid: 1,
-                ..SyncReportView::default()
-            });
+    )?;
+    if !batch.rejected_object_ids.is_empty() {
+        total.skipped_invalid = total
+            .skipped_invalid
+            .saturating_add(batch.rejected_object_ids.len());
+        record_sync_warning(inner, SYNC_WARNING_INVALID);
+        if let Some(observed) = observed.as_deref_mut() {
+            for id in &batch.rejected_object_ids {
+                if let Some(path) = paths.get(id)
+                    && !path.as_os_str().is_empty()
+                {
+                    transport.mark_object_observed(observed, Some(folder_id), path);
+                }
+            }
         }
-    };
-    let mut total = SyncReportView::default();
-    let mut objects = objects;
+    }
+    let mut objects = batch.objects;
     objects.sort_by_key(|object| {
         (
             object.bundle.recipient_grants.is_empty(),
             object.bundle.key_epoch,
         )
     });
-    let local_epoch = sync_read(inner, now, background, |vault| {
+    let mut local_epoch = sync_read(inner, now, background, |vault| {
         vault
             .shared_folder_record(&folder_id)?
             .shared_folder
@@ -4569,6 +4667,15 @@ fn sync_shared_pool(
     let mut merged_groups = Vec::new();
     for object in objects {
         if object.bundle.key_epoch < local_epoch {
+            if let Some(observed) = observed.as_deref_mut() {
+                for id in &object.object_ids {
+                    if let Some(path) = paths.get(id)
+                        && !path.as_os_str().is_empty()
+                    {
+                        transport.mark_object_observed(observed, Some(folder_id), path);
+                    }
+                }
+            }
             continue;
         }
         let result = sync_write(inner, now, background, |vault| {
@@ -4576,6 +4683,7 @@ fn sync_shared_pool(
         })?;
         match result {
             Ok(report) => {
+                local_epoch = local_epoch.max(object.bundle.key_epoch);
                 accumulate_sync_report(&mut total, report);
                 for id in &object.object_ids {
                     if let Some(path) = paths.get(id)
@@ -4597,9 +4705,29 @@ fn sync_shared_pool(
                     ));
                 }
             }
-            Err(VaultError::AuthenticationFailed) => {}
+            Err(VaultError::AuthenticationFailed) => {
+                if let Some(observed) = observed.as_deref_mut() {
+                    for id in &object.object_ids {
+                        if let Some(path) = paths.get(id)
+                            && !path.as_os_str().is_empty()
+                        {
+                            transport.mark_object_observed(observed, Some(folder_id), path);
+                        }
+                    }
+                }
+            }
             Err(error) if is_invalid_peer_bundle_error(&error) => {
                 total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                record_sync_warning(inner, SYNC_WARNING_INVALID);
+                if let Some(observed) = observed.as_deref_mut() {
+                    for id in &object.object_ids {
+                        if let Some(path) = paths.get(id)
+                            && !path.as_os_str().is_empty()
+                        {
+                            transport.mark_object_observed(observed, Some(folder_id), path);
+                        }
+                    }
+                }
             }
             Err(error) => return Err(error),
         }
@@ -4749,7 +4877,7 @@ fn sync_pool(
     inner: &Arc<ServerInner>,
     sync_dir: &Path,
     background: bool,
-    observed: Option<&mut ObservedPeers>,
+    mut observed: Option<&mut ObservedPeers>,
 ) -> Result<SyncReportView, VaultError> {
     let now = Instant::now();
     flush_sync_capsule(inner, now, background)?;
@@ -4767,7 +4895,7 @@ fn sync_pool(
     let pending = sync_read(inner, now, background, Vault::sync_pending_blob_ids)?;
     let blob_frames = transport.read_blobs(&channel_id, &pending)?;
     let mut skipped_invalid = 0usize;
-    let (incoming, newly_ignored) = if let Some(observed) = observed {
+    let (incoming, newly_ignored) = if let Some(observed) = observed.as_deref_mut() {
         let scan = transport
             .stable_personal_frames(&channel, &applied, &ignored, observed)
             .map_err(|error| sync_io_stage(error, "scan stable personal objects"))?;
@@ -4796,14 +4924,32 @@ fn sync_pool(
             vault.record_sync_ignored_object_ids(&newly_ignored)
         })?;
     }
+    let incoming_paths = incoming
+        .iter()
+        .map(|(frame, path)| (frame.id, path.clone()))
+        .collect::<BTreeMap<_, _>>();
     let valid = incoming
         .into_iter()
         .map(|(frame, _)| frame)
         .collect::<Vec<_>>();
     let in_flight_peer_shard_ids = valid.iter().map(|frame| frame.id).collect::<Vec<_>>();
-    let mut total = sync_write(inner, now, background, |vault| {
-        vault.merge_sync_frames(&valid, &blob_frames)
+    let isolated = sync_write(inner, now, background, |vault| {
+        vault.merge_sync_frames_isolated(&valid, &blob_frames)
     })?;
+    if !isolated.rejected_object_ids.is_empty() {
+        skipped_invalid = skipped_invalid.saturating_add(isolated.rejected_object_ids.len());
+        record_sync_warning(inner, SYNC_WARNING_INVALID);
+        if let Some(observed) = observed {
+            for id in &isolated.rejected_object_ids {
+                if let Some(path) = incoming_paths.get(id)
+                    && !path.as_os_str().is_empty()
+                {
+                    transport.mark_object_observed(observed, None, path);
+                }
+            }
+        }
+    }
+    let mut total = isolated.report;
     let pending = sync_read(inner, now, background, Vault::sync_pending_blob_ids)?;
     let blob_frames = transport.read_blobs(&channel_id, &pending)?;
     let has_empty_pending = sync_read(inner, now, background, |vault| {
@@ -5216,7 +5362,7 @@ fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
 const SYNC_WARNING_TRANSIENT: &str =
     "Some files in your Vault Data Folder could not be read yet. Coyote will retry automatically.";
 /// Objects whose header authenticated but whose contents did not; they were skipped.
-const SYNC_WARNING_INVALID: &str = "Some files in your Vault Data Folder could not be verified and were skipped. They may be damaged or still syncing.";
+const SYNC_WARNING_INVALID: &str = "Some sync data in your Vault Data Folder failed verification and was skipped. Affected files may be damaged or still syncing.";
 /// A sync pass failed authentication while the vault was unlocked.
 const SYNC_WARNING_AUTH: &str =
     "Sync data in your Vault Data Folder failed verification. Your local vault was left unchanged.";
@@ -5224,7 +5370,7 @@ const SYNC_WARNING_AUTH: &str =
 /// Records a non-fatal warning for the current sync pass (see `ServerInner::sync_warning`).
 fn record_sync_warning(inner: &ServerInner, warning: &'static str) {
     if let Ok(mut slot) = inner.sync_warning.lock() {
-        // Prefer the more serious "could not be verified" warning over "retry later".
+        // Prefer the more serious "failed verification" warning over "retry later".
         if slot.is_none() || warning == SYNC_WARNING_INVALID {
             *slot = Some(warning);
         }
@@ -5345,6 +5491,9 @@ fn client_error_to_vault(error: DaemonClientError) -> VaultError {
                 required_object_bytes: extract_update_required_bytes(message).unwrap_or(1_048_576),
             },
             DaemonErrorKind::InvalidInput => VaultError::Crypto("daemon rejected the request"),
+            DaemonErrorKind::StepUpRequired => {
+                VaultError::Crypto("human step-up authentication is required")
+            }
             // Keep the daemon's sanitized, non-secret diagnostic (for example the failing I/O
             // stage) so platform-specific failures are actionable instead of a generic string.
             DaemonErrorKind::Unavailable => VaultError::Io(std::io::Error::other(
@@ -5452,20 +5601,22 @@ fn validate_export_output(
         ));
     }
     let active_data_dir = resolve_with_existing_ancestor(&active_profile.data_dir)?;
-    if path_overlaps_root(&candidate, &active_data_dir) {
+    if path_overlaps_root(&candidate, &active_data_dir)
+        || path_overlaps_root(path, &active_profile.data_dir)
+    {
         return Err(VaultError::Crypto(
             "export destination must be outside your synced Vault Data Folder",
         ));
     }
-    if let Ok(registry) = VaultProfileRegistry::load(&inner.state_dir) {
-        for profile in &registry.profiles {
-            if let Ok(profile_data_dir) = resolve_with_existing_ancestor(&profile.data_dir)
-                && path_overlaps_root(&candidate, &profile_data_dir)
-            {
-                return Err(VaultError::Crypto(
-                    "export destination must be outside your synced Vault Data Folder",
-                ));
-            }
+    let registry = VaultProfileRegistry::load(&inner.state_dir)?;
+    for profile in &registry.profiles {
+        let profile_data_dir = resolve_with_existing_ancestor(&profile.data_dir)?;
+        if path_overlaps_root(&candidate, &profile_data_dir)
+            || path_overlaps_root(path, &profile.data_dir)
+        {
+            return Err(VaultError::Crypto(
+                "export destination must be outside your synced Vault Data Folder",
+            ));
         }
     }
     crate::export_vault::validate_export_extension(&candidate, format)?;
@@ -5477,6 +5628,7 @@ fn validate_new_output(
     path: &Path,
     now: Instant,
 ) -> Result<PathBuf, VaultError> {
+    let active_profile = lock_session(inner)?.active_profile(now)?;
     let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
     if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
@@ -5484,6 +5636,14 @@ fn validate_new_output(
         ));
     }
     let candidate = resolve_with_existing_ancestor(path)?;
+    let active_data_dir = resolve_with_existing_ancestor(&active_profile.data_dir)?;
+    if path_overlaps_root(&candidate, &active_data_dir)
+        || path_overlaps_root(path, &active_profile.data_dir)
+    {
+        return Err(VaultError::Crypto(
+            "output destination must be outside your synced Vault Data Folder",
+        ));
+    }
     if candidate.symlink_metadata().is_ok() {
         return Err(VaultError::Crypto("refusing to overwrite an existing path"));
     }
@@ -5514,6 +5674,7 @@ fn is_protected_path(
 ) -> Result<bool, VaultError> {
     let candidate = resolve_with_existing_ancestor(candidate_raw)?;
     let resolved_vault = resolve_with_existing_ancestor(vault_path)?;
+    let resolved_state = resolve_with_existing_ancestor(&inner.state_dir)?;
     let resolved_bio =
         resolve_with_existing_ancestor(&crate::biometrics::biometric_directory(&inner.state_dir))?;
     let resolved_runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
@@ -5544,21 +5705,31 @@ fn is_protected_path(
         || resolved_vault_sibling_key
             .as_ref()
             .is_some_and(|path| paths_equal(&candidate, path))
+        || path_overlaps_root(&candidate, &resolved_state)
+        || path_overlaps_root(candidate_raw, &inner.state_dir)
         || path_overlaps_root(&candidate, &resolved_bio)
         || path_overlaps_root(&candidate, &resolved_keychain)
         || path_overlaps_root(&candidate, &resolved_distress)
         || path_overlaps_root(&candidate, &resolved_vaults_dir)
         || path_overlaps_root(&candidate, &resolved_keys_dir)
         || path_overlaps_root(&candidate, &resolved_runtime)
+        || path_overlaps_root(candidate_raw, &inner.runtime_dir)
     {
         return Ok(true);
     }
-    if let Ok(registry) = VaultProfileRegistry::load(&inner.state_dir) {
-        for profile in &registry.profiles {
-            let channel_dir = profile.data_dir.join(&profile.blind_channel_id);
-            if path_overlaps_root(&candidate, &channel_dir) {
-                return Ok(true);
-            }
+    let registry = VaultProfileRegistry::load(&inner.state_dir)?;
+    for profile in &registry.profiles {
+        let resolved_data_dir = resolve_with_existing_ancestor(&profile.data_dir)?;
+        if path_overlaps_root(&candidate, &resolved_data_dir)
+            || path_overlaps_root(candidate_raw, &profile.data_dir)
+        {
+            return Ok(true);
+        }
+        let channel_dir = profile.data_dir.join(&profile.blind_channel_id);
+        if path_overlaps_root(&candidate, &channel_dir)
+            || path_overlaps_root(candidate_raw, &channel_dir)
+        {
+            return Ok(true);
         }
     }
     for keyfile in active_keyfiles {

@@ -6,15 +6,39 @@
 
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "macos")]
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::VaultError;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     DISTRESS_PEPPER_SERVICE, KeychainProvider, SystemKeychainProvider, keychain_directory,
 };
+
+const ENCODED_DISTRESS_PEPPER_LEN: usize = 43;
+
+pub(crate) fn encode_distress_pepper(pepper: &[u8; 32]) -> Zeroizing<String> {
+    Zeroizing::new(STANDARD_NO_PAD.encode(pepper))
+}
+
+pub(crate) fn decode_distress_pepper(raw: &[u8]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    let trimmed = raw.trim_ascii();
+    if trimmed.len() != ENCODED_DISTRESS_PEPPER_LEN {
+        return Err(VaultError::InvalidKeyfile(
+            "invalid distress pepper payload length".into(),
+        ));
+    }
+    let decoded = Zeroizing::new(
+        STANDARD_NO_PAD
+            .decode(trimmed)
+            .map_err(|_| VaultError::InvalidKeyfile("invalid distress pepper encoding".into()))?,
+    );
+    let bytes: [u8; 32] = decoded
+        .as_slice()
+        .try_into()
+        .map_err(|_| VaultError::InvalidKeyfile("invalid distress pepper size".into()))?;
+    Ok(Zeroizing::new(bytes))
+}
 
 fn validate_locator(locator_id: &str) -> Result<(), VaultError> {
     if locator_id.len() != 32
@@ -142,7 +166,7 @@ mod platform {
         locator_id: &str,
         pepper: &[u8; 32],
     ) -> Result<(), VaultError> {
-        let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(pepper));
+        let encoded = encode_distress_pepper(pepper);
         let command = Zeroizing::new(format!(
             "add-generic-password -U -s \"{DISTRESS_PEPPER_SERVICE}\" -a \"{locator_id}\" -l \"Coyote Distress Pepper\" -w \"{}\"\n",
             encoded.as_str()
@@ -165,17 +189,7 @@ mod platform {
                 .arg("-w"),
             None,
         )?;
-        let text =
-            std::str::from_utf8(output.as_slice()).map_err(|_| VaultError::AuthenticationFailed)?;
-        let decoded = Zeroizing::new(
-            STANDARD_NO_PAD
-                .decode(text.trim_ascii())
-                .map_err(|_| VaultError::AuthenticationFailed)?,
-        );
-        Ok(Zeroizing::new(
-            <[u8; 32]>::try_from(decoded.as_slice())
-                .map_err(|_| VaultError::AuthenticationFailed)?,
-        ))
+        decode_distress_pepper(output.as_slice())
     }
 
     pub fn delete(_provider: &SystemKeychainProvider, locator_id: &str) -> Result<(), VaultError> {
@@ -183,7 +197,12 @@ mod platform {
             .args(["find-generic-password", "-s", DISTRESS_PEPPER_SERVICE, "-a"])
             .arg(locator_id)
             .output()
-            .is_ok_and(|output| output.status.success());
+            .is_ok_and(|mut output| {
+                let ok = output.status.success();
+                output.stdout.zeroize();
+                output.stderr.zeroize();
+                ok
+            });
         if exists {
             let _ = super::super::command_output(
                 Command::new("/usr/bin/security")
@@ -216,17 +235,15 @@ mod platform {
     ) -> Result<(), VaultError> {
         let directory = keychain_directory(&provider.state_dir);
         super::super::create_private_directory(&directory)?;
+        let encoded = encode_distress_pepper(pepper);
         let entropy = format!("coyote:v1:cnsa2:distress-pepper-dpapi:{locator_id}");
-        let protected = super::super::dpapi_protect(pepper, &entropy)?;
+        let protected = super::super::dpapi_protect(encoded.as_bytes(), &entropy)?;
         let temporary = directory.join(format!(".distress-{}.tmp", uuid::Uuid::new_v4()));
         crate::ipc::write_new_private_file(&temporary, &protected)?;
         let destination = path(provider, locator_id);
-        if destination.exists() {
-            let _ = std::fs::remove_file(&destination);
-        }
-        if let Err(error) = std::fs::rename(&temporary, &destination) {
+        if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
             let _ = super::super::zero_wipe_and_remove_file(&temporary);
-            return Err(VaultError::Io(error));
+            return Err(error);
         }
         Ok(())
     }
@@ -238,10 +255,7 @@ mod platform {
         let encrypted = Zeroizing::new(std::fs::read(path(provider, locator_id))?);
         let entropy = format!("coyote:v1:cnsa2:distress-pepper-dpapi:{locator_id}");
         let plaintext = super::super::dpapi_unprotect(&encrypted, &entropy)?;
-        Ok(Zeroizing::new(
-            <[u8; 32]>::try_from(plaintext.as_slice())
-                .map_err(|_| VaultError::AuthenticationFailed)?,
-        ))
+        decode_distress_pepper(plaintext.as_slice())
     }
 
     pub fn delete(provider: &SystemKeychainProvider, locator_id: &str) -> Result<(), VaultError> {
@@ -263,6 +277,7 @@ mod platform {
         locator_id: &str,
         pepper: &[u8; 32],
     ) -> Result<(), VaultError> {
+        let encoded = encode_distress_pepper(pepper);
         let _ = super::super::command_output(
             Command::new(super::super::linux_secret_tool_bin()?).args([
                 "store",
@@ -272,7 +287,7 @@ mod platform {
                 "account",
                 locator_id,
             ]),
-            Some(pepper),
+            Some(encoded.as_bytes()),
         )?;
         Ok(())
     }
@@ -291,10 +306,7 @@ mod platform {
             ]),
             None,
         )?;
-        Ok(Zeroizing::new(
-            <[u8; 32]>::try_from(output.as_slice())
-                .map_err(|_| VaultError::AuthenticationFailed)?,
-        ))
+        decode_distress_pepper(output.as_slice())
     }
 
     pub fn delete(_provider: &SystemKeychainProvider, locator_id: &str) -> Result<(), VaultError> {
@@ -309,5 +321,41 @@ mod platform {
             None,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ENCODED_DISTRESS_PEPPER_LEN, decode_distress_pepper, encode_distress_pepper};
+
+    #[test]
+    fn distress_pepper_codec_preserves_non_utf8_ctrl_z_nul_and_newlines() {
+        let edge_vector: [u8; 32] = [
+            0x00, 0x1A, 0x0D, 0x0A, 0x80, 0x81, 0xFE, 0xFF, 0x7F, 0x1B, 0x00, 0xC3, 0x28, 0xA0,
+            0xA1, 0xE2, 0x28, 0xA1, 0xF0, 0x28, 0x8C, 0xBC, 0x1A, 0x00, 0x0A, 0x0D, 0x9F, 0xEF,
+            0xBF, 0xBD, 0x5C, 0x22,
+        ];
+        for sample in [[0x00u8; 32], [0xFFu8; 32], edge_vector] {
+            let encoded = encode_distress_pepper(&sample);
+            assert_eq!(encoded.len(), ENCODED_DISTRESS_PEPPER_LEN);
+            assert!(encoded.is_ascii());
+            assert!(!encoded.contains('='));
+            assert_eq!(*decode_distress_pepper(encoded.as_bytes()).unwrap(), sample);
+            let with_crlf = format!("{}\r\n", encoded.as_str());
+            assert_eq!(
+                *decode_distress_pepper(with_crlf.as_bytes()).unwrap(),
+                sample
+            );
+            let with_lf = format!("  {}\n", encoded.as_str());
+            assert_eq!(*decode_distress_pepper(with_lf.as_bytes()).unwrap(), sample);
+        }
+
+        // Reject raw 32-byte binary, 44-byte padded Base64, empty strings, and invalid characters.
+        assert!(decode_distress_pepper(&edge_vector).is_err());
+        let padded = format!("{}=", encode_distress_pepper(&edge_vector).as_str());
+        assert_eq!(padded.len(), 44);
+        assert!(decode_distress_pepper(padded.as_bytes()).is_err());
+        assert!(decode_distress_pepper(b"").is_err());
+        assert!(decode_distress_pepper(&[b'*'; ENCODED_DISTRESS_PEPPER_LEN]).is_err());
     }
 }

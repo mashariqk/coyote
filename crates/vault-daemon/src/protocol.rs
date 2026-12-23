@@ -657,6 +657,7 @@ pub enum DaemonErrorKind {
     Internal,
     UpdateRequired,
     HarvestLocked,
+    StepUpRequired,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -754,10 +755,14 @@ pub enum DaemonRequest {
         custom_fields: Option<Vec<CustomFieldInput>>,
         url: Option<String>,
         notes: Option<String>,
+        #[serde(default)]
+        keep_existing_notes: bool,
         folder_id: Option<Uuid>,
         favorite: bool,
         personal_folder_id: Option<Uuid>,
         tags: Vec<String>,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     DeleteItem {
         id: Uuid,
@@ -797,6 +802,8 @@ pub enum DaemonRequest {
         notes: Option<String>,
         folder_id: Option<Uuid>,
         parent_id: Option<Uuid>,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     ReplaceFileFromPath {
         file_id: Uuid,
@@ -851,6 +858,8 @@ pub enum DaemonRequest {
         member_label: String,
         recipient: RecipientKeyBundle,
         out_path: PathBuf,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     AcceptFolderInviteFromPath {
         input_path: PathBuf,
@@ -859,6 +868,8 @@ pub enum DaemonRequest {
         folder_id: Uuid,
         member_fingerprint: String,
         out_path: PathBuf,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     SyncDataDirectory {
         folder_id: Option<Uuid>,
@@ -1219,6 +1230,7 @@ impl Drop for DaemonRequest {
                 custom_fields,
                 favorite,
                 tags,
+                step_up_auth,
                 ..
             } => {
                 title.zeroize();
@@ -1232,6 +1244,7 @@ impl Drop for DaemonRequest {
                 tags.zeroize();
                 url.zeroize();
                 notes.zeroize();
+                step_up_auth.zeroize();
             }
             Self::AddFileFromPath {
                 filename,
@@ -1247,11 +1260,13 @@ impl Drop for DaemonRequest {
                 filename,
                 mime_type,
                 notes,
+                step_up_auth,
                 ..
             } => {
                 filename.zeroize();
                 mime_type.zeroize();
                 notes.zeroize();
+                step_up_auth.zeroize();
             }
             Self::ReplaceFileFromPath {
                 filename,
@@ -1317,14 +1332,21 @@ impl Drop for DaemonRequest {
             Self::InviteFolderMemberToPath {
                 member_label,
                 recipient,
+                step_up_auth,
                 ..
             } => {
                 member_label.zeroize();
                 zeroize_recipient(recipient);
+                step_up_auth.zeroize();
             }
             Self::RevokeFolderMemberToPath {
-                member_fingerprint, ..
-            } => member_fingerprint.zeroize(),
+                member_fingerprint,
+                step_up_auth,
+                ..
+            } => {
+                member_fingerprint.zeroize();
+                step_up_auth.zeroize();
+            }
             Self::AuditLookout { auth } => auth.zeroize(),
             Self::ExportVaultToPath {
                 auth,

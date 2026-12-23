@@ -1582,23 +1582,13 @@ pub fn import_1pux_from_path(
             ids.insert(vault_uuid, item_uuid, Uuid::new_v4())?;
         }
     }
-    let mut folders = plan_folders(vault, &data, options)?;
+    let folders = plan_folders(vault, &data, options)?;
     let report_folder_count = folders.create.len();
-    if !options.dry_run {
-        for (planned_id, name) in &folders.create {
-            let id = vault.create_personal_folder(name)?;
-            for assigned in folders.folders.values_mut() {
-                if *assigned == Some(*planned_id) {
-                    *assigned = Some(id);
-                }
-            }
-        }
-    }
     let mut report = OnePuxImportReport {
         created_folders: report_folder_count,
         ..OnePuxImportReport::default()
     };
-    let entries = {
+    let mut entries = {
         let mut conversion = Conversion {
             archive: &archive,
             ids: &ids,
@@ -1630,13 +1620,10 @@ pub fn import_1pux_from_path(
                 .flatten()
             {
                 if item_included(vault, item, options) {
-                    entries.push(convert_item(
-                        &mut conversion,
-                        vault_uuid,
-                        vault,
-                        item,
-                        folder_id,
-                    )?);
+                    let converted =
+                        convert_item(&mut conversion, vault_uuid, vault, item, folder_id)?;
+                    converted.1.validate_real_payload()?;
+                    entries.push(converted);
                 }
             }
         }
@@ -1644,6 +1631,20 @@ pub fn import_1pux_from_path(
     };
     report.imported_items = entries.len();
     if !options.dry_run {
+        let mut created_remap = BTreeMap::new();
+        for (planned_id, name) in &folders.create {
+            let id = vault.create_personal_folder(name)?;
+            created_remap.insert(*planned_id, id);
+        }
+        if !created_remap.is_empty() {
+            for (_, record, _) in &mut entries {
+                if let Some(planned) = record.personal_folder_id
+                    && let Some(&actual) = created_remap.get(&planned)
+                {
+                    record.personal_folder_id = Some(actual);
+                }
+            }
+        }
         vault.import_prepared_entries(&entries)?;
     }
     Ok(report)

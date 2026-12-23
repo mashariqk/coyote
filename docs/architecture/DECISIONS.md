@@ -42,7 +42,7 @@ These ADRs lock the current pre-launch architecture. Read them before proposing 
 **Decision:** Sensitive bulk operations require explicit Step-Up; rapid distinct-item secret access triggers blocking, encrypted forensics, and a fresh-unlock requirement.
 **Why:** Possession of an unlocked/soft-locked UI must not silently authorize a full-vault sweep or high-value credential mutation.
 **Why NOT the alternative:** Unattended-session access or a mere presence prompt is weaker than human credential verification or cryptographic biometric slot re-derivation.
-**Scope:** Lookout and KDBX/1PUX/CSV exports accept verified human or biometric Step-Up; credential, slot, recovery, and Distress mutations use the non-biometric human path; TOTP requires explicit reveal/copy.
+**Scope:** Lookout and KDBX/1PUX/CSV exports accept verified human or biometric Step-Up; credential, slot, recovery, Distress, shared-folder membership, and personal-to-shared promotion mutations require the non-biometric human path; TOTP and `SecureNote` bodies require explicit reveal/copy.
 
 ## ADR-007: Thin Tauri bridge and vanilla WebView
 
@@ -50,3 +50,9 @@ These ADRs lock the current pre-launch architecture. Read them before proposing 
 **Why:** Keeping vault state in `coyoted` reduces secret exposure; a small dependency/UI surface makes DOM, CSP, and lifecycle guardrails auditable.
 **Why NOT the alternative:** HTML-string rendering, remote scripts, duplicate handlers, direct SQLite access, or UI-owned DEKs create injection, race, and secret-lifetime risks.
 **UX policy:** Preserve three-pane inspector/composer separation, lock-isolated profile switching, safe background refreshes, and the product name `Lookout`; use plain `Locked`/`Unlocked` labels.
+
+## ADR-008: Self-healing CRDT folder links and fault-isolated blind-pool batches
+
+**Decision:** Unresolved `personal_folder_id` links resolve non-fatally to `None` on user reads and deterministically clear against folder tombstones during merge; blind-pool openers isolate invalid shards/groups without aborting valid groups or deferred partial multi-shard arrivals.
+**Why:** Out-of-order cloud sync delivery and concurrent offline folder deletion vs. item filing must converge without locking out vault open/read paths, and a revoked shared-folder member who still knows `discovery_key` must not be able to stall valid merges or pushes with a poisoned `.bin` shard.
+**Why NOT the alternative:** Failing `scan_metadata` on dangling folder IDs bricks cold open under normal eventual-consistency reordering, wall-clock merge timestamps cause sync ping-pong, and all-or-nothing batch decryption turns one corrupt or malicious shard into a channel denial of service.

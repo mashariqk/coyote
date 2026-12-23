@@ -756,6 +756,22 @@ fn secret_is_empty(secret: &SensitiveString) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+const TRUSTED_LINUX_CLIPBOARD_DIRS: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+    "/run/current-system/sw/bin",
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_trusted_linux_clipboard_binary(program: &str, search_dirs: &[&Path]) -> Option<PathBuf> {
+    search_dirs
+        .iter()
+        .map(|dir| dir.join(program))
+        .find(|candidate| validate_daemon_binary(candidate))
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn linux_clipboard_candidates(
     wayland_display: Option<&std::ffi::OsStr>,
     clearing: bool,
@@ -777,9 +793,17 @@ fn native_clipboard_write(secret: Option<SensitiveString>, _concealed: bool) -> 
         std::env::var_os("WAYLAND_DISPLAY").as_deref(),
         input.as_str().is_empty(),
     );
+    let search_dirs: Vec<&Path> = TRUSTED_LINUX_CLIPBOARD_DIRS
+        .iter()
+        .map(|dir| Path::new(*dir))
+        .collect();
     let mut last_error = None;
     for (program, arguments) in candidates {
-        let mut command = Command::new(program);
+        let Some(binary_path) = resolve_trusted_linux_clipboard_binary(program, &search_dirs)
+        else {
+            continue;
+        };
+        let mut command = Command::new(binary_path);
         command.args(arguments);
         match pipe_clipboard_command(command, input.as_str().as_bytes()) {
             Ok(()) => return Ok(()),
@@ -877,6 +901,17 @@ async fn copy_public_text(state: State<'_, DesktopState>, text: String) -> Resul
             .lock()
             .map_err(|_| "clipboard I/O lock is unavailable".to_owned())?;
         native_clipboard_write(Some(SensitiveString::new(text)), false)?;
+        state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
+        state.clipboard_active.store(false, Ordering::SeqCst);
+        state.clipboard_condvar.notify_all();
+        Ok(())
+    })
+}
+
+/// Disarms any active timed clipboard scrub after a verified public-text fallback write succeeds.
+#[tauri::command]
+async fn disarm_clipboard_timer(state: State<'_, DesktopState>) -> Result<(), String> {
+    desktop_command!(state, {
         state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
         state.clipboard_active.store(false, Ordering::SeqCst);
         state.clipboard_condvar.notify_all();
@@ -2449,7 +2484,7 @@ async fn export_device_key_backup(
             ensure_expected_extension(path(out_path)?, Some("coyote-backup.key")),
             true,
         )?;
-        send(
+        let result = send(
             &state,
             DaemonRequest::ExportDeviceKeyBackup {
                 current: active_credentials(
@@ -2462,7 +2497,11 @@ async fn export_device_key_backup(
                 )?,
                 out_path,
             },
-        )
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -2536,6 +2575,30 @@ async fn add_item(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn optional_human_step_up_from_args(
+    state: &DesktopState,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Option<Vec<PathBuf>>,
+    use_yubikey: Option<bool>,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<Option<coyote_vault_daemon::StepUpAuth>, String> {
+    let Some(current_password) = current_password else {
+        return Ok(None);
+    };
+    Ok(Some(coyote_vault_daemon::StepUpAuth::HumanCredentials {
+        credentials: active_credentials(
+            state,
+            current_password,
+            keyfile_paths.unwrap_or_default(),
+            use_yubikey.unwrap_or(false),
+            yubikey_serial,
+            fido2_pin,
+        )?,
+    }))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn update_item(
@@ -2550,10 +2613,16 @@ async fn update_item(
     custom_fields: Option<Vec<CustomFieldInput>>,
     url: Option<String>,
     notes: Option<String>,
+    keep_existing_notes: Option<bool>,
     folder_id: Option<Uuid>,
     favorite: bool,
     personal_folder_id: Option<Uuid>,
     tags: Vec<String>,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Option<Vec<PathBuf>>,
+    use_yubikey: Option<bool>,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         if details.is_some() || matches!(item_type, ItemType::Login | ItemType::SecureNote) {
@@ -2567,7 +2636,16 @@ async fn update_item(
         validate_tags(&tags)?;
         rich_secret(totp.as_ref(), 2048, false)?;
         let password = password.map(|value| secret(value, true)).transpose()?;
-        send(
+        let step_up_auth = optional_human_step_up_from_args(
+            &state,
+            current_password,
+            keyfile_paths,
+            use_yubikey,
+            yubikey_serial,
+            fido2_pin,
+        )?;
+        let had_step_up = step_up_auth.is_some();
+        let result = send(
             &state,
             DaemonRequest::UpdateItem {
                 id,
@@ -2580,12 +2658,18 @@ async fn update_item(
                 custom_fields,
                 url: optional_single_line_text(url, MAX_TEXT_CHARS)?,
                 notes: optional_text(notes, MAX_TEXT_CHARS)?,
+                keep_existing_notes: keep_existing_notes.unwrap_or(false),
                 folder_id,
                 favorite,
                 personal_folder_id,
                 tags,
+                step_up_auth,
             },
-        )
+        );
+        if result.is_err() && had_step_up {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -2701,7 +2785,7 @@ async fn rotate_recovery_kit(
     fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let response = send(
+        let response = match send(
             &state,
             DaemonRequest::RotateRecoveryKit {
                 current: active_credentials(
@@ -2713,7 +2797,13 @@ async fn rotate_recovery_kit(
                     fido2_pin,
                 )?,
             },
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                scrub_if_session_ended(&state);
+                return Err(error);
+            }
+        };
         if let DaemonResponse::RecoveryKitRotated { ref profile, .. } = response {
             let _ = set_active_profile_context(
                 &state,
@@ -2816,6 +2906,7 @@ async fn save_file(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn update_file(
     state: State<'_, DesktopState>,
     file_id: Uuid,
@@ -2824,9 +2915,23 @@ async fn update_file(
     notes: Option<String>,
     folder_id: Option<Uuid>,
     parent_id: Option<Uuid>,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Option<Vec<PathBuf>>,
+    use_yubikey: Option<bool>,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
+        let step_up_auth = optional_human_step_up_from_args(
+            &state,
+            current_password,
+            keyfile_paths,
+            use_yubikey,
+            yubikey_serial,
+            fido2_pin,
+        )?;
+        let had_step_up = step_up_auth.is_some();
+        let result = send(
             &state,
             DaemonRequest::UpdateFileMetadata {
                 file_id,
@@ -2835,8 +2940,13 @@ async fn update_file(
                 notes: optional_text(notes, MAX_TEXT_CHARS)?,
                 folder_id,
                 parent_id,
+                step_up_auth,
             },
-        )
+        );
+        if result.is_err() && had_step_up {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -2896,23 +3006,80 @@ async fn create_folder(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn invite_folder_member(
     state: State<'_, DesktopState>,
     folder_id: Uuid,
     member_label: String,
     recipient: RecipientKeyBundle,
     out_path: PathBuf,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Option<Vec<PathBuf>>,
+    use_yubikey: Option<bool>,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
+        let step_up_auth = optional_human_step_up_from_args(
+            &state,
+            current_password,
+            keyfile_paths,
+            use_yubikey,
+            yubikey_serial,
+            fido2_pin,
+        )?;
+        let result = send(
             &state,
             DaemonRequest::InviteFolderMemberToPath {
                 folder_id,
                 member_label: required_text(member_label, "member label", 64)?,
                 recipient,
                 out_path: path(out_path)?,
+                step_up_auth,
             },
-        )
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn revoke_folder_member(
+    state: State<'_, DesktopState>,
+    folder_id: Uuid,
+    member_fingerprint: String,
+    out_path: PathBuf,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Option<Vec<PathBuf>>,
+    use_yubikey: Option<bool>,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let step_up_auth = optional_human_step_up_from_args(
+            &state,
+            current_password,
+            keyfile_paths,
+            use_yubikey,
+            yubikey_serial,
+            fido2_pin,
+        )?;
+        let result = send(
+            &state,
+            DaemonRequest::RevokeFolderMemberToPath {
+                folder_id,
+                member_fingerprint: required_text(member_fingerprint, "member fingerprint", 256)?,
+                out_path: path(out_path)?,
+                step_up_auth,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -2952,7 +3119,7 @@ async fn enroll_biometric(
     new_fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let response = send(
+        let response = match send(
             &state,
             DaemonRequest::EnrollBiometricSlot {
                 device_label: required_text(device_label, "device label", 64)?,
@@ -2969,7 +3136,13 @@ async fn enroll_biometric(
                 new_yubikey_serial,
                 new_fido2_pin: new_fido2_pin.map(|pin| secret(pin, true)).transpose()?,
             },
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                scrub_if_session_ended(&state);
+                return Err(error);
+            }
+        };
         if matches!(response, DaemonResponse::BiometricEnrolled { .. }) {
             state.apply_soft_lock_policy(true)?;
         }
@@ -3002,7 +3175,7 @@ async fn add_unlock_slot(
         if let Some(ref candidate) = new_keyfile_path {
             reject_path_inside_data_dirs(&state, candidate, None, "Device Key (.key)")?;
         }
-        send(
+        let result = send(
             &state,
             DaemonRequest::AddUnlockSlot {
                 label: required_text(label, "slot label", 64)?,
@@ -3022,7 +3195,11 @@ async fn add_unlock_slot(
                 new_yubikey_serial,
                 new_fido2_pin: new_fido2_pin.map(|pin| secret(pin, true)).transpose()?,
             },
-        )
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -3040,7 +3217,7 @@ async fn rotate_master_password(
     new_password: SensitiveString,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
+        let result = send(
             &state,
             DaemonRequest::RotateMasterPassword {
                 current: active_credentials(
@@ -3053,7 +3230,11 @@ async fn rotate_master_password(
                 )?,
                 new_password: secret(new_password, false)?,
             },
-        )
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -3071,7 +3252,7 @@ async fn set_distress_pin(
     shred_vault_headers: bool,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
+        let result = send(
             &state,
             DaemonRequest::SetDistressPin {
                 current: active_credentials(
@@ -3085,7 +3266,11 @@ async fn set_distress_pin(
                 distress_pin: secret(distress_pin, true)?,
                 shred_vault_headers,
             },
-        )
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -3101,7 +3286,7 @@ async fn clear_distress_pin(
     fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
+        let result = send(
             &state,
             DaemonRequest::ClearDistressPin {
                 current: active_credentials(
@@ -3113,7 +3298,11 @@ async fn clear_distress_pin(
                     fido2_pin,
                 )?,
             },
-        )
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -3152,7 +3341,13 @@ async fn revoke_slot(
                 current,
             }
         };
-        let response = send(&state, request)?;
+        let response = match send(&state, request) {
+            Ok(response) => response,
+            Err(error) => {
+                scrub_if_session_ended(&state);
+                return Err(error);
+            }
+        };
         if biometric {
             state.apply_soft_lock_policy(false)?;
         }
@@ -3186,7 +3381,7 @@ async fn generate_recovery_qr(
     fido2_pin: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
+        let result = send(
             &state,
             DaemonRequest::GenerateRecoveryQr {
                 current: active_credentials(
@@ -3198,7 +3393,11 @@ async fn generate_recovery_qr(
                     fido2_pin,
                 )?,
             },
-        )
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
     })
 }
 
@@ -3895,6 +4094,7 @@ pub fn run() -> Result<(), tauri::Error> {
             copy_item_secret,
             reveal_item_secret,
             copy_public_text,
+            disarm_clipboard_timer,
             print_window,
             set_quick_access_window,
             save_recovery_png,
@@ -3936,6 +4136,7 @@ pub fn run() -> Result<(), tauri::Error> {
             list_folders,
             create_folder,
             invite_folder_member,
+            revoke_folder_member,
             accept_folder_invite,
             list_slots,
             enroll_biometric,
@@ -4253,6 +4454,48 @@ mod tests {
         let wayland = linux_clipboard_candidates(Some(std::ffi::OsStr::new("wayland-0")), true);
         assert_eq!(wayland.first(), Some(&("wl-copy", &["--clear"][..])));
         assert_eq!(wayland.len(), 3);
+        assert_eq!(
+            super::TRUSTED_LINUX_CLIPBOARD_DIRS,
+            &[
+                "/usr/bin",
+                "/bin",
+                "/usr/local/bin",
+                "/run/current-system/sw/bin",
+            ]
+        );
+
+        let directory = TempDir::new().unwrap();
+        let untrusted = directory.path().join("relative-path");
+        let trusted = directory.path().join("trusted-bin");
+        fs::create_dir_all(&untrusted).unwrap();
+        fs::create_dir_all(&trusted).unwrap();
+        let helper = trusted.join("wl-copy");
+        fs::write(&helper, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            super::resolve_trusted_linux_clipboard_binary("wl-copy", &[untrusted.as_path()]),
+            None
+        );
+        assert_eq!(
+            super::resolve_trusted_linux_clipboard_binary(
+                "wl-copy",
+                &[untrusted.as_path(), trusted.as_path()],
+            ),
+            Some(helper.clone())
+        );
+        #[cfg(unix)]
+        {
+            let link = untrusted.join("wl-copy");
+            std::os::unix::fs::symlink(&helper, &link).unwrap();
+            assert_eq!(
+                super::resolve_trusted_linux_clipboard_binary("wl-copy", &[untrusted.as_path()]),
+                None
+            );
+        }
     }
 
     #[test]

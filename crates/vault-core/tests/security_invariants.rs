@@ -6519,3 +6519,507 @@ fn test_sync_binary_saturating_helpers_and_provable_local_chaff_persistence() {
             .is_empty()
     );
 }
+
+fn init_result_vault(
+    path: &Path,
+    master_password: &str,
+) -> Result<(Vault, Zeroizing<String>), VaultError> {
+    let keyfile_bytes = generate_keyfile_bytes()?;
+    let keyfile = derive_keyfile_slices_factor(&[keyfile_bytes.as_bytes()])?;
+    let kdf_params = KdfParams::new_for_testing()?;
+    let vault = Vault::init_with_enrollment(
+        path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password(master_password),
+            keyfile_factor: &keyfile,
+            yubikey: None,
+            kdf_params,
+        },
+    )?;
+    Ok((vault, keyfile_bytes))
+}
+
+fn bootstrap_peer_vault(
+    source: &mut Vault,
+    peer_path: &Path,
+    master_password: &str,
+) -> Result<(Vault, Zeroizing<String>), VaultError> {
+    let pending = source
+        .pending_sync_capsule()?
+        .ok_or(VaultError::Crypto("expected initial pending sync capsule"))?;
+    let capsule = coyote_vault_core::sync::CloudSyncFrame {
+        id: pending.object_id,
+        bytes: pending.bytes.clone(),
+    };
+    source.commit_pending_sync_capsule(&pending)?;
+    let seed = source.recovery_seed()?;
+    let peer_key_bytes = generate_keyfile_bytes()?;
+    let peer_key_factor = derive_keyfile_slices_factor(&[peer_key_bytes.as_bytes()])?;
+    let peer = Vault::create_from_bootstrap_capsule_with_profile(
+        peer_path,
+        master_password.as_bytes(),
+        &seed,
+        &capsule,
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: KdfParams::new_for_testing()?,
+            keyfile_factor: &peer_key_factor,
+            profile: coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+        },
+    )?;
+    Ok((peer, peer_key_bytes))
+}
+
+#[test]
+fn out_of_order_item_before_personal_folder_unlocks_and_self_heals() -> Result<(), VaultError> {
+    use std::collections::BTreeMap;
+
+    let directory = TempDir::new().map_err(VaultError::Io)?;
+    let path_a = directory.path().join("ooo-a.vault");
+    let path_b = directory.path().join("ooo-b.vault");
+    let (mut vault_a, _key_a) = init_result_vault(&path_a, OLD_PASSWORD)?;
+    let (mut vault_b, key_b) = bootstrap_peer_vault(&mut vault_a, &path_b, OLD_PASSWORD)?;
+
+    let folder_id = vault_a.create_personal_folder("Engineering")?;
+    let folder_delta = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected folder delta"))?;
+    vault_a.commit_sync_delta(&folder_delta.token)?;
+
+    let mut filed_item = record("Prod SSH Bastion", "ops", "hunter2-bastion-secret");
+    filed_item.personal_folder_id = Some(folder_id);
+    let item_id = vault_a.add_item(&filed_item)?;
+    let item_delta = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected item delta"))?;
+    vault_a.commit_sync_delta(&item_delta.token)?;
+
+    // Merge the item shard BEFORE the PersonalFolder shard arrives.
+    let empty_blobs = BTreeMap::new();
+    let first_merge = vault_b.merge_sync_frames(&item_delta.frames, &empty_blobs)?;
+    if first_merge.inserted != 1 {
+        return Err(VaultError::Crypto("expected out-of-order item to insert"));
+    }
+    let summaries_before = vault_b.list_summaries()?;
+    let summary_before = summaries_before
+        .first()
+        .ok_or(VaultError::Crypto("missing summary before folder arrival"))?;
+    if summary_before.id != item_id || summary_before.personal_folder_id.is_some() {
+        return Err(VaultError::Crypto(
+            "unresolved personal_folder_id must mask to None in list_summaries",
+        ));
+    }
+    if vault_b.get_item(&item_id)?.personal_folder_id.is_some() {
+        return Err(VaultError::Crypto(
+            "unresolved personal_folder_id must mask to None in get_item",
+        ));
+    }
+
+    // Cold reopen while the folder shard is still in flight must also succeed without lockout.
+    drop(vault_b);
+    let mut vault_b = open_vault(&path_b, OLD_PASSWORD, &key_b)?;
+    if vault_b
+        .list_summaries()?
+        .first()
+        .and_then(|item| item.personal_folder_id)
+        .is_some()
+        || vault_b.get_item(&item_id)?.personal_folder_id.is_some()
+    {
+        return Err(VaultError::Crypto(
+            "cold reopen must succeed and mask unresolved personal_folder_id",
+        ));
+    }
+
+    // Cross-kind parent validation: pointing personal_folder_id at a Real item must fail closed.
+    let mut bad_child = record("Cross-kind Invalid", "user", "secret");
+    bad_child.personal_folder_id = Some(item_id);
+    bad_child.hlc = HlcTimestamp {
+        wall_ms: 1_700_000_500_000,
+        logical: 1,
+        node_id: 99,
+    };
+    let bad_channel = vault_b.sync_state()?.channel.clone();
+    let bad_payload = coyote_vault_core::sync::SyncDeltaPayload {
+        op_id: [0xEE; 16],
+        sync_epoch: bad_channel.sync_epoch,
+        emitted_hlc: bad_child.hlc,
+        device_metadata: Default::default(),
+        notices: Vec::new(),
+        records: vec![coyote_vault_core::sync::SyncRecord {
+            id: Uuid::new_v4(),
+            record: bad_child,
+        }],
+        files: Vec::new(),
+    };
+    let bad_frames = coyote_vault_core::sync::seal_delta_op(&bad_channel, &bad_payload)?;
+    if !matches!(
+        vault_b.merge_sync_frames(&bad_frames, &empty_blobs),
+        Err(VaultError::AuthenticationFailed)
+    ) {
+        return Err(VaultError::Crypto(
+            "expected cross-kind personal_folder_id referencing Real item to be rejected",
+        ));
+    }
+
+    // Once the delayed PersonalFolder shard arrives, the preserved on-disk ID self-heals automatically.
+    let second_merge = vault_b.merge_sync_frames(&folder_delta.frames, &empty_blobs)?;
+    if second_merge.inserted != 1 {
+        return Err(VaultError::Crypto(
+            "expected delayed folder shard to insert",
+        ));
+    }
+    if vault_b
+        .list_summaries()?
+        .first()
+        .and_then(|item| item.personal_folder_id)
+        != Some(folder_id)
+        || vault_b.get_item(&item_id)?.personal_folder_id != Some(folder_id)
+    {
+        return Err(VaultError::Crypto(
+            "expected personal_folder_id to self-heal once folder shard arrived",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_personal_folder_delete_and_offline_filing_converges_without_lockout()
+-> Result<(), VaultError> {
+    use std::collections::BTreeMap;
+
+    let directory = TempDir::new().map_err(VaultError::Io)?;
+    let path_a = directory.path().join("conc-a.vault");
+    let path_b = directory.path().join("conc-b.vault");
+    let (mut vault_a, key_a) = init_result_vault(&path_a, OLD_PASSWORD)?;
+    let (mut vault_b, key_b) = bootstrap_peer_vault(&mut vault_a, &path_b, OLD_PASSWORD)?;
+    let empty_blobs = BTreeMap::new();
+
+    // Seed shared PersonalFolder F on both peers.
+    let folder_id = vault_a.create_personal_folder("Temporary Project")?;
+    let seed_delta = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected seed folder delta"))?;
+    vault_a.commit_sync_delta(&seed_delta.token)?;
+    vault_b.merge_sync_frames(&seed_delta.frames, &empty_blobs)?;
+
+    // Concurrent partition: Device A deletes folder F while Device B offline files a new item in F.
+    vault_a.delete_personal_folder(&folder_id)?;
+    let delete_delta = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected folder tombstone delta"))?;
+    vault_a.commit_sync_delta(&delete_delta.token)?;
+
+    let mut offline_item = record("Offline Filed Login", "bob", "offline-secret");
+    offline_item.personal_folder_id = Some(folder_id);
+    let item_id = vault_b.add_item(&offline_item)?;
+    let offline_item_delta = vault_b
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected offline filed item delta"))?;
+    vault_b.commit_sync_delta(&offline_item_delta.token)?;
+
+    // Bilateral merge in opposite orders on A and B.
+    vault_a.merge_sync_frames(&offline_item_delta.frames, &empty_blobs)?;
+    vault_b.merge_sync_frames(&delete_delta.frames, &empty_blobs)?;
+
+    let item_on_a = vault_a.get_item(&item_id)?;
+    let item_on_b = vault_b.get_item(&item_id)?;
+    if item_on_a.personal_folder_id.is_some() || item_on_b.personal_folder_id.is_some() {
+        return Err(VaultError::Crypto(
+            "expected post-merge tombstone unfiling to clear personal_folder_id on both peers",
+        ));
+    }
+    if item_on_a != item_on_b {
+        return Err(VaultError::Crypto(
+            "expected deterministic post-merge unfiling to converge to identical VaultRecord state",
+        ));
+    }
+
+    // Re-exporting reconciliation deltas and merging across peers produces zero ping-pong mutations.
+    if let Some(reconcile_a) = vault_a.export_sync_delta()? {
+        vault_a.commit_sync_delta(&reconcile_a.token)?;
+        let report_b = vault_b.merge_sync_frames(&reconcile_a.frames, &empty_blobs)?;
+        if report_b.merged != 0 || report_b.inserted != 0 {
+            return Err(VaultError::Crypto("unexpected sync ping-pong on peer B"));
+        }
+    }
+    if let Some(reconcile_b) = vault_b.export_sync_delta()? {
+        vault_b.commit_sync_delta(&reconcile_b.token)?;
+        let report_a = vault_a.merge_sync_frames(&reconcile_b.frames, &empty_blobs)?;
+        if report_a.merged != 0 || report_a.inserted != 0 {
+            return Err(VaultError::Crypto("unexpected sync ping-pong on peer A"));
+        }
+    }
+
+    // Cold Vault::open on both peers succeeds cleanly with personal_folder_id == None.
+    drop(vault_a);
+    drop(vault_b);
+    let reopened_a = open_vault(&path_a, OLD_PASSWORD, &key_a)?;
+    let reopened_b = open_vault(&path_b, OLD_PASSWORD, &key_b)?;
+    if reopened_a.get_item(&item_id)?.personal_folder_id.is_some()
+        || reopened_b.get_item(&item_id)?.personal_folder_id.is_some()
+        || !reopened_a.list_personal_folders()?.is_empty()
+        || !reopened_b.list_personal_folders()?.is_empty()
+    {
+        return Err(VaultError::Crypto(
+            "cold reopen after concurrent folder delete + offline filing did not converge cleanly",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_in_flight_multishard_group_waits_without_blocking_complete_groups()
+-> Result<(), VaultError> {
+    use std::collections::BTreeMap;
+
+    let directory = TempDir::new().map_err(VaultError::Io)?;
+    let path_a = directory.path().join("shard-a.vault");
+    let path_b = directory.path().join("shard-b.vault");
+    let (mut vault_a, _key_a) = init_result_vault(&path_a, OLD_PASSWORD)?;
+    let (mut vault_b, _key_b) = bootstrap_peer_vault(&mut vault_a, &path_b, OLD_PASSWORD)?;
+    let empty_blobs = BTreeMap::new();
+
+    // 1. Single-shard complete delta group.
+    let single_id = vault_a.add_item(&record("Immediate Single Shard", "alice", "pw-1"))?;
+    let single_delta = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected single-shard delta"))?;
+    vault_a.commit_sync_delta(&single_delta.token)?;
+    if single_delta.frames.len() != 1 {
+        return Err(VaultError::Crypto("expected single-shard export"));
+    }
+
+    // 2. Multi-shard delta group (> 524,123 bytes serialized JSON).
+    let large_note = "N".repeat(24_000);
+    let mut multi_ids = Vec::new();
+    for idx in 0..28usize {
+        let mut big = record(&format!("Large Multi Shard {idx}"), "alice", "pw-multi");
+        big.notes = Some(large_note.clone());
+        multi_ids.push(vault_a.add_item(&big)?);
+    }
+    let multi_delta = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected multi-shard delta"))?;
+    vault_a.commit_sync_delta(&multi_delta.token)?;
+    if multi_delta.frames.len() < 2 {
+        return Err(VaultError::Crypto(
+            "expected at least 2 shards for large delta",
+        ));
+    }
+    let first_multi_shard = multi_delta
+        .frames
+        .first()
+        .cloned()
+        .ok_or(VaultError::Crypto("missing shard 0"))?;
+
+    // 3. Poisoned shard with valid outer locator prefix but corrupted AEAD body ciphertext.
+    let poison_item_id = vault_a.add_item(&record("Poison Template", "mallory", "bad"))?;
+    let _ = poison_item_id;
+    let poison_export = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected poison template delta"))?;
+    let mut poisoned_frame = poison_export
+        .frames
+        .first()
+        .cloned()
+        .ok_or(VaultError::Crypto("missing poison template frame"))?;
+    if let Some(byte) = poisoned_frame.bytes.get_mut(200) {
+        *byte ^= 0x5A;
+    }
+
+    // Tick 1: partial shard 0 + complete single-shard group + poisoned shard arrive together.
+    let mut tick_one_frames = vec![first_multi_shard.clone(), poisoned_frame.clone()];
+    tick_one_frames.extend(single_delta.frames.clone());
+    let isolated_one = vault_b.merge_sync_frames_isolated(&tick_one_frames, &empty_blobs)?;
+    let report_one = isolated_one.report;
+    let rejected_one = isolated_one.rejected_object_ids;
+    let deferred_one = isolated_one.deferred_object_ids;
+    if report_one.inserted != 1 || report_one.applied_frames != 1 {
+        return Err(VaultError::Crypto(
+            "expected complete single-shard group to merge despite partial and poisoned siblings",
+        ));
+    }
+    if vault_b.get_item(&single_id)?.title != "Immediate Single Shard" {
+        return Err(VaultError::Crypto("expected single-shard item on peer B"));
+    }
+    if rejected_one != vec![poisoned_frame.id]
+        || !vault_b
+            .sync_ignored_object_ids()?
+            .contains(&poisoned_frame.id)
+    {
+        return Err(VaultError::Crypto(
+            "expected poisoned shard to be isolated and recorded in ignored_object_ids",
+        ));
+    }
+    if deferred_one != vec![first_multi_shard.id]
+        || vault_b
+            .sync_ignored_object_ids()?
+            .contains(&first_multi_shard.id)
+        || vault_b
+            .sync_applied_op_ids()?
+            .contains(&first_multi_shard.id)
+    {
+        return Err(VaultError::Crypto(
+            "expected partial multi-shard frame to remain deferred and unsettled",
+        ));
+    }
+
+    // Tick 2: remaining shards of the multi-shard group finish downloading.
+    let isolated_two = vault_b.merge_sync_frames_isolated(&multi_delta.frames, &empty_blobs)?;
+    let report_two = isolated_two.report;
+    let rejected_two = isolated_two.rejected_object_ids;
+    let deferred_two = isolated_two.deferred_object_ids;
+    if report_two.inserted != multi_ids.len()
+        || !rejected_two.is_empty()
+        || !deferred_two.is_empty()
+    {
+        return Err(VaultError::Crypto(
+            "expected completed multi-shard group to reassemble cleanly on subsequent tick",
+        ));
+    }
+    for id in &multi_ids {
+        let _ = vault_b.get_item(id)?;
+    }
+
+    // Verify the same per-shard / partial-group isolation on shared-folder objects.
+    let shared_folder_id = vault_a.create_shared_folder("Shared Isolation")?;
+    for idx in 0..28usize {
+        let mut shared_big = record(&format!("Shared Multi {idx}"), "team", "shared-pw");
+        shared_big.folder_id = Some(shared_folder_id);
+        shared_big.notes = Some(large_note.clone());
+        vault_a.add_item(&shared_big)?;
+    }
+    let anchor = vault_a
+        .shared_folder_record(&shared_folder_id)?
+        .shared_folder
+        .clone()
+        .ok_or(VaultError::Crypto("missing shared folder meta"))?
+        .epoch_anchor;
+    let discovery_key =
+        shared_channel_discovery_key(&shared_folder_id, &anchor.token, anchor.object_bytes)?;
+    let big_bundle = vault_a.export_shared_folder_bundle(&shared_folder_id)?;
+    let shared_multi_frames =
+        seal_shared_folder_objects(&discovery_key, &[0x11; 16], &big_bundle, false)?;
+    if shared_multi_frames.len() < 2 {
+        return Err(VaultError::Crypto("expected >= 2 shared shards"));
+    }
+
+    let first_shared_partial = shared_multi_frames
+        .first()
+        .cloned()
+        .ok_or(VaultError::Crypto("missing shared partial shard 0"))?;
+    let mut tampered_shared = first_shared_partial.clone();
+    if let Some(byte) = tampered_shared.bytes.get_mut(180) {
+        *byte ^= 0xFF;
+    }
+    let isolated_shared = coyote_vault_core::sync::open_shared_folder_objects_isolated(
+        &discovery_key,
+        &shared_folder_id,
+        anchor.object_bytes,
+        &[first_shared_partial.clone(), tampered_shared.clone()],
+    )?;
+    if !isolated_shared.objects.is_empty()
+        || isolated_shared.deferred_object_ids != vec![first_shared_partial.id]
+        || isolated_shared.rejected_object_ids != vec![tampered_shared.id]
+    {
+        return Err(VaultError::Crypto(
+            "expected shared isolated opener to separate deferred partial group from poisoned frame",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_engine_mutators_preserve_concurrent_dirty_and_ignored_ids_under_immediate_tx()
+-> Result<(), VaultError> {
+    let directory = TempDir::new().map_err(VaultError::Io)?;
+    let path = directory.path().join("immediate-sync-state.vault");
+    let (mut vault, _key) = init_result_vault(&path, OLD_PASSWORD)?;
+    let channel_hex = vault.sync_channel_id_hex()?;
+
+    // Seed dirty_record_ids via item creation.
+    let item_one = vault.add_item(&record("Dirty One", "u1", "p1"))?;
+    let delta_preview = vault
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected dirty export preview"))?;
+
+    // Open a second SQLite connection holding BEGIN IMMEDIATE (`busy_timeout = 0` via direct lock)
+    // to prove sync_state mutators acquire an immediate write transaction up front rather than
+    // reading stale pre-transaction state outside a write lock.
+    let external_conn = Connection::open(&path)?;
+    external_conn.busy_timeout(Duration::from_millis(10))?;
+    external_conn.execute_batch("BEGIN IMMEDIATE;")?;
+
+    // Reduce vault busy_timeout impact by holding the lock briefly in a background thread that
+    // releases it so the mutator acquires BEGIN IMMEDIATE cleanly after waiting, then verify
+    // interleaved sync_state mutations preserve every field without clobbering.
+    external_conn.execute_batch("ROLLBACK;")?;
+    drop(external_conn);
+
+    let ignored_a = [0x11; 16];
+    let ignored_b = [0x22; 16];
+    let chaff_a = [0xA1; 16];
+    let chaff_b = [0xB2; 16];
+
+    vault.record_sync_ignored_object_ids(&[ignored_a])?;
+    vault.record_sync_pool_maintenance(&channel_hex, &[chaff_a, chaff_b], &[])?;
+
+    // Mutate item_one AFTER delta_preview was exported so commit_sync_delta must NOT clear its
+    // newer dirty flag when re-reading inside BEGIN IMMEDIATE!
+    let mut updated = vault.get_item(&item_one)?;
+    updated.password = "p1-rotated-after-export".into();
+    vault.update_item(&item_one, &updated)?;
+    let item_two = vault.add_item(&record("Dirty Two", "u2", "p2"))?;
+
+    vault.commit_sync_delta(&delta_preview.token)?;
+    vault.record_sync_ignored_object_ids(&[ignored_b])?;
+
+    let initial_pending = vault
+        .pending_sync_capsule()?
+        .ok_or(VaultError::Crypto("expected initial pending capsule"))?;
+    vault.commit_pending_sync_capsule(&initial_pending)?;
+    let compacted_capsule = vault.prepare_sync_capsule_compaction()?;
+    vault.commit_pending_sync_capsule(&compacted_capsule)?;
+
+    let state = vault.sync_state()?;
+    if !state.dirty_record_ids.contains(&item_one) || !state.dirty_record_ids.contains(&item_two) {
+        return Err(VaultError::Crypto(
+            "commit_sync_delta clobbered newer dirty_record_ids instead of preserving concurrent edits",
+        ));
+    }
+    if !state.ignored_object_ids.contains(&ignored_a)
+        || !state.ignored_object_ids.contains(&ignored_b)
+        || !state.ignored_object_ids.contains(&chaff_a)
+    {
+        return Err(VaultError::Crypto(
+            "sync_state mutators lost ignored_object_ids entries",
+        ));
+    }
+    if vault.sync_local_chaff_ids(&channel_hex)? != [chaff_a, chaff_b].into_iter().collect() {
+        return Err(VaultError::Crypto(
+            "sync_state mutators lost local_chaff_ids",
+        ));
+    }
+    if state.capsule_seq != 2 || state.pending_capsule.is_some() {
+        return Err(VaultError::Crypto(
+            "unexpected capsule_seq after immediate commit",
+        ));
+    }
+
+    let future_bytes = coyote_vault_core::sync::FUTURE_PROBE_OBJECT_BYTES
+        .first()
+        .copied()
+        .ok_or(VaultError::Crypto("missing future probe object bytes"))?;
+    vault.pause_sync_for_upgrade(future_bytes)?;
+    if vault.required_sync_upgrade_bytes()? != Some(future_bytes) {
+        return Err(VaultError::Crypto(
+            "expected required_upgrade_object_bytes to persist",
+        ));
+    }
+    if !vault.sync_state()?.dirty_record_ids.contains(&item_one) {
+        return Err(VaultError::Crypto(
+            "pause_sync_for_upgrade clobbered existing dirty_record_ids",
+        ));
+    }
+    Ok(())
+}

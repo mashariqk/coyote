@@ -1391,10 +1391,12 @@ function createTauriHarness(doc) {
         return { items: state.items.map((item) => ({ ...item })) };
       case "get_item": {
         const found = state.items.find((entry) => entry.id === args.id) || state.items[0];
+        const isSecureNote = found.item_type === "secure_note";
         return {
           item: {
             ...found,
-            password: args.reveal ? "revealed-item-secret" : null,
+            password: args.reveal && !isSecureNote ? "revealed-item-secret" : null,
+            notes: isSecureNote ? (args.reveal ? found.notes : null) : found.notes,
             totp: args.reveal ? "JBSWY3DPEHPK3PXP" : null,
           },
         };
@@ -1438,6 +1440,7 @@ function createTauriHarness(doc) {
       case "revoke_slot":
       case "clear_clipboard":
       case "copy_public_text":
+      case "disarm_clipboard_timer":
       case "print_window":
       case "set_quick_access_window":
       case "reveal_in_folder":
@@ -1487,6 +1490,7 @@ function createTauriHarness(doc) {
       case "create_folder":
         return { folder_id: "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd" };
       case "invite_folder_member":
+      case "revoke_folder_member":
         return { path: args.outPath };
       case "accept_folder_invite":
         return { folder_id: state.sharedFolders[0].folder_id };
@@ -1507,6 +1511,11 @@ function createTauriHarness(doc) {
           keyfile_path: args.newKeyfilePath || null,
         };
       case "rotate_master_password":
+        if (state.distressLockNextSecurityOp) {
+          state.distressLockNextSecurityOp = false;
+          state.sessionState = "cold_locked";
+          throw new Error("authentication failed or vault data tampered");
+        }
         return { slot_id: state.slots[0].slot_id };
       case "inspect_recovery_qr":
         return {
@@ -2055,7 +2064,157 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   byId("invite-label").value = "Sam";
   byId("invite-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
-  assert.ok(harness.calls.some((c) => c.cmd === "invite_folder_member"));
+  assert.equal(byId("shared-step-up-modal").hidden, false);
+  assert.equal(
+    byId("current-auth-fields").closest("#shared-step-up-form"),
+    byId("shared-step-up-form")
+  );
+  byId("current-password").value = "correct horse battery staple";
+  byId("shared-step-up-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("shared-step-up-modal").hidden, true);
+  assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+  assert.ok(
+    harness.calls.some(
+      (c) =>
+        c.cmd === "invite_folder_member" &&
+        c.args.currentPassword === "correct horse battery staple"
+    )
+  );
+
+  // Member revocation also requires human step-up confirmation via #shared-step-up-modal
+  document.querySelector('[data-target="revoke-member-output"][data-picker="save"]').click();
+  await harness.flushAsync();
+  byId("revoke-member-fingerprint").value = "0123456789abcdef0123456789abcdef";
+  byId("revoke-member-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("shared-step-up-modal").hidden, false);
+  byId("current-password").value = "correct horse battery staple";
+  byId("shared-step-up-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("shared-step-up-modal").hidden, true);
+  assert.ok(
+    harness.calls.some(
+      (c) =>
+        c.cmd === "revoke_folder_member" &&
+        c.args.currentPassword === "correct horse battery staple"
+    )
+  );
+
+  // 6b. SecureNote unrevealed redaction, keepExistingNotes preservation, Large Type concealed copy, and personal-to-shared item promotion step-up
+  harness.state.items.push({
+    id: "abab1212-1212-4212-8212-abab12121212",
+    revision: 1,
+    title: "Recovery Phrase Note",
+    username: "",
+    item_type: "secure_note",
+    subtitle: "Note",
+    has_password: true,
+    has_totp: false,
+    password_history_count: 0,
+    url: null,
+    notes: "top-secret-seed-words",
+    updated_at_unix: 1700000990,
+    folder_id: null,
+    favorite: false,
+    personal_folder_id: null,
+    tags: [],
+    trashed_at_unix: null,
+    attachment_count: 0,
+    linked_item_ids: [],
+    custom_fields: [],
+    details: null,
+  });
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  await harness.invoke("list_items", { folderId: null });
+  byId("sort-items").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  const noteRow = document.querySelector('[data-item-id="abab1212-1212-4212-8212-abab12121212"]');
+  assert.ok(noteRow, "Expected SecureNote row in #item-list");
+  noteRow.click();
+  await harness.flushAsync();
+  assert.equal(byId("item-notes").value, "", "Unrevealed SecureNote must keep #item-notes empty");
+  assert.equal(byId("item-notes").dataset.present, "true");
+
+  // Large Type on SecureNote uses concealed copy_secret rather than copy_public_text
+  byId("inspector-more-button").click();
+  byId("large-type-menu").click();
+  await harness.flushAsync();
+  assert.equal(byId("large-type-modal").hidden, false);
+  const secretCopiesBeforeLt = harness.calls.filter((c) => c.cmd === "copy_secret").length;
+  const publicCopiesBeforeLt = harness.calls.filter((c) => c.cmd === "copy_public_text").length;
+  byId("large-type-copy").click();
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "copy_secret").length, secretCopiesBeforeLt + 1);
+  assert.equal(harness.calls.filter((c) => c.cmd === "copy_public_text").length, publicCopiesBeforeLt);
+  assert.equal(byId("clipboard-timer-pill").hidden, false);
+  byId("large-type-modal").querySelector("[data-close-modal]").click();
+
+  // Public copy hides active clipboard countdown pill only after succeeding
+  byId("copy-item-id").click();
+  await harness.flushAsync();
+  assert.equal(byId("clipboard-timer-pill").hidden, true);
+
+  // Metadata edit on unrevealed SecureNote sends keepExistingNotes: true, and promoting to Shared Vault requires human step-up
+  byId("edit-item").click();
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-folder").disabled, false);
+  byId("item-title").value = "Recovery Phrase Note Renamed";
+  byId("item-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.ok(
+    harness.calls.some(
+      (c) =>
+        c.cmd === "update_item" &&
+        c.args.id === "abab1212-1212-4212-8212-abab12121212" &&
+        c.args.keepExistingNotes === true &&
+        c.args.notes === null
+    )
+  );
+  byId("edit-item").click();
+  byId("item-folder").value = harness.state.sharedFolders[0].folder_id;
+  byId("item-folder").dispatchEvent(new DomEvent("change"));
+  byId("item-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("shared-step-up-modal").hidden, false);
+  byId("current-password").value = "correct horse battery staple";
+  byId("shared-step-up-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("shared-step-up-modal").hidden, true);
+  assert.ok(
+    harness.calls.some(
+      (c) =>
+        c.cmd === "update_item" &&
+        c.args.id === "abab1212-1212-4212-8212-abab12121212" &&
+        c.args.folderId === harness.state.sharedFolders[0].folder_id &&
+        c.args.currentPassword === "correct horse battery staple"
+    )
+  );
+
+  // Entering Distress PIN in an unlocked security modal immediately parks #current-auth-fields, scrubs DOM, and switches to Lock screen
+  document.querySelector('[data-view="security"]').click();
+  byId("rotate-password-open").click();
+  assert.equal(byId("rotate-password-modal").hidden, false);
+  harness.state.distressLockNextSecurityOp = true;
+  byId("rotate-new-password").value = "another-passphrase-1234";
+  byId("rotate-confirm-password").value = "another-passphrase-1234";
+  byId("current-password").value = "7391";
+  byId("rotate-password-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.equal(byId("rotate-password-modal").hidden, true);
+  assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+  assert.equal(byId("auth-view").hidden, false);
+  assert.equal(byId("vault-switcher").hidden, true);
+
+  // Unlock again to continue remaining workspace checks
+  byId("show-password-unlock").click();
+  byId("unlock-password").value = "correct horse battery staple";
+  byId("unlock-submit").click();
+  await harness.flushAsync();
 
   // 7. Lookout View requires explicit Step-Up Auth (never auto-runs on view switch)
   const lookoutCallsBeforeSwitch = harness.calls.filter((c) => c.cmd === "audit_lookout").length;

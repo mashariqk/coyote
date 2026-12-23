@@ -1976,6 +1976,231 @@ fn validate_records(
     Ok(())
 }
 
+/// Output of fault-isolated batch opening of personal `0x02` / `0x03` blind sync frames.
+#[derive(Default)]
+pub struct PersonalBatchOpenOutput {
+    pub objects: Vec<PersonalSyncObject>,
+    pub rejected_object_ids: Vec<[u8; 16]>,
+    pub deferred_object_ids: Vec<[u8; 16]>,
+}
+
+/// Output of fault-isolated batch opening of shared-folder `0x05` / `0x06` blind sync frames.
+#[derive(Default)]
+pub struct SharedBatchOpenOutput {
+    pub objects: Vec<SharedSyncObject>,
+    pub rejected_object_ids: Vec<[u8; 16]>,
+    pub deferred_object_ids: Vec<[u8; 16]>,
+}
+
+struct IsolatedReassembly {
+    groups: Vec<ReassembledGroup>,
+    rejected_object_ids: Vec<[u8; 16]>,
+    deferred_object_ids: Vec<[u8; 16]>,
+}
+
+fn reassemble_isolated<'a>(shards: Vec<OpenShard<'a>>) -> IsolatedReassembly {
+    let mut by_group = BTreeMap::<(u8, [u8; 16]), Vec<OpenShard<'a>>>::new();
+    for shard in shards {
+        by_group
+            .entry((shard.kind, shard.group_id))
+            .or_default()
+            .push(shard);
+    }
+    let mut groups = Vec::new();
+    let mut rejected_object_ids = Vec::new();
+    let mut deferred_object_ids = Vec::new();
+    for ((kind, group_id), mut group_shards) in by_group {
+        let Some(first) = group_shards.first() else {
+            continue;
+        };
+        let shard_count = first.shard_count;
+        let whole_sha384 = first.whole_sha384;
+        let mut seen_indices = BTreeSet::new();
+        let mut seen_frames = BTreeSet::new();
+        let mut conflicted = false;
+        for shard in &group_shards {
+            if shard.shard_count != shard_count
+                || !bool::from(shard.whole_sha384.ct_eq(&whole_sha384))
+                || !seen_indices.insert(shard.shard_index)
+                || !seen_frames.insert(shard.frame.id)
+            {
+                conflicted = true;
+                break;
+            }
+        }
+        if conflicted {
+            rejected_object_ids.extend(group_shards.into_iter().map(|shard| shard.frame.id));
+            continue;
+        }
+        if group_shards.len() < usize::from(shard_count) {
+            deferred_object_ids.extend(group_shards.into_iter().map(|shard| shard.frame.id));
+            continue;
+        }
+        if group_shards.len() > usize::from(shard_count) {
+            rejected_object_ids.extend(group_shards.into_iter().map(|shard| shard.frame.id));
+            continue;
+        }
+        group_shards.sort_by_key(|shard| shard.shard_index);
+        let mut payload = Zeroizing::new(Vec::new());
+        let mut object_ids = Vec::with_capacity(group_shards.len());
+        let mut invalid = false;
+        for (index, shard) in group_shards.into_iter().enumerate() {
+            object_ids.push(shard.frame.id);
+            if invalid {
+                continue;
+            }
+            if usize::from(shard.shard_index) != index {
+                invalid = true;
+                continue;
+            }
+            let Some(next) = payload.len().checked_add(shard.slice.len()) else {
+                invalid = true;
+                continue;
+            };
+            if next > MAX_CHECKPOINT_BYTES {
+                invalid = true;
+                continue;
+            }
+            payload.extend_from_slice(&shard.slice);
+        }
+        if invalid {
+            rejected_object_ids.extend(object_ids);
+            continue;
+        }
+        let digest = Sha384::digest(payload.as_slice());
+        if !bool::from(digest.as_slice().ct_eq(&whole_sha384)) {
+            rejected_object_ids.extend(object_ids);
+            continue;
+        }
+        groups.push(ReassembledGroup {
+            kind,
+            group_id,
+            object_ids,
+            payload,
+        });
+    }
+    IsolatedReassembly {
+        groups,
+        rejected_object_ids,
+        deferred_object_ids,
+    }
+}
+
+fn decode_personal_group(
+    channel: &SyncChannelSecrets,
+    group: ReassembledGroup,
+) -> Result<PersonalSyncObject, Vec<[u8; 16]>> {
+    let kind = group.kind;
+    let group_id = group.group_id;
+    let object_ids = group.object_ids;
+    let serialized = group.payload;
+    match kind {
+        0x02 => {
+            if serialized.len() > MAX_DELTA_OP_BYTES {
+                return Err(object_ids);
+            }
+            let Ok(payload) = serde_json::from_slice::<SyncDeltaPayload>(&serialized) else {
+                return Err(object_ids);
+            };
+            if payload.op_id != group_id
+                || payload.sync_epoch != channel.sync_epoch
+                || payload.notices.len() > 16
+                || payload.device_metadata.validate().is_err()
+                || validate_records(channel.object_bytes, &payload.records, &payload.files).is_err()
+            {
+                return Err(object_ids);
+            }
+            Ok(PersonalSyncObject::Delta {
+                object_ids,
+                payload,
+            })
+        }
+        0x03 => {
+            let Ok(payload) = serde_json::from_slice::<SyncCheckpointPayload>(&serialized) else {
+                return Err(object_ids);
+            };
+            if payload.checkpoint_id != group_id
+                || payload.sync_epoch != channel.sync_epoch
+                || payload.superseded_group_ids.len() > MAX_APPLIED_OP_IDS
+                || payload.notices.len() > 16
+                || payload.device_metadata.validate().is_err()
+                || validate_records(channel.object_bytes, &payload.records, &payload.files).is_err()
+            {
+                return Err(object_ids);
+            }
+            Ok(PersonalSyncObject::Checkpoint {
+                object_ids,
+                payload,
+            })
+        }
+        _ => Err(object_ids),
+    }
+}
+
+fn decode_shared_group(
+    folder_id: &Uuid,
+    object_bytes: u32,
+    group: ReassembledGroup,
+) -> Result<SharedSyncObject, Vec<[u8; 16]>> {
+    let kind = group.kind;
+    let group_id = group.group_id;
+    let object_ids = group.object_ids;
+    let serialized = group.payload;
+    if !matches!(kind, 0x05 | 0x06) || serialized.len() > MAX_CHECKPOINT_BYTES {
+        return Err(object_ids);
+    }
+    let Ok(bundle) = serde_json::from_slice::<crate::sharing::SharedFolderSyncBundle>(&serialized)
+    else {
+        return Err(object_ids);
+    };
+    if bundle.version != crate::storage::FORMAT_VERSION
+        || bundle.object_bytes != object_bytes
+        || &bundle.folder_id != folder_id
+        || bundle.key_epoch == 0
+        || bundle.recipient_grants.len() > crate::sharing::MAX_FOLDER_MEMBERS + 1
+    {
+        return Err(object_ids);
+    }
+    Ok(SharedSyncObject {
+        group_id,
+        object_ids,
+        checkpoint: kind == 0x06,
+        bundle,
+    })
+}
+
+/// Decrypts and reassembles personal delta (`0x02`) and checkpoint (`0x03`) groups with per-shard
+/// and per-group fault isolation so malformed/poisoned frames and in-flight partial multi-shard
+/// groups never block valid peer groups.
+pub fn open_personal_objects_isolated(
+    channel: &SyncChannelSecrets,
+    frames: &[CloudSyncFrame],
+) -> Result<PersonalBatchOpenOutput, VaultError> {
+    ensure_supported_object_bytes(channel.object_bytes)?;
+    let mut shards = Vec::new();
+    let mut rejected_object_ids = Vec::new();
+    for frame in frames {
+        match open_personal_shard(channel, frame) {
+            Ok(shard) => shards.push(shard),
+            Err(_) => rejected_object_ids.push(frame.id),
+        }
+    }
+    let reassembled = reassemble_isolated(shards);
+    rejected_object_ids.extend(reassembled.rejected_object_ids);
+    let mut objects = Vec::new();
+    for group in reassembled.groups {
+        match decode_personal_group(channel, group) {
+            Ok(object) => objects.push(object),
+            Err(failed_ids) => rejected_object_ids.extend(failed_ids),
+        }
+    }
+    Ok(PersonalBatchOpenOutput {
+        objects,
+        rejected_object_ids,
+        deferred_object_ids: reassembled.deferred_object_ids,
+    })
+}
+
 /// Decrypts and reassembles complete personal delta (`0x02`) and checkpoint (`0x03`) groups.
 pub fn open_personal_objects(
     channel: &SyncChannelSecrets,
@@ -2335,6 +2560,40 @@ pub fn seal_shared_folder_objects(
         )?);
     }
     Ok(frames)
+}
+
+/// Opens and reassembles sharded `0x05` / `0x06` shared-folder objects with per-shard and
+/// per-group fault isolation so poisoned shards (for example planted by a revoked member who
+/// retains `discovery_key`) and in-flight partial multi-shard groups never block valid bundles.
+pub fn open_shared_folder_objects_isolated(
+    discovery_key: &[u8; 32],
+    folder_id: &Uuid,
+    object_bytes: u32,
+    frames: &[CloudSyncFrame],
+) -> Result<SharedBatchOpenOutput, VaultError> {
+    ensure_supported_object_bytes(object_bytes)?;
+    let mut shards = Vec::new();
+    let mut rejected_object_ids = Vec::new();
+    for frame in frames {
+        match open_shared_shard(discovery_key, folder_id, object_bytes, frame) {
+            Ok(shard) => shards.push(shard),
+            Err(_) => rejected_object_ids.push(frame.id),
+        }
+    }
+    let reassembled = reassemble_isolated(shards);
+    rejected_object_ids.extend(reassembled.rejected_object_ids);
+    let mut objects = Vec::new();
+    for group in reassembled.groups {
+        match decode_shared_group(folder_id, object_bytes, group) {
+            Ok(object) => objects.push(object),
+            Err(failed_ids) => rejected_object_ids.extend(failed_ids),
+        }
+    }
+    Ok(SharedBatchOpenOutput {
+        objects,
+        rejected_object_ids,
+        deferred_object_ids: reassembled.deferred_object_ids,
+    })
 }
 
 /// Opens and reassembles sharded `0x05` / `0x06` shared-folder objects for `object_bytes`.

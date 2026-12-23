@@ -192,7 +192,12 @@ impl KeychainProvider for SystemKeychainProvider {
         Command::new("/usr/bin/security")
             .arg("default-keychain")
             .output()
-            .is_ok_and(|output| output.status.success() && !output.stdout.trim_ascii().is_empty())
+            .is_ok_and(|mut output| {
+                let ok = output.status.success() && !output.stdout.trim_ascii().is_empty();
+                output.stdout.zeroize();
+                output.stderr.zeroize();
+                ok
+            })
     }
 
     fn has_slot_key(&self, slot_id: &Uuid) -> bool {
@@ -200,7 +205,12 @@ impl KeychainProvider for SystemKeychainProvider {
             .args(["find-generic-password", "-s", SLOT_KEY_SERVICE, "-a"])
             .arg(slot_id.to_string())
             .output()
-            .is_ok_and(|output| output.status.success())
+            .is_ok_and(|mut output| {
+                let ok = output.status.success();
+                output.stdout.zeroize();
+                output.stderr.zeroize();
+                ok
+            })
     }
 
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
@@ -282,7 +292,12 @@ impl KeychainProvider for SystemKeychainProvider {
                 "default",
             ])
             .output()
-            .is_ok_and(|output| output.status.success());
+            .is_ok_and(|mut output| {
+                let ok = output.status.success();
+                output.stdout.zeroize();
+                output.stderr.zeroize();
+                ok
+            });
         if !exists {
             return Ok(());
         }
@@ -395,9 +410,9 @@ impl KeychainProvider for SystemKeychainProvider {
         let temporary = directory.join(format!("{}.tmp", Uuid::new_v4()));
         write_new_private_file(&temporary, protected.as_slice())?;
         let destination = slot_blob_path(&self.state_dir, slot_id);
-        if let Err(error) = std::fs::rename(&temporary, &destination) {
+        if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
             let _ = zero_wipe_and_remove_file(&temporary);
-            return Err(VaultError::Io(error));
+            return Err(error);
         }
         verify_stored_material(self, slot_id, &canonical)
     }
@@ -427,9 +442,9 @@ impl KeychainProvider for SystemKeychainProvider {
         let temporary = directory.join(format!("{}.tmp", Uuid::new_v4()));
         write_new_private_file(&temporary, protected.as_slice())?;
         let destination = relay_token_path(&self.state_dir);
-        if let Err(error) = std::fs::rename(&temporary, &destination) {
+        if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
             let _ = zero_wipe_and_remove_file(&temporary);
-            return Err(VaultError::Io(error));
+            return Err(error);
         }
         verify_stored_relay_token(self, &canonical)
     }
@@ -493,8 +508,11 @@ impl KeychainProvider for SystemKeychainProvider {
                     MISSING_SLOT,
                 ])
                 .output()
-                .is_ok_and(|output| {
-                    output.status.success() || output.stderr.trim_ascii().is_empty()
+                .is_ok_and(|mut output| {
+                    let ok = output.status.success() || output.stderr.trim_ascii().is_empty();
+                    output.stdout.zeroize();
+                    output.stderr.zeroize();
+                    ok
                 });
         if ok {
             self.verified_available.store(true, Ordering::SeqCst);

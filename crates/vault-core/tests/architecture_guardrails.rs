@@ -484,13 +484,19 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             "missing shared path helper: {helper}"
         );
     }
+    let protocol_source =
+        fs::read_to_string(root.join("crates/vault-daemon/src/protocol.rs")).unwrap();
+    assert!(protocol_source.contains("StepUpRequired"));
     let ipc_source = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
     assert!(!ipc_source.contains("resolve_path_preserving_leaf"));
+    assert!(ipc_source.contains("require_human_step_up_for_shared_boundary"));
     let cli_source = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
     assert!(!cli_source.contains("fn resolve_with_existing_ancestor"));
     let bridge = fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
     assert!(!bridge.contains("fn path_starts_with"));
     assert!(!bridge.contains("fn path_overlaps_root"));
+    assert!(bridge.contains("TRUSTED_LINUX_CLIPBOARD_DIRS"));
+    assert!(bridge.contains("resolve_trusted_linux_clipboard_binary"));
     assert!(bridge.contains("tauri::WindowEvent::CloseRequested"));
     assert!(bridge.contains("tauri::RunEvent::Reopen"));
     assert!(
@@ -572,6 +578,8 @@ fn test_frontend_module_structure_and_consumer_features() {
         "quick-access-modal",
         "lookout-view",
         "clipboard-timer-pill",
+        "shared-step-up-modal",
+        "toggle-item-notes",
     ] {
         assert!(ids.contains(id), "missing consumer surface: {id}");
     }

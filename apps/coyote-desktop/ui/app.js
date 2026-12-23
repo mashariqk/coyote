@@ -70,6 +70,7 @@ let largeTypeState = null;
 let currentTags = [];
 let recoveryValidationGeneration = 0;
 let onboardingRecoveryQr = null;
+let pendingSharedStepUp = null;
 
 // --- Notifications & Input Helpers ---
 
@@ -286,8 +287,19 @@ function renderTypeFields() {
   byId("item-url-row").hidden = !["login", "api_credential"].includes(type);
   byId("item-url-label").textContent = type === "api_credential" ? "Endpoint / Host" : "Website or URL";
   byId("item-url").placeholder = type === "api_credential" ? "api.example.com" : "example.com";
-  byId("item-notes").rows = type === "secure_note" ? 10 : 5;
-  byId("copy-note").hidden = type !== "secure_note";
+  const isSecureNote = type === "secure_note";
+  byId("item-notes").rows = isSecureNote ? 10 : 5;
+  byId("copy-note").hidden = !isSecureNote;
+  byId("toggle-item-notes").hidden = !isSecureNote;
+  if (!isSecureNote) {
+    byId("item-notes").classList.remove("concealed");
+    if (!byId("item-notes").placeholder || byId("item-notes").placeholder.includes("••••••••••••")) {
+      byId("item-notes").placeholder = "Optional";
+    }
+  } else if (currentItem?.item_type === "secure_note" && byId("item-notes").dataset.present === "true" && !byId("item-notes").value) {
+    byId("item-notes").classList.add("concealed");
+    byId("item-notes").placeholder = "•••••••••••• (stored — click the eye icon or type to replace)";
+  }
   renderOrganizationControls();
 }
 
@@ -805,7 +817,7 @@ function populateLocationSelects() {
   const activeItems = allItems.filter((item) => item.trashed_at_unix == null);
   const folders = allFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }));
   for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal · Not shared" }, ...folders]);
-  for (const id of ["invite-folder", "folder-sync-id"]) fillSelect(id, folders);
+  for (const id of ["invite-folder", "folder-sync-id", "revoke-member-folder"]) fillSelect(id, folders);
   fillSelect("item-personal-folder", [{ value: "", label: "All Items · Unfiled" }, ...allPersonalFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }))]);
   fillSelect("file-parent", [{ value: "", label: "Standalone file (not attached)" }, ...activeItems.map((item) => ({ value: item.id, label: `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}` }))]);
   syncFileFolderLock();
@@ -882,13 +894,23 @@ function fillCurrentItemForm() {
   byId("item-type").value = currentItem.item_type;
   byId("item-username").value = currentItem.username;
   byId("item-url").value = currentItem.url || "";
-  byId("item-notes").value = currentItem.notes || "";
+  if (currentItem.item_type === "secure_note") {
+    setSecretField("item-notes", currentItem.notes, currentItem.has_password || Boolean(currentItem.notes));
+    if (!currentItem.notes && currentItem.has_password) {
+      byId("item-notes").placeholder = "•••••••••••• (stored — click the eye icon or type to replace)";
+    }
+  } else {
+    byId("item-notes").value = currentItem.notes || "";
+    byId("item-notes").dataset.present = "false";
+    delete byId("item-notes").dataset.dirty;
+    byId("item-notes").placeholder = "Optional";
+  }
   byId("item-folder").value = currentItem.folder_id || "";
   byId("item-favorite").checked = Boolean(currentItem.favorite);
   byId("item-personal-folder").value = currentItem.personal_folder_id || "";
   setTagChips(currentItem.tags || []);
   const lockedToSharedFolder = Boolean(currentItem.folder_id);
-  byId("item-folder").disabled = true;
+  byId("item-folder").disabled = lockedToSharedFolder;
   byId("item-folder").title = lockedToSharedFolder
     ? "Shared-folder items stay in their folder; delete and re-add to move out."
     : "";
@@ -1477,6 +1499,7 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
   if (!transitioningToAnotherModal) byId("modal-backdrop").hidden = true;
   activeModal = null;
   if (closing === "recovery-qr-preview-modal") scrubRecoveryQr();
+  if (closing === "shared-step-up-modal") pendingSharedStepUp = null;
   if (closing === "connect-vault-modal") {
     byId("connect-recovery-key").value = "";
     byId("connect-master-password").value = "";
@@ -1533,6 +1556,36 @@ function closeEmergency() {
   showView("vault");
 }
 
+function openSharedStepUpModal(title, copy, submitLabel, busyLabel, operation) {
+  if (sessionState !== "unlocked") return;
+  byId("shared-step-up-title").textContent = title;
+  byId("shared-step-up-copy").textContent = copy;
+  byId("shared-step-up-submit").textContent = submitLabel;
+  pendingSharedStepUp = { busyLabel, operation };
+  openModal("shared-step-up-modal", "shared-step-up-form");
+}
+
+async function handleSecurityActionError(error) {
+  const wasUnlocked = sessionState === "unlocked";
+  const message = friendlyError(error);
+  if (wasUnlocked) {
+    await refreshStatus();
+    if (sessionState !== "unlocked") {
+      parkCurrentAuthFields();
+      closeAllModals(true);
+      scrubAllSecrets();
+      scrubDetail();
+      document.querySelectorAll('input[type="password"], [data-secret]').forEach((input) => {
+        input.value = "";
+      });
+      selectAuthMode("unlock");
+      showView("auth", true);
+      renderAuth();
+    }
+  }
+  notify(message, true);
+}
+
 async function runForm(form, busyLabel, action) {
   const submit = form.querySelector("button[type=submit]");
   const previous = submit?.textContent;
@@ -1540,7 +1593,7 @@ async function runForm(form, busyLabel, action) {
     submit.disabled = true;
     submit.textContent = busyLabel;
   }
-  try { await action(); } catch (error) { notify(friendlyError(error), true); }
+  try { await action(); } catch (error) { await handleSecurityActionError(error); }
   finally {
     resetAllPasswordVisibility();
     if (submit) {
@@ -1745,7 +1798,13 @@ function setPasswordVisibility(input, visible) {
 }
 
 function resetAllPasswordVisibility() {
-  document.querySelectorAll("[data-secret]").forEach((input) => setPasswordVisibility(input, false));
+  document.querySelectorAll("[data-secret]").forEach((input) => {
+    if (input.id === "item-notes" && byId("item-type").value !== "secure_note") {
+      setPasswordVisibility(input, true);
+    } else {
+      setPasswordVisibility(input, false);
+    }
+  });
 }
 
 function bindEyeToggle(button) {
@@ -1841,19 +1900,10 @@ byId("copy-item-id").addEventListener("click", async () => {
 });
 
 async function copy_secret(value, label) {
-  if (!value) { notify("There is no secret to copy."); return; }
+  if (!value) { notify("There is no secret to copy."); return false; }
   try {
-    try {
-      const countdown = await invoke("copy_secret", { secret: value });
-      startClipboardCountdown(countdown);
-    } catch (_nativeError) {
-      await invoke("clear_clipboard").catch(() => {});
-      await navigator.clipboard.writeText(value);
-      const generation = ++copyGeneration;
-      if (copyTimer) clearTimeout(copyTimer);
-      copyTimer = setTimeout(async () => { if (generation === copyGeneration) await navigator.clipboard.writeText(""); }, desktopPreferences.clipboard_clear_seconds * 1000);
-      startClipboardCountdown({ generation, clear_after_secs: desktopPreferences.clipboard_clear_seconds });
-    }
+    const countdown = await invoke("copy_secret", { secret: value });
+    startClipboardCountdown(countdown);
     notify(label);
     return true;
   } catch (error) { notify(friendlyError(error), true); return false; }
@@ -1894,9 +1944,7 @@ byId("copy-ssh-private").addEventListener("click", () => copyFieldSecret("ssh-pr
 byId("copy-ssh-public").addEventListener("click", () => copyPublicText(byId("ssh-public-key").value, "Public key copied."));
 byId("copy-api-key").addEventListener("click", () => copyPublicText(byId("api-access-key-id").value, "Key ID copied."));
 byId("copy-note").addEventListener("click", async () => {
-  const value = byId("item-notes").value;
-  if (!value) { notify("No note to copy."); return; }
-  await copy_secret(value, `Note copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
+  await copyFieldSecret("item-notes", null, `Note copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
 });
 byId("clear-totp").addEventListener("click", () => {
   const input = byId("item-totp");
@@ -1967,17 +2015,26 @@ byId("import-private-key").addEventListener("click", async () => {
 async function copyPublicText(value, label) {
   if (!value) {
     notify("Nothing to copy.");
-    return;
+    return false;
   }
-  copyGeneration += 1;
-  if (copyTimer) clearTimeout(copyTimer);
-  copyTimer = null;
   try {
+    let usedNativePublicCopy = false;
     try {
       await invoke("copy_public_text", { text: value });
+      usedNativePublicCopy = true;
     } catch (_nativeError) {
+      if (!navigator.clipboard?.writeText) throw _nativeError;
       await navigator.clipboard.writeText(value);
     }
+    if (!usedNativePublicCopy) {
+      await invoke("disarm_clipboard_timer").catch(() => {});
+    }
+    copyGeneration += 1;
+    if (copyTimer) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+    hideClipboardCountdown();
     notify(label);
     return true;
   } catch (error) { notify(friendlyError(error), true); return false; }
@@ -2005,6 +2062,12 @@ byId("item-form").addEventListener("submit", async (event) => {
     const id = byId("item-id").value;
     const type = byId("item-type").value;
     const stripHiddenTypeFields = !currentItem || currentItem.item_type !== type;
+    const keepExistingNotes = Boolean(
+      id &&
+      currentItem?.item_type === "secure_note" &&
+      type === "secure_note" &&
+      byId("item-notes").dataset.dirty !== "true"
+    );
     const args = {
       title: byId("item-title").value,
       username: stripHiddenTypeFields && type !== "login" ? "" : byId("item-username").value,
@@ -2014,12 +2077,30 @@ byId("item-form").addEventListener("submit", async (event) => {
       details: detailsInput(),
       customFields: customFieldsInput(),
       url: stripHiddenTypeFields && !["login", "api_credential"].includes(type) ? null : optional(byId("item-url").value),
-      notes: optional(byId("item-notes").value),
+      notes: keepExistingNotes ? null : optional(byId("item-notes").value),
+      keepExistingNotes,
       folderId: (byId("item-folder").disabled ? currentItem?.folder_id : byId("item-folder").value) || null,
       favorite: byId("item-favorite").checked,
       personalFolderId: byId("item-personal-folder").value || null,
       tags: tagsInput()
     };
+    if (id && currentItem && !currentItem.folder_id && args.folderId) {
+      openSharedStepUpModal(
+        "Move Item to Shared Vault",
+        "Moving a personal item into a Shared Vault re-encrypts it and any attached files for every folder member. Confirm your Master Password to continue.",
+        "Verify Master Password & Move",
+        "Moving to Shared Vault…",
+        async (authArgs) => {
+          await invoke("update_item", { id, ...args, ...authArgs });
+          closeModal();
+          await Promise.all([refreshItems(), refreshFiles(), refreshStatus()]);
+          await selectItem(id);
+          resetAllPasswordVisibility();
+          notify("Item moved to Shared Vault with fresh encryption.");
+        }
+      );
+      return;
+    }
     let savedId = id;
     if (id) await invoke("update_item", { id, ...args });
     else {
@@ -2068,9 +2149,10 @@ byId("folder-create-form").addEventListener("submit", async (event) => {
   });
 });
 
-byId("invite-form").addEventListener("submit", async (event) => {
+byId("invite-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  if (!byId("invite-folder").value) {
+  const folderId = byId("invite-folder").value;
+  if (!folderId) {
     notify("Create a shared folder first.", true);
     return;
   }
@@ -2081,13 +2163,65 @@ byId("invite-form").addEventListener("submit", async (event) => {
     notify("Paste a valid Coyote public-key JSON or click 'Choose public-key file…'.", true);
     return;
   }
-  if (!pathValue("invite-output")) {
+  const outPath = pathValue("invite-output");
+  if (!outPath) {
     notify("Choose where to save the encrypted invite file.", true);
     return;
   }
-  await runForm(event.target, "Creating invite…", async () => {
-    await invoke("invite_folder_member", { folderId: byId("invite-folder").value, memberLabel: byId("invite-label").value, recipient, outPath: pathValue("invite-output") });
-    notify("Encrypted invite written.");
+  const memberLabel = byId("invite-label").value;
+  openSharedStepUpModal(
+    "Invite Member to Shared Vault",
+    `Confirm your Master Password to seal an encrypted Shared Vault invite for ${memberLabel}.`,
+    "Verify Master Password & Create Invite",
+    "Creating invite…",
+    async (authArgs) => {
+      await invoke("invite_folder_member", { folderId, memberLabel, recipient, outPath, ...authArgs });
+      closeModal();
+      await refreshFolders();
+      notify("Encrypted invite written.");
+    }
+  );
+});
+
+byId("revoke-member-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const folderId = byId("revoke-member-folder").value;
+  if (!folderId) {
+    notify("Create a shared folder first.", true);
+    return;
+  }
+  const memberFingerprint = byId("revoke-member-fingerprint").value.trim();
+  if (!memberFingerprint) {
+    notify("Enter the member public-key fingerprint to revoke.", true);
+    return;
+  }
+  const outPath = pathValue("revoke-member-output");
+  if (!outPath) {
+    notify("Choose where to save the rotated shared-folder bundle.", true);
+    return;
+  }
+  openSharedStepUpModal(
+    "Revoke Member & Rotate Folder Key",
+    "Revoking a member rotates the Shared Vault key epoch and re-wraps access for remaining members. Confirm your Master Password to continue.",
+    "Verify Master Password & Revoke",
+    "Rotating folder key…",
+    async (authArgs) => {
+      await invoke("revoke_folder_member", { folderId, memberFingerprint, outPath, ...authArgs });
+      closeModal();
+      byId("revoke-member-fingerprint").value = "";
+      setPathInput("revoke-member-output", "");
+      await refreshFolders();
+      notify("Member revoked and rotated folder bundle written.");
+    }
+  );
+});
+
+byId("shared-step-up-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!pendingSharedStepUp) return;
+  const { busyLabel, operation } = pendingSharedStepUp;
+  await runForm(event.target, busyLabel, async () => {
+    await operation(currentAuthArgs());
   });
 });
 
@@ -2833,11 +2967,12 @@ async function copyTotpFor(id) {
 }
 
 function renderOrganizationControls() {
-  const shared = Boolean(currentItem?.folder_id) || (!currentItem && Boolean(byId("item-folder").value));
+  const lockedToShared = Boolean(currentItem?.folder_id);
+  const shared = lockedToShared || Boolean(byId("item-folder").value);
   byId("item-personal-folder").disabled = shared;
   byId("item-personal-folder").title = shared ? "Items in a Shared Folder cannot also belong to a Personal Folder." : "";
-  byId("item-folder").disabled = Boolean(currentItem);
-  byId("item-folder").title = currentItem ? "Shared-folder membership is fixed for this item." : "";
+  byId("item-folder").disabled = lockedToShared;
+  byId("item-folder").title = lockedToShared ? "Shared-folder items stay in their folder; delete and re-add to move out." : "";
 }
 
 function openItemComposer(type = "login") {
@@ -3299,7 +3434,7 @@ async function runStepUpModalAction(kind, useBiometric, busyLabel, operation) {
       notify(`${biometricName()} confirmation was not completed. Confirm with your Master Password below, or try ${biometricName()} again.`, true);
       await refreshStatus();
     } else {
-      notify(friendlyError(error), true);
+      await handleSecurityActionError(error);
     }
   } finally {
     resetAllPasswordVisibility();
@@ -4718,10 +4853,10 @@ async function refreshWorkspaceFromBackground() {
 
 function primarySecretFieldKeyForItem(item) {
   if (!item) return null;
-  if (item.item_type === "payment_card" && item.details?.has_card_number) return "card-number";
-  if (item.item_type === "identity" && item.details?.has_id_number) return "identity-id";
-  if (item.item_type === "ssh_key" && item.details?.has_private_key) return "ssh-private";
-  if (item.item_type === "secure_note" && item.notes) return null;
+  if (item.item_type === "payment_card" && item.details?.has_card_number) return "card_number";
+  if (item.item_type === "identity" && item.details?.has_id_number) return "identity_id";
+  if (item.item_type === "ssh_key" && item.details?.has_private_key) return "private_key";
+  if (item.item_type === "secure_note" && (item.has_password || Boolean(item.notes))) return "note";
   if (item.has_password) return "password";
   return null;
 }
@@ -4737,7 +4872,7 @@ byId("large-type-menu").addEventListener("click", () => {
   if (!currentItem) return;
   const secretFieldKey = primarySecretFieldKeyForItem(currentItem);
   if (secretFieldKey) {
-    showLargeType("Primary secret", { secret: true, field: "primary_secret", fieldKey: secretFieldKey });
+    showLargeType(currentItem.item_type === "secure_note" ? "Secure Note" : "Primary secret", { secret: true, field: "primary_secret", fieldKey: secretFieldKey });
   } else if (currentItem.username) {
     showLargeType("Username", { value: currentItem.username });
   } else if (currentItem.notes) {
