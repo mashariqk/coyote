@@ -7054,13 +7054,17 @@ fn test_cross_platform_bidirectional_path_isolation_and_deep_protected_targets()
     }
 
     let state = directory.path().join("state");
-    let mut protected_inputs = vec![state.join("biometrics/deep/nonexistent/input.bin")];
+    let protected_inputs = vec![state.join("biometrics/deep/nonexistent/input.bin")];
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    protected_inputs.extend([
-        state.join("DESKTOP-PREFS.JSON"),
-        state.join("PROFILES.JSON"),
-        state.join("BIOMETRICS/deep/nonexistent/input.bin"),
-    ]);
+    let protected_inputs = {
+        let mut paths = protected_inputs;
+        paths.extend([
+            state.join("DESKTOP-PREFS.JSON"),
+            state.join("PROFILES.JSON"),
+            state.join("BIOMETRICS/deep/nonexistent/input.bin"),
+        ]);
+        paths
+    };
     for input_path in protected_inputs {
         let before = fs::read(&input_path).ok();
         let result = client.request(&DaemonRequest::AddFileFromPath {

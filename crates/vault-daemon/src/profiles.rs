@@ -320,6 +320,9 @@ pub fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, VaultError
                     continue;
                 }
             }
+            if matches!(component, Component::Prefix(_)) {
+                continue;
+            }
 
             let metadata = match fs::symlink_metadata(&resolved) {
                 Ok(metadata) => metadata,
@@ -351,6 +354,7 @@ pub fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, VaultError
                     "protected path ancestor is not a directory",
                 ));
             }
+            resolved = fs::canonicalize(&resolved)?;
         }
         if components.as_path().as_os_str().is_empty() {
             if !resolved.is_absolute() {
@@ -606,8 +610,8 @@ mod tests {
     use std::{ffi::OsStr, path::Prefix};
 
     use super::{
-        folded_prefix, path_starts_with_mode, paths_equal, resolve_with_existing_ancestor,
-        validate_data_dir_isolation,
+        folded_prefix, path_overlaps_root, path_starts_with_mode, paths_equal,
+        resolve_with_existing_ancestor, validate_data_dir_isolation,
     };
 
     #[test]
@@ -682,6 +686,33 @@ mod tests {
         }
         assert!(resolve_with_existing_ancestor(std::path::Path::new("")).is_err());
         assert!(resolve_with_existing_ancestor(std::path::Path::new("bad\u{202e}path")).is_err());
+    }
+
+    #[test]
+    fn resolver_handles_canonical_prefixes_and_missing_descendants() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let separate = directory.path().join("separate");
+        std::fs::create_dir(&separate).unwrap();
+        let canonical_root = std::fs::canonicalize(directory.path()).unwrap();
+        let canonical_separate = std::fs::canonicalize(&separate).unwrap();
+        let candidate = canonical_separate.join("missing/../public.json");
+        let expected = canonical_separate.join("public.json");
+        assert_eq!(
+            resolve_with_existing_ancestor(&candidate).unwrap(),
+            expected
+        );
+        assert!(!path_overlaps_root(
+            &candidate,
+            &canonical_root.join("state")
+        ));
+        assert!(!path_overlaps_root(
+            &expected,
+            &canonical_root.join("runtime")
+        ));
+        assert!(path_overlaps_root(
+            &canonical_root.join("state/missing/input.bin"),
+            &canonical_root.join("state")
+        ));
     }
 
     #[test]

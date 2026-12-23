@@ -1863,7 +1863,10 @@ fn validate_external_write_path(
         state.state_dir.join("keys"),
     ] {
         if path_overlaps_root(&resolved, &root) || path_overlaps_root(&candidate, &root) {
-            return Err("output overlaps protected daemon state".into());
+            return Err(format!(
+                "output overlaps protected daemon state at {}",
+                root.display()
+            ));
         }
     }
     let mut protected_files = vec![

@@ -113,7 +113,11 @@ fn init_rejects_missing_parent_directory_and_keyfile_inside_data_dir_before_prom
         .output()
         .unwrap();
     assert!(!key_in_data_dir.status.success());
-    assert!(String::from_utf8_lossy(&key_in_data_dir.stderr).contains("Vault Data Folder"));
+    assert!(
+        String::from_utf8_lossy(&key_in_data_dir.stderr).contains("Vault Data Folder"),
+        "unexpected rejection: {}",
+        String::from_utf8_lossy(&key_in_data_dir.stderr)
+    );
     assert!(!String::from_utf8_lossy(&key_in_data_dir.stderr).contains("Master Password"));
     assert!(!bad_key.exists());
 
