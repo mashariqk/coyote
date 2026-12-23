@@ -686,7 +686,8 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(ci.contains("guardrails:"));
     assert!(ci.contains("supply-chain:"));
     assert!(ci.contains("desktop-ui:"));
-    assert!(ci.contains("os: [ubuntu-latest, macos-latest, windows-latest]"));
+    assert!(ci.contains("os: [ubuntu-latest, windows-latest]"));
+    assert!(!ci.contains("macos-latest"));
 
     let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     assert!(release.contains("--verify-tag"));
