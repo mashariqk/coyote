@@ -117,6 +117,9 @@ pub struct DesktopPreferences {
     pub lock_requires_password: bool,
     pub theme_mode: String,
     pub keep_in_background: bool,
+    pub auto_lock_seconds: u64,
+    pub fixed_lock_seconds: u64,
+    pub lock_on_window_close: bool,
 }
 
 impl Default for DesktopPreferences {
@@ -129,6 +132,9 @@ impl Default for DesktopPreferences {
             lock_requires_password: false,
             theme_mode: "system".into(),
             keep_in_background: true,
+            auto_lock_seconds: 1200,
+            fixed_lock_seconds: 0,
+            lock_on_window_close: false,
         }
     }
 }
@@ -154,6 +160,14 @@ impl DesktopPreferences {
         }
         if !["system", "dark", "light"].contains(&self.theme_mode.as_str()) {
             self.theme_mode = "system".into();
+        }
+        if ![0, 60, 300, 600, 900, 1200, 1800, 3600, 14_400, 28_800]
+            .contains(&self.auto_lock_seconds)
+        {
+            self.auto_lock_seconds = 1200;
+        }
+        if ![0, 3600, 14_400, 28_800, 43_200, 86_400].contains(&self.fixed_lock_seconds) {
+            self.fixed_lock_seconds = 0;
         }
         self
     }
@@ -236,6 +250,7 @@ pub struct DesktopInner {
     client_cache: Mutex<Option<Arc<DaemonClient>>>,
     clipboard_generation: Arc<AtomicU64>,
     clipboard_active: Arc<AtomicBool>,
+    clipboard_lock_epoch: AtomicU64,
     clipboard_io_lock: Mutex<()>,
     preferences: Mutex<DesktopPreferences>,
     clipboard_signal: Mutex<()>,
@@ -245,6 +260,7 @@ pub struct DesktopInner {
     hard_lock_on_close: AtomicBool,
     biometric_enrolled: AtomicBool,
     explicit_quit_requested: AtomicBool,
+    tray_available: AtomicBool,
 }
 
 /// Cloneable handle managed by Tauri and passed to `#[tauri::command]` handlers.
@@ -280,10 +296,12 @@ impl DesktopState {
                 client_cache: Mutex::new(None),
                 clipboard_generation: Arc::new(AtomicU64::new(0)),
                 clipboard_active: Arc::new(AtomicBool::new(false)),
+                clipboard_lock_epoch: AtomicU64::new(0),
                 clipboard_io_lock: Mutex::new(()),
                 hard_lock_on_close: AtomicBool::new(preferences.lock_requires_password),
                 biometric_enrolled: AtomicBool::new(false),
                 explicit_quit_requested: AtomicBool::new(false),
+                tray_available: AtomicBool::new(true),
                 preferences: Mutex::new(preferences),
                 clipboard_signal: Mutex::new(()),
                 clipboard_condvar: Condvar::new(),
@@ -312,12 +330,21 @@ impl DesktopState {
         if !self.start_daemon {
             return Err("coyoted is not running or is not responding".into());
         }
+        let (idle_secs, max_secs) = self
+            .preferences
+            .lock()
+            .map(|prefs| (prefs.auto_lock_seconds, prefs.fixed_lock_seconds))
+            .unwrap_or((1200, 0));
         let executable = locate_daemon()?;
         let mut child = Command::new(executable)
             .arg("--runtime-dir")
             .arg(&self.runtime_dir)
             .arg("--state-dir")
             .arg(&self.state_dir)
+            .arg("--idle-timeout-secs")
+            .arg(idle_secs.to_string())
+            .arg("--max-lifetime-secs")
+            .arg(max_secs.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -388,18 +415,30 @@ impl DesktopState {
         if reconnected
             && !matches!(
                 request,
-                DaemonRequest::SetSoftLockPolicy { .. } | DaemonRequest::Shutdown
+                DaemonRequest::SetSoftLockPolicy { .. }
+                    | DaemonRequest::SetSessionTimeouts { .. }
+                    | DaemonRequest::Shutdown
             )
             && let Some(client) = self.cached_client()
         {
             let enrolled = self.biometric_enrolled.load(Ordering::SeqCst);
-            let required = self
+            let (required, idle_secs, max_secs) = self
                 .preferences
                 .lock()
-                .map(|preferences| preferences.lock_requires_password)
-                .unwrap_or(true);
+                .map(|prefs| {
+                    (
+                        prefs.lock_requires_password,
+                        prefs.auto_lock_seconds,
+                        prefs.fixed_lock_seconds,
+                    )
+                })
+                .unwrap_or((true, 1200, 0));
             let _ = client.request_detailed(&DaemonRequest::SetSoftLockPolicy {
                 allow_soft_lock: enrolled && !required,
+            });
+            let _ = client.request_detailed(&DaemonRequest::SetSessionTimeouts {
+                idle_timeout_secs: idle_secs,
+                max_lifetime_secs: max_secs,
             });
         }
         if let Err(error) = channel.send_request(0, &request) {
@@ -489,6 +528,23 @@ impl DesktopState {
         Ok(())
     }
 
+    /// Synchronizes `coyoted`'s inactivity and fixed session timeouts with `DesktopPreferences`.
+    fn apply_session_timeouts(&self) -> Result<(), String> {
+        let (idle_timeout_secs, max_lifetime_secs) = self
+            .preferences
+            .lock()
+            .map(|prefs| (prefs.auto_lock_seconds, prefs.fixed_lock_seconds))
+            .unwrap_or((1200, 0));
+        let _ = send(
+            self,
+            DaemonRequest::SetSessionTimeouts {
+                idle_timeout_secs,
+                max_lifetime_secs,
+            },
+        )?;
+        Ok(())
+    }
+
     fn ensure_clipboard_worker(&self) {
         if self.clipboard_worker_started.swap(true, Ordering::SeqCst) {
             return;
@@ -504,12 +560,15 @@ impl DesktopState {
     }
 
     fn clipboard_worker_loop(&self) {
+        let mut tracked_generation = 0u64;
+        let mut consecutive_failures = 0u32;
         loop {
             let Ok(guard) = self.clipboard_signal.lock() else {
                 self.clipboard_worker_started.store(false, Ordering::SeqCst);
                 return;
             };
             if !self.clipboard_active.load(Ordering::SeqCst) {
+                consecutive_failures = 0;
                 if self.clipboard_condvar.wait(guard).is_err() {
                     self.clipboard_worker_started.store(false, Ordering::SeqCst);
                     return;
@@ -517,7 +576,17 @@ impl DesktopState {
                 continue;
             }
             let generation = self.clipboard_generation.load(Ordering::SeqCst);
-            let wait = Duration::from_secs(self.clipboard_clear_seconds());
+            if generation != tracked_generation {
+                tracked_generation = generation;
+                consecutive_failures = 0;
+            }
+            let wait = if consecutive_failures == 0 {
+                Duration::from_secs(self.clipboard_clear_seconds())
+            } else if consecutive_failures < 10 {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(10)
+            };
             let (next_guard, timeout) = match self.clipboard_condvar.wait_timeout(guard, wait) {
                 Ok(result) => result,
                 Err(_) => {
@@ -536,7 +605,10 @@ impl DesktopState {
             if self.clipboard_generation.load(Ordering::SeqCst) == generation
                 && self.clipboard_active.load(Ordering::SeqCst)
             {
-                let _ = self.clear_active_clipboard_with(|| native_clipboard_write(None, true));
+                match self.clear_active_clipboard_with(|| native_clipboard_write(None, true)) {
+                    Ok(_) => consecutive_failures = 0,
+                    Err(_) => consecutive_failures = consecutive_failures.saturating_add(1),
+                }
             }
         }
     }
@@ -545,42 +617,55 @@ impl DesktopState {
         &self,
         clear_fn: impl FnOnce() -> Result<(), String>,
     ) -> Result<bool, String> {
-        let result = if self.clipboard_active.swap(false, Ordering::SeqCst) {
-            self.clipboard_generation.fetch_add(1, Ordering::SeqCst);
-            clear_fn()?;
-            Ok(true)
-        } else {
-            Ok(false)
-        };
+        if !self.clipboard_active.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        clear_fn()?;
+        self.clipboard_active.store(false, Ordering::SeqCst);
+        self.clipboard_generation.fetch_add(1, Ordering::SeqCst);
         self.clipboard_condvar.notify_all();
-        result
+        Ok(true)
     }
 
     fn scrub_active_clipboard(&self) {
+        self.clipboard_lock_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(_guard) = self.clipboard_io_lock.lock() {
             let _ = self.clear_active_clipboard_with(|| native_clipboard_write(None, true));
         }
     }
 
-    /// Scrubs any active Coyote clipboard secret and locks `coyoted` when the desktop window hides
-    /// or exits.
+    /// Locks any live `coyoted` session (reconnecting if `client_cache` was invalidated without
+    /// spawning a new daemon on exit) and scrubs any active Coyote clipboard secret.
     fn lock_and_scrub_on_close(&self) {
-        self.scrub_active_clipboard();
+        self.clipboard_lock_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut active) = self.active_keyfile_path.lock() {
             *active = None;
         }
-        if let Some(client) = self.cached_client() {
+        let client = self
+            .cached_client()
+            .or_else(|| connect_verified(&self.runtime_dir).ok().map(Arc::new));
+        if let Some(client) = client {
             let _ = client.request_detailed(&DaemonRequest::Lock {
                 hard: self.hard_lock_on_close.load(Ordering::SeqCst),
             });
         }
+        self.scrub_active_clipboard();
     }
 
     fn keep_in_background(&self) -> bool {
+        self.tray_available.load(Ordering::SeqCst)
+            && self
+                .preferences
+                .lock()
+                .map(|preferences| preferences.keep_in_background)
+                .unwrap_or(true)
+    }
+
+    fn lock_on_window_close(&self) -> bool {
         self.preferences
             .lock()
-            .map(|preferences| preferences.keep_in_background)
-            .unwrap_or(true)
+            .map(|preferences| preferences.lock_on_window_close)
+            .unwrap_or(false)
     }
 
     fn request_explicit_quit(&self) {
@@ -741,15 +826,15 @@ fn native_clipboard_write(secret: Option<SensitiveString>, concealed: bool) -> R
     if concealed || input.as_str().is_empty() {
         let mut command = Command::new("/usr/bin/osascript");
         command.args(["-l", "JavaScript", "-e", MACOS_CONCEALED_PASTEBOARD_SCRIPT]);
-        if pipe_clipboard_command(command, input.as_str().as_bytes()).is_ok() {
-            return Ok(());
-        }
+        return pipe_clipboard_command(command, input.as_str().as_bytes());
     }
     pipe_clipboard_command(Command::new("/usr/bin/pbcopy"), input.as_str().as_bytes())
 }
 
 #[cfg(target_os = "windows")]
 fn native_clipboard_write(secret: Option<SensitiveString>, concealed: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let input = secret.unwrap_or_default();
     let powershell = windows_powershell_path()?;
     let script = if secret_is_empty(&input) {
@@ -768,15 +853,20 @@ try {
     [Windows.ApplicationModel.DataTransfer.Clipboard]::SetContentWithOptions($pkg, $opts) | Out-Null;
     [Windows.ApplicationModel.DataTransfer.Clipboard]::Flush();
 } catch {
-    Add-Type -AssemblyName System.Windows.Forms;
-    [System.Windows.Forms.Clipboard]::SetText($text);
+    exit 1;
 }
 "#
     } else {
         "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $text = [Console]::In.ReadToEnd(); [System.Windows.Forms.Clipboard]::SetText($text);"
     };
     let mut command = Command::new(powershell);
-    command.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script]);
+    command.creation_flags(CREATE_NO_WINDOW).args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-Command",
+        script,
+    ]);
     pipe_clipboard_command(command, input.as_str().as_bytes())
 }
 
@@ -794,11 +884,35 @@ const TRUSTED_LINUX_CLIPBOARD_DIRS: &[&str] = &[
 ];
 
 #[cfg(any(target_os = "linux", test))]
+fn validate_trusted_linux_helper(candidate: &Path) -> bool {
+    if validate_daemon_binary(candidate) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if candidate.starts_with("/run/current-system/sw/bin")
+            && std::fs::symlink_metadata(candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return std::fs::canonicalize(candidate).is_ok_and(|resolved| {
+                resolved.starts_with("/nix/store/")
+                    && std::fs::symlink_metadata(&resolved).is_ok_and(|meta| {
+                        meta.is_file()
+                            && !meta.file_type().is_symlink()
+                            && meta.permissions().mode() & 0o022 == 0
+                    })
+            });
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn resolve_trusted_linux_clipboard_binary(program: &str, search_dirs: &[&Path]) -> Option<PathBuf> {
     search_dirs
         .iter()
         .map(|dir| dir.join(program))
-        .find(|candidate| validate_daemon_binary(candidate))
+        .find(|candidate| validate_trusted_linux_helper(candidate))
 }
 
 #[cfg(target_os = "linux")]
@@ -880,10 +994,14 @@ async fn copy_secret(
         if secret.as_str().len() > MAX_SECRET_BYTES {
             return Err("secret exceeds the size boundary".into());
         }
+        let lock_epoch = state.clipboard_lock_epoch.load(Ordering::SeqCst);
         let _guard = state
             .clipboard_io_lock
             .lock()
             .map_err(|_| "clipboard I/O lock is unavailable".to_owned())?;
+        if state.clipboard_lock_epoch.load(Ordering::SeqCst) != lock_epoch {
+            return Err("vault locked before clipboard copy completed".into());
+        }
         native_clipboard_write(Some(secret), true)?;
         Ok(state.arm_clipboard_timer())
     })
@@ -898,6 +1016,7 @@ async fn copy_item_secret(
     field: coyote_vault_daemon::protocol::CopySecretField,
 ) -> Result<ClipboardCountdownView, String> {
     desktop_command!(state, {
+        let lock_epoch = state.clipboard_lock_epoch.load(Ordering::SeqCst);
         let response = send(&state, DaemonRequest::CopyItemSecret { id, field })?;
         let value = match response {
             DaemonResponse::SecretValue { ref value } => value.clone(),
@@ -907,6 +1026,9 @@ async fn copy_item_secret(
             .clipboard_io_lock
             .lock()
             .map_err(|_| "clipboard I/O lock is unavailable".to_owned())?;
+        if state.clipboard_lock_epoch.load(Ordering::SeqCst) != lock_epoch {
+            return Err("vault locked before clipboard copy completed".into());
+        }
         native_clipboard_write(Some(value), true)?;
         Ok(state.arm_clipboard_timer())
     })
@@ -2095,6 +2217,7 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
                 ),
                 _ => return Err("daemon returned an unexpected status response".into()),
             };
+        let _ = state.apply_session_timeouts();
         let profiles = match send(&state, DaemonRequest::ListProfiles)? {
             DaemonResponse::Profiles { ref profiles } => profiles.clone(),
             _ => Vec::new(),
@@ -2111,6 +2234,7 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
             "platform": platform,
             "keychain_available": keychain_available,
             "keychain_backend": keychain_backend,
+            "tray_available": state.tray_available.load(Ordering::SeqCst),
             "preferences": preferences,
         }))
     })
@@ -2185,6 +2309,7 @@ async fn save_desktop_preferences(
         state.clipboard_condvar.notify_all();
         drop(current);
         state.apply_soft_lock_policy(state.biometric_enrolled.load(Ordering::SeqCst))?;
+        state.apply_session_timeouts()?;
         Ok(preferences)
     })
 }
@@ -2504,6 +2629,7 @@ async fn unlock_biometric(
 #[tauri::command]
 async fn lock_vault(state: State<'_, DesktopState>, hard: bool) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
+        state.clipboard_lock_epoch.fetch_add(1, Ordering::SeqCst);
         let response = send(&state, DaemonRequest::Lock { hard });
         set_active_keyfile(&state, None);
         state.scrub_active_clipboard();
@@ -3319,6 +3445,41 @@ async fn set_distress_pin(
     })
 }
 
+/// Non-destructively verifies whether `candidate_pin` matches the enrolled Emergency Distress PIN
+/// after single-pass human/YubiKey slot re-verification.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn verify_distress_pin(
+    state: State<'_, DesktopState>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    candidate_pin: SensitiveString,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let result = send(
+            &state,
+            DaemonRequest::VerifyDistressPin {
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+                candidate_pin: secret(candidate_pin, true)?,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
+    })
+}
+
 /// Clears any enrolled Emergency Distress PIN after single-pass human/YubiKey slot re-verification.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -3542,6 +3703,12 @@ async fn check_risky_keyfile_path(
     let state = state.inner().clone();
     run_blocking(move || {
         let keyfile_path = path(keyfile_path)?;
+        if std::fs::symlink_metadata(&keyfile_path).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Ok(Some(
+                "Device Key (.key) cannot be a symbolic link; select the regular .key file directly.".into(),
+            ));
+        }
         let data_dir = data_dir.map(path).transpose()?;
         if let Err(reason) = reject_path_inside_data_dirs(
             &state,
@@ -3678,10 +3845,7 @@ async fn decode_raw_qr_image_file(
         }
         #[cfg(target_os = "linux")]
         {
-            let zbar = ["/usr/bin/zbarimg", "/usr/local/bin/zbarimg"]
-                .into_iter()
-                .map(Path::new)
-                .find(|candidate| validate_daemon_binary(candidate))
+            let zbar = resolve_trusted_linux_system_binary("zbarimg")
                 .ok_or_else(|| "zbarimg is unavailable; falling back to WebView detector".to_owned())?;
             let mut command = Command::new(zbar);
             command.arg("--quiet").arg("--raw").arg(&image_path);
@@ -4092,39 +4256,98 @@ fn show_and_focus_main_window(app_handle: &tauri::AppHandle) {
     }
 }
 
-/// Locks/scrubs active secret state and hides the main window into the menu bar / system tray.
+/// Hides the main window into the menu bar / system tray. When `lock_on_window_close` is `false`
+/// (the default), the vault stays unlocked in the background until OS-wide system inactivity
+/// reaches `auto_lock_seconds` while transient revealed DOM fields are scrubbed; when `true`, the
+/// vault locks and active clipboards are scrubbed immediately off the main UI thread.
 fn send_window_to_background(app_handle: &tauri::AppHandle) {
-    app_handle.state::<DesktopState>().lock_and_scrub_on_close();
+    let state = app_handle.state::<DesktopState>().inner().clone();
+    let lock_now = state.lock_on_window_close();
     if let Some(window) = app_handle.get_webview_window("main") {
-        let _ = window.emit("coyote-window-hidden", ());
+        let event_name = if lock_now {
+            "coyote-window-hidden"
+        } else {
+            "coyote-window-backgrounded"
+        };
+        let _ = window.emit(event_name, ());
         let _ = window.hide();
     }
     #[cfg(target_os = "macos")]
     let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    if lock_now {
+        std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+            state.lock_and_scrub_on_close();
+        }));
+    }
 }
 
-/// Performs an explicit full quit, locking `coyoted` and scrubbing any active clipboard secret.
+/// Performs an explicit full quit off the UI thread, locking `coyoted` and scrubbing any active clipboard secret.
 fn quit_coyote_completely(app_handle: &tauri::AppHandle) {
-    let state = app_handle.state::<DesktopState>();
+    let handle = app_handle.clone();
+    let state = handle.state::<DesktopState>().inner().clone();
     state.request_explicit_quit();
-    state.lock_and_scrub_on_close();
-    app_handle.exit(0);
+    if let Some(window) = handle.get_webview_window("main") {
+        let _ = window.emit("coyote-window-hidden", ());
+        let _ = window.hide();
+    }
+    std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+        state.lock_and_scrub_on_close();
+        handle.exit(0);
+    }));
 }
 
 /// Hides the window into the menu bar / system tray (or exits if background mode is disabled).
 #[tauri::command]
-fn send_to_background(app_handle: tauri::AppHandle, state: State<'_, DesktopState>) {
+async fn send_to_background(
+    app_handle: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
     if state.keep_in_background() {
         send_window_to_background(&app_handle);
+        Ok(())
     } else {
-        quit_coyote_completely(&app_handle);
+        quit_application(app_handle, state).await
     }
 }
 
 /// Explicitly terminates Coyote Desktop after scrubbing the clipboard and locking `coyoted`.
 #[tauri::command]
-fn quit_application(app_handle: tauri::AppHandle) {
-    quit_coyote_completely(&app_handle);
+async fn quit_application(
+    app_handle: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    state.request_explicit_quit();
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.emit("coyote-window-hidden", ());
+        let _ = window.hide();
+    }
+    run_blocking(move || {
+        state.lock_and_scrub_on_close();
+        Ok::<(), String>(())
+    })
+    .await?;
+    app_handle.exit(0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_appindicator_available() -> bool {
+    const LIB_DIRS: &[&str] = &[
+        "/usr/lib",
+        "/lib",
+        "/usr/lib64",
+        "/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/run/current-system/sw/lib",
+    ];
+    const LIB_NAMES: &[&str] = &["libayatana-appindicator3.so.1", "libappindicator3.so.1"];
+    LIB_DIRS.iter().any(|dir| {
+        LIB_NAMES
+            .iter()
+            .any(|name| Path::new(dir).join(name).is_file())
+    })
 }
 
 fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -4166,10 +4389,13 @@ fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "tray_lock" => {
-                app_handle.state::<DesktopState>().lock_and_scrub_on_close();
+                let state = app_handle.state::<DesktopState>().inner().clone();
                 if let Some(window) = app_handle.get_webview_window("main") {
                     let _ = window.emit("coyote-tray-locked", ());
                 }
+                std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+                    state.lock_and_scrub_on_close();
+                }));
             }
             "tray_quit" => {
                 quit_coyote_completely(app_handle);
@@ -4293,7 +4519,26 @@ pub fn run() -> Result<(), tauri::Error> {
                 let menu = build_macos_app_menu(app)?;
                 let _ = app.set_menu(menu)?;
             }
-            build_system_tray(app)?;
+            #[cfg(target_os = "linux")]
+            {
+                if linux_appindicator_available() {
+                    if build_system_tray(app).is_err() {
+                        app.state::<DesktopState>()
+                            .tray_available
+                            .store(false, Ordering::SeqCst);
+                    }
+                } else {
+                    app.state::<DesktopState>()
+                        .tray_available
+                        .store(false, Ordering::SeqCst);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            if build_system_tray(app).is_err() {
+                app.state::<DesktopState>()
+                    .tray_available
+                    .store(false, Ordering::SeqCst);
+            }
             let window = app.get_webview_window("main").ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "main window was not created")
             })?;
@@ -4315,14 +4560,18 @@ pub fn run() -> Result<(), tauri::Error> {
                     } else {
                         #[cfg(target_os = "macos")]
                         {
-                            state.lock_and_scrub_on_close();
+                            let bg_state = state.inner().clone();
                             api.prevent_close();
                             let _ = event_window.emit("coyote-window-hidden", ());
                             let _ = event_window.hide();
+                            std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+                                bg_state.lock_and_scrub_on_close();
+                            }));
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
                             let _ = &event_window;
+                            api.prevent_close();
                             quit_coyote_completely(&app_handle);
                         }
                     }
@@ -4418,6 +4667,7 @@ pub fn run() -> Result<(), tauri::Error> {
             acknowledge_harvest_incident,
             export_vault,
             set_distress_pin,
+            verify_distress_pin,
             clear_distress_pin,
             revoke_slot
         ])
@@ -4431,7 +4681,11 @@ pub fn run() -> Result<(), tauri::Error> {
         match event {
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 let state = app_handle.state::<DesktopState>();
-                if !state.is_explicit_quit() && code.is_none() && state.keep_in_background() {
+                if !state.is_explicit_quit()
+                    && code.is_none()
+                    && state.keep_in_background()
+                    && app_handle.get_webview_window("main").is_some()
+                {
                     api.prevent_exit();
                     send_window_to_background(app_handle);
                 } else {
@@ -4490,6 +4744,7 @@ mod tests {
                 client_cache: std::sync::Mutex::new(None),
                 clipboard_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 clipboard_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                clipboard_lock_epoch: std::sync::atomic::AtomicU64::new(0),
                 preferences: std::sync::Mutex::new(super::DesktopPreferences::default()),
                 clipboard_signal: std::sync::Mutex::new(()),
                 clipboard_condvar: std::sync::Condvar::new(),
@@ -4498,6 +4753,7 @@ mod tests {
                 hard_lock_on_close: std::sync::atomic::AtomicBool::new(false),
                 biometric_enrolled: std::sync::atomic::AtomicBool::new(false),
                 explicit_quit_requested: std::sync::atomic::AtomicBool::new(false),
+                tray_available: std::sync::atomic::AtomicBool::new(true),
                 clipboard_io_lock: std::sync::Mutex::new(()),
             }),
         }
@@ -4558,6 +4814,9 @@ mod tests {
                 lock_requires_password: true,
                 theme_mode: "neon".into(),
                 keep_in_background: true,
+                auto_lock_seconds: 13,
+                fixed_lock_seconds: 99,
+                lock_on_window_close: true,
             })
             .unwrap(),
         )
@@ -4578,8 +4837,23 @@ mod tests {
         let second = state.arm_clipboard_timer();
         assert!(second.generation > first.generation);
         assert_eq!(second.clear_after_secs, 90);
+        // Failed native clear preserves active state and generation so the worker retries.
+        assert!(
+            state
+                .clear_active_clipboard_with(|| Err("pasteboard busy".into()))
+                .is_err()
+        );
+        assert!(state.clipboard_active.load(Ordering::SeqCst));
+        assert_eq!(
+            state.clipboard_generation.load(Ordering::SeqCst),
+            second.generation
+        );
         assert!(state.clear_active_clipboard_with(|| Ok(())).unwrap());
         assert!(!state.clipboard_active.load(Ordering::SeqCst));
+        assert_eq!(
+            state.clipboard_generation.load(Ordering::SeqCst),
+            second.generation + 1
+        );
     }
 
     #[test]

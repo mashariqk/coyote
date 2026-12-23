@@ -66,7 +66,12 @@ fn validate_device_key_bytes(bytes: &[u8]) -> Result<(), VaultError> {
 }
 
 pub fn check_keyfile_permissions(path: &Path) -> Result<bool, VaultError> {
-    let metadata = std::fs::metadata(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(VaultError::InvalidKeyfile(
+            "keyfile cannot be a symbolic link".into(),
+        ));
+    }
     if !metadata.is_file() {
         return Err(VaultError::InvalidKeyfile(
             "keyfile must be a regular file".into(),
@@ -104,10 +109,15 @@ pub(crate) fn derive_keyfiles_factor_with_candidate(
     let mut candidate = None;
     let mut digests = Vec::with_capacity(paths.len());
     for path in paths {
-        let pre_metadata = match std::fs::metadata(path) {
+        let pre_metadata = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) => return Err(VaultError::Io(error)),
         };
+        if pre_metadata.file_type().is_symlink() {
+            return Err(VaultError::InvalidKeyfile(
+                "keyfile cannot be a symbolic link".into(),
+            ));
+        }
         if !pre_metadata.is_file() {
             return Err(VaultError::InvalidKeyfile(
                 "keyfile must be a regular file".into(),

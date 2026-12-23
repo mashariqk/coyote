@@ -7023,3 +7023,121 @@ fn sync_engine_mutators_preserve_concurrent_dirty_and_ignored_ids_under_immediat
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_keyfile_is_rejected_by_permissions_and_factor_derivation() -> Result<(), VaultError> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let directory = TempDir::new().map_err(VaultError::Io)?;
+    let real_key = directory.path().join("real.key");
+    let link_key = directory.path().join("symlink.key");
+    let generated = coyote_vault_core::keyfile::generate_keyfile_bytes()?;
+    fs::write(&real_key, generated.as_bytes())?;
+    fs::set_permissions(&real_key, fs::Permissions::from_mode(0o600))?;
+    symlink(&real_key, &link_key)?;
+
+    if !coyote_vault_core::keyfile::check_keyfile_permissions(&real_key)? {
+        return Err(VaultError::Crypto("expected 0600 regular keyfile to pass"));
+    }
+    if !matches!(
+        coyote_vault_core::keyfile::check_keyfile_permissions(&link_key),
+        Err(VaultError::InvalidKeyfile(_))
+    ) {
+        return Err(VaultError::Crypto(
+            "expected check_keyfile_permissions to reject symlinked .key",
+        ));
+    }
+    if !matches!(
+        coyote_vault_core::keyfile::derive_keyfiles_factor(&[link_key.as_path()]),
+        Err(VaultError::InvalidKeyfile(_))
+    ) {
+        return Err(VaultError::Crypto(
+            "expected derive_keyfiles_factor to reject symlinked .key",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_batch_reassembly_enforces_aggregate_memory_budget_and_merges_across_passes()
+-> Result<(), VaultError> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let directory = TempDir::new().map_err(VaultError::Io)?;
+    let path_a = directory.path().join("budget-a.vault");
+    let path_b = directory.path().join("budget-b.vault");
+    let (mut vault_a, _key_a) = init_result_vault(&path_a, OLD_PASSWORD)?;
+    let (mut vault_b, _key_b) = bootstrap_peer_vault(&mut vault_a, &path_b, OLD_PASSWORD)?;
+
+    let mut frames = Vec::new();
+    for idx in 0..4usize {
+        let _ = vault_a.add_item(&record(
+            &format!("Budget Item {idx}"),
+            &format!("user-{idx}"),
+            &format!("pw-{idx}"),
+        ))?;
+        let exported = vault_a
+            .export_sync_delta()?
+            .ok_or(VaultError::Crypto("expected delta export"))?;
+        vault_a.commit_sync_delta(&exported.token)?;
+        frames.extend(exported.frames.clone());
+    }
+
+    // Also append a single partial shard from a multi-shard checkpoint so we verify partial
+    // incomplete groups remain in `deferred_object_ids` without entering `budget_deferred_object_ids`.
+    for idx in 0..16usize {
+        let mut big = record(
+            &format!("Large Item {idx}"),
+            "large-user",
+            "large-pass-secret",
+        );
+        big.notes = Some("N".repeat(48_000));
+        let _ = vault_a.add_item(&big)?;
+    }
+    let (checkpoint_export, _) =
+        vault_a.export_sync_checkpoint_skipping_blobs(&[], &BTreeSet::new())?;
+    if checkpoint_export.frames.len() < 2 {
+        return Err(VaultError::Crypto(
+            "expected multi-shard checkpoint for partial deferral check",
+        ));
+    }
+    let partial_shard = checkpoint_export
+        .frames
+        .first()
+        .cloned()
+        .ok_or(VaultError::Crypto("missing first checkpoint shard"))?;
+    let partial_id = partial_shard.id;
+    frames.push(partial_shard);
+
+    let channel = vault_b.sync_state()?.channel.clone();
+    // With `max_batch_bytes = 1`, each pass admits exactly 1 complete delta group and defers the
+    // remaining 3 complete groups in `budget_deferred_object_ids`, while `partial_id` appears only
+    // in `deferred_object_ids`.
+    let single_pass =
+        coyote_vault_core::sync::open_personal_objects_isolated_with_budget(&channel, &frames, 1)?;
+    if single_pass.objects.len() != 1
+        || single_pass.budget_deferred_object_ids.len() != 3
+        || single_pass.deferred_object_ids.len() != 4
+        || single_pass.budget_deferred_object_ids.contains(&partial_id)
+        || !single_pass.deferred_object_ids.contains(&partial_id)
+    {
+        return Err(VaultError::Crypto(
+            "budgeted batch opener did not split admitted, budget-deferred, and partial shards accurately",
+        ));
+    }
+
+    // Multi-pass merge with `max_batch_bytes = 1` applies all 4 complete deltas across 4 passes
+    // while keeping `partial_id` unmerged and deferred.
+    let merged = vault_b.merge_sync_frames_isolated_with_budget(&frames, &BTreeMap::new(), 1)?;
+    if merged.report.applied_frames != 4
+        || !merged.rejected_object_ids.is_empty()
+        || merged.deferred_object_ids != vec![partial_id]
+        || vault_b.list_summaries()?.len() != 4
+    {
+        return Err(VaultError::Crypto(
+            "multi-pass budgeted sync merge did not converge all complete groups cleanly",
+        ));
+    }
+    Ok(())
+}

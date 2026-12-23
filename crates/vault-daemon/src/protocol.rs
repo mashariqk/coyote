@@ -90,6 +90,12 @@ pub struct DaemonStatus {
     pub distress_pin_configured: bool,
     /// Exposed strictly as `false` when locked so pre-auth observers cannot detect header-shred mode.
     pub distress_shreds_vault_headers: bool,
+    /// Active inactivity auto-lock threshold in seconds (`0` = manual lock only).
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
+    /// Optional fixed wall-clock session ceiling in seconds (`0` = disabled, stay unlocked while active).
+    #[serde(default)]
+    pub max_lifetime_secs: u64,
 }
 
 /// Pre-authentication unlock capability inspection for a registered Vault Profile.
@@ -717,10 +723,19 @@ pub enum DaemonRequest {
     SetSoftLockPolicy {
         allow_soft_lock: bool,
     },
+    SetSessionTimeouts {
+        idle_timeout_secs: u64,
+        #[serde(default)]
+        max_lifetime_secs: u64,
+    },
     SetDistressPin {
         current: FactorCredentials,
         distress_pin: SensitiveString,
         shred_vault_headers: bool,
+    },
+    VerifyDistressPin {
+        current: FactorCredentials,
+        candidate_pin: SensitiveString,
     },
     ClearDistressPin {
         current: FactorCredentials,
@@ -1120,6 +1135,9 @@ pub enum DaemonResponse {
         compacted_groups: usize,
         reclaimed_blobs: usize,
     },
+    DistressPinVerified {
+        matches: bool,
+    },
     Ack,
     Shutdown,
     Error {
@@ -1323,6 +1341,13 @@ impl Drop for DaemonRequest {
                 current.zeroize();
                 distress_pin.zeroize();
             }
+            Self::VerifyDistressPin {
+                current,
+                candidate_pin,
+            } => {
+                current.zeroize();
+                candidate_pin.zeroize();
+            }
             Self::ClearDistressPin { current } => current.zeroize(),
             Self::RotateRecoveryKit { current } => current.zeroize(),
             Self::CreatePersonalFolder { name } | Self::RenamePersonalFolder { name, .. } => {
@@ -1369,6 +1394,7 @@ impl Drop for DaemonRequest {
             | Self::InspectProfile { .. }
             | Self::Lock { .. }
             | Self::SetSoftLockPolicy { .. }
+            | Self::SetSessionTimeouts { .. }
             | Self::Shutdown
             | Self::ListItems { .. }
             | Self::GetItem { .. }
@@ -1527,6 +1553,7 @@ impl Drop for DaemonResponse {
             | Self::OnePuxImported { .. }
             | Self::VaultExported { .. }
             | Self::DataDirectoryCompacted { .. }
+            | Self::DistressPinVerified { .. }
             | Self::Ack
             | Self::Shutdown => {}
         }

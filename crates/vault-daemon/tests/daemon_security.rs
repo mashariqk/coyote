@@ -8652,3 +8652,478 @@ fn test_twelve_mib_file_attachment_ipc_roundtrip_and_item_size_expiry_metadata()
     let api_summary = items.iter().find(|item| item.id == api_id).unwrap();
     assert_eq!(api_summary.expires_at_unix, Some(1_893_455_999));
 }
+
+#[cfg(unix)]
+#[test]
+fn distress_pin_wipes_or_forces_header_shred_on_symlinked_device_keys() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // Case A: default profile `.key` replaced by a symlink to an external regular `.key` file
+    // while `shred_vault_headers = false`. Normal unlock rejects the symlink; Distress PIN wipes
+    // the external `.key` target AND unlinks the symlink without touching `data_dir`.
+    let dir = TempDir::new().unwrap();
+    let cfg = config(dir.path());
+    let keychain = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
+    keychain.set_available(false);
+    let _server = DaemonServer::start_with_all_providers(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client_a = client(dir.path());
+    let data_dir = dir.path().join("vault-data-symlink-a");
+    let created = client_a
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Symlink Vault A".into(),
+            data_dir: data_dir.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let (profile_id, default_key_path) = match created {
+        DaemonResponse::VaultCreated {
+            ref profile,
+            ref keyfile_path,
+            ..
+        } => (profile.profile_id, keyfile_path.clone().unwrap()),
+        _ => unreachable!(),
+    };
+    client_a
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: Vec::new(),
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new("7391"),
+            shred_vault_headers: false,
+        })
+        .unwrap();
+    client_a
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+
+    let external_key = dir.path().join("external-target.key");
+    fs::rename(&default_key_path, &external_key).unwrap();
+    fs::set_permissions(&external_key, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&external_key, &default_key_path).unwrap();
+
+    // Normal unlock rejects symlinked `.key` paths (both default and explicit).
+    assert_authentication_failed(client_a.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: vec![default_key_path.clone()],
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+
+    // Distress PIN wipes `external_key` and unlinks `default_key_path`, leaving `data_dir` intact.
+    assert_authentication_failed(client_a.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new("7391"),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+    assert!(fs::symlink_metadata(&default_key_path).is_err());
+    assert!(fs::symlink_metadata(&external_key).is_err());
+
+    // Case B: symlink points to a non-.key target (ambiguous/protected) with `shred_vault_headers = false`.
+    // Distress refuses to delete the non-.key target, unlinks the symlink, AND forces local cache
+    // header shredding so even copying the preserved bytes back into a `.key` cannot unlock the cache.
+    let dir_b = TempDir::new().unwrap();
+    let cfg_b = config(dir_b.path());
+    let keychain_b = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
+    keychain_b.set_available(false);
+    let _server_b = DaemonServer::start_with_all_providers(
+        cfg_b,
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain_b.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client_b = client(dir_b.path());
+    let data_dir_b = dir_b.path().join("vault-data-symlink-b");
+    let created_b = client_b
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Symlink Vault B".into(),
+            data_dir: data_dir_b,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let (profile_b, default_key_b) = match created_b {
+        DaemonResponse::VaultCreated {
+            ref profile,
+            ref keyfile_path,
+            ..
+        } => (profile.profile_id, keyfile_path.clone().unwrap()),
+        _ => unreachable!(),
+    };
+    client_b
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: Vec::new(),
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new("7391"),
+            shred_vault_headers: false,
+        })
+        .unwrap();
+    client_b
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+
+    let non_key_target = dir_b.path().join("preserved-key.blob");
+    fs::rename(&default_key_b, &non_key_target).unwrap();
+    symlink(&non_key_target, &default_key_b).unwrap();
+
+    assert_authentication_failed(client_b.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile_b),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new("7391"),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+    assert!(fs::symlink_metadata(&default_key_b).is_err());
+    assert!(non_key_target.is_file());
+
+    // Copy the surviving bytes back to `default_key_b`: forced header shredding bricked the cache!
+    fs::copy(&non_key_target, &default_key_b).unwrap();
+    fs::set_permissions(&default_key_b, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_authentication_failed(client_b.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile_b),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+}
+
+#[test]
+fn distress_pin_keychain_lookup_failures_force_header_shred() {
+    let dir = TempDir::new().unwrap();
+    let cfg = config(dir.path());
+    let keychain = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
+    let _server = DaemonServer::start_with_all_providers(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(dir.path());
+    let data_dir = dir.path().join("vault-data-kc-lookup");
+    let created = client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Keychain Lookup Fault".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: true,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let profile_id = match created {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: Vec::new(),
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new("7391"),
+            shred_vault_headers: false,
+        })
+        .unwrap();
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    // Inject keychain lookup failure AND deletion refusal so `try_has_slot_key` returns `Err(_)`.
+    keychain.set_slot_deletion_allowed(false);
+    keychain.set_slot_lookup_allowed(false);
+
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new("7391"),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+
+    // Restore keychain lookups: the slot key is still in the keychain, YET local unlock fails
+    // because the lookup error forced local SQLite unlock-header shredding!
+    keychain.set_slot_lookup_allowed(true);
+    assert_eq!(keychain.stored_count(), 1);
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+}
+
+#[test]
+fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_destructive() {
+    let dir = TempDir::new().unwrap();
+    let cfg = config(dir.path());
+    let keychain = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
+    let _server = DaemonServer::start_with_all_providers(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(dir.path());
+    let data_dir = dir.path().join("vault-data-verify-distress");
+    let created = client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Verify & Rollback Distress".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: true,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let profile_id = match created {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+    let human_creds = || FactorCredentials {
+        master_password: SensitiveString::new(HUMAN_PASSWORD),
+        keyfile_paths: Vec::new(),
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+
+    // Enroll initial Distress PIN "7391".
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: human_creds(),
+            distress_pin: SensitiveString::new("7391"),
+            shred_vault_headers: false,
+        })
+        .unwrap();
+
+    // VerifyDistressPin checks both non-matching and matching candidates without locking or wiping.
+    match client
+        .request(&DaemonRequest::VerifyDistressPin {
+            current: human_creds(),
+            candidate_pin: SensitiveString::new("0000"),
+        })
+        .unwrap()
+    {
+        DaemonResponse::DistressPinVerified { matches } => assert!(!matches),
+        _ => unreachable!(),
+    }
+    match client
+        .request(&DaemonRequest::VerifyDistressPin {
+            current: human_creds(),
+            candidate_pin: SensitiveString::new("7391"),
+        })
+        .unwrap()
+    {
+        DaemonResponse::DistressPinVerified { matches } => assert!(matches),
+        _ => unreachable!(),
+    }
+
+    let distress_dir = dir.path().join("state").join("distress");
+    let enrollment_file = fs::read_dir(&distress_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|e| e.to_str()) == Some("bin"))
+        .unwrap();
+    let saved_enrollment_bytes = fs::read(&enrollment_file).unwrap();
+
+    // Replace destination with a directory temporarily so `set_distress_pin` fails without
+    // orphaning or deleting the existing keychain pepper!
+    fs::remove_file(&enrollment_file).unwrap();
+    fs::create_dir(&enrollment_file).unwrap();
+    assert!(
+        client
+            .request(&DaemonRequest::SetDistressPin {
+                current: human_creds(),
+                distress_pin: SensitiveString::new("8462"),
+                shred_vault_headers: true,
+            })
+            .is_err()
+    );
+    assert_eq!(keychain.stored_distress_pepper_count(), 1);
+    fs::remove_dir(&enrollment_file).unwrap();
+    fs::write(&enrollment_file, &saved_enrollment_bytes).unwrap();
+
+    // Because `stage_enrollment_temp_file` failed before touching the keychain pepper, the previous
+    // enrollment ("7391") AND normal Master Password unlock remain 100% functional!
+    match client
+        .request(&DaemonRequest::VerifyDistressPin {
+            current: human_creds(),
+            candidate_pin: SensitiveString::new("7391"),
+        })
+        .unwrap()
+    {
+        DaemonResponse::DistressPinVerified { matches } => assert!(matches),
+        _ => unreachable!(),
+    }
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_id),
+                credentials: human_creds(),
+                target_slot_id: None,
+            })
+            .unwrap(),
+        DaemonResponse::Unlocked { .. }
+    ));
+
+    // Coerced Master Password field in `VerifyDistressPin` still executes the real Distress wipe!
+    assert_authentication_failed(client.request(&DaemonRequest::VerifyDistressPin {
+        current: FactorCredentials {
+            master_password: SensitiveString::new("7391"),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        candidate_pin: SensitiveString::new("0000"),
+    }));
+    assert_eq!(keychain.stored_count(), 0);
+    assert_eq!(
+        match client.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => status.state,
+            _ => unreachable!(),
+        },
+        SessionState::ColdLocked
+    );
+}
+
+#[test]
+fn os_activity_idle_provider_keeps_background_session_unlocked_while_active_and_locks_when_idle() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(dir.path().join("runtime"), dir.path().join("state")).unwrap();
+    cfg.set_kdf_costs(19_456, 3, 4).unwrap();
+    cfg.idle_timeout = Duration::from_millis(1200);
+    // Default max_lifetime = 0 (disabled): stays unlocked while machine is active!
+    assert_eq!(cfg.max_lifetime, Duration::ZERO);
+    cfg.allow_soft_biometric = false;
+
+    let idle_provider = Arc::new(coyote_vault_daemon::SimulatedIdleProvider::new());
+    // Simulate continuous keyboard/mouse activity on the laptop (idle = 100ms).
+    idle_provider.set_idle_duration(Some(Duration::from_millis(100)));
+
+    let _server = DaemonServer::start_with_idle_provider(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+        idle_provider.clone(),
+    )
+    .unwrap();
+    let client = client(dir.path());
+    client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Background Activity Vault".into(),
+            data_dir: dir.path().join("vault-data-idle"),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: true,
+            enroll_biometric: false,
+        })
+        .unwrap();
+
+    // Sleep well past `idle_timeout` (1.2s) with zero Coyote IPC calls: because OS activity is
+    // ongoing (100ms idle), `coyoted-autolock` keeps the vault Unlocked!
+    std::thread::sleep(Duration::from_millis(2400));
+    let status_while_active = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(status_while_active.state, SessionState::Unlocked);
+    assert_eq!(status_while_active.max_lifetime_secs, 0);
+
+    // Now simulate machine activity ceasing for 2 seconds (>= 1.2s idle_timeout).
+    idle_provider.set_idle_duration(Some(Duration::from_secs(2)));
+    std::thread::sleep(Duration::from_millis(2300));
+    let status_after_idle = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(status_after_idle.state, SessionState::ColdLocked);
+
+    // Verify `SetSessionTimeouts` updates both inactivity and optional fixed ceiling live.
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::SetSessionTimeouts {
+                idle_timeout_secs: 1200,
+                max_lifetime_secs: 28_800,
+            })
+            .unwrap(),
+        DaemonResponse::Ack
+    ));
+    let updated_status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(updated_status.idle_timeout_secs, 1200);
+    assert_eq!(updated_status.max_lifetime_secs, 28_800);
+}

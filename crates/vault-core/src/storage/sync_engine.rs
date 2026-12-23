@@ -1132,121 +1132,171 @@ impl Vault {
     }
 
     /// Decrypts, reassembles, and merges complete personal checkpoints and deltas in HLC order
-    /// with per-shard and per-group fault isolation so malformed/poisoned frames or partial
-    /// in-flight multi-shard groups never block valid peer updates.
+    /// with per-shard and per-group fault isolation and bounded [`crate::sync::MAX_BATCH_REASSEMBLED_BYTES`]
+    /// passes so malformed/poisoned frames, partial in-flight multi-shard groups, and large sync
+    /// backlogs never block valid peer updates or exhaust memory.
     pub fn merge_sync_frames_isolated(
         &mut self,
         frames: &[CloudSyncFrame],
         blob_frames: &BlobFrames,
     ) -> Result<CloudSyncIsolatedMergeReport, VaultError> {
-        let state = self.sync_state()?;
-        if let Some(required_object_bytes) = state.required_upgrade_object_bytes {
+        self.merge_sync_frames_isolated_with_budget(
+            frames,
+            blob_frames,
+            crate::sync::MAX_BATCH_REASSEMBLED_BYTES,
+        )
+    }
+
+    /// Fault-isolated personal sync merge using an explicit per-pass decoded byte budget.
+    pub fn merge_sync_frames_isolated_with_budget(
+        &mut self,
+        frames: &[CloudSyncFrame],
+        blob_frames: &BlobFrames,
+        max_batch_bytes: usize,
+    ) -> Result<CloudSyncIsolatedMergeReport, VaultError> {
+        let initial_state = self.sync_state()?;
+        if let Some(required_object_bytes) = initial_state.required_upgrade_object_bytes {
             return Err(VaultError::UpdateRequired {
                 required_object_bytes,
             });
         }
-        ensure_supported_object_bytes(state.channel.object_bytes)?;
-        let channel = state.channel.clone();
-        let unapplied = frames
+        ensure_supported_object_bytes(initial_state.channel.object_bytes)?;
+        let channel = initial_state.channel.clone();
+        let mut remaining = frames
             .iter()
-            .filter(|frame| !state.applied_op_ids.contains(&frame.id))
+            .filter(|frame| !initial_state.applied_op_ids.contains(&frame.id))
             .cloned()
             .collect::<Vec<_>>();
-        let batch = crate::sync::open_personal_objects_isolated(&channel, &unapplied)?;
-        let mut rejected_object_ids = batch.rejected_object_ids;
-        let deferred_object_ids = batch.deferred_object_ids;
-        let mut checkpoints = Vec::new();
-        let mut deltas = Vec::new();
-        for object in batch.objects {
-            match object {
-                PersonalSyncObject::Checkpoint {
-                    object_ids,
-                    payload,
-                } => {
-                    if !state.applied_op_ids.contains(&payload.checkpoint_id) {
-                        checkpoints.push((object_ids, payload));
-                    }
-                }
-                PersonalSyncObject::Delta {
-                    object_ids,
-                    payload,
-                } => {
-                    if !state.applied_op_ids.contains(&payload.op_id) {
-                        deltas.push((object_ids, payload));
-                    }
-                }
-            }
-        }
-        checkpoints.sort_by_key(|(_, payload)| payload.covered_up_to_hlc);
-        deltas.sort_by_key(|(_, payload)| payload.emitted_hlc);
         let mut total = CloudSyncMergeReport::default();
+        let mut rejected_object_ids = Vec::new();
+        let mut incomplete_deferred_ids = BTreeSet::new();
         let mut required_upgrade: Option<u32> = None;
-        for (object_ids, mut payload) in checkpoints {
-            let notice_req = match inspect_notices(&payload.notices) {
-                Ok(req) => req,
-                Err(_) => {
-                    rejected_object_ids.extend(object_ids);
-                    continue;
-                }
-            };
-            let group_id = payload.checkpoint_id;
-            let covered = payload.covered_up_to_hlc;
-            let superseded = std::mem::take(&mut payload.superseded_group_ids);
-            let records = std::mem::take(&mut payload.records);
-            let files = std::mem::take(&mut payload.files);
-            match self.merge_prepared_payload(&channel, records, files, blob_frames) {
-                Ok((mut report, completed, pending)) => {
-                    if let Some(req) = notice_req {
-                        required_upgrade = Some(required_upgrade.map_or(req, |prev| prev.max(req)));
-                    }
-                    report.applied_frames = 1;
-                    self.record_pending_changes(
-                        &completed,
-                        pending,
-                        Some((group_id, object_ids)),
-                        Some(covered),
-                        &superseded,
-                        required_upgrade,
-                    )?;
-                    accumulate(&mut total, report);
-                }
-                Err(_) => {
-                    rejected_object_ids.extend(object_ids);
+
+        while !remaining.is_empty() {
+            let current_len = remaining.len();
+            let state = self.sync_state()?;
+            let batch = crate::sync::open_personal_objects_isolated_with_budget(
+                &channel,
+                &remaining,
+                max_batch_bytes,
+            )?;
+            rejected_object_ids.extend(batch.rejected_object_ids);
+            let budget_deferred = batch
+                .budget_deferred_object_ids
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>();
+            for deferred_id in batch.deferred_object_ids {
+                if !budget_deferred.contains(&deferred_id) {
+                    incomplete_deferred_ids.insert(deferred_id);
                 }
             }
-        }
-        for (object_ids, mut payload) in deltas {
-            let notice_req = match inspect_notices(&payload.notices) {
-                Ok(req) => req,
-                Err(_) => {
-                    rejected_object_ids.extend(object_ids);
-                    continue;
-                }
-            };
-            let group_id = payload.op_id;
-            let records = std::mem::take(&mut payload.records);
-            let files = std::mem::take(&mut payload.files);
-            match self.merge_prepared_payload(&channel, records, files, blob_frames) {
-                Ok((mut report, completed, pending)) => {
-                    if let Some(req) = notice_req {
-                        required_upgrade = Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+            let mut checkpoints = Vec::new();
+            let mut deltas = Vec::new();
+            for object in batch.objects {
+                match object {
+                    PersonalSyncObject::Checkpoint {
+                        object_ids,
+                        payload,
+                    } => {
+                        if !state.applied_op_ids.contains(&payload.checkpoint_id) {
+                            checkpoints.push((object_ids, payload));
+                        }
                     }
-                    report.applied_frames = 1;
-                    self.record_pending_changes(
-                        &completed,
-                        pending,
-                        Some((group_id, object_ids)),
-                        None,
-                        &[],
-                        required_upgrade,
-                    )?;
-                    accumulate(&mut total, report);
-                }
-                Err(_) => {
-                    rejected_object_ids.extend(object_ids);
+                    PersonalSyncObject::Delta {
+                        object_ids,
+                        payload,
+                    } => {
+                        if !state.applied_op_ids.contains(&payload.op_id) {
+                            deltas.push((object_ids, payload));
+                        }
+                    }
                 }
             }
+            checkpoints.sort_by_key(|(_, payload)| payload.covered_up_to_hlc);
+            deltas.sort_by_key(|(_, payload)| payload.emitted_hlc);
+            for (object_ids, mut payload) in checkpoints {
+                let notice_req = match inspect_notices(&payload.notices) {
+                    Ok(req) => req,
+                    Err(_) => {
+                        rejected_object_ids.extend(object_ids);
+                        continue;
+                    }
+                };
+                let group_id = payload.checkpoint_id;
+                let covered = payload.covered_up_to_hlc;
+                let superseded = std::mem::take(&mut payload.superseded_group_ids);
+                let records = std::mem::take(&mut payload.records);
+                let files = std::mem::take(&mut payload.files);
+                match self.merge_prepared_payload(&channel, records, files, blob_frames) {
+                    Ok((mut report, completed, pending)) => {
+                        if let Some(req) = notice_req {
+                            required_upgrade =
+                                Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+                        }
+                        report.applied_frames = 1;
+                        self.record_pending_changes(
+                            &completed,
+                            pending,
+                            Some((group_id, object_ids)),
+                            Some(covered),
+                            &superseded,
+                            required_upgrade,
+                        )?;
+                        accumulate(&mut total, report);
+                    }
+                    Err(_) => {
+                        rejected_object_ids.extend(object_ids);
+                    }
+                }
+            }
+            for (object_ids, mut payload) in deltas {
+                let notice_req = match inspect_notices(&payload.notices) {
+                    Ok(req) => req,
+                    Err(_) => {
+                        rejected_object_ids.extend(object_ids);
+                        continue;
+                    }
+                };
+                let group_id = payload.op_id;
+                let records = std::mem::take(&mut payload.records);
+                let files = std::mem::take(&mut payload.files);
+                match self.merge_prepared_payload(&channel, records, files, blob_frames) {
+                    Ok((mut report, completed, pending)) => {
+                        if let Some(req) = notice_req {
+                            required_upgrade =
+                                Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+                        }
+                        report.applied_frames = 1;
+                        self.record_pending_changes(
+                            &completed,
+                            pending,
+                            Some((group_id, object_ids)),
+                            None,
+                            &[],
+                            required_upgrade,
+                        )?;
+                        accumulate(&mut total, report);
+                    }
+                    Err(_) => {
+                        rejected_object_ids.extend(object_ids);
+                    }
+                }
+            }
+            if budget_deferred.is_empty() {
+                break;
+            }
+            let updated_state = self.sync_state()?;
+            remaining.retain(|frame| {
+                budget_deferred.contains(&frame.id)
+                    && !updated_state.applied_op_ids.contains(&frame.id)
+            });
+            if remaining.len() >= current_len {
+                incomplete_deferred_ids.extend(remaining.iter().map(|frame| frame.id));
+                break;
+            }
         }
+
         if !rejected_object_ids.is_empty() {
             self.record_sync_ignored_object_ids(&rejected_object_ids)?;
         }
@@ -1255,6 +1305,7 @@ impl Vault {
                 required_object_bytes,
             });
         }
+        let deferred_object_ids = incomplete_deferred_ids.into_iter().collect::<Vec<_>>();
         if total.applied_frames == 0 {
             let retry = self.retry_pending_files(blob_frames)?;
             return Ok(CloudSyncIsolatedMergeReport {

@@ -40,6 +40,6 @@ pub use secrecy;
 pub use serde;
 pub use session::{
     AntiHarvestPolicy, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_LIFETIME_SECS,
-    MAX_BIOMETRIC_RESUME_FAILURES,
+    MAX_BIOMETRIC_RESUME_FAILURES, OsSystemIdleProvider, SimulatedIdleProvider, SystemIdleProvider,
 };
 pub use zeroize::Zeroizing;

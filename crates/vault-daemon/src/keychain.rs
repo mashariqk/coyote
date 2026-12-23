@@ -60,7 +60,10 @@ const MISSING_SLOT: &str = "00000000-0000-0000-0000-000000000000";
 pub trait KeychainProvider: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn is_available(&self) -> bool;
-    fn has_slot_key(&self, slot_id: &Uuid) -> bool;
+    fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError>;
+    fn has_slot_key(&self, slot_id: &Uuid) -> bool {
+        self.try_has_slot_key(slot_id).unwrap_or(false)
+    }
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError>;
     fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError>;
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError>;
@@ -200,17 +203,25 @@ impl KeychainProvider for SystemKeychainProvider {
             })
     }
 
-    fn has_slot_key(&self, slot_id: &Uuid) -> bool {
-        Command::new("/usr/bin/security")
+    fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
+        let mut output = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", SLOT_KEY_SERVICE, "-a"])
             .arg(slot_id.to_string())
             .output()
-            .is_ok_and(|mut output| {
-                let ok = output.status.success();
-                output.stdout.zeroize();
-                output.stderr.zeroize();
-                ok
-            })
+            .map_err(VaultError::Io)?;
+        let status = output.status;
+        output.stdout.zeroize();
+        output.stderr.zeroize();
+        if status.success() {
+            Ok(true)
+        } else if status.code() == Some(44) {
+            // `errSecItemNotFound` (`44`) is the explicit macOS `security` exit code for absence.
+            Ok(false)
+        } else {
+            Err(VaultError::InvalidKeyfile(
+                "system keychain lookup failed".into(),
+            ))
+        }
     }
 
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
@@ -240,7 +251,7 @@ impl KeychainProvider for SystemKeychainProvider {
     }
 
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
-        if !self.has_slot_key(slot_id) {
+        if matches!(self.try_has_slot_key(slot_id), Ok(false)) {
             return Ok(());
         }
         let _ = command_output(
@@ -249,7 +260,12 @@ impl KeychainProvider for SystemKeychainProvider {
                 .arg(slot_id.to_string()),
             None,
         )?;
-        Ok(())
+        match self.try_has_slot_key(slot_id)? {
+            false => Ok(()),
+            true => Err(VaultError::InvalidKeyfile(
+                "system keychain entry survived deletion".into(),
+            )),
+        }
     }
 
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
@@ -397,8 +413,16 @@ impl KeychainProvider for SystemKeychainProvider {
         true
     }
 
-    fn has_slot_key(&self, slot_id: &Uuid) -> bool {
-        slot_blob_path(&self.state_dir, slot_id).is_file()
+    fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
+        let path = slot_blob_path(&self.state_dir, slot_id);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Ok(true),
+            Ok(_) => Err(VaultError::InvalidKeyfile(
+                "keychain slot blob is not a regular file".into(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(VaultError::Io(error)),
+        }
     }
 
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
@@ -428,8 +452,15 @@ impl KeychainProvider for SystemKeychainProvider {
 
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
         match zero_wipe_and_remove_file(&slot_blob_path(&self.state_dir, slot_id)) {
-            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
+            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(()) => {}
+        }
+        match self.try_has_slot_key(slot_id)? {
+            false => Ok(()),
+            true => Err(VaultError::InvalidKeyfile(
+                "keychain slot blob survived deletion".into(),
+            )),
         }
     }
 
@@ -469,16 +500,31 @@ impl KeychainProvider for SystemKeychainProvider {
 #[cfg(target_os = "linux")]
 fn linux_secret_tool_bin() -> Result<&'static str, VaultError> {
     use std::os::unix::fs::PermissionsExt;
-    ["/usr/bin/secret-tool", "/bin/secret-tool"]
-        .into_iter()
-        .find(|path| {
-            std::fs::symlink_metadata(path).is_ok_and(|meta| {
-                meta.is_file()
-                    && !meta.file_type().is_symlink()
-                    && meta.permissions().mode() & 0o022 == 0
-            })
+    [
+        "/usr/bin/secret-tool",
+        "/bin/secret-tool",
+        "/run/current-system/sw/bin/secret-tool",
+    ]
+    .into_iter()
+    .find(|path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                return meta.permissions().mode() & 0o022 == 0;
+            }
+            if meta.file_type().is_symlink() && path.starts_with("/run/current-system/sw/bin/") {
+                return std::fs::canonicalize(path).is_ok_and(|resolved| {
+                    resolved.starts_with("/nix/store/")
+                        && std::fs::symlink_metadata(&resolved).is_ok_and(|target_meta| {
+                            target_meta.is_file()
+                                && !target_meta.file_type().is_symlink()
+                                && target_meta.permissions().mode() & 0o022 == 0
+                        })
+                });
+            }
+            false
         })
-        .ok_or_else(|| VaultError::InvalidKeyfile("secret-tool is unavailable".into()))
+    })
+    .ok_or_else(|| VaultError::InvalidKeyfile("secret-tool is unavailable".into()))
 }
 
 #[cfg(target_os = "linux")]
@@ -520,8 +566,26 @@ impl KeychainProvider for SystemKeychainProvider {
         ok
     }
 
-    fn has_slot_key(&self, slot_id: &Uuid) -> bool {
-        self.load_slot_key_material(slot_id).is_ok()
+    fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
+        let mut output = Command::new(linux_secret_tool_bin()?)
+            .args(["lookup", "service", SLOT_KEY_SERVICE, "slot_id"])
+            .arg(slot_id.to_string())
+            .output()
+            .map_err(VaultError::Io)?;
+        let status = output.status;
+        let stdout_non_empty = !output.stdout.trim_ascii().is_empty();
+        let stderr_empty = output.stderr.trim_ascii().is_empty();
+        output.stdout.zeroize();
+        output.stderr.zeroize();
+        if status.success() || stdout_non_empty {
+            Ok(true)
+        } else if status.code().is_some() && stderr_empty {
+            Ok(false)
+        } else {
+            Err(VaultError::InvalidKeyfile(
+                "system keychain lookup failed".into(),
+            ))
+        }
     }
 
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
@@ -554,7 +618,7 @@ impl KeychainProvider for SystemKeychainProvider {
     }
 
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
-        if !self.has_slot_key(slot_id) {
+        if matches!(self.try_has_slot_key(slot_id), Ok(false)) {
             return Ok(());
         }
         let _ = command_output(
@@ -563,7 +627,12 @@ impl KeychainProvider for SystemKeychainProvider {
                 .arg(slot_id.to_string()),
             None,
         )?;
-        Ok(())
+        match self.try_has_slot_key(slot_id)? {
+            false => Ok(()),
+            true => Err(VaultError::InvalidKeyfile(
+                "system keychain entry survived deletion".into(),
+            )),
+        }
     }
 
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
@@ -620,6 +689,8 @@ pub struct SimulatedKeychainProvider {
     available: AtomicBool,
     /// Fault injection: when `false`, `delete_slot_key` fails and leaves the entry in place.
     slot_deletion_allowed: AtomicBool,
+    /// Fault injection: when `false`, `try_has_slot_key` fails with an I/O lookup error.
+    slot_lookup_allowed: AtomicBool,
     slots: Mutex<BTreeMap<Uuid, Zeroizing<String>>>,
     relay_token: Mutex<Option<Zeroizing<String>>>,
     distress_peppers: Mutex<BTreeMap<String, Zeroizing<[u8; 32]>>>,
@@ -630,6 +701,7 @@ impl SimulatedKeychainProvider {
         Self {
             available: AtomicBool::new(true),
             slot_deletion_allowed: AtomicBool::new(true),
+            slot_lookup_allowed: AtomicBool::new(true),
             slots: Mutex::new(BTreeMap::new()),
             relay_token: Mutex::new(None),
             distress_peppers: Mutex::new(BTreeMap::new()),
@@ -643,6 +715,11 @@ impl SimulatedKeychainProvider {
     /// Simulates an OS keychain that refuses to delete entries (locked keyring, denied ACL).
     pub fn set_slot_deletion_allowed(&self, allowed: bool) {
         self.slot_deletion_allowed.store(allowed, Ordering::SeqCst);
+    }
+
+    /// Simulates an OS keychain whose lookup/existence probe returns an error (e.g. D-Bus or `security` failure).
+    pub fn set_slot_lookup_allowed(&self, allowed: bool) {
+        self.slot_lookup_allowed.store(allowed, Ordering::SeqCst);
     }
 
     pub fn stored_count(&self) -> usize {
@@ -707,12 +784,22 @@ impl KeychainProvider for SimulatedKeychainProvider {
         self.available.load(Ordering::SeqCst)
     }
 
-    fn has_slot_key(&self, slot_id: &Uuid) -> bool {
-        self.is_available()
-            && self
-                .slots
-                .lock()
-                .is_ok_and(|slots| slots.contains_key(slot_id))
+    fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        if !self.slot_lookup_allowed.load(Ordering::SeqCst) {
+            return Err(VaultError::Io(std::io::Error::other(
+                "simulated keychain lookup failed",
+            )));
+        }
+        let slots = self
+            .slots
+            .lock()
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?;
+        Ok(slots.contains_key(slot_id))
     }
 
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
@@ -749,6 +836,9 @@ impl KeychainProvider for SimulatedKeychainProvider {
     }
 
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
+        if matches!(self.try_has_slot_key(slot_id), Ok(false)) {
+            return Ok(());
+        }
         if !self.slot_deletion_allowed.load(Ordering::SeqCst) {
             return Err(VaultError::Io(std::io::Error::other(
                 "simulated keychain refused deletion",
@@ -758,7 +848,12 @@ impl KeychainProvider for SimulatedKeychainProvider {
             .lock()
             .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
             .remove(slot_id);
-        Ok(())
+        match self.try_has_slot_key(slot_id)? {
+            false => Ok(()),
+            true => Err(VaultError::InvalidKeyfile(
+                "simulated keychain entry survived deletion".into(),
+            )),
+        }
     }
 
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {

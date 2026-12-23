@@ -209,12 +209,12 @@ fn enrollment_aad(locator_id: &str, identity_commitment: &[u8; 48]) -> Vec<u8> {
     aad
 }
 
-fn write_enrollment(
+fn stage_enrollment_temp_file(
     state_dir: &Path,
     locator_id: &str,
     pepper: &LockedKey,
     enrollment: &DistressEnrollment,
-) -> Result<(), VaultError> {
+) -> Result<(PathBuf, PathBuf), VaultError> {
     let destination = enrollment_path(state_dir, locator_id)?;
     let directory = destination
         .parent()
@@ -237,15 +237,84 @@ fn write_enrollment(
     let bytes =
         Zeroizing::new(serde_json::to_vec(&envelope).map_err(|_| VaultError::Serialization)?);
     let temporary = directory.join(format!(".{locator_id}.{}.tmp", Uuid::new_v4()));
-    let outcome = (|| {
-        crate::ipc::write_new_private_file(&temporary, &bytes)?;
-        crate::atomic_fs::replace_file(&temporary, &destination)?;
-        Ok(())
-    })();
-    if outcome.is_err() {
+    if let Err(error) = crate::ipc::write_new_private_file(&temporary, &bytes) {
         let _ = remove_secret_file(&temporary);
+        return Err(error);
     }
-    outcome
+    Ok((temporary, destination))
+}
+
+fn commit_staged_enrollment(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    locator_id: &str,
+    identity_commitment: &[u8; 48],
+    new_pepper: &[u8; 32],
+    temporary: &Path,
+    destination: &Path,
+) -> Result<(), VaultError> {
+    let previous_file = match fs::symlink_metadata(destination) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            Some(Zeroizing::new(fs::read(destination)?))
+        }
+        Ok(_) => {
+            let _ = remove_secret_file(temporary);
+            return Err(VaultError::Crypto("invalid distress enrollment target"));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            let _ = remove_secret_file(temporary);
+            return Err(VaultError::Io(error));
+        }
+    };
+    let previous_pepper = if previous_file.is_some() {
+        load_pepper(state_dir, keychain, locator_id).ok()
+    } else {
+        None
+    };
+
+    if let Err(error) = store_pepper(state_dir, keychain, locator_id, new_pepper) {
+        let _ = remove_secret_file(temporary);
+        return Err(error);
+    }
+
+    let restore_previous = || {
+        if let Some(prev_pepper) = &previous_pepper {
+            let _ = store_pepper(state_dir, keychain, locator_id, prev_pepper);
+            if let Some(prev_bytes) = &previous_file
+                && let Some(dir) = destination.parent()
+            {
+                let rollback_tmp = dir.join(format!(".{locator_id}.{}.rollback", Uuid::new_v4()));
+                if crate::ipc::write_new_private_file(&rollback_tmp, prev_bytes).is_ok()
+                    && crate::atomic_fs::replace_file(&rollback_tmp, destination).is_err()
+                {
+                    let _ = remove_secret_file(&rollback_tmp);
+                }
+            }
+        } else if previous_file.is_none() {
+            let _ = delete_pepper(state_dir, keychain, locator_id);
+        }
+    };
+
+    if let Err(error) = crate::atomic_fs::replace_file(temporary, destination) {
+        let _ = remove_secret_file(temporary);
+        restore_previous();
+        return Err(VaultError::Io(error));
+    }
+
+    match read_enrollment(state_dir, keychain, identity_commitment) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            restore_previous();
+            Err(VaultError::Crypto(
+                "distress enrollment verification failed",
+            ))
+        }
+        Err(error) => {
+            restore_previous();
+            Err(error)
+        }
+    }
 }
 
 fn read_enrollment(
@@ -333,12 +402,47 @@ pub fn set_distress_pin(
         known_slot_ids,
         known_keyfile_paths,
     };
-    store_pepper(state_dir, keychain, &locator_id, pepper.expose())?;
-    if let Err(error) = write_enrollment(state_dir, &locator_id, &pepper, &enrollment) {
-        let _ = delete_pepper(state_dir, keychain, &locator_id);
-        return Err(error);
-    }
-    Ok(())
+    let (temporary, destination) =
+        stage_enrollment_temp_file(state_dir, &locator_id, &pepper, &enrollment)?;
+    commit_staged_enrollment(
+        state_dir,
+        keychain,
+        &locator_id,
+        &identity_commitment,
+        pepper.expose(),
+        &temporary,
+        &destination,
+    )
+}
+
+/// Non-destructively verifies whether `candidate_pin` matches the enrolled Distress PIN for
+/// `vault_path` in constant time, without locking the session or wiping any credentials.
+pub fn verify_remembered_distress_pin(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    vault_path: &Path,
+    candidate_pin: &str,
+) -> Result<bool, VaultError> {
+    validate_pin(candidate_pin)?;
+    let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
+    let Some((locator_id, enrollment)) =
+        read_enrollment(state_dir, keychain, &identity_commitment)?
+    else {
+        return Err(VaultError::Crypto(
+            "no distress PIN is configured for this vault",
+        ));
+    };
+    let mut pepper_bytes = load_pepper(state_dir, keychain, &locator_id)?;
+    let pepper = LockedKey::from_mut_array(&mut pepper_bytes)?;
+    let verifier = derive_verifier(
+        candidate_pin,
+        &pepper,
+        &enrollment.kdf_params,
+        &identity_commitment,
+    )?;
+    Ok(bool::from(
+        verifier.as_slice().ct_eq(&enrollment.verifier_hash),
+    ))
 }
 
 /// Removes any enrolled Distress PIN pepper and encrypted verifier file for `vault_path`.
@@ -496,11 +600,62 @@ fn neutralize_external_daemon(runtime_dir: &Path) -> bool {
         .is_ok_and(|(_, status)| status.state == crate::protocol::SessionState::ColdLocked)
 }
 
-/// Returns `true` when `path` still names a regular (non-symlink) file after a wipe attempt,
-/// i.e. device-key material may still be usable from it.
+/// Returns `true` unless `path` is provably absent (`ErrorKind::NotFound`), treating surviving
+/// regular files, symlinks, non-regular entries, and permission-denied inspection errors as
+/// potentially surviving credential material so local cache header shredding is forced.
 fn secret_file_survives(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+    !matches!(
+        fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Wipes a candidate `.key` path while strictly protecting all Vault Data Folders. If `path` is a
+/// symlink pointing to a regular `.key` file outside all `data_dir`s, wipes both the target and
+/// the symlink; any ambiguous, unresolvable, or `data_dir`-resident target is left untouched in
+/// `data_dir` while reporting `true` (credential survived) so local SQLite headers are shredded.
+fn wipe_distress_keyfile_candidate(
+    path: &Path,
+    active_data_dir: Option<&Path>,
+    registry: &VaultProfileRegistry,
+) -> bool {
+    if is_path_inside_any_data_dir(path, active_data_dir, registry) {
+        return secret_file_survives(path);
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if metadata.file_type().is_symlink() {
+        let target_survives = match fs::canonicalize(path) {
+            Ok(resolved) => {
+                let is_key_ext = resolved
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("key"));
+                let is_regular = fs::symlink_metadata(&resolved)
+                    .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
+                if is_key_ext
+                    && is_regular
+                    && !is_path_inside_any_data_dir(&resolved, active_data_dir, registry)
+                {
+                    let _ = remove_secret_file(&resolved);
+                    secret_file_survives(&resolved)
+                } else {
+                    true
+                }
+            }
+            Err(_) => true,
+        };
+        let _ = fs::remove_file(path);
+        return target_survives || secret_file_survives(path);
+    }
+    if !metadata.is_file() {
+        return true;
+    }
+    let _ = remove_secret_file(path);
+    secret_file_survives(path)
 }
 
 /// Evaluates `candidate` against any enrolled Distress PIN **before** normal slot authentication.
@@ -585,12 +740,12 @@ pub fn check_and_execute_distress(
     }
     for slot_id in slot_ids {
         let keychain_deleted = runtime.keychain.delete_slot_key(&slot_id).is_ok();
-        // When the keychain is reachable, trust its own view; otherwise trust the delete result.
-        let keychain_survives = if runtime.keychain.is_available() {
-            runtime.keychain.has_slot_key(&slot_id)
+        let keychain_absent_verified = if runtime.keychain.is_available() {
+            matches!(runtime.keychain.try_has_slot_key(&slot_id), Ok(false))
         } else {
-            !keychain_deleted
+            true
         };
+        let keychain_survives = !keychain_deleted || !keychain_absent_verified;
         credentials_survive |= keychain_survives;
         // The OS-held biometric secret is useless without the device `.bio` half, so the `.bio`
         // file is the half we must provably destroy; the OS secret is deleted best-effort
@@ -630,11 +785,7 @@ pub fn check_and_execute_distress(
         }
     }
     for path in paths {
-        if is_path_inside_any_data_dir(&path, active_data_dir, &registry) {
-            continue;
-        }
-        let _ = remove_secret_file(&path);
-        credentials_survive |= secret_file_survives(&path);
+        credentials_survive |= wipe_distress_keyfile_candidate(&path, active_data_dir, &registry);
     }
 
     // 4. Clear local relay bearer tokens.

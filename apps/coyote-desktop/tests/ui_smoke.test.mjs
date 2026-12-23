@@ -1642,10 +1642,16 @@ function createTauriHarness(doc) {
       case "set_distress_pin":
         state.distressConfigured = true;
         state.distressShreds = Boolean(args.shredVaultHeaders);
+        state.distressPinValue = args.distressPin || "7391";
         return {};
+      case "verify_distress_pin":
+        return {
+          matches: args.candidatePin === (state.distressPinValue || "7391"),
+        };
       case "clear_distress_pin":
         state.distressConfigured = false;
         state.distressShreds = false;
+        state.distressPinValue = null;
         return {};
       case "sync_data_directory":
         return { report: { inserted: 1, merged: 0, unchanged: 2, skipped_invalid: 0 } };
@@ -1942,6 +1948,11 @@ test("auth-screen modals, onboarding forms, and emergency recovery kit execute c
   assert.equal(byId("emergency-continue").disabled, false);
   byId("emergency-continue").click();
   assert.equal(byId("emergency-keyfile-modal").hidden, true);
+  // Onboarding Distress PIN prompt opens automatically with a 1-click "Skip for now" button
+  assert.equal(byId("distress-pin-modal").hidden, false);
+  assert.equal(byId("skip-distress-pin-onboarding").hidden, false);
+  byId("skip-distress-pin-onboarding").click();
+  assert.equal(byId("distress-pin-modal").hidden, true);
 
   // Lock & verify failed unlock_vault scrubs clipboard WITHOUT calling inspect_profile (Distress PIN zero-giveaway)
   byId("lock-button").click();
@@ -2823,8 +2834,68 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   assert.equal(byId("item-password").value, "previous-secret-password");
   byId("cancel-item").click();
 
-  // 6. Desktop Preferences background toggle & Quit Coyote Completely button
+  // 6. Desktop Preferences: OS inactivity auto-lock, Cmd+Q staying unlocked in background, concealed CYQ1 copy & Verify Remembered Distress PIN
   document.querySelector('[data-view="security"]').click();
+  byId("pref-auto-lock").value = "1800";
+  byId("pref-auto-lock").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.auto_lock_seconds, 1800);
+
+  // Set Distress PIN, then verify both wrong and remembered PINs non-destructively
+  byId("set-distress-pin-open").click();
+  assert.equal(byId("distress-pin-modal").hidden, false);
+  assert.equal(byId("skip-distress-pin-onboarding").hidden, true);
+  byId("distress-pin-input").value = "9482";
+  byId("distress-pin-confirm").value = "9482";
+  byId("current-password").value = "correct horse battery staple";
+  byId("distress-pin-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("verify-distress-pin-open").hidden, false);
+
+  byId("verify-distress-pin-open").click();
+  assert.equal(byId("verify-distress-pin-modal").hidden, false);
+  byId("verify-distress-pin-input").value = "0000";
+  byId("current-password").value = "correct horse battery staple";
+  byId("verify-distress-pin-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("verify-distress-pin-result").hidden, false);
+  assert.ok(byId("verify-distress-pin-result").textContent.includes("Does not match"));
+
+  byId("verify-distress-pin-input").value = "9482";
+  byId("current-password").value = "correct horse battery staple";
+  byId("verify-distress-pin-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.ok(byId("verify-distress-pin-result").textContent.includes("Verified:"));
+  document.dispatchEvent(new DomEvent("keydown", { key: "Escape" }));
+
+  // CYQ1 Recovery Kit copy uses concealed `copy_secret` (never `copy_public_text`)
+  byId("recovery-qr-open").click();
+  byId("recovery-tradeoff-ack").checked = true;
+  byId("recovery-tradeoff-ack").dispatchEvent(new DomEvent("change"));
+  byId("current-password").value = "correct horse battery staple";
+  byId("recovery-qr-generate-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("recovery-qr-preview-modal").hidden, false);
+  const publicCopiesBeforeRecovery = harness.calls.filter((c) => c.cmd === "copy_public_text").length;
+  const secretCopiesBeforeRecovery = harness.calls.filter((c) => c.cmd === "copy_secret").length;
+  byId("copy-recovery-code").click();
+  await harness.flushAsync();
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "copy_public_text").length,
+    publicCopiesBeforeRecovery,
+    "CYQ1 recovery code must never use unconcealed copy_public_text"
+  );
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "copy_secret").length,
+    secretCopiesBeforeRecovery + 1,
+    "CYQ1 recovery code must use concealed copy_secret"
+  );
+  byId("finish-recovery-preview").click();
+
+  // Cmd+Q backgrounding (`coyote-window-backgrounded`) keeps vault unlocked while scrubbing modals/transient secrets
+  harness.tauriEvents.get("coyote-window-backgrounded")?.();
+  assert.equal(byId("auth-view").hidden, true, "Cmd+Q backgrounding must keep vault unlocked until OS inactivity timeout");
+
   byId("pref-keep-in-background").checked = false;
   byId("save-preferences").click();
   await harness.flushAsync();

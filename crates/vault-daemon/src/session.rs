@@ -45,15 +45,219 @@ use crate::{
     protocol::{DaemonStatus, LockReasonView, SensitiveString, SessionState},
 };
 
-/// Default idle timeout before auto-locking an inactive unlocked session (`5` minutes).
-pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
-/// Default hard session ceiling forcing `ColdLocked` regardless of activity (`8` hours).
-pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 28_800;
+/// Default inactivity timeout before auto-locking once machine activity ceases (`20` minutes).
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1200;
+/// Default fixed hard session ceiling (`0` = disabled; lock depends on inactivity unless explicitly configured).
+pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 0;
 /// Maximum consecutive failed biometric soft-resume attempts before forcing `ColdLocked`.
 pub const MAX_BIOMETRIC_RESUME_FAILURES: u8 = 3;
 const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
+const MAX_HARVEST_QUEUE_EVENTS: usize = 256;
 const SOFTLOCK_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-subkey";
 const SOFTLOCK_AAD: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-aad:";
+
+/// Queries OS-wide user input idle time (keyboard, mouse, trackpad across the entire desktop) so
+/// backgrounded sessions remain unlocked while the user is actively working on their machine and
+/// lock once machine activity ceases for `idle_timeout`.
+pub trait SystemIdleProvider: Send + Sync {
+    fn system_idle_duration(&self) -> Option<Duration>;
+}
+
+/// Deterministic idle provider used by unit and integration tests (`None` falls back to IPC activity).
+#[derive(Default)]
+pub struct SimulatedIdleProvider {
+    idle: std::sync::Mutex<Option<Duration>>,
+}
+
+impl SimulatedIdleProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_idle_duration(&self, duration: Option<Duration>) {
+        if let Ok(mut guard) = self.idle.lock() {
+            *guard = duration;
+        }
+    }
+}
+
+impl SystemIdleProvider for SimulatedIdleProvider {
+    fn system_idle_duration(&self) -> Option<Duration> {
+        self.idle.lock().ok().and_then(|guard| *guard)
+    }
+}
+
+/// Production OS-wide user-input idle detector (`IOHIDSystem` on macOS, `GetLastInputInfo` on
+/// Windows, and `xprintidle` / `org.gnome.Mutter.IdleMonitor` on Linux).
+#[derive(Default)]
+pub struct OsSystemIdleProvider;
+
+impl OsSystemIdleProvider {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_ioreg_hid_idle_nanos(output: &str) -> Option<u64> {
+    for line in output.lines() {
+        let Some(pos) = line.find("\"HIDIdleTime\"") else {
+            continue;
+        };
+        let rest = line.get(pos + "\"HIDIdleTime\"".len()..)?;
+        let eq = rest.find('=')?;
+        let after_eq = rest.get(eq + 1..)?.trim_ascii();
+        let digits_end = after_eq
+            .find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(after_eq.len());
+        if digits_end == 0 {
+            continue;
+        }
+        if let Ok(nanos) = after_eq.get(..digits_end)?.parse::<u64>() {
+            return Some(nanos);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_mutter_idle_millis(output: &str) -> Option<u64> {
+    let marker = "uint64 ";
+    let pos = output.find(marker)?;
+    let after = output.get(pos + marker.len()..)?.trim_ascii();
+    let digits_end = after
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(after.len());
+    if digits_end == 0 {
+        return None;
+    }
+    after.get(..digits_end)?.parse::<u64>().ok()
+}
+
+impl SystemIdleProvider for OsSystemIdleProvider {
+    #[cfg(target_os = "macos")]
+    fn system_idle_duration(&self) -> Option<Duration> {
+        let output = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-c", "IOHIDSystem", "-d", "4"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = std::str::from_utf8(&output.stdout).ok()?;
+        parse_ioreg_hid_idle_nanos(text).map(Duration::from_nanos)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn system_idle_duration(&self) -> Option<Duration> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !powershell.is_file() {
+            return None;
+        }
+        let script = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CoyoteIdle { [StructLayout(LayoutKind.Sequential)] public struct LII { public uint cbSize; public uint dwTime; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LII plii); public static uint IdleMs() { LII lii = new LII(); lii.cbSize = (uint)Marshal.SizeOf(typeof(LII)); if (!GetLastInputInfo(ref lii)) return uint.MaxValue; return unchecked((uint)Environment.TickCount - lii.dwTime); } }'; $ms = [CoyoteIdle]::IdleMs(); if ($ms -eq [uint32]::MaxValue) { exit 1 }; [Console]::Out.Write($ms)";
+        let output = std::process::Command::new(powershell)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = std::str::from_utf8(&output.stdout).ok()?.trim_ascii();
+        text.parse::<u64>().ok().map(Duration::from_millis)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn system_idle_duration(&self) -> Option<Duration> {
+        use std::os::unix::fs::PermissionsExt;
+        let trusted_bin = |candidates: &[&'static str]| -> Option<&'static str> {
+            candidates.iter().copied().find(|path| {
+                std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                    if meta.is_file() && !meta.file_type().is_symlink() {
+                        return meta.permissions().mode() & 0o022 == 0;
+                    }
+                    if meta.file_type().is_symlink()
+                        && path.starts_with("/run/current-system/sw/bin/")
+                    {
+                        return std::fs::canonicalize(path).is_ok_and(|resolved| {
+                            resolved.starts_with("/nix/store/")
+                                && std::fs::symlink_metadata(&resolved).is_ok_and(|target| {
+                                    target.is_file()
+                                        && !target.file_type().is_symlink()
+                                        && target.permissions().mode() & 0o022 == 0
+                                })
+                        });
+                    }
+                    false
+                })
+            })
+        };
+
+        if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            && let Some(xprintidle) = trusted_bin(&[
+                "/usr/bin/xprintidle",
+                "/bin/xprintidle",
+                "/run/current-system/sw/bin/xprintidle",
+            ])
+            && let Ok(output) = std::process::Command::new(xprintidle)
+                .stdin(std::process::Stdio::null())
+                .output()
+            && output.status.success()
+            && let Ok(text) = std::str::from_utf8(&output.stdout)
+            && let Ok(ms) = text.trim_ascii().parse::<u64>()
+        {
+            return Some(Duration::from_millis(ms));
+        }
+
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
+            && let Some(gdbus) = trusted_bin(&[
+                "/usr/bin/gdbus",
+                "/bin/gdbus",
+                "/run/current-system/sw/bin/gdbus",
+            ])
+            && let Ok(output) = std::process::Command::new(gdbus)
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.Mutter.IdleMonitor",
+                    "--object-path",
+                    "/org/gnome/Mutter/IdleMonitor/Core",
+                    "--method",
+                    "org.gnome.Mutter.IdleMonitor.GetIdletime",
+                ])
+                .stdin(std::process::Stdio::null())
+                .output()
+            && output.status.success()
+            && let Ok(text) = std::str::from_utf8(&output.stdout)
+            && let Some(ms) = parse_mutter_idle_millis(text)
+        {
+            return Some(Duration::from_millis(ms));
+        }
+
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    fn system_idle_duration(&self) -> Option<Duration> {
+        None
+    }
+}
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +363,18 @@ struct HarvestMonitor {
 }
 
 impl HarvestMonitor {
+    fn push_coalesced(queue: &mut VecDeque<HarvestAccessEvent>, event: HarvestAccessEvent) {
+        if let Some(pos) = queue.iter().position(|existing| {
+            existing.record_id == event.record_id && existing.access_kind == event.access_kind
+        }) {
+            let _ = queue.remove(pos);
+        }
+        while queue.len() >= MAX_HARVEST_QUEUE_EVENTS {
+            let _ = queue.pop_front();
+        }
+        queue.push_back(event);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn evaluate_and_record(
         &mut self,
@@ -210,16 +426,19 @@ impl HarvestMonitor {
                     ));
                 }
             }
-            self.metadata_events.push_back(HarvestAccessEvent {
-                at: now,
-                at_unix: now_unix,
-                subject_id,
-                record_id,
-                title,
-                item_type,
-                is_file,
-                access_kind,
-            });
+            Self::push_coalesced(
+                &mut self.metadata_events,
+                HarvestAccessEvent {
+                    at: now,
+                    at_unix: now_unix,
+                    subject_id,
+                    record_id,
+                    title,
+                    item_type,
+                    is_file,
+                    access_kind,
+                },
+            );
             return Ok(());
         }
 
@@ -269,16 +488,19 @@ impl HarvestMonitor {
             }
         }
 
-        self.secret_events.push_back(HarvestAccessEvent {
-            at: now,
-            at_unix: now_unix,
-            subject_id,
-            record_id,
-            title,
-            item_type,
-            is_file,
-            access_kind,
-        });
+        Self::push_coalesced(
+            &mut self.secret_events,
+            HarvestAccessEvent {
+                at: now,
+                at_unix: now_unix,
+                subject_id,
+                record_id,
+                title,
+                item_type,
+                is_file,
+                access_kind,
+            },
+        );
         Ok(())
     }
 
@@ -373,6 +595,7 @@ pub struct Session {
     biometric_cold_failures: BTreeMap<Uuid, u8>,
     hardware_factory: Arc<dyn HardwareProviderFactory>,
     keychain: Arc<dyn KeychainProvider>,
+    idle_provider: Arc<dyn SystemIdleProvider>,
 }
 
 impl Session {
@@ -435,7 +658,44 @@ impl Session {
             biometric_cold_failures: BTreeMap::new(),
             hardware_factory,
             keychain,
+            idle_provider: Arc::new(SimulatedIdleProvider::new()),
         }
+    }
+
+    /// Installs the OS-wide user-input idle detector (or a custom test provider).
+    pub fn set_idle_provider(&mut self, idle_provider: Arc<dyn SystemIdleProvider>) {
+        self.idle_provider = idle_provider;
+    }
+
+    /// Updates the inactivity auto-lock timeout (`Duration::ZERO` disables idle auto-lock) and
+    /// optional fixed wall-clock session ceiling (`Duration::ZERO` disables fixed cutoff so the
+    /// vault stays unlocked for as long as the user remains active on the machine).
+    pub fn set_session_timeouts(
+        &mut self,
+        idle_timeout: Duration,
+        hard_max_lifetime: Duration,
+        now: Instant,
+    ) {
+        self.idle_timeout = idle_timeout;
+        self.hard_max_lifetime = hard_max_lifetime;
+        match &mut self.state {
+            State::Unlocked {
+                idle_timeout: active_idle,
+                hard_max_lifetime: active_max,
+                ..
+            } => {
+                *active_idle = idle_timeout;
+                *active_max = hard_max_lifetime;
+            }
+            State::SoftLocked {
+                hard_max_lifetime: active_max,
+                ..
+            } => {
+                *active_max = hard_max_lifetime;
+            }
+            State::ColdLocked => {}
+        }
+        self.enforce_timeouts(now);
     }
 
     /// Configures the anti-harvesting velocity policy enforced on unlocked sessions.
@@ -460,21 +720,46 @@ impl Session {
                 unlocked_at,
                 hard_max_lifetime,
                 ..
-            } => stamp_expired(now, now_wall, *unlocked_at, *hard_max_lifetime),
+            } => {
+                !hard_max_lifetime.is_zero()
+                    && stamp_expired(now, now_wall, *unlocked_at, *hard_max_lifetime)
+            }
         };
         if expired {
             self.state = State::ColdLocked;
             return;
         }
-        let idle_expired = matches!(
-            &self.state,
-            State::Unlocked {
-                last_activity,
-                idle_timeout,
-                ..
-            } if stamp_expired(now, now_wall, *last_activity, *idle_timeout)
-        );
-        if !idle_expired {
+        if let State::Unlocked {
+            unlocked_at,
+            last_activity,
+            idle_timeout,
+            ..
+        } = &mut self.state
+        {
+            if idle_timeout.is_zero()
+                || !stamp_expired(now, now_wall, *last_activity, *idle_timeout)
+            {
+                return;
+            }
+            if let Some(os_idle) = self.idle_provider.system_idle_duration()
+                && os_idle < *idle_timeout
+            {
+                let refreshed = SessionStamp {
+                    mono: now
+                        .checked_sub(os_idle)
+                        .unwrap_or(unlocked_at.mono)
+                        .max(last_activity.mono),
+                    wall: now_wall
+                        .checked_sub(os_idle)
+                        .unwrap_or(unlocked_at.wall)
+                        .max(last_activity.wall),
+                };
+                if !stamp_expired(now, now_wall, refreshed, *idle_timeout) {
+                    *last_activity = refreshed;
+                    return;
+                }
+            }
+        } else {
             return;
         }
         let can_soft_lock = self.allow_soft_biometric
@@ -524,6 +809,8 @@ impl Session {
             unacknowledged_harvest_incidents: Vec::new(),
             distress_pin_configured: false,
             distress_shreds_vault_headers: false,
+            idle_timeout_secs: self.idle_timeout.as_secs(),
+            max_lifetime_secs: self.hard_max_lifetime.as_secs(),
         };
         match &self.state {
             State::ColdLocked => {}
@@ -572,6 +859,11 @@ impl Session {
         self.enforce_timeouts(now);
         validate_master_password(master_password.expose_secret())?;
         let vault_path = resolve_with_existing_ancestor(&profile.cache_vault_path)?;
+        if keyfile_paths.iter().any(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+        }) {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let explicit_paths = keyfile_paths
             .iter()
             .map(|path| resolve_with_existing_ancestor(path))
@@ -601,6 +893,7 @@ impl Session {
                 .filter(|path| {
                     std::fs::symlink_metadata(path).is_ok_and(|metadata| {
                         metadata.is_file()
+                            && !metadata.file_type().is_symlink()
                             && metadata.len() > 0
                             && metadata.len() <= MAX_KEYFILE_BYTES
                     })
@@ -1406,10 +1699,18 @@ fn stamp_expired(
 
 #[cfg(test)]
 mod tests {
-    use coyote_vault_core::crypto::aead_open_with_subkey;
+    use std::time::{Duration, Instant};
+
+    use coyote_vault_core::{
+        crypto::aead_open_with_subkey, envelope::ItemType, lookout::SecretAccessKind,
+    };
     use uuid::Uuid;
 
-    use super::{SOFTLOCK_SUBKEY, SensitiveString, SoftMaterial, seal_soft_material, softlock_aad};
+    use super::{
+        AntiHarvestPolicy, HarvestMonitor, MAX_HARVEST_QUEUE_EVENTS, SOFTLOCK_SUBKEY,
+        SensitiveString, SoftMaterial, parse_ioreg_hid_idle_nanos, parse_mutter_idle_millis,
+        seal_soft_material, softlock_aad,
+    };
 
     #[test]
     fn soft_material_plaintext_is_padded_to_512_byte_blocks() {
@@ -1430,5 +1731,86 @@ mod tests {
         .unwrap();
         assert_eq!(padded.len(), 512);
         assert_eq!(padded.len(), capsule.sealed_material.ciphertext.len() - 16);
+    }
+
+    #[test]
+    fn idle_parsers_extract_macos_ioreg_and_linux_mutter_durations() {
+        let sample_ioreg =
+            "  |   \"HIDIdleTime\" = 41404750\n  |   \"IOClass\" = \"IOHIDSystem\"\n";
+        assert_eq!(parse_ioreg_hid_idle_nanos(sample_ioreg), Some(41_404_750));
+        assert_eq!(parse_ioreg_hid_idle_nanos("no idle time here"), None);
+        assert_eq!(parse_ioreg_hid_idle_nanos("\"HIDIdleTime\" = "), None);
+
+        assert_eq!(
+            parse_mutter_idle_millis("(uint64 185432,)\n"),
+            Some(185_432)
+        );
+        assert_eq!(parse_mutter_idle_millis("(uint64 0,)"), Some(0));
+        assert_eq!(parse_mutter_idle_millis("()"), None);
+    }
+
+    #[test]
+    fn harvest_monitor_coalesces_repeated_item_reads_and_bounds_queue_capacity() {
+        let mut monitor = HarvestMonitor::default();
+        let start = Instant::now();
+        let item_id = Uuid::new_v4();
+        let policy = AntiHarvestPolicy::default();
+        for step in 0..512u64 {
+            monitor
+                .evaluate_and_record(
+                    policy,
+                    start + Duration::from_millis(step),
+                    1_700_000_000 + step as i64,
+                    item_id,
+                    item_id,
+                    "Repeated Login".into(),
+                    Some(ItemType::Login),
+                    false,
+                    SecretAccessKind::SecretFieldReveal,
+                )
+                .unwrap();
+            monitor
+                .evaluate_and_record(
+                    policy,
+                    start + Duration::from_millis(step),
+                    1_700_000_000 + step as i64,
+                    item_id,
+                    item_id,
+                    "Repeated Login".into(),
+                    Some(ItemType::Login),
+                    false,
+                    SecretAccessKind::MetadataScrape,
+                )
+                .unwrap();
+        }
+        assert_eq!(monitor.secret_events.len(), 1);
+        assert_eq!(monitor.metadata_events.len(), 1);
+
+        // Even with velocity thresholds disabled (0), queue length stays capped at MAX_HARVEST_QUEUE_EVENTS.
+        let unbounded_policy = AntiHarvestPolicy {
+            secret_burst_window: Duration::from_secs(60),
+            secret_burst_distinct_items: 0,
+            secret_sustained_window: Duration::from_secs(60),
+            secret_sustained_distinct_items: 0,
+            metadata_burst_window: Duration::from_secs(60),
+            metadata_burst_distinct_items: 0,
+        };
+        for step in 0..(MAX_HARVEST_QUEUE_EVENTS + 100) {
+            let distinct = Uuid::new_v4();
+            monitor
+                .evaluate_and_record(
+                    unbounded_policy,
+                    start + Duration::from_millis(600 + step as u64),
+                    1_700_001_000 + step as i64,
+                    distinct,
+                    distinct,
+                    format!("Item {step}"),
+                    Some(ItemType::Login),
+                    false,
+                    SecretAccessKind::SecretFieldReveal,
+                )
+                .unwrap();
+        }
+        assert_eq!(monitor.secret_events.len(), MAX_HARVEST_QUEUE_EVENTS);
     }
 }

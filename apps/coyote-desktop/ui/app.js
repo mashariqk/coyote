@@ -70,6 +70,8 @@ let largeTypeState = null;
 let currentTags = [];
 let recoveryValidationGeneration = 0;
 let onboardingRecoveryQr = null;
+let promptDistressAfterOnboarding = false;
+let windowBackgrounded = false;
 let pendingSharedStepUp = null;
 let workspaceEpoch = 0;
 let itemsRefreshSeq = 0;
@@ -758,6 +760,8 @@ async function refreshStatusOnce() {
     }
     byId("public-fingerprint").textContent = currentStatus.public_key_fingerprint || "Unlock to view your fingerprint.";
     const distressConfigured = nextState === "unlocked" && Boolean(currentStatus.distress_pin_configured);
+    byId("set-distress-pin-open").textContent = distressConfigured ? "Update Distress PIN…" : "Set Distress PIN…";
+    byId("verify-distress-pin-open").hidden = !distressConfigured;
     byId("clear-distress-pin-open").hidden = !distressConfigured;
     byId("distress-pin-status").textContent = distressConfigured
       ? `Distress PIN is configured. It deletes local unlock secrets, .key files, and relay tokens${currentStatus.distress_shreds_vault_headers ? ", and irreversibly randomizes local SQLite cache headers" : ""}. Your Vault Data Folder remains untouched.`
@@ -1567,6 +1571,11 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
   activeModal = null;
   if (closing === "recovery-qr-preview-modal") scrubRecoveryQr();
   if (closing === "shared-step-up-modal") pendingSharedStepUp = null;
+  if (closing === "verify-distress-pin-modal") {
+    byId("verify-distress-pin-result").hidden = true;
+    byId("verify-distress-pin-result").textContent = "";
+    byId("verify-distress-pin-result").classList.remove("warning-callout");
+  }
   if (closing === "connect-vault-modal") {
     byId("connect-recovery-key").value = "";
     byId("connect-master-password").value = "";
@@ -1589,15 +1598,30 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
 function closeAllModals(preserveNotices = false) {
   recoveryReturnEmergency = false;
   onboardingRecoveryQr = null;
+  promptDistressAfterOnboarding = false;
   if (activeModal) closeModal(false, preserveNotices);
   byId("emergency-keyfile-modal").hidden = true;
   byId("modal-backdrop").hidden = true;
+}
+
+function openDistressPinModal(isOnboarding = false) {
+  byId("distress-pin-input").value = "";
+  byId("distress-pin-confirm").value = "";
+  byId("distress-modal-shred-headers").checked = Boolean(currentStatus?.distress_shreds_vault_headers);
+  byId("distress-pin-onboarding-eyebrow").hidden = !isOnboarding;
+  byId("distress-pin-onboarding-lead").hidden = !isOnboarding;
+  byId("skip-distress-pin-onboarding").hidden = !isOnboarding;
+  byId("distress-pin-title").textContent = isOnboarding
+    ? "Optional: Set an Emergency Distress PIN"
+    : (currentStatus?.distress_pin_configured ? "Update Emergency Distress PIN" : "Set Emergency Distress PIN");
+  openModal("distress-pin-modal", "distress-pin-form");
 }
 
 function showEmergency(created) {
   clearNotices();
   const keychain = Boolean(created.stored_in_keychain);
   onboardingRecoveryQr = created.recovery_qr || null;
+  promptDistressAfterOnboarding = true;
   setPathInput("emergency-keyfile-path", created.keyfile_path || "");
   byId("emergency-badge").textContent = keychain ? "VAULT READY · DEVICE KEY SEALED IN OS KEYCHAIN" : "VAULT READY · 512-BIT DEVICE KEY CREATED";
   byId("emergency-title").textContent = "Save Your Immutable CYQ1 Recovery Kit";
@@ -1617,10 +1641,15 @@ function showEmergency(created) {
 
 function closeEmergency() {
   if (!byId("emergency-ack").checked) return;
+  const shouldPromptDistress = promptDistressAfterOnboarding && !currentStatus?.distress_pin_configured;
+  promptDistressAfterOnboarding = false;
   onboardingRecoveryQr = null;
   byId("emergency-keyfile-modal").hidden = true;
   clearNotices();
   showView("vault");
+  if (shouldPromptDistress) {
+    openDistressPinModal(true);
+  }
 }
 
 function openSharedStepUpModal(title, copy, submitLabel, busyLabel, operation) {
@@ -2569,7 +2598,7 @@ byId("print-recovery-sheet").addEventListener("click", async () => {
   try { await invoke("print_window"); } catch (_error) { window.print(); }
 });
 byId("copy-recovery-code").addEventListener("click", async () => {
-  if (currentRecoveryQr) await copyPublicText(currentRecoveryQr.grouped_code, "CYQ1 Recovery Kit code copied.");
+  if (currentRecoveryQr) await copy_secret(currentRecoveryQr.grouped_code, "CYQ1 Recovery Kit code copied; clipboard clears automatically.");
 });
 byId("save-recovery-png").addEventListener("click", async () => {
   if (!currentRecoveryQr) return;
@@ -2730,7 +2759,10 @@ let desktopPreferences = {
   sort_by: "title_asc",
   lock_requires_password: false,
   theme_mode: "system",
-  keep_in_background: true
+  keep_in_background: true,
+  auto_lock_seconds: 1200,
+  fixed_lock_seconds: 0,
+  lock_on_window_close: false
 };
 
 function resolvedTheme(mode) {
@@ -2745,7 +2777,7 @@ function applyThemeMode(mode) {
     document.documentElement.dataset.theme = effective;
     document.documentElement.dataset.themeMode = normalized;
   }
-  document.querySelectorAll("[data-theme-mode]").forEach((button) => {
+  document.querySelectorAll("#theme-switcher [data-theme-mode]").forEach((button) => {
     const selected = button.dataset.themeMode === normalized;
     button.classList.toggle("active", selected);
     button.setAttribute("aria-pressed", String(selected));
@@ -2870,7 +2902,7 @@ function parseSearchQuery(rawQuery) {
     if (token === "has:2fa" || token === "has:totp") requireTotp = true;
     else if (token === "has:file" || token === "has:files" || token === "has:attachment") requireFiles = true;
     else if (token === "is:fav" || token === "is:favorite" || token === "is:starred") requireFavorite = true;
-    else if (token === "is:expired" || token === "expired") expiryFilter = "expired";
+    else if (token === "is:expired") expiryFilter = "expired";
     else if (token === "is:active" || token === "-is:expired") expiryFilter = "active";
     else if (token.startsWith("tag:") && token.length > 4) tagFilters.push(token.slice(4).replace(/^#+/, ""));
     else if (token.startsWith("#") && token.length > 1) tagFilters.push(token.slice(1));
@@ -2912,7 +2944,11 @@ function scoreIndexedItem(item, parsed, nowUnix, excludeExpiredByDefault = false
     if (!entry.tagsLower.some((candidate) => candidate.includes(tag))) return -1;
   }
   for (const typeTerm of parsed.typeFilters) {
-    if (!entry.typeAliases.includes(typeTerm) && !item.item_type.includes(typeTerm)) return -1;
+    const aliasTokens = entry.typeAliases.split(/\s+/).filter(Boolean);
+    const typeMatch = item.item_type === typeTerm
+      || item.item_type.startsWith(typeTerm)
+      || aliasTokens.some((tok) => tok === typeTerm || tok.startsWith(typeTerm));
+    if (!typeMatch) return -1;
   }
   for (const folderTerm of parsed.folderFilters) {
     if (!entry.folderLower.includes(folderTerm)) return -1;
@@ -3558,6 +3594,9 @@ async function savePreferences(changes) {
     lock_requires_password: desktopPreferences.lock_requires_password,
     theme_mode: desktopPreferences.theme_mode || "system",
     keep_in_background: desktopPreferences.keep_in_background !== false,
+    auto_lock_seconds: desktopPreferences.auto_lock_seconds ?? 1200,
+    fixed_lock_seconds: desktopPreferences.fixed_lock_seconds ?? 0,
+    lock_on_window_close: Boolean(desktopPreferences.lock_on_window_close),
     ...changes
   };
   desktopPreferences = candidate;
@@ -3566,8 +3605,11 @@ async function savePreferences(changes) {
     desktopPreferences = await invoke("save_desktop_preferences", { preferences: candidate });
     applyThemeMode(desktopPreferences.theme_mode);
     byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
+    byId("pref-auto-lock").value = String(desktopPreferences.auto_lock_seconds ?? 1200);
+    byId("pref-fixed-lock").value = String(desktopPreferences.fixed_lock_seconds ?? 0);
     byId("pref-lock-requires-password").checked = Boolean(desktopPreferences.lock_requires_password);
     byId("pref-keep-in-background").checked = desktopPreferences.keep_in_background !== false;
+    byId("pref-lock-on-close").checked = Boolean(desktopPreferences.lock_on_window_close);
     byId("pref-sort").value = desktopPreferences.sort_by;
     byId("sort-items").value = desktopPreferences.sort_by;
     byId("app").classList.toggle("sidebar-collapsed", desktopPreferences.sidebar_collapsed);
@@ -4568,11 +4610,14 @@ document.querySelectorAll("[data-quick-filter]").forEach((button) => button.addE
 }));
 byId("sort-items").addEventListener("change", async () => { await savePreferences({ sort_by: byId("sort-items").value }); renderItems(); });
 byId("sort-files").addEventListener("change", renderFilesTable);
-document.querySelectorAll("[data-theme-mode]").forEach((button) => {
+document.querySelectorAll("#theme-switcher [data-theme-mode]").forEach((button) => {
   button.addEventListener("click", () => savePreferences({ theme_mode: button.dataset.themeMode }));
 });
 byId("pref-theme").addEventListener("change", () => savePreferences({ theme_mode: byId("pref-theme").value }));
+byId("pref-auto-lock").addEventListener("change", () => savePreferences({ auto_lock_seconds: Number(byId("pref-auto-lock").value) }));
+byId("pref-fixed-lock").addEventListener("change", () => savePreferences({ fixed_lock_seconds: Number(byId("pref-fixed-lock").value) }));
 byId("pref-keep-in-background").addEventListener("change", () => savePreferences({ keep_in_background: byId("pref-keep-in-background").checked }));
+byId("pref-lock-on-close").addEventListener("change", () => savePreferences({ lock_on_window_close: byId("pref-lock-on-close").checked }));
 byId("quit-app-completely").addEventListener("click", async () => {
   try { await invoke("quit_application"); } catch (error) { notify(friendlyError(error), true); }
 });
@@ -4580,10 +4625,13 @@ byId("collapse-sidebar").addEventListener("click", () => savePreferences({ sideb
 byId("save-preferences").addEventListener("click", async () => {
   await savePreferences({
     theme_mode: byId("pref-theme").value,
+    auto_lock_seconds: Number(byId("pref-auto-lock").value),
+    fixed_lock_seconds: Number(byId("pref-fixed-lock").value),
     clipboard_clear_seconds: Number(byId("pref-clipboard").value),
     sort_by: byId("pref-sort").value,
     lock_requires_password: byId("pref-lock-requires-password").checked,
-    keep_in_background: byId("pref-keep-in-background").checked
+    keep_in_background: byId("pref-keep-in-background").checked,
+    lock_on_window_close: byId("pref-lock-on-close").checked
   });
   renderItems();
   notify("Desktop preferences saved.");
@@ -5421,10 +5469,14 @@ byId("sync-now-action").addEventListener("click", syncNowDataFolder);
 byId("compact-data-folder").addEventListener("click", compactNowDataFolder);
 
 byId("set-distress-pin-open").addEventListener("click", () => {
-  byId("distress-pin-input").value = "";
-  byId("distress-pin-confirm").value = "";
-  byId("distress-modal-shred-headers").checked = false;
-  openModal("distress-pin-modal", "distress-pin-form");
+  openDistressPinModal(false);
+});
+byId("verify-distress-pin-open").addEventListener("click", () => {
+  byId("verify-distress-pin-input").value = "";
+  byId("verify-distress-pin-result").hidden = true;
+  byId("verify-distress-pin-result").textContent = "";
+  byId("verify-distress-pin-result").classList.remove("warning-callout");
+  openModal("verify-distress-pin-modal", "verify-distress-pin-form");
 });
 byId("clear-distress-pin-open").addEventListener("click", () => {
   openModal("clear-distress-pin-modal", "clear-distress-pin-form");
@@ -5445,6 +5497,27 @@ byId("distress-pin-form").addEventListener("submit", async (event) => {
     closeModal();
     await refreshStatus();
     notify("Distress PIN configured. Local wipe is irreversible when triggered.");
+  });
+});
+byId("verify-distress-pin-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const candidatePin = byId("verify-distress-pin-input").value;
+  await runForm(event.target, "Verifying remembered PIN…", async () => {
+    const response = await invoke("verify_distress_pin", {
+      ...currentAuthArgs(),
+      candidatePin
+    });
+    byId("verify-distress-pin-input").value = "";
+    byId("current-password").value = "";
+    const resultBox = byId("verify-distress-pin-result");
+    resultBox.hidden = false;
+    if (response.matches) {
+      resultBox.classList.remove("warning-callout");
+      resultBox.textContent = "Verified: that matches your active Emergency Distress PIN. Zero keys were modified.";
+    } else {
+      resultBox.classList.add("warning-callout");
+      resultBox.textContent = "Does not match your active Emergency Distress PIN. You can check another entry or set a new PIN.";
+    }
   });
 });
 byId("clear-distress-pin-form").addEventListener("submit", async (event) => {
@@ -5498,8 +5571,12 @@ async function start() {
     byId("sort-items").value = desktopPreferences.sort_by;
     byId("pref-sort").value = desktopPreferences.sort_by;
     byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
+    byId("pref-auto-lock").value = String(desktopPreferences.auto_lock_seconds ?? 1200);
+    byId("pref-fixed-lock").value = String(desktopPreferences.fixed_lock_seconds ?? 0);
     byId("pref-lock-requires-password").checked = Boolean(desktopPreferences.lock_requires_password);
-    byId("pref-keep-in-background").checked = desktopPreferences.keep_in_background !== false;
+    byId("pref-keep-in-background").checked = bootstrap.tray_available !== false && desktopPreferences.keep_in_background !== false;
+    byId("pref-keep-in-background").disabled = bootstrap.tray_available === false;
+    byId("pref-lock-on-close").checked = Boolean(desktopPreferences.lock_on_window_close);
     byId("app").classList.toggle("sidebar-collapsed", Boolean(desktopPreferences.sidebar_collapsed));
     const rememberedId = bootstrap.remembered_profile_id || registeredProfiles[0]?.profile_id || "";
     byId("unlock-profile-id").value = rememberedId;
@@ -5517,17 +5594,42 @@ async function start() {
     byId("daemon-error-detail").textContent = friendlyError(error);
   } finally {
     startupComplete = true;
-    setInterval(refreshStatus, 5000);
+    setInterval(() => {
+      if (windowBackgrounded && document.hidden) return;
+      refreshStatus();
+    }, 5000);
   }
 }
 
 function syncForegroundState() {
+  windowBackgrounded = false;
   if (!startupComplete) return;
   refreshStatus();
   if (sessionState === "unlocked" && totpRevealed && currentItem?.has_totp && Date.now() >= totpExpiresAtMs - 1000) refreshTotpCode();
 }
 
+function scrubTransientSecretsForBackground() {
+  windowBackgrounded = true;
+  exitCompactWindowIfNeeded();
+  if (activeModal) closeModal();
+  document.querySelectorAll("[data-secret]").forEach((element) => {
+    if (!element.closest("#item-form") || byId("item-form").hidden) element.value = "";
+  });
+  resetAllPasswordVisibility();
+  stopRecoveryCamera();
+  scrubRecoveryQr();
+  clearGenerator();
+  clearLargeType();
+  if (byId("item-form").hidden && currentItem && sessionState === "unlocked") {
+    revealedInspectorFields.clear();
+    totpRevealed = false;
+    stopTotpCountdown();
+    renderInspector(currentItem);
+  }
+}
+
 function transitionUiToLocked() {
+  windowBackgrounded = true;
   exitCompactWindowIfNeeded();
   scrubAllSecrets();
   closeAllModals(true);
@@ -5548,6 +5650,7 @@ function transitionUiToLocked() {
 }
 
 window.__TAURI__?.event?.listen?.("coyote-window-hidden", transitionUiToLocked);
+window.__TAURI__?.event?.listen?.("coyote-window-backgrounded", scrubTransientSecretsForBackground);
 window.__TAURI__?.event?.listen?.("coyote-tray-locked", transitionUiToLocked);
 window.__TAURI__?.event?.listen?.("coyote-tray-quick-access", () => {
   if (sessionState === "unlocked") openQuickAccess();

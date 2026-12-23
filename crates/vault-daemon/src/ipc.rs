@@ -231,6 +231,22 @@ impl DaemonServer {
         keychain: Arc<dyn KeychainProvider>,
         hardware_factory: Arc<dyn HardwareProviderFactory>,
     ) -> Result<Self, VaultError> {
+        Self::start_with_idle_provider(
+            config,
+            biometric,
+            keychain,
+            hardware_factory,
+            Arc::new(crate::session::SimulatedIdleProvider::new()),
+        )
+    }
+
+    pub fn start_with_idle_provider(
+        config: ServerConfig,
+        biometric: Arc<dyn BiometricProvider>,
+        keychain: Arc<dyn KeychainProvider>,
+        hardware_factory: Arc<dyn HardwareProviderFactory>,
+        idle_provider: Arc<dyn crate::session::SystemIdleProvider>,
+    ) -> Result<Self, VaultError> {
         create_private_directory(&config.runtime_dir)?;
         create_private_directory(&config.state_dir)?;
         prepare_stale_endpoint(&config.runtime_dir)?;
@@ -259,6 +275,7 @@ impl DaemonServer {
             Arc::clone(&keychain),
         );
         session.set_anti_harvest_policy(config.anti_harvest_policy);
+        session.set_idle_provider(idle_provider);
         let inner = Arc::new(ServerInner {
             sync_lock: Mutex::new(()),
             session: Mutex::new(session),
@@ -323,11 +340,12 @@ impl DaemonServer {
     }
 
     pub fn start_system(config: ServerConfig, state_dir: PathBuf) -> Result<Self, VaultError> {
-        Self::start_with_all_providers(
+        Self::start_with_idle_provider(
             config,
             Arc::new(SystemBiometricProvider::new(state_dir.clone())),
             Arc::new(SystemKeychainProvider::new(state_dir)),
             Arc::new(SystemHardwareProviderFactory),
+            Arc::new(crate::session::OsSystemIdleProvider::new()),
         )
     }
 
@@ -1291,6 +1309,22 @@ fn process_request(
             lock_session(inner)?.set_soft_lock_policy(allow_soft_lock);
             Ok(DaemonResponse::Ack)
         }
+        DaemonRequest::SetSessionTimeouts {
+            idle_timeout_secs,
+            max_lifetime_secs,
+        } => {
+            if (idle_timeout_secs != 0 && !(15..=86_400 * 7).contains(&idle_timeout_secs))
+                || (max_lifetime_secs != 0 && !(60..=86_400 * 30).contains(&max_lifetime_secs))
+            {
+                return Err(VaultError::Crypto("invalid session timeout bounds").into());
+            }
+            lock_session(inner)?.set_session_timeouts(
+                Duration::from_secs(idle_timeout_secs),
+                Duration::from_secs(max_lifetime_secs),
+                now,
+            );
+            Ok(DaemonResponse::Ack)
+        }
         DaemonRequest::SetDistressPin {
             ref current,
             ref distress_pin,
@@ -1302,6 +1336,10 @@ fn process_request(
             shred_vault_headers,
             now,
         )?),
+        DaemonRequest::VerifyDistressPin {
+            ref current,
+            ref candidate_pin,
+        } => Ok(verify_distress_pin(inner, current, candidate_pin, now)?),
         DaemonRequest::ClearDistressPin { ref current } => {
             Ok(clear_distress_pin(inner, current, now)?)
         }
@@ -2360,15 +2398,9 @@ fn unlock_with_factors(
     let registry = VaultProfileRegistry::load(&inner.state_dir)?;
     let profile = resolve_requested_profile(&inner.state_dir, profile_id)?
         .ok_or(VaultError::AuthenticationFailed)?;
-    for key_path in &credentials.keyfile_paths {
-        reject_key_path_inside_data_dirs(key_path, Some(&profile.data_dir), &registry)?;
-    }
-    if let Some(default_path) = credentials.default_keyfile_path.as_deref() {
-        reject_key_path_inside_data_dirs(default_path, Some(&profile.data_dir), &registry)?;
-    }
     let effective_default_key = credentials.default_keyfile_path.clone().or_else(|| {
         let candidate = default_profile_key_path(&inner.state_dir, &profile.profile_id);
-        candidate.is_file().then_some(candidate)
+        candidate.symlink_metadata().is_ok().then_some(candidate)
     });
     let runtime = DistressRuntime {
         state_dir: &inner.state_dir,
@@ -2390,6 +2422,12 @@ fn unlock_with_factors(
             effective_default_key.as_deref(),
             now,
         )?;
+    }
+    for key_path in &credentials.keyfile_paths {
+        reject_key_path_inside_data_dirs(key_path, Some(&profile.data_dir), &registry)?;
+    }
+    if let Some(default_path) = credentials.default_keyfile_path.as_deref() {
+        reject_key_path_inside_data_dirs(default_path, Some(&profile.data_dir), &registry)?;
     }
     flush_profile_before_switch(inner, Some(profile.profile_id), now)?;
     let password = SecretString::from(credentials.master_password.as_str().to_owned());
@@ -2605,7 +2643,7 @@ fn verify_human_credentials_for_security_op(
     if !current.master_password.as_str().is_empty() {
         let effective_default_key = current.default_keyfile_path.clone().or_else(|| {
             let candidate = default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
-            candidate.is_file().then_some(candidate)
+            candidate.symlink_metadata().is_ok().then_some(candidate)
         });
         let runtime = DistressRuntime {
             state_dir: &inner.state_dir,
@@ -2711,48 +2749,58 @@ fn verify_human_credentials_for_security_op(
             if prepared.keyfile.is_some() && !slot.requires_keyfile {
                 continue;
             }
-            match vault.verify_slot(prepared.factors(Some(slot.slot_id))?) {
-                Ok(_) => {
-                    if slot.requires_keyfile && prepared.keyfile.is_none() {
-                        prepared.keyfile = disk_default.take();
-                    }
-                    let keyfile_source = if slot.requires_keyfile {
-                        VerifiedKeyfileSource::Disk
-                    } else {
-                        VerifiedKeyfileSource::None
-                    };
-                    return Ok(VerifiedHumanCredentials {
-                        slot: slot.clone(),
-                        prepared,
-                        keyfile_source,
-                    });
-                }
-                Err(error) => last_error = error,
-            }
-        }
-        if prepared.keyfile.is_none()
-            && current.keyfile_paths.is_empty()
-            && disk_default.is_none()
-            && !active_keyfiles.is_empty()
-        {
-            prepared.keyfile = derive_optional_keyfiles(&active_keyfiles)?;
-            for slot in &candidates {
-                if !slot.requires_keyfile {
-                    continue;
-                }
-                prepared.use_yubikey = current.use_yubikey
-                    || current.yubikey_serial.is_some()
-                    || slot.yubikey_config.is_some();
-                match vault.verify_slot(prepared.factors(Some(slot.slot_id))?) {
+            if let Ok(factors) = prepared.factors(Some(slot.slot_id)) {
+                match vault.verify_slot(factors) {
                     Ok(_) => {
+                        if slot.requires_keyfile && prepared.keyfile.is_none() {
+                            prepared.keyfile = disk_default.take();
+                        }
+                        let keyfile_source = if slot.requires_keyfile {
+                            VerifiedKeyfileSource::Disk
+                        } else {
+                            VerifiedKeyfileSource::None
+                        };
                         return Ok(VerifiedHumanCredentials {
                             slot: slot.clone(),
                             prepared,
-                            keyfile_source: VerifiedKeyfileSource::Disk,
+                            keyfile_source,
                         });
                     }
                     Err(error) => last_error = error,
                 }
+            }
+        }
+        if prepared.keyfile.is_none() && current.keyfile_paths.is_empty() {
+            let mut fallback_candidates = Vec::new();
+            if let Some(default_factor) = disk_default.take() {
+                fallback_candidates.push(default_factor);
+            }
+            if !active_keyfiles.is_empty()
+                && let Some(active_factor) = derive_optional_keyfiles(&active_keyfiles)?
+            {
+                fallback_candidates.push(active_factor);
+            }
+            for factor in fallback_candidates {
+                prepared.keyfile = Some(factor);
+                for slot in &candidates {
+                    if !slot.requires_keyfile {
+                        continue;
+                    }
+                    prepared.use_yubikey = current.use_yubikey
+                        || current.yubikey_serial.is_some()
+                        || slot.yubikey_config.is_some();
+                    match vault.verify_slot(prepared.factors(Some(slot.slot_id))?) {
+                        Ok(_) => {
+                            return Ok(VerifiedHumanCredentials {
+                                slot: slot.clone(),
+                                prepared,
+                                keyfile_source: VerifiedKeyfileSource::Disk,
+                            });
+                        }
+                        Err(error) => last_error = error,
+                    }
+                }
+                prepared.keyfile = None;
             }
         }
         Err(last_error)
@@ -2803,6 +2851,11 @@ fn validate_isolated_key_destination(
     registry: &VaultProfileRegistry,
     vault_path: &Path,
 ) -> Result<PathBuf, VaultError> {
+    if fs::symlink_metadata(raw_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(VaultError::InvalidKeyfile(
+            "keyfile cannot be a symbolic link".into(),
+        ));
+    }
     reject_key_path_inside_data_dirs(raw_path, Some(active_data_dir), registry)?;
     let resolved = resolve_with_existing_ancestor(raw_path)?;
     reject_key_path_inside_data_dirs(&resolved, Some(active_data_dir), registry)?;
@@ -4167,6 +4220,23 @@ fn clear_distress_pin(
     Ok(DaemonResponse::Ack)
 }
 
+fn verify_distress_pin(
+    inner: &Arc<ServerInner>,
+    current: &FactorCredentials,
+    candidate_pin: &SensitiveString,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let (vault_path, _) = lock_session(inner)?.protected_paths(now)?;
+    let matches = distress::verify_remembered_distress_pin(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        &vault_path,
+        candidate_pin.as_str(),
+    )?;
+    Ok(DaemonResponse::DistressPinVerified { matches })
+}
+
 /// Rotates a vault's `CYQ1` Recovery Kit onto a brand-new `<data_dir>/<new_channel_id_hex>/`
 /// `512 KiB` (`Quantum: 8`) pool first, updates `profiles.json` and `Session`, and purges the
 /// superseded `<old_channel_id_hex>/` directory.
@@ -4448,12 +4518,18 @@ fn connect_vault_data_folder(
                 &folder.folder_id,
                 folder_bytes,
             )?;
-            if let Ok(mut objects) = coyote_vault_core::sync::open_shared_folder_objects(
-                &discovery,
-                &folder.folder_id,
-                folder_bytes,
-                &shared_frames,
-            ) {
+            let mut remaining_shared = shared_frames;
+            while !remaining_shared.is_empty() {
+                let prev_len = remaining_shared.len();
+                let Ok(batch) = coyote_vault_core::sync::open_shared_folder_objects_isolated(
+                    &discovery,
+                    &folder.folder_id,
+                    folder_bytes,
+                    &remaining_shared,
+                ) else {
+                    break;
+                };
+                let mut objects = batch.objects;
                 objects.sort_by_key(|obj| {
                     (obj.bundle.recipient_grants.is_empty(), obj.bundle.key_epoch)
                 });
@@ -4465,6 +4541,17 @@ fn connect_vault_data_folder(
                         Err(error) if is_invalid_peer_bundle_error(&error) => {}
                         Err(error) => return Err(error),
                     }
+                }
+                if batch.budget_deferred_object_ids.is_empty() {
+                    break;
+                }
+                let deferred = batch
+                    .budget_deferred_object_ids
+                    .into_iter()
+                    .collect::<BTreeSet<_>>();
+                remaining_shared.retain(|frame| deferred.contains(&frame.id));
+                if remaining_shared.len() >= prev_len {
+                    break;
                 }
             }
         }
@@ -4627,39 +4714,11 @@ fn sync_shared_pool(
         .iter()
         .map(|(frame, path)| (frame.id, path.clone()))
         .collect::<BTreeMap<_, _>>();
-    let frames = incoming
+    let mut remaining_frames = incoming
         .into_iter()
         .map(|(frame, _)| frame)
         .collect::<Vec<_>>();
     let mut total = SyncReportView::default();
-    let batch = coyote_vault_core::sync::open_shared_folder_objects_isolated(
-        &discovery,
-        &folder_id,
-        object_bytes,
-        &frames,
-    )?;
-    if !batch.rejected_object_ids.is_empty() {
-        total.skipped_invalid = total
-            .skipped_invalid
-            .saturating_add(batch.rejected_object_ids.len());
-        record_sync_warning(inner, SYNC_WARNING_INVALID);
-        if let Some(observed) = observed.as_deref_mut() {
-            for id in &batch.rejected_object_ids {
-                if let Some(path) = paths.get(id)
-                    && !path.as_os_str().is_empty()
-                {
-                    transport.mark_object_invalid(observed, Some(folder_id), path);
-                }
-            }
-        }
-    }
-    let mut objects = batch.objects;
-    objects.sort_by_key(|object| {
-        (
-            object.bundle.recipient_grants.is_empty(),
-            object.bundle.key_epoch,
-        )
-    });
     let mut local_epoch = sync_read(inner, now, background, |vault| {
         vault
             .shared_folder_record(&folder_id)?
@@ -4669,47 +4728,42 @@ fn sync_shared_pool(
             .ok_or(VaultError::AuthenticationFailed)
     })?;
     let mut merged_groups = Vec::new();
-    for object in objects {
-        if object.bundle.key_epoch < local_epoch {
+    while !remaining_frames.is_empty() {
+        let prev_len = remaining_frames.len();
+        let batch = coyote_vault_core::sync::open_shared_folder_objects_isolated(
+            &discovery,
+            &folder_id,
+            object_bytes,
+            &remaining_frames,
+        )?;
+        if !batch.rejected_object_ids.is_empty() {
+            total.skipped_invalid = total
+                .skipped_invalid
+                .saturating_add(batch.rejected_object_ids.len());
+            record_sync_warning(inner, SYNC_WARNING_INVALID);
             if let Some(observed) = observed.as_deref_mut() {
-                for id in &object.object_ids {
+                for id in &batch.rejected_object_ids {
                     if let Some(path) = paths.get(id)
                         && !path.as_os_str().is_empty()
                     {
-                        transport.mark_object_observed(observed, Some(folder_id), path);
+                        transport.mark_object_invalid(observed, Some(folder_id), path);
                     }
                 }
             }
-            continue;
         }
-        let result = sync_write(inner, now, background, |vault| {
-            Ok(vault.merge_shared_folder_bundle(&object.bundle))
-        })?;
-        match result {
-            Ok(report) => {
-                local_epoch = local_epoch.max(object.bundle.key_epoch);
-                accumulate_sync_report(&mut total, report);
-                for id in &object.object_ids {
-                    if let Some(path) = paths.get(id)
-                        && !path.as_os_str().is_empty()
-                        && let Some(observed) = observed.as_deref_mut()
-                    {
-                        transport.mark_object_observed(observed, Some(folder_id), path);
-                    }
-                }
-                if object.object_ids.iter().any(|id| {
-                    paths
-                        .get(id)
-                        .is_some_and(|path| !path.as_os_str().is_empty())
-                }) {
-                    merged_groups.push((
-                        object.object_ids,
-                        object.bundle.recipient_grants.is_empty(),
-                        object.bundle.key_epoch,
-                    ));
-                }
-            }
-            Err(VaultError::AuthenticationFailed) => {
+        let budget_deferred = batch
+            .budget_deferred_object_ids
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let mut objects = batch.objects;
+        objects.sort_by_key(|object| {
+            (
+                object.bundle.recipient_grants.is_empty(),
+                object.bundle.key_epoch,
+            )
+        });
+        for object in objects {
+            if object.bundle.key_epoch < local_epoch {
                 if let Some(observed) = observed.as_deref_mut() {
                     for id in &object.object_ids {
                         if let Some(path) = paths.get(id)
@@ -4719,21 +4773,68 @@ fn sync_shared_pool(
                         }
                     }
                 }
+                continue;
             }
-            Err(error) if is_invalid_peer_bundle_error(&error) => {
-                total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                record_sync_warning(inner, SYNC_WARNING_INVALID);
-                if let Some(observed) = observed.as_deref_mut() {
+            let result = sync_write(inner, now, background, |vault| {
+                Ok(vault.merge_shared_folder_bundle(&object.bundle))
+            })?;
+            match result {
+                Ok(report) => {
+                    local_epoch = local_epoch.max(object.bundle.key_epoch);
+                    accumulate_sync_report(&mut total, report);
                     for id in &object.object_ids {
                         if let Some(path) = paths.get(id)
                             && !path.as_os_str().is_empty()
+                            && let Some(observed) = observed.as_deref_mut()
                         {
-                            transport.mark_object_invalid(observed, Some(folder_id), path);
+                            transport.mark_object_observed(observed, Some(folder_id), path);
+                        }
+                    }
+                    if object.object_ids.iter().any(|id| {
+                        paths
+                            .get(id)
+                            .is_some_and(|path| !path.as_os_str().is_empty())
+                    }) {
+                        merged_groups.push((
+                            object.object_ids,
+                            object.bundle.recipient_grants.is_empty(),
+                            object.bundle.key_epoch,
+                        ));
+                    }
+                }
+                Err(VaultError::AuthenticationFailed) => {
+                    if let Some(observed) = observed.as_deref_mut() {
+                        for id in &object.object_ids {
+                            if let Some(path) = paths.get(id)
+                                && !path.as_os_str().is_empty()
+                            {
+                                transport.mark_object_observed(observed, Some(folder_id), path);
+                            }
                         }
                     }
                 }
+                Err(error) if is_invalid_peer_bundle_error(&error) => {
+                    total.skipped_invalid = total.skipped_invalid.saturating_add(1);
+                    record_sync_warning(inner, SYNC_WARNING_INVALID);
+                    if let Some(observed) = observed.as_deref_mut() {
+                        for id in &object.object_ids {
+                            if let Some(path) = paths.get(id)
+                                && !path.as_os_str().is_empty()
+                            {
+                                transport.mark_object_invalid(observed, Some(folder_id), path);
+                            }
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
+        }
+        if budget_deferred.is_empty() {
+            break;
+        }
+        remaining_frames.retain(|frame| budget_deferred.contains(&frame.id));
+        if remaining_frames.len() >= prev_len {
+            break;
         }
     }
     if total.inserted > 0 || total.merged > 0 {

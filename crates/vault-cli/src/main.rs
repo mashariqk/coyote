@@ -638,6 +638,7 @@ enum DistressCommand {
         #[arg(long)]
         shred_vault_headers: bool,
     },
+    Verify,
     Clear,
 }
 
@@ -1254,7 +1255,28 @@ fn resolve_cli_profile(cli: &Cli) -> anyhow::Result<VaultProfileEntry> {
 }
 
 fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> {
-    if !matches!(command, DistressCommand::Status)
+    if matches!(command, DistressCommand::Verify)
+        && let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)?
+    {
+        let current = collect_daemon_human_credentials(cli, &client)?;
+        let candidate = read_tty_line_hidden("Distress PIN to verify: ")?;
+        match client.request_detailed(&DaemonRequest::VerifyDistressPin {
+            current,
+            candidate_pin: coyote_vault_daemon::protocol::SensitiveString::new(candidate.as_str()),
+        })? {
+            DaemonResponse::DistressPinVerified { matches } => {
+                if matches {
+                    println!("Distress PIN verified: matches active enrollment");
+                } else {
+                    println!("Distress PIN mismatch: does not match active enrollment");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            _ => bail!("unexpected daemon response"),
+        }
+    }
+    if !matches!(command, DistressCommand::Status | DistressCommand::Verify)
         && probe_unlocked_daemon_for_cli_profile(cli)?.is_some()
     {
         bail!(
@@ -1264,7 +1286,7 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
     let state_dir = cli_sync_state_dir(cli)?;
     let keychain = SystemKeychainProvider::new(state_dir.clone());
     let session = unlock_session(cli)?;
-    if !matches!(command, DistressCommand::Status) {
+    if !matches!(command, DistressCommand::Status | DistressCommand::Verify) {
         cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
     }
     let vault_path = &session.profile.cache_vault_path;
@@ -1309,6 +1331,21 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
                 keyfile_paths,
             )?;
             println!("Distress PIN configured");
+        }
+        DistressCommand::Verify => {
+            let candidate = read_tty_line_hidden("Distress PIN to verify: ")?;
+            let matches = coyote_vault_daemon::distress::verify_remembered_distress_pin(
+                &state_dir,
+                &keychain,
+                vault_path,
+                candidate.as_str(),
+            )?;
+            if matches {
+                println!("Distress PIN verified: matches active enrollment");
+            } else {
+                println!("Distress PIN mismatch: does not match active enrollment");
+                std::process::exit(1);
+            }
         }
         DistressCommand::Clear => {
             coyote_vault_daemon::distress::clear_distress_pin(&state_dir, &keychain, vault_path)?;
@@ -1449,8 +1486,8 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
         no_soft_biometric,
     } = command
     {
-        if *idle_timeout_secs == 0 || *max_lifetime_secs == 0 {
-            bail!("session timeouts must be greater than zero");
+        if *idle_timeout_secs > 86_400 * 7 || *max_lifetime_secs > 86_400 * 30 {
+            bail!("session timeouts exceed maximum bounds");
         }
         if DaemonClient::probe_status(&runtime_dir, Duration::from_secs(2)).is_ok() {
             bail!("coyoted is already running");
@@ -2227,25 +2264,12 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
         .shared_folder_sync_channel_id(&folder_id)?
         .to_hex();
     let discovery = session.vault.shared_folder_discovery_key(&folder_id)?;
-    let frames = transport.shared_frames(&channel, &discovery, &folder_id, object_bytes)?;
+    let mut remaining_frames =
+        transport.shared_frames(&channel, &discovery, &folder_id, object_bytes)?;
     let mut inserted = 0usize;
     let mut merged = 0usize;
     let mut unchanged = 0usize;
     let mut skipped = 0usize;
-    let batch = coyote_vault_core::sync::open_shared_folder_objects_isolated(
-        &discovery,
-        &folder_id,
-        object_bytes,
-        &frames,
-    )?;
-    skipped = skipped.saturating_add(batch.rejected_object_ids.len());
-    let mut objects = batch.objects;
-    objects.sort_by_key(|object| {
-        (
-            object.bundle.recipient_grants.is_empty(),
-            object.bundle.key_epoch,
-        )
-    });
     let mut local_epoch = session
         .vault
         .shared_folder_record(&folder_id)?
@@ -2253,22 +2277,50 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
         .as_ref()
         .map(|metadata| metadata.key_epoch)
         .ok_or(VaultError::AuthenticationFailed)?;
-    for object in objects {
-        if object.bundle.key_epoch < local_epoch {
-            continue;
+    while !remaining_frames.is_empty() {
+        let prev_len = remaining_frames.len();
+        let batch = coyote_vault_core::sync::open_shared_folder_objects_isolated(
+            &discovery,
+            &folder_id,
+            object_bytes,
+            &remaining_frames,
+        )?;
+        skipped = skipped.saturating_add(batch.rejected_object_ids.len());
+        let budget_deferred = batch
+            .budget_deferred_object_ids
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let mut objects = batch.objects;
+        objects.sort_by_key(|object| {
+            (
+                object.bundle.recipient_grants.is_empty(),
+                object.bundle.key_epoch,
+            )
+        });
+        for object in objects {
+            if object.bundle.key_epoch < local_epoch {
+                continue;
+            }
+            match session.vault.merge_shared_folder_bundle(&object.bundle) {
+                Ok(report) => {
+                    local_epoch = local_epoch.max(object.bundle.key_epoch);
+                    inserted = inserted.saturating_add(report.inserted);
+                    merged = merged.saturating_add(report.merged);
+                    unchanged = unchanged.saturating_add(report.unchanged);
+                }
+                Err(VaultError::AuthenticationFailed) => {}
+                Err(error) if is_invalid_peer_bundle_error(&error) => {
+                    skipped = skipped.saturating_add(object.object_ids.len().max(1));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        match session.vault.merge_shared_folder_bundle(&object.bundle) {
-            Ok(report) => {
-                local_epoch = local_epoch.max(object.bundle.key_epoch);
-                inserted = inserted.saturating_add(report.inserted);
-                merged = merged.saturating_add(report.merged);
-                unchanged = unchanged.saturating_add(report.unchanged);
-            }
-            Err(VaultError::AuthenticationFailed) => {}
-            Err(error) if is_invalid_peer_bundle_error(&error) => {
-                skipped = skipped.saturating_add(object.object_ids.len().max(1));
-            }
-            Err(error) => return Err(error.into()),
+        if budget_deferred.is_empty() {
+            break;
+        }
+        remaining_frames.retain(|frame| budget_deferred.contains(&frame.id));
+        if remaining_frames.len() >= prev_len {
+            break;
         }
     }
     let bundle = session.vault.export_shared_folder_bundle(&folder_id)?;
@@ -2706,6 +2758,9 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
             bail!("connect accepts at most one explicit --key-file output path");
         }
         reject_key_path_inside_data_dirs(first, Some(&canonical_data_dir), &registry)?;
+        if first.symlink_metadata().is_ok() {
+            bail!("device key destination already exists: {}", first.display());
+        }
         let resolved = resolve_with_existing_ancestor(first)?;
         reject_key_path_inside_data_dirs(&resolved, Some(&canonical_data_dir), &registry)?;
         validate_parent_dir(&resolved)?;
@@ -2786,18 +2841,34 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
                 &folder.folder_id,
                 folder_bytes,
             )?;
-            if let Ok(batch) = coyote_vault_core::sync::open_shared_folder_objects_isolated(
-                &discovery,
-                &folder.folder_id,
-                folder_bytes,
-                &shared_frames,
-            ) {
+            let mut remaining_shared = shared_frames;
+            while !remaining_shared.is_empty() {
+                let prev_len = remaining_shared.len();
+                let Ok(batch) = coyote_vault_core::sync::open_shared_folder_objects_isolated(
+                    &discovery,
+                    &folder.folder_id,
+                    folder_bytes,
+                    &remaining_shared,
+                ) else {
+                    break;
+                };
                 let mut objects = batch.objects;
                 objects.sort_by_key(|obj| {
                     (obj.bundle.recipient_grants.is_empty(), obj.bundle.key_epoch)
                 });
                 for object in objects {
                     let _ = vault.merge_shared_folder_bundle(&object.bundle);
+                }
+                if batch.budget_deferred_object_ids.is_empty() {
+                    break;
+                }
+                let deferred = batch
+                    .budget_deferred_object_ids
+                    .into_iter()
+                    .collect::<BTreeSet<_>>();
+                remaining_shared.retain(|frame| deferred.contains(&frame.id));
+                if remaining_shared.len() >= prev_len {
+                    break;
                 }
             }
         }

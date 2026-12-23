@@ -469,6 +469,18 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(styles.contains(".svg-sprite {"));
     assert!(styles.contains("z-index: 25"));
     assert!(styles.contains("#emergency-keyfile-modal { z-index: 20; }"));
+    assert!(
+        !styles.contains("SF Pro Text"),
+        "avoid named SF Pro Text in WKWebView CSS to prevent CoreText .SFNS fallback warnings"
+    );
+    assert!(
+        !frontend.contains("copyPublicText(currentRecoveryQr"),
+        "CYQ1 recovery code copies must use concealed copy_secret"
+    );
+    assert_eq!(
+        coyote_vault_core::sync::MAX_BATCH_REASSEMBLED_BYTES,
+        256 * 1024 * 1024
+    );
     let profiles_source =
         fs::read_to_string(root.join("crates/vault-daemon/src/profiles.rs")).unwrap();
     for helper in [
@@ -569,6 +581,7 @@ fn test_frontend_module_structure_and_consumer_features() {
         "save_desktop_preferences",
         "send_to_background",
         "quit_application",
+        "verify_distress_pin",
         "applyThemeMode",
         "rebuildSearchIndex",
         "size_desc",
@@ -587,7 +600,12 @@ fn test_frontend_module_structure_and_consumer_features() {
         "toggle-item-notes",
         "theme-switcher",
         "pref-theme",
+        "pref-auto-lock",
+        "pref-fixed-lock",
         "pref-keep-in-background",
+        "pref-lock-on-close",
+        "verify-distress-pin-modal",
+        "skip-distress-pin-onboarding",
         "quit-app-completely",
         "sort-files",
     ] {

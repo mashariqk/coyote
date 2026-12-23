@@ -39,8 +39,8 @@ struct Arguments {
 fn main() -> anyhow::Result<()> {
     disable_core_dumps()?;
     let arguments = Arguments::parse();
-    if arguments.idle_timeout_secs == 0 || arguments.max_lifetime_secs == 0 {
-        bail!("session timeouts must be greater than zero");
+    if arguments.idle_timeout_secs > 86_400 * 7 || arguments.max_lifetime_secs > 86_400 * 30 {
+        bail!("session timeouts exceed maximum bounds");
     }
     let runtime_dir = arguments
         .runtime_dir
