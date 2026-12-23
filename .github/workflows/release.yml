@@ -113,61 +113,73 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
+            name: linux-x86_64-musl
+            rustup_targets: "x86_64-unknown-linux-musl"
+            build_targets: "x86_64-unknown-linux-musl"
+            test_target: "x86_64-unknown-linux-musl"
             flavor: standard
             cargo_args: ""
             apt_pkgs: "musl-tools"
             ext: tar.gz
           - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            name: linux-x86_64-gnu
+            rustup_targets: "x86_64-unknown-linux-gnu"
+            build_targets: "x86_64-unknown-linux-gnu"
+            test_target: "x86_64-unknown-linux-gnu"
             flavor: fido2
             cargo_args: "--all-features"
             apt_pkgs: "libudev-dev pkg-config"
             ext: tar.gz
           - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
+            name: linux-aarch64-musl
+            rustup_targets: "aarch64-unknown-linux-musl"
+            build_targets: "aarch64-unknown-linux-musl"
+            test_target: "aarch64-unknown-linux-musl"
             flavor: standard
             cargo_args: ""
             apt_pkgs: "musl-tools"
             ext: tar.gz
           - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            name: linux-aarch64-gnu
+            rustup_targets: "aarch64-unknown-linux-gnu"
+            build_targets: "aarch64-unknown-linux-gnu"
+            test_target: "aarch64-unknown-linux-gnu"
             flavor: fido2
             cargo_args: "--all-features"
             apt_pkgs: "libudev-dev pkg-config"
             ext: tar.gz
           - runner: macos-15
-            target: aarch64-apple-darwin
+            name: macos-universal-targets
+            rustup_targets: "aarch64-apple-darwin, x86_64-apple-darwin"
+            build_targets: "aarch64-apple-darwin x86_64-apple-darwin"
+            test_target: "aarch64-apple-darwin"
             flavor: standard
             cargo_args: ""
             apt_pkgs: ""
             ext: tar.gz
           - runner: macos-15
-            target: aarch64-apple-darwin
-            flavor: fido2
-            cargo_args: "--all-features"
-            apt_pkgs: ""
-            ext: tar.gz
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            flavor: standard
-            cargo_args: ""
-            apt_pkgs: ""
-            ext: tar.gz
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
+            name: macos-universal-targets
+            rustup_targets: "aarch64-apple-darwin, x86_64-apple-darwin"
+            build_targets: "aarch64-apple-darwin x86_64-apple-darwin"
+            test_target: "aarch64-apple-darwin"
             flavor: fido2
             cargo_args: "--all-features"
             apt_pkgs: ""
             ext: tar.gz
           - runner: windows-latest
-            target: x86_64-pc-windows-msvc
+            name: windows-x86_64
+            rustup_targets: "x86_64-pc-windows-msvc"
+            build_targets: "x86_64-pc-windows-msvc"
+            test_target: "x86_64-pc-windows-msvc"
             flavor: standard
             cargo_args: ""
             apt_pkgs: ""
             ext: zip
           - runner: windows-latest
-            target: x86_64-pc-windows-msvc
+            name: windows-x86_64
+            rustup_targets: "x86_64-pc-windows-msvc"
+            build_targets: "x86_64-pc-windows-msvc"
+            test_target: "x86_64-pc-windows-msvc"
             flavor: fido2
             cargo_args: "--all-features"
             apt_pkgs: ""
@@ -209,7 +221,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rustup_targets }}
 
       - name: Test and build release binary
         shell: bash
@@ -218,25 +230,30 @@ jobs:
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             export RUST_TEST_THREADS=1
           fi
-          cargo test --workspace --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
-          cargo build -p coyote-vault-cli --bin coyote --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
-          cargo build -p coyote-vault-daemon --bin coyoted --locked --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
-          if [[ "${{ matrix.target }}" == *-musl ]]; then
-            for binary in coyote coyoted; do
-              if readelf -d "target/${{ matrix.target }}/release/${binary}" | grep -q '(NEEDED)'; then
-                printf 'Error: expected static musl binary without NEEDED shared libraries for %s\n' "${binary}" >&2
-                readelf -d "target/${{ matrix.target }}/release/${binary}" >&2
-                exit 1
-              fi
-            done
-          fi
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            "target/${{ matrix.target }}/release/coyote.exe" notice >/dev/null
-            "target/${{ matrix.target }}/release/coyoted.exe" --version >/dev/null
-          else
-            "target/${{ matrix.target }}/release/coyote" notice >/dev/null
-            "target/${{ matrix.target }}/release/coyoted" --version >/dev/null
-          fi
+          cargo test --workspace --locked --release --target "${{ matrix.test_target }}" ${{ matrix.cargo_args }}
+          for target in ${{ matrix.build_targets }}; do
+            cargo build -p coyote-vault-cli --bin coyote --locked --release --target "${target}" ${{ matrix.cargo_args }}
+            cargo build -p coyote-vault-daemon --bin coyoted --locked --release --target "${target}" ${{ matrix.cargo_args }}
+            if [[ "${target}" == *-musl ]]; then
+              for binary in coyote coyoted; do
+                if readelf -d "target/${target}/release/${binary}" | grep -q '(NEEDED)'; then
+                  printf 'Error: expected static musl binary without NEEDED shared libraries for %s\n' "${binary}" >&2
+                  readelf -d "target/${target}/release/${binary}" >&2
+                  exit 1
+                fi
+              done
+            fi
+            if [[ "${{ runner.os }}" == "Windows" ]]; then
+              "target/${target}/release/coyote.exe" notice >/dev/null
+              "target/${target}/release/coyoted.exe" --version >/dev/null
+            elif [[ "${target}" == "${{ matrix.test_target }}" ]]; then
+              "target/${target}/release/coyote" notice >/dev/null
+              "target/${target}/release/coyoted" --version >/dev/null
+            elif [[ "${target}" == "x86_64-apple-darwin" ]]; then
+              [[ "$(/usr/bin/lipo -archs "target/${target}/release/coyote")" == "x86_64" ]]
+              [[ "$(/usr/bin/lipo -archs "target/${target}/release/coyoted")" == "x86_64" ]]
+            fi
+          done
 
       - name: Package binary with Apache-2.0 LICENSE and NOTICE
         shell: bash
@@ -244,7 +261,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           SHORT_SHA: ${{ github.sha }}
-          TARGET: ${{ matrix.target }}
+          BUILD_TARGETS: ${{ matrix.build_targets }}
           FLAVOR: ${{ matrix.flavor }}
           EXT: ${{ matrix.ext }}
         run: |
@@ -257,30 +274,30 @@ jobs:
           if [[ "$FLAVOR" == "fido2" ]]; then
             suffix="-fido2"
           fi
-          stem="coyote-${version_label}-${TARGET}${suffix}"
-          mkdir -p "dist/${stem}"
-
-          if [[ "$EXT" == "zip" ]]; then
-            cp "target/${TARGET}/release/coyote.exe" "dist/${stem}/coyote.exe"
-            cp "target/${TARGET}/release/coyoted.exe" "dist/${stem}/coyoted.exe"
-          else
-            cp "target/${TARGET}/release/coyote" "dist/${stem}/coyote"
-            cp "target/${TARGET}/release/coyoted" "dist/${stem}/coyoted"
-            chmod 0755 "dist/${stem}/coyote" "dist/${stem}/coyoted"
-          fi
-          cp LICENSE NOTICE README.md "dist/${stem}/"
-
           mkdir -p release-out
-          if [[ "$EXT" == "zip" ]]; then
-            powershell.exe -NoProfile -Command \
-              "Compress-Archive -Path 'dist/${stem}' -DestinationPath 'release-out/${stem}.zip' -Force"
-          else
-            tar -C dist -czf "release-out/${stem}.tar.gz" "${stem}"
-          fi
+          for target in ${BUILD_TARGETS}; do
+            stem="coyote-${version_label}-${target}${suffix}"
+            mkdir -p "dist/${stem}"
+            if [[ "$EXT" == "zip" ]]; then
+              cp "target/${target}/release/coyote.exe" "dist/${stem}/coyote.exe"
+              cp "target/${target}/release/coyoted.exe" "dist/${stem}/coyoted.exe"
+            else
+              cp "target/${target}/release/coyote" "dist/${stem}/coyote"
+              cp "target/${target}/release/coyoted" "dist/${stem}/coyoted"
+              chmod 0755 "dist/${stem}/coyote" "dist/${stem}/coyoted"
+            fi
+            cp LICENSE NOTICE README.md "dist/${stem}/"
+            if [[ "$EXT" == "zip" ]]; then
+              powershell.exe -NoProfile -Command \
+                "Compress-Archive -Path 'dist/${stem}' -DestinationPath 'release-out/${stem}.zip' -Force"
+            else
+              tar -C dist -czf "release-out/${stem}.tar.gz" "${stem}"
+            fi
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7
         with:
-          name: asset-${{ matrix.target }}-${{ matrix.flavor }}
+          name: asset-${{ matrix.name }}-${{ matrix.flavor }}
           path: release-out/*
           if-no-files-found: error
           retention-days: 5
@@ -288,16 +305,8 @@ jobs:
   build-macos-dmg:
     needs: verify-release
     environment: release
+    runs-on: macos-15
     timeout-minutes: 45
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout SHA-256 repository
         shell: bash
@@ -329,26 +338,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-      - name: Test and build Coyote Desktop + bundled daemon and CLI
+      - name: Test and build Coyote Desktop + bundled daemon and CLI (ARM64 + cross-compiled x86_64)
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release --target "${{ matrix.target }}"
-          cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${{ matrix.target }}"
-          cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${{ matrix.target }}"
-          cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${{ matrix.target }}"
-          "target/${{ matrix.target }}/release/coyote" notice >/dev/null
-          "target/${{ matrix.target }}/release/coyoted" --version >/dev/null
+          cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release --target aarch64-apple-darwin
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${target}"
+            cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${target}"
+            cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${target}"
+          done
+          "target/aarch64-apple-darwin/release/coyote" notice >/dev/null
+          "target/aarch64-apple-darwin/release/coyoted" --version >/dev/null
+          [[ "$(/usr/bin/lipo -archs "target/x86_64-apple-darwin/release/coyote")" == "x86_64" ]]
+          [[ "$(/usr/bin/lipo -archs "target/x86_64-apple-darwin/release/coyoted")" == "x86_64" ]]
+          [[ "$(/usr/bin/lipo -archs "apps/coyote-desktop/src-tauri/target/x86_64-apple-darwin/release/coyote-desktop")" == "x86_64" ]]
 
-      - name: Sign, package, notarize, and staple macOS DMG
+      - name: Sign, package, notarize, and staple macOS DMGs (ARM64 + x86_64)
         shell: bash
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           SHORT_SHA: ${{ github.sha }}
-          TARGET: ${{ matrix.target }}
           REQUIRE_APPLE_SIGNING: "1"
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -362,11 +375,13 @@ jobs:
           if [[ "$REF_TYPE" != "tag" ]]; then
             version_label="dryrun-${SHORT_SHA:0:12}"
           fi
-          bash scripts/package-macos-dmg.sh "$TARGET" "$version_label" release-out
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            bash scripts/package-macos-dmg.sh "${target}" "$version_label" release-out
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7
         with:
-          name: asset-macos-dmg-${{ matrix.target }}
+          name: asset-macos-dmg
           path: release-out/*.dmg
           if-no-files-found: error
           retention-days: 5

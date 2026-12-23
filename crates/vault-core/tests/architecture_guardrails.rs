@@ -766,6 +766,8 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(release.contains("build-macos-dmg:"));
     assert!(release.contains("scripts/package-macos-dmg.sh"));
     assert!(release.contains("Expected 12 release archives"));
+    assert!(release.contains("x86_64-apple-darwin"));
+    assert!(!release.contains("macos-15-intel"));
 
     let codeowners_path = root.join(".github/CODEOWNERS");
     assert!(codeowners_path.exists());

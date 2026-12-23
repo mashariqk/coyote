@@ -8,21 +8,36 @@
 
 set -euo pipefail
 
-if [[ "$#" -ne 3 ]]; then
-  printf 'Usage: %s <target-triple> <version-label> <output-dir>\n' "$0" >&2
-  exit 1
-fi
-
-TARGET="$1"
-VERSION_LABEL="$2"
-OUT_DIR="$3"
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
 TAURI_CONF="apps/coyote-desktop/src-tauri/tauri.conf.json"
 ENTITLEMENTS_PLIST="apps/coyote-desktop/src-tauri/entitlements.plist"
 ICON_ICNS="apps/coyote-desktop/src-tauri/icons/icon.icns"
+
+APP_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["version"])' "${TAURI_CONF}")"
+
+if [[ "${1:-}" == "--build" ]]; then
+  if [[ "$#" -gt 3 ]]; then
+    printf 'Usage: %s --build [target-triple] [output-dir]\n   or: %s <target-triple> <version-label> <output-dir>\n' "$0" "$0" >&2
+    exit 1
+  fi
+  HOST_TARGET="$(rustc -vV | awk '/^host: / { print $2 }')"
+  TARGET="${2:-${HOST_TARGET}}"
+  VERSION_LABEL="v${APP_VERSION}"
+  OUT_DIR="${3:-target/dmg}"
+  printf '==> Building release binaries (coyoted, coyote, coyote-desktop) for %s\n' "${TARGET}"
+  cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${TARGET}"
+  cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${TARGET}"
+  cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${TARGET}"
+elif [[ "$#" -eq 3 ]]; then
+  TARGET="$1"
+  VERSION_LABEL="$2"
+  OUT_DIR="$3"
+else
+  printf 'Usage: %s --build [output-dir]\n   or: %s <target-triple> <version-label> <output-dir>\n' "$0" "$0" >&2
+  exit 1
+fi
 
 DESKTOP_BIN="apps/coyote-desktop/src-tauri/target/${TARGET}/release/coyote-desktop"
 DAEMON_BIN="target/${TARGET}/release/coyoted"
@@ -35,7 +50,6 @@ for required_file in "${TAURI_CONF}" "${ENTITLEMENTS_PLIST}" "${ICON_ICNS}" "${D
   fi
 done
 
-APP_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["version"])' "${TAURI_CONF}")"
 PRODUCT_NAME="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["productName"])' "${TAURI_CONF}")"
 BUNDLE_ID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["identifier"])' "${TAURI_CONF}")"
 
@@ -141,6 +155,7 @@ if [[ "${REQUIRE_APPLE_SIGNING}" == "1" ]]; then
 fi
 
 CERT_SHA1=""
+LOCAL_SIGN_ID=""
 if [[ "${HAS_APPLE_CERT}" == "1" ]]; then
   printf '==> Importing Apple Developer ID signing certificate into ephemeral keychain\n'
   P12_PATH="${WORK_DIR}/signing.p12"
@@ -202,6 +217,12 @@ sys.exit(1)
   /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${MACOS_DIR}/coyoted"
   /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${MACOS_DIR}/coyote"
   /usr/bin/codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS_PLIST}" --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${APP_DIR}"
+elif [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  LOCAL_SIGN_ID="$(python3 -c 'import os; s = os.environ["APPLE_SIGNING_IDENTITY"].strip(); print(s[1:-1].strip() if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'\''" else s)')"
+  printf '==> Signing %s.app using local Keychain identity (%s)\n' "${PRODUCT_NAME}" "${LOCAL_SIGN_ID}"
+  /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${MACOS_DIR}/coyoted"
+  /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${MACOS_DIR}/coyote"
+  /usr/bin/codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS_PLIST}" --sign "${LOCAL_SIGN_ID}" "${APP_DIR}"
 else
   printf '==> Ad-hoc signing %s.app (local build without Apple Developer ID credentials)\n' "${PRODUCT_NAME}"
   /usr/bin/codesign --force --sign - "${MACOS_DIR}/coyoted"
@@ -309,6 +330,10 @@ os.chmod(path, 0o600)
     /usr/bin/xcrun stapler staple "${DMG_PATH}"
     /usr/bin/xcrun stapler validate "${DMG_PATH}"
   fi
+elif [[ -n "${LOCAL_SIGN_ID}" ]]; then
+  printf '==> Signing disk image %s using local Keychain identity\n' "${DMG_PATH}"
+  /usr/bin/codesign --force --timestamp --sign "${LOCAL_SIGN_ID}" "${DMG_PATH}"
+  /usr/bin/codesign --verify --verbose=2 "${DMG_PATH}"
 fi
 
 printf '==> Successfully packaged %s\n' "${DMG_PATH}"

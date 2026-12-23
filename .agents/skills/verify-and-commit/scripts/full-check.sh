@@ -20,8 +20,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p "${CLI_PACKAGE}" --all-targets --no-default-features --locked -- -D warnings
 
-echo "==> [3/10] Cross-target workspace Clippy (Windows & Linux cfg/type gates)"
-for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+echo "==> [3/10] Cross-target workspace Clippy (Windows, Linux & x86_64 macOS cfg/type gates)"
+for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
   if [ "${cross_target}" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "${cross_target}"; then
     echo "    -> Checking target ${cross_target}"
     LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
@@ -31,8 +31,12 @@ for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-appl
   fi
 done
 
-echo "==> [4/10] Isolated Tauri desktop Clippy (host + cross-target Windows cfg/type gates)"
+echo "==> [4/10] Isolated Tauri desktop Clippy (host + cross-target Windows & x86_64 macOS cfg/type gates)"
 cargo clippy --manifest-path "${TAURI_MANIFEST}" --all-targets --locked -- -D warnings
+if [ "x86_64-apple-darwin" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "x86_64-apple-darwin"; then
+  echo "    -> Checking Tauri desktop target x86_64-apple-darwin"
+  cargo clippy --manifest-path "${TAURI_MANIFEST}" --lib --bins --tests --target x86_64-apple-darwin --locked -- -D warnings
+fi
 if [ "x86_64-pc-windows-msvc" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "x86_64-pc-windows-msvc"; then
   echo "    -> Checking Tauri desktop target x86_64-pc-windows-msvc"
   WINRES_STUB_DIR="$(mktemp -d)"

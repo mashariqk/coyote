@@ -22,7 +22,7 @@ Coyote is an open-source, local-first password manager written in Rust. It pairs
 
 ### Install on macOS (`.dmg`)
 Download the signed and Apple-notarized disk image for your Mac from [GitHub Releases](https://github.com/mashariqk/coyote/releases):
-- **Apple Silicon (M1–M4):** `coyote-v0.2.3-aarch64-apple-darwin.dmg`
+- **Apple Silicon (M1–M4+):** `coyote-v0.2.3-aarch64-apple-darwin.dmg`
 - **Intel Mac:** `coyote-v0.2.3-x86_64-apple-darwin.dmg`
 
 Open the `.dmg` and drag **Coyote Vault** to `/Applications`. Both the background daemon (`coyoted`) and full-hardware `coyote` CLI are bundled inside `Coyote Vault.app/Contents/MacOS/`—no separate daemon download is required. To expose the bundled `coyote` CLI on your terminal `PATH`, create a symlink:
@@ -55,11 +55,16 @@ cargo build --release
 cargo run --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
 ```
 
-To build a standalone desktop binary instead of running directly:
+To build a standalone desktop binary—or package a self-contained macOS `.dmg` locally (bundling `Coyote Vault.app`, `coyoted`, and `coyote` into `target/dmg/`):
 
 ```bash
+# Standalone binary (apps/coyote-desktop/src-tauri/target/release/coyote-desktop)
 cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
-# Binary: apps/coyote-desktop/src-tauri/target/release/coyote-desktop
+
+# Self-contained macOS .dmg installer (defaults to host architecture, or pass x86_64-apple-darwin to cross-compile)
+bash scripts/package-macos-dmg.sh --build
+# Optional Intel cross-build on Apple Silicon:
+# bash scripts/package-macos-dmg.sh --build x86_64-apple-darwin
 ```
 
 ### What You Get in the UI
