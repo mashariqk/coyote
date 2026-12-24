@@ -418,6 +418,22 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
           git config --local --unset-all http.https://github.com/.extraheader || true
 
+      - name: Install NSIS for Windows setup.exe packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v makensis.exe >/dev/null 2>&1 && [[ ! -f "/c/Program Files (x86)/NSIS/makensis.exe" ]] && [[ ! -f "/c/Program Files/NSIS/makensis.exe" ]]; then
+            choco install nsis -y --no-progress
+          fi
+          if [[ -f "/c/Program Files (x86)/NSIS/makensis.exe" ]]; then
+            echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+          elif [[ -f "/c/Program Files/NSIS/makensis.exe" ]]; then
+            echo 'C:\Program Files\NSIS' >> "$GITHUB_PATH"
+          elif ! command -v makensis.exe >/dev/null 2>&1; then
+            printf 'Error: makensis.exe was not found after Chocolatey NSIS installation.\n' >&2
+            exit 1
+          fi
+
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
