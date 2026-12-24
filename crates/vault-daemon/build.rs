@@ -6,7 +6,16 @@
 use std::{fs, path::Path, process::Command};
 
 fn stage_bundle(root: &Path) {
-    let app = root.join("Coyote Vault.app");
+    // Clean up any legacy bundle left behind by older incremental builds.
+    let legacy_app = root.join("Coyote Vault.app");
+    if legacy_app.exists() {
+        let _ = fs::remove_dir_all(&legacy_app);
+    }
+    let staging_root = root.join("touchid-staging");
+    if staging_root.exists() {
+        let _ = fs::remove_dir_all(&staging_root);
+    }
+    let app = staging_root.join("Coyote Vault.app");
     let contents = app.join("Contents");
     let resources = contents.join("Resources");
     let executables = contents.join("MacOS");
@@ -49,6 +58,30 @@ fn stage_bundle(root: &Path) {
         .arg(&app)
         .status();
     assert!(status.is_ok_and(|status| status.success()));
+
+    // Copy signed bundle payloads to flat non-.app files in OUT_DIR and remove the staging .app
+    // so macOS LaunchServices never indexes Cargo target directories into the Apps launcher.
+    fs::copy(
+        executables.join("Coyote Vault"),
+        root.join("touchid_helper.macho"),
+    )
+    .unwrap();
+    fs::copy(
+        contents.join("Info.plist"),
+        root.join("touchid_helper.plist"),
+    )
+    .unwrap();
+    fs::copy(
+        resources.join("AppIcon.icns"),
+        root.join("touchid_helper.icns"),
+    )
+    .unwrap();
+    fs::copy(
+        contents.join("_CodeSignature").join("CodeResources"),
+        root.join("touchid_helper.coderesources"),
+    )
+    .unwrap();
+    let _ = fs::remove_dir_all(&staging_root);
 }
 
 fn main() {

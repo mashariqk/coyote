@@ -484,6 +484,8 @@ fn sync_and_distress_commands_require_tty_without_creating_missing_state_dir() {
             .current_dir(directory.path())
             .arg("--state-dir")
             .arg(&state_dir)
+            .arg("--runtime-dir")
+            .arg(&runtime_dir)
             .args(subcommand)
             .output()
             .unwrap();

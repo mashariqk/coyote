@@ -389,6 +389,9 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     if !is_monorepo(&root) {
         return;
     }
+    let daemon_build = fs::read_to_string(root.join("crates/vault-daemon/build.rs")).unwrap();
+    assert!(daemon_build.contains("touchid_helper.macho"));
+    assert!(daemon_build.contains("fs::remove_dir_all(&staging_root)"));
     assert_spdx(&root.join("crates/vault-daemon/build.rs"));
     let daemon_files = rust_files(&root.join("crates/vault-daemon/src"));
     assert!(!daemon_files.is_empty());

@@ -648,22 +648,14 @@ mod platform {
 
     const SERVICE: &str = "coyote.vault.biometric.v1";
 
-    pub(crate) const HELPER_MACHO: &[u8] = include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/Coyote Vault.app/Contents/MacOS/Coyote Vault"
-    ));
-    pub(crate) const HELPER_PLIST: &[u8] = include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/Coyote Vault.app/Contents/Info.plist"
-    ));
-    pub(crate) const HELPER_ICNS: &[u8] = include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/Coyote Vault.app/Contents/Resources/AppIcon.icns"
-    ));
-    pub(crate) const HELPER_CODE_RESOURCES: &[u8] = include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/Coyote Vault.app/Contents/_CodeSignature/CodeResources"
-    ));
+    pub(crate) const HELPER_MACHO: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/touchid_helper.macho"));
+    pub(crate) const HELPER_PLIST: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/touchid_helper.plist"));
+    pub(crate) const HELPER_ICNS: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/touchid_helper.icns"));
+    pub(crate) const HELPER_CODE_RESOURCES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/touchid_helper.coderesources"));
     use sha2::{Digest, Sha384};
     use std::{
         fs::{self, OpenOptions},
@@ -1378,5 +1370,12 @@ mod tests {
         assert!(!production.contains(&runtime_signing));
         let retired = ["/usr/bin/", "osa", "script"].concat();
         assert!(!source.contains(&retired));
+        // Unregister the temporary test bundle from LaunchServices so it never lingers in the Apps launcher.
+        let _ = std::process::Command::new(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+        )
+        .args(["-u"])
+        .arg(&app)
+        .status();
     }
 }
