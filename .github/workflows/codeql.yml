@@ -1,0 +1,186 @@
+name: CodeQL
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  schedule:
+    # Weekly scan of the default branch with the latest query definitions.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: rust-linux
+            language: rust
+            build-mode: none
+            runner: ubuntu-24.04
+            category: /language:rust/os:linux
+          - label: rust-windows
+            language: rust
+            build-mode: none
+            runner: windows-latest
+            category: /language:rust/os:windows
+          - label: javascript-typescript
+            language: javascript-typescript
+            build-mode: none
+            runner: ubuntu-24.04
+            category: /language:javascript-typescript
+          - label: actions
+            language: actions
+            build-mode: none
+            runner: ubuntu-24.04
+            category: /language:actions
+
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      # Matches Coyote's SHA-256 repository checkout across push, pull_request,
+      # merge_group, schedule, and workflow_dispatch events while guaranteeing
+      # authorization header removal on every exit path.
+      - name: Checkout SHA-256 repository with full history
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic $auth"
+          git -c protocol.version=2 -c protocol.file.allow=never fetch \
+            --prune --no-recurse-submodules origin \
+            '+refs/heads/*:refs/remotes/origin/*' \
+            '+refs/tags/*:refs/tags/*' \
+            '+refs/pull/*:refs/remotes/origin/pull/*'
+          git checkout --force "$CHECKOUT_SHA"
+          git config --local --unset-all \
+            http.https://github.com/.extraheader || true
+
+      # Needed on Ubuntu so rust-analyzer can compile and execute build.rs
+      # scripts and proc-macros for Tauri (webkit2gtk/appindicator) and fido2 (libudev).
+      - name: Install Linux native headers for Rust build-script extraction
+        if: matrix.language == 'rust' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            libudev-dev \
+            pkg-config
+
+      # Rust extraction uses rust-analyzer rather than a full Cargo build.
+      - name: Install Rust toolchain
+        if: matrix.language == 'rust'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rust-analyzer
+
+      - name: Fetch locked Rust dependencies and seal Cargo offline
+        if: matrix.language == 'rust'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo fetch \
+            --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml \
+            --locked
+          cargo metadata --locked --offline --no-deps --format-version 1 >/dev/null
+          cargo metadata \
+            --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml \
+            --locked --offline --no-deps --format-version 1 >/dev/null
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
+
+      # v4.39.7: 536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+      # Deliberately do not set `tools`: the action selects its recommended,
+      # security-fixed CodeQL bundle automatically.
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # github/codeql-action@v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          queries: +security-and-quality
+          dependency-caching: false
+          debug: false
+          config: |
+            name: Coyote security and quality analysis
+            # Extend default `remote` taint sources with `local` sources
+            # (CLI args, env vars, local files, SQLite) matching Coyote's threat profile.
+            threat-models:
+              - remote
+              - local
+            # Exclude generated/dependency output, but not source tests or
+            # adversarial security fixtures.
+            paths-ignore:
+              - "**/target"
+              - "**/node_modules"
+              - "**/dist"
+              - "**/release-out"
+
+      - name: Analyze and upload CodeQL results
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # github/codeql-action@v4.39.7
+        with:
+          category: ${{ matrix.category }}
+          output: ${{ runner.temp }}/codeql-sarif
+          upload: always
+          wait-for-processing: true
+          # SARIF is uploaded, but the complete source database is not retained
+          # as a debugging artifact.
+          upload-database: false
+
+      - name: Verify CodeQL SARIF generation and zero extractor errors
+        shell: bash
+        env:
+          SARIF_DIR: ${{ runner.temp }}/codeql-sarif
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sarif_files=("$SARIF_DIR"/*.sarif)
+          if [[ "${#sarif_files[@]}" -eq 0 ]]; then
+            printf 'Error: CodeQL produced no SARIF output in %s\n' "$SARIF_DIR" >&2
+            exit 1
+          fi
+          for sarif in "${sarif_files[@]}"; do
+            exec_errors="$(jq '[(.runs[]?.invocations[]?.toolExecutionNotifications[]?, .runs[]?.invocations[]?.toolConfigurationNotifications[]?) | select(.level == "error")] | length' "$sarif")"
+            if [[ "$exec_errors" -gt 0 ]]; then
+              printf 'Error: CodeQL reported %s extractor/configuration error(s) in %s:\n' "$exec_errors" "$sarif" >&2
+              jq '(.runs[]?.invocations[]?.toolExecutionNotifications[]?, .runs[]?.invocations[]?.toolConfigurationNotifications[]?) | select(.level == "error")' "$sarif" >&2
+              exit 1
+            fi
+            total_results="$(jq '[.runs[]?.results[]?] | length' "$sarif")"
+            printf 'Verified SARIF %s (%s result(s), 0 extractor/configuration errors)\n' "$(basename "$sarif")" "$total_results"
+          done

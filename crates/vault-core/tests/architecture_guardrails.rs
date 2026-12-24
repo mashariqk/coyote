@@ -728,7 +728,22 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
             "missing CSP directive: {csp_directive}"
         );
     }
-    for workflow in ["ci.yml", "release.yml"] {
+    let expected_workflows = ["ci.yml", "release.yml", "codeql.yml"];
+    for entry in fs::read_dir(root.join(".github/workflows")).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == "yml" || ext == "yaml")
+        {
+            let name = path.file_name().and_then(|value| value.to_str()).unwrap();
+            assert!(
+                expected_workflows.contains(&name),
+                "unverified workflow in .github/workflows: {name}"
+            );
+        }
+    }
+    for workflow in expected_workflows {
         let path = root.join(".github/workflows").join(workflow);
         assert!(path.exists());
         let source = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
@@ -752,6 +767,19 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
             );
         }
     }
+
+    let codeql = fs::read_to_string(root.join(".github/workflows/codeql.yml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(codeql.contains("github/codeql-action/init@"));
+    assert!(codeql.contains("github/codeql-action/analyze@"));
+    assert!(codeql.contains("queries: +security-and-quality"));
+    assert!(codeql.contains("threat-models:"));
+    assert!(codeql.contains("CARGO_NET_OFFLINE=true"));
+    assert!(codeql.contains("upload-database: false"));
+    assert!(codeql.contains("label: rust-linux"));
+    assert!(codeql.contains("label: rust-windows"));
+    assert!(codeql.contains("apps/coyote-desktop/src-tauri/Cargo.toml"));
 
     let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))
         .unwrap()
