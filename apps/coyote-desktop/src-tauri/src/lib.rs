@@ -1135,6 +1135,22 @@ async fn choose_file(prompt: Option<String>) -> Result<Option<PathBuf>, String> 
     run_blocking(move || native_dialog(false, None, dialog_prompt(prompt, "Select file"))).await
 }
 
+fn validate_default_save_filename(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.chars().count() > 255
+        || name
+            .chars()
+            .any(|character| character.is_control() || is_bidi_control(character))
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err("invalid default filename".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn choose_save_file(
     default_name: Option<String>,
@@ -1142,16 +1158,8 @@ async fn choose_save_file(
     enforce_default_extension: Option<bool>,
 ) -> Result<Option<PathBuf>, String> {
     run_blocking(move || {
-        if let Some(name) = default_name.as_deref()
-            && (name.is_empty()
-                || name.chars().count() > 255
-                || name
-                    .chars()
-                    .any(|character| character.is_control() || is_bidi_control(character))
-                || name.contains('/')
-                || name.contains('\\'))
-        {
-            return Err("invalid default filename".into());
+        if let Some(name) = default_name.as_deref() {
+            validate_default_save_filename(name)?;
         }
         let selected = native_dialog(
             true,
@@ -1312,9 +1320,12 @@ fn native_dialog_for_platform(
     prompt: String,
 ) -> Result<Option<PathBuf>, String> {
     let default_name = default_name.unwrap_or_else(|| "coyote-output".into());
+    validate_default_save_filename(&default_name)?;
     if let Some(zenity_bin) = resolve_trusted_linux_system_binary("zenity") {
         let mut zenity = Command::new(zenity_bin);
-        zenity.arg("--file-selection").arg("--title").arg(&prompt);
+        zenity
+            .arg("--file-selection")
+            .arg(format!("--title={prompt}"));
         if save {
             zenity
                 .arg("--save")
@@ -1326,18 +1337,18 @@ fn native_dialog_for_platform(
             .and_then(dialog_output);
     }
     if let Some(kdialog_bin) = resolve_trusted_linux_system_binary("kdialog") {
+        let base_dir = std::env::current_dir()
+            .ok()
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
         let mut kdialog = Command::new(kdialog_bin);
-        kdialog.arg("--title").arg(&prompt);
-        kdialog.arg(if save {
-            "--getsavefilename"
-        } else {
-            "--getopenfilename"
-        });
+        kdialog.arg(format!("--title={prompt}"));
         if save {
-            let default_path = std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("/tmp"))
-                .join(&default_name);
-            kdialog.arg(default_path);
+            kdialog
+                .arg("--getsavefilename")
+                .arg(base_dir.join(&default_name));
+        } else {
+            kdialog.arg("--getopenfilename").arg(base_dir);
         }
         return kdialog
             .output()
@@ -1403,8 +1414,8 @@ $dialog.Dispose();
 fn native_directory_dialog(prompt: String) -> Result<Option<PathBuf>, String> {
     if let Some(zenity_bin) = resolve_trusted_linux_system_binary("zenity") {
         return Command::new(zenity_bin)
-            .args(["--file-selection", "--directory", "--title"])
-            .arg(&prompt)
+            .args(["--file-selection", "--directory"])
+            .arg(format!("--title={prompt}"))
             .output()
             .map_err(command_error)
             .and_then(dialog_output);
@@ -1412,11 +1423,11 @@ fn native_directory_dialog(prompt: String) -> Result<Option<PathBuf>, String> {
     if let Some(kdialog_bin) = resolve_trusted_linux_system_binary("kdialog") {
         let start_dir = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| std::env::current_dir().ok().filter(|dir| dir.is_absolute()))
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         return Command::new(kdialog_bin)
-            .arg("--title")
-            .arg(&prompt)
+            .arg(format!("--title={prompt}"))
             .arg("--getexistingdirectory")
             .arg(start_dir)
             .output()
@@ -5365,6 +5376,21 @@ mod tests {
         };
         let selected = dialog_output(output).unwrap().unwrap();
         assert!(selected.ends_with("stdout"));
+        assert!(super::validate_default_save_filename("coyote-recovery-qr.png").is_ok());
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "../escape.png",
+            r"..\escape.png",
+            "bad\nname.png",
+            "bad\u{202e}gnp.exe",
+        ] {
+            assert!(
+                super::validate_default_save_filename(rejected).is_err(),
+                "expected {rejected:?} to be rejected"
+            );
+        }
     }
 
     #[test]

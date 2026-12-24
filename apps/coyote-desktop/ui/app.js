@@ -63,7 +63,6 @@ let noticeTimer = null;
 let activeModal = null;
 let removeTarget = null;
 let showMasterPassword = false;
-let copyTimer = null;
 let copyGeneration = 0;
 let authMode = "unlock";
 let userSwitchedVault = false;
@@ -514,15 +513,7 @@ function scrubDetail() {
 }
 
 function scrubActiveClipboardState() {
-  const hadFallbackTimer = Boolean(copyTimer);
   copyGeneration += 1;
-  if (copyTimer) {
-    clearTimeout(copyTimer);
-    copyTimer = null;
-  }
-  if (hadFallbackTimer && navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText("").catch(() => {});
-  }
   invoke("clear_clipboard").catch(() => {});
   hideClipboardCountdown();
 }
@@ -2230,10 +2221,6 @@ async function copyPublicText(value, label) {
       await invoke("disarm_clipboard_timer").catch(() => {});
     }
     copyGeneration += 1;
-    if (copyTimer) {
-      clearTimeout(copyTimer);
-      copyTimer = null;
-    }
     hideClipboardCountdown();
     notify(label);
     return true;
@@ -2719,7 +2706,6 @@ byId("save-recovery-png").addEventListener("click", async () => {
   sheet.width = 800;
   sheet.height = 1040;
   const context = sheet.getContext("2d");
-  let pngBase64 = "";
   try {
     if (!context) throw new Error("Canvas rendering is unavailable.");
     context.fillStyle = "#ffffff";
@@ -2746,16 +2732,15 @@ byId("save-recovery-png").addEventListener("click", async () => {
     context.textAlign = "center";
     context.font = "14px sans-serif";
     context.fillText("Store separately from this computer and your Vault Data Folder. Valid across Master Password changes.", 400, 1000);
-    pngBase64 = sheet.toDataURL("image/png").split(",").pop() || "";
     const outPath = await invoke("choose_save_file", { defaultName: "coyote-recovery-qr.png", prompt: "Save Recovery QR Sheet (.png) — outside your Vault Data Folder", enforceDefaultExtension: true });
     if (outPath) {
+      const pngBase64 = sheet.toDataURL("image/png").split(",").pop() || "";
       await invoke("save_recovery_png", { outPath, pngBase64 });
       notify("Recovery QR image saved. Store it off this computer and outside your Vault Data Folder.");
     }
   } catch (error) {
     notify(friendlyError(error), true);
   } finally {
-    pngBase64 = "";
     if (context) context.clearRect(0, 0, sheet.width, sheet.height);
     sheet.width = 1;
     sheet.height = 1;
@@ -3631,7 +3616,7 @@ function renderInspectorAttachments() {
         await Promise.all([refreshFiles(), refreshItems(), refreshStatus()]);
         if (generation === detailGeneration && currentItem?.id === itemId && sessionState === "unlocked") renderInspectorAttachments();
       } catch (error) { notify(friendlyError(error), true); }
-    }, "danger")));
+    }), "danger"));
     list.append(row);
   }
   if (!files.length) {
@@ -5107,8 +5092,6 @@ byId("clear-clipboard-now").addEventListener("click", async () => {
   try { await invoke("clear_clipboard"); } catch (error) { notify(friendlyError(error), true); }
   if (navigator.clipboard?.writeText) await navigator.clipboard.writeText("").catch(() => {});
   copyGeneration += 1;
-  if (copyTimer) clearTimeout(copyTimer);
-  copyTimer = null;
   hideClipboardCountdown();
 });
 byId("sidebar-lock").addEventListener("click", () => byId("lock-button").click());

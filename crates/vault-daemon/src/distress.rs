@@ -58,7 +58,7 @@ const MAX_ENROLLMENT_BYTES: u64 = 65_536;
 const ENROLLMENT_SUBKEY: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-subkey";
 const ENROLLMENT_AAD: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-aad:";
 const VERIFIER_INFO: &[u8] = b"coyote:v1:cnsa2:distress-pin-verifier:";
-const LOCATOR_KEY: &[u8] = b"coyote:v1:cnsa2:distress-locator";
+const LOCATOR_DOMAIN: &[u8] = b"coyote:v1:cnsa2:distress-locator";
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +88,7 @@ pub struct DistressRuntime<'a> {
 
 /// Computes `hex(HMAC-SHA384("coyote:v1:cnsa2:distress-locator", identity_commitment)[..16])`.
 pub fn distress_locator_id(identity_commitment: &[u8; 48]) -> Result<String, VaultError> {
-    let mut mac = <hmac::Hmac<Sha384> as KeyInit>::new_from_slice(LOCATOR_KEY)
+    let mut mac = <hmac::Hmac<Sha384> as KeyInit>::new_from_slice(LOCATOR_DOMAIN)
         .map_err(|_| VaultError::Crypto("distress locator configuration failed"))?;
     mac.update(identity_commitment);
     let output = mac.finalize().into_bytes();

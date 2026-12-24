@@ -50,13 +50,16 @@ class NodeListArray extends Array {
   }
 }
 
+const HTML_ENTITIES = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
 function decodeEntities(raw) {
-  return raw
-    .replaceAll("&amp;", "&")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&#39;", "'");
+  return raw.replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => HTML_ENTITIES[entity]);
 }
 
 function camelToDataAttr(prop) {
@@ -1829,6 +1832,7 @@ test.after(() => {
 // --- Smoke Tests ---
 
 test("index.html structural, ARIA, and data-target references all resolve", () => {
+  assert.equal(decodeEntities("&amp;lt;script&amp;gt; &quot;&#39;"), "&lt;script&gt; \"'");
   const seenIds = new Set();
   for (const el of document.querySelectorAll("[id]")) {
     assert.ok(!seenIds.has(el.id), `Duplicate HTML id="#${el.id}"`);
@@ -2094,6 +2098,10 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   await harness.flushAsync();
   byId("item-list").children[0].click();
   await harness.flushAsync();
+  const attachmentButtons = byId("item-attachment-list").querySelectorAll("button");
+  const removeAttachmentButton = attachmentButtons.find((btn) => btn.textContent === "Remove");
+  assert.ok(removeAttachmentButton, "Expected attachment Remove button in #item-attachment-list");
+  assert.ok(removeAttachmentButton.classList.contains("danger"), "Attachment Remove button must carry .danger styling");
   // 5c. Selecting TOTP-bearing items during rapid browsing never auto-calls generate_totp without an explicit gesture
   const totpCallsBeforeBrowse = harness.calls.filter((c) => c.cmd === "generate_totp").length;
   byId("item-list").children[0].click();
