@@ -226,6 +226,15 @@ coyote biometric status | enroll --label "MacBook" | unlock | revoke <SLOT_UUID>
 
 </details>
 
+### Maintainer Release Automation
+
+To cut a verified SSH-signed release locally (updating all workspace/desktop manifests, lockfiles, guardrails, and docs, running the 10-stage `full-check.sh` gate, signing the commit on `main`, waiting for `CI` and `CodeQL` to turn green, and only then signing and pushing the annotated `vX.Y.Z` tag and watching `release.yml`):
+
+```bash
+./scripts/release.sh vX.Y.Z
+# Options: --dry-run | --prepare-only | --skip-checks | --tag-only
+```
+
 ---
 
 ## License & Attribution

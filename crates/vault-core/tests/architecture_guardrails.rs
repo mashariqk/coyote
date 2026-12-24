@@ -857,7 +857,9 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(release.contains("build-macos-dmg:"));
     assert!(release.contains("scripts/package-macos-dmg.sh"));
     assert!(release.contains("build-windows-installer:"));
+    assert!(release.contains("choco install nsis"));
     assert!(release.contains("scripts/package-windows-installer.ps1"));
+    assert!(root.join("scripts/release.sh").is_file());
     assert!(release.contains("build-linux-deb:"));
     assert!(release.contains("scripts/package-linux-deb.sh"));
     assert!(release.contains("Expected 15 release archives"));

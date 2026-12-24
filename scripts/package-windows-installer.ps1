@@ -124,14 +124,6 @@ InstallDir "`$LOCALAPPDATA\Programs\Coyote Vault"
 InstallDirRegKey HKCU "Software\CoyoteVault" "InstallDir"
 RequestExecutionLevel user
 
-VIProductVersion "$FourPartVersion"
-VIAddVersionKey "ProductName" "`${PRODUCT_NAME}"
-VIAddVersionKey "CompanyName" "`${PRODUCT_PUBLISHER}"
-VIAddVersionKey "LegalCopyright" "Copyright 2026 Mashariq Khan and Coyote Contributors (Apache-2.0)"
-VIAddVersionKey "FileDescription" "`${PRODUCT_NAME} Setup"
-VIAddVersionKey "FileVersion" "`${PRODUCT_VERSION}"
-VIAddVersionKey "ProductVersion" "`${PRODUCT_VERSION}"
-
 !define MUI_ABORTWARNING
 !define MUI_ICON "icon.ico"
 !define MUI_UNICON "icon.ico"
@@ -148,6 +140,14 @@ VIAddVersionKey "ProductVersion" "`${PRODUCT_VERSION}"
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+VIProductVersion "$FourPartVersion"
+VIAddVersionKey /LANG=`${LANG_ENGLISH} "ProductName" "`${PRODUCT_NAME}"
+VIAddVersionKey /LANG=`${LANG_ENGLISH} "CompanyName" "`${PRODUCT_PUBLISHER}"
+VIAddVersionKey /LANG=`${LANG_ENGLISH} "LegalCopyright" "Copyright 2026 Mashariq Khan and Coyote Contributors (Apache-2.0)"
+VIAddVersionKey /LANG=`${LANG_ENGLISH} "FileDescription" "`${PRODUCT_NAME} Setup"
+VIAddVersionKey /LANG=`${LANG_ENGLISH} "FileVersion" "`${PRODUCT_VERSION}"
+VIAddVersionKey /LANG=`${LANG_ENGLISH} "ProductVersion" "`${PRODUCT_VERSION}"
 
 Section "Install"
   SetShellVarContext current
