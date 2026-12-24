@@ -634,10 +634,7 @@ enum BiometricCommand {
 #[derive(Debug, Subcommand)]
 enum DistressCommand {
     Status,
-    Set {
-        #[arg(long)]
-        shred_vault_headers: bool,
-    },
+    Set,
     Verify,
     Clear,
 }
@@ -1258,10 +1255,8 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
     if matches!(command, DistressCommand::Verify)
         && let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)?
     {
-        let current = collect_daemon_human_credentials(cli, &client)?;
         let candidate = read_tty_line_hidden("Distress PIN to verify: ")?;
         match client.request_detailed(&DaemonRequest::VerifyDistressPin {
-            current,
             candidate_pin: coyote_vault_daemon::protocol::SensitiveString::new(candidate.as_str()),
         })? {
             DaemonResponse::DistressPinVerified { matches } => {
@@ -1292,15 +1287,12 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
     let vault_path = &session.profile.cache_vault_path;
     match command {
         DistressCommand::Status => {
-            let (configured, shreds) = coyote_vault_daemon::distress::configuration_status(
+            let configured = coyote_vault_daemon::distress::configuration_status(
                 &state_dir, &keychain, vault_path,
             )?;
             println!("Distress PIN configured: {configured}");
-            println!("Irrevocably shred vault headers: {shreds}");
         }
-        DistressCommand::Set {
-            shred_vault_headers,
-        } => {
+        DistressCommand::Set => {
             let pin = read_tty_line_hidden("Distress PIN: ")?;
             let confirmation = read_tty_line_hidden("Confirm Distress PIN: ")?;
             if pin.as_str() != confirmation.as_str() {
@@ -1325,7 +1317,6 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
                 vault_path,
                 session.master_password.expose_secret(),
                 pin.as_str(),
-                *shred_vault_headers,
                 coyote_vault_core::crypto::KdfParams::new_default()?,
                 slot_ids,
                 keyfile_paths,

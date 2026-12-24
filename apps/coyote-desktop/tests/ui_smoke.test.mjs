@@ -1302,7 +1302,6 @@ function createTauriHarness(doc) {
             unacknowledged_harvest_incidents:
               state.sessionState === "unlocked" ? state.unacknowledgedIncidents || [] : [],
             distress_pin_configured: state.sessionState === "unlocked" && state.distressConfigured,
-            distress_shreds_vault_headers: state.sessionState === "unlocked" && state.distressShreds,
           },
         };
       case "inspect_profile": {
@@ -1450,6 +1449,11 @@ function createTauriHarness(doc) {
       case "disarm_clipboard_timer":
       case "print_window":
       case "set_quick_access_window":
+      case "open_quick_access_window":
+      case "open_mini_item_window":
+      case "open_item_in_main_window":
+      case "hide_auxiliary_window":
+      case "open_item_url":
       case "reveal_in_folder":
       case "send_to_background":
       case "quit_application":
@@ -1640,17 +1644,17 @@ function createTauriHarness(doc) {
           keyfile_path: args.rememberInKeychain ? null : args.keyfilePath || "/Users/test/coyote.key",
         };
       case "set_distress_pin":
+        assert.equal(args.shredVaultHeaders, undefined, "shredVaultHeaders flag must be removed (unconditional shredding)");
         state.distressConfigured = true;
-        state.distressShreds = Boolean(args.shredVaultHeaders);
         state.distressPinValue = args.distressPin || "7391";
         return {};
       case "verify_distress_pin":
+        assert.equal(args.currentPassword, undefined, "verify_distress_pin must be single-input without Master Password");
         return {
           matches: args.candidatePin === (state.distressPinValue || "7391"),
         };
       case "clear_distress_pin":
         state.distressConfigured = false;
-        state.distressShreds = false;
         state.distressPinValue = null;
         return {};
       case "sync_data_directory":
@@ -1898,10 +1902,32 @@ test("every <form>, <button>, and modal in index.html is bound by app.js", () =>
 test("auth-screen modals, onboarding forms, and emergency recovery kit execute cleanly", async () => {
   const byId = (id) => document.getElementById(id);
 
-  // 0. Locked #vault-switcher is hidden on startup and profile quick-switch pills render when >1 profile exists
+  // 0. Locked #vault-switcher and #sidebar-preferences are hidden on startup; Cmd+, opens General Preferences only without flashing vault security cards
   assert.equal(byId("vault-switcher").hidden, true);
+  assert.equal(byId("sidebar-preferences").hidden, true);
   assert.equal(byId("unlock-vault-quick-switch").hidden, false);
   assert.equal(byId("unlock-vault-quick-switch").children.length, 2);
+  assert.equal(
+    byId("init-protection-copy").textContent.includes("macOS Keychain"),
+    false,
+    "Onboarding Device Key copy must be generic across operating systems"
+  );
+  assert.ok(byId("init-protection-copy").textContent.includes("system credential store"));
+
+  document.dispatchEvent(new DomEvent("keydown", { key: ",", metaKey: true }));
+  await harness.flushAsync();
+  assert.equal(byId("security-view").hidden, false);
+  assert.equal(byId("preferences-locked-bar").hidden, false);
+  assert.equal(byId("preferences-tabs").hidden, true);
+  for (const vaultOnlyCard of document.querySelectorAll("#security-view [data-vault-only]")) {
+    assert.equal(vaultOnlyCard.hidden, true, "Vault-only Preferences cards must remain hidden while locked");
+  }
+  // Background status poll must NOT yank the user out of General Preferences while locked
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  assert.equal(byId("security-view").hidden, false);
+  byId("preferences-back-auth").click();
+  assert.equal(byId("auth-view").hidden, false);
 
   // 1. Unified Connect Existing Vault Folder Modal (CYQ1 + Master Password)
   byId("open-connect-vault").click();
@@ -2586,13 +2612,20 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   document.querySelector('[data-view="security"]').click();
   await harness.flushAsync();
 
-  // Both distress forms use the shared current-auth fields and park them on close.
+  // Set & Clear Distress PIN forms use the shared current-auth fields and park them on close; shred checkbox is absent.
+  assert.equal(byId("distress-modal-shred-headers"), null);
   byId("set-distress-pin-open").click();
   assert.equal(byId("distress-pin-modal").hidden, false);
   assert.equal(byId("current-auth-fields").closest("#distress-pin-form"), byId("distress-pin-form"));
+  // Reject Distress PIN identical to Master Password client-side before IPC
+  byId("distress-pin-input").value = "new strong master passphrase";
+  byId("distress-pin-confirm").value = "new strong master passphrase";
+  byId("current-password").value = "new strong master passphrase";
+  byId("distress-pin-form").querySelector("button[type=submit]").click();
+  await harness.flushAsync();
+  assert.ok(byId("notice-text").textContent.includes("different from your Master Password"));
   byId("distress-pin-input").value = "7391";
   byId("distress-pin-confirm").value = "7391";
-  byId("distress-modal-shred-headers").checked = true;
   byId("current-password").value = "new strong master passphrase";
   byId("distress-pin-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
@@ -2815,7 +2848,22 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   byId("quick-access-search").value = "is:expired github";
   byId("quick-access-search").dispatchEvent(new DomEvent("input"));
   assert.equal(byId("quick-access-results").textContent.includes("Legacy GitHub Token"), true);
-  document.dispatchEvent(new DomEvent("keydown", { key: "Escape" }));
+  // Clicking an item in Quick Access opens the focused single-item card with Open in Browser & Mini Window actions
+  byId("quick-access-search").value = "github";
+  byId("quick-access-search").dispatchEvent(new DomEvent("input"));
+  byId("quick-access-results").children[0].click();
+  await harness.flushAsync();
+  assert.equal(byId("quick-access-browse").hidden, true);
+  assert.equal(byId("quick-access-detail").hidden, false);
+  assert.equal(byId("quick-detail-title").textContent, "GitHub");
+  assert.equal(byId("quick-open-browser").hidden, false);
+  byId("quick-open-browser").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "open_item_url" && c.args.id === harness.state.items[0].id));
+  byId("quick-open-mini").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "open_mini_item_window" && c.args.id === harness.state.items[0].id));
+  assert.equal(byId("quick-access-modal").hidden, true);
 
   // 5. Inspector password-history Restore opens #item-form visibly so Save is immediately actionable
   const githubRow = document.querySelector(`[data-item-id="${harness.state.items[0].id}"]`);
@@ -2852,17 +2900,21 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   await harness.flushAsync();
   assert.equal(byId("verify-distress-pin-open").hidden, false);
 
+  // Single-input Verify Remembered Distress PIN NEVER mounts #current-auth-fields (impossible to trigger a duress wipe!)
   byId("verify-distress-pin-open").click();
   assert.equal(byId("verify-distress-pin-modal").hidden, false);
+  assert.equal(
+    byId("current-auth-fields").parentNode,
+    byId("auth-fields-parking"),
+    "#verify-distress-pin-modal must never mount #current-auth-fields"
+  );
   byId("verify-distress-pin-input").value = "0000";
-  byId("current-password").value = "correct horse battery staple";
   byId("verify-distress-pin-form").dispatchEvent(new DomEvent("submit"));
   await harness.flushAsync();
   assert.equal(byId("verify-distress-pin-result").hidden, false);
   assert.ok(byId("verify-distress-pin-result").textContent.includes("Does not match"));
 
   byId("verify-distress-pin-input").value = "9482";
-  byId("current-password").value = "correct horse battery staple";
   byId("verify-distress-pin-form").dispatchEvent(new DomEvent("submit"));
   await harness.flushAsync();
   assert.ok(byId("verify-distress-pin-result").textContent.includes("Verified:"));
@@ -2892,9 +2944,28 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   );
   byId("finish-recovery-preview").click();
 
-  // Cmd+Q backgrounding (`coyote-window-backgrounded`) keeps vault unlocked while scrubbing modals/transient secrets
+  // Cmd+Q backgrounding (`coyote-window-backgrounded`) while an item with revealed password + 2FA is open keeps vault unlocked and scrubs revealed DOM cleanly
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  document.querySelector(`[data-item-id="${harness.state.items[0].id}"]`).click();
+  await harness.flushAsync();
+  byId("reveal-totp").click();
+  await harness.flushAsync();
+  assert.equal(byId("totp-code").textContent, "482 910");
+  const pwEye = byId("inspector-fields").querySelector(".field-eye");
+  pwEye.click();
+  await harness.flushAsync();
+  assert.ok(byId("inspector-fields").textContent.includes("revealed-field-secret"));
   harness.tauriEvents.get("coyote-window-backgrounded")?.();
   assert.equal(byId("auth-view").hidden, true, "Cmd+Q backgrounding must keep vault unlocked until OS inactivity timeout");
+  assert.equal(byId("totp-code").textContent, "••• •••", "Cmd+Q backgrounding must re-mask revealed 2FA code");
+  assert.equal(
+    byId("inspector-fields").textContent.includes("revealed-field-secret"),
+    false,
+    "Cmd+Q backgrounding must re-mask revealed Inspector secrets"
+  );
+  document.querySelector('[data-view="security"]').click();
+  await harness.flushAsync();
 
   byId("pref-keep-in-background").checked = false;
   byId("save-preferences").click();

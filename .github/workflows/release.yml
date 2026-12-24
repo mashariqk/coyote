@@ -386,9 +386,151 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  build-windows-installer:
+    needs: verify-release
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          CHECKOUT_SHA: ${{ github.sha }}
+          VERIFIED_COMMIT: ${{ needs.verify-release.outputs.verified_commit }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
+            git checkout --force "refs/tags/$REF_NAME"
+          else
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              '+refs/heads/*:refs/remotes/origin/*'
+            git checkout --force "$CHECKOUT_SHA"
+          fi
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Test, build, and package Windows single-file NSIS installer
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+          RUST_TEST_THREADS: "1"
+        run: |
+          set -euo pipefail
+          version_label="$REF_NAME"
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            version_label="dryrun-${SHORT_SHA:0:12}"
+          fi
+          cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release --target x86_64-pc-windows-msvc
+          cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target x86_64-pc-windows-msvc
+          cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target x86_64-pc-windows-msvc
+          cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target x86_64-pc-windows-msvc
+          pwsh -NoProfile -File scripts/package-windows-installer.ps1 \
+            -Target x86_64-pc-windows-msvc \
+            -VersionLabel "$version_label" \
+            -OutDir release-out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7
+        with:
+          name: asset-windows-installer
+          path: release-out/*-setup.exe
+          if-no-files-found: error
+          retention-days: 5
+
+  build-linux-deb:
+    needs: verify-release
+    timeout-minutes: 35
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          CHECKOUT_SHA: ${{ github.sha }}
+          VERIFIED_COMMIT: ${{ needs.verify-release.outputs.verified_commit }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
+            git checkout --force "refs/tags/$REF_NAME"
+          else
+            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+              '+refs/heads/*:refs/remotes/origin/*'
+            git checkout --force "$CHECKOUT_SHA"
+          fi
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      - name: Install Linux desktop and Debian packaging packages
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libudev-dev dpkg-dev
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Test, build, and package Linux single-file .deb
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version_label="$REF_NAME"
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            version_label="dryrun-${SHORT_SHA:0:12}"
+          fi
+          cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release --target "${TARGET}"
+          cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${TARGET}"
+          cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${TARGET}"
+          cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${TARGET}"
+          bash scripts/package-linux-deb.sh "${TARGET}" "$version_label" release-out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7
+        with:
+          name: asset-linux-deb-${{ matrix.arch }}
+          path: release-out/*.deb
+          if-no-files-found: error
+          retention-days: 5
+
   publish:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [verify-release, build-archives, build-macos-dmg]
+    needs: [verify-release, build-archives, build-macos-dmg, build-windows-installer, build-linux-deb]
     runs-on: ubuntu-24.04
     environment: release
     timeout-minutes: 25
@@ -428,8 +570,8 @@ jobs:
           set -euo pipefail
           cd release-assets
           archive_count="$(find . -maxdepth 1 -type f -name 'coyote-*' | wc -l | tr -d ' ')"
-          if [[ "$archive_count" -ne 12 ]]; then
-            printf 'Expected 12 release archives, found %s.\n' "$archive_count" >&2
+          if [[ "$archive_count" -ne 15 ]]; then
+            printf 'Expected 15 release archives, found %s.\n' "$archive_count" >&2
             ls -la >&2
             exit 1
           fi
@@ -490,6 +632,8 @@ jobs:
           {
             printf '### Choosing Your Download\n'
             printf -- '- **macOS Desktop Installer (`coyote-%s-aarch64-apple-darwin.dmg` for Apple Silicon, `coyote-%s-x86_64-apple-darwin.dmg` for Intel)**: Signed and Apple-notarized `.dmg` containing **Coyote Vault.app** (bundling `coyote-desktop`, `coyoted`, and the full-hardware `coyote` CLI inside `Contents/MacOS/`). Drag **Coyote Vault** to `/Applications` and launch.\n' "$TAG_NAME" "$TAG_NAME"
+            printf -- '- **Windows Desktop Installer (`coyote-%s-x86_64-pc-windows-msvc-setup.exe`)**: Single-file per-user Windows setup executable installing **Coyote Vault** (`coyote-desktop.exe`, `coyoted.exe`, and `coyote.exe` side-by-side) with Start Menu and Desktop shortcuts.\n' "$TAG_NAME"
+            printf -- '- **Linux Desktop Package (`coyote-%s-x86_64-unknown-linux-gnu.deb` for x86_64, `coyote-%s-aarch64-unknown-linux-gnu.deb` for ARM64)**: Single-file Debian/Ubuntu `.deb` package installing **Coyote Vault** (`/usr/bin/coyote-vault`, bundled `coyoted`, `/usr/bin/coyote`, and desktop launcher).\n' "$TAG_NAME" "$TAG_NAME"
             printf -- '- **Standard CLI & Daemon (`coyote-%s-<target>`)**: Recommended headless archive. Includes keyfile/multi-keyfile unlock, YubiKey OTP (`ykman`), and KeePassXC `.kdbx` import. Linux archives are static `musl` binaries with no external shared-library dependencies.\n' "$TAG_NAME"
             printf -- '- **Full Hardware CLI & Daemon (`coyote-%s-<target>-fido2`)**: Adds direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links `libudev` dynamically on Linux (`gnu`) and typically requires Linux FIDO `udev` rules or an elevated Administrator shell on Windows.\n\n' "$TAG_NAME"
             printf '### Verify Checksums & Build Provenance\n'

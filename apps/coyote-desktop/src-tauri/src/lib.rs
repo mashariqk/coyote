@@ -2626,14 +2626,21 @@ async fn unlock_biometric(
 }
 
 #[tauri::command]
-async fn lock_vault(state: State<'_, DesktopState>, hard: bool) -> Result<DaemonResponse, String> {
-    desktop_command!(state, {
+async fn lock_vault(
+    app_handle: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    hard: bool,
+) -> Result<DaemonResponse, String> {
+    let response = desktop_command!(state, {
         state.clipboard_lock_epoch.fetch_add(1, Ordering::SeqCst);
         let response = send(&state, DaemonRequest::Lock { hard });
         set_active_keyfile(&state, None);
         state.scrub_active_clipboard();
         response
-    })
+    })?;
+    hide_auxiliary_windows(&app_handle, true);
+    let _ = app_handle.emit("coyote-tray-locked", ());
+    Ok(response)
 }
 
 /// Exports a verified `0600` `.key` backup copy of the active 512-bit Device Key outside `data_dir`.
@@ -3419,7 +3426,6 @@ async fn set_distress_pin(
     yubikey_serial: Option<u32>,
     fido2_pin: Option<SensitiveString>,
     distress_pin: SensitiveString,
-    shred_vault_headers: bool,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         let result = send(
@@ -3434,7 +3440,6 @@ async fn set_distress_pin(
                     fido2_pin,
                 )?,
                 distress_pin: secret(distress_pin, true)?,
-                shred_vault_headers,
             },
         );
         if result.is_err() {
@@ -3445,37 +3450,19 @@ async fn set_distress_pin(
 }
 
 /// Non-destructively verifies whether `candidate_pin` matches the enrolled Emergency Distress PIN
-/// after single-pass human/YubiKey slot re-verification.
+/// on an unlocked session without running `check_and_execute_distress` or locking the vault.
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 async fn verify_distress_pin(
     state: State<'_, DesktopState>,
-    current_password: SensitiveString,
-    keyfile_paths: Vec<PathBuf>,
-    use_yubikey: bool,
-    yubikey_serial: Option<u32>,
-    fido2_pin: Option<SensitiveString>,
     candidate_pin: SensitiveString,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        let result = send(
+        send(
             &state,
             DaemonRequest::VerifyDistressPin {
-                current: active_credentials(
-                    &state,
-                    current_password,
-                    keyfile_paths,
-                    use_yubikey,
-                    yubikey_serial,
-                    fido2_pin,
-                )?,
                 candidate_pin: secret(candidate_pin, true)?,
             },
-        );
-        if result.is_err() {
-            scrub_if_session_ended(&state);
-        }
-        result
+        )
     })
 }
 
@@ -4244,6 +4231,152 @@ async fn decode_qr_png_base64(
     .await
 }
 
+/// Normalizes and validates an item website URL to a safe `http://` or `https://` browser target.
+fn normalize_browser_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("this item does not have a valid website URL".into());
+    }
+    if trimmed.chars().any(|character| {
+        character.is_control()
+            || character.is_whitespace()
+            || is_bidi_control(character)
+            || matches!(character, '"' | '\'' | '<' | '>' | '`' | '\\')
+    }) {
+        return Err("website URL contains unsupported characters".into());
+    }
+
+    let (had_explicit_scheme, normalized) = if let Some((scheme, rest)) = trimmed.split_once("://")
+    {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        if lower_scheme != "https" && lower_scheme != "http" {
+            return Err("only http and https website URLs can be opened in a browser".into());
+        }
+        (true, format!("{lower_scheme}://{rest}"))
+    } else {
+        (false, format!("https://{trimmed}"))
+    };
+
+    let after_scheme = normalized
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or_default();
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err("website URL must include a valid host without embedded credentials".into());
+    }
+
+    let (host, port, is_ipv6) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (ip, remainder) = bracketed
+            .split_once(']')
+            .ok_or_else(|| "website URL has an invalid IPv6 host".to_owned())?;
+        let port = if remainder.is_empty() {
+            None
+        } else if let Some(port_str) = remainder.strip_prefix(':') {
+            Some(port_str)
+        } else {
+            return Err("website URL has invalid trailing authority characters".into());
+        };
+        (ip, port, true)
+    } else if let Some((host_part, port_part)) = authority.split_once(':') {
+        (host_part, Some(port_part), false)
+    } else {
+        (authority, None, false)
+    };
+
+    if let Some(port_str) = port
+        && !port_str.parse::<u16>().is_ok_and(|port_num| port_num > 0)
+    {
+        return Err("website URL has an invalid port or unsupported URI scheme".into());
+    }
+
+    if is_ipv6 {
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.')
+        {
+            return Err("website URL has an invalid IPv6 address".into());
+        }
+    } else {
+        let first = host
+            .chars()
+            .next()
+            .ok_or_else(|| "website URL must include a hostname".to_owned())?;
+        if !first.is_ascii_alphanumeric()
+            || host.ends_with('-')
+            || host.contains("..")
+            || !host
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '.' || ch == '-')
+        {
+            return Err("website URL has an invalid hostname".into());
+        }
+        if !had_explicit_scheme && !host.contains('.') && !host.eq_ignore_ascii_case("localhost") {
+            return Err("website URL must include a domain name (for example example.com)".into());
+        }
+    }
+    Ok(normalized)
+}
+
+fn open_validated_browser_url(url: &str) -> Result<(), String> {
+    let mut command;
+    #[cfg(target_os = "macos")]
+    {
+        command = Command::new("/usr/bin/open");
+        command.arg(url);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let rundll32 = windows_system_binary(r"System32\rundll32.exe")?;
+        command = Command::new(rundll32);
+        command.arg("url.dll,FileProtocolHandler").arg(url);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let xdg_open = resolve_trusted_linux_system_binary("xdg-open")
+            .ok_or_else(|| "trusted xdg-open binary is unavailable".to_owned())?;
+        command = Command::new(xdg_open);
+        command.arg(url);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = url;
+        return Err("opening websites is unsupported on this platform".into());
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = command.status().map_err(command_error)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("the operating system could not open this website in your default browser".into())
+    }
+}
+
+/// Opens an item's stored website URL in the user's default browser without exposing `http://` or
+/// `https://` string literals in WebView frontend code.
+#[tauri::command]
+async fn open_item_url(state: State<'_, DesktopState>, id: Uuid) -> Result<(), String> {
+    desktop_command!(state, {
+        let response = send(&state, DaemonRequest::GetItem { id, reveal: false })?;
+        let raw_url = match &response {
+            DaemonResponse::Item { item } => item
+                .url
+                .as_deref()
+                .ok_or_else(|| "this item does not have a website URL".to_owned())?,
+            _ => return Err("unexpected daemon response when reading item URL".into()),
+        };
+        let validated = normalize_browser_url(raw_url)?;
+        open_validated_browser_url(&validated)
+    })
+}
+
 /// Restores the main Coyote window from the menu bar / system tray and focuses it.
 fn show_and_focus_main_window(app_handle: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
@@ -4255,6 +4388,141 @@ fn show_and_focus_main_window(app_handle: &tauri::AppHandle) {
     }
 }
 
+fn hide_auxiliary_windows(app_handle: &tauri::AppHandle, locked: bool) {
+    let event_name = if locked {
+        "coyote-tray-locked"
+    } else {
+        "coyote-window-backgrounded"
+    };
+    for label in ["quick-access", "mini-item"] {
+        if let Some(window) = app_handle.get_webview_window(label) {
+            let _ = window.emit(event_name, ());
+            let _ = window.hide();
+        }
+    }
+}
+
+fn wire_auxiliary_window_events(app_handle: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    if let Some(icon) = app_handle.default_window_icon().cloned() {
+        let _ = window.set_icon(icon);
+    }
+    let handle = app_handle.clone();
+    let aux_window = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if handle.state::<DesktopState>().is_explicit_quit() {
+                return;
+            }
+            api.prevent_close();
+            let _ = aux_window.emit("coyote-window-backgrounded", ());
+            let _ = aux_window.hide();
+        }
+    });
+}
+
+/// Opens or focuses the standalone Quick Access launcher window without opening the 3-pane main app.
+fn open_or_focus_quick_access_window(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app_handle.get_webview_window("quick-access") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit("coyote-quick-access-reset", ());
+        return Ok(());
+    }
+    let window = tauri::WebviewWindowBuilder::new(
+        app_handle,
+        "quick-access",
+        tauri::WebviewUrl::App("index.html?window=quick-access".into()),
+    )
+    .title("Coyote Quick Access")
+    .inner_size(560.0, 460.0)
+    .min_inner_size(400.0, 320.0)
+    .center()
+    .always_on_top(true)
+    .content_protected(true)
+    .focused(true)
+    .build()
+    .map_err(command_error)?;
+    wire_auxiliary_window_events(app_handle, &window);
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+/// Opens or focuses a compact standalone single-item mini window without opening the 3-pane main app.
+fn open_or_focus_mini_item_window(app_handle: &tauri::AppHandle, id: Uuid) -> Result<(), String> {
+    if let Some(qa) = app_handle.get_webview_window("quick-access") {
+        let _ = qa.emit("coyote-window-backgrounded", ());
+        let _ = qa.hide();
+    }
+    if let Some(window) = app_handle.get_webview_window("mini-item") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit("coyote-mini-select-item", id);
+        return Ok(());
+    }
+    let window = tauri::WebviewWindowBuilder::new(
+        app_handle,
+        "mini-item",
+        tauri::WebviewUrl::App(format!("index.html?window=mini-item&item={id}").into()),
+    )
+    .title("Coyote Item")
+    .inner_size(410.0, 470.0)
+    .min_inner_size(340.0, 320.0)
+    .center()
+    .always_on_top(true)
+    .content_protected(true)
+    .focused(true)
+    .build()
+    .map_err(command_error)?;
+    wire_auxiliary_window_events(app_handle, &window);
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+fn open_quick_access_window(app_handle: tauri::AppHandle) -> Result<(), String> {
+    open_or_focus_quick_access_window(&app_handle)
+}
+
+#[tauri::command]
+fn open_mini_item_window(app_handle: tauri::AppHandle, id: Uuid) -> Result<(), String> {
+    open_or_focus_mini_item_window(&app_handle, id)
+}
+
+#[tauri::command]
+fn open_item_in_main_window(app_handle: tauri::AppHandle, id: Option<Uuid>) -> Result<(), String> {
+    if let Some(qa) = app_handle.get_webview_window("quick-access") {
+        let _ = qa.emit("coyote-window-backgrounded", ());
+        let _ = qa.hide();
+    }
+    show_and_focus_main_window(&app_handle);
+    if let Some(item_id) = id
+        && let Some(main_win) = app_handle.get_webview_window("main")
+    {
+        let _ = main_win.emit("coyote-main-select-item", item_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_auxiliary_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        let _ = window.emit("coyote-window-backgrounded", ());
+        window.hide().map_err(command_error)?;
+    }
+    Ok(())
+}
+
+fn open_preferences_in_main_window(app_handle: &tauri::AppHandle) {
+    show_and_focus_main_window(app_handle);
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.emit("coyote-open-preferences", ());
+    }
+}
+
 /// Hides the main window into the menu bar / system tray. When `lock_on_window_close` is `false`
 /// (the default), the vault stays unlocked in the background until OS-wide system inactivity
 /// reaches `auto_lock_seconds` while transient revealed DOM fields are scrubbed; when `true`, the
@@ -4262,12 +4530,12 @@ fn show_and_focus_main_window(app_handle: &tauri::AppHandle) {
 fn send_window_to_background(app_handle: &tauri::AppHandle) {
     let state = app_handle.state::<DesktopState>().inner().clone();
     let lock_now = state.lock_on_window_close();
-    if let Some(window) = app_handle.get_webview_window("main") {
-        let event_name = if lock_now {
-            "coyote-window-hidden"
-        } else {
-            "coyote-window-backgrounded"
-        };
+    let event_name = if lock_now {
+        "coyote-window-hidden"
+    } else {
+        "coyote-window-backgrounded"
+    };
+    for (_, window) in app_handle.webview_windows() {
         let _ = window.emit(event_name, ());
         let _ = window.hide();
     }
@@ -4285,7 +4553,7 @@ fn quit_coyote_completely(app_handle: &tauri::AppHandle) {
     let handle = app_handle.clone();
     let state = handle.state::<DesktopState>().inner().clone();
     state.request_explicit_quit();
-    if let Some(window) = handle.get_webview_window("main") {
+    for (_, window) in handle.webview_windows() {
         let _ = window.emit("coyote-window-hidden", ());
         let _ = window.hide();
     }
@@ -4317,7 +4585,7 @@ async fn quit_application(
 ) -> Result<(), String> {
     let state = state.inner().clone();
     state.request_explicit_quit();
-    if let Some(window) = app_handle.get_webview_window("main") {
+    for (_, window) in app_handle.webview_windows() {
         let _ = window.emit("coyote-window-hidden", ());
         let _ = window.hide();
     }
@@ -4353,6 +4621,8 @@ fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, "tray_open", "Open Coyote Vault", true, None::<&str>)?;
     let quick_access_item =
         MenuItem::with_id(app, "tray_quick_access", "Quick Access", true, None::<&str>)?;
+    let preferences_item =
+        MenuItem::with_id(app, "tray_preferences", "Preferences…", true, None::<&str>)?;
     let lock_item = MenuItem::with_id(app, "tray_lock", "Lock Vault", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(
@@ -4365,8 +4635,9 @@ fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let tray_menu = Menu::with_items(
         app,
         &[
-            &open_item,
             &quick_access_item,
+            &open_item,
+            &preferences_item,
             &lock_item,
             &separator,
             &quit_item,
@@ -4382,16 +4653,15 @@ fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
                 show_and_focus_main_window(app_handle);
             }
             "tray_quick_access" => {
-                show_and_focus_main_window(app_handle);
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.emit("coyote-tray-quick-access", ());
-                }
+                let _ = open_or_focus_quick_access_window(app_handle);
+            }
+            "tray_preferences" => {
+                open_preferences_in_main_window(app_handle);
             }
             "tray_lock" => {
                 let state = app_handle.state::<DesktopState>().inner().clone();
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.emit("coyote-tray-locked", ());
-                }
+                hide_auxiliary_windows(app_handle, true);
+                let _ = app_handle.emit("coyote-tray-locked", ());
                 std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
                     state.lock_and_scrub_on_close();
                 }));
@@ -4423,6 +4693,20 @@ fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
 #[cfg(target_os = "macos")]
 fn build_macos_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     let app_name = app.package_info().name.clone();
+    let preferences_item = MenuItem::with_id(
+        app,
+        "app_preferences",
+        "Preferences…",
+        true,
+        Some("CmdOrCtrl+,"),
+    )?;
+    let quick_access_item = MenuItem::with_id(
+        app,
+        "app_quick_access",
+        "Quick Access",
+        true,
+        Some("CmdOrCtrl+Shift+Space"),
+    )?;
     let background_item = MenuItem::with_id(
         app,
         "app_cmd_q",
@@ -4443,6 +4727,9 @@ fn build_macos_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         &[
             &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &preferences_item,
+            &quick_access_item,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::services(app, None)?,
             &PredefinedMenuItem::separator(app)?,
@@ -4499,6 +4786,12 @@ pub fn run() -> Result<(), tauri::Error> {
     let app = tauri::Builder::default()
         .manage(state)
         .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "app_preferences" => {
+                open_preferences_in_main_window(app_handle);
+            }
+            "app_quick_access" => {
+                let _ = open_or_focus_quick_access_window(app_handle);
+            }
             "app_cmd_q" => {
                 if app_handle.state::<DesktopState>().keep_in_background() {
                     send_window_to_background(app_handle);
@@ -4606,6 +4899,11 @@ pub fn run() -> Result<(), tauri::Error> {
             disarm_clipboard_timer,
             print_window,
             set_quick_access_window,
+            open_quick_access_window,
+            open_mini_item_window,
+            open_item_in_main_window,
+            hide_auxiliary_window,
+            open_item_url,
             save_recovery_png,
             clear_clipboard,
             daemon_status,
@@ -5603,6 +5901,52 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
                 .join("nested")
                 .join("leaked.key");
             assert!(super::path_overlaps_root(&case_variant, &data_dir));
+        }
+    }
+
+    #[test]
+    fn normalize_browser_url_accepts_https_http_and_domains_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            super::normalize_browser_url("github.com/login").unwrap(),
+            "https://github.com/login"
+        );
+        assert_eq!(
+            super::normalize_browser_url("  HTTPS://Example.com:8443/path?a=1#top  ").unwrap(),
+            "https://Example.com:8443/path?a=1#top"
+        );
+        assert_eq!(
+            super::normalize_browser_url("http://localhost:3000/dashboard").unwrap(),
+            "http://localhost:3000/dashboard"
+        );
+        assert_eq!(
+            super::normalize_browser_url("localhost:8080").unwrap(),
+            "https://localhost:8080"
+        );
+        assert_eq!(
+            super::normalize_browser_url("https://[::1]:8443/health").unwrap(),
+            "https://[::1]:8443/health"
+        );
+        for rejected in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "javascript:alert(document.domain)",
+            "javascript:8080",
+            "file:///etc/passwd",
+            "data:text/html,<h1>x</h1>",
+            "ftp://files.example.com",
+            "https://trusted.com@evil.com/login",
+            "-aCalculator.com",
+            "https://-badhost.com",
+            "https://example..com",
+            "https://example.com/\"quote\"",
+            "https://example.com/with space",
+            "https://example.com/\u{202E}spoof",
+        ] {
+            assert!(
+                super::normalize_browser_url(rejected).is_err(),
+                "expected URL rejection for {rejected:?}"
+            );
         }
     }
 }

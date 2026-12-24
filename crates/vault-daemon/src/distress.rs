@@ -1,21 +1,22 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Emergency Distress PIN (duress local Device Key & optional SQLite header wipe).
+//! Emergency Distress PIN (duress local Device Key & unconditional SQLite header wipe).
 //!
 //! Because local SQLite caches hold zero password-only recovery wrappers and every human/YubiKey
 //! slot permanently requires the 512-bit `.key` Device Key, wiping OS Keychain slot keys,
-//! biometric split-secrets, and local `.key` files mathematically bricks every unlock slot on a
-//! seized machine — while leaving `<data_dir>/<blind_channel_id>/*.bin` completely untouched so
-//! the owner can recover 100% of their vault on a clean device with `CYQ1` + Master Password.
+//! biometric split-secrets, local `.key` files, and local SQLite unlock headers mathematically
+//! bricks every unlock slot on a seized machine — while leaving `<data_dir>/<blind_channel_id>/*.bin`
+//! completely untouched so the owner can recover 100% of their vault on a clean device with
+//! `CYQ1` + Master Password.
 //!
 //! Stealth invariants:
 //! - Enrollments are indexed by `HMAC-SHA384("coyote:v1:cnsa2:distress-locator", identity_commitment)[..16]`
 //!   at `state_dir/distress/<locator_id>.bin` (`0600`) encrypted under a 32-byte `distress_pepper`
 //!   stored in the OS Keychain (falling back to `state_dir/keychain/` only when `is_available() == false`).
 //! - Trigger execution runs **before** normal slot authentication, wipes all local device keys,
-//!   biometric secrets, relay tokens, optional SQLite unlock headers, and its own distress
-//!   verifier, pauses background watching, and returns standard [`VaultError::AuthenticationFailed`].
+//!   biometric secrets, relay tokens, local SQLite unlock headers, and its own distress verifier,
+//!   pauses background watching, and returns standard [`VaultError::AuthenticationFailed`].
 
 use std::{
     collections::BTreeSet,
@@ -71,8 +72,6 @@ struct DistressEnrollment {
     #[serde(with = "coyote_vault_core::files::sha384_base64")]
     verifier_hash: [u8; 48],
     #[zeroize(skip)]
-    shred_vault_headers: bool,
-    #[zeroize(skip)]
     known_slot_ids: Vec<Uuid>,
     #[zeroize(skip)]
     known_keyfile_paths: Vec<PathBuf>,
@@ -112,7 +111,7 @@ fn enrollment_path(state_dir: &Path, locator_id: &str) -> Result<PathBuf, VaultE
         .join(format!("{locator_id}.bin")))
 }
 
-fn validate_pin(pin: &str) -> Result<(), VaultError> {
+pub(crate) fn validate_pin(pin: &str) -> Result<(), VaultError> {
     if !(4..=MAX_MASTER_PASSWORD_BYTES).contains(&pin.len())
         || pin.chars().any(|character| {
             character.is_control() || coyote_vault_core::envelope::is_bidi_control(character)
@@ -372,7 +371,6 @@ pub fn set_distress_pin(
     vault_path: &Path,
     current_master_password: &str,
     distress_pin: &str,
-    shred_vault_headers: bool,
     kdf_params: KdfParams,
     known_slot_ids: Vec<Uuid>,
     known_keyfile_paths: Vec<PathBuf>,
@@ -398,7 +396,6 @@ pub fn set_distress_pin(
         identity_commitment,
         kdf_params,
         verifier_hash: *verifier,
-        shred_vault_headers,
         known_slot_ids,
         known_keyfile_paths,
     };
@@ -459,16 +456,14 @@ pub fn clear_distress_pin(
     remove_secret_file(&enrollment_path(state_dir, &locator_id)?)
 }
 
-/// Returns `(configured, shred_vault_headers)` for unlocked session status reporting.
+/// Returns `true` when an Emergency Distress PIN is configured for `vault_path` (unlocked status).
 pub fn configuration_status(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
     vault_path: &Path,
-) -> Result<(bool, bool), VaultError> {
+) -> Result<bool, VaultError> {
     let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
-    Ok(read_enrollment(state_dir, keychain, &identity_commitment)?
-        .map(|(_, enrollment)| (true, enrollment.shred_vault_headers))
-        .unwrap_or((false, false)))
+    Ok(read_enrollment(state_dir, keychain, &identity_commitment)?.is_some())
 }
 
 /// Verifies in constant time that `proposed_password` does not collide with an active Distress PIN
@@ -791,16 +786,13 @@ pub fn check_and_execute_distress(
     // 4. Clear local relay bearer tokens.
     let _ = clear_relay_token(runtime.keychain);
 
-    // 5. Shred local SQLite cache unlock headers in-place when requested, and ALWAYS when any
-    //    device credential survived step 2/3 or a live daemon endpoint could not confirm ColdLocked.
-    let shred_required =
-        enrollment.shred_vault_headers || credentials_survive || !daemon_neutralized;
-    let shredded = shred_required && Vault::shred_unlock_headers_at_path(vault_path).is_ok();
-    let bricked = if credentials_survive || !daemon_neutralized {
-        shredded
-    } else {
-        !enrollment.shred_vault_headers || shredded
-    };
+    // 5. Unconditionally shred local SQLite cache unlock headers in-place (`vault_header` +
+    //    `vault_key_slots.wrapped_dek` overwrite + `PRAGMA secure_delete = ON` + WAL truncation)
+    //    so neither surviving credentials nor an off-machine physical `.key` backup copy can unlock
+    //    this machine's disposable SQLite cache.
+    let _ = credentials_survive;
+    let shredded = Vault::shred_unlock_headers_at_path(vault_path).is_ok();
+    let bricked = shredded && daemon_neutralized;
 
     // 6. Self-destruct distress pepper and verifier only once the device is provably bricked;
     //    otherwise keep them so the next Distress PIN entry retries the remaining cleanup.

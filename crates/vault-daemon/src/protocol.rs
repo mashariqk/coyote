@@ -88,8 +88,6 @@ pub struct DaemonStatus {
     pub unacknowledged_harvest_incidents: Vec<HarvestIncident>,
     /// Exposed strictly as `false` when locked so pre-auth observers cannot detect enrollment.
     pub distress_pin_configured: bool,
-    /// Exposed strictly as `false` when locked so pre-auth observers cannot detect header-shred mode.
-    pub distress_shreds_vault_headers: bool,
     /// Active inactivity auto-lock threshold in seconds (`0` = manual lock only).
     #[serde(default)]
     pub idle_timeout_secs: u64,
@@ -731,10 +729,8 @@ pub enum DaemonRequest {
     SetDistressPin {
         current: FactorCredentials,
         distress_pin: SensitiveString,
-        shred_vault_headers: bool,
     },
     VerifyDistressPin {
-        current: FactorCredentials,
         candidate_pin: SensitiveString,
     },
     ClearDistressPin {
@@ -1336,16 +1332,11 @@ impl Drop for DaemonRequest {
             Self::SetDistressPin {
                 current,
                 distress_pin,
-                ..
             } => {
                 current.zeroize();
                 distress_pin.zeroize();
             }
-            Self::VerifyDistressPin {
-                current,
-                candidate_pin,
-            } => {
-                current.zeroize();
+            Self::VerifyDistressPin { candidate_pin } => {
                 candidate_pin.zeroize();
             }
             Self::ClearDistressPin { current } => current.zeroize(),

@@ -230,6 +230,10 @@ fn test_legacy_sync_recovery_and_device_key_removal_paths_are_absent() {
             "disable_keyfile",
             "downgrade_slot_factors",
             "--no-key-file",
+            "shred_vault_headers",
+            "distress_shreds_vault_headers",
+            "shredVaultHeaders",
+            "distress-modal-shred-headers",
         ] {
             assert!(!source.contains(forbidden), "{forbidden} found in {path:?}");
         }
@@ -535,6 +539,8 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             .is_file()
     );
     assert!(root.join("scripts/package-macos-dmg.sh").is_file());
+    assert!(root.join("scripts/package-windows-installer.ps1").is_file());
+    assert!(root.join("scripts/package-linux-deb.sh").is_file());
     for doc_path in [
         root.join("README.md"),
         root.join("SECURITY.md"),
@@ -612,6 +618,9 @@ fn test_frontend_module_structure_and_consumer_features() {
         "audit_lookout",
         "generate_ssh_key",
         "set_quick_access_window",
+        "open_mini_item_window",
+        "open_item_url",
+        "openPreferences",
         "save_desktop_preferences",
         "send_to_background",
         "quit_application",
@@ -628,6 +637,9 @@ fn test_frontend_module_structure_and_consumer_features() {
         "item-type-picker",
         "generator-modal",
         "quick-access-modal",
+        "quick-access-detail",
+        "preferences-tabs",
+        "header-preferences",
         "lookout-view",
         "clipboard-timer-pill",
         "shared-step-up-modal",
@@ -768,7 +780,11 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(release.contains("github-token: ${{ github.token }}"));
     assert!(release.contains("build-macos-dmg:"));
     assert!(release.contains("scripts/package-macos-dmg.sh"));
-    assert!(release.contains("Expected 12 release archives"));
+    assert!(release.contains("build-windows-installer:"));
+    assert!(release.contains("scripts/package-windows-installer.ps1"));
+    assert!(release.contains("build-linux-deb:"));
+    assert!(release.contains("scripts/package-linux-deb.sh"));
+    assert!(release.contains("Expected 15 release archives"));
     assert!(release.contains("x86_64-apple-darwin"));
     assert!(!release.contains("macos-15-intel"));
 

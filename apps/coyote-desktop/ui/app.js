@@ -27,10 +27,25 @@ const titles = {
   lookout: "Lookout",
   files: "Encrypted files",
   folders: "Shared folders",
-  security: "Security & sync"
+  security: "Preferences"
 };
 
+const urlParams = new URLSearchParams(window.location?.search || "");
+const windowRole = ["quick-access", "mini-item"].includes(urlParams.get("window"))
+  ? urlParams.get("window")
+  : "main";
+let miniItemTargetId = urlParams.get("item") || null;
+if (windowRole !== "main") {
+  document.body.classList.add("auxiliary-window", `window-${windowRole}`);
+}
+
 let bootstrap = { platform: "other", profiles: [] };
+let activePreferencesTab = "all";
+let quickDetailItem = null;
+let quickDetailTotpSnapshot = null;
+let quickDetailTotpRevealed = false;
+let quickDetailGeneration = 0;
+const revealedQuickFields = new Map();
 let registeredProfiles = [];
 let inspection = null;
 let sessionState = null;
@@ -180,7 +195,19 @@ function activeProfileTitle() {
 function keychainName() {
   if (bootstrap.platform === "macos") return "macOS Keychain";
   if (bootstrap.platform === "windows") return "Windows Credential Store (DPAPI)";
-  return "Linux Secret Service";
+  if (bootstrap.platform === "linux") return "Linux Secret Service";
+  return "your system credential store";
+}
+
+function emergencyKeychainBadge() {
+  if (bootstrap.platform === "macos") return "VAULT READY · DEVICE KEY SEALED IN MACOS KEYCHAIN";
+  if (bootstrap.platform === "windows") return "VAULT READY · DEVICE KEY SEALED IN WINDOWS CREDENTIAL STORE";
+  if (bootstrap.platform === "linux") return "VAULT READY · DEVICE KEY SEALED IN LINUX SECRET SERVICE";
+  return "VAULT READY · DEVICE KEY SEALED IN SYSTEM CREDENTIAL STORE";
+}
+
+function preferencesShortcutLabel() {
+  return bootstrap.platform === "macos" ? "⌘," : "Ctrl+,";
 }
 
 function biometricName() {
@@ -197,7 +224,7 @@ function defaultDeviceLabel() {
 
 function revealLabel() {
   if (bootstrap.platform === "macos") return "Show in Finder";
-  if (bootstrap.platform === "windows") return "Show in Explorer";
+  if (bootstrap.platform === "windows") return "Show in File Explorer";
   return "Show in Folder";
 }
 
@@ -570,8 +597,70 @@ function scrubAllSecrets() {
 
 // --- Navigation, Profiles & Session State ---
 
+function syncQuickTotpEyeIcon(revealed) {
+  const button = byId("quick-reveal-totp");
+  if (!button) return;
+  button.setAttribute("aria-pressed", String(revealed));
+  button.setAttribute("aria-label", revealed ? "Hide 2FA code" : "Show 2FA code");
+  button.title = revealed ? "Hide 2FA code" : "Show 2FA code";
+  const openIcon = button.querySelector(".eye-open");
+  const offIcon = button.querySelector(".eye-off");
+  if (openIcon) openIcon.hidden = revealed;
+  if (offIcon) offIcon.hidden = !revealed;
+}
+
+function scrubQuickAccessDetail() {
+  quickDetailGeneration += 1;
+  quickDetailItem = null;
+  quickDetailTotpSnapshot = null;
+  quickDetailTotpRevealed = false;
+  revealedQuickFields.clear();
+  if (byId("quick-detail-title")) byId("quick-detail-title").textContent = "";
+  if (byId("quick-detail-subtitle")) byId("quick-detail-subtitle").textContent = "";
+  if (byId("quick-detail-badges")) clearChildren(byId("quick-detail-badges"));
+  if (byId("quick-detail-fields")) clearChildren(byId("quick-detail-fields"));
+  if (byId("quick-detail-totp")) byId("quick-detail-totp").hidden = true;
+  if (byId("quick-totp-code")) byId("quick-totp-code").textContent = "••• •••";
+  syncQuickTotpEyeIcon(false);
+  if (byId("quick-access-detail")) byId("quick-access-detail").hidden = true;
+  if (byId("quick-access-browse")) byId("quick-access-browse").hidden = false;
+}
+
+function syncPreferencesView() {
+  const unlocked = sessionState === "unlocked";
+  byId("preferences-locked-bar").hidden = unlocked;
+  byId("preferences-tabs").hidden = !unlocked;
+  document.querySelectorAll("[data-pref-tab]").forEach((button) => {
+    const selected = button.dataset.prefTab === activePreferencesTab;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-selected", String(selected));
+  });
+  document.querySelectorAll("#security-view [data-pref-section]").forEach((card) => {
+    if (!unlocked) {
+      card.hidden = card.hasAttribute("data-vault-only");
+    } else {
+      card.hidden = activePreferencesTab !== "all" && card.dataset.prefSection !== activePreferencesTab;
+    }
+  });
+}
+
+function selectPreferencesTab(tab) {
+  activePreferencesTab = tab || "all";
+  syncPreferencesView();
+}
+
+function openPreferences(tab = null) {
+  if (!byId("emergency-keyfile-modal").hidden || recoveryReturnEmergency) return;
+  if (activeModal) closeModal();
+  if (tab) activePreferencesTab = tab;
+  else if (sessionState !== "unlocked") activePreferencesTab = "general";
+  showView("security");
+  syncPreferencesView();
+}
+
 function showView(name, preserveNotices = false) {
   if (!views.includes(name)) return;
+  if (sessionState !== "unlocked" && !["auth", "security"].includes(name)) return;
   const changed = name !== currentView;
   if (changed && !preserveNotices) clearNotices();
   if (changed) {
@@ -581,8 +670,10 @@ function showView(name, preserveNotices = false) {
     scrubDetail();
   }
   currentView = name;
+  document.body.classList.toggle("auth-active", name === "auth");
   for (const view of views) byId(`${view}-view`).hidden = view !== name;
   byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
+  if (name === "security") syncPreferencesView();
   renderSidebar();
   if (name === "lookout" && sessionState === "unlocked") renderLookout();
 }
@@ -649,14 +740,14 @@ function renderAuth() {
   byId("biometric-unlock").textContent = `Unlock with ${bioName}`;
   byId("biometric-subtitle").textContent = inspection.biometric_requires_yubikey ? `Plug in your YubiKey, then use ${bioName}` : "A quick, secure way back into your vault.";
   byId("biometric-fido-row").hidden = !inspection.biometric_requires_fido2;
-  byId("biometric-tip").textContent = `${bioName} is available — unlock once with your Master Password to enable it in Security.`;
+  byId("biometric-tip").textContent = `${bioName} is available — unlock once with your Master Password to enable it in Preferences.`;
   byId("biometric-tip").hidden = !(inspection.biometric_available && !inspection.biometric_enrolled && sessionState === "cold_locked");
   const selected = pathValue("unlock-keyfile");
   const keychainReady = Boolean(inspection.keychain_key_enrolled && !selected);
   byId("keychain-ready").hidden = !keychainReady;
   byId("keychain-ready-name").textContent = `Device Key ready in ${keychainName()}`;
   byId("keyfile-ready").hidden = !selected;
-  byId("clear-unlock-keyfile").textContent = inspection.keychain_key_enrolled ? "Use OS Keychain" : "Clear";
+  byId("clear-unlock-keyfile").textContent = inspection.keychain_key_enrolled ? `Use ${keychainName()}` : "Clear";
   byId("keyfile-required").hidden = !inspection.password_requires_keyfile || Boolean(selected) || keychainReady;
   if (selected) {
     byId("keyfile-ready-name").textContent = `Keyfile ready: ${filename(selected)}`;
@@ -669,10 +760,14 @@ function renderAuth() {
   byId("enable-biometric-open").disabled = !inspection.biometric_available;
   byId("enable-biometric-open").title = inspection.biometric_available ? "" : `${bioName} is not available on this device.`;
   byId("emergency-reveal").textContent = revealLabel();
-  byId("init-protection-title").textContent = `Protected by Two Keys: Master Password + ${bootstrap.keychain_available ? keychainName() : "512-Bit Device Key"}`;
-  byId("init-protection-copy").textContent = bootstrap.keychain_available
-    ? `Coyote generates a random 512-bit device key and seals it directly inside ${keychainName()}—never inside your synced Vault Data Folder.`
-    : "No active system keyring was detected. Coyote will create a separate 0600 512-bit .key file; store it outside your Vault Data Folder.";
+  const prefShortcut = preferencesShortcutLabel();
+  byId("prefs-shortcut-hint").textContent = prefShortcut;
+  byId("sidebar-preferences").title = `Preferences (${prefShortcut})`;
+  byId("header-preferences").title = `Preferences (${prefShortcut})`;
+  byId("init-protection-title").textContent = "Protected by Two Keys: Master Password + 512-Bit Device Key";
+  byId("init-protection-copy").textContent = bootstrap.keychain_available !== false
+    ? "Coyote generates a random 512-bit device key and seals it directly inside your system credential store—never inside your synced Vault Data Folder."
+    : "No active system credential store was detected. Coyote will create a separate 0600 512-bit .key file; store it outside your Vault Data Folder.";
   byId("init-advanced").open = !bootstrap.keychain_available || byId("init-advanced").open;
   if (!bootstrap.keychain_available) {
     byId("init-manual-keyfile").checked = true;
@@ -725,6 +820,7 @@ async function refreshStatusOnce() {
     byId("state-dot").style.background = nextState === "unlocked" ? "#63d6ad" : "#edb163";
     byId("lock-button").hidden = nextState !== "unlocked";
     byId("sidebar-lock").hidden = nextState !== "unlocked";
+    byId("sidebar-preferences").hidden = nextState !== "unlocked";
     byId("lock-button").textContent = "Lock";
     renderDataFolderStatus();
     renderHomeAdvisories();
@@ -739,10 +835,14 @@ async function refreshStatusOnce() {
         closeAllModals(true);
       }
       byId("navigation").hidden = true;
-      const enteringAuth = currentView !== "auth";
-      showView("auth", true);
-      byId("auth-tabs").hidden = false;
-      if (stateChanged || enteringAuth) renderAuth();
+      if (prevState !== "unlocked" && currentView === "security" && windowRole === "main") {
+        syncPreferencesView();
+      } else {
+        const enteringAuth = currentView !== "auth";
+        showView("auth", true);
+        byId("auth-tabs").hidden = windowRole !== "main";
+        if (stateChanged || enteringAuth) renderAuth();
+      }
     } else {
       harvestLockedProfileId = null;
       byId("unlock-harvest-banner").hidden = true;
@@ -750,11 +850,18 @@ async function refreshStatusOnce() {
       if (prevState !== "unlocked") {
         for (const id of ["unlock-password", "unlock-fido-pin", "unlock-bio-fido-pin"]) byId(id).value = "";
         selectAuthMode("unlock");
-        showView("vault");
-        await refreshAll();
+        if (windowRole === "main") {
+          showView("vault");
+          await refreshAll();
+        } else {
+          await refreshAll();
+          await syncAuxiliaryWindowSurface();
+        }
       } else if (generationChanged) {
         await refreshWorkspaceFromBackground();
+        if (windowRole !== "main") await syncAuxiliaryWindowSurface();
       }
+      if (currentView === "security") syncPreferencesView();
       renderHomeAdvisories();
       renderLookout();
     }
@@ -764,8 +871,8 @@ async function refreshStatusOnce() {
     byId("verify-distress-pin-open").hidden = !distressConfigured;
     byId("clear-distress-pin-open").hidden = !distressConfigured;
     byId("distress-pin-status").textContent = distressConfigured
-      ? `Distress PIN is configured. It deletes local unlock secrets, .key files, and relay tokens${currentStatus.distress_shreds_vault_headers ? ", and irreversibly randomizes local SQLite cache headers" : ""}. Your Vault Data Folder remains untouched.`
-      : "If entered instead of your Master Password, this PIN destroys local unlock secrets and locks the vault. Your Vault Data Folder remains untouched for recovery on a clean device.";
+      ? "Distress PIN is configured. Entering it instead of your Master Password wipes local device keys, biometric secrets, relay tokens, and local SQLite cache unlock headers while leaving your Vault Data Folder untouched."
+      : "If entered instead of your Master Password, this PIN destroys local unlock secrets, shreds local SQLite cache unlock headers, and locks the vault. Your Vault Data Folder remains untouched for recovery on a clean device.";
   } catch (_error) {
     exitCompactWindowIfNeeded();
     scrubAllSecrets();
@@ -1344,7 +1451,7 @@ function slotBadges(slot) {
   if (slot.label.startsWith("biometric:")) {
     badges.push({ text: `${biometricName()} + ${slot.has_yubikey ? "YubiKey" : "Device Key"}`, current: false });
   } else {
-    const factors = ["Master Password", slot.keychain_backed ? "OS Keychain .key" : "Disk .key"];
+    const factors = ["Master Password", slot.keychain_backed ? `${keychainName()} .key` : "Disk .key"];
     if (slot.has_yubikey) factors.push("YubiKey");
     badges.push({ text: factors.join(" + "), current: false });
   }
@@ -1384,11 +1491,11 @@ async function refreshSlots() {
     }, "danger");
     remove.disabled = currentSlots.length <= 1 || isLastHuman || isActiveHuman || isOnlyLocalKeychainHuman;
     remove.title = isLastHuman
-      ? "Required — Touch ID / Windows Hello cannot replace your last Master Password + Device Key method"
+      ? `Required — ${biometricName()} cannot replace your last Master Password + Device Key method`
       : isActiveHuman
         ? "Unlock with another Master Password method first before removing this active method"
         : isOnlyLocalKeychainHuman
-          ? "This slot holds your OS Keychain 512-bit Device Key on this computer"
+          ? `This slot holds your ${keychainName()} 512-bit Device Key on this computer`
           : currentSlots.length <= 1 ? "You must keep at least one unlock method" : "";
     card.append(content, remove);
     list.append(card);
@@ -1551,6 +1658,7 @@ function openModal(id, formId) {
 function closeModal(transitioningToAnotherModal = false, preserveNotices = false) {
   if (activeModal === "generator-modal") clearGenerator();
   if (activeModal === "quick-access-modal") {
+    scrubQuickAccessDetail();
     byId("quick-access-search").value = "";
     clearChildren(byId("quick-access-results"));
     quickAccessResults = [];
@@ -1607,10 +1715,10 @@ function closeAllModals(preserveNotices = false) {
 function openDistressPinModal(isOnboarding = false) {
   byId("distress-pin-input").value = "";
   byId("distress-pin-confirm").value = "";
-  byId("distress-modal-shred-headers").checked = Boolean(currentStatus?.distress_shreds_vault_headers);
   byId("distress-pin-onboarding-eyebrow").hidden = !isOnboarding;
   byId("distress-pin-onboarding-lead").hidden = !isOnboarding;
   byId("skip-distress-pin-onboarding").hidden = !isOnboarding;
+  byId("distress-pin-warning").textContent = `Entering this PIN irreversibly deletes ${keychainName()} device keys, biometric secrets, local .key files, relay tokens, and local SQLite cache unlock headers on this machine while leaving your Vault Data Folder untouched.`;
   byId("distress-pin-title").textContent = isOnboarding
     ? "Optional: Set an Emergency Distress PIN"
     : (currentStatus?.distress_pin_configured ? "Update Emergency Distress PIN" : "Set Emergency Distress PIN");
@@ -1623,12 +1731,13 @@ function showEmergency(created) {
   onboardingRecoveryQr = created.recovery_qr || null;
   promptDistressAfterOnboarding = true;
   setPathInput("emergency-keyfile-path", created.keyfile_path || "");
-  byId("emergency-badge").textContent = keychain ? "VAULT READY · DEVICE KEY SEALED IN OS KEYCHAIN" : "VAULT READY · 512-BIT DEVICE KEY CREATED";
+  byId("emergency-badge").textContent = keychain ? emergencyKeychainBadge() : "VAULT READY · 512-BIT .KEY FILE CREATED ON DISK";
   byId("emergency-title").textContent = "Save Your Immutable CYQ1 Recovery Kit";
   byId("emergency-callout-title").textContent = keychain ? `Your 512-bit device key is sealed in ${keychainName()}.` : "You permanently need BOTH your Master Password and this .key file.";
   byId("emergency-callout-copy").textContent = keychain
-    ? "There is zero .key file on disk. If this computer is lost, wiped, or replaced, point Coyote at your Vault Data Folder with your CYQ1 Recovery Kit and current Master Password."
-    : "Keep this .key file outside your Vault Data Folder. You also have an immutable CYQ1 Recovery Kit for disaster recovery and pairing new devices.";
+    ? `There is zero .key file on disk on ${defaultDeviceLabel().toLocaleLowerCase()}. If this computer is lost, wiped, or replaced, point Coyote at your Vault Data Folder with your CYQ1 Recovery Kit and current Master Password.`
+    : "Keep this 0600 .key file outside your Vault Data Folder (for example on a separate local drive or USB key). You also have an immutable CYQ1 Recovery Kit for disaster recovery and pairing new devices.";
+  byId("emergency-reveal").textContent = revealLabel();
   byId("emergency-keychain-recovery").hidden = !keychain;
   byId("emergency-manual-file").hidden = keychain;
   byId("emergency-ack").checked = false;
@@ -1875,7 +1984,9 @@ byId("lock-button").addEventListener("click", async () => {
 });
 
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => {
+  if (sessionState !== "unlocked" && button.dataset.view !== "security") return;
   if (button.dataset.view === "vault") setActiveScope(button.dataset.scope || "all");
+  else if (button.dataset.view === "security") openPreferences();
   else showView(button.dataset.view);
 }));
 
@@ -3561,6 +3672,8 @@ function renderInspector() {
   byId("inspector-trash-banner").hidden = !isTrashed;
   byId("menu-move-trash").hidden = isTrashed;
   byId("edit-item").hidden = isTrashed;
+  byId("menu-open-browser").hidden = isTrashed || !currentItem.url;
+  byId("menu-open-mini").hidden = isTrashed;
   byId("menu-attach-file").hidden = isTrashed;
   byId("attach-current-file").hidden = isTrashed;
   byId("large-type-menu").hidden = !itemHasLargeTypeValue();
@@ -3649,7 +3762,7 @@ function renderLookout() {
     byId("lookout-count").textContent = persistedIssues > 0 ? String(persistedIssues) : "0";
     byId("health-caption").textContent = lastScanUnix != null
       ? `Last full scan: ${new Date(lastScanUnix * 1000).toLocaleDateString()} · ${persistedIssues ?? 0} item(s) flagged. Confirm your identity to run a fresh scan.`
-      : "Full-vault scans require quick Touch ID or Master Password confirmation so background scripts can never sweep your vault unprompted.";
+      : `Full-vault scans require quick ${inspection?.biometric_available ? `${biometricName()} or ` : ""}Master Password confirmation so background scripts can never sweep your vault unprompted.`;
     clearChildren(cards);
     clearChildren(results);
     const gate = document.createElement("div");
@@ -4379,9 +4492,9 @@ function renderQuickAccess() {
       })
       .filter((entry) => entry.score >= 0)
       .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title, undefined, { sensitivity: "base" }));
-    const folders = allPersonalFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ folder, title: folder.name, subtitle: "Personal Folder", symbol: "folder-symbol" }));
-    const shared = allFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ shared: folder, title: folder.name, subtitle: "Shared Folder", symbol: "shield-symbol" }));
-    const tags = [...new Set(allItems.filter((item) => item.trashed_at_unix == null).flatMap((item) => item.tags || []))].filter((tag) => !query || tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: formatTag(tag), subtitle: "Tag", symbol: "tag-symbol" }));
+    const folders = windowRole === "main" ? allPersonalFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ folder, title: folder.name, subtitle: "Personal Folder", symbol: "folder-symbol" })) : [];
+    const shared = windowRole === "main" ? allFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ shared: folder, title: folder.name, subtitle: "Shared Folder", symbol: "shield-symbol" })) : [];
+    const tags = windowRole === "main" ? [...new Set(allItems.filter((item) => item.trashed_at_unix == null).flatMap((item) => item.tags || []))].filter((tag) => !query || tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: formatTag(tag), subtitle: "Tag", symbol: "tag-symbol" })) : [];
     quickAccessResults = [...items, ...folders, ...shared, ...tags].slice(0, 30);
   }
   quickAccessIndex = Math.min(quickAccessIndex, Math.max(0, quickAccessResults.length - 1));
@@ -4408,19 +4521,331 @@ function renderQuickAccess() {
       row.append(expiredBadge);
     }
     if (result.item?.personal_folder_id) row.append(makeBadge(personalFolderName(result.item.personal_folder_id)));
+    if (result.item) {
+      const quickBtns = document.createElement("div");
+      quickBtns.className = "quick-result-actions";
+      if (result.item.url) {
+        quickBtns.append(makeButton("Open ↗", (event) => {
+          event.stopPropagation();
+          openItemWebsite(result.item.id, windowRole === "quick-access");
+        }));
+      }
+      quickBtns.append(makeButton("Copy", (event) => {
+        event.stopPropagation();
+        quickAccessIndex = index;
+        executeQuickAccess("copy_secret");
+      }));
+      row.append(quickBtns);
+    }
     row.addEventListener("mouseenter", () => { quickAccessIndex = index; document.querySelectorAll(".quick-result").forEach((entry, position) => entry.classList.toggle("active", position === index)); });
-    row.addEventListener("click", () => { quickAccessIndex = index; executeQuickAccess("primary"); });
+    row.addEventListener("click", () => { quickAccessIndex = index; executeQuickAccess("inspect"); });
     list.append(row);
   });
 }
 
 function openQuickAccess() {
   if (sessionState !== "unlocked") return;
+  scrubQuickAccessDetail();
   byId("quick-access-search").value = "";
   quickAccessIndex = 0;
   openModal("quick-access-modal");
   renderQuickAccess();
   byId("quick-access-search").focus();
+}
+
+function quickDetailFieldRow(itemId, label, options = {}) {
+  const row = document.createElement("div");
+  row.className = "inspector-field";
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  row.setAttribute("aria-label", `Copy ${label}`);
+  const labelElement = document.createElement("span");
+  labelElement.className = "inspector-field-label";
+  labelElement.textContent = label;
+  const value = document.createElement("span");
+  value.className = `inspector-field-value${options.secret ? " masked" : ""}${options.code ? " code" : ""}`;
+  const revealed = options.secret ? revealedQuickFields.get(options.fieldKey) : null;
+  value.textContent = revealed || options.display || (options.secret ? "••••••••••••" : options.value || "");
+  const indicator = document.createElement("span");
+  indicator.className = "field-copy-indicator";
+  indicator.textContent = "Copy";
+  const actions = document.createElement("div");
+  actions.className = "inspector-field-actions";
+  actions.append(indicator);
+  row.append(labelElement, value, actions);
+  const copy = async () => {
+    const generation = quickDetailGeneration;
+    let copied = false;
+    if (options.secret && !revealedQuickFields.has(options.fieldKey)) copied = await copyItemSecret(itemId, options.field, `${label} copied`);
+    else if (options.secret) copied = await copy_secret(revealedQuickFields.get(options.fieldKey), `${label} copied.`);
+    else copied = await copyPublicText(options.value, `${label} copied.`);
+    if (!copied || generation !== quickDetailGeneration || quickDetailItem?.id !== itemId || sessionState !== "unlocked") return;
+    indicator.textContent = "✓ Copied";
+    row.classList.add("copied");
+    setTimeout(() => { indicator.textContent = "Copy"; row.classList.remove("copied"); }, 1500);
+  };
+  row.addEventListener("click", copy);
+  row.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); copy(); } });
+  if (options.secret) {
+    const eye = makeButton("", async (event) => {
+      event.stopPropagation();
+      const use = eye.querySelector("use");
+      if (revealedQuickFields.has(options.fieldKey)) {
+        revealedQuickFields.delete(options.fieldKey);
+        value.textContent = options.display || "••••••••••••";
+        value.classList.add("masked");
+        use?.setAttribute("href", "#eye-open-symbol");
+        eye.setAttribute("aria-label", `Reveal ${label}`);
+        return;
+      }
+      const generation = quickDetailGeneration;
+      try {
+        const secret = await invoke("reveal_item_secret", { id: itemId, field: options.field });
+        if (generation !== quickDetailGeneration || quickDetailItem?.id !== itemId || sessionState !== "unlocked") return;
+        revealedQuickFields.set(options.fieldKey, secret);
+        value.textContent = secret;
+        value.classList.remove("masked");
+        use?.setAttribute("href", "#eye-off-symbol");
+        eye.setAttribute("aria-label", `Hide ${label}`);
+      } catch (error) { notify(friendlyError(error), true); }
+    }, "field-eye");
+    eye.append(svgIcon("eye-open-symbol"));
+    eye.setAttribute("aria-label", `Reveal ${label}`);
+    actions.append(eye);
+  }
+  return row;
+}
+
+function renderQuickAccessDetailCard(item) {
+  quickDetailItem = item;
+  byId("quick-access-browse").hidden = true;
+  byId("quick-access-detail").hidden = false;
+  byId("quick-detail-back").hidden = windowRole === "mini-item";
+  byId("quick-detail-pin").hidden = windowRole !== "mini-item";
+  byId("quick-detail-pin").textContent = miniAlwaysOnTop ? "Pinned on top" : "Pin on top";
+  byId("quick-open-mini").hidden = windowRole === "mini-item";
+
+  const avatar = byId("quick-detail-icon");
+  avatar.className = `item-avatar ${item.item_type}`;
+  clearChildren(avatar);
+  avatar.append(svgIcon(({ login: "login-symbol", payment_card: "card-symbol", secure_note: "note-symbol", identity: "identity-symbol", ssh_key: "key-symbol", api_credential: "api-symbol" })[item.item_type] || "file-symbol"));
+  byId("quick-detail-title").textContent = item.title;
+  byId("quick-detail-subtitle").textContent = item.subtitle || item.username || item.url || itemTypeLabel(item.item_type);
+
+  const badges = byId("quick-detail-badges");
+  clearChildren(badges);
+  badges.append(makeBadge(itemTypeLabel(item.item_type)));
+  if (isItemExpired(item)) {
+    const exp = makeBadge("Expired");
+    exp.classList.add("expired-badge");
+    badges.append(exp);
+  }
+  if (item.personal_folder_id) badges.append(makeBadge(personalFolderName(item.personal_folder_id)));
+  if (item.folder_id) badges.append(makeBadge(folderName(item.folder_id)));
+
+  const hasPrimarySecret = Boolean(primarySecretFieldKeyForItem(item));
+  byId("quick-copy-secret").hidden = !hasPrimarySecret;
+  byId("quick-copy-secret-label").textContent = item.item_type === "login"
+    ? "Copy Password"
+    : item.item_type === "payment_card"
+      ? "Copy Card #"
+      : item.item_type === "ssh_key"
+        ? "Copy Private Key"
+        : item.item_type === "secure_note"
+          ? "Copy Note"
+          : "Copy Secret";
+
+  const hasSecondary = Boolean(item.username || (item.item_type === "ssh_key" && item.details?.public_key) || (item.item_type === "api_credential" && item.details?.access_key_id));
+  byId("quick-copy-username").hidden = !hasSecondary;
+  byId("quick-copy-username-label").textContent = item.item_type === "ssh_key"
+    ? "Copy Public Key"
+    : item.item_type === "api_credential"
+      ? "Copy Key ID"
+      : "Copy Username";
+
+  byId("quick-open-browser").hidden = !item.url;
+  byId("quick-detail-totp").hidden = !item.has_totp;
+  byId("quick-totp-code").textContent = "••• •••";
+  byId("quick-totp-issuer").textContent = `${item.title || "Authenticator"} · Click eye to show or copy`;
+  syncQuickTotpEyeIcon(false);
+
+  const fields = byId("quick-detail-fields");
+  clearChildren(fields);
+  const details = item.details || {};
+  const add = (label, opts) => fields.append(quickDetailFieldRow(item.id, label, opts));
+  if (item.item_type === "login") {
+    if (item.username) add("Username", { value: item.username });
+    if (item.has_password) add("Password", { secret: true, field: "primary_secret", fieldKey: "password" });
+  } else if (item.item_type === "payment_card") {
+    if (details.cardholder_name) add("Cardholder", { value: details.cardholder_name });
+    if (details.has_card_number || details.card_last4) add("Card number", { secret: true, field: "primary_secret", fieldKey: "card_number", display: `${details.brand ? `${details.brand} ` : ""}•••• •••• •••• ${details.card_last4 || "••••"}`, code: true });
+    if (details.has_cvv) add("CVV", { secret: true, field: "card_cvv", fieldKey: "cvv" });
+    if (details.has_pin) add("PIN", { secret: true, field: "card_pin", fieldKey: "pin" });
+  } else if (item.item_type === "ssh_key") {
+    if (details.public_key) add("Public key", { value: details.public_key, code: true });
+    if (details.has_private_key) add("Private key", { secret: true, field: "primary_secret", fieldKey: "private_key" });
+  } else if (item.item_type === "api_credential") {
+    if (details.access_key_id || item.username) add("Key ID", { value: details.access_key_id || item.username });
+    if (item.has_password) add("API Secret", { secret: true, field: "primary_secret", fieldKey: "password" });
+  } else if (item.item_type === "identity") {
+    if (details.full_name) add("Full name", { value: details.full_name });
+    if (details.email) add("Email", { value: details.email });
+    if (details.has_id_number) add("Government ID", { secret: true, field: "primary_secret", fieldKey: "identity_id" });
+  } else if (item.item_type === "secure_note" && (item.notes || item.has_password)) {
+    add("Secure Note", { secret: true, field: "primary_secret", fieldKey: "note" });
+  }
+  if (item.url) add("Website", { value: item.url });
+  for (const [index, field] of (item.custom_fields || []).entries()) {
+    if (field.kind === "item_link") continue;
+    add(field.label, field.kind === "hidden" ? { secret: true, field: { custom_field: { index } }, fieldKey: `custom-${index}` } : { value: field.value || "" });
+  }
+}
+
+async function openQuickAccessItemDetail(id) {
+  if (sessionState !== "unlocked" || !id) return;
+  scrubQuickAccessDetail();
+  const generation = quickDetailGeneration;
+  if (activeModal !== "quick-access-modal") openModal("quick-access-modal");
+  try {
+    const response = await invoke("get_item", { id, reveal: false });
+    if (generation !== quickDetailGeneration || sessionState !== "unlocked") return;
+    renderQuickAccessDetailCard(response.item);
+    const primaryAction = !byId("quick-copy-secret").hidden ? byId("quick-copy-secret") : byId("quick-open-browser");
+    if (!primaryAction.hidden) primaryAction.focus();
+  } catch (error) {
+    notify(friendlyError(error), true);
+  }
+}
+
+function returnToQuickAccessSearch() {
+  if (windowRole === "mini-item") {
+    dismissQuickAccessSurface();
+    return;
+  }
+  scrubQuickAccessDetail();
+  renderQuickAccess();
+  byId("quick-access-search").focus();
+}
+
+async function dismissQuickAccessSurface() {
+  scrubQuickAccessDetail();
+  if (windowRole !== "main") {
+    await invoke("hide_auxiliary_window").catch(() => {});
+  } else {
+    closeModal();
+  }
+}
+
+async function syncAuxiliaryWindowSurface() {
+  if (windowRole === "main" || sessionState !== "unlocked") return;
+  if (windowRole === "mini-item") {
+    const targetId = miniItemTargetId || allItems.find((entry) => entry.trashed_at_unix == null)?.id || null;
+    if (targetId) await openQuickAccessItemDetail(targetId);
+  } else if (windowRole === "quick-access") {
+    if (quickDetailItem?.id) await openQuickAccessItemDetail(quickDetailItem.id);
+    else openQuickAccess();
+  }
+}
+
+async function openItemWebsite(id, hideAuxAfter = false) {
+  try {
+    await invoke("open_item_url", { id });
+    if (hideAuxAfter && windowRole === "quick-access") {
+      await dismissQuickAccessSurface();
+    } else {
+      notify("Opened website in your default browser.");
+    }
+  } catch (error) {
+    notify(friendlyError(error), true);
+  }
+}
+
+async function popOutMiniItem(id) {
+  if (!id || sessionState !== "unlocked") return;
+  try {
+    await invoke("open_mini_item_window", { id });
+    if (windowRole === "main" && activeModal === "quick-access-modal") closeModal();
+  } catch (error) {
+    notify(friendlyError(error), true);
+  }
+}
+
+async function copyQuickDetailSecret() {
+  if (!quickDetailItem) return;
+  await copyItemSecret(quickDetailItem.id, "primary_secret", "Secret copied");
+}
+
+async function copyQuickDetailUsername() {
+  if (!quickDetailItem) return;
+  if (quickDetailItem.item_type === "ssh_key" && quickDetailItem.details?.public_key) {
+    await copyPublicText(quickDetailItem.details.public_key, "Public key copied.");
+  } else {
+    const value = quickDetailItem.details?.access_key_id || quickDetailItem.username || "";
+    await copyPublicText(value, "Username / Key ID copied.");
+  }
+}
+
+async function openQuickDetailWebsite() {
+  if (!quickDetailItem?.url) return;
+  await openItemWebsite(quickDetailItem.id, windowRole === "quick-access");
+}
+
+async function openQuickDetailMiniWindow() {
+  if (!quickDetailItem) return;
+  await popOutMiniItem(quickDetailItem.id);
+}
+
+async function openQuickDetailInMainApp() {
+  const id = quickDetailItem?.id || null;
+  if (windowRole !== "main") {
+    try {
+      await invoke("open_item_in_main_window", { id });
+    } catch (error) { notify(friendlyError(error), true); }
+    return;
+  }
+  closeModal();
+  if (id) {
+    setActiveScope("all");
+    await selectItem(id);
+  }
+}
+
+async function toggleQuickDetailTotpReveal() {
+  if (!quickDetailItem?.has_totp || sessionState !== "unlocked") return;
+  if (quickDetailTotpRevealed) {
+    quickDetailTotpRevealed = false;
+    quickDetailTotpSnapshot = null;
+    byId("quick-totp-code").textContent = "••• •••";
+    syncQuickTotpEyeIcon(false);
+    return;
+  }
+  const generation = quickDetailGeneration;
+  const itemId = quickDetailItem.id;
+  try {
+    const snapshot = await invoke("generate_totp", { id: itemId });
+    if (generation !== quickDetailGeneration || quickDetailItem?.id !== itemId || sessionState !== "unlocked") return;
+    quickDetailTotpSnapshot = snapshot;
+    quickDetailTotpRevealed = true;
+    const code = snapshot.code || "";
+    byId("quick-totp-code").textContent = code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
+    syncQuickTotpEyeIcon(true);
+  } catch (error) { notify(friendlyError(error), true); }
+}
+
+async function copyQuickDetailTotp() {
+  if (!quickDetailItem?.has_totp) return;
+  await copyTotpFor(quickDetailItem.id);
+}
+
+async function toggleMiniItemAlwaysOnTop() {
+  miniAlwaysOnTop = !miniAlwaysOnTop;
+  try {
+    await invoke("set_quick_access_window", { compact: true, alwaysOnTop: miniAlwaysOnTop });
+    byId("quick-detail-pin").textContent = miniAlwaysOnTop ? "Pinned on top" : "Pin on top";
+  } catch (error) {
+    miniAlwaysOnTop = !miniAlwaysOnTop;
+    notify(friendlyError(error), true);
+  }
 }
 
 async function quickSecondaryCopy(item) {
@@ -4436,6 +4861,10 @@ async function executeQuickAccess(action) {
   if (result.shared) { closeModal(); setActiveScope("shared", result.shared.folder_id); return; }
   if (result.tag) { closeModal(); setActiveScope("tag", result.tag); return; }
   if (result.command) {
+    if (windowRole !== "main" && result.command !== "lock") {
+      await invoke("open_item_in_main_window", { id: null }).catch(() => {});
+      return;
+    }
     closeModal();
     if (result.command === "new") openItemComposer("login");
     if (result.command === "generator") openGenerator();
@@ -4452,10 +4881,14 @@ async function executeQuickAccess(action) {
     notify("That item is no longer active.", true);
     return;
   }
-  if (action === "view") {
-    closeModal();
-    setActiveScope("all");
-    await selectItem(item.id);
+  if (action === "inspect") {
+    await openQuickAccessItemDetail(item.id);
+  } else if (action === "view") {
+    if (windowRole !== "main") await invoke("open_item_in_main_window", { id: item.id }).catch(() => {});
+    else { closeModal(); setActiveScope("all"); await selectItem(item.id); }
+  } else if (action === "browser") {
+    if (item.url) await openItemWebsite(item.id, windowRole === "quick-access");
+    else notify("This item does not have a website URL.");
   } else if (action === "secondary") await quickSecondaryCopy(item);
   else if (action === "totp") await copyTotpFor(item.id);
   else if (item.has_password || ["payment_card", "secure_note", "identity", "ssh_key"].includes(item.item_type)) await copyItemSecret(item.id, "primary_secret", "Secret copied");
@@ -4569,14 +5002,48 @@ function renderVaultSwitcherMenu() {
 function handleEscape() {
   if (!byId("vault-switcher-menu").hidden) { closeVaultSwitcherMenu(); return; }
   if (!byId("inspector-more-menu").hidden) { closeInspectorMenu(); return; }
+  if (activeModal === "quick-access-modal") {
+    if (!byId("quick-access-detail").hidden && windowRole !== "mini-item") {
+      returnToQuickAccessSearch();
+      return;
+    }
+    dismissQuickAccessSurface();
+    return;
+  }
   if (activeModal) { closeModal(); return; }
+  if (windowRole !== "main") { dismissQuickAccessSurface(); return; }
   if (!byId("emergency-keyfile-modal").hidden) { closeEmergency(); return; }
+  if (currentView === "security" && sessionState !== "unlocked") { showView("auth"); return; }
   if (!byId("item-form").hidden) { scrubDetail(); renderItems(); return; }
   if (currentView === "vault" && (byId("item-search").value || quickFilters.size || activeScope.kind !== "all")) resetSearchAndFilters();
 }
 
 // --- Workspace Event Bindings ---
 
+byId("header-preferences").addEventListener("click", () => openPreferences());
+byId("preferences-back-auth").addEventListener("click", () => showView("auth"));
+document.querySelectorAll("[data-pref-tab]").forEach((button) => {
+  button.addEventListener("click", () => selectPreferencesTab(button.dataset.prefTab));
+});
+byId("menu-open-browser").addEventListener("click", () => {
+  closeInspectorMenu();
+  if (currentItem?.url) openItemWebsite(currentItem.id);
+});
+byId("menu-open-mini").addEventListener("click", () => {
+  closeInspectorMenu();
+  if (currentItem?.id) popOutMiniItem(currentItem.id);
+});
+byId("quick-access-close").addEventListener("click", dismissQuickAccessSurface);
+byId("quick-detail-back").addEventListener("click", returnToQuickAccessSearch);
+byId("quick-detail-pin").addEventListener("click", toggleMiniItemAlwaysOnTop);
+byId("quick-detail-close").addEventListener("click", dismissQuickAccessSurface);
+byId("quick-copy-secret").addEventListener("click", copyQuickDetailSecret);
+byId("quick-copy-username").addEventListener("click", copyQuickDetailUsername);
+byId("quick-open-browser").addEventListener("click", openQuickDetailWebsite);
+byId("quick-open-mini").addEventListener("click", openQuickDetailMiniWindow);
+byId("quick-open-main").addEventListener("click", openQuickDetailInMainApp);
+byId("quick-reveal-totp").addEventListener("click", toggleQuickDetailTotpReveal);
+byId("quick-copy-totp").addEventListener("click", copyQuickDetailTotp);
 byId("edit-item").addEventListener("click", () => { closeInspectorMenu(); editCurrentItem(); });
 byId("inspector-favorite").addEventListener("click", async () => {
   if (!currentItem || currentItem.trashed_at_unix != null) return;
@@ -4790,6 +5257,15 @@ byId("inspector-export-public").addEventListener("click", async () => {
 
 document.addEventListener("keydown", async (event) => {
   const mod = event.metaKey || event.ctrlKey;
+  if (mod && !event.altKey && !event.shiftKey && event.key === ",") {
+    event.preventDefault();
+    if (windowRole !== "main") {
+      await invoke("open_item_in_main_window", { id: null }).catch(() => {});
+    } else {
+      openPreferences();
+    }
+    return;
+  }
   if (mod && !event.altKey && !event.shiftKey && event.key.toLocaleLowerCase() === "q") {
     event.preventDefault();
     await invoke("send_to_background").catch(() => {});
@@ -4805,12 +5281,18 @@ document.addEventListener("keydown", async (event) => {
     if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(event.key)) { event.preventDefault(); typePickerIndex = (typePickerIndex + (["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1) + 7) % 7; highlightTypePicker(); return; }
   }
   if (activeModal === "quick-access-modal") {
+    if (!byId("quick-access-detail").hidden) {
+      if (mod && event.key.toLocaleLowerCase() === "b" && quickDetailItem?.url) { event.preventDefault(); await openQuickDetailWebsite(); return; }
+      if (mod && event.key.toLocaleLowerCase() === "o") { event.preventDefault(); await openQuickDetailInMainApp(); return; }
+      return;
+    }
     if (["ArrowDown", "ArrowUp"].includes(event.key)) { event.preventDefault(); quickAccessIndex = Math.max(0, Math.min(quickAccessResults.length - 1, quickAccessIndex + (event.key === "ArrowDown" ? 1 : -1))); renderQuickAccess(); return; }
-    if (event.key === "Enter") { event.preventDefault(); await executeQuickAccess(event.altKey ? "totp" : event.shiftKey || mod ? "secondary" : "primary"); return; }
+    if (event.key === "Enter") { event.preventDefault(); await executeQuickAccess(event.altKey ? "totp" : event.shiftKey ? "copy_secret" : mod ? "secondary" : "inspect"); return; }
+    if (mod && event.key.toLocaleLowerCase() === "b") { event.preventDefault(); await executeQuickAccess("browser"); return; }
     if (mod && event.key.toLocaleLowerCase() === "o") { event.preventDefault(); await executeQuickAccess("view"); return; }
     if (mod && event.key.toLocaleLowerCase() === "c") {
       const input = byId("quick-access-search");
-      if (input.selectionStart === input.selectionEnd) { event.preventDefault(); await executeQuickAccess("secondary"); return; }
+      if (input.selectionStart === input.selectionEnd) { event.preventDefault(); await executeQuickAccess("copy_secret"); return; }
     }
   }
   if (sessionState !== "unlocked") return;
@@ -5181,6 +5663,7 @@ function openConnectVault() {
   const useKeychain = bootstrap.keychain_available !== false;
   byId("connect-use-keychain").checked = useKeychain;
   byId("connect-use-keychain").disabled = bootstrap.keychain_available === false;
+  byId("connect-use-keychain-label").textContent = `Seal new 512-bit Device Key in ${keychainName()}`;
   byId("connect-keyfile-row").hidden = useKeychain;
   setPathInput("connect-keyfile", "");
   byId("connect-biometric-row").hidden = !inspection?.biometric_available;
@@ -5476,7 +5959,7 @@ byId("verify-distress-pin-open").addEventListener("click", () => {
   byId("verify-distress-pin-result").hidden = true;
   byId("verify-distress-pin-result").textContent = "";
   byId("verify-distress-pin-result").classList.remove("warning-callout");
-  openModal("verify-distress-pin-modal", "verify-distress-pin-form");
+  openModal("verify-distress-pin-modal");
 });
 byId("clear-distress-pin-open").addEventListener("click", () => {
   openModal("clear-distress-pin-modal", "clear-distress-pin-form");
@@ -5488,11 +5971,14 @@ byId("distress-pin-form").addEventListener("submit", async (event) => {
     notify("The Distress PIN entries do not match.", true);
     return;
   }
+  if (pin === byId("current-password").value) {
+    notify("Your Distress PIN must be different from your Master Password.", true);
+    return;
+  }
   await runForm(event.target, "Configuring emergency action…", async () => {
     await invoke("set_distress_pin", {
       ...currentAuthArgs(),
-      distressPin: pin,
-      shredVaultHeaders: byId("distress-modal-shred-headers").checked
+      distressPin: pin
     });
     closeModal();
     await refreshStatus();
@@ -5504,11 +5990,9 @@ byId("verify-distress-pin-form").addEventListener("submit", async (event) => {
   const candidatePin = byId("verify-distress-pin-input").value;
   await runForm(event.target, "Verifying remembered PIN…", async () => {
     const response = await invoke("verify_distress_pin", {
-      ...currentAuthArgs(),
       candidatePin
     });
     byId("verify-distress-pin-input").value = "";
-    byId("current-password").value = "";
     const resultBox = byId("verify-distress-pin-result");
     resultBox.hidden = false;
     if (response.matches) {
@@ -5611,7 +6095,8 @@ function syncForegroundState() {
 function scrubTransientSecretsForBackground() {
   windowBackgrounded = true;
   exitCompactWindowIfNeeded();
-  if (activeModal) closeModal();
+  scrubQuickAccessDetail();
+  if (activeModal && windowRole === "main") closeModal();
   document.querySelectorAll("[data-secret]").forEach((element) => {
     if (!element.closest("#item-form") || byId("item-form").hidden) element.value = "";
   });
@@ -5622,19 +6107,20 @@ function scrubTransientSecretsForBackground() {
   clearLargeType();
   if (byId("item-form").hidden && currentItem && sessionState === "unlocked") {
     revealedInspectorFields.clear();
-    totpRevealed = false;
-    stopTotpCountdown();
-    renderInspector(currentItem);
+    startTotp();
+    renderInspector();
   }
 }
 
 function transitionUiToLocked() {
   windowBackgrounded = true;
   exitCompactWindowIfNeeded();
+  scrubQuickAccessDetail();
   scrubAllSecrets();
   closeAllModals(true);
   sessionState = "cold_locked";
   byId("vault-switcher").hidden = true;
+  byId("sidebar-preferences").hidden = true;
   closeVaultSwitcherMenu();
   showMasterPassword = false;
   byId("navigation").hidden = true;
@@ -5644,7 +6130,7 @@ function transitionUiToLocked() {
   byId("sidebar-lock").hidden = true;
   selectAuthMode("unlock");
   showView("auth");
-  byId("auth-tabs").hidden = false;
+  byId("auth-tabs").hidden = windowRole !== "main";
   renderAuth();
   refreshStatus();
 }
@@ -5654,6 +6140,23 @@ window.__TAURI__?.event?.listen?.("coyote-window-backgrounded", scrubTransientSe
 window.__TAURI__?.event?.listen?.("coyote-tray-locked", transitionUiToLocked);
 window.__TAURI__?.event?.listen?.("coyote-tray-quick-access", () => {
   if (sessionState === "unlocked") openQuickAccess();
+});
+window.__TAURI__?.event?.listen?.("coyote-quick-access-reset", () => {
+  if (sessionState === "unlocked") openQuickAccess();
+});
+window.__TAURI__?.event?.listen?.("coyote-mini-select-item", async (event) => {
+  miniItemTargetId = event?.payload || miniItemTargetId;
+  if (sessionState === "unlocked" && miniItemTargetId) await openQuickAccessItemDetail(miniItemTargetId);
+});
+window.__TAURI__?.event?.listen?.("coyote-main-select-item", async (event) => {
+  const id = event?.payload;
+  if (windowRole === "main" && sessionState === "unlocked" && id) {
+    setActiveScope("all");
+    await selectItem(id);
+  }
+});
+window.__TAURI__?.event?.listen?.("coyote-open-preferences", () => {
+  if (windowRole === "main") openPreferences();
 });
 window.matchMedia?.("(prefers-color-scheme: light)")?.addEventListener?.("change", () => {
   if (desktopPreferences.theme_mode === "system") applyThemeMode("system");

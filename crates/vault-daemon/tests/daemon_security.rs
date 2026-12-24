@@ -5066,7 +5066,6 @@ fn test_yubikey_slots_can_authorize_all_sync_recovery_operations() {
             .request(&DaemonRequest::SetDistressPin {
                 current: yubikey_credentials(directory.path()),
                 distress_pin: SensitiveString::new("8426"),
-                shred_vault_headers: false,
             })
             .unwrap(),
         DaemonResponse::Ack
@@ -5100,7 +5099,6 @@ fn test_distress_pin_set_clear_and_master_password_collision() {
                 .request(&DaemonRequest::SetDistressPin {
                     current: credentials(directory.path()),
                     distress_pin: SensitiveString::new(pin),
-                    shred_vault_headers: false,
                 })
                 .is_err()
         );
@@ -5110,7 +5108,6 @@ fn test_distress_pin_set_clear_and_master_password_collision() {
             .request(&DaemonRequest::SetDistressPin {
                 current: credentials(directory.path()),
                 distress_pin: SensitiveString::new("7391"),
-                shred_vault_headers: true,
             })
             .unwrap(),
         DaemonResponse::Ack
@@ -5118,7 +5115,6 @@ fn test_distress_pin_set_clear_and_master_password_collision() {
     match client.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => {
             assert!(status.distress_pin_configured);
-            assert!(status.distress_shreds_vault_headers);
         }
         _ => unreachable!(),
     }
@@ -5141,14 +5137,13 @@ fn test_distress_pin_set_clear_and_master_password_collision() {
     match client.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => {
             assert!(!status.distress_pin_configured);
-            assert!(!status.distress_shreds_vault_headers);
         }
         _ => unreachable!(),
     }
     assert_eq!(keychain.stored_distress_pepper_count(), 0);
 }
 
-fn exercise_distress_wipe(shred_vault_headers: bool) {
+fn exercise_distress_wipe() {
     let directory = TempDir::new().unwrap();
     let shared = directory.path().join("sync");
     fs::create_dir(&shared).unwrap();
@@ -5175,7 +5170,7 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
         false,
     );
     // Keep an off-machine USB .key backup copy NOT registered in known_keyfile_paths to prove
-    // shred_vault_headers defeats even an external USB .key + YubiKey + real Master Password!
+    // unconditional header shredding defeats even an external USB .key + YubiKey + real Master Password!
     fs::copy(seized_root.join("vault.key"), &usb_key_path).unwrap();
     let item_id = add_sync_item(&client, "Distress recovery item");
     let attachment_path = seized_root.join("distress-attachment.bin");
@@ -5229,7 +5224,6 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
             .request(&DaemonRequest::SetDistressPin {
                 current: credentials(&seized_root),
                 distress_pin: SensitiveString::new("7391"),
-                shred_vault_headers,
             })
             .unwrap(),
         DaemonResponse::Ack
@@ -5263,7 +5257,6 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
         DaemonResponse::Status { ref status } => {
             assert_eq!(status.state, SessionState::ColdLocked);
             assert!(!status.distress_pin_configured);
-            assert!(!status.distress_shreds_vault_headers);
         }
         _ => unreachable!(),
     }
@@ -5301,21 +5294,19 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
         credentials: yubikey_credentials(&seized_root),
         target_slot_id: None,
     }));
-    if shred_vault_headers {
-        // Even plugging in the external USB .key backup + YubiKey + real Master Password fails on the shredded cache!
-        assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
-            profile_id: Some(profile.profile_id),
-            credentials: FactorCredentials {
-                master_password: SensitiveString::new(HUMAN_PASSWORD),
-                keyfile_paths: vec![usb_key_path],
-                default_keyfile_path: None,
-                use_yubikey: true,
-                yubikey_serial: None,
-                fido2_pin: None,
-            },
-            target_slot_id: None,
-        }));
-    }
+    // Even plugging in the external USB .key backup + YubiKey + real Master Password fails on the shredded cache!
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(profile.profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: vec![usb_key_path],
+            default_keyfile_path: None,
+            use_yubikey: true,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
 
     drop(client);
     server.stop();
@@ -5373,9 +5364,8 @@ fn exercise_distress_wipe(shred_vault_headers: bool) {
 }
 
 #[test]
-fn test_distress_pin_full_wipe_preserves_headers_only_when_requested() {
-    exercise_distress_wipe(false);
-    exercise_distress_wipe(true);
+fn test_distress_pin_full_wipe_unconditionally_shreds_local_headers_and_recovers_cleanly() {
+    exercise_distress_wipe();
 }
 
 #[test]
@@ -6208,7 +6198,7 @@ fn test_distress_pin_fault_injection_forces_header_shred_fallback_and_retries_ac
     let item_id = add_sync_item(&seized_client, "Distress Fault-Injected Item");
     sync_dir(&seized_client, &seized_root, &shared, None);
 
-    // Store a slot key in the OS Keychain AND enroll biometrics AND set shred_vault_headers = false.
+    // Store a slot key in the OS Keychain AND enroll biometrics.
     let raw_key = Zeroizing::new(fs::read_to_string(&keyfile_path).unwrap());
     keychain
         .store_slot_key(&primary_slot, raw_key.as_str())
@@ -6228,7 +6218,6 @@ fn test_distress_pin_fault_injection_forces_header_shred_fallback_and_retries_ac
         .request(&DaemonRequest::SetDistressPin {
             current: credentials(&seized_root),
             distress_pin: SensitiveString::new("9417"),
-            shred_vault_headers: false,
         })
         .unwrap();
     seized_client
@@ -7262,7 +7251,6 @@ fn set_distress_pin_generates_fresh_argon2id_salt() {
             .request(&DaemonRequest::SetDistressPin {
                 current: credentials(directory.path()),
                 distress_pin: SensitiveString::new(HUMAN_PASSWORD),
-                shred_vault_headers: false,
             })
             .is_err()
     );
@@ -7271,7 +7259,6 @@ fn set_distress_pin_generates_fresh_argon2id_salt() {
         .request(&DaemonRequest::SetDistressPin {
             current: credentials(directory.path()),
             distress_pin: SensitiveString::new("9182-duress-alpha"),
-            shred_vault_headers: false,
         })
         .unwrap();
     let first_salt = read_distress_salt();
@@ -7290,7 +7277,6 @@ fn set_distress_pin_generates_fresh_argon2id_salt() {
         .request(&DaemonRequest::SetDistressPin {
             current: credentials(directory.path()),
             distress_pin: SensitiveString::new("9182-duress-beta"),
-            shred_vault_headers: true,
         })
         .unwrap();
     let second_salt = read_distress_salt();
@@ -7574,7 +7560,6 @@ fn unlocked_security_modal_ops_trigger_distress_wipe_and_cold_lock() {
         .request(&DaemonRequest::SetDistressPin {
             current: credentials(directory.path()),
             distress_pin: SensitiveString::new(distress_pin),
-            shred_vault_headers: false,
         })
         .unwrap();
 
@@ -7637,7 +7622,6 @@ fn standalone_distress_cold_locks_live_daemon_and_destroys_soft_capsule() {
         .request(&DaemonRequest::SetDistressPin {
             current: credentials(directory.path()),
             distress_pin: SensitiveString::new(distress_pin),
-            shred_vault_headers: false,
         })
         .unwrap();
 
@@ -8658,9 +8642,9 @@ fn test_twelve_mib_file_attachment_ipc_roundtrip_and_item_size_expiry_metadata()
 fn distress_pin_wipes_or_forces_header_shred_on_symlinked_device_keys() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    // Case A: default profile `.key` replaced by a symlink to an external regular `.key` file
-    // while `shred_vault_headers = false`. Normal unlock rejects the symlink; Distress PIN wipes
-    // the external `.key` target AND unlinks the symlink without touching `data_dir`.
+    // Case A: default profile `.key` replaced by a symlink to an external regular `.key` file.
+    // Normal unlock rejects the symlink; Distress PIN wipes the external `.key` target, unlinks
+    // the symlink, and shreds local headers without touching `data_dir`.
     let dir = TempDir::new().unwrap();
     let cfg = config(dir.path());
     let keychain = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
@@ -8704,7 +8688,6 @@ fn distress_pin_wipes_or_forces_header_shred_on_symlinked_device_keys() {
                 fido2_pin: None,
             },
             distress_pin: SensitiveString::new("7391"),
-            shred_vault_headers: false,
         })
         .unwrap();
     client_a
@@ -8746,9 +8729,9 @@ fn distress_pin_wipes_or_forces_header_shred_on_symlinked_device_keys() {
     assert!(fs::symlink_metadata(&default_key_path).is_err());
     assert!(fs::symlink_metadata(&external_key).is_err());
 
-    // Case B: symlink points to a non-.key target (ambiguous/protected) with `shred_vault_headers = false`.
-    // Distress refuses to delete the non-.key target, unlinks the symlink, AND forces local cache
-    // header shredding so even copying the preserved bytes back into a `.key` cannot unlock the cache.
+    // Case B: symlink points to a non-.key target (ambiguous/protected).
+    // Distress refuses to delete the non-.key target, unlinks the symlink, AND shreds local cache
+    // headers so even copying the preserved bytes back into a `.key` cannot unlock the cache.
     let dir_b = TempDir::new().unwrap();
     let cfg_b = config(dir_b.path());
     let keychain_b = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
@@ -8792,7 +8775,6 @@ fn distress_pin_wipes_or_forces_header_shred_on_symlinked_device_keys() {
                 fido2_pin: None,
             },
             distress_pin: SensitiveString::new("7391"),
-            shred_vault_headers: false,
         })
         .unwrap();
     client_b
@@ -8875,7 +8857,6 @@ fn distress_pin_keychain_lookup_failures_force_header_shred() {
                 fido2_pin: None,
             },
             distress_pin: SensitiveString::new("7391"),
-            shred_vault_headers: false,
         })
         .unwrap();
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
@@ -8958,14 +8939,13 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
         .request(&DaemonRequest::SetDistressPin {
             current: human_creds(),
             distress_pin: SensitiveString::new("7391"),
-            shred_vault_headers: false,
         })
         .unwrap();
 
-    // VerifyDistressPin checks both non-matching and matching candidates without locking or wiping.
+    // VerifyDistressPin is single-input (no Master Password box that could trigger a duress wipe!)
+    // and checks both non-matching and matching candidates without locking or wiping.
     match client
         .request(&DaemonRequest::VerifyDistressPin {
-            current: human_creds(),
             candidate_pin: SensitiveString::new("0000"),
         })
         .unwrap()
@@ -8975,7 +8955,6 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
     }
     match client
         .request(&DaemonRequest::VerifyDistressPin {
-            current: human_creds(),
             candidate_pin: SensitiveString::new("7391"),
         })
         .unwrap()
@@ -9002,7 +8981,6 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
             .request(&DaemonRequest::SetDistressPin {
                 current: human_creds(),
                 distress_pin: SensitiveString::new("8462"),
-                shred_vault_headers: true,
             })
             .is_err()
     );
@@ -9014,7 +8992,6 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
     // enrollment ("7391") AND normal Master Password unlock remain 100% functional!
     match client
         .request(&DaemonRequest::VerifyDistressPin {
-            current: human_creds(),
             candidate_pin: SensitiveString::new("7391"),
         })
         .unwrap()
@@ -9022,7 +8999,47 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
         DaemonResponse::DistressPinVerified { matches } => assert!(matches),
         _ => unreachable!(),
     }
+
+    // Sliding-window rate limit caps VerifyDistressPin at 5 checks per 60s without locking/wiping!
+    for candidate in ["1111", "2222"] {
+        match client
+            .request(&DaemonRequest::VerifyDistressPin {
+                candidate_pin: SensitiveString::new(candidate),
+            })
+            .unwrap()
+        {
+            DaemonResponse::DistressPinVerified { matches } => assert!(!matches),
+            _ => unreachable!(),
+        }
+    }
+    let rate_limited = client.request_detailed(&DaemonRequest::VerifyDistressPin {
+        candidate_pin: SensitiveString::new("7391"),
+    });
+    assert!(matches!(
+        rate_limited,
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::InvalidInput,
+            ref message,
+        }) if message.contains("too many Distress PIN checks")
+    ));
+    // Session remains unlocked and unharmed even after hitting the VerifyDistressPin rate limit!
+    assert_eq!(
+        match client.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => status.state,
+            _ => unreachable!(),
+        },
+        SessionState::Unlocked
+    );
+
+    // Locked sessions reject VerifyDistressPin outright without touching credentials.
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(
+        client
+            .request(&DaemonRequest::VerifyDistressPin {
+                candidate_pin: SensitiveString::new("7391"),
+            })
+            .is_err()
+    );
     assert!(matches!(
         client
             .request(&DaemonRequest::UnlockWithFactors {
@@ -9033,27 +9050,7 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
             .unwrap(),
         DaemonResponse::Unlocked { .. }
     ));
-
-    // Coerced Master Password field in `VerifyDistressPin` still executes the real Distress wipe!
-    assert_authentication_failed(client.request(&DaemonRequest::VerifyDistressPin {
-        current: FactorCredentials {
-            master_password: SensitiveString::new("7391"),
-            keyfile_paths: Vec::new(),
-            default_keyfile_path: None,
-            use_yubikey: false,
-            yubikey_serial: None,
-            fido2_pin: None,
-        },
-        candidate_pin: SensitiveString::new("0000"),
-    }));
-    assert_eq!(keychain.stored_count(), 0);
-    assert_eq!(
-        match client.request(&DaemonRequest::Status).unwrap() {
-            DaemonResponse::Status { ref status } => status.state,
-            _ => unreachable!(),
-        },
-        SessionState::ColdLocked
-    );
+    assert_eq!(keychain.stored_count(), 1);
 }
 
 #[test]

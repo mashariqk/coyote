@@ -808,7 +808,6 @@ impl Session {
             lookout_scan_overdue: false,
             unacknowledged_harvest_incidents: Vec::new(),
             distress_pin_configured: false,
-            distress_shreds_vault_headers: false,
             idle_timeout_secs: self.idle_timeout.as_secs(),
             max_lifetime_secs: self.hard_max_lifetime.as_secs(),
         };

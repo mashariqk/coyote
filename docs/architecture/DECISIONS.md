@@ -35,7 +35,7 @@ These ADRs lock the current pre-launch architecture. Read them before proposing 
 **Decision:** A keychain-peppered Argon2id Distress verifier runs before ordinary unlock, destroys local credentials, and leaves `data_dir` untouched.
 **Why:** The seized device's caches and device factors should become unusable without destroying the clean-device recovery source or revealing that duress occurred.
 **Why NOT the alternative:** Synced wipe tombstones destroy remote recovery data; distinct errors/UI changes expose the distress action; best-effort unverified deletion can fail open.
-**Failure policy:** Force header shredding when requested or credentials survive, retain verifier state until bricking is proven, then self-destruct it and return opaque authentication failure.
+**Failure policy:** Unconditionally shred local SQLite cache unlock headers (`vault_header` and `vault_key_slots.wrapped_dek`), retain verifier state until shredding and external daemon cold-lock succeed, then self-destruct it and return opaque authentication failure.
 
 ## ADR-006: Explicit Step-Up plus Anti-Harvesting Velocity Guard
 
@@ -69,8 +69,14 @@ These ADRs lock the current pre-launch architecture. Read them before proposing 
 **Why:** Users backgrounding Coyote via `Cmd+Q` expect the vault to stay unlocked while they actively work on their computer and lock once machine activity ceases, without fixed-timer interruptions; Distress execution must never fail open on symlinked keys or transient keyring lookup errors; and large or adversarial shard backlogs must not retain unbounded RAM.
 **Why NOT the alternative:** Locking unconditionally on `Cmd+Q` or after a hardcoded 8-hour wall-clock timer punishes active workdays, `bool` keychain existence probes conflate D-Bus/`security` errors with successful deletion, overwriting peppers before staging enrollments can brick unlock on disk failure, and retaining all decoded shard groups in one vector risks OOM termination.
 
-## ADR-011: Separate Hardened Runtime binaries inside signed macOS `.app` / `.dmg` bundles
+## ADR-011: Separate binaries inside single-file macOS `.dmg`, Windows `-setup.exe`, and Linux `.deb` desktop installers
 
-**Decision:** Package `coyote-desktop` (with `tauri/custom-protocol` embedded UI assets), `coyoted`, and `coyote` as separate Developer ID Hardened Runtime executables inside `Coyote Vault.app/Contents/MacOS/` within a single signed, notarized, and stapled `.dmg` per macOS architecture.
-**Why:** End users drag one `.app` icon to `/Applications` with zero binary juggling (`locate_daemon` resolves `coyoted` from its sibling directory automatically), while `coyoted` stays a minimal headless process free of WebKit/AppKit frameworks and camera/AppleEvents entitlements.
-**Why NOT the alternative:** Merging the Tauri GUI and `coyoted` into one multicall binary links WebKit/AppKit into the `DEK`-holding executable image and broadens Hardened Runtime entitlements on the daemon, while shipping only loose CLI tarballs forces desktop users to compile from source.
+**Decision:** Ship one single-file desktop installer per platform—signed/notarized/stapled macOS `.dmg` (`Coyote Vault.app/Contents/MacOS/`), per-user Windows NSIS `-setup.exe` (`%LOCALAPPDATA%\Programs\Coyote Vault\`), and Linux `.deb` (`/usr/lib/coyote-vault/`)—each bundling `coyote-desktop`, `coyoted`, and `coyote` as separate sibling executables.
+**Why:** End users download and install one file with zero binary juggling (`locate_daemon` resolves `coyoted` from its sibling directory automatically), while `coyoted` stays a minimal headless process free of WebKit/AppKit/GTK frameworks and GUI entitlements.
+**Why NOT the alternative:** Merging the Tauri GUI and `coyoted` into one multicall binary links WebView UI frameworks into the `DEK`-holding executable image and broadens Hardened Runtime entitlements on the daemon, while shipping only loose CLI archives forces Windows/Linux/macOS desktop users to juggle binaries or compile from source.
+
+## ADR-012: Single-input `VerifyDistressPin`, lock-gated `Cmd+,` Preferences, and standalone Quick Access windows
+
+**Decision:** Make Distress header shredding unconditional and `VerifyDistressPin` a rate-limited (`5`/`60s`), single-input unlocked check with no Master Password field; gate `[data-vault-only]` sections inside `Preferences` (`Cmd+,` / `Ctrl+,`) to unlocked sessions; and run menu-bar/tray `Quick Access` and `Mini Window` in dedicated `contentProtected` auxiliary Tauri windows with Rust-validated `open_item_url`.
+**Why:** Mounting a second password prompt inside `Verify Remembered PIN` ran triple Argon2id and allowed a user typing their remembered Distress PIN into both fields to accidentally wipe their vault; keeping `main` hidden during Quick Access provides focused item/browser/mini-window workflows without exposing the 3-pane workspace.
+**Why NOT the alternative:** Optional header-shred checkboxes leave seized caches vulnerable to physical `.key` backups without helping `CYQ1` clean-device recovery, showing vault security tabs while locked flashes broken state, and opening `main` behind Quick Access or embedding `http://`/`https://` strings in WebView UI violates focus and CSP guardrails.

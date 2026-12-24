@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Copyright 2026 Mashariq Khan and Coyote Contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Packages `Coyote Vault` on Linux into a single installable Debian package
+# (`coyote-<version>-<target>.deb`) bundling `coyote-desktop`, `coyoted`, and `coyote`
+# side-by-side under `/usr/lib/coyote-vault/` with `/usr/bin/{coyote-vault,coyote}` symlinks,
+# FreeDesktop `.desktop` launcher, 512x512 icon, and Apache-2.0 attribution files.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${REPO_ROOT}"
+
+TAURI_CONF="apps/coyote-desktop/src-tauri/tauri.conf.json"
+ICON_PNG="apps/coyote-desktop/src-tauri/icons/icon.png"
+
+APP_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["version"])' "${TAURI_CONF}")"
+
+if [[ "${1:-}" == "--build" ]]; then
+  if [[ "$#" -gt 3 ]]; then
+    printf 'Usage: %s --build [target-triple] [output-dir]\n   or: %s <target-triple> <version-label> <output-dir>\n' "$0" "$0" >&2
+    exit 1
+  fi
+  HOST_TARGET="$(rustc -vV | awk '/^host: / { print $2 }')"
+  TARGET="${2:-${HOST_TARGET}}"
+  VERSION_LABEL="v${APP_VERSION}"
+  OUT_DIR="${3:-target/deb}"
+  printf '==> Building release binaries (coyoted, coyote, coyote-desktop) for %s\n' "${TARGET}"
+  cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${TARGET}"
+  cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${TARGET}"
+  cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${TARGET}"
+elif [[ "$#" -eq 3 ]]; then
+  TARGET="$1"
+  VERSION_LABEL="$2"
+  OUT_DIR="$3"
+else
+  printf 'Usage: %s --build [target-triple] [output-dir]\n   or: %s <target-triple> <version-label> <output-dir>\n' "$0" "$0" >&2
+  exit 1
+fi
+
+case "${TARGET}" in
+  x86_64-unknown-linux-gnu)
+    DEB_ARCH="amd64"
+    ;;
+  aarch64-unknown-linux-gnu)
+    DEB_ARCH="arm64"
+    ;;
+  *)
+    printf 'Error: unsupported Linux Debian packaging target: %s\n' "${TARGET}" >&2
+    exit 1
+    ;;
+esac
+
+if ! command -v dpkg-deb >/dev/null 2>&1; then
+  printf 'Error: dpkg-deb is required to build .deb packages.\n' >&2
+  exit 1
+fi
+
+DESKTOP_BIN="apps/coyote-desktop/src-tauri/target/${TARGET}/release/coyote-desktop"
+DAEMON_BIN="target/${TARGET}/release/coyoted"
+CLI_BIN="target/${TARGET}/release/coyote"
+
+for required_file in "${TAURI_CONF}" "${ICON_PNG}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
+  if [[ ! -f "${required_file}" ]]; then
+    printf 'Error: required packaging input missing: %s\n' "${required_file}" >&2
+    exit 1
+  fi
+done
+
+PRODUCT_NAME="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["productName"])' "${TAURI_CONF}")"
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/coyote-deb.XXXXXX")"
+cleanup() {
+  if [[ -n "${WORK_DIR:-}" && -d "${WORK_DIR}" ]]; then
+    rm -rf "${WORK_DIR}"
+  fi
+}
+trap cleanup EXIT
+
+STAGE_DIR="${WORK_DIR}/pkg"
+LIB_DIR="${STAGE_DIR}/usr/lib/coyote-vault"
+BIN_DIR="${STAGE_DIR}/usr/bin"
+APPS_DIR="${STAGE_DIR}/usr/share/applications"
+ICON_DIR="${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps"
+DOC_DIR="${STAGE_DIR}/usr/share/doc/coyote-vault"
+DEBIAN_DIR="${STAGE_DIR}/DEBIAN"
+
+mkdir -p "${LIB_DIR}" "${BIN_DIR}" "${APPS_DIR}" "${ICON_DIR}" "${DOC_DIR}" "${DEBIAN_DIR}" "${OUT_DIR}"
+
+cp "${DESKTOP_BIN}" "${LIB_DIR}/coyote-desktop"
+cp "${DAEMON_BIN}" "${LIB_DIR}/coyoted"
+cp "${CLI_BIN}" "${LIB_DIR}/coyote"
+chmod 0755 "${LIB_DIR}/coyote-desktop" "${LIB_DIR}/coyoted" "${LIB_DIR}/coyote"
+
+ln -s ../lib/coyote-vault/coyote-desktop "${BIN_DIR}/coyote-vault"
+ln -s ../lib/coyote-vault/coyote "${BIN_DIR}/coyote"
+
+cp "${ICON_PNG}" "${ICON_DIR}/coyote-vault.png"
+cp LICENSE "${DOC_DIR}/copyright"
+cp NOTICE "${DOC_DIR}/NOTICE"
+cp README.md "${DOC_DIR}/README.md"
+chmod 0644 "${ICON_DIR}/coyote-vault.png" "${DOC_DIR}/copyright" "${DOC_DIR}/NOTICE" "${DOC_DIR}/README.md"
+
+cat > "${APPS_DIR}/coyote-vault.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=${PRODUCT_NAME}
+GenericName=Password Manager
+Comment=Zero-knowledge, post-quantum password manager
+Exec=/usr/bin/coyote-vault
+Icon=coyote-vault
+Terminal=false
+Categories=Utility;Security;
+StartupWMClass=coyote-desktop
+Keywords=password;vault;security;totp;ssh;encryption;
+EOF
+chmod 0644 "${APPS_DIR}/coyote-vault.desktop"
+
+INSTALLED_KB="$(du -sk "${STAGE_DIR}/usr" | awk '{ print $1 }')"
+
+cat > "${DEBIAN_DIR}/control" <<EOF
+Package: coyote-vault
+Version: ${APP_VERSION}
+Section: utils
+Priority: optional
+Architecture: ${DEB_ARCH}
+Installed-Size: ${INSTALLED_KB}
+Depends: libc6, libgcc-s1, libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libudev1
+Recommends: libayatana-appindicator3-1 | libappindicator3-1, libsecret-1-0, wl-clipboard | xclip | xsel, xdg-utils, zenity | kdialog
+Maintainer: Mashariq Khan and Coyote Contributors <noreply@github.com>
+Homepage: https://github.com/mashariqk/coyote
+Description: Zero-knowledge, post-quantum password manager
+ Coyote Vault bundles the native desktop app (coyote-desktop),
+ local background daemon (coyoted), and command-line client (coyote)
+ in one package with zero binary juggling.
+EOF
+chmod 0755 "${DEBIAN_DIR}"
+chmod 0644 "${DEBIAN_DIR}/control"
+
+DEB_FILENAME="coyote-${VERSION_LABEL}-${TARGET}.deb"
+DEB_PATH="${OUT_DIR}/${DEB_FILENAME}"
+rm -f "${DEB_PATH}"
+
+printf '==> Building single-file Debian package %s\n' "${DEB_PATH}"
+dpkg-deb --build --root-owner-group "${STAGE_DIR}" "${DEB_PATH}"
+dpkg-deb --info "${DEB_PATH}" >/dev/null
+printf '==> Debian package ready: %s\n' "${DEB_PATH}"

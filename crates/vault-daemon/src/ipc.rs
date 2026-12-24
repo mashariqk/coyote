@@ -187,6 +187,8 @@ struct ServerInner {
     /// skipped unverifiable objects). Promoted into `last_sync_error` when the pass completes so
     /// problems are visible instead of silently swallowed.
     sync_warning: Mutex<Option<&'static str>>,
+    /// Sliding-window timestamps bounding unlocked `VerifyDistressPin` checks (`5` per `60s`).
+    distress_verify_attempts: Mutex<std::collections::VecDeque<Instant>>,
 }
 
 pub struct DaemonServer {
@@ -298,6 +300,7 @@ impl DaemonServer {
             last_synced_unix: AtomicI64::new(0),
             last_sync_error: Mutex::new(None),
             sync_warning: Mutex::new(None),
+            distress_verify_attempts: Mutex::new(std::collections::VecDeque::new()),
         });
         let accept_inner = Arc::clone(&inner);
         let accept_key = Arc::clone(&ipc_key);
@@ -1215,13 +1218,11 @@ fn process_request(
                     .cloned()
                     .collect();
                 let vault_path = lock_session(inner)?.current_vault_path(now)?;
-                let (configured, shreds) = distress::configuration_status(
+                status.distress_pin_configured = distress::configuration_status(
                     &inner.state_dir,
                     inner.keychain.as_ref(),
                     &vault_path,
                 )?;
-                status.distress_pin_configured = configured;
-                status.distress_shreds_vault_headers = shreds;
             }
             Ok(DaemonResponse::Status { status })
         }
@@ -1328,18 +1329,10 @@ fn process_request(
         DaemonRequest::SetDistressPin {
             ref current,
             ref distress_pin,
-            shred_vault_headers,
-        } => Ok(set_distress_pin(
-            inner,
-            current,
-            distress_pin,
-            shred_vault_headers,
-            now,
-        )?),
-        DaemonRequest::VerifyDistressPin {
-            ref current,
-            ref candidate_pin,
-        } => Ok(verify_distress_pin(inner, current, candidate_pin, now)?),
+        } => Ok(set_distress_pin(inner, current, distress_pin, now)?),
+        DaemonRequest::VerifyDistressPin { ref candidate_pin } => {
+            Ok(verify_distress_pin(inner, candidate_pin, now)?)
+        }
         DaemonRequest::ClearDistressPin { ref current } => {
             Ok(clear_distress_pin(inner, current, now)?)
         }
@@ -4160,11 +4153,13 @@ fn sync_bootstrap_profile(inner: &ServerInner) -> BootstrapKdfProfile {
     }
 }
 
+const MAX_DISTRESS_VERIFY_ATTEMPTS_PER_WINDOW: usize = 5;
+const DISTRESS_VERIFY_WINDOW: Duration = Duration::from_secs(60);
+
 fn set_distress_pin(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
     pin: &SensitiveString,
-    shred_vault_headers: bool,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
@@ -4201,11 +4196,13 @@ fn set_distress_pin(
         &vault_path,
         current.master_password.as_str(),
         pin.as_str(),
-        shred_vault_headers,
         kdf_params,
         slots,
         paths,
     )?;
+    if let Ok(mut attempts) = inner.distress_verify_attempts.lock() {
+        attempts.clear();
+    }
     Ok(DaemonResponse::Ack)
 }
 
@@ -4217,17 +4214,38 @@ fn clear_distress_pin(
     let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let (vault_path, _) = lock_session(inner)?.protected_paths(now)?;
     distress::clear_distress_pin(&inner.state_dir, inner.keychain.as_ref(), &vault_path)?;
+    if let Ok(mut attempts) = inner.distress_verify_attempts.lock() {
+        attempts.clear();
+    }
     Ok(DaemonResponse::Ack)
 }
 
 fn verify_distress_pin(
     inner: &Arc<ServerInner>,
-    current: &FactorCredentials,
     candidate_pin: &SensitiveString,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let (vault_path, _) = lock_session(inner)?.protected_paths(now)?;
+    distress::validate_pin(candidate_pin.as_str())?;
+    {
+        let mut attempts = inner
+            .distress_verify_attempts
+            .lock()
+            .map_err(|_| VaultError::Crypto("distress rate-limiter unavailable"))?;
+        while let Some(&front) = attempts.front() {
+            if now.saturating_duration_since(front) >= DISTRESS_VERIFY_WINDOW {
+                attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if attempts.len() >= MAX_DISTRESS_VERIFY_ATTEMPTS_PER_WINDOW {
+            return Err(VaultError::Crypto(
+                "too many Distress PIN checks; wait a minute before trying again",
+            ));
+        }
+        attempts.push_back(now);
+    }
     let matches = distress::verify_remembered_distress_pin(
         &inner.state_dir,
         inner.keychain.as_ref(),
