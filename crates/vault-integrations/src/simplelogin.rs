@@ -435,7 +435,7 @@ fn parse_created_alias_response(
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{Read, Write},
+        io::Write,
         net::TcpListener,
         sync::{Arc, Mutex},
         thread,
@@ -445,7 +445,8 @@ mod tests {
 
     use super::SimpleLoginAliasProvider;
     use crate::{
-        CustomAliasRequest, EmailAliasProvider, RandomAliasKind, http_client::HardenedHttpClient,
+        CustomAliasRequest, EmailAliasProvider, RandomAliasKind,
+        http_client::{HardenedHttpClient, read_test_http_request},
     };
 
     #[test]
@@ -461,9 +462,7 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                let mut req_buf = [0u8; 4096];
-                let n = stream.read(&mut req_buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                let req = read_test_http_request(&mut stream);
                 rec_clone.lock().unwrap().push(req.clone());
                 let first_line = req.lines().next().unwrap_or("");
                 let resp = if first_line.contains("/api/v5/alias/options") {
@@ -486,6 +485,7 @@ mod tests {
                     )
                 };
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
             }
         });
 

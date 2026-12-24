@@ -454,10 +454,78 @@ fn read_bounded_response(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+pub(crate) fn read_test_http_request(stream: &mut std::net::TcpStream) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
+                if let Some(header_end) = buf
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|idx| idx.saturating_add(4))
+                {
+                    let headers =
+                        String::from_utf8_lossy(buf.get(..header_end).unwrap_or_default());
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= header_end.saturating_add(content_length) {
+                        break;
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
-    use super::{is_public_routable_ip, normalize_custom_https_base_url};
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Write,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener},
+        thread,
+        time::Duration,
+    };
+
+    use super::{is_public_routable_ip, normalize_custom_https_base_url, read_test_http_request};
+
+    #[test]
+    fn split_segment_http_mock_reader_waits_for_full_content_length_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let _ = client.set_nodelay(true);
+        let (mut accepted, _) = listener.accept().unwrap();
+        let writer = thread::spawn(move || {
+            let body = br#"{"alias_prefix":"github","signed_suffix":"tok_123"}"#;
+            let headers = format!(
+                "POST /api/v3/alias/custom/new HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            client.write_all(headers.as_bytes()).unwrap();
+            client.flush().unwrap();
+            thread::sleep(Duration::from_millis(20));
+            client.write_all(body).unwrap();
+            client.flush().unwrap();
+        });
+        let full = read_test_http_request(&mut accepted);
+        writer.join().unwrap();
+        assert!(full.contains("\"signed_suffix\":\"tok_123\""));
+    }
 
     #[test]
     fn ssrf_ip_and_origin_validators_block_private_loopback_imds_and_userinfo() {

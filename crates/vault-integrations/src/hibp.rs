@@ -433,12 +433,7 @@ pub fn parse_yyyy_mm_dd_end_of_day_utc(raw: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        sync::Arc,
-        thread,
-    };
+    use std::{io::Write, net::TcpListener, sync::Arc, thread};
 
     use sha1::{Digest, Sha1};
     use uuid::Uuid;
@@ -450,7 +445,7 @@ mod tests {
     };
     use crate::{
         AccountBreachProvider, DomainCheck, IntegrationError, PasswordBreachProvider,
-        http_client::HardenedHttpClient,
+        http_client::{HardenedHttpClient, read_test_http_request},
     };
 
     #[test]
@@ -473,9 +468,7 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                let mut req_buf = [0u8; 2048];
-                let n = stream.read(&mut req_buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let req = read_test_http_request(&mut stream);
                 let first_line = req.lines().next().unwrap_or("");
                 let resp = if first_line.contains(&format!("/range/{pwned_prefix}")) {
                     let body =
@@ -504,6 +497,7 @@ mod tests {
                         .to_owned()
                 };
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
             }
         });
 
