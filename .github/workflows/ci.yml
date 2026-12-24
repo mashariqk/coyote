@@ -147,7 +147,7 @@ jobs:
         # clean-room Apple Silicon macOS test + ARM64/x86_64 cross-compiled packaging builds on tagged releases.
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - name: Checkout SHA-256 repository
         shell: bash
