@@ -22,10 +22,10 @@ Coyote is an open-source, local-first password manager written in Rust. It pairs
 
 ### Install on macOS (`.dmg`), Windows (`-setup.exe`), or Linux (`.deb`)
 Download the single-file desktop installer for your platform from [GitHub Releases](https://github.com/mashariqk/coyote/releases)—each installer bundles **Coyote Vault**, the background daemon (`coyoted`), and the full-hardware `coyote` CLI in one package with zero binary juggling:
-- **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.4-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
-- **macOS (Intel):** `coyote-v0.2.4-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
-- **Windows (x86_64):** `coyote-v0.2.4-x86_64-pc-windows-msvc-setup.exe` (single-file per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
-- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.4-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.4-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, and the desktop launcher)
+- **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.5-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
+- **macOS (Intel):** `coyote-v0.2.5-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
+- **Windows (x86_64):** `coyote-v0.2.5-x86_64-pc-windows-msvc-setup.exe` (single-file per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
+- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.5-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.5-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, and the desktop launcher)
 
 On macOS, to expose the bundled `coyote` CLI on your terminal `PATH`, create a symlink:
 
@@ -151,8 +151,8 @@ Verify downloaded release installers and archives before running:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify coyote-v0.2.4-aarch64-apple-darwin.dmg -R mashariqk/coyote
-gh attestation verify coyote-v0.2.4-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
+gh attestation verify coyote-v0.2.5-aarch64-apple-darwin.dmg -R mashariqk/coyote
+gh attestation verify coyote-v0.2.5-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
 ```
 
 <details>

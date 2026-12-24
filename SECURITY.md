@@ -54,8 +54,8 @@ Download `SHA256SUMS.txt` and the selected `.dmg` installer or CLI archive from 
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify coyote-v0.2.4-aarch64-apple-darwin.dmg -R mashariqk/coyote
-gh attestation verify coyote-v0.2.4-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
+gh attestation verify coyote-v0.2.5-aarch64-apple-darwin.dmg -R mashariqk/coyote
+gh attestation verify coyote-v0.2.5-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
 ```
 
 On macOS, `.dmg` releases are signed with Developer ID Application (Hardened Runtime) and stapled with an Apple notarization ticket (`xcrun stapler validate` / `codesign --verify --deep --strict`). Never run an installer or binary whose checksum, code signature, or provenance verification fails.
