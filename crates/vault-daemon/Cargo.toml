@@ -28,6 +28,7 @@ argon2.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 coyote-vault-core = { path = "../vault-core", version = "0.2.3" }
+coyote-vault-integrations = { path = "../vault-integrations", version = "0.2.3" }
 anyhow.workspace = true
 base64.workspace = true
 clap.workspace = true

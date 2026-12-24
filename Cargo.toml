@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/vault-core", "crates/vault-daemon", "crates/vault-cli"]
+members = [
+    "crates/vault-core",
+    "crates/vault-integrations",
+    "crates/vault-daemon",
+    "crates/vault-cli",
+]
 exclude = ["apps/coyote-desktop/src-tauri"]
 
 [workspace.package]
@@ -20,7 +25,7 @@ x25519-dalek = { version = "3.0", features = ["static_secrets", "zeroize"] }
 ed25519-dalek = { version = "3.0", features = ["zeroize"] }
 subtle = "2.6"
 getrandom = "0.4"
-zeroize = { version = "1.8", features = ["derive"] }
+zeroize = { version = "1.8", features = ["derive", "serde"] }
 secrecy = "0.10"
 region = "4.0"
 rusqlite = { version = "0.42", features = ["bundled"] }

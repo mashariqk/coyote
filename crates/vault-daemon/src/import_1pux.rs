@@ -648,6 +648,7 @@ fn base_record(title: String) -> VaultRecord {
         clocks: None,
         shared_folder: None,
         file: None,
+        integration_settings: None,
     }
 }
 

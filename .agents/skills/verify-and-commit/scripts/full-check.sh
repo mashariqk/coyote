@@ -20,12 +20,45 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p "${CLI_PACKAGE}" --all-targets --no-default-features --locked -- -D warnings
 
+CROSS_STUB_DIR="$(mktemp -d)"
+trap 'rm -rf "${CROSS_STUB_DIR}"' EXIT
+ln -sf /usr/bin/true "${CROSS_STUB_DIR}/llvm-rc"
+cat > "${CROSS_STUB_DIR}/cc-stub" <<'EOF'
+#!/bin/sh
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then : > "$arg"; fi
+  case "$arg" in
+    -Fo*) : > "${arg#-Fo}" ;;
+    /Fo*) : > "${arg#/Fo}" ;;
+    -out:*|/out:*|-OUT:*|/OUT:*) : > "${arg#*:}" ;;
+  esac
+  prev="$arg"
+done
+exit 0
+EOF
+cat > "${CROSS_STUB_DIR}/ar-stub" <<'EOF'
+#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    -out:*|/out:*|-OUT:*|/OUT:*) : > "${arg#*:}" ;;
+    *.a|*.lib) : > "$arg" ;;
+  esac
+done
+exit 0
+EOF
+chmod +x "${CROSS_STUB_DIR}/cc-stub" "${CROSS_STUB_DIR}/ar-stub"
+
 echo "==> [3/10] Cross-target workspace Clippy (Windows, Linux & x86_64 macOS cfg/type gates)"
 for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
   if [ "${cross_target}" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "${cross_target}"; then
     echo "    -> Checking target ${cross_target}"
+    CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
+    CC_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/ar-stub" \
     LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
       cargo clippy --workspace --lib --bins --tests --target "${cross_target}" --locked -- -D warnings
+    CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
+    CC_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/ar-stub" \
     LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
       cargo clippy -p "${CLI_PACKAGE}" --bins --tests --no-default-features --target "${cross_target}" --locked -- -D warnings
   fi
@@ -39,10 +72,9 @@ if [ "x86_64-apple-darwin" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_T
 fi
 if [ "x86_64-pc-windows-msvc" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "x86_64-pc-windows-msvc"; then
   echo "    -> Checking Tauri desktop target x86_64-pc-windows-msvc"
-  WINRES_STUB_DIR="$(mktemp -d)"
-  trap 'rm -rf "${WINRES_STUB_DIR}"' EXIT
-  ln -sf /usr/bin/true "${WINRES_STUB_DIR}/llvm-rc"
-  PATH="${WINRES_STUB_DIR}:${PATH}" LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
+  PATH="${CROSS_STUB_DIR}:${PATH}" \
+  CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
+  LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
     cargo clippy --manifest-path "${TAURI_MANIFEST}" --lib --bins --tests --target x86_64-pc-windows-msvc --locked -- -D warnings
 fi
 

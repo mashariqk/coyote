@@ -885,6 +885,7 @@ fn map_entry(
         clocks: None,
         shared_folder: None,
         file: None,
+        integration_settings: None,
     }
 }
 
@@ -1452,6 +1453,7 @@ mod tests {
             clocks: None,
             shared_folder: None,
             file: None,
+            integration_settings: None,
         };
         let item_id = vault.add_item(&login).unwrap();
         login.password = ENTRY_PASSWORD.into();

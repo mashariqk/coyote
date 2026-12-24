@@ -41,6 +41,147 @@ pub enum RecordKind {
     SharedFolder,
     File,
     PersonalFolder,
+    IntegrationSettings,
+}
+
+/// Fixed singleton record UUID reserved exclusively for [`RecordKind::IntegrationSettings`].
+pub const INTEGRATION_SETTINGS_RECORD_ID: Uuid = Uuid::from_bytes([
+    0x63, 0x6f, 0x79, 0x6f, 0x74, 0x65, 0x49, 0x6e, 0x87, 0x65, 0x73, 0x79, 0x73, 0x74, 0x65, 0x6d,
+]);
+
+/// Integration provider operating mode stored in [`IntegrationSettingsRecord`] and advertised via
+/// declarative daemon capabilities.
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Zeroize,
+)]
+pub enum ProviderMode {
+    #[default]
+    Disabled,
+    PublicDefault,
+    LocalRawDump,
+    Byok,
+    ManagedRelay,
+}
+
+fn default_hibp_rpm_limit() -> u16 {
+    10
+}
+
+fn default_hibp_account_mode() -> ProviderMode {
+    ProviderMode::PublicDefault
+}
+
+/// `DEK`-encrypted synced integration credentials stored inside the singleton
+/// [`INTEGRATION_SETTINGS_RECORD_ID`] row under row-kind-bound `AES-256-GCM` AAD.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationSettingsRecord {
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub simplelogin_mode: ProviderMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplelogin_api_key: Option<Zeroizing<String>>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplelogin_base_url: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simplelogin_default_mailbox_ids: Vec<u64>,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub simplelogin_share_hostname: bool,
+
+    #[zeroize(skip)]
+    #[serde(default = "default_hibp_account_mode")]
+    pub hibp_account_mode: ProviderMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibp_api_key: Option<Zeroizing<String>>,
+    #[zeroize(skip)]
+    #[serde(default = "default_hibp_rpm_limit")]
+    pub hibp_rpm_limit: u16,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_relay_token: Option<Zeroizing<String>>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_relay_base_url: Option<String>,
+}
+
+impl Default for IntegrationSettingsRecord {
+    fn default() -> Self {
+        Self {
+            simplelogin_mode: ProviderMode::Disabled,
+            simplelogin_api_key: None,
+            simplelogin_base_url: None,
+            simplelogin_default_mailbox_ids: Vec::new(),
+            simplelogin_share_hostname: false,
+            hibp_account_mode: ProviderMode::PublicDefault,
+            hibp_api_key: None,
+            hibp_rpm_limit: default_hibp_rpm_limit(),
+            managed_relay_token: None,
+            managed_relay_base_url: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for IntegrationSettingsRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IntegrationSettingsRecord")
+            .field("simplelogin_mode", &self.simplelogin_mode)
+            .field(
+                "simplelogin_api_key",
+                &self.simplelogin_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("simplelogin_base_url", &self.simplelogin_base_url)
+            .field(
+                "simplelogin_default_mailbox_ids",
+                &self.simplelogin_default_mailbox_ids,
+            )
+            .field(
+                "simplelogin_share_hostname",
+                &self.simplelogin_share_hostname,
+            )
+            .field("hibp_account_mode", &self.hibp_account_mode)
+            .field(
+                "hibp_api_key",
+                &self.hibp_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("hibp_rpm_limit", &self.hibp_rpm_limit)
+            .field(
+                "managed_relay_token",
+                &self.managed_relay_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("managed_relay_base_url", &self.managed_relay_base_url)
+            .finish()
+    }
+}
+
+impl IntegrationSettingsRecord {
+    pub fn validate(&self) -> Result<(), VaultError> {
+        let valid_secret = |opt: Option<&Zeroizing<String>>| -> bool {
+            opt.is_none_or(|secret| valid_text(secret.as_str(), 4096, false, false))
+        };
+        if !(1..=6000).contains(&self.hibp_rpm_limit)
+            || self.simplelogin_default_mailbox_ids.len() > 64
+            || !valid_secret(self.simplelogin_api_key.as_ref())
+            || !valid_secret(self.hibp_api_key.as_ref())
+            || !valid_secret(self.managed_relay_token.as_ref())
+            || !valid_optional_text(self.simplelogin_base_url.as_ref(), 2048, false)
+            || !valid_optional_text(self.managed_relay_base_url.as_ref(), 2048, false)
+            || self
+                .simplelogin_base_url
+                .as_ref()
+                .is_some_and(String::is_empty)
+            || self
+                .managed_relay_base_url
+                .as_ref()
+                .is_some_and(String::is_empty)
+        {
+            return Err(VaultError::Crypto("invalid integration settings payload"));
+        }
+        Ok(())
+    }
 }
 
 fn default_revision() -> u64 {
@@ -288,6 +429,8 @@ pub struct VaultRecord {
     pub shared_folder: Option<SharedFolderMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FileMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_settings: Option<IntegrationSettingsRecord>,
 }
 
 impl std::fmt::Debug for VaultRecord {
@@ -313,6 +456,7 @@ impl std::fmt::Debug for VaultRecord {
             .field("clocks", &self.clocks)
             .field("shared_folder", &self.shared_folder)
             .field("file", &self.file)
+            .field("integration_settings", &self.integration_settings)
             .finish()
     }
 }
@@ -498,14 +642,24 @@ impl VaultRecord {
                 || self.favorite
                 || self.personal_folder_id.is_some()
                 || !self.tags.is_empty()
+                || (self.kind != RecordKind::IntegrationSettings
+                    && self.integration_settings.is_some())
             {
                 return Err(invalid_real_payload());
+            }
+            if self.kind == RecordKind::IntegrationSettings {
+                let settings = self
+                    .integration_settings
+                    .as_ref()
+                    .ok_or_else(invalid_real_payload)?;
+                settings.validate().map_err(|_| invalid_real_payload())?;
             }
             return Ok(());
         }
         if !details_match
             || self.shared_folder.is_some()
             || self.file.is_some()
+            || self.integration_settings.is_some()
             || !valid_text(&self.title, MAX_ITEM_TITLE_CHARS, false, false)
             || !valid_text(&self.username, MAX_ITEM_USERNAME_CHARS, true, false)
             || self.password.len() > MAX_ITEM_PASSWORD_BYTES
@@ -618,6 +772,7 @@ impl VaultRecord {
             clocks: None,
             shared_folder: None,
             file: None,
+            integration_settings: None,
         }
     }
 }
@@ -664,6 +819,7 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
         clocks: None,
         shared_folder: None,
         file: None,
+        integration_settings: None,
     })
 }
 
@@ -706,12 +862,21 @@ pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], VaultError> {
         .ok_or(VaultError::AuthenticationFailed)
 }
 
+const RECORD_AAD_CLASS_VAULT_ITEM: u8 = 0x00;
+const RECORD_AAD_CLASS_INTEGRATION_SETTINGS: u8 = 0x06;
+
 fn item_domain_info(id: &Uuid) -> Vec<u8> {
     format!("coyote:v1:cnsa2:item-subkey:{id}").into_bytes()
 }
 
-fn item_aad(id: &Uuid) -> Vec<u8> {
-    format!("coyote:v1:cnsa2:item-aad:{id}").into_bytes()
+fn item_aad(id: &Uuid, record_class: u8) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(48);
+    aad.extend_from_slice(b"coyote:v1:cnsa2:item-aad:");
+    aad.extend_from_slice(&1u32.to_le_bytes());
+    aad.push(record_class);
+    aad.push(0);
+    aad.extend_from_slice(id.as_bytes());
+    aad
 }
 
 pub fn encrypt_record(
@@ -722,6 +887,15 @@ pub fn encrypt_record(
     if record.revision == 0 {
         return Err(VaultError::Serialization);
     }
+    let is_integration = record.kind == RecordKind::IntegrationSettings;
+    if (id == &INTEGRATION_SETTINGS_RECORD_ID) != is_integration {
+        return Err(VaultError::Serialization);
+    }
+    let class = if is_integration {
+        RECORD_AAD_CLASS_INTEGRATION_SETTINGS
+    } else {
+        RECORD_AAD_CLASS_VAULT_ITEM
+    };
     let approx = PAD_BLOCK_SIZE
         .saturating_add(record.title.len())
         .saturating_add(record.username.len())
@@ -730,14 +904,26 @@ pub fn encrypt_record(
     let mut serialized = Zeroizing::new(Vec::with_capacity(approx));
     serde_json::to_writer(&mut *serialized, record).map_err(|_| VaultError::Serialization)?;
     let padded = pad_payload(&serialized)?;
-    aead_seal_with_subkey(dek.expose(), &item_domain_info(id), &padded, &item_aad(id))
+    aead_seal_with_subkey(
+        dek.expose(),
+        &item_domain_info(id),
+        &padded,
+        &item_aad(id, class),
+    )
 }
 
-pub fn decrypt_record(
+/// Decrypts a `vault_items` row under explicit row-class AAD (`expect_integration`), ensuring an
+/// attacker with SQLite write access cannot swap [`RecordKind::IntegrationSettings`] ciphertext
+/// into an ordinary item row (or vice versa) without failing `AES-256-GCM` tag verification.
+pub fn decrypt_record_for_class(
     dek: &LockedKey,
     id: &Uuid,
+    expect_integration: bool,
     envelope: &DerivedAeadEnvelope,
 ) -> Result<VaultRecord, VaultError> {
+    if (id == &INTEGRATION_SETTINGS_RECORD_ID) != expect_integration {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let valid_len = envelope.ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES
         && envelope
             .ciphertext
@@ -747,13 +933,32 @@ pub fn decrypt_record(
     if !valid_len {
         return Err(VaultError::AuthenticationFailed);
     }
-    let padded =
-        aead_open_with_subkey(dek.expose(), &item_domain_info(id), envelope, &item_aad(id))?;
+    let class = if expect_integration {
+        RECORD_AAD_CLASS_INTEGRATION_SETTINGS
+    } else {
+        RECORD_AAD_CLASS_VAULT_ITEM
+    };
+    let padded = aead_open_with_subkey(
+        dek.expose(),
+        &item_domain_info(id),
+        envelope,
+        &item_aad(id, class),
+    )?;
     let plaintext = unpad_payload(&padded)?;
     let record: VaultRecord =
         serde_json::from_slice(plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
-    if record.revision == 0 {
+    if record.revision == 0
+        || (record.kind == RecordKind::IntegrationSettings) != expect_integration
+    {
         return Err(VaultError::AuthenticationFailed);
     }
     Ok(record)
+}
+
+pub fn decrypt_record(
+    dek: &LockedKey,
+    id: &Uuid,
+    envelope: &DerivedAeadEnvelope,
+) -> Result<VaultRecord, VaultError> {
+    decrypt_record_for_class(dek, id, id == &INTEGRATION_SETTINGS_RECORD_ID, envelope)
 }

@@ -125,6 +125,7 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
     for path in [
         root.join("Cargo.toml"),
         root.join("crates/vault-core/Cargo.toml"),
+        root.join("crates/vault-integrations/Cargo.toml"),
         root.join("crates/vault-daemon/Cargo.toml"),
         root.join("crates/vault-cli/Cargo.toml"),
         root.join("apps/coyote-desktop/src-tauri/Cargo.toml"),
@@ -176,6 +177,25 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         root.join("apps/coyote-desktop/src-tauri/deny.toml")
             .is_file()
     );
+    let root_license = fs::read(root.join("LICENSE")).unwrap();
+    let root_notice = fs::read(root.join("NOTICE")).unwrap();
+    for crate_dir_name in [
+        "vault-core",
+        "vault-integrations",
+        "vault-daemon",
+        "vault-cli",
+    ] {
+        assert_eq!(
+            fs::read(root.join("crates").join(crate_dir_name).join("LICENSE")).unwrap(),
+            root_license,
+            "LICENSE drift in crates/{crate_dir_name}"
+        );
+        assert_eq!(
+            fs::read(root.join("crates").join(crate_dir_name).join("NOTICE")).unwrap(),
+            root_notice,
+            "NOTICE drift in crates/{crate_dir_name}"
+        );
+    }
 }
 
 #[test]
@@ -187,6 +207,7 @@ fn test_legacy_sync_recovery_and_device_key_removal_paths_are_absent() {
     let mut paths = Vec::new();
     for directory in [
         "crates/vault-core/src",
+        "crates/vault-integrations/src",
         "crates/vault-daemon/src",
         "crates/vault-cli/src",
         "apps/coyote-desktop/src-tauri/src",
@@ -422,6 +443,14 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             }
         }
     }
+    let integrations_lib =
+        fs::read_to_string(root.join("crates/vault-integrations/src/lib.rs")).unwrap();
+    assert!(integrations_lib.contains("#![forbid(unsafe_code)]"));
+    for path in rust_files(&root.join("crates/vault-integrations/src")) {
+        assert_spdx(&path);
+        let source = fs::read_to_string(&path).unwrap();
+        assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
+    }
     for relative in ["src/lib.rs", "src/main.rs"] {
         let source =
             fs::read_to_string(root.join("apps/coyote-desktop/src-tauri").join(relative)).unwrap();
@@ -629,6 +658,13 @@ fn test_frontend_module_structure_and_consumer_features() {
         "rebuildSearchIndex",
         "size_desc",
         "crypto.getRandomValues",
+        "get_integration_capabilities",
+        "update_integration_settings",
+        "fetch_alias_options",
+        "create_random_alias",
+        "create_custom_alias",
+        "start_breach_audit",
+        "cancel_breach_audit",
     ] {
         assert!(app.contains(feature), "missing frontend feature: {feature}");
     }
@@ -654,6 +690,10 @@ fn test_frontend_module_structure_and_consumer_features() {
         "skip-distress-pin-onboarding",
         "quit-app-completely",
         "sort-files",
+        "alias-popover",
+        "integrations-preferences-card",
+        "check-data-breaches",
+        "breach-audit-pill",
     ] {
         assert!(ids.contains(id), "missing consumer surface: {id}");
     }
@@ -699,6 +739,9 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let daemon_manifest = fs::read_to_string(root.join("crates/vault-daemon/Cargo.toml")).unwrap();
     assert!(daemon_manifest.contains(&format!(
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
+    )));
+    assert!(daemon_manifest.contains(&format!(
+        "coyote-vault-integrations = {{ path = \"../vault-integrations\", version = \"{workspace_version}\" }}"
     )));
     let cli_manifest = fs::read_to_string(root.join("crates/vault-cli/Cargo.toml")).unwrap();
     assert!(cli_manifest.contains(&format!(
@@ -825,6 +868,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         "/AGENTS.md",
         "/deny.toml",
         "/crates/vault-core/",
+        "/crates/vault-integrations/",
         "/crates/vault-daemon/",
         "/crates/vault-cli/",
         "/apps/coyote-desktop/",

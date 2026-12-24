@@ -37,12 +37,12 @@ These ADRs lock the current pre-launch architecture. Read them before proposing 
 **Why NOT the alternative:** Synced wipe tombstones destroy remote recovery data; distinct errors/UI changes expose the distress action; best-effort unverified deletion can fail open.
 **Failure policy:** Unconditionally shred local SQLite cache unlock headers (`vault_header` and `vault_key_slots.wrapped_dek`), retain verifier state until shredding and external daemon cold-lock succeed, then self-destruct it and return opaque authentication failure.
 
-## ADR-006: Explicit Step-Up plus Anti-Harvesting Velocity Guard
+## ADR-006: Explicit Step-Up plus 10-in-10s Pre-Decryption Velocity Guard
 
-**Decision:** Sensitive bulk operations require explicit Step-Up; rapid distinct-item secret access triggers blocking, encrypted forensics, and a fresh-unlock requirement.
-**Why:** Possession of an unlocked/soft-locked UI must not silently authorize a full-vault sweep or high-value credential mutation.
-**Why NOT the alternative:** Unattended-session access or a mere presence prompt is weaker than human credential verification or cryptographic biometric slot re-derivation.
-**Scope:** Lookout and KDBX/1PUX/CSV exports accept verified human or biometric Step-Up; credential, slot, recovery, Distress, shared-folder membership, and personal-to-shared promotion mutations require the non-biometric human path; TOTP and `SecureNote` bodies require explicit reveal/copy.
+**Decision:** Sensitive bulk operations require explicit Step-Up; accessing 10 distinct secret targets within 10 seconds triggers pre-decryption blocking, encrypted forensics for the 9 prior items, and a fresh human unlock requirement while unrevealed metadata browsing remains unrestricted.
+**Why:** Possession of an unlocked/soft-locked UI must not silently authorize a full-vault sweep or high-value credential mutation, while ordinary Inspector browsing (`GetItem { reveal: false }`) must never trigger false-positive lockouts.
+**Why NOT the alternative:** Unattended-session access or a mere presence prompt is weaker than human credential verification or cryptographic biometric slot re-derivation; decrypting target #10 before checking velocity exposes an extra secret, and counting unrevealed Inspector clicks punishes normal human navigation.
+**Scope:** Lookout (plus opt-in Lookout data-breach checks) and KDBX/1PUX/CSV exports accept verified human or biometric Step-Up; credential, slot, recovery, Distress, shared-folder membership, and personal-to-shared promotion mutations require the non-biometric human path; TOTP and `SecureNote` bodies require explicit reveal/copy.
 
 ## ADR-007: Thin Tauri bridge and vanilla WebView
 
@@ -80,3 +80,9 @@ These ADRs lock the current pre-launch architecture. Read them before proposing 
 **Decision:** Make Distress header shredding unconditional and `VerifyDistressPin` a rate-limited (`5`/`60s`), single-input unlocked check with no Master Password field; gate `[data-vault-only]` sections inside `Preferences` (`Cmd+,` / `Ctrl+,`) to unlocked sessions; and run menu-bar/tray `Quick Access` and `Mini Window` in dedicated `contentProtected` auxiliary Tauri windows with Rust-validated `open_item_url`.
 **Why:** Mounting a second password prompt inside `Verify Remembered PIN` ran triple Argon2id and allowed a user typing their remembered Distress PIN into both fields to accidentally wipe their vault; keeping `main` hidden during Quick Access provides focused item/browser/mini-window workflows without exposing the 3-pane workspace.
 **Why NOT the alternative:** Optional header-shred checkboxes leave seized caches vulnerable to physical `.key` backups without helping `CYQ1` clean-device recovery, showing vault security tabs while locked flashes broken state, and opening `main` behind Quick Access or embedding `http://`/`https://` strings in WebView UI violates focus and CSP guardrails.
+
+## ADR-013: Open-core integration providers, synced `IntegrationSettingsRecord` vs. local preferences, and `2s` procedural tray cue
+
+**Decision:** Store cross-device integration API keys in a 512-byte-padded, row-class-AAD-bound singleton `RecordKind::IntegrationSettings` while keeping `hibp_raw_dump_path` and `keep_in_background` in private `0600` local preferences; isolate outbound HTTPS (`rustls`, zero redirects, SSRF-guarded DNS) and zero-`mmap` positioned-read HIBP raw dumps behind declarative `coyote-vault-integrations` traits and `IntegrationCapabilities`; and drive a `0%`-idle-CPU `2s` `#F59E0B` procedural `64x64` tray ring sweep from `WatchVaultActivity`.
+**Why:** Syncing host filesystem paths across macOS/Windows/Linux breaks peers, projecting raw API keys over IPC or `if is_paid` forks pollutes UI/core boundaries, `mmap` risks `SIGBUS` crashes on truncated/disconnected external drives, and a quiet 2-second peripheral tray ring surfaces real-time secret access without noisy OS notification banners.
+**Why NOT the alternative:** Unbound record AAD permits SQLite row-swap disclosure of API keys as item fields, HTTP redirects on custom SimpleLogin hosts can leak `Authentication` headers cross-origin, polling `Status` for tray animation wastes CPU and resets idle timers, and `connect-src` in the WebView would violate Coyote's offline UI boundary.

@@ -5653,7 +5653,7 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
         .unwrap();
 
     let mut ids = Vec::new();
-    for idx in 1..=7 {
+    for idx in 1..=11 {
         let id = match client
             .request(&DaemonRequest::AddItem {
                 title: format!("Target Service {idx}"),
@@ -5715,6 +5715,34 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
         _ => unreachable!(),
     };
 
+    // Non-secret operations (`ListItems` and `GetItem { reveal: false }`) across all 11 items
+    // neither increment `WatchVaultActivity.seq` nor count toward `HarvestMonitor`.
+    client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap();
+    for item_id in &ids {
+        client
+            .request(&DaemonRequest::GetItem {
+                id: *item_id,
+                reveal: false,
+            })
+            .unwrap();
+    }
+    let initial_activity = match client
+        .request(&DaemonRequest::WatchVaultActivity {
+            since_seq: 0,
+            known_unlocked: true,
+            timeout_ms: 0,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultActivity { activity } => activity,
+        _ => unreachable!(),
+    };
+    assert!(initial_activity.unlocked);
+    assert_eq!(initial_activity.seq, 0);
+    assert!(!initial_activity.locked_by_harvest_guard);
+
     for _ in 0..4 {
         client
             .request(&DaemonRequest::GetItem {
@@ -5745,8 +5773,22 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
         .request(&DaemonRequest::GetFileBytes { file_id: file_b })
         .unwrap();
 
-    // Accessing distinct items #2..=#5 (bringing distinct secret subjects to 5) still succeeds.
-    for item_id in &ids[1..5] {
+    // 18 single-item secret reads incremented `seq` to 18 without locking.
+    let single_item_activity = match client
+        .request(&DaemonRequest::WatchVaultActivity {
+            since_seq: 0,
+            known_unlocked: true,
+            timeout_ms: 50,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultActivity { activity } => activity,
+        _ => unreachable!(),
+    };
+    assert_eq!(single_item_activity.seq, 18);
+
+    // Accessing distinct items #2..=#9 (bringing distinct secret subjects to 9) still succeeds.
+    for item_id in &ids[1..9] {
         assert!(matches!(
             client
                 .request_detailed(&DaemonRequest::CopyItemSecret {
@@ -5757,16 +5799,51 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
             DaemonResponse::SecretValue { .. }
         ));
     }
+    let pre_trip_activity = match client
+        .request(&DaemonRequest::WatchVaultActivity {
+            since_seq: 18,
+            known_unlocked: true,
+            timeout_ms: 50,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultActivity { activity } => activity,
+        _ => unreachable!(),
+    };
+    assert_eq!(pre_trip_activity.seq, 26);
+    assert!(pre_trip_activity.unlocked);
 
-    // Item #6 within the 10s burst window trips HarvestLocked BEFORE returning item #6's secret!
-    let sixth_err = client
+    // Park a background watcher on `WatchVaultActivity` and verify target #10 within 10s trips
+    // `HarvestLocked` BEFORE decrypting item #10 and wakes the parked watcher immediately.
+    let watcher_client = DaemonClient::connect(&directory.path().join("runtime")).unwrap();
+    let watch_handle = std::thread::spawn(move || {
+        match watcher_client
+            .request(&DaemonRequest::WatchVaultActivity {
+                since_seq: 26,
+                known_unlocked: true,
+                timeout_ms: 5_000,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultActivity { activity } => activity,
+            _ => unreachable!(),
+        }
+    });
+    std::thread::sleep(Duration::from_millis(40));
+
+    let tenth_err = client
         .request_detailed(&DaemonRequest::CopyItemSecret {
-            id: ids[5],
+            id: ids[9],
             field: CopySecretField::PrimarySecret,
         })
         .err()
-        .expect("sixth distinct item in burst window must cold-lock");
-    assert_eq!(sixth_err.kind(), Some(DaemonErrorKind::HarvestLocked));
+        .expect("tenth distinct item in 10s burst window must cold-lock");
+    assert_eq!(tenth_err.kind(), Some(DaemonErrorKind::HarvestLocked));
+
+    let tripped_activity = watch_handle.join().unwrap();
+    assert!(!tripped_activity.unlocked);
+    assert_eq!(tripped_activity.seq, 0);
+    assert!(tripped_activity.locked_by_harvest_guard);
 
     // Verify immediate ColdLocked state, non-sensitive lock reason, and hidden incidents while locked.
     let locked_status = match client.request(&DaemonRequest::Status).unwrap() {
@@ -5789,16 +5866,14 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
     assert!(unlocked_status.last_lock_reason.is_none());
     assert_eq!(unlocked_status.unacknowledged_harvest_incidents.len(), 1);
     let incident = &unlocked_status.unacknowledged_harvest_incidents[0];
-    assert_eq!(incident.blocked_target_id, ids[5]);
-    assert_eq!(
-        incident.blocked_target_title.as_deref(),
-        Some("Target Service 6")
-    );
+    assert_eq!(incident.blocked_target_id, ids[9]);
+    // Item #10 was blocked BEFORE decryption, so its encrypted title was never read into RAM.
+    assert!(incident.blocked_target_title.is_none());
     assert!(
         incident
             .exposed_items
             .iter()
-            .all(|item| item.id != ids[5] && item.id != ids[6])
+            .all(|item| item.id != ids[9] && item.id != ids[10])
     );
     assert!(incident.exposed_items.iter().any(|item| item.id == ids[1]));
 
@@ -6676,6 +6751,7 @@ fn test_background_sync_surfaces_corrupt_objects_retries_transient_io_and_comple
                 personal_folder_id: None,
                 tags: Vec::new(),
                 trashed_at_unix: None,
+                integration_settings: None,
             },
         })
         .collect::<Vec<_>>();
@@ -8079,7 +8155,7 @@ fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
     initialize(&client, directory.path());
 
     let mut note_ids = Vec::new();
-    for idx in 0..7usize {
+    for idx in 0..24usize {
         let id = match client
             .request(&DaemonRequest::AddItem {
                 title: format!("Secret Note {idx}"),
@@ -8104,8 +8180,7 @@ fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
         note_ids.push(id);
     }
 
-    // 7 unrevealed GetItem calls on SecureNote count only as MetadataScrape (< 20 threshold), NOT
-    // tripping the 6-item SecretBurst guard during ordinary list browsing.
+    // 24 unrevealed GetItem calls on SecureNote never touch HarvestMonitor or WatchVaultActivity.
     for id in &note_ids {
         let view = match client
             .request(&DaemonRequest::GetItem {
@@ -8120,8 +8195,8 @@ fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
         assert!(view.notes.is_none());
     }
 
-    // Revealing/copying 6 distinct SecureNotes in rapid succession MUST trip SecretBurst cold-lock!
-    for (idx, id) in note_ids.iter().take(5).enumerate() {
+    // Revealing/copying 10 distinct SecureNotes in rapid succession MUST trip SecretBurst cold-lock!
+    for (idx, id) in note_ids.iter().take(9).enumerate() {
         if idx % 2 == 0 {
             client
                 .request(&DaemonRequest::RevealItemSecret {
@@ -8138,12 +8213,12 @@ fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
                 .unwrap();
         }
     }
-    let sixth = client.request_detailed(&DaemonRequest::RevealItemSecret {
-        id: note_ids[5],
+    let tenth = client.request_detailed(&DaemonRequest::RevealItemSecret {
+        id: note_ids[9],
         field: CopySecretField::PrimarySecret,
     });
     assert!(matches!(
-        sixth,
+        tenth,
         Err(DaemonClientError::Remote {
             kind: DaemonErrorKind::HarvestLocked,
             ..
@@ -9123,4 +9198,298 @@ fn os_activity_idle_provider_keeps_background_session_unlocked_while_active_and_
     };
     assert_eq!(updated_status.idle_timeout_secs, 1200);
     assert_eq!(updated_status.max_lifetime_secs, 28_800);
+}
+
+#[test]
+fn integration_settings_sync_without_raw_key_projection_and_raw_dump_breach_audit_caches_and_excludes_trash()
+ {
+    use coyote_vault_daemon::protocol::{BreachAuditPhase, ProviderMode, StepUpAuth};
+
+    let dir = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(dir.path());
+    let (profile_a, _slot_id, recovery_qr) = initialize_full(&client, dir.path());
+
+    // Build a deterministic monolithic raw HIBP dump outside `data_dir` and `state_dir`.
+    // SHA-1("password") = 5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8
+    // SHA-1("123456")   = 7C4A8D09CA3762AF61E59520943DC26494F8941B
+    let dump_dir = dir.path().join("external-dumps");
+    fs::create_dir_all(&dump_dir).unwrap();
+    let pwned_pwd = "password";
+    let clean_pwd = "unique-clean-passphrase-2026";
+    let trashed_pwned_pwd = "123456";
+    let sha1_lines = [
+        "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8:4242\r\n",
+        "7C4A8D09CA3762AF61E59520943DC26494F8941B:9001\r\n",
+    ];
+    let raw_dump_path = dump_dir.join("pwnedpasswords.txt");
+    fs::write(&raw_dump_path, sha1_lines.concat()).unwrap();
+
+    // Forbidden SSRF URLs and raw-dump paths inside `data_dir` / `state_dir` are rejected.
+    assert!(
+        client
+            .request(&DaemonRequest::UpdateIntegrationSettings {
+                simplelogin_mode: ProviderMode::Byok,
+                simplelogin_api_key: Some(SensitiveString::new("sl-secret-key")),
+                clear_simplelogin_key: false,
+                simplelogin_base_url: Some("http://app.simplelogin.io".into()),
+                simplelogin_default_mailbox_ids: vec![7],
+                simplelogin_share_hostname: false,
+                hibp_account_mode: ProviderMode::Disabled,
+                hibp_api_key: None,
+                clear_hibp_key: false,
+                hibp_rpm_limit: 10,
+                hibp_raw_dump_path: None,
+                clear_hibp_raw_dump_path: false,
+            })
+            .is_err()
+    );
+    let sneaky_inside_data = profile_a.data_dir.join("sneaky-dump.txt");
+    fs::write(&sneaky_inside_data, sha1_lines.concat()).unwrap();
+    assert!(
+        client
+            .request(&DaemonRequest::UpdateIntegrationSettings {
+                simplelogin_mode: ProviderMode::Disabled,
+                simplelogin_api_key: None,
+                clear_simplelogin_key: false,
+                simplelogin_base_url: None,
+                simplelogin_default_mailbox_ids: Vec::new(),
+                simplelogin_share_hostname: false,
+                hibp_account_mode: ProviderMode::Disabled,
+                hibp_api_key: None,
+                clear_hibp_key: false,
+                hibp_rpm_limit: 10,
+                hibp_raw_dump_path: Some(sneaky_inside_data.clone()),
+                clear_hibp_raw_dump_path: false,
+            })
+            .is_err()
+    );
+    fs::remove_file(&sneaky_inside_data).unwrap();
+
+    // Scheme-free `"app.simplelogin.io"` normalizes to `"https://app.simplelogin.io"` and
+    // capabilities project booleans without leaking raw API keys.
+    let caps = match client
+        .request(&DaemonRequest::UpdateIntegrationSettings {
+            simplelogin_mode: ProviderMode::Byok,
+            simplelogin_api_key: Some(SensitiveString::new("sl-secret-api-key-999")),
+            clear_simplelogin_key: false,
+            simplelogin_base_url: Some("app.simplelogin.io/".into()),
+            simplelogin_default_mailbox_ids: vec![11, 22],
+            simplelogin_share_hostname: false,
+            hibp_account_mode: ProviderMode::Disabled,
+            hibp_api_key: Some(SensitiveString::new("hibp-secret-key-888")),
+            clear_hibp_key: false,
+            hibp_rpm_limit: 15,
+            hibp_raw_dump_path: Some(raw_dump_path.clone()),
+            clear_hibp_raw_dump_path: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::IntegrationCapabilities { ref capabilities } => capabilities.clone(),
+        _ => unreachable!(),
+    };
+    let serialized_caps = serde_json::to_string(&caps).unwrap();
+    assert!(!serialized_caps.contains("sl-secret-api-key-999"));
+    assert!(!serialized_caps.contains("hibp-secret-key-888"));
+    assert!(caps.can_generate_aliases);
+    assert!(caps.has_simplelogin_key);
+    assert!(caps.has_hibp_key);
+    assert!(caps.local_raw_dump_configured);
+    assert_eq!(
+        caps.simplelogin_base_url.as_deref(),
+        Some("https://app.simplelogin.io")
+    );
+    assert_eq!(caps.simplelogin_default_mailbox_ids, vec![11, 22]);
+    assert_eq!(caps.hibp_rpm_limit, 15);
+
+    // Add 1 active pwned login, 1 active clean login, and 1 trashed pwned login.
+    let pwned_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Leaked Login".into(),
+            username: "alice@example.org".into(),
+            password: SensitiveString::new(pwned_pwd),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: Some("https://service.example.org".into()),
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let _clean_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Clean Login".into(),
+            username: "bob@example.org".into(),
+            password: SensitiveString::new(clean_pwd),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let trashed_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Trashed Leaked Login".into(),
+            username: "trash@example.org".into(),
+            password: SensitiveString::new(trashed_pwned_pwd),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    client
+        .request(&DaemonRequest::TrashItem { id: trashed_id })
+        .unwrap();
+
+    // `StartBreachAudit` without Step-Up before `AuditLookout` is rejected with `StepUpRequired`.
+    let no_auth_err = client
+        .request_detailed(&DaemonRequest::StartBreachAudit {
+            auth: None,
+            force_refresh: true,
+        })
+        .err()
+        .unwrap();
+    assert_eq!(no_auth_err.kind(), Some(DaemonErrorKind::StepUpRequired));
+
+    // Authorize Lookout once via human Step-Up, then run `StartBreachAudit` with `auth: None`.
+    client
+        .request(&DaemonRequest::AuditLookout {
+            auth: StepUpAuth::HumanCredentials {
+                credentials: credentials(dir.path()),
+            },
+        })
+        .unwrap();
+    client
+        .request(&DaemonRequest::StartBreachAudit {
+            auth: None,
+            force_refresh: true,
+        })
+        .unwrap();
+
+    let mut final_status = None;
+    for _ in 0..80 {
+        let st = match client
+            .request(&DaemonRequest::GetBreachAuditStatus)
+            .unwrap()
+        {
+            DaemonResponse::BreachAuditStatus { ref status } => status.clone(),
+            _ => unreachable!(),
+        };
+        if !st.running {
+            final_status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let completed = final_status.expect("breach audit should finish promptly against raw dump");
+    assert_eq!(completed.phase, BreachAuditPhase::Completed);
+    assert_eq!(completed.compromised_passwords, 1);
+    assert_eq!(completed.findings.len(), 1);
+    assert_eq!(completed.findings[0].item_id, pwned_id);
+    assert_eq!(completed.findings[0].pwned_password_count, 4242);
+
+    // Rotating `pwned_id`'s password invalidates its `password_hmac_tag` immediately!
+    client
+        .request(&DaemonRequest::UpdateItem {
+            id: pwned_id,
+            title: "Leaked Login".into(),
+            username: "alice@example.org".into(),
+            password: Some(SensitiveString::new("RotatedFreshSafePassword!2026")),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: Some("https://service.example.org".into()),
+            notes: None,
+            keep_existing_notes: false,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            step_up_auth: None,
+        })
+        .unwrap();
+    let after_rotate = match client
+        .request(&DaemonRequest::GetBreachAuditStatus)
+        .unwrap()
+    {
+        DaemonResponse::BreachAuditStatus { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(after_rotate.compromised_passwords, 0);
+    assert!(after_rotate.findings.is_empty());
+
+    // Sync Device A's blind pool and connect Device B: synced `IntegrationSettingsRecord` arrives
+    // on Device B, while machine-local `hibp_raw_dump_path` stays strictly local to Device A!
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+
+    let dir_b = TempDir::new().unwrap();
+    let _server_b = DaemonServer::start(
+        config(dir_b.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client_b = crate::client(dir_b.path());
+    client_b
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Peer Device B".into()),
+            data_dir: profile_a.data_dir.clone(),
+            recovery_qr_code: SensitiveString::new(recovery_qr.as_str()),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            remember_in_keychain: false,
+            keyfile_path: Some(dir_b.path().join("vault.key")),
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let caps_b = match client_b
+        .request(&DaemonRequest::GetIntegrationCapabilities)
+        .unwrap()
+    {
+        DaemonResponse::IntegrationCapabilities { ref capabilities } => capabilities.clone(),
+        _ => unreachable!(),
+    };
+    assert!(caps_b.has_simplelogin_key);
+    assert!(caps_b.has_hibp_key);
+    assert!(caps_b.can_generate_aliases);
+    assert_eq!(caps_b.simplelogin_default_mailbox_ids, vec![11, 22]);
+    assert!(!caps_b.local_raw_dump_configured);
+    assert!(caps_b.hibp_raw_dump_path.is_none());
 }

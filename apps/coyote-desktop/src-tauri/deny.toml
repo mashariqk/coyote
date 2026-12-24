@@ -57,6 +57,7 @@ multiple-versions = "deny"
 wildcards = "deny"
 skip = [
     { name = "base64", version = "0.21", reason = "Required by Tauri swift-rs alongside Coyote's base64 0.23." },
+    { name = "getrandom", version = "0.2", reason = "Required by rustls -> ring alongside Coyote's getrandom 0.4." },
     { name = "getrandom", version = "0.3", reason = "Required by Tauri's dirs chain alongside Coyote's getrandom 0.4." },
     { name = "miniz_oxide", version = "0.8", reason = "Required by Tauri's PNG/ICO chain alongside flate2's miniz_oxide 0.9." },
     { name = "syn", version = "2.0", reason = "Required by existing proc-macro transitive dependencies alongside syn 3.0." },

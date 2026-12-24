@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 pub use coyote_vault_core::{
-    envelope::{CustomFieldKind, ItemType},
+    envelope::{CustomFieldKind, ItemType, ProviderMode},
     lookout::{CompromisedItemRef, HarvestIncident, HarvestTriggerReason, SecretAccessKind},
     pqc::RecipientKeyBundle,
 };
@@ -18,11 +18,26 @@ use coyote_vault_core::{
     recovery_qr::{RECOVERY_QR_CODE_CHARS, inspect_recovery_qr},
     storage::FORMAT_VERSION,
 };
+pub use coyote_vault_integrations::{
+    AliasMailboxOption, AliasOptions, AliasRecommendation, AliasSuffixOption, CreatedAlias,
+    IntegrationCapabilities, RandomAliasKind,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const DAEMON_PROTOCOL_REVISION: u32 = 1;
+/// Maximum long-poll wait duration accepted by `WatchVaultActivity` (`25` seconds).
+pub const MAX_ACTIVITY_WATCH_TIMEOUT_MS: u64 = 25_000;
+
+/// Non-secret vault activity counter snapshot driving the `2s` system-tray amber ring sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivitySnapshotView {
+    pub unlocked: bool,
+    pub seq: u64,
+    pub locked_by_harvest_guard: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -629,6 +644,48 @@ pub struct ExportVaultReportView {
 pub type LookoutReportView = coyote_vault_core::lookout::LookoutReport;
 pub type OnePuxImportReportView = crate::import_1pux::OnePuxImportReport;
 
+/// Progress phase of an opt-in Lookout data-breach check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreachAuditPhase {
+    Idle,
+    CheckingPasswords,
+    CheckingSiteCatalog,
+    CheckingAccounts,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// Non-secret breach intelligence findings projected for a single active vault item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ItemBreachFindingView {
+    #[zeroize(skip)]
+    pub item_id: Uuid,
+    pub pwned_password_count: u64,
+    pub site_breach_names: Vec<String>,
+    pub account_breach_names: Vec<String>,
+    pub checked_at_unix: i64,
+}
+
+/// Live progress and cached results of Lookout's opt-in data-breach check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct BreachAuditStatusView {
+    pub running: bool,
+    #[zeroize(skip)]
+    pub phase: BreachAuditPhase,
+    pub completed_steps: usize,
+    pub total_steps: usize,
+    pub checked_at_unix: Option<i64>,
+    pub compromised_passwords: usize,
+    pub breached_sites: usize,
+    pub breached_accounts: usize,
+    pub error_message: Option<String>,
+    pub findings: Vec<ItemBreachFindingView>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeySlotView {
@@ -970,6 +1027,54 @@ pub enum DaemonRequest {
     CompactTombstones {
         max_age_ms: u64,
     },
+    WatchVaultActivity {
+        since_seq: u64,
+        known_unlocked: bool,
+        timeout_ms: u64,
+    },
+    GetIntegrationCapabilities,
+    UpdateIntegrationSettings {
+        simplelogin_mode: ProviderMode,
+        simplelogin_api_key: Option<SensitiveString>,
+        #[serde(default)]
+        clear_simplelogin_key: bool,
+        simplelogin_base_url: Option<String>,
+        #[serde(default)]
+        simplelogin_default_mailbox_ids: Vec<u64>,
+        simplelogin_share_hostname: bool,
+        hibp_account_mode: ProviderMode,
+        hibp_api_key: Option<SensitiveString>,
+        #[serde(default)]
+        clear_hibp_key: bool,
+        hibp_rpm_limit: u16,
+        #[serde(default)]
+        hibp_raw_dump_path: Option<PathBuf>,
+        #[serde(default)]
+        clear_hibp_raw_dump_path: bool,
+    },
+    FetchAliasOptions {
+        url_or_host: Option<String>,
+        title: Option<String>,
+    },
+    CreateRandomAlias {
+        kind: RandomAliasKind,
+        note: Option<String>,
+    },
+    CreateCustomAlias {
+        alias_prefix: String,
+        signed_suffix: String,
+        #[serde(default)]
+        mailbox_ids: Vec<u64>,
+        note: Option<String>,
+    },
+    StartBreachAudit {
+        #[serde(default)]
+        auth: Option<StepUpAuth>,
+        #[serde(default)]
+        force_refresh: bool,
+    },
+    GetBreachAuditStatus,
+    CancelBreachAudit,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1133,6 +1238,21 @@ pub enum DaemonResponse {
     },
     DistressPinVerified {
         matches: bool,
+    },
+    VaultActivity {
+        activity: ActivitySnapshotView,
+    },
+    IntegrationCapabilities {
+        capabilities: IntegrationCapabilities,
+    },
+    AliasOptions {
+        options: AliasOptions,
+    },
+    AliasCreated {
+        created: CreatedAlias,
+    },
+    BreachAuditStatus {
+        status: BreachAuditStatusView,
     },
     Ack,
     Shutdown,
@@ -1380,6 +1500,36 @@ impl Drop for DaemonRequest {
                 auth.zeroize();
                 kdbx_password.zeroize();
             }
+            Self::UpdateIntegrationSettings {
+                simplelogin_api_key,
+                simplelogin_base_url,
+                hibp_api_key,
+                ..
+            } => {
+                simplelogin_api_key.zeroize();
+                simplelogin_base_url.zeroize();
+                hibp_api_key.zeroize();
+            }
+            Self::FetchAliasOptions { url_or_host, title } => {
+                url_or_host.zeroize();
+                title.zeroize();
+            }
+            Self::CreateRandomAlias { note, .. } => {
+                note.zeroize();
+            }
+            Self::CreateCustomAlias {
+                alias_prefix,
+                signed_suffix,
+                note,
+                ..
+            } => {
+                alias_prefix.zeroize();
+                signed_suffix.zeroize();
+                note.zeroize();
+            }
+            Self::StartBreachAudit { auth, .. } => {
+                auth.zeroize();
+            }
             Self::Status
             | Self::ListProfiles
             | Self::InspectProfile { .. }
@@ -1417,7 +1567,11 @@ impl Drop for DaemonRequest {
             | Self::SetItemFavorite { .. }
             | Self::Import1PuxFromPath { .. }
             | Self::CompactDataDirectory
-            | Self::CompactTombstones { .. } => {}
+            | Self::CompactTombstones { .. }
+            | Self::WatchVaultActivity { .. }
+            | Self::GetIntegrationCapabilities
+            | Self::GetBreachAuditStatus
+            | Self::CancelBreachAudit => {}
         }
     }
 }
@@ -1517,6 +1671,9 @@ impl Drop for DaemonResponse {
                 fingerprint.zeroize();
             }
             Self::Lookout { report } => report.zeroize(),
+            Self::AliasOptions { options } => options.zeroize(),
+            Self::AliasCreated { created } => created.zeroize(),
+            Self::BreachAuditStatus { status } => status.zeroize(),
             Self::SecretValue { value } => value.zeroize(),
             Self::RecoveryKitRotated { profile, qr } => {
                 profile.display_name.zeroize();
@@ -1545,6 +1702,8 @@ impl Drop for DaemonResponse {
             | Self::VaultExported { .. }
             | Self::DataDirectoryCompacted { .. }
             | Self::DistressPinVerified { .. }
+            | Self::VaultActivity { .. }
+            | Self::IntegrationCapabilities { .. }
             | Self::Ack
             | Self::Shutdown => {}
         }

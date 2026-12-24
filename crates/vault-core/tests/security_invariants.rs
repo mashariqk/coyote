@@ -108,6 +108,7 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         clocks: None,
         shared_folder: None,
         file: None,
+        integration_settings: None,
     }
 }
 
@@ -2398,6 +2399,7 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
             required_upgrade_object_bytes: None,
         }),
         file: None,
+        integration_settings: None,
     };
     let a_record = folder_record(&bob_grant, 1);
     let b_record = folder_record(&carol_grant, 2);
@@ -2677,6 +2679,7 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
             content_hlc: attack_hlc,
             local_storage: None,
         }),
+        integration_settings: None,
     };
     let forged = forge_shared_bundle(
         folder_id,
@@ -4933,6 +4936,7 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
                 content_hlc: ts(1, 1),
                 local_storage: None,
             }),
+            integration_settings: None,
         }
     };
 
@@ -7138,6 +7142,126 @@ fn sync_batch_reassembly_enforces_aggregate_memory_budget_and_merges_across_pass
         return Err(VaultError::Crypto(
             "multi-pass budgeted sync merge did not converge all complete groups cleanly",
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn integration_settings_roundtrip_512b_padding_and_aad_swap_rejection() -> Result<(), VaultError> {
+    use coyote_vault_core::envelope::{
+        INTEGRATION_SETTINGS_RECORD_ID, IntegrationSettingsRecord, ProviderMode,
+        decrypt_record_for_class,
+    };
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let path_a = dir.path().join("integrations-a.vault");
+    let path_b = dir.path().join("integrations-b.vault");
+    let pw = password(OLD_PASSWORD);
+
+    let (mut vault_a, keyfile_text) = init_result_vault(&path_a, OLD_PASSWORD)?;
+    let keyfile = derive_keyfile_slices_factor(&[keyfile_text.as_bytes()])?;
+    let (mut vault_b, _keyfile_b) = bootstrap_peer_vault(&mut vault_a, &path_b, OLD_PASSWORD)?;
+
+    let item_id = vault_a.add_item(&record("GitHub", "alice@example.com", "Sup3rS3cret!2026"))?;
+    assert_eq!(
+        vault_a.integration_settings()?,
+        IntegrationSettingsRecord::default()
+    );
+
+    let configured = IntegrationSettingsRecord {
+        simplelogin_mode: ProviderMode::Byok,
+        simplelogin_api_key: Some(zeroize::Zeroizing::new("sl_live_test_secret_key".into())),
+        simplelogin_base_url: Some("https://alias.example.org".into()),
+        simplelogin_default_mailbox_ids: vec![42, 99],
+        simplelogin_share_hostname: false,
+        hibp_account_mode: ProviderMode::Byok,
+        hibp_api_key: Some(zeroize::Zeroizing::new("hibp_live_test_secret_key".into())),
+        hibp_rpm_limit: 15,
+        managed_relay_token: None,
+        managed_relay_base_url: None,
+    };
+    let rev = vault_a.set_integration_settings(configured.clone())?;
+    assert_eq!(rev, 1);
+    assert_eq!(vault_a.integration_settings()?, configured);
+    // System singleton record must never appear in item summaries or be accessible via get_item.
+    assert_eq!(vault_a.list_summaries()?.len(), 1);
+    assert!(matches!(
+        vault_a.get_item(&INTEGRATION_SETTINGS_RECORD_ID),
+        Err(VaultError::ItemNotFound(_))
+    ));
+
+    // Verify 512-byte padded ciphertext size parity (512 + 16-byte GCM tag = 528 bytes) and
+    // zero plaintext API key leakage on disk.
+    let raw_db = fs::read(&path_a).map_err(VaultError::Io)?;
+    assert!(
+        !raw_db
+            .windows(b"sl_live_test_secret_key".len())
+            .any(|w| w == b"sl_live_test_secret_key")
+    );
+    assert!(
+        !raw_db
+            .windows(b"hibp_live_test_secret_key".len())
+            .any(|w| w == b"hibp_live_test_secret_key")
+    );
+
+    // Verify blind-pool delta synchronization propagates IntegrationSettingsRecord across devices.
+    let delta = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected dirty integration delta"))?;
+    vault_a.commit_sync_delta(&delta.token)?;
+    let _ = vault_b.merge_sync_frames_isolated(&delta.frames, &BTreeMap::new())?;
+    assert_eq!(vault_b.integration_settings()?, configured);
+
+    // Verify row-kind AAD binding:
+    // 1. Direct class mismatch on the same envelope fails AES-256-GCM authentication.
+    let dek = LockedKey::generate()?;
+    let mut sys_rec = record("", "", "");
+    sys_rec.kind = RecordKind::IntegrationSettings;
+    sys_rec.url = None;
+    sys_rec.notes = None;
+    sys_rec.integration_settings = Some(configured.clone());
+    let sys_env = encrypt_record(&dek, &INTEGRATION_SETTINGS_RECORD_ID, &sys_rec)?;
+    assert_eq!(sys_env.ciphertext.len(), PAD_BLOCK_SIZE + 16);
+    assert_authentication_failed(decrypt_record_for_class(&dek, &item_id, false, &sys_env));
+    assert_authentication_failed(decrypt_record_for_class(
+        &dek,
+        &INTEGRATION_SETTINGS_RECORD_ID,
+        false,
+        &sys_env,
+    ));
+
+    // 2. Swapping the SQLite ciphertext/nonce/salt from `INTEGRATION_SETTINGS_RECORD_ID` into
+    // `item_id` inside `vault_items` fails closed with `AuthenticationFailed`.
+    drop(vault_a);
+    {
+        let conn = Connection::open(&path_a).map_err(|_| VaultError::Serialization)?;
+        let (salt, nonce, ct): (Vec<u8>, Vec<u8>, Vec<u8>) = conn
+            .query_row(
+                "SELECT record_salt, nonce, ciphertext FROM vault_items WHERE id = ?1",
+                rusqlite::params![INTEGRATION_SETTINGS_RECORD_ID.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|_| VaultError::Serialization)?;
+        conn.execute(
+            "UPDATE vault_items SET record_salt = ?2, nonce = ?3, ciphertext = ?4 WHERE id = ?1",
+            rusqlite::params![item_id.to_string(), salt, nonce, ct],
+        )
+        .map_err(|_| VaultError::Serialization)?;
+    }
+    let reopened = Vault::open_with_factors(
+        &path_a,
+        UnlockFactors {
+            master_password: &pw,
+            keyfile_factor: &keyfile,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    );
+    match reopened {
+        Err(VaultError::AuthenticationFailed) => {}
+        Ok(vault) => assert_authentication_failed(vault.get_item(&item_id)),
+        Err(other) => return Err(other),
     }
     Ok(())
 }

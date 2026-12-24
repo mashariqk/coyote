@@ -6054,6 +6054,7 @@ fn make_record(
         clocks: None,
         shared_folder: None,
         file: None,
+        integration_settings: None,
     })
 }
 

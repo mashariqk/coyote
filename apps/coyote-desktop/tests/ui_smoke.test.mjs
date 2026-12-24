@@ -1683,6 +1683,139 @@ function createTauriHarness(doc) {
         };
       case "check_risky_keyfile_path":
         return null;
+      case "get_integration_capabilities":
+        return {
+          capabilities: state.integrationCapabilities || {
+            password_breach_mode: "PublicDefault",
+            account_breach_mode: "PublicDefault",
+            email_alias_mode: "Disabled",
+            can_generate_aliases: false,
+            has_simplelogin_key: false,
+            has_hibp_key: false,
+            local_raw_dump_configured: false,
+            supported_alias_modes: ["Disabled", "Byok"],
+            supported_account_modes: ["Disabled", "PublicDefault", "Byok"],
+            simplelogin_base_url: null,
+            simplelogin_default_mailbox_ids: [],
+            simplelogin_share_hostname: false,
+            hibp_rpm_limit: 10,
+            hibp_raw_dump_path: null,
+          },
+        };
+      case "update_integration_settings": {
+        const prev = state.integrationCapabilities || {};
+        const hasSl = args.clearSimpleloginKey
+          ? false
+          : Boolean(args.simpleloginApiKey) || Boolean(prev.has_simplelogin_key);
+        const hasHibp = args.clearHibpKey
+          ? false
+          : Boolean(args.hibpApiKey) || Boolean(prev.has_hibp_key);
+        const rawPath = args.clearHibpRawDumpPath ? null : (args.hibpRawDumpPath || prev.hibp_raw_dump_path || null);
+        const slMode = args.simpleloginMode === "Byok" && hasSl ? "Byok" : "Disabled";
+        const accMode = args.hibpAccountMode === "Byok" && hasHibp ? "Byok" : (args.hibpAccountMode || "PublicDefault");
+        state.integrationCapabilities = {
+          password_breach_mode: rawPath ? "LocalRawDump" : "PublicDefault",
+          account_breach_mode: accMode,
+          email_alias_mode: slMode,
+          can_generate_aliases: slMode === "Byok",
+          has_simplelogin_key: hasSl,
+          has_hibp_key: hasHibp,
+          local_raw_dump_configured: Boolean(rawPath),
+          supported_alias_modes: ["Disabled", "Byok"],
+          supported_account_modes: ["Disabled", "PublicDefault", "Byok"],
+          simplelogin_base_url: args.simpleloginBaseUrl || null,
+          simplelogin_default_mailbox_ids: args.simpleloginDefaultMailboxIds || [],
+          simplelogin_share_hostname: Boolean(args.simpleloginShareHostname),
+          hibp_rpm_limit: Number(args.hibpRpmLimit || 10),
+          hibp_raw_dump_path: rawPath,
+        };
+        return { capabilities: state.integrationCapabilities };
+      }
+      case "fetch_alias_options":
+        return {
+          options: state.aliasOptionsMock || {
+            can_create: true,
+            prefix_suggestion: "github",
+            suffixes: [
+              {
+                suffix: "@alias.example.org",
+                signed_suffix: "signed_tok_1",
+                is_custom: true,
+                is_premium: true,
+              },
+            ],
+            mailboxes: [
+              { id: 7, email: "me@example.org", is_default: true, verified: true },
+              { id: 9, email: "work@example.org", is_default: false, verified: true },
+            ],
+            recommendation: {
+              alias: "github.reuse@alias.example.org",
+              hostname: "github.com",
+            },
+          },
+        };
+      case "create_random_alias":
+        return {
+          created: {
+            alias: args.kind === "uuid" ? "4e0f2a@alias.example.org" : "amber.coyote@alias.example.org",
+            id: 101,
+          },
+        };
+      case "create_custom_alias":
+        return {
+          created: {
+            alias: `${args.aliasPrefix}@alias.example.org`,
+            id: 102,
+          },
+        };
+      case "start_breach_audit":
+        state.breachAuditStatus = state.nextBreachAuditStatus || {
+          running: true,
+          phase: "checking_accounts",
+          completed_steps: 1,
+          total_steps: 3,
+          checked_at_unix: 1700009000,
+          compromised_passwords: 1,
+          breached_sites: 1,
+          breached_accounts: 0,
+          error_message: null,
+          findings: [
+            {
+              item_id: state.items[0].id,
+              pwned_password_count: 1337,
+              site_breach_names: ["ExampleCorp 2025"],
+              account_breach_names: [],
+              checked_at_unix: 1700009000,
+            },
+          ],
+        };
+        return { status: state.breachAuditStatus };
+      case "get_breach_audit_status":
+        return {
+          status: state.breachAuditStatus || {
+            running: false,
+            phase: "idle",
+            completed_steps: 0,
+            total_steps: 0,
+            checked_at_unix: null,
+            compromised_passwords: 0,
+            breached_sites: 0,
+            breached_accounts: 0,
+            error_message: null,
+            findings: [],
+          },
+        };
+      case "cancel_breach_audit":
+        state.breachAuditStatus = {
+          ...(state.breachAuditStatus || {}),
+          running: false,
+          phase: "cancelled",
+          completed_steps: 0,
+          total_steps: 0,
+          error_message: null,
+          findings: state.breachAuditStatus?.findings || [],
+        };
+        return { status: state.breachAuditStatus };
       default:
         throw new Error(`Unhandled Tauri invoke command in smoke test: ${cmd}`);
     }
@@ -2986,6 +3119,107 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   byId("quit-app-completely").click();
   await harness.flushAsync();
   assert.equal(harness.calls.filter((c) => c.cmd === "quit_application").length, quitBefore + 2);
+
+  // 6b. Login Composer Alias Popover, Draft-Preserving Integrations Setup, and Lookout Breach Checks
+  assert.ok(
+    byId("unlock-harvest-banner").textContent.includes("Locked automatically due to rapid bulk secret access")
+  );
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  byId("new-item").click();
+  document.querySelector('[data-new-type="login"]').click();
+  assert.equal(byId("item-form").hidden, false);
+  byId("item-title").value = "GitHub Unsaved Draft";
+  byId("item-url").value = "github.com";
+  byId("item-password").value = "DraftSecret!2026";
+
+  // Clicking Alias while unconfigured redirects to Preferences -> Integrations WITHOUT losing the unsaved draft!
+  byId("open-alias-popover").click();
+  await harness.flushAsync();
+  assert.equal(byId("security-view").hidden, false);
+  assert.equal(byId("preferences-draft-return-bar").hidden, false);
+  assert.equal(byId("integrations-preferences-card").hidden, false);
+  assert.equal(byId("pref-sl-mode").value, "Byok");
+  byId("pref-sl-api-key").value = "sl-live-test-key";
+  byId("pref-sl-base-url").value = "app.simplelogin.io";
+  byId("pref-hibp-password-source").value = "raw_dump";
+  byId("pref-hibp-password-source").dispatchEvent(new DomEvent("change"));
+  harness.state.nextDialogFile = "/Users/test/Dumps/pwnedpasswords.txt";
+  byId("choose-hibp-dump-file").click();
+  await harness.flushAsync();
+  assert.equal(byId("pref-hibp-raw-dump-display").value, "~/Dumps/pwnedpasswords.txt");
+  byId("integrations-settings-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+
+  // Automatically returned to Vault view with the unsaved #item-form draft 100% preserved!
+  assert.equal(byId("vault-view").hidden, false);
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-title").value, "GitHub Unsaved Draft");
+  assert.equal(byId("item-password").value, "DraftSecret!2026");
+
+  // Open Alias popover now that SimpleLogin is configured: Escape closes popover BEFORE closing #item-form!
+  byId("open-alias-popover").click();
+  await harness.flushAsync();
+  assert.equal(byId("alias-popover").hidden, false);
+  assert.equal(byId("alias-recommendation-box").hidden, false);
+  assert.equal(byId("alias-custom-prefix").value, "github");
+  document.dispatchEvent(new DomEvent("keydown", { key: "Escape" }));
+  assert.equal(byId("alias-popover").hidden, true, "Escape must close #alias-popover first");
+  assert.equal(byId("item-form").hidden, false, "Escape on #alias-popover must NOT discard #item-form");
+
+  // 1-click recommendation reuse, random word alias, custom alias, and quota banner handling
+  byId("open-alias-popover").click();
+  await harness.flushAsync();
+  byId("use-recommended-alias").click();
+  assert.equal(byId("item-username").value, "github.reuse@alias.example.org");
+  assert.equal(byId("alias-popover").hidden, true);
+
+  byId("open-alias-popover").click();
+  await harness.flushAsync();
+  byId("create-random-word-alias").click();
+  await harness.flushAsync();
+  assert.equal(byId("item-username").value, "amber.coyote@alias.example.org");
+
+  byId("open-alias-popover").click();
+  await harness.flushAsync();
+  byId("alias-custom-prefix").value = "gh.custom";
+  byId("create-custom-alias-btn").click();
+  await harness.flushAsync();
+  assert.equal(byId("item-username").value, "gh.custom@alias.example.org");
+
+  harness.state.aliasOptionsMock = {
+    can_create: false,
+    prefix_suggestion: "github",
+    suffixes: [],
+    mailboxes: [],
+    recommendation: null,
+  };
+  byId("open-alias-popover").click();
+  await harness.flushAsync();
+  assert.equal(byId("alias-quota-banner").hidden, false);
+  assert.equal(byId("create-random-word-alias").disabled, true);
+  byId("close-alias-popover").click();
+  byId("cancel-item").click();
+
+  // Lookout opt-in Check Data Breaches + cancellable progress pill + breach metric cards
+  document.querySelector('[data-view="lookout"]').click();
+  await harness.flushAsync();
+  byId("run-lookout").click();
+  byId("lookout-use-password").click();
+  byId("current-password").value = "correct horse battery staple";
+  byId("step-up-lookout-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("step-up-lookout-modal").hidden, true);
+
+  byId("check-data-breaches").click();
+  await harness.flushAsync();
+  assert.equal(byId("breach-audit-pill").hidden, false);
+  assert.ok(byId("lookout-metrics").textContent.includes("Breached Passwords"));
+  assert.ok(byId("lookout-results").textContent.includes("1,337"));
+  byId("cancel-breach-audit").click();
+  await harness.flushAsync();
+  assert.equal(byId("breach-audit-pill").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "cancel_breach_audit"));
 
   // 7. Out-of-order async list_items race guard: an in-flight list_items resolving after tray lock cannot repopulate items
   let resolveDelayedItems;

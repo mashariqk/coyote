@@ -15,9 +15,9 @@
 //!   expiry immediately drop `SoftCapsule` and force `ColdLocked`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -40,9 +40,8 @@ use crate::{
     biometrics::{BiometricProvider, unlock_with_biometric_slot_for_session},
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
     keychain::{KeychainProvider, SimulatedKeychainProvider},
-    profiles::VaultProfileEntry,
-    profiles::resolve_with_existing_ancestor,
-    protocol::{DaemonStatus, LockReasonView, SensitiveString, SessionState},
+    profiles::{VaultProfileEntry, resolve_with_existing_ancestor},
+    protocol::{ActivitySnapshotView, DaemonStatus, LockReasonView, SensitiveString, SessionState},
 };
 
 /// Default inactivity timeout before auto-locking once machine activity ceases (`20` minutes).
@@ -295,34 +294,143 @@ impl SessionStamp {
     }
 }
 
-/// Sliding-window velocity thresholds guarding unlocked sessions against automated vault harvesting
-/// (such as a compromised browser extension or hijacked client enumerating secrets sequentially).
+/// Lock-free-of-`Session` condition-variable notifier waking long-polling `WatchVaultActivity`
+/// clients whenever a monitored secret read occurs or the session transitions between unlocked and
+/// locked states.
+#[derive(Default)]
+pub struct VaultActivityNotifier {
+    state: Mutex<ActivityState>,
+    cv: Condvar,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ActivityState {
+    unlocked: bool,
+    seq: u64,
+    locked_by_harvest_guard: bool,
+    shutdown: bool,
+}
+
+impl ActivityState {
+    fn snapshot(self) -> ActivitySnapshotView {
+        ActivitySnapshotView {
+            unlocked: self.unlocked,
+            seq: self.seq,
+            locked_by_harvest_guard: self.locked_by_harvest_guard,
+        }
+    }
+}
+
+impl VaultActivityNotifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> ActivitySnapshotView {
+        self.state
+            .lock()
+            .map(|guard| guard.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn on_unlock(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.unlocked = true;
+            guard.seq = 0;
+            guard.locked_by_harvest_guard = false;
+            self.cv.notify_all();
+        }
+    }
+
+    pub fn on_secret_access(&self) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.unlocked
+        {
+            guard.seq = guard.seq.saturating_add(1);
+            self.cv.notify_all();
+        }
+    }
+
+    pub fn on_lock(&self, by_harvest_guard: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            let changed = guard.unlocked
+                || guard.seq != 0
+                || guard.locked_by_harvest_guard != by_harvest_guard;
+            guard.unlocked = false;
+            guard.seq = 0;
+            guard.locked_by_harvest_guard = by_harvest_guard;
+            if changed {
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    pub fn on_shutdown(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.shutdown = true;
+            guard.unlocked = false;
+            guard.seq = 0;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Parks the calling thread (without holding `Session`'s mutex) until `unlocked != known_unlocked`,
+    /// `seq != since_seq`, `locked_by_harvest_guard` triggers, shutdown begins, or `timeout` elapses.
+    pub fn wait_for_change(
+        &self,
+        since_seq: u64,
+        known_unlocked: bool,
+        timeout: Duration,
+    ) -> ActivitySnapshotView {
+        let Ok(mut guard) = self.state.lock() else {
+            return ActivitySnapshotView::default();
+        };
+        let has_change = |st: &ActivityState| -> bool {
+            st.shutdown
+                || st.unlocked != known_unlocked
+                || st.seq != since_seq
+                || (!known_unlocked && st.locked_by_harvest_guard && since_seq != 0)
+        };
+        if has_change(&guard) || timeout.is_zero() {
+            return guard.snapshot();
+        }
+        let deadline = Instant::now() + timeout;
+        while !has_change(&guard) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let Ok((next_guard, wait_res)) = self.cv.wait_timeout(guard, remaining) else {
+                return ActivitySnapshotView::default();
+            };
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        guard.snapshot()
+    }
+}
+
+/// Sliding-window velocity threshold guarding unlocked sessions against automated bulk secret
+/// harvesting (`10` distinct secret targets within `10s` by default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AntiHarvestPolicy {
-    /// Short burst window for secret reads (`reveal: true`, `CopyItemSecret`, `RevealItemSecret`,
-    /// `GenerateTotp`, `GetPasswordHistory`, `GetFileBytes`, `SaveFileToPath`).
+    /// Rolling burst window for secret-bearing reads (`GetItem { reveal: true }`,
+    /// `CopyItemSecret`, `RevealItemSecret`, `GenerateTotp`, `GetPasswordHistory`,
+    /// `GetFileBytes`, `SaveFileToPath`).
     pub secret_burst_window: Duration,
-    /// Distinct logical items accessed inside `secret_burst_window` that trigger cold lock (`0` disables).
+    /// Distinct logical secret targets accessed inside `secret_burst_window` that trigger an
+    /// immediate pre-decryption cold lock (`0` disables; default `10`).
     pub secret_burst_distinct_items: usize,
-    /// Sustained window catching throttled low-and-slow secret harvesting.
-    pub secret_sustained_window: Duration,
-    /// Distinct logical items accessed inside `secret_sustained_window` that trigger cold lock (`0` disables).
-    pub secret_sustained_distinct_items: usize,
-    /// Short burst window for unrevealed inspector reads (`GetItem { reveal: false }`).
-    pub metadata_burst_window: Duration,
-    /// Distinct logical items scraped inside `metadata_burst_window` that trigger cold lock (`0` disables).
-    pub metadata_burst_distinct_items: usize,
 }
 
 impl Default for AntiHarvestPolicy {
     fn default() -> Self {
         Self {
             secret_burst_window: Duration::from_secs(10),
-            secret_burst_distinct_items: 6,
-            secret_sustained_window: Duration::from_secs(60),
-            secret_sustained_distinct_items: 12,
-            metadata_burst_window: Duration::from_secs(5),
-            metadata_burst_distinct_items: 20,
+            secret_burst_distinct_items: 10,
         }
     }
 }
@@ -339,10 +447,21 @@ impl From<VaultError> for MonitoredAccessError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SecretTargetKind {
+    Item,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct HarvestKey {
+    kind: SecretTargetKind,
+    id: Uuid,
+}
+
 struct HarvestAccessEvent {
     at: Instant,
     at_unix: i64,
-    subject_id: Uuid,
     record_id: Uuid,
     title: String,
     item_type: Option<ItemType>,
@@ -358,142 +477,74 @@ impl Drop for HarvestAccessEvent {
 
 #[derive(Default)]
 struct HarvestMonitor {
-    secret_events: VecDeque<HarvestAccessEvent>,
-    metadata_events: VecDeque<HarvestAccessEvent>,
+    secret_events: BTreeMap<HarvestKey, HarvestAccessEvent>,
 }
 
 impl HarvestMonitor {
-    fn push_coalesced(queue: &mut VecDeque<HarvestAccessEvent>, event: HarvestAccessEvent) {
-        if let Some(pos) = queue.iter().position(|existing| {
-            existing.record_id == event.record_id && existing.access_kind == event.access_kind
-        }) {
-            let _ = queue.remove(pos);
-        }
-        while queue.len() >= MAX_HARVEST_QUEUE_EVENTS {
-            let _ = queue.pop_front();
-        }
-        queue.push_back(event);
+    fn prune_expired(&mut self, now: Instant, window: Duration) {
+        self.secret_events
+            .retain(|_, ev| now.saturating_duration_since(ev.at) <= window);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn evaluate_and_record(
+    /// Evaluates whether accessing `target` would reach `policy.secret_burst_distinct_items`
+    /// inside `policy.secret_burst_window`. Runs **before** decrypting target #10 so target #10's
+    /// ciphertext is never opened when the threshold trips.
+    fn check_before_decrypt(
         &mut self,
         policy: AntiHarvestPolicy,
         now: Instant,
         now_unix: i64,
-        subject_id: Uuid,
-        record_id: Uuid,
-        title: String,
-        item_type: Option<ItemType>,
-        is_file: bool,
-        access_kind: SecretAccessKind,
+        target: HarvestKey,
+        blocked_record_id: Uuid,
+        blocked_title: Option<String>,
     ) -> Result<(), HarvestIncident> {
-        let max_secret_window = policy
-            .secret_burst_window
-            .max(policy.secret_sustained_window);
-        while self
-            .secret_events
-            .front()
-            .is_some_and(|ev| now.saturating_duration_since(ev.at) > max_secret_window)
-        {
-            self.secret_events.pop_front();
-        }
-        while self
-            .metadata_events
-            .front()
-            .is_some_and(|ev| now.saturating_duration_since(ev.at) > policy.metadata_burst_window)
-        {
-            self.metadata_events.pop_front();
-        }
-
-        if access_kind == SecretAccessKind::MetadataScrape {
-            if policy.metadata_burst_distinct_items > 0 {
-                let mut subjects = BTreeSet::new();
-                for ev in &self.metadata_events {
-                    subjects.insert(ev.subject_id);
-                }
-                subjects.insert(subject_id);
-                if subjects.len() >= policy.metadata_burst_distinct_items {
-                    let exposed = self
-                        .collect_exposed(self.metadata_events.iter().chain(&self.secret_events));
-                    return Err(build_harvest_incident(
-                        now_unix,
-                        HarvestTriggerReason::MetadataBurst,
-                        policy.metadata_burst_window,
-                        exposed,
-                        record_id,
-                        title,
-                    ));
-                }
-            }
-            Self::push_coalesced(
-                &mut self.metadata_events,
-                HarvestAccessEvent {
-                    at: now,
-                    at_unix: now_unix,
-                    subject_id,
-                    record_id,
-                    title,
-                    item_type,
-                    is_file,
-                    access_kind,
-                },
-            );
-            return Ok(());
-        }
-
-        if policy.secret_burst_distinct_items > 0 {
-            let mut burst_subjects = BTreeSet::new();
-            for ev in &self.secret_events {
-                if now.saturating_duration_since(ev.at) <= policy.secret_burst_window {
-                    burst_subjects.insert(ev.subject_id);
-                }
-            }
-            burst_subjects.insert(subject_id);
-            if burst_subjects.len() >= policy.secret_burst_distinct_items {
-                let exposed = self.collect_exposed(self.secret_events.iter().filter(|ev| {
-                    now.saturating_duration_since(ev.at) <= policy.secret_burst_window
-                }));
+        self.prune_expired(now, policy.secret_burst_window);
+        if policy.secret_burst_distinct_items > 0 && !self.secret_events.contains_key(&target) {
+            let prospective_distinct = self.secret_events.len().saturating_add(1);
+            if prospective_distinct >= policy.secret_burst_distinct_items {
+                let exposed = self.collect_exposed();
                 return Err(build_harvest_incident(
                     now_unix,
                     HarvestTriggerReason::SecretBurst,
                     policy.secret_burst_window,
                     exposed,
-                    record_id,
-                    title,
+                    blocked_record_id,
+                    blocked_title,
                 ));
             }
         }
+        Ok(())
+    }
 
-        if policy.secret_sustained_distinct_items > 0 {
-            let mut sustained_subjects = BTreeSet::new();
-            for ev in &self.secret_events {
-                if now.saturating_duration_since(ev.at) <= policy.secret_sustained_window {
-                    sustained_subjects.insert(ev.subject_id);
-                }
-            }
-            sustained_subjects.insert(subject_id);
-            if sustained_subjects.len() >= policy.secret_sustained_distinct_items {
-                let exposed = self.collect_exposed(self.secret_events.iter().filter(|ev| {
-                    now.saturating_duration_since(ev.at) <= policy.secret_sustained_window
-                }));
-                return Err(build_harvest_incident(
-                    now_unix,
-                    HarvestTriggerReason::SecretSustained,
-                    policy.secret_sustained_window,
-                    exposed,
-                    record_id,
-                    title,
-                ));
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn record_decrypted(
+        &mut self,
+        policy: AntiHarvestPolicy,
+        now: Instant,
+        now_unix: i64,
+        target: HarvestKey,
+        record_id: Uuid,
+        title: String,
+        item_type: Option<ItemType>,
+        is_file: bool,
+        access_kind: SecretAccessKind,
+    ) {
+        self.prune_expired(now, policy.secret_burst_window);
+        if !self.secret_events.contains_key(&target)
+            && self.secret_events.len() >= MAX_HARVEST_QUEUE_EVENTS
+            && let Some(oldest_key) = self
+                .secret_events
+                .iter()
+                .min_by_key(|(_, ev)| ev.at)
+                .map(|(k, _)| *k)
+        {
+            self.secret_events.remove(&oldest_key);
         }
-
-        Self::push_coalesced(
-            &mut self.secret_events,
+        self.secret_events.insert(
+            target,
             HarvestAccessEvent {
                 at: now,
                 at_unix: now_unix,
-                subject_id,
                 record_id,
                 title,
                 item_type,
@@ -501,13 +552,11 @@ impl HarvestMonitor {
                 access_kind,
             },
         );
-        Ok(())
     }
 
-    fn collect_exposed<'a>(
-        &self,
-        events: impl Iterator<Item = &'a HarvestAccessEvent>,
-    ) -> Vec<CompromisedItemRef> {
+    fn collect_exposed(&self) -> Vec<CompromisedItemRef> {
+        let mut events: Vec<&HarvestAccessEvent> = self.secret_events.values().collect();
+        events.sort_by_key(|ev| (ev.at, ev.record_id));
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
         for ev in events {
@@ -533,7 +582,7 @@ fn build_harvest_incident(
     window: Duration,
     exposed_items: Vec<CompromisedItemRef>,
     blocked_id: Uuid,
-    blocked_title: String,
+    blocked_title: Option<String>,
 ) -> HarvestIncident {
     let mut random_bytes = [0u8; 16];
     let incident_id = if getrandom::fill(&mut random_bytes).is_ok() {
@@ -549,7 +598,7 @@ fn build_harvest_incident(
         window_seconds,
         exposed_items,
         blocked_target_id: blocked_id,
-        blocked_target_title: Some(blocked_title),
+        blocked_target_title: blocked_title,
         acknowledged_at_unix: None,
     }
 }
@@ -578,6 +627,7 @@ enum State {
         hard_max_lifetime: Duration,
         soft_capsule: Option<SoftCapsule>,
         harvest_monitor: HarvestMonitor,
+        lookout_step_up_verified: bool,
     },
 }
 
@@ -596,6 +646,7 @@ pub struct Session {
     hardware_factory: Arc<dyn HardwareProviderFactory>,
     keychain: Arc<dyn KeychainProvider>,
     idle_provider: Arc<dyn SystemIdleProvider>,
+    activity_notifier: Arc<VaultActivityNotifier>,
 }
 
 impl Session {
@@ -659,6 +710,28 @@ impl Session {
             hardware_factory,
             keychain,
             idle_provider: Arc::new(SimulatedIdleProvider::new()),
+            activity_notifier: Arc::new(VaultActivityNotifier::new()),
+        }
+    }
+
+    /// Installs a shared [`VaultActivityNotifier`] held outside `Session`'s mutex for
+    /// long-polling `WatchVaultActivity` listeners.
+    pub fn set_activity_notifier(&mut self, notifier: Arc<VaultActivityNotifier>) {
+        self.activity_notifier = notifier;
+    }
+
+    /// Returns a clone of the session's shared [`VaultActivityNotifier`].
+    pub fn activity_notifier(&self) -> Arc<VaultActivityNotifier> {
+        Arc::clone(&self.activity_notifier)
+    }
+
+    fn sync_notifier_locked_if_needed(&self) {
+        if !matches!(self.state, State::Unlocked { .. }) {
+            let by_harvest = matches!(
+                self.last_lock_reason,
+                Some(LockReasonView::HarvestGuard { .. })
+            );
+            self.activity_notifier.on_lock(by_harvest);
         }
     }
 
@@ -727,6 +800,7 @@ impl Session {
         };
         if expired {
             self.state = State::ColdLocked;
+            self.sync_notifier_locked_if_needed();
             return;
         }
         if let State::Unlocked {
@@ -776,6 +850,7 @@ impl Session {
         } else {
             self.state = State::ColdLocked;
         }
+        self.sync_notifier_locked_if_needed();
     }
 
     /// Builds a baseline [`DaemonStatus`] snapshot after enforcing timeouts.
@@ -1108,7 +1183,9 @@ impl Session {
             hard_max_lifetime: self.hard_max_lifetime,
             soft_capsule,
             harvest_monitor: HarvestMonitor::default(),
+            lookout_step_up_verified: false,
         };
+        self.activity_notifier.on_unlock();
         Ok((slot_id, item_count))
     }
 
@@ -1131,6 +1208,7 @@ impl Session {
             )
         {
             self.state = State::ColdLocked;
+            self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
         }
         if !matches!(
@@ -1187,6 +1265,7 @@ impl Session {
                 || has_default_profile_key
         };
         if !has_enrolled_biometric || !disk_keyfiles_intact || !backing_key_intact {
+            self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
         }
         let profile_id = profile.profile_id;
@@ -1208,6 +1287,7 @@ impl Session {
             } else {
                 self.biometric_locked_profiles.insert(profile_id);
             }
+            self.sync_notifier_locked_if_needed();
             return Err(error);
         }
         let outcome = (|| {
@@ -1281,12 +1361,16 @@ impl Session {
                 hard_max_lifetime,
                 soft_capsule: new_capsule,
                 harvest_monitor: HarvestMonitor::default(),
+                lookout_step_up_verified: false,
             };
             Ok((slot_id, item_count))
         })();
-        if outcome.is_err() {
+        if outcome.is_ok() {
+            self.activity_notifier.on_unlock();
+        } else {
             self.biometric_locked_profiles.insert(profile_id);
             self.state = State::ColdLocked;
+            self.sync_notifier_locked_if_needed();
         }
         outcome
     }
@@ -1297,6 +1381,7 @@ impl Session {
         if !allow_soft_lock {
             if matches!(self.state, State::SoftLocked { .. }) {
                 self.state = State::ColdLocked;
+                self.sync_notifier_locked_if_needed();
             } else {
                 self.clear_soft_capsule();
             }
@@ -1382,6 +1467,39 @@ impl Session {
         }
     }
 
+    /// Returns the active `VaultProfileEntry` only while `Unlocked` without touching user activity.
+    pub fn active_profile_background(&mut self, now: Instant) -> Option<VaultProfileEntry> {
+        self.enforce_timeouts(now);
+        match &self.state {
+            State::Unlocked { profile, .. } => Some(profile.clone()),
+            State::SoftLocked { .. } | State::ColdLocked => None,
+        }
+    }
+
+    /// Records that the user completed Step-Up authorization for Lookout during this unlock session.
+    pub fn mark_lookout_step_up_verified(&mut self, now: Instant) {
+        self.enforce_timeouts(now);
+        if let State::Unlocked {
+            lookout_step_up_verified,
+            ..
+        } = &mut self.state
+        {
+            *lookout_step_up_verified = true;
+        }
+    }
+
+    /// Checks whether Lookout Step-Up authorization was already completed during this unlock session.
+    pub fn is_lookout_step_up_verified(&mut self, now: Instant) -> bool {
+        self.enforce_timeouts(now);
+        matches!(
+            self.state,
+            State::Unlocked {
+                lookout_step_up_verified: true,
+                ..
+            }
+        )
+    }
+
     /// Returns the active or soft-locked `VaultProfileEntry`.
     pub fn active_profile(&mut self, now: Instant) -> Result<VaultProfileEntry, VaultError> {
         self.enforce_timeouts(now);
@@ -1410,12 +1528,14 @@ impl Session {
         } else {
             self.state = State::ColdLocked;
         }
+        self.sync_notifier_locked_if_needed();
         self.state()
     }
 
-    /// Evaluates anti-harvesting velocity bounds before returning an item record or secret; if
-    /// tripped, persists encrypted incident forensics into `SlotsManifest` and immediately
-    /// transitions to `ColdLocked` (dropping both `Vault` and `SoftCapsule`) without returning data.
+    /// Evaluates anti-harvesting velocity bounds **before** decrypting target #10; if tripped,
+    /// persists encrypted incident forensics for the prior items into `SlotsManifest`, wakes
+    /// `VaultActivityNotifier` (`unlocked: false, seq: 0, locked_by_harvest_guard: true`), and
+    /// immediately transitions to `ColdLocked` (dropping both `Vault` and `SoftCapsule`).
     pub fn with_vault_monitored_item<T>(
         &mut self,
         now: Instant,
@@ -1426,6 +1546,10 @@ impl Session {
     ) -> Result<T, MonitoredAccessError> {
         self.enforce_timeouts(now);
         let policy = self.anti_harvest_policy;
+        let target = HarvestKey {
+            kind: SecretTargetKind::Item,
+            id: item_id,
+        };
         let State::Unlocked {
             vault,
             harvest_monitor,
@@ -1436,32 +1560,36 @@ impl Session {
                 VaultError::AuthenticationFailed,
             ));
         };
-        let record = vault.get_item(&item_id)?;
-        if let Err(incident) = harvest_monitor.evaluate_and_record(
-            policy,
-            now,
-            now_unix,
-            item_id,
-            item_id,
-            record.title.clone(),
-            Some(record.item_type),
-            false,
-            access_kind,
-        ) {
-            drop(record);
+        if let Err(incident) =
+            harvest_monitor.check_before_decrypt(policy, now, now_unix, target, item_id, None)
+        {
             let _ = vault.record_harvest_incident(incident);
             self.last_lock_reason = Some(LockReasonView::HarvestGuard {
                 detected_at_unix: now_unix,
             });
             self.state = State::ColdLocked;
+            self.activity_notifier.on_lock(true);
             return Err(MonitoredAccessError::HarvestLocked);
         }
+        let record = vault.get_item(&item_id)?;
+        harvest_monitor.record_decrypted(
+            policy,
+            now,
+            now_unix,
+            target,
+            item_id,
+            record.title.clone(),
+            Some(record.item_type),
+            false,
+            access_kind,
+        );
+        self.activity_notifier.on_secret_access();
         let result = operation(vault, record)?;
         self.touch(now);
         Ok(result)
     }
 
-    /// Evaluates anti-harvesting velocity bounds before returning decrypted file bytes; attached
+    /// Evaluates anti-harvesting velocity bounds **before** decrypting file chunk blocks; attached
     /// files share their parent item's logical subject ID so downloading attachments of a single
     /// item never triggers a false positive.
     pub fn with_vault_monitored_file<T>(
@@ -1484,28 +1612,50 @@ impl Session {
                 VaultError::AuthenticationFailed,
             ));
         };
-        let file = vault.get_file(&file_id)?;
-        let subject_id = file.summary.parent_id.unwrap_or(file_id);
-        let filename = file.summary.filename.clone();
-        if let Err(incident) = harvest_monitor.evaluate_and_record(
+        let summary = vault
+            .list_files()?
+            .into_iter()
+            .find(|entry| entry.id == file_id)
+            .ok_or(VaultError::ItemNotFound(file_id))?;
+        let target = match summary.parent_id {
+            Some(parent_id) => HarvestKey {
+                kind: SecretTargetKind::Item,
+                id: parent_id,
+            },
+            None => HarvestKey {
+                kind: SecretTargetKind::File,
+                id: file_id,
+            },
+        };
+        if let Err(incident) = harvest_monitor.check_before_decrypt(
             policy,
             now,
             now_unix,
-            subject_id,
+            target,
             file_id,
-            filename,
-            None,
-            true,
-            access_kind,
+            Some(summary.filename.clone()),
         ) {
-            drop(file);
             let _ = vault.record_harvest_incident(incident);
             self.last_lock_reason = Some(LockReasonView::HarvestGuard {
                 detected_at_unix: now_unix,
             });
             self.state = State::ColdLocked;
+            self.activity_notifier.on_lock(true);
             return Err(MonitoredAccessError::HarvestLocked);
         }
+        let file = vault.get_file(&file_id)?;
+        harvest_monitor.record_decrypted(
+            policy,
+            now,
+            now_unix,
+            target,
+            file_id,
+            summary.filename.clone(),
+            None,
+            true,
+            access_kind,
+        );
+        self.activity_notifier.on_secret_access();
         let result = operation(file)?;
         self.touch(now);
         Ok(result)
@@ -1706,9 +1856,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        AntiHarvestPolicy, HarvestMonitor, MAX_HARVEST_QUEUE_EVENTS, SOFTLOCK_SUBKEY,
-        SensitiveString, SoftMaterial, parse_ioreg_hid_idle_nanos, parse_mutter_idle_millis,
-        seal_soft_material, softlock_aad,
+        AntiHarvestPolicy, HarvestKey, HarvestMonitor, MAX_HARVEST_QUEUE_EVENTS, SOFTLOCK_SUBKEY,
+        SecretTargetKind, SensitiveString, SoftMaterial, VaultActivityNotifier,
+        parse_ioreg_hid_idle_nanos, parse_mutter_idle_millis, seal_soft_material, softlock_aad,
     };
 
     #[test]
@@ -1749,67 +1899,183 @@ mod tests {
     }
 
     #[test]
-    fn harvest_monitor_coalesces_repeated_item_reads_and_bounds_queue_capacity() {
+    fn harvest_monitor_coalesces_repeated_item_reads_and_enforces_10_in_10s_sliding_window() {
         let mut monitor = HarvestMonitor::default();
+        let notifier = VaultActivityNotifier::new();
+        notifier.on_unlock();
         let start = Instant::now();
         let item_id = Uuid::new_v4();
+        let target0 = HarvestKey {
+            kind: SecretTargetKind::Item,
+            id: item_id,
+        };
         let policy = AntiHarvestPolicy::default();
-        for step in 0..512u64 {
+
+        // 15 repeated secret copies on 1 single item: seq increments to 15, never locks.
+        for step in 0..15u64 {
             monitor
-                .evaluate_and_record(
+                .check_before_decrypt(
                     policy,
                     start + Duration::from_millis(step),
                     1_700_000_000 + step as i64,
+                    target0,
                     item_id,
-                    item_id,
-                    "Repeated Login".into(),
-                    Some(ItemType::Login),
-                    false,
-                    SecretAccessKind::SecretFieldReveal,
+                    None,
                 )
                 .unwrap();
-            monitor
-                .evaluate_and_record(
-                    policy,
-                    start + Duration::from_millis(step),
-                    1_700_000_000 + step as i64,
-                    item_id,
-                    item_id,
-                    "Repeated Login".into(),
-                    Some(ItemType::Login),
-                    false,
-                    SecretAccessKind::MetadataScrape,
-                )
-                .unwrap();
+            monitor.record_decrypted(
+                policy,
+                start + Duration::from_millis(step),
+                1_700_000_000 + step as i64,
+                target0,
+                item_id,
+                "Repeated Login".into(),
+                Some(ItemType::Login),
+                false,
+                SecretAccessKind::SecretCopy,
+            );
+            notifier.on_secret_access();
         }
         assert_eq!(monitor.secret_events.len(), 1);
-        assert_eq!(monitor.metadata_events.len(), 1);
+        assert_eq!(notifier.snapshot().seq, 15);
+        assert!(notifier.snapshot().unlocked);
+
+        // 9 distinct secret targets within 10s succeed (`seq` advances by 8 more to 23);
+        // target #10 at `< 10s` trips pre-decryption cold-lock!
+        for idx in 1..9usize {
+            let id = Uuid::new_v4();
+            let key = HarvestKey {
+                kind: SecretTargetKind::Item,
+                id,
+            };
+            let at = start + Duration::from_millis(100 + idx as u64);
+            monitor
+                .check_before_decrypt(policy, at, 1_700_000_100 + idx as i64, key, id, None)
+                .unwrap();
+            monitor.record_decrypted(
+                policy,
+                at,
+                1_700_000_100 + idx as i64,
+                key,
+                id,
+                format!("Distinct Item {idx}"),
+                Some(ItemType::Login),
+                false,
+                SecretAccessKind::SecretCopy,
+            );
+            notifier.on_secret_access();
+        }
+        assert_eq!(monitor.secret_events.len(), 9);
+
+        let tenth_id = Uuid::new_v4();
+        let tenth_key = HarvestKey {
+            kind: SecretTargetKind::Item,
+            id: tenth_id,
+        };
+        let incident = monitor
+            .check_before_decrypt(
+                policy,
+                start + Duration::from_secs(9),
+                1_700_000_200,
+                tenth_key,
+                tenth_id,
+                None,
+            )
+            .expect_err("10th distinct secret target within 10s must trip pre-decryption");
+        assert_eq!(incident.exposed_items.len(), 9);
+        assert_eq!(incident.blocked_target_id, tenth_id);
+        assert!(incident.blocked_target_title.is_none());
+        notifier.on_lock(true);
+        let tripped_snap = notifier.snapshot();
+        assert!(!tripped_snap.unlocked);
+        assert_eq!(tripped_snap.seq, 0);
+        assert!(tripped_snap.locked_by_harvest_guard);
+
+        // Sliding-window expiry: 9 distinct items at t=0 + 10th distinct item at t=10.1s succeeds!
+        let mut fresh_monitor = HarvestMonitor::default();
+        let fresh_notifier = VaultActivityNotifier::new();
+        fresh_notifier.on_unlock();
+        for idx in 0..9usize {
+            let id = Uuid::new_v4();
+            let key = HarvestKey {
+                kind: SecretTargetKind::Item,
+                id,
+            };
+            fresh_monitor
+                .check_before_decrypt(policy, start, 1_700_010_000 + idx as i64, key, id, None)
+                .unwrap();
+            fresh_monitor.record_decrypted(
+                policy,
+                start,
+                1_700_010_000 + idx as i64,
+                key,
+                id,
+                format!("Window Item {idx}"),
+                Some(ItemType::Login),
+                false,
+                SecretAccessKind::SecretCopy,
+            );
+            fresh_notifier.on_secret_access();
+        }
+        assert_eq!(fresh_notifier.snapshot().seq, 9);
+        let after_window = start + Duration::from_millis(10_100);
+        fresh_monitor
+            .check_before_decrypt(
+                policy,
+                after_window,
+                1_700_010_011,
+                tenth_key,
+                tenth_id,
+                None,
+            )
+            .expect("10th item after 10.1s window expiry must succeed");
+        fresh_monitor.record_decrypted(
+            policy,
+            after_window,
+            1_700_010_011,
+            tenth_key,
+            tenth_id,
+            "Tenth Item".into(),
+            Some(ItemType::Login),
+            false,
+            SecretAccessKind::SecretCopy,
+        );
+        fresh_notifier.on_secret_access();
+        assert_eq!(fresh_notifier.snapshot().seq, 10);
 
         // Even with velocity thresholds disabled (0), queue length stays capped at MAX_HARVEST_QUEUE_EVENTS.
         let unbounded_policy = AntiHarvestPolicy {
             secret_burst_window: Duration::from_secs(60),
             secret_burst_distinct_items: 0,
-            secret_sustained_window: Duration::from_secs(60),
-            secret_sustained_distinct_items: 0,
-            metadata_burst_window: Duration::from_secs(60),
-            metadata_burst_distinct_items: 0,
         };
         for step in 0..(MAX_HARVEST_QUEUE_EVENTS + 100) {
             let distinct = Uuid::new_v4();
-            monitor
-                .evaluate_and_record(
+            let key = HarvestKey {
+                kind: SecretTargetKind::Item,
+                id: distinct,
+            };
+            fresh_monitor
+                .check_before_decrypt(
                     unbounded_policy,
-                    start + Duration::from_millis(600 + step as u64),
-                    1_700_001_000 + step as i64,
+                    after_window + Duration::from_millis(step as u64),
+                    1_700_020_000 + step as i64,
+                    key,
                     distinct,
-                    distinct,
-                    format!("Item {step}"),
-                    Some(ItemType::Login),
-                    false,
-                    SecretAccessKind::SecretFieldReveal,
+                    None,
                 )
                 .unwrap();
+            fresh_monitor.record_decrypted(
+                unbounded_policy,
+                after_window + Duration::from_millis(step as u64),
+                1_700_020_000 + step as i64,
+                key,
+                distinct,
+                format!("Item {step}"),
+                Some(ItemType::Login),
+                false,
+                SecretAccessKind::SecretFieldReveal,
+            );
         }
-        assert_eq!(monitor.secret_events.len(), MAX_HARVEST_QUEUE_EVENTS);
+        assert_eq!(fresh_monitor.secret_events.len(), MAX_HARVEST_QUEUE_EVENTS);
     }
 }

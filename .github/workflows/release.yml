@@ -604,7 +604,7 @@ jobs:
             exit 1
           fi
           version="${TAG_NAME#v}"
-          packages=(coyote-vault-core coyote-vault-daemon coyote-vault-cli)
+          packages=(coyote-vault-core coyote-vault-integrations coyote-vault-daemon coyote-vault-cli)
           missing=()
           for pkg in "${packages[@]}"; do
             if curl -fsSL "https://index.crates.io/co/yo/${pkg}" 2>/dev/null | jq -e --arg v "$version" 'select(.vers == $v)' >/dev/null; then

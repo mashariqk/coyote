@@ -93,6 +93,17 @@ let filesRefreshSeq = 0;
 let foldersRefreshSeq = 0;
 let personalFoldersRefreshSeq = 0;
 let slotsRefreshSeq = 0;
+let integrationsRefreshSeq = 0;
+let integrationCapabilities = null;
+let pendingClearSimpleLoginKey = false;
+let pendingClearHibpKey = false;
+let pendingClearRawDumpPath = false;
+let pendingDraftReturnToVault = false;
+let currentAliasOptions = null;
+let aliasRequestGeneration = 0;
+let breachAuditStatus = null;
+let breachPollTimer = null;
+let pendingBreachCheckAfterLookout = false;
 const searchIndexById = new Map();
 
 // --- Notifications & Input Helpers ---
@@ -506,6 +517,7 @@ function scrubDetail() {
   byId("item-tech-details").hidden = false;
   byId("inspector-export-public").hidden = true;
   setTagChips([]);
+  closeAliasPopover(false);
   renderTypeFields();
   resetAllPasswordVisibility();
   byId("item-form").hidden = true;
@@ -519,10 +531,14 @@ function scrubActiveClipboardState() {
 }
 
 function scrubLookoutDom() {
+  stopBreachAuditPolling();
+  breachAuditStatus = null;
+  pendingBreachCheckAfterLookout = false;
   lookoutReport = null;
   lookoutFilter = "all";
   clearChildren(byId("lookout-metrics"));
   clearChildren(byId("lookout-results"));
+  if (byId("breach-audit-pill")) byId("breach-audit-pill").hidden = true;
   byId("health-score").textContent = "—";
   byId("health-ring").style.borderColor = "#36506d";
   byId("health-caption").textContent = "Run an audit to see your security posture.";
@@ -551,6 +567,13 @@ function exitCompactWindowIfNeeded() {
 function scrubAllSecrets() {
   workspaceEpoch += 1;
   onboardingRecoveryQr = null;
+  pendingDraftReturnToVault = false;
+  integrationCapabilities = null;
+  pendingClearSimpleLoginKey = false;
+  pendingClearHibpKey = false;
+  pendingClearRawDumpPath = false;
+  if (byId("preferences-draft-return-bar")) byId("preferences-draft-return-bar").hidden = true;
+  closeAliasPopover(false);
   document.querySelectorAll("[data-secret]").forEach((element) => { element.value = ""; });
   byId("current-yubikey-serial").value = "";
   resetAllPasswordVisibility();
@@ -620,6 +643,9 @@ function scrubQuickAccessDetail() {
 function syncPreferencesView() {
   const unlocked = sessionState === "unlocked";
   byId("preferences-locked-bar").hidden = unlocked;
+  if (byId("preferences-draft-return-bar")) {
+    byId("preferences-draft-return-bar").hidden = !(unlocked && pendingDraftReturnToVault);
+  }
   byId("preferences-tabs").hidden = !unlocked;
   document.querySelectorAll("[data-pref-tab]").forEach((button) => {
     const selected = button.dataset.prefTab === activePreferencesTab;
@@ -640,16 +666,17 @@ function selectPreferencesTab(tab) {
   syncPreferencesView();
 }
 
-function openPreferences(tab = null) {
+function openPreferences(tab = null, preserveItemDraft = false) {
   if (!byId("emergency-keyfile-modal").hidden || recoveryReturnEmergency) return;
   if (activeModal) closeModal();
+  if (!preserveItemDraft) pendingDraftReturnToVault = false;
   if (tab) activePreferencesTab = tab;
   else if (sessionState !== "unlocked") activePreferencesTab = "general";
-  showView("security");
+  showView("security", false, preserveItemDraft);
   syncPreferencesView();
 }
 
-function showView(name, preserveNotices = false) {
+function showView(name, preserveNotices = false, preserveItemDraft = false) {
   if (!views.includes(name)) return;
   if (sessionState !== "unlocked" && !["auth", "security"].includes(name)) return;
   const changed = name !== currentView;
@@ -658,7 +685,11 @@ function showView(name, preserveNotices = false) {
     closeVaultSwitcherMenu();
     clearLargeType();
     closeInspectorMenu();
-    scrubDetail();
+    closeAliasPopover(false);
+    if (!preserveItemDraft) {
+      pendingDraftReturnToVault = false;
+      scrubDetail();
+    }
   }
   currentView = name;
   document.body.classList.toggle("auth-active", name === "auth");
@@ -666,7 +697,10 @@ function showView(name, preserveNotices = false) {
   byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
   if (name === "security") syncPreferencesView();
   renderSidebar();
-  if (name === "lookout" && sessionState === "unlocked") renderLookout();
+  if (name === "lookout" && sessionState === "unlocked") {
+    pollBreachAuditOnce();
+    renderLookout();
+  }
 }
 
 function selectAuthMode(mode) {
@@ -1494,7 +1528,16 @@ async function refreshSlots() {
 }
 
 async function refreshAll() {
-  await Promise.all([refreshProfiles(), refreshItems(), refreshFiles(), refreshFolders(), refreshPersonalFolders(), refreshSlots()]);
+  await Promise.all([
+    refreshProfiles(),
+    refreshItems(),
+    refreshFiles(),
+    refreshFolders(),
+    refreshPersonalFolders(),
+    refreshSlots(),
+    refreshIntegrationCapabilities(),
+    pollBreachAuditOnce()
+  ]);
   populateLocationSelects();
   renderSidebar();
   renderItems();
@@ -1531,12 +1574,13 @@ function handleHarvestLockTransition() {
 function friendlyError(error) {
   const text = String(error);
   if (
+    text.includes("rapid bulk secret access") ||
     text.includes("unusual rapid access") ||
     text.includes("Rapid automated secret access was blocked") ||
     text.includes("rapid automated secret access blocked")
   ) {
     handleHarvestLockTransition();
-    return "Coyote locked this vault after unusual rapid access. Unlock with your Master Password to review what was accessed.";
+    return "Locked automatically due to rapid bulk secret access. Unlock with your Master Password to review what was accessed.";
   }
   if (text.includes("newer Coyote storage format")) return "This vault folder uses a newer Coyote storage format. Update Coyote to continue syncing.";
   if (text.includes("refusing to overwrite an existing")) {
@@ -2599,7 +2643,12 @@ document.addEventListener("keydown", (event) => {
   event.preventDefault();
   event.stopPropagation();
   const visibleModals = document.querySelectorAll(".modal-backdrop:not([hidden]) .modal:not([hidden])");
-  const container = visibleModals.length ? visibleModals.item(visibleModals.length - 1) : byId("app");
+  const aliasPopoverOpen = byId("alias-popover") && !byId("alias-popover").hidden;
+  const container = visibleModals.length
+    ? visibleModals.item(visibleModals.length - 1)
+    : aliasPopoverOpen
+      ? byId("alias-popover")
+      : byId("app");
   const candidates = container.querySelectorAll("input:not([disabled]):not([type=hidden]):not([readonly]), button:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex=\"0\"]:not([disabled])");
   const list = Array.from(candidates).filter((element) => {
     if (element.tabIndex < 0 || element.closest("[hidden]") || element.getClientRects().length === 0) return false;
@@ -3724,18 +3773,63 @@ async function savePreferences(changes) {
 // --- Lookout, Password Generator & Quick Access ---
 
 function issueLabel(issue) {
-  return ({ reused_password: "Reused password", weak_password: "Weak password", missing_two_factor: "Missing 2FA", expired: "Expired", expiring_soon: "Expiring soon" })[issue] || "Review";
+  return ({
+    reused_password: "Reused password",
+    weak_password: "Weak password",
+    missing_two_factor: "Missing 2FA",
+    expired: "Expired",
+    expiring_soon: "Expiring soon",
+    compromised_password: "Compromised password",
+    site_breach: "Site breach",
+    account_breach: "Email breach"
+  })[issue] || "Review";
 }
 
 function lookoutMatches(item) {
   return lookoutFilter === "all" || (lookoutFilter === "expiring_or_expired" ? ["expired", "expiring_soon"].some((issue) => item.issues.includes(issue)) : item.issues.includes(lookoutFilter));
 }
 
+function breachPhaseLabel(phase) {
+  return ({
+    checking_passwords: "Checking passwords via k-anonymity / local dump…",
+    checking_site_catalog: "Checking login domains against site breach catalog…",
+    checking_accounts: "Checking account email addresses (paced)…",
+    completed: "Data breach check complete",
+    cancelled: "Data breach check cancelled",
+    failed: "Data breach check stopped"
+  })[phase] || "Checking data breaches…";
+}
+
+function renderBreachProgressPill() {
+  const pill = byId("breach-audit-pill");
+  if (!pill) return;
+  if (!breachAuditStatus || (!breachAuditStatus.running && !breachAuditStatus.error_message)) {
+    pill.hidden = true;
+    return;
+  }
+  pill.hidden = false;
+  byId("breach-audit-phase").textContent = breachPhaseLabel(breachAuditStatus.phase);
+  if (breachAuditStatus.running) {
+    const done = Number(breachAuditStatus.completed_steps || 0);
+    const total = Math.max(Number(breachAuditStatus.total_steps || 1), 1);
+    byId("breach-audit-detail").textContent = `Step ${Math.min(done + 1, total)} of ${total} · Trashed items excluded`;
+    byId("cancel-breach-audit").hidden = false;
+  } else {
+    byId("breach-audit-detail").textContent = breachAuditStatus.error_message || "";
+    byId("cancel-breach-audit").hidden = true;
+  }
+}
+
 function renderLookout() {
+  renderBreachProgressPill();
   const cards = byId("lookout-metrics");
   const results = byId("lookout-results");
   if (byId("run-lookout-label")) {
     byId("run-lookout-label").textContent = lookoutReport ? "Run New Scan…" : "Run Full Scan…";
+  }
+  if (byId("check-data-breaches")) {
+    byId("check-data-breaches").disabled = Boolean(breachAuditStatus?.running);
+    byId("check-data-breaches").textContent = breachAuditStatus?.running ? "Checking Breaches…" : "Check Data Breaches";
   }
   if (!lookoutReport) {
     const persistedScore = currentStatus?.last_lookout_health_score;
@@ -3766,21 +3860,69 @@ function renderLookout() {
       .filter((entry) => entry.trashed_at_unix == null)
       .map((entry) => [entry.id, entry])
   );
-  const visibleReportItems = allItems.length > 0
-    ? lookoutReport.items
-        .filter((item) => activeById.has(item.item_id))
-        .map((item) => ({
-          ...item,
-          title: activeById.get(item.item_id)?.title || item.title,
-          item_type: activeById.get(item.item_id)?.item_type || item.item_type
-        }))
+  const findingsById = new Map(
+    (Array.isArray(breachAuditStatus?.findings) ? breachAuditStatus.findings : [])
+      .filter((finding) => allItems.length === 0 || activeById.has(finding.item_id))
+      .map((finding) => [finding.item_id, finding])
+  );
+  const mergedMap = new Map();
+  const baseItems = allItems.length > 0
+    ? lookoutReport.items.filter((item) => activeById.has(item.item_id))
     : lookoutReport.items;
+  for (const item of baseItems) {
+    const live = activeById.get(item.item_id);
+    mergedMap.set(item.item_id, {
+      item_id: item.item_id,
+      title: live?.title || item.title,
+      item_type: live?.item_type || item.item_type,
+      issues: [...item.issues],
+      breachDetail: []
+    });
+  }
+  for (const [itemId, finding] of findingsById.entries()) {
+    const live = activeById.get(itemId);
+    if (!mergedMap.has(itemId)) {
+      mergedMap.set(itemId, {
+        item_id: itemId,
+        title: live?.title || "Vault item",
+        item_type: live?.item_type || "login",
+        issues: [],
+        breachDetail: []
+      });
+    }
+    const row = mergedMap.get(itemId);
+    if (finding.pwned_password_count > 0) {
+      if (!row.issues.includes("compromised_password")) row.issues.push("compromised_password");
+      row.breachDetail.push(`Password seen ${finding.pwned_password_count.toLocaleString()}× in breaches`);
+    }
+    if (Array.isArray(finding.site_breach_names) && finding.site_breach_names.length > 0) {
+      if (!row.issues.includes("site_breach")) row.issues.push("site_breach");
+      row.breachDetail.push(`Site breach: ${finding.site_breach_names.join(", ")}`);
+    }
+    if (Array.isArray(finding.account_breach_names) && finding.account_breach_names.length > 0) {
+      if (!row.issues.includes("account_breach")) row.issues.push("account_breach");
+      row.breachDetail.push(`Email breach: ${finding.account_breach_names.join(", ")}`);
+    }
+  }
+  const visibleReportItems = [...mergedMap.values()];
   byId("health-score").textContent = String(lookoutReport.health_score);
   byId("health-caption").textContent = visibleReportItems.length ? "A few thoughtful changes can strengthen your vault." : "Excellent. No actionable issues were found in this audit.";
   byId("health-ring").style.borderColor = lookoutReport.health_score >= 80 ? "#64d2ad" : lookoutReport.health_score >= 50 ? "#e6b974" : "#f393a3";
   byId("lookout-count").hidden = visibleReportItems.length === 0;
   byId("lookout-count").textContent = String(visibleReportItems.length);
-  const metrics = [["reused_password", "Reused Passwords", lookoutReport.reused_passwords], ["weak_password", "Weak Passwords", lookoutReport.weak_passwords], ["missing_two_factor", "Missing 2FA", lookoutReport.missing_two_factor], ["expiring_or_expired", "Expiring / Expired", lookoutReport.expiring_or_expired]];
+  const metrics = [
+    ["reused_password", "Reused Passwords", lookoutReport.reused_passwords],
+    ["weak_password", "Weak Passwords", lookoutReport.weak_passwords],
+    ["missing_two_factor", "Missing 2FA", lookoutReport.missing_two_factor],
+    ["expiring_or_expired", "Expiring / Expired", lookoutReport.expiring_or_expired]
+  ];
+  if (breachAuditStatus?.checked_at_unix != null || findingsById.size > 0) {
+    metrics.push(["compromised_password", "Breached Passwords", Number(breachAuditStatus?.compromised_passwords || 0)]);
+    metrics.push(["site_breach", "Site Breaches", Number(breachAuditStatus?.breached_sites || 0)]);
+    if (Number(breachAuditStatus?.breached_accounts || 0) > 0 || ["Byok", "ManagedRelay"].includes(integrationCapabilities?.account_breach_mode)) {
+      metrics.push(["account_breach", "Email Breaches", Number(breachAuditStatus?.breached_accounts || 0)]);
+    }
+  }
   clearChildren(cards);
   for (const [key, label, count] of metrics) {
     const card = makeButton("", () => { lookoutFilter = lookoutFilter === key ? "all" : key; renderLookout(); }, "lookout-metric");
@@ -3803,7 +3945,10 @@ function renderLookout() {
     const title = document.createElement("strong");
     title.textContent = item.title;
     const issue = document.createElement("small");
-    issue.textContent = item.issues.map(issueLabel).join(" · ");
+    const localLabels = item.issues
+      .filter((code) => !["compromised_password", "site_breach", "account_breach"].includes(code))
+      .map(issueLabel);
+    issue.textContent = [...localLabels, ...(item.breachDetail || [])].join(" · ");
     text.append(title, issue);
     button.append(text, makeBadge("Review →"));
     results.append(button);
@@ -3925,7 +4070,12 @@ async function executeLookoutScan(useBiometric) {
   if (currentView !== "lookout") showView("lookout", true);
   renderLookout();
   await refreshStatus();
-  notify("Full Lookout security scan complete.");
+  if (pendingBreachCheckAfterLookout) {
+    pendingBreachCheckAfterLookout = false;
+    await triggerLookoutBreachCheck();
+  } else {
+    notify("Full Lookout security scan complete.");
+  }
 }
 
 function accessKindLabel(kind) {
@@ -4984,9 +5134,544 @@ function renderVaultSwitcherMenu() {
   }
 }
 
+// --- Integrations, Email Alias Popover & Cancellable Breach Checks ---
+
+function stripUrlSchemeForDisplay(url) {
+  if (!url) return "";
+  return String(url).replace(/^[a-z]+:\/\//i, "").replace(/\/+$/, "");
+}
+
+function closeAliasPopover(restoreFocus = false) {
+  const popover = byId("alias-popover");
+  if (!popover || popover.hidden) return;
+  aliasRequestGeneration += 1;
+  currentAliasOptions = null;
+  popover.hidden = true;
+  if (byId("open-alias-popover")) {
+    byId("open-alias-popover").setAttribute("aria-expanded", "false");
+    if (restoreFocus && !byId("item-form").hidden) byId("open-alias-popover").focus();
+  }
+  if (byId("alias-quota-banner")) {
+    byId("alias-quota-banner").hidden = true;
+    byId("alias-quota-banner").textContent = "";
+  }
+  if (byId("alias-recommendation-box")) byId("alias-recommendation-box").hidden = true;
+  if (byId("alias-popover-status")) {
+    byId("alias-popover-status").hidden = true;
+    byId("alias-popover-status").textContent = "";
+  }
+}
+
+function applyAliasToUsername(aliasText, toastLabel) {
+  const cleaned = String(aliasText || "").replace(/[\t\r\n]/g, "").trim();
+  if (!cleaned) return;
+  const input = byId("item-username");
+  input.value = cleaned;
+  closeAliasPopover(false);
+  input.focus();
+  notify(toastLabel || `Filled alias ${cleaned}.`);
+}
+
+function openPreferencesFromDraft(tab) {
+  pendingDraftReturnToVault = !byId("item-form").hidden;
+  openPreferences(tab, pendingDraftReturnToVault);
+  if (tab === "integrations" && byId("pref-sl-mode")) {
+    if (byId("pref-sl-mode").value === "Disabled" && [...byId("pref-sl-mode").options].some((o) => o.value === "Byok")) {
+      byId("pref-sl-mode").value = "Byok";
+      syncIntegrationsFormVisibility();
+    }
+    if (byId("pref-sl-api-key") && !byId("pref-sl-byok-fields").hidden) {
+      byId("pref-sl-api-key").focus();
+    }
+  }
+}
+
+function returnToPreservedDraft() {
+  if (!pendingDraftReturnToVault || sessionState !== "unlocked") return;
+  pendingDraftReturnToVault = false;
+  if (byId("preferences-draft-return-bar")) byId("preferences-draft-return-bar").hidden = true;
+  showView("vault", true, true);
+  if (!byId("item-form").hidden && byId("item-username")) {
+    byId("item-username").focus();
+  }
+}
+
+function populateAliasPopoverOptions(options) {
+  currentAliasOptions = options;
+  const canCreate = Boolean(options?.can_create);
+  const quotaBanner = byId("alias-quota-banner");
+  if (!canCreate) {
+    quotaBanner.textContent = "Alias creation limit reached on your provider account. Reuse an existing alias or upgrade your alias plan.";
+    quotaBanner.hidden = false;
+  } else {
+    quotaBanner.hidden = true;
+    quotaBanner.textContent = "";
+  }
+  byId("create-random-word-alias").disabled = !canCreate;
+  byId("create-random-uuid-alias").disabled = !canCreate;
+  byId("create-custom-alias-btn").disabled = !canCreate;
+
+  const recAlias = options?.recommendation?.alias;
+  if (recAlias) {
+    byId("alias-recommendation-value").textContent = recAlias;
+    byId("alias-recommendation-box").hidden = false;
+  } else {
+    byId("alias-recommendation-value").textContent = "";
+    byId("alias-recommendation-box").hidden = true;
+  }
+
+  byId("alias-custom-prefix").value = String(options?.prefix_suggestion || "").replace(/[\t\r\n]/g, "");
+  const suffixSelect = byId("alias-custom-suffix");
+  clearChildren(suffixSelect);
+  const suffixes = Array.isArray(options?.suffixes) ? options.suffixes : [];
+  for (const entry of suffixes) {
+    const opt = document.createElement("option");
+    opt.value = entry.signed_suffix;
+    opt.textContent = entry.suffix;
+    suffixSelect.append(opt);
+  }
+  if (!suffixes.length) {
+    byId("create-custom-alias-btn").disabled = true;
+  }
+
+  const mailboxSelect = byId("alias-custom-mailbox");
+  clearChildren(mailboxSelect);
+  const mailboxes = Array.isArray(options?.mailboxes) ? options.mailboxes : [];
+  const defaultIds = Array.isArray(integrationCapabilities?.simplelogin_default_mailbox_ids)
+    ? integrationCapabilities.simplelogin_default_mailbox_ids
+    : [];
+  for (const mb of mailboxes) {
+    const opt = document.createElement("option");
+    opt.value = String(mb.id);
+    opt.textContent = mb.email;
+    if (defaultIds.includes(mb.id) || (defaultIds.length === 0 && mb.is_default)) {
+      opt.selected = true;
+    }
+    mailboxSelect.append(opt);
+  }
+  byId("alias-mailbox-row").hidden = mailboxes.length <= 1;
+}
+
+async function toggleAliasPopover() {
+  if (sessionState !== "unlocked" || byId("item-form").hidden) return;
+  const popover = byId("alias-popover");
+  if (!popover.hidden) {
+    closeAliasPopover(true);
+    return;
+  }
+  if (!integrationCapabilities) {
+    await refreshIntegrationCapabilities();
+  }
+  if (!integrationCapabilities?.can_generate_aliases) {
+    openPreferencesFromDraft("integrations");
+    notify("Configure an email alias provider in Integrations; your login draft is preserved.");
+    return;
+  }
+
+  popover.hidden = false;
+  byId("open-alias-popover").setAttribute("aria-expanded", "true");
+  const statusEl = byId("alias-popover-status");
+  statusEl.textContent = "Loading alias options…";
+  statusEl.hidden = false;
+  byId("create-random-word-alias").disabled = true;
+  byId("create-random-uuid-alias").disabled = true;
+  byId("create-custom-alias-btn").disabled = true;
+  const reqGen = ++aliasRequestGeneration;
+  try {
+    const response = await invoke("fetch_alias_options", {
+      urlOrHost: optional(byId("item-url").value),
+      title: optional(byId("item-title").value)
+    });
+    if (reqGen !== aliasRequestGeneration || popover.hidden || sessionState !== "unlocked") return;
+    statusEl.hidden = true;
+    statusEl.textContent = "";
+    populateAliasPopoverOptions(response.options);
+    const firstAction = !byId("alias-recommendation-box").hidden
+      ? byId("use-recommended-alias")
+      : !byId("create-random-word-alias").disabled
+        ? byId("create-random-word-alias")
+        : byId("close-alias-popover");
+    firstAction.focus();
+  } catch (error) {
+    if (reqGen !== aliasRequestGeneration || popover.hidden) return;
+    statusEl.textContent = friendlyError(error);
+    statusEl.hidden = false;
+  }
+}
+
+async function createAndFillRandomAlias(kind) {
+  if (sessionState !== "unlocked" || byId("alias-popover").hidden) return;
+  const statusEl = byId("alias-popover-status");
+  statusEl.textContent = "Creating alias…";
+  statusEl.hidden = false;
+  const reqGen = ++aliasRequestGeneration;
+  try {
+    const response = await invoke("create_random_alias", {
+      kind,
+      note: optional(byId("item-title").value)
+    });
+    if (reqGen !== aliasRequestGeneration || sessionState !== "unlocked") return;
+    applyAliasToUsername(response.created?.alias, `Created alias ${response.created?.alias}.`);
+  } catch (error) {
+    if (reqGen !== aliasRequestGeneration) return;
+    statusEl.textContent = friendlyError(error);
+    statusEl.hidden = false;
+  }
+}
+
+async function createAndFillCustomAlias() {
+  if (sessionState !== "unlocked" || byId("alias-popover").hidden) return;
+  const aliasPrefix = byId("alias-custom-prefix").value.replace(/[\t\r\n]/g, "").trim();
+  const signedSuffix = byId("alias-custom-suffix").value;
+  if (!aliasPrefix) {
+    notify("Enter a custom alias prefix first.", true);
+    byId("alias-custom-prefix").focus();
+    return;
+  }
+  if (!signedSuffix) {
+    notify("Choose an alias domain suffix.", true);
+    return;
+  }
+  const selectedMailbox = Number(byId("alias-custom-mailbox").value);
+  const mailboxIds = Number.isInteger(selectedMailbox) && selectedMailbox > 0 ? [selectedMailbox] : [];
+  const statusEl = byId("alias-popover-status");
+  statusEl.textContent = "Creating custom alias…";
+  statusEl.hidden = false;
+  const reqGen = ++aliasRequestGeneration;
+  try {
+    const response = await invoke("create_custom_alias", {
+      aliasPrefix,
+      signedSuffix,
+      mailboxIds,
+      note: optional(byId("item-title").value)
+    });
+    if (reqGen !== aliasRequestGeneration || sessionState !== "unlocked") return;
+    applyAliasToUsername(response.created?.alias, `Created custom alias ${response.created?.alias}.`);
+  } catch (error) {
+    if (reqGen !== aliasRequestGeneration) return;
+    statusEl.textContent = friendlyError(error);
+    statusEl.hidden = false;
+  }
+}
+
+function aliasModeOptionLabel(mode) {
+  return ({
+    Disabled: "Off",
+    Byok: "SimpleLogin API Key (BYOK)",
+    ManagedRelay: "Coyote Managed Relay"
+  })[mode] || mode;
+}
+
+function accountModeOptionLabel(mode) {
+  return ({
+    PublicDefault: "Public Site Breach Catalog (Free)",
+    Byok: "Site Catalog + HIBP Email Breach Key (BYOK)",
+    ManagedRelay: "Coyote Managed Relay",
+    Disabled: "Off"
+  })[mode] || mode;
+}
+
+function setRawDumpSelection(rawPath) {
+  const input = byId("pref-hibp-raw-dump-display");
+  if (!input) return;
+  const clean = rawPath ? String(rawPath) : "";
+  input.dataset.rawPath = clean;
+  input.value = clean ? formatFriendlyPath(clean) : "";
+  if (byId("clear-hibp-dump-path")) byId("clear-hibp-dump-path").hidden = !clean;
+}
+
+function syncIntegrationsFormVisibility() {
+  const slMode = byId("pref-sl-mode").value;
+  const supportedAlias = Array.isArray(integrationCapabilities?.supported_alias_modes)
+    ? integrationCapabilities.supported_alias_modes
+    : ["Disabled", "Byok"];
+  byId("pref-sl-byok-fields").hidden = !(slMode === "Byok" && supportedAlias.includes("Byok"));
+
+  const pwdSource = byId("pref-hibp-password-source").value;
+  byId("pref-raw-dump-row").hidden = pwdSource !== "raw_dump";
+
+  const accMode = byId("pref-hibp-account-mode").value;
+  const supportedAccount = Array.isArray(integrationCapabilities?.supported_account_modes)
+    ? integrationCapabilities.supported_account_modes
+    : ["Disabled", "PublicDefault", "Byok"];
+  byId("pref-hibp-byok-fields").hidden = !(accMode === "Byok" && supportedAccount.includes("Byok"));
+}
+
+function renderIntegrationCapabilities(caps) {
+  integrationCapabilities = caps;
+  if (!caps) return;
+  pendingClearSimpleLoginKey = false;
+  pendingClearHibpKey = false;
+  pendingClearRawDumpPath = false;
+
+  const slModeSelect = byId("pref-sl-mode");
+  const supportedAlias = Array.isArray(caps.supported_alias_modes) ? caps.supported_alias_modes : ["Disabled", "Byok"];
+  clearChildren(slModeSelect);
+  for (const mode of supportedAlias) {
+    const opt = document.createElement("option");
+    opt.value = mode;
+    opt.textContent = aliasModeOptionLabel(mode);
+    slModeSelect.append(opt);
+  }
+  const desiredSlMode = caps.email_alias_mode === "ManagedRelay"
+    ? "ManagedRelay"
+    : (caps.has_simplelogin_key || caps.email_alias_mode === "Byok")
+      ? "Byok"
+      : "Disabled";
+  if ([...slModeSelect.options].some((o) => o.value === desiredSlMode)) {
+    slModeSelect.value = desiredSlMode;
+  }
+
+  byId("pref-sl-status-badge").textContent = caps.email_alias_mode === "ManagedRelay"
+    ? "Managed Relay Active"
+    : caps.can_generate_aliases
+      ? "SimpleLogin Active"
+      : caps.has_simplelogin_key
+        ? "Key Saved (Off)"
+        : "Not configured";
+  byId("pref-sl-api-key").value = "";
+  byId("pref-sl-api-key").placeholder = caps.has_simplelogin_key
+    ? "API key saved in encrypted vault (enter to replace)"
+    : "Enter SimpleLogin API key";
+  byId("clear-sl-api-key").hidden = !caps.has_simplelogin_key;
+  byId("pref-sl-base-url").value = stripUrlSchemeForDisplay(caps.simplelogin_base_url || "");
+  byId("pref-sl-share-hostname").checked = Boolean(caps.simplelogin_share_hostname);
+
+  const mbSelect = byId("pref-sl-default-mailbox");
+  const existingOptions = [...mbSelect.options].filter((o) => o.value !== "");
+  const savedMailboxId = Array.isArray(caps.simplelogin_default_mailbox_ids) && caps.simplelogin_default_mailbox_ids.length > 0
+    ? String(caps.simplelogin_default_mailbox_ids[0])
+    : "";
+  if (savedMailboxId && !existingOptions.some((o) => o.value === savedMailboxId)) {
+    const opt = document.createElement("option");
+    opt.value = savedMailboxId;
+    opt.textContent = `Mailbox #${savedMailboxId}`;
+    mbSelect.append(opt);
+  }
+  mbSelect.value = savedMailboxId;
+
+  const accModeSelect = byId("pref-hibp-account-mode");
+  const supportedAccount = Array.isArray(caps.supported_account_modes)
+    ? caps.supported_account_modes
+    : ["PublicDefault", "Byok", "Disabled"];
+  clearChildren(accModeSelect);
+  for (const mode of supportedAccount) {
+    const opt = document.createElement("option");
+    opt.value = mode;
+    opt.textContent = accountModeOptionLabel(mode);
+    accModeSelect.append(opt);
+  }
+  const desiredAccMode = caps.account_breach_mode === "ManagedRelay"
+    ? "ManagedRelay"
+    : (caps.account_breach_mode === "Byok" || caps.has_hibp_key && caps.account_breach_mode !== "Disabled")
+      ? "Byok"
+      : caps.account_breach_mode || "PublicDefault";
+  if ([...accModeSelect.options].some((o) => o.value === desiredAccMode)) {
+    accModeSelect.value = desiredAccMode;
+  }
+
+  byId("pref-hibp-password-source").value = caps.local_raw_dump_configured ? "raw_dump" : "online";
+  setRawDumpSelection(caps.hibp_raw_dump_path || "");
+  byId("pref-hibp-api-key").value = "";
+  byId("pref-hibp-api-key").placeholder = caps.has_hibp_key
+    ? "API key saved in encrypted vault (enter to replace)"
+    : "Enter HIBP API key";
+  byId("clear-hibp-api-key").hidden = !caps.has_hibp_key;
+  byId("pref-hibp-rpm").value = String(caps.hibp_rpm_limit || 10);
+  byId("pref-hibp-status-badge").textContent = caps.local_raw_dump_configured
+    ? "Offline Raw Dump Active"
+    : caps.account_breach_mode === "Byok"
+      ? "k-Anonymity + Email Breaches"
+      : "k-Anonymity Active";
+
+  syncIntegrationsFormVisibility();
+}
+
+async function refreshIntegrationCapabilities() {
+  if (sessionState !== "unlocked") return null;
+  const epoch = workspaceEpoch;
+  const seq = ++integrationsRefreshSeq;
+  try {
+    const response = await invoke("get_integration_capabilities");
+    if (epoch !== workspaceEpoch || seq !== integrationsRefreshSeq || sessionState !== "unlocked") return null;
+    if (response?.capabilities) renderIntegrationCapabilities(response.capabilities);
+    return integrationCapabilities;
+  } catch (_error) {
+    return null;
+  }
+}
+
+async function loadSimpleLoginMailboxes() {
+  if (sessionState !== "unlocked") return;
+  try {
+    const response = await invoke("fetch_alias_options", { urlOrHost: null, title: null });
+    const mailboxes = Array.isArray(response?.options?.mailboxes) ? response.options.mailboxes : [];
+    const select = byId("pref-sl-default-mailbox");
+    const prev = select.value;
+    clearChildren(select);
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Provider default mailbox";
+    select.append(defOpt);
+    for (const mb of mailboxes) {
+      const opt = document.createElement("option");
+      opt.value = String(mb.id);
+      opt.textContent = mb.is_default ? `${mb.email} (Default)` : mb.email;
+      select.append(opt);
+    }
+    if (prev && [...select.options].some((o) => o.value === prev)) select.value = prev;
+    notify(`Loaded ${mailboxes.length} verified destination mailbox(es).`);
+  } catch (error) {
+    notify(friendlyError(error), true);
+  }
+}
+
+async function saveIntegrationSettingsForm() {
+  const slMode = byId("pref-sl-mode").value || "Disabled";
+  const slKeyRaw = byId("pref-sl-api-key").value.trim();
+  const baseHostRaw = byId("pref-sl-base-url").value.trim();
+  const defaultMbVal = Number(byId("pref-sl-default-mailbox").value);
+  const mailboxIds = Number.isInteger(defaultMbVal) && defaultMbVal > 0 ? [defaultMbVal] : [];
+  const shareHostname = byId("pref-sl-share-hostname").checked;
+
+  const pwdSource = byId("pref-hibp-password-source").value;
+  const rawDumpPath = pwdSource === "raw_dump" ? (byId("pref-hibp-raw-dump-display").dataset.rawPath || "") : "";
+  const clearRawDump = pwdSource !== "raw_dump" || pendingClearRawDumpPath || !rawDumpPath;
+  if (pwdSource === "raw_dump" && !rawDumpPath) {
+    throw new Error("Choose a local HIBP raw dump file or split range folder, or switch to Online k-Anonymity.");
+  }
+
+  const hibpMode = byId("pref-hibp-account-mode").value || "PublicDefault";
+  const hibpKeyRaw = byId("pref-hibp-api-key").value.trim();
+  const rpmParsed = Number(byId("pref-hibp-rpm").value);
+  const hibpRpm = Number.isFinite(rpmParsed) ? Math.min(6000, Math.max(1, Math.round(rpmParsed))) : 10;
+
+  if (slMode === "Byok" && !slKeyRaw && (!integrationCapabilities?.has_simplelogin_key || pendingClearSimpleLoginKey)) {
+    throw new Error("Enter your SimpleLogin API key, or set Alias provider mode to Off.");
+  }
+  if (hibpMode === "Byok" && !hibpKeyRaw && (!integrationCapabilities?.has_hibp_key || pendingClearHibpKey)) {
+    throw new Error("Enter your HIBP API key, or switch to Public Site Breach Catalog.");
+  }
+
+  const response = await invoke("update_integration_settings", {
+    simpleloginMode: slMode,
+    simpleloginApiKey: slKeyRaw || null,
+    clearSimpleloginKey: pendingClearSimpleLoginKey && !slKeyRaw,
+    simpleloginBaseUrl: baseHostRaw || null,
+    simpleloginDefaultMailboxIds: mailboxIds,
+    simpleloginShareHostname: shareHostname,
+    hibpAccountMode: hibpMode,
+    hibpApiKey: hibpKeyRaw || null,
+    clearHibpKey: pendingClearHibpKey && !hibpKeyRaw,
+    hibpRpmLimit: hibpRpm,
+    hibpRawDumpPath: rawDumpPath || null,
+    clearHibpRawDumpPath: clearRawDump
+  });
+  resetAllPasswordVisibility();
+  if (response?.capabilities) renderIntegrationCapabilities(response.capabilities);
+  if (pendingDraftReturnToVault) {
+    returnToPreservedDraft();
+    notify("Integration settings saved. Returned to your unsaved login draft.");
+  } else {
+    notify("Integration settings encrypted and saved.");
+  }
+}
+
+function stopBreachAuditPolling() {
+  if (breachPollTimer) {
+    clearTimeout(breachPollTimer);
+    breachPollTimer = null;
+  }
+}
+
+async function pollBreachAuditOnce() {
+  if (sessionState !== "unlocked") {
+    stopBreachAuditPolling();
+    return null;
+  }
+  const epoch = workspaceEpoch;
+  try {
+    const response = await invoke("get_breach_audit_status");
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return null;
+    if (response?.status) {
+      const wasRunning = Boolean(breachAuditStatus?.running);
+      breachAuditStatus = response.status;
+      if (currentView === "lookout") renderLookout();
+      if (breachAuditStatus.running) {
+        startBreachAuditPolling();
+      } else {
+        stopBreachAuditPolling();
+        if (wasRunning && breachAuditStatus.phase === "completed") {
+          notify(`Data breach check complete (${breachAuditStatus.compromised_passwords} breached password(s), ${breachAuditStatus.breached_sites} site breach(es)).`);
+        }
+      }
+    }
+    return breachAuditStatus;
+  } catch (_error) {
+    stopBreachAuditPolling();
+    return null;
+  }
+}
+
+function startBreachAuditPolling() {
+  stopBreachAuditPolling();
+  breachPollTimer = setTimeout(() => {
+    pollBreachAuditOnce();
+  }, 400);
+}
+
+async function triggerLookoutBreachCheck() {
+  if (sessionState !== "unlocked") return;
+  try {
+    const response = await invoke("start_breach_audit", {
+      requireStepUp: false,
+      useBiometric: false,
+      currentPassword: null,
+      keyfilePaths: [],
+      useYubikey: false,
+      yubikeySerial: null,
+      fido2Pin: null,
+      forceRefresh: true
+    });
+    if (response?.status) {
+      breachAuditStatus = response.status;
+      renderLookout();
+      if (breachAuditStatus.running) {
+        startBreachAuditPolling();
+      } else if (breachAuditStatus.phase === "completed") {
+        notify(`Data breach check complete (${breachAuditStatus.compromised_passwords} breached password(s), ${breachAuditStatus.breached_sites} site breach(es)).`);
+      }
+    }
+  } catch (error) {
+    const text = String(error);
+    if (text.includes("Step-Up authentication is required")) {
+      pendingBreachCheckAfterLookout = true;
+      openLookoutStepUpModal();
+      return;
+    }
+    notify(friendlyError(error), true);
+  }
+}
+
+async function cancelLookoutBreachCheck() {
+  if (sessionState !== "unlocked") return;
+  stopBreachAuditPolling();
+  try {
+    const response = await invoke("cancel_breach_audit");
+    if (response?.status) {
+      breachAuditStatus = response.status;
+      renderLookout();
+    }
+    notify("Data breach check cancelled.");
+  } catch (error) {
+    notify(friendlyError(error), true);
+  }
+}
+
 function handleEscape() {
   if (!byId("vault-switcher-menu").hidden) { closeVaultSwitcherMenu(); return; }
   if (!byId("inspector-more-menu").hidden) { closeInspectorMenu(); return; }
+  if (byId("alias-popover") && !byId("alias-popover").hidden) { closeAliasPopover(true); return; }
   if (activeModal === "quick-access-modal") {
     if (!byId("quick-access-detail").hidden && windowRole !== "mini-item") {
       returnToQuickAccessSearch();
@@ -4998,6 +5683,7 @@ function handleEscape() {
   if (activeModal) { closeModal(); return; }
   if (windowRole !== "main") { dismissQuickAccessSurface(); return; }
   if (!byId("emergency-keyfile-modal").hidden) { closeEmergency(); return; }
+  if (currentView === "security" && pendingDraftReturnToVault && sessionState === "unlocked") { returnToPreservedDraft(); return; }
   if (currentView === "security" && sessionState !== "unlocked") { showView("auth"); return; }
   if (!byId("item-form").hidden) { scrubDetail(); renderItems(); return; }
   if (currentView === "vault" && (byId("item-search").value || quickFilters.size || activeScope.kind !== "all")) resetSearchAndFilters();
@@ -5007,6 +5693,61 @@ function handleEscape() {
 
 byId("header-preferences").addEventListener("click", () => openPreferences());
 byId("preferences-back-auth").addEventListener("click", () => showView("auth"));
+byId("preferences-return-draft").addEventListener("click", returnToPreservedDraft);
+byId("open-alias-popover").addEventListener("click", toggleAliasPopover);
+byId("close-alias-popover").addEventListener("click", () => closeAliasPopover(true));
+byId("use-recommended-alias").addEventListener("click", () => {
+  if (currentAliasOptions?.recommendation?.alias) {
+    applyAliasToUsername(currentAliasOptions.recommendation.alias, `Reused alias ${currentAliasOptions.recommendation.alias}.`);
+  }
+});
+byId("create-random-word-alias").addEventListener("click", () => createAndFillRandomAlias("word"));
+byId("create-random-uuid-alias").addEventListener("click", () => createAndFillRandomAlias("uuid"));
+byId("create-custom-alias-btn").addEventListener("click", createAndFillCustomAlias);
+byId("check-data-breaches").addEventListener("click", triggerLookoutBreachCheck);
+byId("cancel-breach-audit").addEventListener("click", cancelLookoutBreachCheck);
+byId("pref-sl-mode").addEventListener("change", syncIntegrationsFormVisibility);
+byId("pref-hibp-password-source").addEventListener("change", syncIntegrationsFormVisibility);
+byId("pref-hibp-account-mode").addEventListener("change", syncIntegrationsFormVisibility);
+byId("refresh-sl-mailboxes").addEventListener("click", loadSimpleLoginMailboxes);
+byId("clear-sl-api-key").addEventListener("click", () => {
+  pendingClearSimpleLoginKey = true;
+  byId("pref-sl-api-key").value = "";
+  byId("pref-sl-api-key").placeholder = "Key marked for removal on Save";
+  byId("clear-sl-api-key").hidden = true;
+});
+byId("clear-hibp-api-key").addEventListener("click", () => {
+  pendingClearHibpKey = true;
+  byId("pref-hibp-api-key").value = "";
+  byId("pref-hibp-api-key").placeholder = "Key marked for removal on Save";
+  byId("clear-hibp-api-key").hidden = true;
+});
+byId("choose-hibp-dump-file").addEventListener("click", async () => {
+  try {
+    const selected = await invoke("choose_file", { prompt: "Select local HIBP pwnedpasswords.txt raw dump" });
+    if (selected) {
+      pendingClearRawDumpPath = false;
+      setRawDumpSelection(selected);
+    }
+  } catch (error) { notify(friendlyError(error), true); }
+});
+byId("choose-hibp-dump-folder").addEventListener("click", async () => {
+  try {
+    const selected = await invoke("choose_folder", { prompt: "Select split HIBP 00000.txt..FFFFF.txt dump folder" });
+    if (selected) {
+      pendingClearRawDumpPath = false;
+      setRawDumpSelection(selected);
+    }
+  } catch (error) { notify(friendlyError(error), true); }
+});
+byId("clear-hibp-dump-path").addEventListener("click", () => {
+  pendingClearRawDumpPath = true;
+  setRawDumpSelection("");
+});
+byId("integrations-settings-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await runForm(event.target, "Saving integrations…", saveIntegrationSettingsForm);
+});
 document.querySelectorAll("[data-pref-tab]").forEach((button) => {
   button.addEventListener("click", () => selectPreferencesTab(button.dataset.prefTab));
 });
@@ -6121,6 +6862,7 @@ function transitionUiToLocked() {
 window.__TAURI__?.event?.listen?.("coyote-window-hidden", transitionUiToLocked);
 window.__TAURI__?.event?.listen?.("coyote-window-backgrounded", scrubTransientSecretsForBackground);
 window.__TAURI__?.event?.listen?.("coyote-tray-locked", transitionUiToLocked);
+window.__TAURI__?.event?.listen?.("coyote-harvest-locked", handleHarvestLockTransition);
 window.__TAURI__?.event?.listen?.("coyote-tray-quick-access", () => {
   if (sessionState === "unlocked") openQuickAccess();
 });

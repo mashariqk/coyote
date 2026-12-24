@@ -73,6 +73,7 @@ use coyote_vault_core::{
         new_chaff_object_with_bytes, open_cas_blob,
     },
 };
+use coyote_vault_integrations::ProviderRegistry;
 use secrecy::SecretString;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -86,6 +87,13 @@ use crate::{
     },
     distress::{self, DistressRuntime},
     hardware::{HardwareProviderFactory, SystemHardwareProviderFactory},
+    integrations::{
+        BreachAuditCoordinator, PreparedBreachJob, build_updated_settings_and_prefs,
+        collect_forbidden_raw_dump_roots, execute_create_custom_alias, execute_create_random_alias,
+        execute_fetch_alias_options, load_host_preferences, map_integration_error,
+        prepare_breach_items, project_breach_findings, run_breach_job_checks,
+        save_host_preferences,
+    },
     keychain::{
         KeychainProvider, SimulatedKeychainProvider, SystemKeychainProvider, keychain_directory,
         load_slot_locked_key,
@@ -101,12 +109,12 @@ use crate::{
         ApiCredentialDetailsView, AuthBootstrapFile, CardDetailsView, CustomFieldView,
         DaemonErrorKind, DaemonRequest, DaemonResponse, ExportFormat, FactorCredentials,
         FileSummaryView, IdentityDetailsView, ItemDetailsInput, ItemDetailsView, ItemSummaryView,
-        ItemView, KeySlotView, PasswordHistoryEntryView, RecoveryQrExportView,
-        RecoveryQrInspectionView, SecretAccessKind, SensitiveString, SessionState,
-        SharedFolderView, SshKeyDetailsView, StepUpAuth, SyncReportView, VaultInspectionView,
-        VaultProfileView,
+        ItemView, KeySlotView, MAX_ACTIVITY_WATCH_TIMEOUT_MS, PasswordHistoryEntryView,
+        RecoveryQrExportView, RecoveryQrInspectionView, SecretAccessKind, SensitiveString,
+        SessionState, SharedFolderView, SshKeyDetailsView, StepUpAuth, SyncReportView,
+        VaultInspectionView, VaultProfileView,
     },
-    session::{AntiHarvestPolicy, MonitoredAccessError, Session},
+    session::{AntiHarvestPolicy, MonitoredAccessError, Session, VaultActivityNotifier},
 };
 
 pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -132,6 +140,7 @@ pub struct ServerConfig {
     pub relay_helper_path: Option<PathBuf>,
     pub sync_blob_gc_grace: Duration,
     pub auto_sync_interval: Duration,
+    pub provider_registry: ProviderRegistry,
 }
 
 impl ServerConfig {
@@ -147,6 +156,7 @@ impl ServerConfig {
             relay_helper_path: None,
             sync_blob_gc_grace: Duration::from_secs(86_400),
             auto_sync_interval: Duration::from_secs(3),
+            provider_registry: ProviderRegistry::open_source_defaults(),
         })
     }
 
@@ -165,6 +175,9 @@ struct ServerInner {
     /// Serializes foreground and background sync/compaction operations (`sync_lock` -> `session`).
     sync_lock: Mutex<()>,
     session: Mutex<Session>,
+    /// Condition-variable notifier held outside `session` so long-polling `WatchVaultActivity`
+    /// callers never block session access or extend inactivity auto-lock.
+    activity_notifier: Arc<VaultActivityNotifier>,
     shutdown: AtomicBool,
     active_clients: AtomicUsize,
     state_dir: PathBuf,
@@ -189,6 +202,8 @@ struct ServerInner {
     sync_warning: Mutex<Option<&'static str>>,
     /// Sliding-window timestamps bounding unlocked `VerifyDistressPin` checks (`5` per `60s`).
     distress_verify_attempts: Mutex<std::collections::VecDeque<Instant>>,
+    provider_registry: ProviderRegistry,
+    breach_coordinator: Arc<BreachAuditCoordinator>,
 }
 
 pub struct DaemonServer {
@@ -267,6 +282,7 @@ impl DaemonServer {
                 .as_slice(),
         )?;
         let auto_compact_threshold = random_auto_compact_threshold()?;
+        let activity_notifier = Arc::new(VaultActivityNotifier::new());
         let mut session = Session::with_all_providers(
             config.state_dir.clone(),
             Arc::clone(&biometric),
@@ -278,9 +294,11 @@ impl DaemonServer {
         );
         session.set_anti_harvest_policy(config.anti_harvest_policy);
         session.set_idle_provider(idle_provider);
+        session.set_activity_notifier(Arc::clone(&activity_notifier));
         let inner = Arc::new(ServerInner {
             sync_lock: Mutex::new(()),
             session: Mutex::new(session),
+            activity_notifier,
             shutdown: AtomicBool::new(false),
             active_clients: AtomicUsize::new(0),
             state_dir: config.state_dir,
@@ -301,6 +319,8 @@ impl DaemonServer {
             last_sync_error: Mutex::new(None),
             sync_warning: Mutex::new(None),
             distress_verify_attempts: Mutex::new(std::collections::VecDeque::new()),
+            provider_registry: config.provider_registry,
+            breach_coordinator: Arc::new(BreachAuditCoordinator::new()),
         });
         let accept_inner = Arc::clone(&inner);
         let accept_key = Arc::clone(&ipc_key);
@@ -358,15 +378,19 @@ impl DaemonServer {
 
     pub fn request_shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.inner.activity_notifier.on_shutdown();
+        self.inner.breach_coordinator.request_cancel();
     }
 
     pub fn stop(&mut self) {
         if let Ok(mut session) = self.inner.session.lock() {
             session.lock(true, Instant::now());
             self.inner.shutdown.store(true, Ordering::SeqCst);
+            self.inner.activity_notifier.on_shutdown();
         } else {
             self.request_shutdown();
         }
+        self.inner.breach_coordinator.stop_and_join();
         if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
         }
@@ -1303,9 +1327,12 @@ fn process_request(
             fido2_pin,
             now,
         )?),
-        DaemonRequest::Lock { hard } => Ok(DaemonResponse::Locked {
-            state: lock_session(inner)?.lock(hard, now),
-        }),
+        DaemonRequest::Lock { hard } => {
+            inner.breach_coordinator.request_cancel();
+            Ok(DaemonResponse::Locked {
+                state: lock_session(inner)?.lock(hard, now),
+            })
+        }
         DaemonRequest::SetSoftLockPolicy { allow_soft_lock } => {
             lock_session(inner)?.set_soft_lock_policy(allow_soft_lock);
             Ok(DaemonResponse::Ack)
@@ -1344,6 +1371,7 @@ fn process_request(
             let mut session = lock_session(inner)?;
             session.lock(true, now);
             inner.shutdown.store(true, Ordering::SeqCst);
+            inner.activity_notifier.on_shutdown();
             Ok(DaemonResponse::Shutdown)
         }
         DaemonRequest::ListItems { folder_id } => {
@@ -1382,68 +1410,69 @@ fn process_request(
             Ok(DaemonResponse::Items { items })
         }
         DaemonRequest::GetItem { id, reveal } => {
-            let now_unix = current_unix_seconds()?;
-            let access_kind = if reveal {
-                SecretAccessKind::ItemReveal
-            } else {
-                SecretAccessKind::MetadataScrape
+            let project_record = |record: VaultRecord| -> Result<ItemView, VaultError> {
+                let has_password = if record.item_type == ItemType::SecureNote {
+                    record.notes.as_deref().is_some_and(|note| !note.is_empty())
+                } else {
+                    !record.password.is_empty()
+                };
+                let notes = if !reveal && record.item_type == ItemType::SecureNote {
+                    None
+                } else {
+                    record.notes.clone()
+                };
+                Ok(ItemView {
+                    id,
+                    revision: record.revision,
+                    title: record.title.clone(),
+                    username: record.username.clone(),
+                    item_type: record.item_type,
+                    subtitle: record.subtitle(),
+                    has_password,
+                    password: reveal.then(|| SensitiveString::new(record.password.as_str())),
+                    has_totp: record.totp.is_some(),
+                    totp: record
+                        .totp
+                        .as_ref()
+                        .filter(|_| reveal)
+                        .map(|value| SensitiveString::new(value.as_str())),
+                    details: details_view(record.details.as_ref(), reveal),
+                    custom_fields: record
+                        .custom_fields
+                        .iter()
+                        .map(|field| CustomFieldView {
+                            label: field.label.clone(),
+                            kind: field.kind,
+                            has_secret: field.kind == CustomFieldKind::Hidden
+                                && !field.value.is_empty(),
+                            value: (reveal || field.kind != CustomFieldKind::Hidden)
+                                .then(|| SensitiveString::new(field.value.as_str())),
+                        })
+                        .collect(),
+                    password_history_count: record.password_history.len(),
+                    url: record.url.clone(),
+                    notes,
+                    updated_at_unix: record.updated_at_unix,
+                    folder_id: record.folder_id,
+                    favorite: record.favorite,
+                    personal_folder_id: record.personal_folder_id,
+                    tags: record.tags.clone(),
+                    trashed_at_unix: record.trashed_at_unix,
+                })
             };
-            let item = lock_session(inner)?.with_vault_monitored_item(
-                now,
-                now_unix,
-                id,
-                access_kind,
-                |_vault, record| {
-                    let has_password = if record.item_type == ItemType::SecureNote {
-                        record.notes.as_deref().is_some_and(|note| !note.is_empty())
-                    } else {
-                        !record.password.is_empty()
-                    };
-                    let notes = if !reveal && record.item_type == ItemType::SecureNote {
-                        None
-                    } else {
-                        record.notes.clone()
-                    };
-                    Ok(ItemView {
-                        id,
-                        revision: record.revision,
-                        title: record.title.clone(),
-                        username: record.username.clone(),
-                        item_type: record.item_type,
-                        subtitle: record.subtitle(),
-                        has_password,
-                        password: reveal.then(|| SensitiveString::new(record.password.as_str())),
-                        has_totp: record.totp.is_some(),
-                        totp: record
-                            .totp
-                            .as_ref()
-                            .filter(|_| reveal)
-                            .map(|value| SensitiveString::new(value.as_str())),
-                        details: details_view(record.details.as_ref(), reveal),
-                        custom_fields: record
-                            .custom_fields
-                            .iter()
-                            .map(|field| CustomFieldView {
-                                label: field.label.clone(),
-                                kind: field.kind,
-                                has_secret: field.kind == CustomFieldKind::Hidden
-                                    && !field.value.is_empty(),
-                                value: (reveal || field.kind != CustomFieldKind::Hidden)
-                                    .then(|| SensitiveString::new(field.value.as_str())),
-                            })
-                            .collect(),
-                        password_history_count: record.password_history.len(),
-                        url: record.url.clone(),
-                        notes,
-                        updated_at_unix: record.updated_at_unix,
-                        folder_id: record.folder_id,
-                        favorite: record.favorite,
-                        personal_folder_id: record.personal_folder_id,
-                        tags: record.tags.clone(),
-                        trashed_at_unix: record.trashed_at_unix,
-                    })
-                },
-            )?;
+            let item = if reveal {
+                let now_unix = current_unix_seconds()?;
+                lock_session(inner)?.with_vault_monitored_item(
+                    now,
+                    now_unix,
+                    id,
+                    SecretAccessKind::ItemReveal,
+                    |_vault, record| project_record(record),
+                )?
+            } else {
+                lock_session(inner)?
+                    .with_vault(now, |vault| project_record(vault.get_item(&id)?))?
+            };
             Ok(DaemonResponse::Item {
                 item: Box::new(item),
             })
@@ -2016,6 +2045,7 @@ fn process_request(
             let now_unix = current_unix_seconds()?;
             let report = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.run_full_lookout_scan(now_unix))?;
+            lock_session(inner)?.mark_lookout_step_up_verified(now);
             Ok(DaemonResponse::Lookout { report })
         }
         DaemonRequest::SnoozeLookoutNudge => {
@@ -2185,6 +2215,149 @@ fn process_request(
             let count = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.compact_tombstones(max_age_ms))?;
             Ok(DaemonResponse::Compacted { count })
+        }
+        DaemonRequest::WatchVaultActivity {
+            since_seq,
+            known_unlocked,
+            timeout_ms,
+        } => {
+            let clamped_ms = timeout_ms.min(MAX_ACTIVITY_WATCH_TIMEOUT_MS);
+            let activity = inner.activity_notifier.wait_for_change(
+                since_seq,
+                known_unlocked,
+                Duration::from_millis(clamped_ms),
+            );
+            Ok(DaemonResponse::VaultActivity { activity })
+        }
+        DaemonRequest::GetIntegrationCapabilities => {
+            let host_prefs = load_host_preferences(&inner.state_dir);
+            let capabilities = lock_session(inner)?.with_vault(now, |vault| {
+                let settings = vault.integration_settings()?;
+                Ok(inner
+                    .provider_registry
+                    .capabilities(&settings, host_prefs.hibp_raw_dump_path.as_deref()))
+            })?;
+            Ok(DaemonResponse::IntegrationCapabilities { capabilities })
+        }
+        DaemonRequest::UpdateIntegrationSettings {
+            simplelogin_mode,
+            ref simplelogin_api_key,
+            clear_simplelogin_key,
+            ref simplelogin_base_url,
+            ref simplelogin_default_mailbox_ids,
+            simplelogin_share_hostname,
+            hibp_account_mode,
+            ref hibp_api_key,
+            clear_hibp_key,
+            hibp_rpm_limit,
+            ref hibp_raw_dump_path,
+            clear_hibp_raw_dump_path,
+        } => {
+            let host_prefs = load_host_preferences(&inner.state_dir);
+            let capabilities = lock_session(inner)?.with_vault_mut(now, |vault| {
+                let existing = vault.integration_settings()?;
+                let (updated, next_host_prefs) = build_updated_settings_and_prefs(
+                    &existing,
+                    host_prefs,
+                    &inner.state_dir,
+                    &inner.runtime_dir,
+                    simplelogin_mode,
+                    simplelogin_api_key.as_ref(),
+                    clear_simplelogin_key,
+                    simplelogin_base_url.as_deref(),
+                    simplelogin_default_mailbox_ids.clone(),
+                    simplelogin_share_hostname,
+                    hibp_account_mode,
+                    hibp_api_key.as_ref(),
+                    clear_hibp_key,
+                    hibp_rpm_limit,
+                    hibp_raw_dump_path.as_deref(),
+                    clear_hibp_raw_dump_path,
+                )?;
+                save_host_preferences(&inner.state_dir, &next_host_prefs)?;
+                let caps = inner
+                    .provider_registry
+                    .capabilities(&updated, next_host_prefs.hibp_raw_dump_path.as_deref());
+                vault.set_integration_settings(updated)?;
+                Ok(caps)
+            })?;
+            Ok(DaemonResponse::IntegrationCapabilities { capabilities })
+        }
+        DaemonRequest::FetchAliasOptions {
+            ref url_or_host,
+            ref title,
+        } => {
+            let settings = lock_session(inner)?.with_vault(now, Vault::integration_settings)?;
+            let options = execute_fetch_alias_options(
+                &inner.provider_registry,
+                &settings,
+                url_or_host.as_deref(),
+                title.as_deref(),
+            )?;
+            drop(settings);
+            Ok(DaemonResponse::AliasOptions { options })
+        }
+        DaemonRequest::CreateRandomAlias { kind, ref note } => {
+            let settings = lock_session(inner)?.with_vault(now, Vault::integration_settings)?;
+            let created = execute_create_random_alias(
+                &inner.provider_registry,
+                &settings,
+                kind,
+                note.as_deref(),
+            )?;
+            drop(settings);
+            Ok(DaemonResponse::AliasCreated { created })
+        }
+        DaemonRequest::CreateCustomAlias {
+            ref alias_prefix,
+            ref signed_suffix,
+            ref mailbox_ids,
+            ref note,
+        } => {
+            let settings = lock_session(inner)?.with_vault(now, Vault::integration_settings)?;
+            let created = execute_create_custom_alias(
+                &inner.provider_registry,
+                &settings,
+                alias_prefix.clone(),
+                signed_suffix.clone(),
+                mailbox_ids.clone(),
+                note.clone(),
+            )?;
+            drop(settings);
+            Ok(DaemonResponse::AliasCreated { created })
+        }
+        DaemonRequest::StartBreachAudit {
+            ref auth,
+            force_refresh,
+        } => {
+            let already_verified = lock_session(inner)?.is_lookout_step_up_verified(now);
+            if !already_verified {
+                let Some(step_up) = auth.as_ref() else {
+                    return Err(RequestError::StepUpRequired(
+                        "Step-Up authentication is required before checking data breaches",
+                    ));
+                };
+                verify_step_up_auth(
+                    inner,
+                    step_up,
+                    "check vault items against data breaches",
+                    now,
+                )?;
+                lock_session(inner)?.mark_lookout_step_up_verified(now);
+            } else if let Some(step_up) = auth.as_ref() {
+                verify_step_up_auth(
+                    inner,
+                    step_up,
+                    "check vault items against data breaches",
+                    now,
+                )?;
+            }
+            Ok(start_breach_audit(inner, force_refresh, now)?)
+        }
+        DaemonRequest::GetBreachAuditStatus => Ok(get_breach_audit_status(inner, now)?),
+        DaemonRequest::CancelBreachAudit => {
+            inner.breach_coordinator.request_cancel();
+            Ok(get_breach_audit_status(inner, now)?)
         }
     };
     if response.is_ok() {
@@ -3937,6 +4110,7 @@ fn new_record(
         clocks: None,
         shared_folder: None,
         file: None,
+        integration_settings: None,
     })
 }
 
@@ -4009,6 +4183,7 @@ fn request_mutates_vault(request: &DaemonRequest) -> bool {
             | DaemonRequest::EnrollBiometricSlot { .. }
             | DaemonRequest::RevokeBiometricSlot { .. }
             | DaemonRequest::CompactTombstones { .. }
+            | DaemonRequest::UpdateIntegrationSettings { .. }
     )
 }
 
@@ -5998,6 +6173,164 @@ fn random_uuid() -> Result<Uuid, VaultError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| VaultError::Rng)?;
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
+}
+
+fn get_breach_audit_status(
+    inner: &Arc<ServerInner>,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    let profile = lock_session(inner)?
+        .active_profile_background(now)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let (candidates, security_state) =
+        lock_session(inner)?.with_vault_background(now, |vault| {
+            let candidates = vault.collect_breach_audit_candidates()?;
+            let security_state = vault.security_state()?;
+            Ok((candidates, security_state))
+        })?;
+    let progress = inner
+        .breach_coordinator
+        .snapshot_progress(profile.profile_id);
+    let status = project_breach_findings(
+        &candidates,
+        &security_state.breach_cache,
+        security_state.last_breach_audit_at_unix,
+        progress,
+    );
+    Ok(DaemonResponse::BreachAuditStatus { status })
+}
+
+fn start_breach_audit(
+    inner: &Arc<ServerInner>,
+    force_refresh: bool,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    let profile = lock_session(inner)?
+        .active_profile_background(now)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let host_prefs = load_host_preferences(&inner.state_dir);
+    let forbidden_roots = collect_forbidden_raw_dump_roots(&inner.state_dir, &inner.runtime_dir);
+    let (settings, items, existing_cache) =
+        lock_session(inner)?.with_vault_background(now, |vault| {
+            let settings = vault.integration_settings()?;
+            let candidates = vault.collect_breach_audit_candidates()?;
+            let security_state = vault.security_state()?;
+            let existing_cache = security_state
+                .breach_cache
+                .clone()
+                .into_iter()
+                .map(|entry| (entry.item_id, entry))
+                .collect();
+            let items = prepare_breach_items(candidates);
+            Ok((settings, items, existing_cache))
+        })?;
+    let cancel_flag = inner.breach_coordinator.prepare_job(profile.profile_id)?;
+    let job = PreparedBreachJob {
+        profile_id: profile.profile_id,
+        settings,
+        local_raw_dump_path: host_prefs.hibp_raw_dump_path,
+        forbidden_roots,
+        force_refresh,
+        items,
+        existing_cache,
+    };
+    let worker_inner = Arc::clone(inner);
+    let worker_flag = Arc::clone(&cancel_flag);
+    let profile_id = profile.profile_id;
+    let handle = thread::Builder::new()
+        .name("coyoted-breach-audit".into())
+        .spawn(move || {
+            let still_unlocked = || -> bool {
+                !worker_inner.shutdown.load(Ordering::SeqCst)
+                    && worker_inner
+                        .session
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| s.active_profile_background(Instant::now()))
+                        .is_some_and(|active| active.profile_id == profile_id)
+            };
+            match run_breach_job_checks(
+                &worker_inner.provider_registry,
+                &worker_inner.breach_coordinator,
+                job,
+                &worker_flag,
+                still_unlocked,
+            ) {
+                Ok((persisted, checked_at_unix)) => {
+                    if worker_flag.load(Ordering::SeqCst) {
+                        worker_inner.breach_coordinator.finish_job(
+                            profile_id,
+                            &worker_flag,
+                            crate::protocol::BreachAuditPhase::Cancelled,
+                            0,
+                            0,
+                            None,
+                        );
+                        return;
+                    }
+                    let saved = worker_inner.session.lock().ok().and_then(|mut s| {
+                        let active = s.active_profile_background(Instant::now())?;
+                        if active.profile_id != profile_id {
+                            return None;
+                        }
+                        s.with_vault_mut_background(Instant::now(), |vault| {
+                            vault.persist_breach_audit_cache(checked_at_unix, persisted)
+                        })
+                        .ok()
+                    });
+                    if saved.is_some() {
+                        worker_inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+                        let (_, _, done, total, _) = worker_inner
+                            .breach_coordinator
+                            .snapshot_progress(profile_id);
+                        worker_inner.breach_coordinator.finish_job(
+                            profile_id,
+                            &worker_flag,
+                            crate::protocol::BreachAuditPhase::Completed,
+                            total.max(done),
+                            total.max(done),
+                            None,
+                        );
+                    } else {
+                        worker_inner.breach_coordinator.finish_job(
+                            profile_id,
+                            &worker_flag,
+                            crate::protocol::BreachAuditPhase::Cancelled,
+                            0,
+                            0,
+                            None,
+                        );
+                    }
+                }
+                Err(coyote_vault_integrations::IntegrationError::Cancelled) => {
+                    worker_inner.breach_coordinator.finish_job(
+                        profile_id,
+                        &worker_flag,
+                        crate::protocol::BreachAuditPhase::Cancelled,
+                        0,
+                        0,
+                        None,
+                    );
+                }
+                Err(err) => {
+                    let message = map_integration_error(err).to_string();
+                    let (_, _, done, total, _) = worker_inner
+                        .breach_coordinator
+                        .snapshot_progress(profile_id);
+                    worker_inner.breach_coordinator.finish_job(
+                        profile_id,
+                        &worker_flag,
+                        crate::protocol::BreachAuditPhase::Failed,
+                        done,
+                        total,
+                        Some(message),
+                    );
+                }
+            }
+        })
+        .map_err(VaultError::Io)?;
+    inner.breach_coordinator.attach_worker(&cancel_flag, handle);
+    get_breach_audit_status(inner, now)
 }
 
 fn current_unix_seconds() -> Result<i64, VaultError> {

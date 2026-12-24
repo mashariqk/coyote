@@ -20,6 +20,7 @@ pub mod distress;
 pub mod export_vault;
 pub mod hardware;
 pub mod import_1pux;
+pub mod integrations;
 pub mod ipc;
 pub mod keychain;
 pub mod profiles;
@@ -29,17 +30,20 @@ pub mod sync_transport;
 
 pub use base64;
 pub use coyote_vault_core::{crypto, lookout, memory, recovery_qr, sync};
+pub use coyote_vault_integrations;
 pub use ipc::{DaemonClient, DaemonClientError, DaemonServer, ServerConfig};
 pub use profiles::{VaultProfileEntry, VaultProfileRegistry};
 pub use protocol::{
-    DaemonErrorKind, DaemonRequest, DaemonResponse, DaemonStatus, ExportFormat,
-    ExportVaultReportView, LockReasonView, SessionState, StepUpAuth, VaultProfileView,
-    extract_valid_recovery_qr,
+    ActivitySnapshotView, BreachAuditPhase, BreachAuditStatusView, DaemonErrorKind, DaemonRequest,
+    DaemonResponse, DaemonStatus, ExportFormat, ExportVaultReportView, IntegrationCapabilities,
+    ItemBreachFindingView, LockReasonView, MAX_ACTIVITY_WATCH_TIMEOUT_MS, ProviderMode,
+    RandomAliasKind, SessionState, StepUpAuth, VaultProfileView, extract_valid_recovery_qr,
 };
 pub use secrecy;
 pub use serde;
 pub use session::{
     AntiHarvestPolicy, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_LIFETIME_SECS,
     MAX_BIOMETRIC_RESUME_FAILURES, OsSystemIdleProvider, SimulatedIdleProvider, SystemIdleProvider,
+    VaultActivityNotifier,
 };
 pub use zeroize::Zeroizing;

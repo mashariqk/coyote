@@ -585,7 +585,8 @@ pub fn merge_crdt_records(
         (RecordKind::SharedFolder, RecordKind::SharedFolder) => {
             merge_shared_folder_records(local, remote)
         }
-        (RecordKind::PersonalFolder, RecordKind::PersonalFolder) => {
+        (RecordKind::PersonalFolder, RecordKind::PersonalFolder)
+        | (RecordKind::IntegrationSettings, RecordKind::IntegrationSettings) => {
             merge_personal_folder_records(local, remote)
         }
         _ => Err(VaultError::AuthenticationFailed),

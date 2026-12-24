@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+mod tray_animator;
+
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -35,7 +37,7 @@ use coyote_vault_daemon::{
     profiles::{VaultProfileRegistry, path_overlaps_root, paths_equal},
     protocol::{
         CustomFieldInput, DaemonErrorKind, FactorCredentials, ItemDetailsInput, ItemDetailsView,
-        ItemType, RecipientKeyBundle, SensitiveString,
+        ItemType, ProviderMode, RandomAliasKind, RecipientKeyBundle, SensitiveString,
     },
 };
 #[cfg(target_os = "macos")]
@@ -653,12 +655,10 @@ impl DesktopState {
     }
 
     fn keep_in_background(&self) -> bool {
-        self.tray_available.load(Ordering::SeqCst)
-            && self
-                .preferences
-                .lock()
-                .map(|preferences| preferences.keep_in_background)
-                .unwrap_or(true)
+        self.preferences
+            .lock()
+            .map(|preferences| preferences.keep_in_background)
+            .unwrap_or(true)
     }
 
     fn lock_on_window_close(&self) -> bool {
@@ -2314,6 +2314,15 @@ async fn save_desktop_preferences(
             .lock()
             .map_err(|_| "desktop preferences are unavailable".to_owned())?;
         write_desktop_preferences(&state.state_dir, &preferences)?;
+        let mut host_prefs =
+            coyote_vault_daemon::integrations::load_host_preferences(&state.state_dir);
+        if host_prefs.keep_in_background != preferences.keep_in_background {
+            host_prefs.keep_in_background = preferences.keep_in_background;
+            let _ = coyote_vault_daemon::integrations::save_host_preferences(
+                &state.state_dir,
+                &host_prefs,
+            );
+        }
         *current = preferences.clone();
         state.set_close_lock_required(preferences.lock_requires_password);
         state.clipboard_condvar.notify_all();
@@ -4013,7 +4022,7 @@ fn validate_export_write_path(
 const EXPORT_EXISTS_MESSAGE: &str = "A file already exists at that location. Choose a new file name; Coyote never overwrites existing files with vault exports.";
 
 /// Shown whenever the daemon blocked a burst of secret reads and locked the vault.
-const HARVEST_LOCKED_MESSAGE: &str = "Security alert: Coyote locked your vault after unusual rapid access to your secrets. Unlock with your Master Password to review what was accessed.";
+const HARVEST_LOCKED_MESSAGE: &str = "Locked automatically due to rapid bulk secret access. Unlock with your Master Password to review which items were accessed.";
 
 /// After a failed step-up operation, checks whether the daemon is still unlocked. Entering the
 /// Emergency Distress PIN (or an expired session) locks the daemon and returns the same opaque
@@ -4076,6 +4085,169 @@ async fn acknowledge_harvest_incident(
             DaemonRequest::AcknowledgeHarvestIncident { incident_id },
         )
     })
+}
+
+#[tauri::command]
+async fn get_integration_capabilities(
+    state: State<'_, DesktopState>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::GetIntegrationCapabilities)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn update_integration_settings(
+    state: State<'_, DesktopState>,
+    simplelogin_mode: ProviderMode,
+    simplelogin_api_key: Option<SensitiveString>,
+    clear_simplelogin_key: bool,
+    simplelogin_base_url: Option<String>,
+    simplelogin_default_mailbox_ids: Vec<u64>,
+    simplelogin_share_hostname: bool,
+    hibp_account_mode: ProviderMode,
+    hibp_api_key: Option<SensitiveString>,
+    clear_hibp_key: bool,
+    hibp_rpm_limit: u16,
+    hibp_raw_dump_path: Option<PathBuf>,
+    clear_hibp_raw_dump_path: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let simplelogin_api_key = match simplelogin_api_key {
+            Some(key) if !key.as_str().trim().is_empty() => Some(secret(key, false)?),
+            _ => None,
+        };
+        let hibp_api_key = match hibp_api_key {
+            Some(key) if !key.as_str().trim().is_empty() => Some(secret(key, false)?),
+            _ => None,
+        };
+        let simplelogin_base_url = optional_single_line_text(simplelogin_base_url, 2048)?;
+        let hibp_raw_dump_path = match hibp_raw_dump_path {
+            Some(raw) if !raw.as_os_str().is_empty() => Some(path(raw)?),
+            _ => None,
+        };
+        send(
+            &state,
+            DaemonRequest::UpdateIntegrationSettings {
+                simplelogin_mode,
+                simplelogin_api_key,
+                clear_simplelogin_key,
+                simplelogin_base_url,
+                simplelogin_default_mailbox_ids,
+                simplelogin_share_hostname,
+                hibp_account_mode,
+                hibp_api_key,
+                clear_hibp_key,
+                hibp_rpm_limit,
+                hibp_raw_dump_path,
+                clear_hibp_raw_dump_path,
+            },
+        )
+    })
+}
+
+#[tauri::command]
+async fn fetch_alias_options(
+    state: State<'_, DesktopState>,
+    url_or_host: Option<String>,
+    title: Option<String>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let url_or_host = optional_single_line_text(url_or_host, 2048)?;
+        let title = optional_single_line_text(title, 512)?;
+        send(
+            &state,
+            DaemonRequest::FetchAliasOptions { url_or_host, title },
+        )
+    })
+}
+
+#[tauri::command]
+async fn create_random_alias(
+    state: State<'_, DesktopState>,
+    kind: RandomAliasKind,
+    note: Option<String>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let note = optional_single_line_text(note, 512)?;
+        send(&state, DaemonRequest::CreateRandomAlias { kind, note })
+    })
+}
+
+#[tauri::command]
+async fn create_custom_alias(
+    state: State<'_, DesktopState>,
+    alias_prefix: String,
+    signed_suffix: String,
+    mailbox_ids: Vec<u64>,
+    note: Option<String>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let alias_prefix = single_line_text(alias_prefix, "alias prefix", 64, false)?;
+        let signed_suffix = single_line_text(signed_suffix, "alias suffix", 4096, false)?;
+        let note = optional_single_line_text(note, 512)?;
+        send(
+            &state,
+            DaemonRequest::CreateCustomAlias {
+                alias_prefix,
+                signed_suffix,
+                mailbox_ids,
+                note,
+            },
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn start_breach_audit(
+    state: State<'_, DesktopState>,
+    require_step_up: bool,
+    use_biometric: bool,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+    force_refresh: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let auth = if require_step_up {
+            Some(step_up_auth_from_args(
+                &state,
+                use_biometric,
+                current_password,
+                keyfile_paths,
+                use_yubikey,
+                yubikey_serial,
+                fido2_pin,
+            )?)
+        } else {
+            None
+        };
+        let result = send(
+            &state,
+            DaemonRequest::StartBreachAudit {
+                auth,
+                force_refresh,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
+    })
+}
+
+#[tauri::command]
+async fn get_breach_audit_status(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::GetBreachAuditStatus) })
+}
+
+#[tauri::command]
+async fn cancel_breach_audit(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::CancelBreachAudit) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4609,27 +4781,11 @@ async fn quit_application(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn linux_appindicator_available() -> bool {
-    const LIB_DIRS: &[&str] = &[
-        "/usr/lib",
-        "/lib",
-        "/usr/lib64",
-        "/lib64",
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/run/current-system/sw/lib",
-    ];
-    const LIB_NAMES: &[&str] = &["libayatana-appindicator3.so.1", "libappindicator3.so.1"];
-    LIB_DIRS.iter().any(|dir| {
-        LIB_NAMES
-            .iter()
-            .any(|name| Path::new(dir).join(name).is_file())
-    })
-}
-
-fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
-    let open_item = MenuItem::with_id(app, "tray_open", "Open Coyote Vault", true, None::<&str>)?;
+fn build_system_tray(
+    app: &tauri::App,
+    frames: &tray_animator::PreRenderedTrayFrames,
+) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, "tray_open", "Open Coyote", true, None::<&str>)?;
     let quick_access_item =
         MenuItem::with_id(app, "tray_quick_access", "Quick Access", true, None::<&str>)?;
     let preferences_item =
@@ -4655,9 +4811,14 @@ fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
         ],
     )?;
 
+    let idle_icon = tauri::image::Image::new_owned(
+        frames.idle.clone(),
+        tray_animator::TRAY_ICON_DIM,
+        tray_animator::TRAY_ICON_DIM,
+    );
     let mut builder = TrayIconBuilder::with_id("coyote-tray")
         .menu(&tray_menu)
-        .tooltip("Coyote Vault")
+        .tooltip("Coyote")
         .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_open" => {
@@ -4693,10 +4854,21 @@ fn build_system_tray(app: &tauri::App) -> tauri::Result<()> {
                 show_and_focus_main_window(tray.app_handle());
             }
         });
+    builder = if frames.idle_templated {
+        builder.icon_templated(idle_icon)
+    } else {
+        builder.icon(idle_icon)
+    };
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
+    #[cfg(target_os = "linux")]
+    if let Some(private_temp) = tray_animator::prepare_private_tray_temp_dir(
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .as_deref(),
+    ) {
+        builder = builder.temp_dir_path(private_temp);
     }
+
     let _ = builder.build(app)?;
     Ok(())
 }
@@ -4822,22 +4994,16 @@ pub fn run() -> Result<(), tauri::Error> {
                 let menu = build_macos_app_menu(app)?;
                 let _ = app.set_menu(menu)?;
             }
-            #[cfg(target_os = "linux")]
-            {
-                if linux_appindicator_available() {
-                    if build_system_tray(app).is_err() {
-                        app.state::<DesktopState>()
-                            .tray_available
-                            .store(false, Ordering::SeqCst);
-                    }
-                } else {
-                    app.state::<DesktopState>()
-                        .tray_available
-                        .store(false, Ordering::SeqCst);
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            if build_system_tray(app).is_err() {
+            let tray_frames =
+                Arc::new(tray_animator::PreRenderedTrayFrames::for_current_platform());
+            if build_system_tray(app, &tray_frames).is_ok() {
+                let monitor_state = app.state::<DesktopState>().inner().clone();
+                tray_animator::spawn_tray_activity_monitor(
+                    app.app_handle().clone(),
+                    monitor_state,
+                    tray_frames,
+                );
+            } else {
                 app.state::<DesktopState>()
                     .tray_available
                     .store(false, Ordering::SeqCst);
@@ -4973,6 +5139,14 @@ pub fn run() -> Result<(), tauri::Error> {
             audit_lookout,
             snooze_lookout_nudge,
             acknowledge_harvest_incident,
+            get_integration_capabilities,
+            update_integration_settings,
+            fetch_alias_options,
+            create_random_alias,
+            create_custom_alias,
+            start_breach_audit,
+            get_breach_audit_status,
+            cancel_breach_audit,
             export_vault,
             set_distress_pin,
             verify_distress_pin,

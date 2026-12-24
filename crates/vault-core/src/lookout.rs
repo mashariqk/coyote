@@ -26,6 +26,121 @@ pub const MAX_RECORDED_HARVEST_INCIDENTS: usize = 8;
 /// Maximum number of exposed item/file entries recorded inside a single [`HarvestIncident`].
 pub const MAX_EXPOSED_ITEMS_PER_INCIDENT: usize = 64;
 
+/// Maximum number of per-item breach audit cache entries stored in [`VaultSecurityState`].
+pub const MAX_CACHED_BREACH_ENTRIES: usize = 4096;
+
+/// Maximum number of breach catalog names persisted per item in [`PersistedBreachEntry`].
+pub const MAX_BREACH_NAMES_PER_ITEM: usize = 64;
+
+pub mod bytes32_base64 {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        if encoded.len() != 43 {
+            return Err(D::Error::custom("invalid 32-byte base64 length"));
+        }
+        let decoded = STANDARD_NO_PAD
+            .decode(encoded.as_bytes())
+            .map_err(|_| D::Error::custom("invalid 32-byte base64"))?;
+        <[u8; 32]>::try_from(decoded.as_slice())
+            .map_err(|_| D::Error::custom("invalid 32-byte payload"))
+    }
+}
+
+pub mod opt_bytes32_base64 {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(
+        bytes: &Option<[u8; 32]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(value) => serializer.serialize_some(&STANDARD_NO_PAD.encode(value)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        let Some(encoded) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        if encoded.len() != 43 {
+            return Err(D::Error::custom("invalid optional 32-byte base64 length"));
+        }
+        let decoded = STANDARD_NO_PAD
+            .decode(encoded.as_bytes())
+            .map_err(|_| D::Error::custom("invalid optional 32-byte base64"))?;
+        <[u8; 32]>::try_from(decoded.as_slice())
+            .map(Some)
+            .map_err(|_| D::Error::custom("invalid optional 32-byte payload"))
+    }
+}
+
+/// Non-secret `DEK`-encrypted cached breach audit result for one active vault item.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedBreachEntry {
+    #[zeroize(skip)]
+    pub item_id: Uuid,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_bytes32_base64"
+    )]
+    pub password_hmac_tag: Option<[u8; 32]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_bytes32_base64"
+    )]
+    pub email_hmac_tag: Option<[u8; 32]>,
+    pub checked_at_unix: i64,
+    pub pwned_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_breach_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_breach_names: Vec<String>,
+}
+
+impl std::fmt::Debug for PersistedBreachEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PersistedBreachEntry")
+            .field("item_id", &self.item_id)
+            .field("checked_at_unix", &self.checked_at_unix)
+            .field("pwned_count", &self.pwned_count)
+            .field("site_breach_count", &self.site_breach_names.len())
+            .field("account_breach_count", &self.account_breach_names.len())
+            .finish()
+    }
+}
+
+/// Zeroizing in-memory projection of an active vault item prepared inside `vault-core` for
+/// daemon-side Lookout breach checking without exposing raw plaintext passwords across crates.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct BreachAuditCandidate {
+    #[zeroize(skip)]
+    pub item_id: Uuid,
+    pub title: String,
+    #[zeroize(skip)]
+    pub item_type: ItemType,
+    pub password_updated_at_unix: i64,
+    pub url: Option<String>,
+    pub email: Option<zeroize::Zeroizing<String>>,
+    pub password_sha1: Option<zeroize::Zeroizing<[u8; 20]>>,
+    pub password_hmac_tag: Option<[u8; 32]>,
+    pub email_hmac_tag: Option<[u8; 32]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(rename_all = "snake_case")]
 pub enum LookoutIssue {
@@ -81,7 +196,6 @@ pub enum SecretAccessKind {
     TotpCode,
     PasswordHistory,
     FileRead,
-    MetadataScrape,
 }
 
 /// Velocity threshold that tripped an immediate anti-harvesting cold lock.
@@ -90,10 +204,6 @@ pub enum SecretAccessKind {
 pub enum HarvestTriggerReason {
     /// Rapid secret extraction across distinct items within the short burst window (e.g. `10s`).
     SecretBurst,
-    /// Sustained secret extraction across distinct items within the rolling window (e.g. `60s`).
-    SecretSustained,
-    /// Rapid automated `GetItem` scraping across many distinct items within a few seconds.
-    MetadataBurst,
 }
 
 /// Encrypted forensic record of a vault item or file decrypted inside the window preceding an
@@ -168,6 +278,10 @@ pub struct VaultSecurityState {
     pub lookout_nudge_snoozed_until_unix: Option<i64>,
     pub last_export_at_unix: Option<i64>,
     pub harvest_incidents: Vec<HarvestIncident>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_breach_audit_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breach_cache: Vec<PersistedBreachEntry>,
 }
 
 impl std::fmt::Debug for VaultSecurityState {
@@ -191,13 +305,29 @@ impl VaultSecurityState {
             lookout_nudge_snoozed_until_unix: None,
             last_export_at_unix: None,
             harvest_incidents: Vec::new(),
+            last_breach_audit_at_unix: None,
+            breach_cache: Vec::new(),
         }
     }
 
     /// Validates bounded lengths before accepting deserialized manifest state.
     pub fn validate(&self) -> Result<(), VaultError> {
-        if self.harvest_incidents.len() > MAX_RECORDED_HARVEST_INCIDENTS {
+        if self.harvest_incidents.len() > MAX_RECORDED_HARVEST_INCIDENTS
+            || self.breach_cache.len() > MAX_CACHED_BREACH_ENTRIES
+        {
             return Err(VaultError::AuthenticationFailed);
+        }
+        for entry in &self.breach_cache {
+            if entry.site_breach_names.len() > MAX_BREACH_NAMES_PER_ITEM
+                || entry.account_breach_names.len() > MAX_BREACH_NAMES_PER_ITEM
+                || entry
+                    .site_breach_names
+                    .iter()
+                    .chain(&entry.account_breach_names)
+                    .any(|name| name.is_empty() || name.len() > 256)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
         }
         for incident in &self.harvest_incidents {
             if incident.window_seconds == 0

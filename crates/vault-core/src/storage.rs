@@ -43,9 +43,9 @@ use crate::{
         wrap_hybrid_seed, wrap_slot_dek, wrap_slots_manifest,
     },
     envelope::{
-        CustomFieldKind, ItemType, MAX_RECORD_CIPHERTEXT_BYTES, PasswordHistoryEntry, RecordKind,
-        VaultRecord, decrypt_record, encrypt_record, generate_chaff_record,
-        normalize_password_history, unpad_payload,
+        CustomFieldKind, INTEGRATION_SETTINGS_RECORD_ID, IntegrationSettingsRecord, ItemType,
+        MAX_RECORD_CIPHERTEXT_BYTES, PasswordHistoryEntry, RecordKind, VaultRecord, decrypt_record,
+        encrypt_record, generate_chaff_record, normalize_password_history, unpad_payload,
     },
     files::{
         BLOCK_BUCKET_QUANTUM, BlocksManifest, DecryptedFile, FILE_BLOCK_CIPHERTEXT_BYTES, FileMeta,
@@ -987,6 +987,233 @@ impl Vault {
         transaction.commit()?;
         checkpoint(&self.conn)?;
         Ok(until)
+    }
+
+    /// Decrypts the singleton [`IntegrationSettingsRecord`] transiently without retaining raw API
+    /// keys in `Vault` memory. Returns [`IntegrationSettingsRecord::default()`] when unconfigured.
+    pub fn integration_settings(&self) -> Result<IntegrationSettingsRecord, VaultError> {
+        self.ensure_pool_verified()?;
+        let Some(record) =
+            read_record_optional(&self.conn, &self.dek, &INTEGRATION_SETTINGS_RECORD_ID)?
+        else {
+            return Ok(IntegrationSettingsRecord::default());
+        };
+        if record.kind != RecordKind::IntegrationSettings {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let settings = record
+            .integration_settings
+            .clone()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Validates, 512-byte-pads, encrypts under row-kind-bound AAD, and marks dirty the singleton
+    /// [`IntegrationSettingsRecord`] for blind-pool synchronization across devices.
+    pub fn set_integration_settings(
+        &mut self,
+        settings: IntegrationSettingsRecord,
+    ) -> Result<u64, VaultError> {
+        settings.validate()?;
+        self.ensure_pool_verified()?;
+        let existing =
+            read_record_optional(&self.conn, &self.dek, &INTEGRATION_SETTINGS_RECORD_ID)?;
+        let tick = self.next_hlc_tick_scoped(None)?;
+        let now = current_unix_time()?;
+        let (revision, hlc, updated_at_unix, is_update) = match &existing {
+            Some(prev) => {
+                if prev.kind != RecordKind::IntegrationSettings {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                let next_rev = prev
+                    .revision
+                    .checked_add(1)
+                    .ok_or(VaultError::Crypto("integration settings revision overflow"))?;
+                (
+                    next_rev,
+                    prev.max_hlc().max(tick),
+                    now.max(prev.updated_at_unix),
+                    true,
+                )
+            }
+            None => (1, tick, now, false),
+        };
+        let record = VaultRecord {
+            kind: RecordKind::IntegrationSettings,
+            revision,
+            title: String::new(),
+            username: String::new(),
+            password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: None,
+            notes: None,
+            updated_at_unix,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            hlc,
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: Some(settings),
+        };
+        if is_update {
+            self.update_covered(&INTEGRATION_SETTINGS_RECORD_ID, &record)?;
+        } else {
+            self.insert_covered(INTEGRATION_SETTINGS_RECORD_ID, &record)?;
+        }
+        Ok(revision)
+    }
+
+    fn derive_breach_cache_hmac_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let hk = hkdf::Hkdf::<Sha384>::new(None, self.dek.expose());
+        let mut out = Zeroizing::new([0u8; 32]);
+        hk.expand(
+            b"coyote:v1:cnsa2:lookout-breach-cache-hmac",
+            out.as_mut_slice(),
+        )
+        .map_err(|_| VaultError::Crypto("breach cache HKDF failed"))?;
+        Ok(out)
+    }
+
+    /// Computes a non-reversible `DEK`-derived 256-bit HMAC tag over `(item_id, kind_tag, value)`
+    /// for caching Lookout breach scan results without persisting plaintext or raw SHA-1 hashes.
+    pub fn breach_value_hmac_tag(
+        &self,
+        item_id: &Uuid,
+        domain_byte: u8,
+        value: &str,
+    ) -> Result<[u8; 32], VaultError> {
+        use hmac::{Mac, digest::KeyInit};
+
+        let mac_key = self.derive_breach_cache_hmac_key()?;
+        let mut mac = <hmac::Hmac<Sha384> as KeyInit>::new_from_slice(mac_key.as_slice())
+            .map_err(|_| VaultError::Crypto("breach cache HMAC configuration failed"))?;
+        mac.update(item_id.as_bytes());
+        mac.update(&[domain_byte]);
+        mac.update(value.as_bytes());
+        let full = mac.finalize().into_bytes();
+        let slice = full
+            .get(..32)
+            .ok_or(VaultError::Crypto("invalid breach HMAC length"))?;
+        bytes_to_array(slice)
+    }
+
+    /// Collects active (non-trashed) `RecordKind::Real` items for an opt-in Lookout breach audit,
+    /// hashing passwords into `Zeroizing<[u8; 20]>` SHA-1 digests and immediately zeroizing raw
+    /// password strings before returning.
+    pub fn collect_breach_audit_candidates(
+        &self,
+    ) -> Result<Vec<crate::lookout::BreachAuditCandidate>, VaultError> {
+        use sha1::Sha1;
+
+        self.ensure_pool_verified()?;
+        let mut candidates = Vec::new();
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (raw_id, salt, nonce, ciphertext) = row?;
+            let item_id = parse_canonical_uuid(&raw_id)?;
+            let record = decrypt_record(
+                &self.dek,
+                &item_id,
+                &DerivedAeadEnvelope {
+                    salt: bytes_to_array(&salt)?,
+                    nonce: bytes_to_array(&nonce)?,
+                    ciphertext,
+                },
+            )?;
+            if record.kind != RecordKind::Real || record.trashed_at_unix.is_some() {
+                continue;
+            }
+            let password_updated_at_unix = record
+                .clocks
+                .as_ref()
+                .and_then(|clocks| {
+                    (clocks.password.wall_ms > 0)
+                        .then(|| i64::try_from(clocks.password.wall_ms / 1000).ok())
+                        .flatten()
+                })
+                .unwrap_or(record.updated_at_unix);
+            let (password_sha1, password_hmac_tag) =
+                if matches!(record.item_type, ItemType::Login | ItemType::ApiCredential)
+                    && !record.password.is_empty()
+                {
+                    let mut sha1_out = Zeroizing::new([0u8; 20]);
+                    sha1_out.copy_from_slice(Sha1::digest(record.password.as_bytes()).as_slice());
+                    let tag = self.breach_value_hmac_tag(&item_id, b'P', &record.password)?;
+                    (Some(sha1_out), Some(tag))
+                } else {
+                    (None, None)
+                };
+            let raw_email = if !record.username.is_empty()
+                && looks_like_email_addr(&record.username)
+            {
+                Some(Zeroizing::new(record.username.trim().to_ascii_lowercase()))
+            } else if let Some(crate::envelope::ItemDetails::Identity(identity)) = &record.details
+                && let Some(addr) = identity.email.as_deref()
+                && looks_like_email_addr(addr)
+            {
+                Some(Zeroizing::new(addr.trim().to_ascii_lowercase()))
+            } else {
+                None
+            };
+            let email_hmac_tag = match &raw_email {
+                Some(addr) => Some(self.breach_value_hmac_tag(&item_id, b'E', addr.as_str())?),
+                None => None,
+            };
+            candidates.push(crate::lookout::BreachAuditCandidate {
+                item_id,
+                title: record.title.clone(),
+                item_type: record.item_type,
+                password_updated_at_unix,
+                url: record.url.clone(),
+                email: raw_email,
+                password_sha1,
+                password_hmac_tag,
+                email_hmac_tag,
+            });
+            drop(record);
+        }
+        Ok(candidates)
+    }
+
+    /// Atomically persists updated non-secret breach audit cache entries in `SlotsManifest`.
+    pub fn persist_breach_audit_cache(
+        &mut self,
+        checked_at_unix: i64,
+        mut entries: Vec<crate::lookout::PersistedBreachEntry>,
+    ) -> Result<(), VaultError> {
+        if entries.len() > crate::lookout::MAX_CACHED_BREACH_ENTRIES {
+            entries.truncate(crate::lookout::MAX_CACHED_BREACH_ENTRIES);
+        }
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        update_security_state(&transaction, &self.dek, |state| {
+            state.last_breach_audit_at_unix = Some(checked_at_unix);
+            state.breach_cache = entries;
+        })?;
+        transaction.commit()?;
+        checkpoint(&self.conn)?;
+        Ok(())
     }
 
     /// Records the completion timestamp of an authorized full-vault export inside `SlotsManifest`.
@@ -2178,6 +2405,7 @@ impl Vault {
             clocks: None,
             shared_folder: None,
             file: Some(meta),
+            integration_settings: None,
         };
         self.ensure_chaff_loaded()?;
         self.verified_data_version.set(None);
@@ -2575,6 +2803,7 @@ impl Vault {
                             block_ids_base64: encode_block_ids(&block_ids),
                         }),
                     }),
+                    integration_settings: None,
                 };
                 prepared_files.push((file_id, file, block_ids, envelopes));
             }
@@ -2755,6 +2984,7 @@ impl Vault {
             clocks: None,
             shared_folder: None,
             file: None,
+            integration_settings: None,
         };
         self.insert_covered(folder_id, &record)?;
         Ok(folder_id)
@@ -2921,6 +3151,7 @@ impl Vault {
             clocks: None,
             shared_folder: Some(meta),
             file: None,
+            integration_settings: None,
         };
         self.insert_covered(folder_id, &record)?;
         Ok(folder_id)
@@ -3118,6 +3349,7 @@ impl Vault {
             clocks: None,
             shared_folder: Some(meta),
             file: None,
+            integration_settings: None,
         };
         if existing_record.is_some() {
             self.update_covered(&folder_id, &record)?;
@@ -5005,9 +5237,35 @@ fn current_wall_ms() -> Result<u64, VaultError> {
 }
 
 fn generate_uuid() -> Result<Uuid, VaultError> {
-    let mut random_bytes = [0u8; 16];
-    getrandom::fill(&mut random_bytes).map_err(|_| VaultError::Rng)?;
-    Ok(uuid::Builder::from_random_bytes(random_bytes).into_uuid())
+    loop {
+        let mut random_bytes = [0u8; 16];
+        getrandom::fill(&mut random_bytes).map_err(|_| VaultError::Rng)?;
+        let candidate = uuid::Builder::from_random_bytes(random_bytes).into_uuid();
+        if candidate != INTEGRATION_SETTINGS_RECORD_ID {
+            return Ok(candidate);
+        }
+    }
+}
+
+fn looks_like_email_addr(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3
+        || trimmed.len() > 320
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || crate::envelope::is_bidi_control(ch))
+    {
+        return false;
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
 }
 
 pub fn validate_slot_label(label: &str) -> Result<(), VaultError> {
@@ -5705,10 +5963,31 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
                 || record.notes.is_some()
                 || record.shared_folder.is_some()
                 || record.file.is_some()
+                || record.integration_settings.is_some()
             {
                 return Err(VaultError::AuthenticationFailed);
             }
             validate_personal_folder_name(&record.title)
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+        }
+        RecordKind::IntegrationSettings => {
+            if *id != INTEGRATION_SETTINGS_RECORD_ID
+                || record.folder_id.is_some()
+                || !record.title.is_empty()
+                || !record.username.is_empty()
+                || !record.password.is_empty()
+                || record.url.is_some()
+                || record.notes.is_some()
+                || record.shared_folder.is_some()
+                || record.file.is_some()
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let Some(settings) = record.integration_settings.as_ref() else {
+                return Err(VaultError::AuthenticationFailed);
+            };
+            settings
+                .validate()
                 .map_err(|_| VaultError::AuthenticationFailed)?;
         }
         RecordKind::Chaff => return Err(VaultError::AuthenticationFailed),
