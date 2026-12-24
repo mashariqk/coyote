@@ -735,7 +735,12 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
                 .and_then(|line| line.strip_suffix('"'))
         })
         .unwrap();
-    assert_eq!(workspace_version, "0.2.3");
+    assert_eq!(workspace_version, "0.2.4");
+    let integrations_manifest =
+        fs::read_to_string(root.join("crates/vault-integrations/Cargo.toml")).unwrap();
+    assert!(integrations_manifest.contains(&format!(
+        "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
+    )));
     let daemon_manifest = fs::read_to_string(root.join("crates/vault-daemon/Cargo.toml")).unwrap();
     assert!(daemon_manifest.contains(&format!(
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"

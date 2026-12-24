@@ -1,6 +1,6 @@
 # Coyote Current Architecture
 
-This is the living reference for the live Coyote `v0.2.3` source, not a historical design proposal. Runtime constants, labels, commands, and invariants were checked against the workspace before this context migration. When source behavior changes, update this file, @docs/architecture/DECISIONS.md, and @crates/vault-core/tests/architecture_guardrails.rs together.
+This is the living reference for the live Coyote `v0.2.4` source, not a historical design proposal. Runtime constants, labels, commands, and invariants were checked against the workspace before this context migration. When source behavior changes, update this file, @docs/architecture/DECISIONS.md, and @crates/vault-core/tests/architecture_guardrails.rs together.
 
 ## 1. Processes and trust boundaries
 
