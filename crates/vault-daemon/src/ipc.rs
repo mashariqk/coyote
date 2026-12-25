@@ -28,7 +28,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -179,6 +179,7 @@ struct ServerInner {
     /// callers never block session access or extend inactivity auto-lock.
     activity_notifier: Arc<VaultActivityNotifier>,
     shutdown: AtomicBool,
+    shutdown_signal: (Mutex<bool>, Condvar),
     active_clients: AtomicUsize,
     state_dir: PathBuf,
     runtime_dir: PathBuf,
@@ -202,8 +203,38 @@ struct ServerInner {
     sync_warning: Mutex<Option<&'static str>>,
     /// Sliding-window timestamps bounding unlocked `VerifyDistressPin` checks (`5` per `60s`).
     distress_verify_attempts: Mutex<std::collections::VecDeque<Instant>>,
+    distress_epoch: AtomicU64,
+    distress_status_cache: Mutex<Option<(Uuid, u64, bool)>>,
     provider_registry: ProviderRegistry,
     breach_coordinator: Arc<BreachAuditCoordinator>,
+}
+
+impl ServerInner {
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut stopped) = self.shutdown_signal.0.lock() {
+            *stopped = true;
+            self.shutdown_signal.1.notify_all();
+        }
+        self.activity_notifier.on_shutdown();
+        self.breach_coordinator.request_cancel();
+    }
+
+    fn wait_shutdown_timeout(&self, timeout: Duration) -> bool {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Ok(guard) = self.shutdown_signal.0.lock() else {
+            return true;
+        };
+        if *guard || self.shutdown.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Ok((after, _)) = self.shutdown_signal.1.wait_timeout(guard, timeout) else {
+            return true;
+        };
+        *after || self.shutdown.load(Ordering::SeqCst)
+    }
 }
 
 pub struct DaemonServer {
@@ -300,6 +331,7 @@ impl DaemonServer {
             session: Mutex::new(session),
             activity_notifier,
             shutdown: AtomicBool::new(false),
+            shutdown_signal: (Mutex::new(false), Condvar::new()),
             active_clients: AtomicUsize::new(0),
             state_dir: config.state_dir,
             runtime_dir: config.runtime_dir.clone(),
@@ -319,6 +351,8 @@ impl DaemonServer {
             last_sync_error: Mutex::new(None),
             sync_warning: Mutex::new(None),
             distress_verify_attempts: Mutex::new(std::collections::VecDeque::new()),
+            distress_epoch: AtomicU64::new(1),
+            distress_status_cache: Mutex::new(None),
             provider_registry: config.provider_registry,
             breach_coordinator: Arc::new(BreachAuditCoordinator::new()),
         });
@@ -329,15 +363,17 @@ impl DaemonServer {
             .spawn(move || accept_loop(listener, accept_inner, accept_key))
             .map_err(VaultError::Io)?;
         let timer_inner = Arc::clone(&inner);
+        let timer_key = Arc::clone(&ipc_key);
         let timer_thread = thread::Builder::new()
             .name("coyoted-autolock".into())
             .spawn(move || {
-                while !timer_inner.shutdown.load(Ordering::SeqCst) {
-                    for _ in 0..40 {
-                        if timer_inner.shutdown.load(Ordering::SeqCst) {
-                            return;
+                while !timer_inner.wait_shutdown_timeout(Duration::from_secs(2)) {
+                    if is_unseated_by_newer_daemon(&timer_inner.runtime_dir, &timer_key) {
+                        if let Ok(mut session) = timer_inner.session.lock() {
+                            session.lock(true, Instant::now());
                         }
-                        thread::sleep(Duration::from_millis(50));
+                        timer_inner.signal_shutdown();
+                        return;
                     }
                     if let Ok(mut session) = timer_inner.session.lock() {
                         session.enforce_timeouts(Instant::now());
@@ -376,17 +412,30 @@ impl DaemonServer {
         self.inner.shutdown.load(Ordering::SeqCst)
     }
 
+    /// Blocks on a condition variable (`0%` idle CPU) until `coyoted` receives a shutdown signal.
+    pub fn wait_for_shutdown(&self) {
+        if self.is_shutdown() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.shutdown_signal.0.lock() else {
+            return;
+        };
+        while !*guard && !self.inner.shutdown.load(Ordering::SeqCst) {
+            let Ok(next) = self.inner.shutdown_signal.1.wait(guard) else {
+                return;
+            };
+            guard = next;
+        }
+    }
+
     pub fn request_shutdown(&self) {
-        self.inner.shutdown.store(true, Ordering::SeqCst);
-        self.inner.activity_notifier.on_shutdown();
-        self.inner.breach_coordinator.request_cancel();
+        self.inner.signal_shutdown();
     }
 
     pub fn stop(&mut self) {
         if let Ok(mut session) = self.inner.session.lock() {
             session.lock(true, Instant::now());
-            self.inner.shutdown.store(true, Ordering::SeqCst);
-            self.inner.activity_notifier.on_shutdown();
+            self.inner.signal_shutdown();
         } else {
             self.request_shutdown();
         }
@@ -602,7 +651,7 @@ fn serve_connection(
             Err(RequestError::Vault(error)) => error_response(error),
         };
         if shutdown {
-            inner.shutdown.store(true, Ordering::SeqCst);
+            inner.signal_shutdown();
         }
         if send_response(
             &mut stream,
@@ -1081,7 +1130,7 @@ fn prepare_stale_endpoint(runtime_dir: &Path) -> Result<(), VaultError> {
     }
     #[cfg(windows)]
     if auth_file_path(runtime_dir).symlink_metadata().is_ok()
-        && DaemonClient::probe_status(runtime_dir, Duration::from_secs(2)).is_ok()
+        && DaemonClient::probe_status(runtime_dir, Duration::from_secs(8)).is_ok()
     {
         return Err(VaultError::Crypto("coyoted is already running"));
     }
@@ -1089,6 +1138,14 @@ fn prepare_stale_endpoint(runtime_dir: &Path) -> Result<(), VaultError> {
         zero_wipe_and_remove_file(&auth_file_path(runtime_dir))?;
     }
     Ok(())
+}
+
+fn is_unseated_by_newer_daemon(runtime_dir: &Path, ipc_key: &LockedKey) -> bool {
+    let Ok(auth) = read_auth(runtime_dir) else {
+        return false;
+    };
+    let expected = Zeroizing::new(STANDARD_NO_PAD.encode(ipc_key.expose()));
+    !bool::from(auth.ipc_key_base64.as_bytes().ct_eq(expected.as_bytes()))
 }
 
 fn cleanup_endpoint_if_owned(runtime_dir: &Path, ipc_key: &LockedKey) {
@@ -1183,9 +1240,12 @@ fn process_request(
             | DaemonRequest::UnlockWithFactors { .. }
             | DaemonRequest::UnlockWithBiometric { .. }
     );
+    if unlocks {
+        inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
+    }
     let response: Result<DaemonResponse, RequestError> = match request {
         DaemonRequest::Status => {
-            let mut status = lock_session(inner)?.status(now)?;
+            let mut status = lock_session(inner)?.status_without_item_scan(now);
             status.relay_helper_available = crate::sync_transport::locate_verified_relay_helper(
                 inner.relay_helper_path.as_deref(),
             )
@@ -1215,8 +1275,9 @@ fn process_request(
                                 }
                             }
                         }
-                        let active_items = vault
-                            .list_summaries()?
+                        let summaries = vault.list_summaries()?;
+                        let total_items = summaries.len();
+                        let active_items = summaries
                             .iter()
                             .filter(|item| item.trashed_at_unix.is_none())
                             .count();
@@ -1224,12 +1285,13 @@ fn process_request(
                         Ok((
                             vault.sync_status()?,
                             upgrade,
-                            (active_items, security_state),
+                            (total_items, active_items, security_state),
                         ))
                     })?;
                 status.sync_capsule_rekey_pending = rekey_pending;
                 status.update_required_bytes = upgrade_bytes;
-                let (active_item_count, security_state) = posture;
+                let (total_item_count, active_item_count, security_state) = posture;
+                status.item_count = Some(total_item_count);
                 status.last_lookout_at_unix = security_state.last_lookout_at_unix;
                 status.last_lookout_health_score = security_state.last_lookout_health_score;
                 status.last_lookout_issue_count = security_state.last_lookout_issue_count;
@@ -1241,12 +1303,34 @@ fn process_request(
                     .filter(|incident| incident.acknowledged_at_unix.is_none())
                     .cloned()
                     .collect();
-                let vault_path = lock_session(inner)?.current_vault_path(now)?;
-                status.distress_pin_configured = distress::configuration_status(
-                    &inner.state_dir,
-                    inner.keychain.as_ref(),
-                    &vault_path,
-                )?;
+                let current_epoch = inner.distress_epoch.load(Ordering::SeqCst);
+                let cached_distress = status.active_profile_id.and_then(|pid| {
+                    inner
+                        .distress_status_cache
+                        .lock()
+                        .ok()
+                        .and_then(|guard| {
+                            (*guard).filter(|(id, ep, _)| *id == pid && *ep == current_epoch)
+                        })
+                        .map(|(_, _, configured)| configured)
+                });
+                status.distress_pin_configured = match cached_distress {
+                    Some(configured) => configured,
+                    None => {
+                        let vault_path = lock_session(inner)?.current_vault_path(now)?;
+                        let configured = distress::configuration_status(
+                            &inner.state_dir,
+                            inner.keychain.as_ref(),
+                            &vault_path,
+                        )?;
+                        if let Some(pid) = status.active_profile_id
+                            && let Ok(mut guard) = inner.distress_status_cache.lock()
+                        {
+                            *guard = Some((pid, current_epoch, configured));
+                        }
+                        configured
+                    }
+                };
             }
             Ok(DaemonResponse::Status { status })
         }
@@ -4378,6 +4462,7 @@ fn set_distress_pin(
     if let Ok(mut attempts) = inner.distress_verify_attempts.lock() {
         attempts.clear();
     }
+    inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
     Ok(DaemonResponse::Ack)
 }
 
@@ -4392,6 +4477,7 @@ fn clear_distress_pin(
     if let Ok(mut attempts) = inner.distress_verify_attempts.lock() {
         attempts.clear();
     }
+    inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
     Ok(DaemonResponse::Ack)
 }
 
@@ -5558,17 +5644,9 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
         return Ok(());
     }
     let now = Instant::now();
-    let (state, profile) = {
-        let mut session = lock_session(inner)?;
-        let status = session.status(now)?;
-        if status.state != SessionState::Unlocked {
-            return Ok(());
-        }
-        (status.state, session.active_profile(now)?)
-    };
-    if state != SessionState::Unlocked {
+    let Some(profile) = lock_session(inner)?.unlocked_profile_background(now) else {
         return Ok(());
-    }
+    };
     let data_dir = validate_data_dir_isolation(
         &profile.data_dir,
         &inner.state_dir,
@@ -5623,18 +5701,23 @@ fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
     let mut observed = ObservedPeers::new();
     let mut last_run = Instant::now();
     while !inner.shutdown.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(50));
-        if inner.shutdown.load(Ordering::SeqCst) {
-            return;
-        }
-        if last_run.elapsed() < interval {
+        let elapsed = last_run.elapsed();
+        if elapsed < interval {
+            if inner.wait_shutdown_timeout(interval.saturating_sub(elapsed)) {
+                return;
+            }
             continue;
         }
-        if inner.outbound_dirty.load(Ordering::SeqCst)
-            && current_millis().saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst))
-                < 1_500
-        {
-            continue;
+        if inner.outbound_dirty.load(Ordering::SeqCst) {
+            let since_mutation = current_millis()
+                .saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst));
+            if since_mutation < 1_500 {
+                let quiet_wait = Duration::from_millis(1_500 - since_mutation);
+                if inner.wait_shutdown_timeout(quiet_wait) {
+                    return;
+                }
+                continue;
+            }
         }
         last_run = Instant::now();
         let outcome = run_auto_sync(&inner, &mut observed);

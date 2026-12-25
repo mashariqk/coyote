@@ -29,7 +29,7 @@ pub mod session;
 pub mod sync_transport;
 
 pub use base64;
-pub use coyote_vault_core::{crypto, lookout, memory, recovery_qr, sync};
+pub use coyote_vault_core::{VaultError, crypto, lookout, memory, recovery_qr, sync};
 pub use coyote_vault_integrations;
 pub use ipc::{DaemonClient, DaemonClientError, DaemonServer, ServerConfig};
 pub use profiles::{VaultProfileEntry, VaultProfileRegistry};

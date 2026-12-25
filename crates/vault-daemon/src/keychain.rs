@@ -112,7 +112,12 @@ pub struct SystemKeychainProvider {
     state_dir: PathBuf,
     #[cfg(target_os = "linux")]
     verified_available: AtomicBool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    availability_cache: Mutex<Option<(std::time::Instant, bool)>>,
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const KEYCHAIN_AVAILABILITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl SystemKeychainProvider {
     pub fn new(state_dir: PathBuf) -> Self {
@@ -120,7 +125,25 @@ impl SystemKeychainProvider {
             state_dir,
             #[cfg(target_os = "linux")]
             verified_available: AtomicBool::new(false),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            availability_cache: Mutex::new(None),
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn cached_availability(&self, probe: impl FnOnce() -> bool) -> bool {
+        let now = std::time::Instant::now();
+        if let Ok(guard) = self.availability_cache.lock()
+            && let Some((checked_at, cached)) = *guard
+            && now.saturating_duration_since(checked_at) < KEYCHAIN_AVAILABILITY_TTL
+        {
+            return cached;
+        }
+        let available = probe();
+        if let Ok(mut guard) = self.availability_cache.lock() {
+            *guard = Some((now, available));
+        }
+        available
     }
 }
 
@@ -192,15 +215,17 @@ impl KeychainProvider for SystemKeychainProvider {
     }
 
     fn is_available(&self) -> bool {
-        Command::new("/usr/bin/security")
-            .arg("default-keychain")
-            .output()
-            .is_ok_and(|mut output| {
-                let ok = output.status.success() && !output.stdout.trim_ascii().is_empty();
-                output.stdout.zeroize();
-                output.stderr.zeroize();
-                ok
-            })
+        self.cached_availability(|| {
+            Command::new("/usr/bin/security")
+                .arg("default-keychain")
+                .output()
+                .is_ok_and(|mut output| {
+                    let ok = output.status.success() && !output.stdout.trim_ascii().is_empty();
+                    output.stdout.zeroize();
+                    output.stderr.zeroize();
+                    ok
+                })
+        })
     }
 
     fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
@@ -539,31 +564,33 @@ impl KeychainProvider for SystemKeychainProvider {
         if self.verified_available.load(Ordering::SeqCst) {
             return true;
         }
-        let Ok(secret_tool) = linux_secret_tool_bin() else {
-            return false;
-        };
-        let bus_present =
-            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
-        let ok = bus_present
-            && Command::new(secret_tool)
-                .args([
-                    "lookup",
-                    "service",
-                    SLOT_KEY_SERVICE,
-                    "slot_id",
-                    MISSING_SLOT,
-                ])
-                .output()
-                .is_ok_and(|mut output| {
-                    let ok = output.status.success() || output.stderr.trim_ascii().is_empty();
-                    output.stdout.zeroize();
-                    output.stderr.zeroize();
-                    ok
-                });
-        if ok {
-            self.verified_available.store(true, Ordering::SeqCst);
-        }
-        ok
+        self.cached_availability(|| {
+            let Ok(secret_tool) = linux_secret_tool_bin() else {
+                return false;
+            };
+            let bus_present =
+                std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
+            let ok = bus_present
+                && Command::new(secret_tool)
+                    .args([
+                        "lookup",
+                        "service",
+                        SLOT_KEY_SERVICE,
+                        "slot_id",
+                        MISSING_SLOT,
+                    ])
+                    .output()
+                    .is_ok_and(|mut output| {
+                        let ok = output.status.success() || output.stderr.trim_ascii().is_empty();
+                        output.stdout.zeroize();
+                        output.stderr.zeroize();
+                        ok
+                    });
+            if ok {
+                self.verified_available.store(true, Ordering::SeqCst);
+            }
+            ok
+        })
     }
 
     fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {

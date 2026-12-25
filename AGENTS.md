@@ -35,7 +35,7 @@ Load the scoped guidance in @.agents/rules/vault-core-crypto.md, @.agents/rules/
 
 - Keep `#![forbid(unsafe_code)]` and the non-overridable panic/indexing/I/O lints in `vault-core`. Only the two Unix binaries may contain their approved `setrlimit(RLIMIT_CORE, 0)` unsafe blocks.
 - Long-lived keys and identity seeds use page-isolated `LockedBuffer` allocations pinned with `region::lock`; zeroize before unlocking and deallocation. Wrap transient plaintext, KDF/HKDF output, decoded payloads, and sync buffers in `Zeroizing`.
-- Use Argon2id, HKDF-SHA384, single-use AES-256-GCM subkeys, and hybrid X25519 + ML-KEM-1024 as implemented. Every HKDF `info` and AEAD AAD label starts with `coyote:v1:cnsa2:`; validate untrusted costs and lengths before KDF/allocation and collapse credential/MAC failures to `AuthenticationFailed`.
+- Use Argon2id, BLAKE3 (`blake3::derive_key` session subkeys and 32-byte key commitments), XChaCha20-Poly1305 (`cipher_suite = 0x01`, fresh 24-byte `XNonce` per record, chunk, and shared bundle), HKDF-SHA384 + single-use AES-256-GCM subkeys, and hybrid X25519 + ML-KEM-1024. Prefix HKDF `info` and AES-GCM AAD with `coyote:v1:cnsa2:` and v2 XChaCha/BLAKE3 contexts with `coyote.record.v2\0`, `coyote.file.v2\0`, and `coyote.v2.*`; validate untrusted bounds pre-KDF and collapse auth failures to `AuthenticationFailed`.
 - Keep the four SQLite tables—`vault_header`, `vault_key_slots`, `vault_items`, `vault_blocks`—unchanged. No plaintext item metadata, public keys, password-only slots, or `CYQ1` recovery slots belong in SQLite. Preserve encrypted chaff, WAL truncation, and `secure_delete = ON`.
 
 ## 5. File, Test, and Commit Hygiene

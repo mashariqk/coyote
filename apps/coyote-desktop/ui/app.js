@@ -5503,7 +5503,58 @@ async function refreshIntegrationCapabilities() {
 
 async function loadSimpleLoginMailboxes() {
   if (sessionState !== "unlocked") return;
+  const loadBtn = byId("refresh-sl-mailboxes");
+  if (loadBtn) loadBtn.disabled = true;
   try {
+    const typedSlKey = byId("pref-sl-api-key").value.trim();
+    if (typedSlKey && byId("pref-sl-mode").value === "Disabled") {
+      byId("pref-sl-mode").value = "Byok";
+      syncIntegrationsFormVisibility();
+    }
+    const slMode = byId("pref-sl-mode").value || "Disabled";
+    const baseHostRaw = byId("pref-sl-base-url").value.trim();
+    const savedBaseHost = stripUrlSchemeForDisplay(integrationCapabilities?.simplelogin_base_url || "");
+    const savedSlMode = integrationCapabilities?.email_alias_mode || "Disabled";
+    const savedShareHost = Boolean(integrationCapabilities?.simplelogin_share_hostname);
+    const shareHostname = byId("pref-sl-share-hostname").checked;
+
+    if (slMode === "Disabled") {
+      throw new Error("Select SimpleLogin (Bring Your Own Key) and enter your API key before loading mailboxes.");
+    }
+    if (slMode === "Byok" && !typedSlKey && (!integrationCapabilities?.has_simplelogin_key || pendingClearSimpleLoginKey)) {
+      throw new Error("Enter your SimpleLogin API key before loading destination mailboxes.");
+    }
+
+    const needsAutoSave = Boolean(
+      typedSlKey ||
+      pendingClearSimpleLoginKey ||
+      slMode !== savedSlMode ||
+      baseHostRaw !== savedBaseHost ||
+      shareHostname !== savedShareHost
+    );
+    if (needsAutoSave) {
+      const defaultMbVal = Number(byId("pref-sl-default-mailbox").value);
+      const mailboxIds = Number.isInteger(defaultMbVal) && defaultMbVal > 0 ? [defaultMbVal] : [];
+      const preservedAccMode = integrationCapabilities?.account_breach_mode || "PublicDefault";
+      const preservedRpm = Number(integrationCapabilities?.hibp_rpm_limit) || 10;
+      const preservedRawDump = integrationCapabilities?.hibp_raw_dump_path || null;
+      const saveResp = await invoke("update_integration_settings", {
+        simpleloginMode: slMode,
+        simpleloginApiKey: typedSlKey || null,
+        clearSimpleloginKey: pendingClearSimpleLoginKey && !typedSlKey,
+        simpleloginBaseUrl: baseHostRaw || null,
+        simpleloginDefaultMailboxIds: mailboxIds,
+        simpleloginShareHostname: shareHostname,
+        hibpAccountMode: preservedAccMode,
+        hibpApiKey: null,
+        clearHibpKey: false,
+        hibpRpmLimit: preservedRpm,
+        hibpRawDumpPath: preservedRawDump,
+        clearHibpRawDumpPath: !preservedRawDump
+      });
+      if (saveResp?.capabilities) renderIntegrationCapabilities(saveResp.capabilities);
+    }
+
     const response = await invoke("fetch_alias_options", { urlOrHost: null, title: null });
     const mailboxes = Array.isArray(response?.options?.mailboxes) ? response.options.mailboxes : [];
     const select = byId("pref-sl-default-mailbox");
@@ -5523,6 +5574,8 @@ async function loadSimpleLoginMailboxes() {
     notify(`Loaded ${mailboxes.length} verified destination mailbox(es).`);
   } catch (error) {
     notify(friendlyError(error), true);
+  } finally {
+    if (loadBtn) loadBtn.disabled = false;
   }
 }
 
@@ -6803,7 +6856,7 @@ async function start() {
   } finally {
     startupComplete = true;
     setInterval(() => {
-      if (windowBackgrounded && document.hidden) return;
+      if (windowBackgrounded || document.hidden) return;
       refreshStatus();
     }, 5000);
   }

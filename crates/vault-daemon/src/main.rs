@@ -7,7 +7,7 @@
 //! authenticated local IPC endpoint inside `runtime_dir`, and runs session auto-lock and
 //! `BlindSyncPool` directory watching until a graceful shutdown request arrives.
 
-use std::{path::PathBuf, thread, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, bail};
 use clap::Parser;
@@ -56,9 +56,7 @@ fn main() -> anyhow::Result<()> {
     config.allow_soft_biometric = !arguments.no_soft_biometric;
     let mut server =
         DaemonServer::start_system(config, state_dir).context("failed to start coyoted")?;
-    while !server.is_shutdown() {
-        thread::sleep(Duration::from_millis(25));
-    }
+    server.wait_for_shutdown();
     server.stop();
     Ok(())
 }

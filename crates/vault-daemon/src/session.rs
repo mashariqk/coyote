@@ -853,8 +853,8 @@ impl Session {
         self.sync_notifier_locked_if_needed();
     }
 
-    /// Builds a baseline [`DaemonStatus`] snapshot after enforcing timeouts.
-    pub fn status(&mut self, now: Instant) -> Result<DaemonStatus, VaultError> {
+    /// Builds a baseline [`DaemonStatus`] snapshot without scanning `vault_items` rows.
+    pub(crate) fn status_without_item_scan(&mut self, now: Instant) -> DaemonStatus {
         self.enforce_timeouts(now);
         let mut status = DaemonStatus {
             state: self.state(),
@@ -901,9 +901,30 @@ impl Session {
                 status.active_profile_name = Some(profile.display_name.clone());
                 status.data_dir = Some(profile.data_dir.clone());
                 status.unlocked_slot_id = Some(vault.unlocked_via_slot_id());
-                status.item_count = Some(vault.list_summaries()?.len());
                 status.public_key_fingerprint = Some(vault.public_key().short_fingerprint());
             }
+        }
+        status
+    }
+
+    /// Enforces session timeouts and returns the unlocked profile without probing OS providers or
+    /// scanning `vault_items` (used by `auto_sync_loop`).
+    pub(crate) fn unlocked_profile_background(
+        &mut self,
+        now: Instant,
+    ) -> Option<VaultProfileEntry> {
+        self.enforce_timeouts(now);
+        match &self.state {
+            State::Unlocked { profile, .. } => Some(profile.clone()),
+            State::ColdLocked | State::SoftLocked { .. } => None,
+        }
+    }
+
+    /// Builds a baseline [`DaemonStatus`] snapshot after enforcing timeouts.
+    pub fn status(&mut self, now: Instant) -> Result<DaemonStatus, VaultError> {
+        let mut status = self.status_without_item_scan(now);
+        if let State::Unlocked { vault, .. } = &self.state {
+            status.item_count = Some(vault.list_summaries()?.len());
         }
         Ok(status)
     }

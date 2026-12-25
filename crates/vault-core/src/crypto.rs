@@ -1,7 +1,8 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Symmetric AEAD envelopes, Argon2id + HKDF-SHA384 key derivation, and slot wrapping.
+//! Symmetric `XChaCha20-Poly1305` & `AES-256-GCM` AEAD envelopes, `BLAKE3` session domain subkey
+//! derivation and key commitment, Argon2id + HKDF-SHA384 KDFs, and slot wrapping.
 //!
 //! Security invariants enforced by this module:
 //! 1. **Pre-KDF parameter bounds**: [`KdfParams::validate`] enforces memory, iteration,
@@ -11,20 +12,25 @@
 //!    [`FACTOR_KEYFILE`] into Argon2id's RFC 9106 secret slot (`composite_pepper`) and into
 //!    `AES-256-GCM` associated data ([`slot_dek_aad`]). Optional YubiKey challenge-response
 //!    output ([`FACTOR_YUBIKEY`]) is layered additively and never replaces `.key`.
-//! 3. **Single-use AEAD subkeys**: [`aead_seal_with_subkey`] samples a fresh 32-byte HKDF salt
+//! 3. **Unlock-time `BLAKE3` subkeys & `XChaCha20-Poly1305` records/chunks**: [`SessionSubkeys`]
+//!    derives domain-separated 256-bit keys once on unlock into 64 KiB page-pinned [`LockedKey`]
+//!    regions (`coyote.v2.record-xchacha20`, `coyote.v2.attachment-xchacha20`,
+//!    `coyote.v2.watchtower-hmac`) alongside 32-byte `coyote.v2.key-commit` header commitments.
+//! 4. **Single-use AEAD subkeys**: [`aead_seal_with_subkey`] samples a fresh 32-byte HKDF salt
 //!    and 12-byte nonce per encryption, derives a single-use 256-bit AES key via `HKDF-SHA384`,
-//!    and binds `caller_aad || salt || nonce` into AES-256-GCM Associated Data so two messages
-//!    are never encrypted under the same AES-256-GCM key.
+//!    and binds `caller_aad || salt || nonce` into AES-256-GCM Associated Data.
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInOut, Payload},
 };
 use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -58,8 +64,145 @@ pub const FACTOR_KEYFILE: u8 = 0b0000_0001;
 /// Slot factor bitmask flag indicating an additive YubiKey hardware challenge-response factor.
 pub const FACTOR_YUBIKEY: u8 = 0b0000_0010;
 
+/// Vault header cipher-agility identifier for `XChaCha20-Poly1305` (`24`-byte `XNonce`, `16`-byte tag).
+pub const CIPHER_SUITE_XCHACHA20_POLY1305: u8 = 0x01;
+/// Extended 192-bit (`24`-byte) CSPRNG nonce length for `XChaCha20-Poly1305`.
+pub const XCHACHA_NONCE_BYTES: usize = 24;
+/// `Poly1305` authentication tag byte length (`16` bytes).
+pub const POLY1305_TAG_BYTES: usize = 16;
+
+/// `BLAKE3` KDF context deriving the session `XChaCha20-Poly1305` key for `vault_items` rows.
+pub const DOMAIN_RECORD_XCHACHA20: &str = "coyote.v2.record-xchacha20";
+/// `BLAKE3` KDF context deriving the session `XChaCha20-Poly1305` key for `vault_blocks` file chunks.
+pub const DOMAIN_ATTACHMENT_XCHACHA20: &str = "coyote.v2.attachment-xchacha20";
+/// `BLAKE3` KDF context deriving the session keyed-digest key for Lookout reuse and breach-cache tags.
+pub const DOMAIN_WATCHTOWER_HMAC: &str = "coyote.v2.watchtower-hmac";
+/// `BLAKE3` KDF context deriving 32-byte key-commitment tags for personal and shared vault headers.
+pub const DOMAIN_KEY_COMMIT: &str = "coyote.v2.key-commit";
+
 const IDENTITY_WRAP_INFO: &[u8] = b"coyote:v1:cnsa2:identity-wrap-subkey";
 const IDENTITY_SEED_AAD_PREFIX: &[u8] = b"coyote:v1:cnsa2:identity-seed-aad:";
+
+/// Unlock-time domain-separated 256-bit subkeys derived once from `DEK` via `blake3::derive_key`
+/// and pinned inside 64 KiB page-locked [`LockedKey`] allocations until the vault locks.
+pub struct SessionSubkeys {
+    pub record_key: LockedKey,
+    pub attachment_key: LockedKey,
+    pub watchtower_hmac_key: LockedKey,
+}
+
+impl SessionSubkeys {
+    /// Derives all session subkeys from `dek` into isolated 64 KiB `mlock`/`VirtualLock` pages.
+    pub fn derive(dek: &LockedKey) -> Result<Self, VaultError> {
+        Ok(Self {
+            record_key: derive_blake3_locked_subkey(DOMAIN_RECORD_XCHACHA20, dek)?,
+            attachment_key: derive_blake3_locked_subkey(DOMAIN_ATTACHMENT_XCHACHA20, dek)?,
+            watchtower_hmac_key: derive_blake3_locked_subkey(DOMAIN_WATCHTOWER_HMAC, dek)?,
+        })
+    }
+}
+
+/// Derives one 32-byte domain-separated subkey via `blake3::derive_key` into a [`LockedKey`].
+pub fn derive_blake3_locked_subkey(
+    context: &str,
+    parent: &LockedKey,
+) -> Result<LockedKey, VaultError> {
+    let mut staged = Zeroizing::new(blake3::derive_key(context, parent.expose()));
+    LockedKey::from_mut_array(&mut staged)
+}
+
+/// Computes the 32-byte `BLAKE3` key-commitment tag (`"coyote.v2.key-commit"`) over a 256-bit key.
+pub fn derive_key_commitment(key: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key(DOMAIN_KEY_COMMIT, key)
+}
+
+/// Verifies a 32-byte `BLAKE3` key-commitment tag in constant time, collapsing mismatches into
+/// [`VaultError::AuthenticationFailed`].
+pub fn verify_key_commitment(key: &[u8; 32], expected: &[u8; 32]) -> Result<(), VaultError> {
+    let actual = Zeroizing::new(derive_key_commitment(key));
+    if !bool::from(actual.as_slice().ct_eq(expected)) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(())
+}
+
+/// Computes a 32-byte keyed `BLAKE3` MAC tag under `mac_key` over `parts`.
+pub fn blake3_keyed_tag(mac_key: &LockedKey, parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(mac_key.expose());
+    for part in parts {
+        hasher.update(part);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Authenticated `XChaCha20-Poly1305` ciphertext paired with its fresh 24-byte `XNonce`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XChaChaEnvelope {
+    #[serde(with = "array_base64")]
+    pub nonce: [u8; XCHACHA_NONCE_BYTES],
+    #[serde(with = "bounded_vec_base64")]
+    pub ciphertext: Vec<u8>,
+}
+
+impl std::fmt::Debug for XChaChaEnvelope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("XChaChaEnvelope")
+            .field("nonce", &"[REDACTED]")
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish()
+    }
+}
+
+/// Encrypts `buffer` in-place under `subkey` with a fresh 24-byte CSPRNG `XNonce` and `aad`.
+pub fn xchacha_seal_in_place(
+    subkey: &LockedKey,
+    mut buffer: Vec<u8>,
+    aad: &[u8],
+) -> Result<XChaChaEnvelope, VaultError> {
+    let mut nonce = [0u8; XCHACHA_NONCE_BYTES];
+    if getrandom::fill(&mut nonce).is_err() {
+        buffer.zeroize();
+        return Err(VaultError::Rng);
+    }
+    let cipher = match XChaCha20Poly1305::new_from_slice(subkey.expose()) {
+        Ok(cipher) => cipher,
+        Err(_) => {
+            buffer.zeroize();
+            return Err(VaultError::Crypto("invalid XChaCha20-Poly1305 key length"));
+        }
+    };
+    if cipher
+        .encrypt_in_place(&XNonce::from(nonce), aad, &mut buffer)
+        .is_err()
+    {
+        buffer.zeroize();
+        return Err(VaultError::Crypto("XChaCha20-Poly1305 encryption failed"));
+    }
+    Ok(XChaChaEnvelope {
+        nonce,
+        ciphertext: buffer,
+    })
+}
+
+/// Decrypts and authenticates an [`XChaChaEnvelope`] in-place into a zeroizing buffer.
+pub fn xchacha_open_in_place(
+    subkey: &LockedKey,
+    envelope: &XChaChaEnvelope,
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    if envelope.ciphertext.len() < POLY1305_TAG_BYTES {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(subkey.expose())
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let mut buffer = Zeroizing::new(envelope.ciphertext.clone());
+    cipher
+        .decrypt_in_place(&XNonce::from(envelope.nonce), aad, &mut *buffer)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    Ok(buffer)
+}
 
 /// Argon2id (`V0x13`) cost parameters and 128-bit per-slot random salt.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,25 +517,33 @@ pub fn aead_open_with_subkey(
     Ok(Zeroizing::new(plaintext))
 }
 
-/// Builds the domain-separated AAD for wrapping the 96-byte hybrid identity seed in `vault_header`.
-pub fn identity_seed_aad(version: u32) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(IDENTITY_SEED_AAD_PREFIX.len() + 4);
+/// Builds the domain-separated AAD for wrapping the 96-byte hybrid identity seed in `vault_header`,
+/// binding `version`, `cipher_suite`, and the 32-byte `BLAKE3` `dek_commitment`.
+pub fn identity_seed_aad(version: u32, cipher_suite: u8, dek_commitment: &[u8; 32]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(IDENTITY_SEED_AAD_PREFIX.len() + 4 + 1 + 32);
     aad.extend_from_slice(IDENTITY_SEED_AAD_PREFIX);
     aad.extend_from_slice(&version.to_le_bytes());
+    aad.push(cipher_suite);
+    aad.extend_from_slice(dek_commitment);
     aad
 }
 
-/// Computes the 48-byte `SHA-384` commitment over `vault_header`'s wrapped identity envelope.
+/// Computes the 48-byte `SHA-384` commitment over `vault_header`'s cipher suite, key commitment,
+/// and wrapped identity envelope.
 ///
 /// Every unlock slot, manifest, and local distress verifier binds this commitment into its AAD
-/// or HKDF context so cross-vault row swaps fail authentication deterministically.
+/// or HKDF context so cross-vault row swaps or header cipher downgrades fail deterministically.
 pub fn identity_envelope_commitment(
     version: u32,
+    cipher_suite: u8,
+    dek_commitment: &[u8; 32],
     wrapped_identity: &DerivedAeadEnvelope,
 ) -> [u8; 48] {
     let mut hasher = Sha384::new();
     hasher.update(b"coyote:v1:cnsa2:identity-envelope:");
     hasher.update(version.to_le_bytes());
+    hasher.update([cipher_suite]);
+    hasher.update(dek_commitment);
     hasher.update(wrapped_identity.salt);
     hasher.update(wrapped_identity.nonce);
     hasher.update((wrapped_identity.ciphertext.len() as u64).to_le_bytes());
@@ -407,12 +558,14 @@ pub fn wrap_hybrid_seed(
     dek: &LockedKey,
     hybrid_seed: &LockedHybridSeed,
     version: u32,
+    cipher_suite: u8,
+    dek_commitment: &[u8; 32],
 ) -> Result<DerivedAeadEnvelope, VaultError> {
     aead_seal_with_subkey(
         dek.expose(),
         IDENTITY_WRAP_INFO,
         hybrid_seed.expose(),
-        &identity_seed_aad(version),
+        &identity_seed_aad(version, cipher_suite, dek_commitment),
     )
 }
 
@@ -421,6 +574,8 @@ pub fn unwrap_hybrid_seed(
     dek: &LockedKey,
     envelope: &DerivedAeadEnvelope,
     version: u32,
+    cipher_suite: u8,
+    dek_commitment: &[u8; 32],
 ) -> Result<LockedHybridSeed, VaultError> {
     if envelope.ciphertext.len() != 96 + 16 {
         return Err(VaultError::AuthenticationFailed);
@@ -429,7 +584,7 @@ pub fn unwrap_hybrid_seed(
         dek.expose(),
         IDENTITY_WRAP_INFO,
         envelope,
-        &identity_seed_aad(version),
+        &identity_seed_aad(version, cipher_suite, dek_commitment),
     )?;
     if plaintext.len() != 96 {
         return Err(VaultError::AuthenticationFailed);

@@ -1,13 +1,17 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Encrypted record schemas, ISO/IEC 7816-4 length-hiding padding, and `vault_items` AEAD framing.
+//! Encrypted record schemas, ISO/IEC 7816-4 length-hiding padding, and `vault_items`
+//! `XChaCha20-Poly1305` framing.
 //!
 //! Every row in `vault_items`—whether a real credential, encrypted file descriptor, personal or
-//! shared folder header, CRDT tombstone, or decoy chaff row—uses [`VaultRecord`] padded to a
-//! 512-byte multiple (`0x80` followed by `0x00` bytes) prior to single-use `AES-256-GCM` subkey
-//! encryption. No plaintext titles, usernames, URLs, timestamps, or record kinds ever appear in
-//! SQLite columns.
+//! shared folder header, CRDT tombstone, synced integration settings, or decoy chaff row—uses
+//! [`VaultRecord`] padded to a 512-byte multiple (`0x80` followed by `0x00` bytes) prior to
+//! in-place `XChaCha20-Poly1305` encryption with a fresh 24-byte CSPRNG `XNonce` and anti-swap
+//! row-bound AAD (`b"coyote.record.v2\0" || [cipher_suite, record_kind] || b"\0" || row_id`).
+//! No plaintext titles, usernames, URLs, timestamps, or record kinds ever appear in SQLite columns.
+
+use std::borrow::Cow;
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -16,7 +20,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
-    crypto::{DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey},
+    crypto::{
+        CIPHER_SUITE_XCHACHA20_POLY1305, POLY1305_TAG_BYTES, XChaChaEnvelope,
+        xchacha_open_in_place, xchacha_seal_in_place,
+    },
     files::FileMeta,
     memory::LockedKey,
     sharing::SharedFolderMeta,
@@ -27,8 +34,9 @@ use crate::{
 pub const PAD_BLOCK_SIZE: usize = 512;
 /// Hard ceiling (`4 MiB`) on serialized record JSON prior to block padding.
 pub const MAX_RECORD_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum valid `AES-256-GCM` ciphertext length accepted when unwrapping a `vault_items` row.
-pub const MAX_RECORD_CIPHERTEXT_BYTES: usize = MAX_RECORD_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + 16;
+/// Maximum valid `XChaCha20-Poly1305` ciphertext length accepted when unwrapping a `vault_items` row.
+pub const MAX_RECORD_CIPHERTEXT_BYTES: usize =
+    MAX_RECORD_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + POLY1305_TAG_BYTES;
 
 /// Discriminator stored strictly inside the encrypted [`VaultRecord`] JSON payload.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
@@ -44,10 +52,14 @@ pub enum RecordKind {
     IntegrationSettings,
 }
 
-/// Fixed singleton record UUID reserved exclusively for [`RecordKind::IntegrationSettings`].
+/// Fixed singleton record UUID reserved exclusively for [`RecordKind::IntegrationSettings`] in
+/// sync deltas/checkpoints; stored in SQLite `vault_items.id` under [`INTEGRATION_SETTINGS_ROW_KEY`].
 pub const INTEGRATION_SETTINGS_RECORD_ID: Uuid = Uuid::from_bytes([
     0x63, 0x6f, 0x79, 0x6f, 0x74, 0x65, 0x49, 0x6e, 0x87, 0x65, 0x73, 0x79, 0x73, 0x74, 0x65, 0x6d,
 ]);
+
+/// Canonical SQLite primary-key string and AAD row identifier for [`RecordKind::IntegrationSettings`].
+pub const INTEGRATION_SETTINGS_ROW_KEY: &str = "system:integrations:v1";
 
 /// Integration provider operating mode stored in [`IntegrationSettingsRecord`] and advertised via
 /// declarative daemon capabilities.
@@ -862,28 +874,40 @@ pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], VaultError> {
         .ok_or(VaultError::AuthenticationFailed)
 }
 
-const RECORD_AAD_CLASS_VAULT_ITEM: u8 = 0x00;
-const RECORD_AAD_CLASS_INTEGRATION_SETTINGS: u8 = 0x06;
+/// AAD record-kind discriminator for `vault_items` rows (`VaultItem = 0x01`, covering items,
+/// folders, files, tombstones, and indistinguishable decoy chaff rows).
+pub const RECORD_AAD_KIND_VAULT_ITEM: u8 = 0x01;
+/// AAD record-kind discriminator reserved strictly for [`INTEGRATION_SETTINGS_ROW_KEY`] (`0x02`).
+pub const RECORD_AAD_KIND_INTEGRATION_SETTINGS: u8 = 0x02;
 
-fn item_domain_info(id: &Uuid) -> Vec<u8> {
-    format!("coyote:v1:cnsa2:item-subkey:{id}").into_bytes()
+/// Maps a logical record `Uuid` to its canonical SQLite `vault_items.id` text key and AAD `row_id`.
+pub fn canonical_record_row_id(id: &Uuid) -> Cow<'static, str> {
+    if id == &INTEGRATION_SETTINGS_RECORD_ID {
+        Cow::Borrowed(INTEGRATION_SETTINGS_ROW_KEY)
+    } else {
+        Cow::Owned(id.to_string())
+    }
 }
 
-fn item_aad(id: &Uuid, record_class: u8) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(48);
-    aad.extend_from_slice(b"coyote:v1:cnsa2:item-aad:");
-    aad.extend_from_slice(&1u32.to_le_bytes());
-    aad.push(record_class);
+/// Builds the mandatory v2 anti-swap record AAD:
+/// `b"coyote.record.v2\0" || [cipher_suite_u8, record_kind_u8] || b"\0" || row_id.as_bytes()`.
+pub fn record_xchacha_aad(cipher_suite: u8, record_kind_u8: u8, row_id: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(17 + 2 + 1 + row_id.len());
+    aad.extend_from_slice(b"coyote.record.v2\0");
+    aad.push(cipher_suite);
+    aad.push(record_kind_u8);
     aad.push(0);
-    aad.extend_from_slice(id.as_bytes());
+    aad.extend_from_slice(row_id.as_bytes());
     aad
 }
 
+/// Pads `record` to a 512-byte multiple and encrypts it in-place with `XChaCha20-Poly1305` under
+/// `record_subkey` (`coyote.v2.record-xchacha20`) and anti-swap row-bound AAD.
 pub fn encrypt_record(
-    dek: &LockedKey,
+    record_subkey: &LockedKey,
     id: &Uuid,
     record: &VaultRecord,
-) -> Result<DerivedAeadEnvelope, VaultError> {
+) -> Result<XChaChaEnvelope, VaultError> {
     if record.revision == 0 {
         return Err(VaultError::Serialization);
     }
@@ -891,11 +915,12 @@ pub fn encrypt_record(
     if (id == &INTEGRATION_SETTINGS_RECORD_ID) != is_integration {
         return Err(VaultError::Serialization);
     }
-    let class = if is_integration {
-        RECORD_AAD_CLASS_INTEGRATION_SETTINGS
+    let record_kind_u8 = if is_integration {
+        RECORD_AAD_KIND_INTEGRATION_SETTINGS
     } else {
-        RECORD_AAD_CLASS_VAULT_ITEM
+        RECORD_AAD_KIND_VAULT_ITEM
     };
+    let row_id = canonical_record_row_id(id);
     let approx = PAD_BLOCK_SIZE
         .saturating_add(record.title.len())
         .saturating_add(record.username.len())
@@ -903,23 +928,27 @@ pub fn encrypt_record(
         .saturating_add(record.notes.as_ref().map_or(0, String::len));
     let mut serialized = Zeroizing::new(Vec::with_capacity(approx));
     serde_json::to_writer(&mut *serialized, record).map_err(|_| VaultError::Serialization)?;
-    let padded = pad_payload(&serialized)?;
-    aead_seal_with_subkey(
-        dek.expose(),
-        &item_domain_info(id),
-        &padded,
-        &item_aad(id, class),
+    let mut padded = pad_payload(&serialized)?;
+    let buffer = std::mem::take(&mut *padded);
+    xchacha_seal_in_place(
+        record_subkey,
+        buffer,
+        &record_xchacha_aad(
+            CIPHER_SUITE_XCHACHA20_POLY1305,
+            record_kind_u8,
+            row_id.as_ref(),
+        ),
     )
 }
 
-/// Decrypts a `vault_items` row under explicit row-class AAD (`expect_integration`), ensuring an
+/// Decrypts a `vault_items` row under explicit row-kind AAD (`expect_integration`), ensuring an
 /// attacker with SQLite write access cannot swap [`RecordKind::IntegrationSettings`] ciphertext
-/// into an ordinary item row (or vice versa) without failing `AES-256-GCM` tag verification.
+/// into an ordinary item row (or swap two item rows) without failing `Poly1305` tag verification.
 pub fn decrypt_record_for_class(
-    dek: &LockedKey,
+    record_subkey: &LockedKey,
     id: &Uuid,
     expect_integration: bool,
-    envelope: &DerivedAeadEnvelope,
+    envelope: &XChaChaEnvelope,
 ) -> Result<VaultRecord, VaultError> {
     if (id == &INTEGRATION_SETTINGS_RECORD_ID) != expect_integration {
         return Err(VaultError::AuthenticationFailed);
@@ -928,21 +957,25 @@ pub fn decrypt_record_for_class(
         && envelope
             .ciphertext
             .len()
-            .checked_sub(16)
+            .checked_sub(POLY1305_TAG_BYTES)
             .is_some_and(|len| len >= PAD_BLOCK_SIZE && len.is_multiple_of(PAD_BLOCK_SIZE));
     if !valid_len {
         return Err(VaultError::AuthenticationFailed);
     }
-    let class = if expect_integration {
-        RECORD_AAD_CLASS_INTEGRATION_SETTINGS
+    let record_kind_u8 = if expect_integration {
+        RECORD_AAD_KIND_INTEGRATION_SETTINGS
     } else {
-        RECORD_AAD_CLASS_VAULT_ITEM
+        RECORD_AAD_KIND_VAULT_ITEM
     };
-    let padded = aead_open_with_subkey(
-        dek.expose(),
-        &item_domain_info(id),
+    let row_id = canonical_record_row_id(id);
+    let padded = xchacha_open_in_place(
+        record_subkey,
         envelope,
-        &item_aad(id, class),
+        &record_xchacha_aad(
+            CIPHER_SUITE_XCHACHA20_POLY1305,
+            record_kind_u8,
+            row_id.as_ref(),
+        ),
     )?;
     let plaintext = unpad_payload(&padded)?;
     let record: VaultRecord =
@@ -956,9 +989,14 @@ pub fn decrypt_record_for_class(
 }
 
 pub fn decrypt_record(
-    dek: &LockedKey,
+    record_subkey: &LockedKey,
     id: &Uuid,
-    envelope: &DerivedAeadEnvelope,
+    envelope: &XChaChaEnvelope,
 ) -> Result<VaultRecord, VaultError> {
-    decrypt_record_for_class(dek, id, id == &INTEGRATION_SETTINGS_RECORD_ID, envelope)
+    decrypt_record_for_class(
+        record_subkey,
+        id,
+        id == &INTEGRATION_SETTINGS_RECORD_ID,
+        envelope,
+    )
 }

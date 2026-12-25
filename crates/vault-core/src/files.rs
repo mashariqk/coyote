@@ -3,13 +3,14 @@
 
 //! Encrypted file attachments and standalone vault files (`vault_blocks` 64 KiB pool).
 //!
-//! Files up to `12 MiB` are split into `64 KiB` blocks with CSPRNG tail padding, encrypted under a
-//! dedicated per-file [`LockedKey`] (`coyote:v1:cnsa2:file-block-subkey`), and bound to a
-//! whole-file `SHA-384` digest plus chunk index/count in AEAD Associated Data. On disk,
-//! `vault_blocks` maintains 16-block pool quantization with authenticated decoy chaff blocks and
-//! an identity-bound encrypted [`BlocksManifest`]. During Vault Data Folder sync, raw file bytes
-//! travel separately as `512 KiB` CAS attachment slices (`kind = 0x04`) without ever exporting
-//! local `file_key` or SQLite `block_id`s.
+//! Files up to `12 MiB` are split into `64 KiB` blocks with CSPRNG tail padding, encrypted in-place
+//! with `XChaCha20-Poly1305` (fresh 24-byte `XNonce` per chunk) under the session's pinned
+//! `coyote.v2.attachment-xchacha20` [`LockedKey`], and bound to
+//! `b"coyote.file.v2\0" || file_uuid_bytes || chunk_index_u32_le || is_final_chunk_u8` in
+//! Associated Data alongside whole-file `SHA-384` verification. On disk, `vault_blocks` maintains
+//! 16-block pool quantization with indistinguishable decoy chaff blocks and an identity-bound
+//! encrypted [`BlocksManifest`]. During Vault Data Folder sync, raw file bytes travel separately as
+//! `512 KiB` CAS attachment slices (`kind = 0x04`) without ever exporting SQLite `block_id`s.
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -20,14 +21,18 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
-    crypto::{DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey, bytes_to_array},
+    crypto::{
+        DerivedAeadEnvelope, POLY1305_TAG_BYTES, XCHACHA_NONCE_BYTES, XChaChaEnvelope,
+        aead_open_with_subkey, aead_seal_with_subkey, bytes_to_array, xchacha_open_in_place,
+        xchacha_seal_in_place,
+    },
     envelope::{pad_payload, unpad_payload},
     memory::LockedKey,
     sync::HlcTimestamp,
 };
 
 pub const FILE_BLOCK_SIZE: usize = 65_536;
-pub const FILE_BLOCK_CIPHERTEXT_BYTES: usize = FILE_BLOCK_SIZE + 16;
+pub const FILE_BLOCK_CIPHERTEXT_BYTES: usize = FILE_BLOCK_SIZE + POLY1305_TAG_BYTES;
 pub const MAX_FILE_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_BLOCKS_PER_FILE: usize = MAX_FILE_BYTES / FILE_BLOCK_SIZE;
 pub const MAX_VAULT_BLOCKS: usize = 65_536;
@@ -40,7 +45,6 @@ pub const DEFAULT_MIME_TYPE: &str = "application/octet-stream";
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct LocalFileStorage {
-    pub file_key_base64: String,
     pub block_ids_base64: String,
 }
 
@@ -48,7 +52,6 @@ impl std::fmt::Debug for LocalFileStorage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("LocalFileStorage")
-            .field("file_key_base64", &"[REDACTED]")
             .field("block_ids_base64", &self.block_ids_base64)
             .finish()
     }
@@ -120,9 +123,8 @@ pub struct DecryptedFile {
 }
 
 pub struct SealedFileChunks {
-    pub file_key: LockedKey,
     pub block_ids: Vec<Uuid>,
-    pub envelopes: Vec<DerivedAeadEnvelope>,
+    pub envelopes: Vec<XChaChaEnvelope>,
     pub sha384: [u8; 48],
 }
 
@@ -218,39 +220,28 @@ pub fn decode_manifest_block_ids(encoded: &str) -> Result<Vec<Uuid>, VaultError>
     decode_packed_ids_slice(&decoded)
 }
 
-pub fn locked_file_key(encoded: &str) -> Result<LockedKey, VaultError> {
-    let decoded = crate::pqc::decode_base64_bounded(encoded, 32)
-        .map_err(|_| VaultError::AuthenticationFailed)?;
-    let mut key = Zeroizing::new(bytes_to_array::<32>(&decoded)?);
-    LockedKey::from_mut_array(&mut key)
-}
-
-pub fn file_block_aad(
-    file_id: &Uuid,
-    sha384: &[u8; 48],
-    chunk_index: u32,
-    chunk_count: u32,
-    block_id: &Uuid,
-) -> Vec<u8> {
-    let mut aad = Vec::new();
-    aad.extend_from_slice(b"coyote:v1:cnsa2:file-block-aad:");
-    aad.extend_from_slice(&crate::storage::FORMAT_VERSION.to_le_bytes());
+/// Builds the mandatory v2 attachment chunk framing AAD:
+/// `b"coyote.file.v2\0" || file_uuid_bytes || chunk_index_u32_le || is_final_chunk_u8`.
+pub fn file_block_aad(file_id: &Uuid, chunk_index: u32, is_final_chunk: bool) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(15 + 16 + 4 + 1);
+    aad.extend_from_slice(b"coyote.file.v2\0");
     aad.extend_from_slice(file_id.as_bytes());
-    aad.extend_from_slice(sha384);
     aad.extend_from_slice(&chunk_index.to_le_bytes());
-    aad.extend_from_slice(&chunk_count.to_le_bytes());
-    aad.extend_from_slice(block_id.as_bytes());
+    aad.push(u8::from(is_final_chunk));
     aad
 }
 
-pub fn seal_file_chunks(file_id: &Uuid, bytes: &[u8]) -> Result<SealedFileChunks, VaultError> {
+pub fn seal_file_chunks(
+    attachment_subkey: &LockedKey,
+    file_id: &Uuid,
+    bytes: &[u8],
+) -> Result<SealedFileChunks, VaultError> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(VaultError::Serialization);
     }
     let digest = Sha384::digest(bytes);
     let sha384 = bytes_to_array::<48>(&digest)?;
     let chunk_count = bytes.len().max(1).div_ceil(FILE_BLOCK_SIZE);
-    let file_key = LockedKey::generate()?;
     let mut block_ids = Vec::with_capacity(chunk_count);
     let mut envelopes = Vec::with_capacity(chunk_count);
     for chunk_index in 0..chunk_count {
@@ -266,23 +257,21 @@ pub fn seal_file_chunks(file_id: &Uuid, bytes: &[u8]) -> Result<SealedFileChunks
             }
         }
         let block_id = new_uuid()?;
-        let envelope = aead_seal_with_subkey(
-            file_key.expose(),
-            b"coyote:v1:cnsa2:file-block-subkey",
-            &block,
+        let is_final_chunk = chunk_index + 1 == chunk_count;
+        let buffer = std::mem::take(&mut *block);
+        let envelope = xchacha_seal_in_place(
+            attachment_subkey,
+            buffer,
             &file_block_aad(
                 file_id,
-                &sha384,
                 u32::try_from(chunk_index).map_err(|_| VaultError::Serialization)?,
-                u32::try_from(chunk_count).map_err(|_| VaultError::Serialization)?,
-                &block_id,
+                is_final_chunk,
             ),
         )?;
         block_ids.push(block_id);
         envelopes.push(envelope);
     }
     Ok(SealedFileChunks {
-        file_key,
         block_ids,
         envelopes,
         sha384,
@@ -291,33 +280,29 @@ pub fn seal_file_chunks(file_id: &Uuid, bytes: &[u8]) -> Result<SealedFileChunks
 
 pub fn open_file_chunks(
     meta: &FileMeta,
-    file_key: &LockedKey,
+    attachment_subkey: &LockedKey,
     file_id: &Uuid,
-    blocks: &[(Uuid, DerivedAeadEnvelope)],
+    blocks: &[(Uuid, XChaChaEnvelope)],
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let byte_len = usize::try_from(meta.byte_len).map_err(|_| VaultError::AuthenticationFailed)?;
-    if byte_len > MAX_FILE_BYTES {
+    if byte_len > MAX_FILE_BYTES || blocks.is_empty() {
         return Err(VaultError::AuthenticationFailed);
     }
     let expected = byte_len.max(1).div_ceil(FILE_BLOCK_SIZE);
-    if blocks.len() != expected {
-        return Err(VaultError::AuthenticationFailed);
-    }
     let mut output = Zeroizing::new(Vec::with_capacity(byte_len));
-    for (chunk_index, (block_id, envelope)) in blocks.iter().enumerate() {
+    let total_blocks = blocks.len();
+    for (chunk_index, (_block_id, envelope)) in blocks.iter().enumerate() {
         if envelope.ciphertext.len() != FILE_BLOCK_CIPHERTEXT_BYTES {
             return Err(VaultError::AuthenticationFailed);
         }
-        let block = aead_open_with_subkey(
-            file_key.expose(),
-            b"coyote:v1:cnsa2:file-block-subkey",
+        let is_final_chunk = chunk_index + 1 == total_blocks;
+        let block = xchacha_open_in_place(
+            attachment_subkey,
             envelope,
             &file_block_aad(
                 file_id,
-                &meta.sha384,
                 u32::try_from(chunk_index).map_err(|_| VaultError::AuthenticationFailed)?,
-                u32::try_from(expected).map_err(|_| VaultError::AuthenticationFailed)?,
-                block_id,
+                is_final_chunk,
             ),
         )?;
         if block.len() != FILE_BLOCK_SIZE {
@@ -327,7 +312,8 @@ pub fn open_file_chunks(
         let chunk = block.get(..take).ok_or(VaultError::AuthenticationFailed)?;
         output.extend_from_slice(chunk);
     }
-    if output.len() != byte_len
+    if blocks.len() != expected
+        || output.len() != byte_len
         || !bool::from(
             Sha384::digest(output.as_slice())
                 .as_slice()
@@ -340,21 +326,16 @@ pub fn open_file_chunks(
 }
 
 pub fn seal_chaff_block(
-    dek: &LockedKey,
+    attachment_subkey: &LockedKey,
     block_id: &Uuid,
-) -> Result<DerivedAeadEnvelope, VaultError> {
+) -> Result<XChaChaEnvelope, VaultError> {
     let mut block = Zeroizing::new(vec![0u8; FILE_BLOCK_SIZE]);
     getrandom::fill(block.as_mut_slice()).map_err(|_| VaultError::Rng)?;
-    let mut aad = Vec::new();
-    aad.extend_from_slice(b"coyote:v1:cnsa2:chaff-block-aad:");
-    aad.extend_from_slice(&crate::storage::FORMAT_VERSION.to_le_bytes());
+    let mut aad = Vec::with_capacity(21 + 16);
+    aad.extend_from_slice(b"coyote.file.v2.chaff\0");
     aad.extend_from_slice(block_id.as_bytes());
-    aead_seal_with_subkey(
-        dek.expose(),
-        b"coyote:v1:cnsa2:chaff-block-subkey",
-        &block,
-        &aad,
-    )
+    let buffer = std::mem::take(&mut *block);
+    xchacha_seal_in_place(attachment_subkey, buffer, &aad)
 }
 
 pub fn wrap_blocks_manifest(
@@ -412,19 +393,18 @@ pub fn unwrap_blocks_manifest(
     serde_json::from_slice(serialized).map_err(|_| VaultError::AuthenticationFailed)
 }
 
-pub type BlockRow = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+pub type BlockRow = (String, Vec<u8>, Vec<u8>);
 
 pub fn hash_block_rows(rows: &[BlockRow]) -> Result<[u8; 48], VaultError> {
     if rows.len() < BLOCK_BUCKET_QUANTUM || !rows.len().is_multiple_of(BLOCK_BUCKET_QUANTUM) {
         return Err(VaultError::AuthenticationFailed);
     }
     let mut hasher = Sha384::new();
-    for (id, salt, nonce, ciphertext) in rows {
-        if salt.len() != 32 || nonce.len() != 12 || ciphertext.len() != FILE_BLOCK_CIPHERTEXT_BYTES
-        {
+    for (id, nonce, ciphertext) in rows {
+        if nonce.len() != XCHACHA_NONCE_BYTES || ciphertext.len() != FILE_BLOCK_CIPHERTEXT_BYTES {
             return Err(VaultError::AuthenticationFailed);
         }
-        for field in [id.as_bytes(), salt, nonce, ciphertext] {
+        for field in [id.as_bytes(), nonce, ciphertext] {
             hasher.update((field.len() as u64).to_le_bytes());
             hasher.update(field);
         }

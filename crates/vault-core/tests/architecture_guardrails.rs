@@ -164,6 +164,8 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
     }
     for zeroize_dep in [
         "argon2 = { version = \"0.6\", default-features = false, features = [\"alloc\", \"zeroize\"] }",
+        "chacha20poly1305 = { version = \"0.11\", default-features = false, features = [\"alloc\", \"zeroize\"] }",
+        "blake3 = { version = \"1.8\", default-features = false, features = [\"std\", \"pure\", \"zeroize\"] }",
         "sha2 = { version = \"0.11\", features = [\"zeroize\"] }",
         "hmac = { version = \"0.13\", features = [\"zeroize\"] }",
         "sha1 = { version = \"0.11\", features = [\"zeroize\"] }",
@@ -173,6 +175,12 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
             "missing zeroize feature in root Cargo.toml: {zeroize_dep}"
         );
     }
+    assert!(!root_manifest.contains("reduced-round"));
+    assert!(
+        !fs::read_to_string(root.join("crates/vault-core/Cargo.toml"))
+            .unwrap()
+            .contains("reduced-round")
+    );
     assert!(
         root.join("apps/coyote-desktop/src-tauri/deny.toml")
             .is_file()
@@ -298,7 +306,7 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
 
     let conn = Connection::open(&path).unwrap();
     let item_columns = table_columns(&conn, "vault_items");
-    assert_eq!(item_columns, ["id", "record_salt", "nonce", "ciphertext"]);
+    assert_eq!(item_columns, ["id", "nonce", "ciphertext"]);
     assert!(
         !fs::read_to_string(crate_dir().join("Cargo.toml"))
             .unwrap()
@@ -323,6 +331,8 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         [
             "id",
             "version",
+            "cipher_suite",
+            "dek_commitment",
             "identity_salt",
             "identity_nonce",
             "wrapped_identity_seed",
@@ -334,13 +344,22 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
             "wrapped_blocks_manifest",
         ]
     );
+    let (cipher_suite, commitment_len): (i64, i64) = conn
+        .query_row(
+            "SELECT cipher_suite, length(dek_commitment) FROM vault_header WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(cipher_suite, 1);
+    assert_eq!(commitment_len, 32);
     assert_eq!(
         table_columns(&conn, "vault_blocks"),
-        ["block_id", "block_salt", "nonce", "ciphertext"]
+        ["block_id", "nonce", "ciphertext"]
     );
     let (block_count, valid_blocks): (i64, i64) = conn
         .query_row(
-            "SELECT COUNT(*), SUM(length(ciphertext) == 65552) FROM vault_blocks",
+            "SELECT COUNT(*), SUM(length(nonce) == 24 AND length(ciphertext) == 65552) FROM vault_blocks",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

@@ -52,6 +52,7 @@ pub trait BiometricProvider: Send + Sync {
 pub struct SystemBiometricProvider {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     state_dir: PathBuf,
+    availability_cache: Mutex<Option<(std::time::Instant, bool)>>,
 }
 
 impl SystemBiometricProvider {
@@ -61,9 +62,12 @@ impl SystemBiometricProvider {
         Self {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             state_dir,
+            availability_cache: Mutex::new(None),
         }
     }
 }
+
+const BIOMETRIC_AVAILABILITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl BiometricProvider for SystemBiometricProvider {
     fn backend_name(&self) -> &'static str {
@@ -71,10 +75,25 @@ impl BiometricProvider for SystemBiometricProvider {
     }
 
     fn is_available(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if platform::ensure_helper(&self.state_dir).is_err() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if let Ok(guard) = self.availability_cache.lock()
+            && let Some((checked_at, cached)) = *guard
+            && now.saturating_duration_since(checked_at) < BIOMETRIC_AVAILABILITY_TTL
+        {
+            return cached;
+        }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        return platform::is_available(&self.state_dir);
+        let available = platform::is_available(&self.state_dir);
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        platform::is_available()
+        let available = platform::is_available();
+        if let Ok(mut guard) = self.availability_cache.lock() {
+            *guard = Some((now, available));
+        }
+        available
     }
 
     fn verify_presence(&self, reason: &str) -> Result<(), VaultError> {
@@ -731,7 +750,7 @@ mod platform {
         Ok(())
     }
 
-    fn ensure_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
+    pub(super) fn ensure_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
         let app = app_path(state_dir);
         let contents = app.join("Contents");
         let resources = contents.join("Resources");

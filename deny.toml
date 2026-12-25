@@ -39,6 +39,7 @@ multiple-versions = "deny"
 wildcards = "deny"
 skip = [
     { name = "base64", version = "0.22", reason = "Required by keepass -> rust-argon2 while Coyote uses base64 0.23 directly." },
+    { name = "constant_time_eq", version = "0.4", reason = "Required by keepass -> rust-argon2 while blake3 uses constant_time_eq 0.6." },
     { name = "getrandom", version = "0.2", reason = "Required by optional ctap-hid-fido2 -> ring; Coyote directly uses getrandom 0.4." },
     { name = "syn", version = "2.0", reason = "Required by existing proc-macro transitive dependencies alongside syn 3.0." },
     { name = "windows-link", version = "0.2", reason = "Required by windows-sys 0.61 alongside Clap's windows-sys 0.101 chain." },

@@ -416,7 +416,36 @@ pub fn spawn_tray_activity_monitor(
                     continue;
                 }
 
-                showing_active = true;
+                if !showing_active {
+                    // Yield briefly (`35 ms`) before the initial main-thread `tray.set_icon`
+                    // dispatch so `copy_item_secret` decryption, concealed pasteboard write, and
+                    // WebKit IPC completion never contend with AppKit/Win32 tray icon updates.
+                    if let Ok(guard) = anim_control.state.lock() {
+                        if guard.stop || anim_state.is_explicit_quit() {
+                            return;
+                        }
+                        if guard.active_until.is_some_and(|dl| Instant::now() < dl) {
+                            let Ok((after_grace, _)) = anim_control
+                                .cv
+                                .wait_timeout(guard, Duration::from_millis(35))
+                            else {
+                                return;
+                            };
+                            if after_grace.stop || anim_state.is_explicit_quit() {
+                                return;
+                            }
+                            if !after_grace
+                                .active_until
+                                .is_some_and(|dl| Instant::now() < dl)
+                            {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    showing_active = true;
+                }
                 let total_frames = anim_frames.active.len().max(1);
                 if let Some(rgba) = anim_frames.active.get(frame_idx % total_frames).cloned() {
                     let handle_for_main = anim_app.clone();
@@ -455,6 +484,9 @@ pub fn spawn_tray_activity_monitor(
 
             while !watch_state.is_explicit_quit() {
                 if channel_and_seq.is_none() {
+                    if watch_state.is_explicit_quit() {
+                        break;
+                    }
                     match watch_state.client() {
                         Ok(client) => match client.open_channel_with_timeout(
                             Duration::from_secs(5),

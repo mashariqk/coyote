@@ -556,13 +556,14 @@ impl Vault {
             ids.extend(manifest.blob_ids.iter().copied());
         }
         let chunk_cap = max_cas_chunk_bytes(state.channel.object_bytes);
-        let scanned = super::scan_items_filtered_inner(&self.conn, &self.dek, None, true, false)?;
+        let scanned =
+            super::scan_items_filtered_inner(&self.conn, self.key_ring(), None, true, false)?;
         for (id, mut record) in scanned.records {
             if record.kind == RecordKind::File
                 && let Some(meta) = record.file.as_ref()
                 && meta.local_storage.is_some()
             {
-                let bytes = local_file_blocks(&self.conn, &id, meta)?;
+                let bytes = local_file_blocks(&self.conn, &self.subkeys.attachment_key, &id, meta)?;
                 for chunk in bytes.chunks(chunk_cap) {
                     ids.insert(crate::sync::cas_blob_id(
                         &state.channel,
@@ -743,7 +744,8 @@ impl Vault {
         check_outbound_channel_writable(&state)?;
         let channel = &state.channel;
         let chunk_cap = max_cas_chunk_bytes(channel.object_bytes);
-        let scanned = super::scan_items_filtered_inner(&self.conn, &self.dek, None, true, false)?;
+        let scanned =
+            super::scan_items_filtered_inner(&self.conn, self.key_ring(), None, true, false)?;
         let cutoff = current_unix_time()?.saturating_sub(TOMBSTONE_RETENTION_SECS);
         let mut records = Vec::new();
         let mut files = Vec::new();
@@ -764,7 +766,7 @@ impl Vault {
                     .file
                     .as_ref()
                     .ok_or(VaultError::AuthenticationFailed)?;
-                let bytes = local_file_blocks(&self.conn, &id, meta)?;
+                let bytes = local_file_blocks(&self.conn, &self.subkeys.attachment_key, &id, meta)?;
                 let manifest = FileSyncManifest::from_bytes(id, record, channel, &bytes)?;
                 if let Some(existing) = existing_blobs {
                     for (chunk, expected_id) in bytes.chunks(chunk_cap).zip(&manifest.blob_ids) {
@@ -890,7 +892,7 @@ impl Vault {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut state = load_sync_state(&transaction, &self.dek)?;
         for (id, hlc) in &token.record_hlcs {
-            let unchanged = read_record_optional(&transaction, &self.dek, id)?
+            let unchanged = read_record_optional(&transaction, &self.subkeys.record_key, id)?
                 .is_none_or(|record| record.max_hlc() == *hlc);
             if unchanged {
                 state.dirty_record_ids.remove(id);
@@ -971,15 +973,16 @@ impl Vault {
                 return Err(VaultError::AuthenticationFailed);
             }
             super::validate_wire_record(&manifest.file_id, &manifest.record)?;
-            let local_ready = read_record_optional(&self.conn, &self.dek, &manifest.file_id)?
-                .is_some_and(|local| {
-                    local.kind == RecordKind::File
-                        && local.file.as_ref().is_some_and(|local_meta| {
-                            local_meta.local_storage.is_some()
-                                && local_meta.content_hlc == meta.content_hlc
-                                && local_meta.sha384 == meta.sha384
-                        })
-                });
+            let local_ready =
+                read_record_optional(&self.conn, &self.subkeys.record_key, &manifest.file_id)?
+                    .is_some_and(|local| {
+                        local.kind == RecordKind::File
+                            && local.file.as_ref().is_some_and(|local_meta| {
+                                local_meta.local_storage.is_some()
+                                    && local_meta.content_hlc == meta.content_hlc
+                                    && local_meta.sha384 == meta.sha384
+                            })
+                    });
             if local_ready {
                 wire_records.push((manifest.file_id, manifest.record.clone()));
                 continue;

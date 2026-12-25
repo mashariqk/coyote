@@ -17,7 +17,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
-    crypto::{DerivedAeadEnvelope, bytes_to_array},
+    crypto::{XChaChaEnvelope, bytes_to_array},
     envelope::pad_payload,
     memory::LockedKey,
     pqc::{HybridPublicKey, RecipientKeyBundle, SealedShareEnvelope, seal_share_payload},
@@ -137,7 +137,9 @@ pub struct FolderInviteEnvelope {
     pub sealed_grant: SealedShareEnvelope,
 }
 
-/// Shared-folder sync bundle transported inside sharded `0x05` / `0x06` blind pool objects.
+/// Shared-folder sync bundle transported inside sharded `0x05` / `0x06` blind pool objects,
+/// carrying a 32-byte `BLAKE3` `fek_commitment` (`"coyote.v2.key-commit"`) and `XChaCha20-Poly1305`
+/// encrypted items so distinct keys cannot decrypt a crafted bundle header to two valid plaintexts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedFolderSyncBundle {
@@ -145,9 +147,11 @@ pub struct SharedFolderSyncBundle {
     pub object_bytes: u32,
     pub folder_id: Uuid,
     pub key_epoch: u64,
+    #[serde(with = "crate::lookout::bytes32_base64")]
+    pub fek_commitment: [u8; 32],
     #[serde(deserialize_with = "deserialize_bounded_grants")]
     pub recipient_grants: Vec<SealedShareEnvelope>,
-    pub encrypted_items: DerivedAeadEnvelope,
+    pub encrypted_items: XChaChaEnvelope,
 }
 
 fn deserialize_bounded_grants<'de, D>(deserializer: D) -> Result<Vec<SealedShareEnvelope>, D::Error>
@@ -280,12 +284,13 @@ pub fn grants_sha384(grants: &[SealedShareEnvelope]) -> Result<[u8; 48], VaultEr
 }
 
 /// Builds the domain-separated AAD for [`SharedFolderSyncBundle::encrypted_items`], binding
-/// `version`, `object_bytes`, `folder_id`, `key_epoch`, and `grant_hash`.
+/// `version`, `object_bytes`, `folder_id`, `key_epoch`, `fek_commitment`, and `grant_hash`.
 pub fn shared_sync_aad(
     version: u32,
     object_bytes: u32,
     folder_id: &Uuid,
     key_epoch: u64,
+    fek_commitment: &[u8; 32],
     grant_hash: &[u8; 48],
 ) -> Vec<u8> {
     let mut aad = Vec::new();
@@ -294,6 +299,7 @@ pub fn shared_sync_aad(
     aad.extend_from_slice(&object_bytes.to_le_bytes());
     aad.extend_from_slice(folder_id.as_bytes());
     aad.extend_from_slice(&key_epoch.to_le_bytes());
+    aad.extend_from_slice(fek_commitment);
     aad.extend_from_slice(grant_hash);
     aad
 }

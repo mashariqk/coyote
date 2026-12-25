@@ -311,9 +311,15 @@ impl HardenedHttpClient {
     }
 
     fn build_with_resolver(resolver: impl Resolver) -> Self {
+        // `rustls-platform-verifier` reads the process-level default `CryptoProvider` when
+        // initializing native OS trust-store verification (`ClientConfig`), even when `ureq`'s
+        // `TlsConfig` also receives an explicit provider instance. Installing `ring` idempotently
+        // prevents `CryptoProvider::get_default()` from panicking on the first `https://` request.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls_config = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .unversioned_rustls_crypto_provider(crypto_provider)
             .build();
         let config = Agent::config_builder()
@@ -580,5 +586,37 @@ mod tests {
                 "expected {bad} to fail SSRF validation"
             );
         }
+    }
+
+    #[test]
+    fn hardened_http_client_initializes_https_platform_verifier_and_sends_tls_client_hello() {
+        use std::io::Read;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || -> Vec<u8> {
+            let (mut accepted, _) = listener.accept().unwrap();
+            let _ = accepted.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut prefix = [0u8; 5];
+            let n = accepted.read(&mut prefix).unwrap_or(0);
+            prefix.get(..n).unwrap_or_default().to_vec()
+        });
+
+        let client = super::HardenedHttpClient::new_loopback_for_test(addr);
+        let result = client.get(
+            "https://alias.example.org/api/v5/alias/options",
+            &[("Authentication", "sl_test_key")],
+        );
+        assert!(matches!(result, Err(crate::IntegrationError::Transport(_))));
+
+        let record_header = server.join().unwrap();
+        // TLS record content_type 0x16 (Handshake) + TLS 1.x major version 0x03 proves
+        // `rustls-platform-verifier` + `rustls` initialized without panicking and emitted ClientHello.
+        assert!(
+            record_header.len() >= 2
+                && record_header.first() == Some(&0x16)
+                && record_header.get(1) == Some(&0x03),
+            "expected TLS Handshake ClientHello header, got {record_header:?}"
+        );
     }
 }

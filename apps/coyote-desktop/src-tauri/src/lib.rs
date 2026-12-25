@@ -32,7 +32,7 @@ use std::{
 
 use coyote_vault_daemon::serde::{Deserialize, Serialize};
 use coyote_vault_daemon::{
-    DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, Zeroizing,
+    DaemonClient, DaemonClientError, DaemonRequest, DaemonResponse, VaultError, Zeroizing,
     ipc::{default_runtime_dir, default_state_dir},
     profiles::{VaultProfileRegistry, path_overlaps_root, paths_equal},
     protocol::{
@@ -249,6 +249,7 @@ pub struct DesktopInner {
     active_data_dir: Mutex<Option<PathBuf>>,
     start_daemon: bool,
     spawn_lock: Mutex<()>,
+    spawned_daemon: Mutex<Option<std::process::Child>>,
     client_cache: Mutex<Option<Arc<DaemonClient>>>,
     clipboard_generation: Arc<AtomicU64>,
     clipboard_active: Arc<AtomicBool>,
@@ -295,6 +296,7 @@ impl DesktopState {
                 active_data_dir: Mutex::new(None),
                 start_daemon: true,
                 spawn_lock: Mutex::new(()),
+                spawned_daemon: Mutex::new(None),
                 client_cache: Mutex::new(None),
                 clipboard_generation: Arc::new(AtomicU64::new(0)),
                 clipboard_active: Arc::new(AtomicBool::new(false)),
@@ -316,6 +318,9 @@ impl DesktopState {
     /// Returns a verified IPC client to `coyoted`, spawning the background daemon on demand when
     /// `start_daemon` is enabled.
     fn client(&self) -> Result<Arc<DaemonClient>, String> {
+        if self.is_explicit_quit() {
+            return Err("application is shutting down".into());
+        }
         if let Some(client) = self.cached_client() {
             return Ok(client);
         }
@@ -323,6 +328,9 @@ impl DesktopState {
             .spawn_lock
             .lock()
             .map_err(|_| "daemon startup lock is unavailable".to_owned())?;
+        if self.is_explicit_quit() {
+            return Err("application is shutting down".into());
+        }
         if let Some(client) = self.cached_client() {
             return Ok(client);
         }
@@ -331,6 +339,12 @@ impl DesktopState {
         }
         if !self.start_daemon {
             return Err("coyoted is not running or is not responding".into());
+        }
+        if let Ok(mut spawned) = self.spawned_daemon.lock()
+            && let Some(mut previous) = spawned.take()
+        {
+            let _ = previous.kill();
+            let _ = previous.wait();
         }
         let (idle_secs, max_secs) = self
             .preferences
@@ -352,8 +366,11 @@ impl DesktopState {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|error| format!("failed to start coyoted: {error}"))?;
-        for _ in 0..30 {
+        for _ in 0..50 {
             if let Ok(client) = connect_verified(&self.runtime_dir) {
+                if let Ok(mut spawned) = self.spawned_daemon.lock() {
+                    *spawned = Some(child);
+                }
                 return self.cache_client(client);
             }
             if let Some(status) = child
@@ -366,7 +383,7 @@ impl DesktopState {
         }
         let _ = child.kill();
         let _ = child.wait();
-        Err("coyoted did not answer an authenticated status request within 3 seconds".into())
+        Err("coyoted did not answer an authenticated status request within 5 seconds".into())
     }
 
     fn cached_client(&self) -> Option<Arc<DaemonClient>> {
@@ -464,7 +481,14 @@ impl DesktopState {
             }
             Err(DaemonClientError::Vault(error)) => {
                 self.invalidate_client();
-                Err(command_error(error))
+                if matches!(error, VaultError::AuthenticationFailed) {
+                    Err(
+                        "Background daemon connection closed unexpectedly. Please try again."
+                            .into(),
+                    )
+                } else {
+                    Err(command_error(error))
+                }
             }
         }
     }
@@ -654,6 +678,50 @@ impl DesktopState {
         self.scrub_active_clipboard();
     }
 
+    /// Idempotently scrubs the clipboard, stops any warm helper, and sends `DaemonRequest::Shutdown`
+    /// to `coyoted` (reaping any spawned child process) when Coyote Desktop exits completely.
+    fn shutdown_daemon_and_scrub_on_exit(&self) {
+        self.request_explicit_quit();
+        self.clipboard_lock_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut active) = self.active_keyfile_path.lock() {
+            *active = None;
+        }
+        self.scrub_active_clipboard();
+        shutdown_macos_pasteboard_worker();
+
+        let client = self
+            .cached_client()
+            .or_else(|| DaemonClient::connect(&self.runtime_dir).ok().map(Arc::new));
+        self.invalidate_client();
+        if let Some(client) = client
+            && let Ok(mut channel) =
+                client.open_channel_with_timeout(Duration::from_secs(2), Duration::from_secs(2))
+        {
+            let _ = channel.send_request(0, &DaemonRequest::Shutdown);
+            let _ = channel.read_response_detailed(0);
+        }
+
+        let child = self
+            .spawned_daemon
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(mut child) = child {
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            loop {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     fn keep_in_background(&self) -> bool {
         self.preferences
             .lock()
@@ -685,8 +753,12 @@ enum ConnectFailure {
 
 /// Probes `coyoted` over AEAD IPC and shuts down stale daemon instances if protocol or package
 /// versions differ after an upgrade.
+///
+/// Uses a `10s` timeout so an in-flight Argon2id cold unlock or Distress PIN check holding the
+/// session mutex never causes `coyote-desktop` to mistake a healthy daemon for unresponsive and
+/// spawn a duplicate `coyoted`.
 fn connect_verified(runtime_dir: &Path) -> Result<DaemonClient, ConnectFailure> {
-    let (client, status) = DaemonClient::probe_status(runtime_dir, Duration::from_secs(2))
+    let (client, status) = DaemonClient::probe_status(runtime_dir, Duration::from_secs(10))
         .map_err(|_| ConnectFailure::Unavailable)?;
     let compatible = status.protocol_revision
         == coyote_vault_daemon::protocol::DAEMON_PROTOCOL_REVISION
@@ -821,12 +893,224 @@ if (!data.isNil() && data.length > 0) {
 "#;
 
 #[cfg(target_os = "macos")]
+const MACOS_WARM_PASTEBOARD_WORKER_SCRIPT: &str = r#"
+ObjC.import('Foundation');
+ObjC.import('AppKit');
+const stdin = $.NSFileHandle.fileHandleWithStandardInput;
+const stdout = $.NSFileHandle.fileHandleWithStandardOutput;
+const env = $.NSProcessInfo.processInfo.environment;
+const pbName = env.objectForKey('COYOTE_PASTEBOARD_NAME');
+const okReply = $.NSString.stringWithString('1\n').dataUsingEncoding($.NSUTF8StringEncoding);
+const errReply = $.NSString.stringWithString('0\n').dataUsingEncoding($.NSUTF8StringEncoding);
+
+function readLineAscii() {
+    const chunks = $.NSMutableData.dataWithCapacity(128);
+    while (true) {
+        const ch = stdin.readDataOfLength(1);
+        if (ch.isNil() || ch.length === 0) {
+            if (chunks.length === 0) return null;
+            const tail = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(chunks, $.NSISOLatin1StringEncoding));
+            chunks.resetBytesInRange($.NSMakeRange(0, chunks.length));
+            return tail;
+        }
+        const c = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(ch, $.NSISOLatin1StringEncoding));
+        if (c === '\n') {
+            const out = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(chunks, $.NSISOLatin1StringEncoding));
+            chunks.resetBytesInRange($.NSMakeRange(0, chunks.length));
+            return out;
+        }
+        chunks.appendData(ch);
+    }
+}
+
+while (true) {
+    const line = readLineAscii();
+    if (line === null || line.startsWith('Q:')) break;
+    let ok = true;
+    try {
+        const pb = pbName.isNil() || ObjC.unwrap(pbName).length === 0
+            ? $.NSPasteboard.generalPasteboard
+            : $.NSPasteboard.pasteboardWithName(ObjC.unwrap(pbName));
+        if (typeof pb.clearContents === 'function') {
+            pb.clearContents();
+        }
+        if (line.length > 2 && line.startsWith('C:')) {
+            const b64Str = $.NSString.stringWithString(line.slice(2));
+            const raw = $.NSData.alloc.initWithBase64EncodedStringOptions(b64Str, 0);
+            if (raw.isNil()) {
+                ok = false;
+            } else if (raw.length > 0) {
+                const mutRaw = $.NSMutableData.dataWithData(raw);
+                const text = $.NSString.alloc.initWithDataEncoding(mutRaw, $.NSUTF8StringEncoding);
+                if (text.isNil() || !pb.setStringForType(text, 'public.utf8-plain-text')) {
+                    ok = false;
+                } else {
+                    const empty = $.NSData.dataWithBytesLength($(), 0);
+                    pb.setDataForType(empty, 'org.nspasteboard.ConcealedType');
+                    pb.setDataForType(empty, 'org.nspasteboard.TransientType');
+                    pb.setDataForType(empty, 'org.nspasteboard.AutoGeneratedType');
+                }
+                mutRaw.resetBytesInRange($.NSMakeRange(0, mutRaw.length));
+            }
+        }
+    } catch (_err) {
+        ok = false;
+    }
+    stdout.writeData(ok ? okReply : errReply);
+}
+'';
+"#;
+
+#[cfg(target_os = "macos")]
+struct MacosPasteboardWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosPasteboardWorker {
+    fn spawn(pasteboard_name: Option<&str>) -> Result<Self, String> {
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.args([
+            "-l",
+            "JavaScript",
+            "-e",
+            MACOS_WARM_PASTEBOARD_WORKER_SCRIPT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        if let Some(name) = pasteboard_name {
+            cmd.env("COYOTE_PASTEBOARD_NAME", name);
+        }
+        let mut child = cmd.spawn().map_err(command_error)?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "pasteboard worker stdin unavailable".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "pasteboard worker stdout unavailable".to_owned())?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout: std::io::BufReader::new(stdout),
+        })
+    }
+
+    fn execute_concealed(&mut self, bytes: &[u8]) -> Result<(), String> {
+        use coyote_vault_daemon::base64::Engine;
+        use std::io::BufRead;
+        if bytes.is_empty() {
+            self.stdin.write_all(b"X:\n").map_err(command_error)?;
+        } else {
+            let encoded = coyote_vault_daemon::Zeroizing::new(
+                coyote_vault_daemon::base64::engine::general_purpose::STANDARD.encode(bytes),
+            );
+            let mut line = coyote_vault_daemon::Zeroizing::new(Vec::with_capacity(
+                encoded.len().saturating_add(3),
+            ));
+            line.extend_from_slice(b"C:");
+            line.extend_from_slice(encoded.as_bytes());
+            line.push(b'\n');
+            self.stdin.write_all(&line).map_err(command_error)?;
+        }
+        self.stdin.flush().map_err(command_error)?;
+        let mut reply = String::with_capacity(4);
+        let n = self.stdout.read_line(&mut reply).map_err(command_error)?;
+        if n > 0 && reply.trim_ascii() == "1" {
+            Ok(())
+        } else {
+            Err("native concealed pasteboard worker rejected write".into())
+        }
+    }
+
+    fn shutdown(mut self) {
+        let _ = self.stdin.write_all(b"Q:\n");
+        let _ = self.stdin.flush();
+        drop(self.stdin);
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        loop {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn global_macos_pasteboard_worker() -> &'static Mutex<Option<MacosPasteboardWorker>> {
+    static WORKER: std::sync::OnceLock<Mutex<Option<MacosPasteboardWorker>>> =
+        std::sync::OnceLock::new();
+    WORKER.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "macos")]
+fn prewarm_macos_pasteboard_worker() {
+    let _ = thread::Builder::new()
+        .name("coyote-pb-warm".into())
+        .spawn(|| {
+            if let Ok(mut guard) = global_macos_pasteboard_worker().lock()
+                && guard.is_none()
+                && let Ok(worker) = MacosPasteboardWorker::spawn(None)
+            {
+                *guard = Some(worker);
+            }
+        });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prewarm_macos_pasteboard_worker() {}
+
+#[cfg(target_os = "macos")]
+fn shutdown_macos_pasteboard_worker() {
+    if let Ok(mut guard) = global_macos_pasteboard_worker().lock()
+        && let Some(worker) = guard.take()
+    {
+        worker.shutdown();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn shutdown_macos_pasteboard_worker() {}
+
+#[cfg(target_os = "macos")]
 fn native_clipboard_write(secret: Option<SensitiveString>, concealed: bool) -> Result<(), String> {
     let input = secret.unwrap_or_default();
     if concealed || input.as_str().is_empty() {
+        let bytes = input.as_str().as_bytes();
+        if let Ok(mut guard) = global_macos_pasteboard_worker().lock() {
+            if guard.is_none()
+                && let Ok(worker) = MacosPasteboardWorker::spawn(None)
+            {
+                *guard = Some(worker);
+            }
+            if let Some(worker) = guard.as_mut() {
+                if worker.execute_concealed(bytes).is_ok() {
+                    return Ok(());
+                }
+                if let Some(stale) = guard.take() {
+                    stale.shutdown();
+                }
+                if let Ok(mut fresh) = MacosPasteboardWorker::spawn(None)
+                    && fresh.execute_concealed(bytes).is_ok()
+                {
+                    *guard = Some(fresh);
+                    return Ok(());
+                }
+            }
+        }
         let mut command = Command::new("/usr/bin/osascript");
         command.args(["-l", "JavaScript", "-e", MACOS_CONCEALED_PASTEBOARD_SCRIPT]);
-        return pipe_clipboard_command(command, input.as_str().as_bytes());
+        return pipe_clipboard_command(command, bytes);
     }
     pipe_clipboard_command(Command::new("/usr/bin/pbcopy"), input.as_str().as_bytes())
 }
@@ -844,14 +1128,18 @@ fn native_clipboard_write(secret: Option<SensitiveString>, concealed: bool) -> R
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false);
 $text = [Console]::In.ReadToEnd();
 try {
-    $null = [Windows.ApplicationModel.DataTransfer.Clipboard, Windows.ApplicationModel.DataTransfer, ContentType=WindowsRuntime];
-    $pkg = New-Object Windows.ApplicationModel.DataTransfer.DataPackage;
-    $pkg.SetText($text);
-    $opts = New-Object Windows.ApplicationModel.DataTransfer.ClipboardContentOptions;
-    $opts.IsAllowedInHistory = $false;
-    $opts.IsRoamable = $false;
-    [Windows.ApplicationModel.DataTransfer.Clipboard]::SetContentWithOptions($pkg, $opts) | Out-Null;
-    [Windows.ApplicationModel.DataTransfer.Clipboard]::Flush();
+    Add-Type -AssemblyName System.Windows.Forms;
+    $do = New-Object System.Windows.Forms.DataObject;
+    $do.SetText($text);
+    $zeroDword = New-Object System.IO.MemoryStream (,[byte[]]@(0,0,0,0));
+    $zeroDwordCloud = New-Object System.IO.MemoryStream (,[byte[]]@(0,0,0,0));
+    $ignoreMonitor = New-Object System.IO.MemoryStream (,[byte[]]@(0));
+    $ignoreViewer = New-Object System.IO.MemoryStream (,[byte[]]@(0));
+    $do.SetData('ExcludeClipboardContentFromMonitorProcessing', $false, $ignoreMonitor);
+    $do.SetData('Clipboard Viewer Ignore', $false, $ignoreViewer);
+    $do.SetData('CanIncludeInClipboardHistory', $false, $zeroDword);
+    $do.SetData('CanUploadToCloudClipboard', $false, $zeroDwordCloud);
+    [System.Windows.Forms.Clipboard]::SetDataObject($do, $true);
 } catch {
     exit 1;
 }
@@ -4731,17 +5019,16 @@ fn send_window_to_background(app_handle: &tauri::AppHandle) {
     }
 }
 
-/// Performs an explicit full quit off the UI thread, locking `coyoted` and scrubbing any active clipboard secret.
+/// Performs an explicit full quit off the UI thread, shutting down `coyoted` and scrubbing any active clipboard secret.
 fn quit_coyote_completely(app_handle: &tauri::AppHandle) {
     let handle = app_handle.clone();
     let state = handle.state::<DesktopState>().inner().clone();
     state.request_explicit_quit();
     for (_, window) in handle.webview_windows() {
-        let _ = window.emit("coyote-window-hidden", ());
         let _ = window.hide();
     }
     std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
-        state.lock_and_scrub_on_close();
+        state.shutdown_daemon_and_scrub_on_exit();
         handle.exit(0);
     }));
 }
@@ -4760,7 +5047,7 @@ async fn send_to_background(
     }
 }
 
-/// Explicitly terminates Coyote Desktop after scrubbing the clipboard and locking `coyoted`.
+/// Explicitly terminates Coyote Desktop after scrubbing the clipboard and shutting down `coyoted`.
 #[tauri::command]
 async fn quit_application(
     app_handle: tauri::AppHandle,
@@ -4769,11 +5056,10 @@ async fn quit_application(
     let state = state.inner().clone();
     state.request_explicit_quit();
     for (_, window) in app_handle.webview_windows() {
-        let _ = window.emit("coyote-window-hidden", ());
         let _ = window.hide();
     }
     run_blocking(move || {
-        state.lock_and_scrub_on_close();
+        state.shutdown_daemon_and_scrub_on_exit();
         Ok::<(), String>(())
     })
     .await?;
@@ -4994,6 +5280,7 @@ pub fn run() -> Result<(), tauri::Error> {
                 let menu = build_macos_app_menu(app)?;
                 let _ = app.set_menu(menu)?;
             }
+            prewarm_macos_pasteboard_worker();
             let tray_frames =
                 Arc::new(tray_animator::PreRenderedTrayFrames::for_current_platform());
             if build_system_tray(app, &tray_frames).is_ok() {
@@ -5018,31 +5305,18 @@ pub fn run() -> Result<(), tauri::Error> {
             let event_window = window.clone();
             window.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let _ = &event_window;
                     let state = app_handle.state::<DesktopState>();
                     if state.is_explicit_quit() {
-                        state.lock_and_scrub_on_close();
+                        state.shutdown_daemon_and_scrub_on_exit();
                         return;
                     }
                     if state.keep_in_background() {
                         api.prevent_close();
                         send_window_to_background(&app_handle);
                     } else {
-                        #[cfg(target_os = "macos")]
-                        {
-                            let bg_state = state.inner().clone();
-                            api.prevent_close();
-                            let _ = event_window.emit("coyote-window-hidden", ());
-                            let _ = event_window.hide();
-                            std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
-                                bg_state.lock_and_scrub_on_close();
-                            }));
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            let _ = &event_window;
-                            api.prevent_close();
-                            quit_coyote_completely(&app_handle);
-                        }
+                        api.prevent_close();
+                        quit_coyote_completely(&app_handle);
                     }
                 }
             });
@@ -5171,11 +5445,13 @@ pub fn run() -> Result<(), tauri::Error> {
                     api.prevent_exit();
                     send_window_to_background(app_handle);
                 } else {
-                    state.lock_and_scrub_on_close();
+                    state.shutdown_daemon_and_scrub_on_exit();
                 }
             }
             tauri::RunEvent::Exit => {
-                app_handle.state::<DesktopState>().lock_and_scrub_on_close();
+                app_handle
+                    .state::<DesktopState>()
+                    .shutdown_daemon_and_scrub_on_exit();
             }
             _ => {}
         }
@@ -5223,6 +5499,7 @@ mod tests {
                 active_data_dir: std::sync::Mutex::new(active_data_dir),
                 start_daemon: false,
                 spawn_lock: std::sync::Mutex::new(()),
+                spawned_daemon: std::sync::Mutex::new(None),
                 client_cache: std::sync::Mutex::new(None),
                 clipboard_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 clipboard_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -6010,6 +6287,14 @@ const marker = pb.dataForType('org.nspasteboard.ConcealedType');
         let populated = inspect();
         write(b"");
         let cleared = inspect();
+
+        let mut warm = super::MacosPasteboardWorker::spawn(Some(&name)).unwrap();
+        warm.execute_concealed(b"warm-worker-secret-99").unwrap();
+        let warm_populated = inspect();
+        warm.execute_concealed(b"").unwrap();
+        let warm_cleared = inspect();
+        warm.shutdown();
+
         let release = r#"
 ObjC.import('AppKit');
 const name = $.NSProcessInfo.processInfo.environment.objectForKey('COYOTE_PASTEBOARD_NAME');
@@ -6027,6 +6312,16 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
         );
         assert_eq!(
             std::str::from_utf8(cleared.as_slice()).unwrap().trim(),
+            "|missing"
+        );
+        assert_eq!(
+            std::str::from_utf8(warm_populated.as_slice())
+                .unwrap()
+                .trim(),
+            "warm-worker-secret-99|present"
+        );
+        assert_eq!(
+            std::str::from_utf8(warm_cleared.as_slice()).unwrap().trim(),
             "|missing"
         );
     }
@@ -6148,5 +6443,33 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
                 "expected URL rejection for {rejected:?}"
             );
         }
+    }
+
+    #[test]
+    fn shutdown_daemon_and_scrub_on_exit_terminates_coyoted_and_blocks_respawn() {
+        let directory = TempDir::new().unwrap();
+        let runtime = directory.path().join("runtime");
+        let state_dir = directory.path().join("state");
+        let mut config = ServerConfig::new(runtime.clone(), state_dir.clone()).unwrap();
+        config.set_kdf_costs(19_456, 3, 4).unwrap();
+        let mut server =
+            DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+        assert!(!server.is_shutdown());
+
+        let state = desktop_state(runtime.clone(), state_dir, None, None);
+        let connected = connect_verified(&runtime).unwrap();
+        state.cache_client(connected).unwrap();
+        let _ = state.arm_clipboard_timer();
+
+        state.shutdown_daemon_and_scrub_on_exit();
+        assert!(state.is_explicit_quit());
+        assert!(server.is_shutdown());
+        assert!(state.client().is_err());
+        server.stop();
+        assert!(
+            coyote_vault_daemon::ipc::auth_file_path(&runtime)
+                .symlink_metadata()
+                .is_err()
+        );
     }
 }

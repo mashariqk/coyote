@@ -19,20 +19,21 @@ use common::{SimulatedHardwareChain, SimulatedYubiKey};
 use coyote_vault_core::{
     VaultError,
     crypto::{
-        DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, DerivedAeadEnvelope, FACTOR_KEYFILE,
-        FACTOR_YUBIKEY, KdfParams, SlotBinding, aead_seal_with_subkey, slot_dek_aad,
-        unwrap_slot_dek,
+        DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, DOMAIN_RECORD_XCHACHA20,
+        DerivedAeadEnvelope, FACTOR_KEYFILE, FACTOR_YUBIKEY, KdfParams, SessionSubkeys,
+        SlotBinding, XChaChaEnvelope, derive_blake3_locked_subkey, derive_key_commitment,
+        slot_dek_aad, unwrap_slot_dek, xchacha_seal_in_place,
     },
     envelope::{
         ApiCredentialDetails, CardDetails, CustomField, CustomFieldKind, IdentityDetails,
         ItemDetails, ItemType, MAX_PASSWORD_HISTORY, MAX_RECORD_CIPHERTEXT_BYTES,
         MAX_RECORD_PLAINTEXT_BYTES, PAD_BLOCK_SIZE, PasswordHistoryEntry, RecordKind,
-        SshKeyDetails, VaultRecord, decrypt_record, encrypt_record, generate_chaff_record,
-        unpad_payload,
+        SshKeyDetails, VaultRecord, canonical_record_row_id, decrypt_record, encrypt_record,
+        generate_chaff_record, unpad_payload,
     },
     files::{
         DEFAULT_MIME_TYPE, FileMeta, FileMetadataPatch, LocalFileStorage, MAX_FILE_BYTES,
-        NewFileInput,
+        NewFileInput, SealedFileChunks, open_file_chunks, seal_file_chunks,
     },
     hardware::{
         HardwareKeyProvider, HardwareResponse, NoHardwareProvider, YubiKeyConfig, YubiKeyOtpSlot,
@@ -144,16 +145,18 @@ fn forge_shared_bundle(
 ) -> SharedFolderSyncBundle {
     let serialized = serde_json::to_vec(&wire).unwrap();
     let padded = pad_sync_bytes(&serialized).unwrap();
+    let fek_commitment = derive_key_commitment(fek.expose());
+    let fek_subkey = derive_blake3_locked_subkey(DOMAIN_RECORD_XCHACHA20, fek).unwrap();
     let grant_hash = grants_sha384(&recipient_grants).unwrap();
-    let encrypted_items = aead_seal_with_subkey(
-        fek.expose(),
-        b"coyote:v1:cnsa2:shared-folder-sync-subkey",
-        &padded,
+    let encrypted_items = xchacha_seal_in_place(
+        &fek_subkey,
+        padded.to_vec(),
         &shared_sync_aad(
             FORMAT_VERSION,
             coyote_vault_core::sync::SYNC_OBJECT_BYTES_V1,
             &folder_id,
             key_epoch,
+            &fek_commitment,
             &grant_hash,
         ),
     )
@@ -163,6 +166,7 @@ fn forge_shared_bundle(
         object_bytes: coyote_vault_core::sync::SYNC_OBJECT_BYTES_V1,
         folder_id,
         key_epoch,
+        fek_commitment,
         recipient_grants,
         encrypted_items,
     }
@@ -384,7 +388,7 @@ fn test_crud_and_password_rotation_preserves_items_and_pqc_identity() {
 fn test_per_write_subkey_uniqueness_and_512b_padding_quantization() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("padding.vault");
-    let (mut vault, _key) = init_vault(&path, OLD_PASSWORD);
+    let (mut vault, key) = init_vault(&path, OLD_PASSWORD);
     let identical = record("same", "same-user", "same-password");
     let first_id = vault.add_item(&identical).unwrap();
     let second_id = vault.add_item(&identical).unwrap();
@@ -397,15 +401,9 @@ fn test_per_write_subkey_uniqueness_and_512b_padding_quantization() {
     let conn = Connection::open(&path).unwrap();
     let load = |id: Uuid| {
         conn.query_row(
-            "SELECT record_salt, nonce, ciphertext FROM vault_items WHERE id = ?1",
+            "SELECT nonce, ciphertext FROM vault_items WHERE id = ?1",
             params![id.to_string()],
-            |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            },
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )
         .unwrap()
     };
@@ -413,16 +411,31 @@ fn test_per_write_subkey_uniqueness_and_512b_padding_quantization() {
     let second = load(second_id);
     let long = load(long_id);
 
-    assert_eq!(first.0.len(), 32);
-    assert_eq!(second.0.len(), 32);
-    assert_eq!(first.1.len(), 12);
-    assert_eq!(second.1.len(), 12);
+    assert_eq!(first.0.len(), 24);
+    assert_eq!(second.0.len(), 24);
+    assert_eq!(long.0.len(), 24);
     assert_ne!(first.0, second.0);
     assert_ne!(first.1, second.1);
-    assert_ne!(first.2, second.2);
-    assert_eq!(first.2.len(), 528);
-    assert_eq!(second.2.len(), 528);
-    assert_eq!(long.2.len(), 1040);
+    assert_eq!(first.1.len(), 528);
+    assert_eq!(second.1.len(), 528);
+    assert_eq!(long.1.len(), 1040);
+    drop(conn);
+
+    // Every UPDATE must rotate to a fresh 24-byte CSPRNG XNonce.
+    let mut reopened = open_vault(&path, OLD_PASSWORD, &key).unwrap();
+    assert_eq!(reopened.update_item(&first_id, &identical).unwrap(), 2);
+    drop(reopened);
+    let conn = Connection::open(&path).unwrap();
+    let updated_first = conn
+        .query_row(
+            "SELECT nonce, ciphertext FROM vault_items WHERE id = ?1",
+            params![first_id.to_string()],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .unwrap();
+    assert_eq!(updated_first.0.len(), 24);
+    assert_ne!(updated_first.0, first.0);
+    assert_ne!(updated_first.1, first.1);
 }
 
 #[test]
@@ -484,6 +497,8 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
     };
 
     let header_columns = [
+        "cipher_suite",
+        "dek_commitment",
         "identity_salt",
         "identity_nonce",
         "wrapped_identity_seed",
@@ -496,6 +511,8 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
     ];
     for column in header_columns {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
         let select = format!("SELECT {column} FROM vault_header WHERE id = 1");
         let original: Value = conn.query_row(&select, [], |row| row.get(0)).unwrap();
         let tampered = flip_one_bit(&original);
@@ -513,7 +530,7 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
         conn.execute(&update, params![original]).unwrap();
     }
 
-    let item_columns = ["record_salt", "nonce", "ciphertext"];
+    let item_columns = ["nonce", "ciphertext"];
     for column in item_columns {
         let conn = Connection::open(&path).unwrap();
         let select = format!("SELECT {column} FROM vault_items WHERE id = ?1");
@@ -535,7 +552,7 @@ fn test_every_header_and_item_column_tamper_fails_closed() {
             .unwrap();
     }
 
-    for column in ["block_salt", "nonce", "ciphertext"] {
+    for column in ["nonce", "ciphertext"] {
         let conn = Connection::open(&path).unwrap();
         let block_id: String = conn
             .query_row(
@@ -624,15 +641,9 @@ fn test_cross_row_swap_rejected_and_authenticated_revision_rollback_is_mergeable
     let original_first = {
         let conn = Connection::open(&path).unwrap();
         conn.query_row(
-            "SELECT record_salt, nonce, ciphertext FROM vault_items WHERE id = ?1",
+            "SELECT nonce, ciphertext FROM vault_items WHERE id = ?1",
             params![first_id.to_string()],
-            |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            },
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )
         .unwrap()
     };
@@ -647,15 +658,9 @@ fn test_cross_row_swap_rejected_and_authenticated_revision_rollback_is_mergeable
     let conn = Connection::open(&path).unwrap();
     let load = |id: Uuid| {
         conn.query_row(
-            "SELECT record_salt, nonce, ciphertext FROM vault_items WHERE id = ?1",
+            "SELECT nonce, ciphertext FROM vault_items WHERE id = ?1",
             params![id.to_string()],
-            |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            },
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )
         .unwrap()
     };
@@ -664,14 +669,14 @@ fn test_cross_row_swap_rejected_and_authenticated_revision_rollback_is_mergeable
     let transaction = conn.unchecked_transaction().unwrap();
     transaction
         .execute(
-            "UPDATE vault_items SET record_salt = ?1, nonce = ?2, ciphertext = ?3 WHERE id = ?4",
-            params![&second.0, &second.1, &second.2, first_id.to_string()],
+            "UPDATE vault_items SET nonce = ?1, ciphertext = ?2 WHERE id = ?3",
+            params![&second.0, &second.1, first_id.to_string()],
         )
         .unwrap();
     transaction
         .execute(
-            "UPDATE vault_items SET record_salt = ?1, nonce = ?2, ciphertext = ?3 WHERE id = ?4",
-            params![&first.0, &first.1, &first.2, second_id.to_string()],
+            "UPDATE vault_items SET nonce = ?1, ciphertext = ?2 WHERE id = ?3",
+            params![&first.0, &first.1, second_id.to_string()],
         )
         .unwrap();
     transaction.commit().unwrap();
@@ -684,23 +689,18 @@ fn test_cross_row_swap_rejected_and_authenticated_revision_rollback_is_mergeable
 
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE vault_items SET record_salt = ?1, nonce = ?2, ciphertext = ?3 WHERE id = ?4",
-        params![&first.0, &first.1, &first.2, first_id.to_string()],
+        "UPDATE vault_items SET nonce = ?1, ciphertext = ?2 WHERE id = ?3",
+        params![&first.0, &first.1, first_id.to_string()],
     )
     .unwrap();
     conn.execute(
-        "UPDATE vault_items SET record_salt = ?1, nonce = ?2, ciphertext = ?3 WHERE id = ?4",
-        params![&second.0, &second.1, &second.2, second_id.to_string()],
+        "UPDATE vault_items SET nonce = ?1, ciphertext = ?2 WHERE id = ?3",
+        params![&second.0, &second.1, second_id.to_string()],
     )
     .unwrap();
     conn.execute(
-        "UPDATE vault_items SET record_salt = ?1, nonce = ?2, ciphertext = ?3 WHERE id = ?4",
-        params![
-            &original_first.0,
-            &original_first.1,
-            &original_first.2,
-            first_id.to_string()
-        ],
+        "UPDATE vault_items SET nonce = ?1, ciphertext = ?2 WHERE id = ?3",
+        params![&original_first.0, &original_first.1, first_id.to_string()],
     )
     .unwrap();
     drop(conn);
@@ -1414,9 +1414,8 @@ fn test_hardware_provider_cannot_unlock_keyfile_only_slot() {
 #[test]
 fn test_nonminimal_padding_and_unaligned_ciphertext_fail_closed() {
     let dek = LockedKey::generate().unwrap();
-    let envelope = DerivedAeadEnvelope {
-        salt: [0u8; 32],
-        nonce: [0u8; 12],
+    let envelope = XChaChaEnvelope {
+        nonce: [0u8; 24],
         ciphertext: vec![0u8; 529],
     };
     assert_authentication_failed(decrypt_record(&dek, &Uuid::from_u128(1), &envelope));
@@ -2730,9 +2729,7 @@ fn file_input<'a>(
 fn block_snapshot(path: &Path) -> Vec<coyote_vault_core::files::BlockRow> {
     let conn = Connection::open(path).unwrap();
     let mut statement = conn
-        .prepare(
-            "SELECT block_id, block_salt, nonce, ciphertext FROM vault_blocks ORDER BY block_id",
-        )
+        .prepare("SELECT block_id, nonce, ciphertext FROM vault_blocks ORDER BY block_id")
         .unwrap();
     statement
         .query_map([], |row| {
@@ -2740,7 +2737,6 @@ fn block_snapshot(path: &Path) -> Vec<coyote_vault_core::files::BlockRow> {
                 row.get::<_, String>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
             ))
         })
         .unwrap()
@@ -2790,7 +2786,11 @@ fn test_encrypted_files_quantize_64k_blocks_hide_lengths_and_scrub_deleted_ciphe
     );
     let snapshot = block_snapshot(&path);
     assert_eq!(snapshot.len(), 16);
-    assert!(snapshot.iter().all(|row| row.3.len() == 65_552));
+    assert!(
+        snapshot
+            .iter()
+            .all(|row| row.1.len() == 24 && row.2.len() == 65_552)
+    );
 
     let big = vec![0x81u8; 8 * 65_536];
     let big_id = vault
@@ -3056,12 +3056,12 @@ fn test_external_sqlite_writes_invalidate_pool_verification_for_open_vault() {
     assert_authentication_failed(vault.list_summaries());
 }
 
-type RowSnapshot = HashMap<Uuid, (Vec<u8>, Vec<u8>, Vec<u8>)>;
+type RowSnapshot = HashMap<Uuid, (Vec<u8>, Vec<u8>)>;
 
 fn snapshot_rows(path: &Path) -> RowSnapshot {
     let conn = Connection::open(path).unwrap();
     let mut statement = conn
-        .prepare("SELECT id, record_salt, nonce, ciphertext FROM vault_items")
+        .prepare("SELECT id, nonce, ciphertext FROM vault_items")
         .unwrap();
     let rows = statement
         .query_map([], |row| {
@@ -3069,19 +3069,20 @@ fn snapshot_rows(path: &Path) -> RowSnapshot {
                 row.get::<_, String>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
             ))
         })
         .unwrap();
-    rows.map(|row| {
-        let (id, salt, nonce, ciphertext) = row.unwrap();
-        (Uuid::parse_str(&id).unwrap(), (salt, nonce, ciphertext))
+    rows.filter_map(|row| {
+        let (id, nonce, ciphertext) = row.unwrap();
+        Uuid::parse_str(&id)
+            .ok()
+            .map(|uuid| (uuid, (nonce, ciphertext)))
     })
     .collect()
 }
 
 fn revisions(rows: &RowSnapshot) -> HashMap<Uuid, usize> {
-    rows.iter().map(|(id, row)| (*id, row.2.len())).collect()
+    rows.iter().map(|(id, row)| (*id, row.1.len())).collect()
 }
 
 fn row_delta(before: &RowSnapshot, after: &RowSnapshot) -> (usize, usize, usize, usize) {
@@ -3582,16 +3583,11 @@ fn test_debug_redacts_vault_record_passwords_notes_and_local_file_keys() {
         sha384: [7u8; 48],
         content_hlc: HlcTimestamp::default(),
         local_storage: Some(LocalFileStorage {
-            file_key_base64: "TOP_SECRET_FILE_KEY_3377".into(),
             block_ids_base64: "public-block-ids".into(),
         }),
     });
     let formatted = format!("{record:?}");
-    for sentinel in [
-        "TOP_SECRET_PASS_1199",
-        "TOP_SECRET_NOTE_2288",
-        "TOP_SECRET_FILE_KEY_3377",
-    ] {
+    for sentinel in ["TOP_SECRET_PASS_1199", "TOP_SECRET_NOTE_2288"] {
         assert!(!formatted.contains(sentinel));
     }
     assert!(formatted.contains("[REDACTED]"));
@@ -7231,21 +7227,24 @@ fn integration_settings_roundtrip_512b_padding_and_aad_swap_rejection() -> Resul
         &sys_env,
     ));
 
-    // 2. Swapping the SQLite ciphertext/nonce/salt from `INTEGRATION_SETTINGS_RECORD_ID` into
+    // 2. Swapping the SQLite ciphertext/nonce from `"system:integrations:v1"` into
     // `item_id` inside `vault_items` fails closed with `AuthenticationFailed`.
     drop(vault_a);
     {
         let conn = Connection::open(&path_a).map_err(|_| VaultError::Serialization)?;
-        let (salt, nonce, ct): (Vec<u8>, Vec<u8>, Vec<u8>) = conn
+        let sys_row_key = canonical_record_row_id(&INTEGRATION_SETTINGS_RECORD_ID);
+        assert_eq!(sys_row_key, "system:integrations:v1");
+        let (nonce, ct): (Vec<u8>, Vec<u8>) = conn
             .query_row(
-                "SELECT record_salt, nonce, ciphertext FROM vault_items WHERE id = ?1",
-                rusqlite::params![INTEGRATION_SETTINGS_RECORD_ID.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                "SELECT nonce, ciphertext FROM vault_items WHERE id = ?1",
+                rusqlite::params![sys_row_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|_| VaultError::Serialization)?;
+        assert_eq!(nonce.len(), 24);
         conn.execute(
-            "UPDATE vault_items SET record_salt = ?2, nonce = ?3, ciphertext = ?4 WHERE id = ?1",
-            rusqlite::params![item_id.to_string(), salt, nonce, ct],
+            "UPDATE vault_items SET nonce = ?2, ciphertext = ?3 WHERE id = ?1",
+            rusqlite::params![item_id.to_string(), nonce, ct],
         )
         .map_err(|_| VaultError::Serialization)?;
     }
@@ -7263,5 +7262,130 @@ fn integration_settings_roundtrip_512b_padding_and_aad_swap_rejection() -> Resul
         Ok(vault) => assert_authentication_failed(vault.get_item(&item_id)),
         Err(other) => return Err(other),
     }
+    Ok(())
+}
+
+#[test]
+fn xchacha20_attachment_chunk_aad_rejects_reordering_truncation_and_cross_file_splicing()
+-> Result<(), VaultError> {
+    let dek = LockedKey::generate()?;
+    let subkeys = SessionSubkeys::derive(&dek)?;
+    let file_a = Uuid::from_u128(0xAA01);
+    let file_b = Uuid::from_u128(0xBB02);
+    // 3 chunks (65,536 * 2 + 1234 = 132,306 bytes).
+    let payload_a: Vec<u8> = (0..132_306usize)
+        .map(|idx| u8::try_from(idx % 251).unwrap_or(0))
+        .collect();
+    let payload_b: Vec<u8> = (0..132_306usize)
+        .map(|idx| u8::try_from((idx + 77) % 251).unwrap_or(0))
+        .collect();
+
+    let sealed_a: SealedFileChunks =
+        seal_file_chunks(&subkeys.attachment_key, &file_a, &payload_a)?;
+    let sealed_b: SealedFileChunks =
+        seal_file_chunks(&subkeys.attachment_key, &file_b, &payload_b)?;
+    assert_eq!(sealed_a.envelopes.len(), 3);
+    assert_eq!(sealed_b.envelopes.len(), 3);
+
+    let pack_ids = |ids: &[Uuid]| -> String {
+        let packed: Vec<u8> = ids.iter().flat_map(Uuid::as_bytes).copied().collect();
+        STANDARD_NO_PAD.encode(packed)
+    };
+
+    let meta_a = FileMeta {
+        parent_id: None,
+        parent_hlc: HlcTimestamp::default(),
+        byte_len: u32::try_from(payload_a.len()).unwrap_or(0),
+        sha384: sealed_a.sha384,
+        content_hlc: HlcTimestamp::default(),
+        local_storage: Some(LocalFileStorage {
+            block_ids_base64: pack_ids(&sealed_a.block_ids),
+        }),
+    };
+
+    let to_pairs = |sealed: &SealedFileChunks| -> Vec<(Uuid, XChaChaEnvelope)> {
+        sealed
+            .block_ids
+            .iter()
+            .copied()
+            .zip(sealed.envelopes.iter().cloned())
+            .collect()
+    };
+
+    // Baseline round-trip succeeds.
+    let opened = open_file_chunks(
+        &meta_a,
+        &subkeys.attachment_key,
+        &file_a,
+        &to_pairs(&sealed_a),
+    )?;
+    assert_eq!(opened.as_slice(), payload_a.as_slice());
+
+    // 1. Chunk reordering (swap chunk 0 and chunk 1 ciphertexts while keeping block IDs aligned)
+    // fails Poly1305 AAD (`chunk_index_u32_le`).
+    let mut reordered = to_pairs(&sealed_a);
+    if let [first, second, ..] = reordered.as_mut_slice() {
+        std::mem::swap(&mut first.1, &mut second.1);
+    }
+    assert_authentication_failed(open_file_chunks(
+        &meta_a,
+        &subkeys.attachment_key,
+        &file_a,
+        &reordered,
+    ));
+
+    // 2. Final-chunk truncation (drop chunk 2 and claim 2-chunk length) fails `is_final_chunk_u8`.
+    let truncated: Vec<(Uuid, XChaChaEnvelope)> = to_pairs(&sealed_a).into_iter().take(2).collect();
+    let truncated_ids: Vec<Uuid> = sealed_a.block_ids.iter().copied().take(2).collect();
+    let mut truncated_meta = meta_a.clone();
+    truncated_meta.byte_len = 65_536 * 2;
+    truncated_meta.local_storage = Some(LocalFileStorage {
+        block_ids_base64: pack_ids(&truncated_ids),
+    });
+    assert_authentication_failed(open_file_chunks(
+        &truncated_meta,
+        &subkeys.attachment_key,
+        &file_a,
+        &truncated,
+    ));
+
+    // 3. Cross-file chunk splicing (replace chunk 1 of file_a with chunk 1 of file_b) fails `file_uuid`.
+    let mut spliced = to_pairs(&sealed_a);
+    if let (Some(dst), Some(src_env)) = (spliced.get_mut(1), sealed_b.envelopes.get(1)) {
+        dst.1 = src_env.clone();
+    }
+    assert_authentication_failed(open_file_chunks(
+        &meta_a,
+        &subkeys.attachment_key,
+        &file_a,
+        &spliced,
+    ));
+    Ok(())
+}
+
+#[test]
+fn shared_folder_fek_commitment_tamper_fails_closed() -> Result<(), VaultError> {
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let alice_path = dir.path().join("alice-fek-commit.vault");
+    let bob_path = dir.path().join("bob-fek-commit.vault");
+    let (mut alice, _alice_key) = init_result_vault(&alice_path, OLD_PASSWORD)?;
+    let (mut bob, _bob_key) = init_result_vault(&bob_path, OLD_PASSWORD)?;
+
+    let folder_id = alice.create_shared_folder("Engineering")?;
+    let invite = alice.invite_folder_member(
+        &folder_id,
+        "Bob",
+        &RecipientKeyBundle::from_public_key(bob.public_key()),
+    )?;
+    bob.accept_folder_invite(&invite)?;
+    let mut shared_rec = record("Prod DB", "admin", "s3cr3t-pq-shared");
+    shared_rec.folder_id = Some(folder_id);
+    let _item_id = alice.add_item(&shared_rec)?;
+    let mut exported = alice.export_shared_folder_bundle(&folder_id)?;
+    assert_eq!(exported.fek_commitment.len(), 32);
+    if let Some(first) = exported.fek_commitment.first_mut() {
+        *first ^= 0x01;
+    }
+    assert_authentication_failed(bob.merge_shared_folder_bundle(&exported));
     Ok(())
 }
