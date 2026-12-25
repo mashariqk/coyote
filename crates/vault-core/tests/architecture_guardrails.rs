@@ -5,12 +5,14 @@ use std::{fs, path::Path, path::PathBuf};
 
 use coyote_vault_core::{
     crypto::{DEFAULT_M_COST_KIB, DEFAULT_P_COST, DEFAULT_T_COST, KdfParams},
-    envelope::PAD_BLOCK_SIZE,
+    envelope::{MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES, PAD_BLOCK_SIZE},
     files::{BLOCK_BUCKET_QUANTUM, FILE_BLOCK_SIZE, MAX_FILE_BYTES, MIN_BLOCK_CHAFF_RESERVE},
     keyfile::derive_keyfile_slices_factor,
     memory::ISOLATED_PAGE_ALIGN,
     storage::{CHAFF_BUCKET_QUANTUM, FORMAT_VERSION, MIN_CHAFF_RESERVE, NewSlotEnrollment, Vault},
-    sync::{SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES_V1, SYNC_POOL_QUANTUM},
+    sync::{
+        MAX_CHECKPOINT_RECORDS, SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES_V1, SYNC_POOL_QUANTUM,
+    },
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -305,6 +307,8 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         assert!(SYNC_OBJECT_BYTES_V1 == 524_288);
         assert!(SYNC_POOL_QUANTUM == 8);
         assert!(SYNC_MIN_CHAFF_OBJECTS == 3);
+        assert!(MAX_CHECKPOINT_RECORDS >= 262_144);
+        assert!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES >= 16 * 1024 * 1024);
     }
 
     let directory = TempDir::new().unwrap();

@@ -34,11 +34,11 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-pub const MAX_1PUX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-pub const MAX_1PUX_DATA_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_1PUX_ITEMS: usize = 32_768;
+pub const MAX_1PUX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_1PUX_DATA_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_1PUX_ITEMS: usize = 131_072;
 const MAX_1PUX_ATTACHMENT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
-const MAX_ZIP_ENTRIES: usize = 131_072;
+const MAX_ZIP_ENTRIES: usize = 262_144;
 const EOCD_MAX_SEARCH: usize = 65_557;
 
 struct ZeroizedJson(Value);

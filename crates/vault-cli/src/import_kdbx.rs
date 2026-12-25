@@ -34,9 +34,9 @@ use zeroize::Zeroizing;
 
 use keepass::{Database, DatabaseKey};
 
-pub const MAX_KDBX_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_KDBX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_KDBX_GROUP_DEPTH: usize = 64;
-const MAX_KDBX_ENTRIES: usize = 32_768;
+const MAX_KDBX_ENTRIES: usize = 131_072;
 const MAX_KDBX_TOTAL_ATTACHMENT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_KDBX_ARGON2_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_KDBX_ARGON2_ITERATIONS: u64 = 64;
@@ -300,7 +300,7 @@ fn read_bounded_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     file.take(MAX_KDBX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_KDBX_BYTES {
-        bail!("input file is empty or exceeds 128 MiB: {}", path.display());
+        bail!("input file is empty or exceeds 256 MiB: {}", path.display());
     }
     Ok(bytes)
 }
@@ -524,7 +524,7 @@ fn validate_file_metadata(metadata: &std::fs::Metadata, path: &Path) -> anyhow::
         );
     }
     if metadata.len() == 0 || metadata.len() > MAX_KDBX_BYTES {
-        bail!("input file is empty or exceeds 128 MiB: {}", path.display());
+        bail!("input file is empty or exceeds 256 MiB: {}", path.display());
     }
     Ok(())
 }

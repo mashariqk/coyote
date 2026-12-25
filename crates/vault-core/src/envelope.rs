@@ -37,6 +37,11 @@ pub const MAX_RECORD_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum valid `XChaCha20-Poly1305` ciphertext length accepted when unwrapping a `vault_items` row.
 pub const MAX_RECORD_CIPHERTEXT_BYTES: usize =
     MAX_RECORD_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + POLY1305_TAG_BYTES;
+/// Hard ceiling (`16 MiB`) on serialized `SlotsManifest` JSON prior to block padding.
+pub const MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum valid AEAD ciphertext length accepted when unwrapping `vault_header.wrapped_slots_manifest`.
+pub const MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES: usize =
+    MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + POLY1305_TAG_BYTES;
 
 /// Discriminator stored strictly inside the encrypted [`VaultRecord`] JSON payload.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
@@ -836,7 +841,14 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
 }
 
 pub fn pad_payload(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    if plaintext.len() > MAX_RECORD_PLAINTEXT_BYTES {
+    pad_payload_bounded(plaintext, MAX_RECORD_PLAINTEXT_BYTES)
+}
+
+pub fn pad_payload_bounded(
+    plaintext: &[u8],
+    max_plaintext_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    if plaintext.len() > max_plaintext_bytes {
         return Err(VaultError::Serialization);
     }
     let padded_len = plaintext

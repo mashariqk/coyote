@@ -10608,3 +10608,107 @@ fn test_o1_daemon_status_single_item_mutations_and_shared_folder_delta_push() {
     drop(alice_server);
     drop(bob_server);
 }
+
+#[test]
+fn test_50k_1pux_import_list_items_and_delta_sync_over_ipc() {
+    use std::fmt::Write as _;
+
+    let directory = TempDir::new().unwrap();
+    let mut cfg = sync_config(directory.path());
+    // Disable background auto-sync so foreground SyncDataDirectory exercises full multi-batch drain.
+    cfg.auto_sync_interval = Duration::from_secs(3600);
+    let server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = client(directory.path());
+    let (profile, _, _) = initialize_full(&client, directory.path());
+
+    let attrs = br#"{"version":2,"description":"50k bulk export","createdAt":1750000000}"#;
+    let mut data_json = String::with_capacity(50_000 * 320 + 256);
+    data_json.push_str(
+        r#"{"accounts":[{"attrs":{"name":"Bulk","uuid":"acct-50k"},"vaults":[{"attrs":{"uuid":"vault-50k","name":"Imported 50k","type":"U"},"items":["#,
+    );
+    for idx in 0..50_000usize {
+        if idx > 0 {
+            data_json.push(',');
+        }
+        write!(
+            &mut data_json,
+            r#"{{"uuid":"item-{idx:05}","state":"active","categoryUuid":"001","createdAt":1750000000,"updatedAt":1750000010,"overview":{{"title":"Imported Entry {idx:05}","url":"https://app-{idx:05}.example.org"}},"details":{{"loginFields":[{{"name":"username","designation":"username","fieldType":"T","value":"user-{idx:05}@example.org"}},{{"name":"password","designation":"password","fieldType":"P","value":"Bulk-Imported-Secret-{idx:05}!"}}]}}}}"#
+        )
+        .unwrap();
+    }
+    data_json.push_str("]}]}]}");
+
+    let mut zip_buf = Vec::new();
+    let mut central = Vec::new();
+    push_test_zip_entry(
+        &mut zip_buf,
+        &mut central,
+        "export.attributes",
+        attrs,
+        0o100644 << 16,
+    );
+    push_test_zip_entry(
+        &mut zip_buf,
+        &mut central,
+        "export.data",
+        data_json.as_bytes(),
+        0o100600 << 16,
+    );
+    let archive_path = directory.path().join("bulk-50k.1pux");
+    fs::write(&archive_path, finish_test_zip(zip_buf, &central)).unwrap();
+    drop(data_json);
+
+    let preview = match client
+        .request(&DaemonRequest::Import1PuxFromPath {
+            input_path: archive_path.clone(),
+            include_archived: true,
+            include_trashed: true,
+            create_vault_folders: true,
+            dry_run: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::OnePuxImported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(preview.imported_items, 50_000);
+    assert_eq!(preview.created_folders, 1);
+
+    let imported = match client
+        .request(&DaemonRequest::Import1PuxFromPath {
+            input_path: archive_path,
+            include_archived: true,
+            include_trashed: true,
+            create_vault_folders: true,
+            dry_run: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::OnePuxImported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(imported.imported_items, 50_000);
+    assert_eq!(imported.created_folders, 1);
+
+    // Listing all 50,000 items over AEAD Base64 IPC must fit comfortably within MAX_IPC_FRAME_BYTES.
+    match client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => assert_eq!(items.len(), 50_000),
+        _ => unreachable!(),
+    }
+
+    // Multi-batch delta drain pushes all 50,001 dirty records (1 folder + 50,000 items) cleanly.
+    sync_dir(&client, directory.path(), &profile.data_dir, None);
+
+    // Cold-lock and unlock from scratch to verify header manifest & runtime index bounds on disk.
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    unlock_human(&client, directory.path());
+    match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => assert_eq!(status.item_count, Some(50_000)),
+        _ => unreachable!(),
+    }
+
+    drop(server);
+}

@@ -36,7 +36,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     VaultError,
-    envelope::{MAX_RECORD_CIPHERTEXT_BYTES, PAD_BLOCK_SIZE, pad_payload, unpad_payload},
+    envelope::{
+        MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES, MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES, PAD_BLOCK_SIZE,
+        pad_payload_bounded, unpad_payload,
+    },
     hardware::YubiKeyConfig,
     memory::{LockedHybridSeed, LockedKey},
 };
@@ -869,7 +872,7 @@ pub fn wrap_slots_manifest(
 ) -> Result<DerivedAeadEnvelope, VaultError> {
     let serialized =
         Zeroizing::new(serde_json::to_vec(manifest).map_err(|_| VaultError::Serialization)?);
-    let padded = pad_payload(&serialized)?;
+    let padded = pad_payload_bounded(&serialized, MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES)?;
     aead_seal_with_subkey(
         dek.expose(),
         b"coyote:v1:cnsa2:slots-manifest-subkey",
@@ -886,7 +889,7 @@ pub fn unwrap_slots_manifest(
     identity_commitment: &[u8; 48],
     all_slots_sha384: &[u8; 48],
 ) -> Result<SlotsManifest, VaultError> {
-    let valid_len = envelope.ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES
+    let valid_len = envelope.ciphertext.len() <= MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES
         && envelope
             .ciphertext
             .len()

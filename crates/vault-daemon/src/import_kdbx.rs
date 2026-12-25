@@ -17,8 +17,8 @@ use std::path::Path;
 use coyote_vault_core::{VaultError, storage::Vault};
 use serde::{Deserialize, Serialize};
 
-/// Maximum `.kdbx` file or keyfile size accepted on disk (`128 MiB`).
-pub const MAX_KDBX_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum `.kdbx` file or keyfile size accepted on disk (`256 MiB`).
+pub const MAX_KDBX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Options controlling how a KeePassXC `.kdbx` archive is previewed or imported into an unlocked vault.
 #[derive(Clone, Copy, Debug)]
@@ -76,7 +76,7 @@ mod imp {
     use super::{KdbxImportOptions, KdbxImportReport, MAX_KDBX_BYTES};
 
     const MAX_KDBX_GROUP_DEPTH: usize = 64;
-    const MAX_KDBX_ENTRIES: usize = 32_768;
+    const MAX_KDBX_ENTRIES: usize = 131_072;
     const MAX_KDBX_TOTAL_ATTACHMENT_BYTES: usize = 256 * 1024 * 1024;
     const MAX_KDBX_ARGON2_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
     const MAX_KDBX_ARGON2_ITERATIONS: u64 = 64;
@@ -252,7 +252,7 @@ mod imp {
         file.take(MAX_KDBX_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.is_empty() || bytes.len() as u64 > MAX_KDBX_BYTES {
             return Err(VaultError::Crypto(
-                "KDBX input file is empty or exceeds the 128 MiB limit",
+                "KDBX input file is empty or exceeds the 256 MiB limit",
             ));
         }
         Ok(bytes)
@@ -266,7 +266,7 @@ mod imp {
         }
         if metadata.len() == 0 || metadata.len() > MAX_KDBX_BYTES {
             return Err(VaultError::Crypto(
-                "KDBX input file is empty or exceeds the 128 MiB limit",
+                "KDBX input file is empty or exceeds the 256 MiB limit",
             ));
         }
         Ok(())
@@ -581,7 +581,7 @@ mod imp {
         for entry in group.entries() {
             if acc.entries.len() >= MAX_KDBX_ENTRIES {
                 return Err(VaultError::Crypto(
-                    "KDBX database exceeds maximum importable entry count (32,768)",
+                    "KDBX database exceeds maximum importable entry count (131,072)",
                 ));
             }
             let mut record = map_entry(

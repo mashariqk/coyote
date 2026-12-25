@@ -48,9 +48,10 @@ use crate::{
     },
     envelope::{
         CustomFieldKind, INTEGRATION_SETTINGS_RECORD_ID, INTEGRATION_SETTINGS_ROW_KEY,
-        IntegrationSettingsRecord, ItemType, MAX_RECORD_CIPHERTEXT_BYTES, PasswordHistoryEntry,
-        RecordKind, VaultRecord, canonical_record_row_id, decrypt_record, encrypt_record,
-        generate_chaff_record, normalize_password_history, unpad_payload,
+        IntegrationSettingsRecord, ItemType, MAX_RECORD_CIPHERTEXT_BYTES,
+        MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES, PasswordHistoryEntry, RecordKind, VaultRecord,
+        canonical_record_row_id, decrypt_record, encrypt_record, generate_chaff_record,
+        normalize_password_history, unpad_payload,
     },
     files::{
         BLOCK_BUCKET_QUANTUM, BlocksManifest, DecryptedFile, FILE_BLOCK_CIPHERTEXT_BYTES, FileMeta,
@@ -293,7 +294,7 @@ pub struct VaultStatusPosture {
     pub security_state: crate::lookout::VaultSecurityState,
 }
 
-const MAX_INDEX_CHAFF_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INDEX_CHAFF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INDEX_SHARED_FOLDERS: usize = 4_096;
 const MAX_INDEX_PERSONAL_FOLDERS: usize = 16_384;
 const MAX_INDEX_FILES: usize = 65_536;
@@ -3500,47 +3501,46 @@ impl Vault {
             .iter()
             .map(|folder| folder.name.to_ascii_lowercase())
             .collect::<std::collections::BTreeSet<_>>();
-        for (folder_id, name) in folders {
-            validate_personal_folder_name(name)?;
-            let row_key = canonical_record_row_id(folder_id);
-            let collision = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM vault_items WHERE id = ?1)",
-                params![row_key.as_ref()],
-                |row| row.get::<_, bool>(0),
-            )?;
-            if !unique_ids.insert(*folder_id)
-                || *folder_id == INTEGRATION_SETTINGS_RECORD_ID
-                || collision
-            {
-                return Err(VaultError::Crypto("imported folder UUID collision"));
+        {
+            let mut exists_stmt = self
+                .conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM vault_items WHERE id = ?1)")?;
+            for (folder_id, name) in folders {
+                validate_personal_folder_name(name)?;
+                let row_key = canonical_record_row_id(folder_id);
+                let collision = exists_stmt
+                    .query_row(params![row_key.as_ref()], |row| row.get::<_, bool>(0))?;
+                if !unique_ids.insert(*folder_id)
+                    || *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+                    || collision
+                {
+                    return Err(VaultError::Crypto("imported folder UUID collision"));
+                }
+                if !seen_folder_names.insert(name.to_ascii_lowercase()) {
+                    return Err(VaultError::Crypto("personal folder name already exists"));
+                }
+                planned_folder_ids.insert(*folder_id);
             }
-            if !seen_folder_names.insert(name.to_ascii_lowercase()) {
-                return Err(VaultError::Crypto("personal folder name already exists"));
-            }
-            planned_folder_ids.insert(*folder_id);
-        }
-        for (item_id, record, attachments) in entries {
-            let row_key = canonical_record_row_id(item_id);
-            let collision = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM vault_items WHERE id = ?1)",
-                params![row_key.as_ref()],
-                |row| row.get::<_, bool>(0),
-            )?;
-            if !unique_ids.insert(*item_id)
-                || *item_id == INTEGRATION_SETTINGS_RECORD_ID
-                || collision
-            {
-                return Err(VaultError::Crypto("imported item UUID collision"));
-            }
-            if record.kind != RecordKind::Real || attachments.len() > MAX_ATTACHMENTS_PER_ITEM {
-                return Err(VaultError::Serialization);
-            }
-            record.validate_real_payload()?;
-            self.validate_folder_id(record.folder_id)?;
-            if let Some(personal_folder_id) = record.personal_folder_id
-                && !planned_folder_ids.contains(&personal_folder_id)
-            {
-                self.personal_folder_record(&personal_folder_id)?;
+            for (item_id, record, attachments) in entries {
+                let row_key = canonical_record_row_id(item_id);
+                let collision = exists_stmt
+                    .query_row(params![row_key.as_ref()], |row| row.get::<_, bool>(0))?;
+                if !unique_ids.insert(*item_id)
+                    || *item_id == INTEGRATION_SETTINGS_RECORD_ID
+                    || collision
+                {
+                    return Err(VaultError::Crypto("imported item UUID collision"));
+                }
+                if record.kind != RecordKind::Real || attachments.len() > MAX_ATTACHMENTS_PER_ITEM {
+                    return Err(VaultError::Serialization);
+                }
+                record.validate_real_payload()?;
+                self.validate_folder_id(record.folder_id)?;
+                if let Some(personal_folder_id) = record.personal_folder_id
+                    && !planned_folder_ids.contains(&personal_folder_id)
+                {
+                    self.personal_folder_record(&personal_folder_id)?;
+                }
             }
         }
         let incoming_files: usize = entries
@@ -5528,23 +5528,22 @@ fn write_record_row(
     let envelope = encrypt_record(keys.record(), id, record)?;
     let row_key = canonical_record_row_id(id);
     let changed = if update {
-        conn.execute(
-            "UPDATE vault_items SET nonce = ?2, ciphertext = ?3 WHERE id = ?1",
-            params![
-                row_key.as_ref(),
-                envelope.nonce.as_slice(),
-                envelope.ciphertext
-            ],
-        )?
+        let mut stmt = conn
+            .prepare_cached("UPDATE vault_items SET nonce = ?2, ciphertext = ?3 WHERE id = ?1")?;
+        stmt.execute(params![
+            row_key.as_ref(),
+            envelope.nonce.as_slice(),
+            envelope.ciphertext
+        ])?
     } else {
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO vault_items (id, nonce, ciphertext) VALUES (?1, ?2, ?3)",
-            params![
-                row_key.as_ref(),
-                envelope.nonce.as_slice(),
-                envelope.ciphertext
-            ],
-        )?
+        )?;
+        stmt.execute(params![
+            row_key.as_ref(),
+            envelope.nonce.as_slice(),
+            envelope.ciphertext
+        ])?
     };
     if changed != 1 {
         return Err(VaultError::ItemNotFound(*id));
@@ -6493,6 +6492,14 @@ fn valid_manifest_ciphertext(ciphertext: &[u8]) -> bool {
     })
 }
 
+fn valid_slots_manifest_ciphertext(ciphertext: &[u8]) -> bool {
+    ciphertext.len().checked_sub(16).is_some_and(|len| {
+        len >= 512
+            && len.is_multiple_of(512)
+            && ciphertext.len() <= MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES
+    })
+}
+
 fn read_header(conn: &Connection) -> Result<Header, VaultError> {
     let row = conn
         .query_row(
@@ -6540,7 +6547,7 @@ fn read_header(conn: &Connection) -> Result<Header, VaultError> {
         || cipher_suite != CIPHER_SUITE_XCHACHA20_POLY1305
         || dek_commitment.len() != 32
         || wrapped_identity.len() != 96 + 16
-        || !valid_manifest_ciphertext(&wrapped_manifest)
+        || !valid_slots_manifest_ciphertext(&wrapped_manifest)
         || !valid_manifest_ciphertext(&wrapped_blocks)
     {
         return Err(VaultError::AuthenticationFailed);

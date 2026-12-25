@@ -2457,7 +2457,7 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     if !blobs.is_empty() || has_empty_pending {
         session.vault.retry_pending_files(&blobs)?;
     }
-    if let Some(export) = session.vault.export_sync_delta()? {
+    while let Some(export) = session.vault.export_sync_delta()? {
         for blob in &export.blobs {
             transport.write_cas_blob(&channel_id, &blob.frame, &channel)?;
         }

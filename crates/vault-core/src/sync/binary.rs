@@ -518,7 +518,7 @@ pub struct PendingSyncCapsule {
     pub sealed_capsule_box: Zeroizing<Vec<u8>>,
 }
 
-const MAX_PACKED_UUID_SET_BYTES: usize = 3 * MAX_SYNC_RECORDS_PER_FRAME * 16;
+const MAX_PACKED_UUID_SET_BYTES: usize = MAX_CHECKPOINT_RECORDS * 16;
 const MAX_PACKED_ID16_SET_BYTES: usize = MAX_APPLIED_OP_IDS * 16;
 const MAX_PACKED_CHANNEL_CHAFF_CHANNELS: usize = 256;
 const MAX_PACKED_CHANNEL_CHAFF_BYTES: usize = 512 * 16;

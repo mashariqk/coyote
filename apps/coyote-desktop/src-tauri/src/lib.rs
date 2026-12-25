@@ -270,6 +270,7 @@ pub struct DesktopInner {
     hard_lock_on_close: AtomicBool,
     biometric_enrolled: AtomicBool,
     explicit_quit_requested: AtomicBool,
+    cold_launch_lock_checked: AtomicBool,
     tray_available: AtomicBool,
 }
 
@@ -312,6 +313,7 @@ impl DesktopState {
                 hard_lock_on_close: AtomicBool::new(preferences.lock_requires_password),
                 biometric_enrolled: AtomicBool::new(false),
                 explicit_quit_requested: AtomicBool::new(false),
+                cold_launch_lock_checked: AtomicBool::new(false),
                 tray_available: AtomicBool::new(true),
                 preferences: Mutex::new(preferences),
                 clipboard_signal: Mutex::new(()),
@@ -749,7 +751,7 @@ impl DesktopState {
         self.invalidate_client();
         if let Some(client) = client
             && let Ok(mut channel) =
-                client.open_channel_with_timeout(Duration::from_secs(2), Duration::from_secs(2))
+                client.open_channel_with_timeout(Duration::from_secs(2), Duration::from_secs(10))
         {
             let _ = channel.send_request(0, &DaemonRequest::Shutdown);
             let _ = channel.read_response_detailed(0);
@@ -796,6 +798,34 @@ impl DesktopState {
 
     fn is_explicit_quit(&self) -> bool {
         self.explicit_quit_requested.load(Ordering::SeqCst)
+    }
+
+    /// Ensures a newly launched desktop application process never silently inherits an unlocked
+    /// or soft-locked `coyoted` session left over from a prior crash, force-quit, or CLI run,
+    /// while preserving unlocked state across subsequent in-process background/reopen cycles.
+    fn status_with_cold_launch_guard(
+        &self,
+    ) -> Result<coyote_vault_daemon::protocol::DaemonStatus, String> {
+        let is_initial_process_bootstrap =
+            !self.cold_launch_lock_checked.swap(true, Ordering::SeqCst);
+        let status = match self.send(DaemonRequest::Status)? {
+            DaemonResponse::Status { ref status } => status.clone(),
+            _ => return Err("daemon returned an unexpected status response".into()),
+        };
+        if is_initial_process_bootstrap
+            && status.state != coyote_vault_daemon::protocol::SessionState::ColdLocked
+        {
+            if let Ok(mut active) = self.active_keyfile_path.lock() {
+                *active = None;
+            }
+            let _ = self.send(DaemonRequest::Lock { hard: true });
+            self.scrub_active_clipboard();
+            return match self.send(DaemonRequest::Status)? {
+                DaemonResponse::Status { ref status } => Ok(status.clone()),
+                _ => Err("daemon returned an unexpected status response".into()),
+            };
+        }
+        Ok(status)
     }
 }
 
@@ -2559,15 +2589,12 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
         } else {
             "other"
         };
-        let (keychain_available, keychain_backend, active_profile_id) =
-            match send(&state, DaemonRequest::Status)? {
-                DaemonResponse::Status { ref status } => (
-                    status.keychain_available,
-                    status.keychain_backend.clone(),
-                    status.active_profile_id,
-                ),
-                _ => return Err("daemon returned an unexpected status response".into()),
-            };
+        let status = state.status_with_cold_launch_guard()?;
+        let (keychain_available, keychain_backend, active_profile_id) = (
+            status.keychain_available,
+            status.keychain_backend,
+            status.active_profile_id,
+        );
         let _ = state.apply_session_timeouts();
         let profiles = match send(&state, DaemonRequest::ListProfiles)? {
             DaemonResponse::Profiles { ref profiles } => profiles.clone(),
@@ -5659,20 +5686,7 @@ pub fn run() -> Result<(), tauri::Error> {
             return;
         }
         match event {
-            tauri::RunEvent::ExitRequested { api, code, .. } => {
-                let state = app_handle.state::<DesktopState>();
-                if !state.is_explicit_quit()
-                    && code.is_none()
-                    && state.keep_in_background()
-                    && app_handle.get_webview_window("main").is_some()
-                {
-                    api.prevent_exit();
-                    send_window_to_background(app_handle);
-                } else {
-                    state.shutdown_daemon_and_scrub_on_exit();
-                }
-            }
-            tauri::RunEvent::Exit => {
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                 app_handle
                     .state::<DesktopState>()
                     .shutdown_daemon_and_scrub_on_exit();
@@ -5736,6 +5750,7 @@ mod tests {
                 hard_lock_on_close: std::sync::atomic::AtomicBool::new(false),
                 biometric_enrolled: std::sync::atomic::AtomicBool::new(false),
                 explicit_quit_requested: std::sync::atomic::AtomicBool::new(false),
+                cold_launch_lock_checked: std::sync::atomic::AtomicBool::new(false),
                 tray_available: std::sync::atomic::AtomicBool::new(true),
                 clipboard_io_lock: std::sync::Mutex::new(()),
             }),
@@ -6697,5 +6712,74 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
                 .symlink_metadata()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn fresh_desktop_launch_cold_locks_any_surviving_unlocked_daemon_once() {
+        use coyote_vault_daemon::protocol::{
+            DaemonRequest, DaemonResponse, FactorCredentials, SensitiveString, SessionState,
+        };
+
+        let directory = TempDir::new().unwrap();
+        let runtime = directory.path().join("runtime");
+        let state_dir = directory.path().join("state");
+        let data_dir = directory.path().join("vault-data");
+        let keyfile_path = directory.path().join("device.key");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let mut config = ServerConfig::new(runtime.clone(), state_dir.clone()).unwrap();
+        config.set_kdf_costs(19_456, 3, 4).unwrap();
+        let mut server =
+            DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+
+        let raw_client = connect_verified(&runtime).unwrap();
+        let created = raw_client
+            .request(&DaemonRequest::CreateVault {
+                display_name: "Quit Reopen Guard".into(),
+                data_dir,
+                master_password: SensitiveString::new("quit-reopen-master-passphrase!"),
+                label: "primary".into(),
+                keyfile_path: Some(keyfile_path.clone()),
+                remember_in_keychain: false,
+                enroll_biometric: false,
+            })
+            .unwrap();
+        let profile_id = match created {
+            DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+            _ => unreachable!(),
+        };
+        match raw_client.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => {
+                assert_eq!(status.state, SessionState::Unlocked);
+            }
+            _ => unreachable!(),
+        }
+
+        // Simulate launching a fresh Coyote Desktop process while an unlocked `coyoted` survived:
+        // the initial bootstrap MUST cold-lock the daemon rather than auto-opening unlocked.
+        let fresh_launch = desktop_state(runtime.clone(), state_dir.clone(), None, None);
+        let initial_status = fresh_launch.status_with_cold_launch_guard().unwrap();
+        assert_eq!(initial_status.state, SessionState::ColdLocked);
+
+        // Once the user unlocks inside this running desktop process, subsequent window opens
+        // (Quick Access / Mini Window / Menu Bar reopen) must NOT re-lock the active session.
+        fresh_launch
+            .send(DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_id),
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new("quit-reopen-master-passphrase!"),
+                    keyfile_paths: vec![keyfile_path],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+                target_slot_id: None,
+            })
+            .unwrap();
+        let in_process_reopen_status = fresh_launch.status_with_cold_launch_guard().unwrap();
+        assert_eq!(in_process_reopen_status.state, SessionState::Unlocked);
+
+        server.stop();
     }
 }

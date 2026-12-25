@@ -82,7 +82,7 @@ type ExportRecordParts = (
 );
 
 /// Maximum queued dirty record IDs tracked across multi-batch outbound delta drains.
-pub(super) const MAX_DIRTY_RECORD_IDS: usize = 3 * crate::sync::MAX_SYNC_RECORDS_PER_FRAME;
+pub(super) const MAX_DIRTY_RECORD_IDS: usize = crate::sync::MAX_CHECKPOINT_RECORDS;
 const MAX_TRACKED_CAS_FILES: usize = 65_536;
 const MAX_CAS_BLOBS_PER_FILE: usize = 256;
 

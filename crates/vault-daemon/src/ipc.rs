@@ -117,7 +117,7 @@ use crate::{
     session::{AntiHarvestPolicy, MonitoredAccessError, Session, VaultActivityNotifier},
 };
 
-pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_IPC_FRAME_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
 const MAX_INPUT_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -1516,10 +1516,15 @@ fn process_request(
             ref out_path,
         } => Ok(export_device_key_backup(inner, current, out_path, now)?),
         DaemonRequest::Shutdown => {
-            let mut session = lock_session(inner)?;
-            session.lock(true, now);
             inner.shutdown.store(true, Ordering::SeqCst);
-            inner.activity_notifier.on_shutdown();
+            inner.breach_coordinator.request_cancel();
+            let mut session = inner
+                .session
+                .lock()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            session.lock(true, now);
+            drop(session);
+            inner.signal_shutdown();
             Ok(DaemonResponse::Shutdown)
         }
         DaemonRequest::ListItems { folder_id } => {
@@ -5720,7 +5725,7 @@ fn sync_pool(
     }
     if !background || inner.outbound_dirty.load(Ordering::SeqCst) {
         let mut batches = 0usize;
-        while batches < 64 {
+        while batches < 256 && !inner.shutdown.load(Ordering::SeqCst) {
             let Some(export) = sync_write(inner, now, background, Vault::export_sync_delta)? else {
                 break;
             };
