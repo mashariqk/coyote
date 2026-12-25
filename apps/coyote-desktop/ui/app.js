@@ -44,6 +44,8 @@ let activePreferencesTab = "all";
 let quickDetailItem = null;
 let quickDetailTotpSnapshot = null;
 let quickDetailTotpRevealed = false;
+let quickDetailTotpTimer = null;
+let quickDetailTotpExpiresAtMs = 0;
 let quickDetailGeneration = 0;
 const revealedQuickFields = new Map();
 let registeredProfiles = [];
@@ -108,6 +110,9 @@ let breachPollTimer = null;
 let pendingBreachCheckAfterLookout = false;
 let importPreviewGeneration = 0;
 let kdbxPreviewGeneration = 0;
+let pendingCadenceAfterReverify = null;
+let renderedItemCount = 0;
+const ITEM_RENDER_BATCH_SIZE = 200;
 const searchIndexById = new Map();
 
 // --- Notifications & Input Helpers ---
@@ -637,6 +642,11 @@ function syncQuickTotpEyeIcon(revealed) {
 
 function scrubQuickAccessDetail() {
   quickDetailGeneration += 1;
+  if (quickDetailTotpTimer) {
+    clearInterval(quickDetailTotpTimer);
+    quickDetailTotpTimer = null;
+  }
+  quickDetailTotpExpiresAtMs = 0;
   quickDetailItem = null;
   quickDetailTotpSnapshot = null;
   quickDetailTotpRevealed = false;
@@ -768,12 +778,23 @@ function renderAuth() {
   const activeProfileId = inspection.profile_id || selectedProfileId();
   const harvestLocked = currentStatus?.last_lock_reason?.kind === "harvest_guard" && (!harvestLockedProfileId || activeProfileId === harvestLockedProfileId);
   byId("unlock-harvest-banner").hidden = !harvestLocked;
+  const passwordRequired = !harvestLocked && Boolean(inspection.master_password_required);
+  if (byId("unlock-password-required-banner")) {
+    byId("unlock-password-required-banner").hidden = !passwordRequired;
+    const periodic = currentStatus?.last_lock_reason?.kind === "master_password_periodic";
+    byId("unlock-password-required-title").textContent = periodic
+      ? "Periodic Master Password check"
+      : "Master Password required";
+    byId("unlock-password-required-copy").textContent = periodic
+      ? "Your periodic Master Password check interval was reached. Unlock with your Master Password to reset the timer and re-enable biometric quick unlock."
+      : "Enter your Master Password for this unlock. Biometric quick unlock resumes afterward.";
+  }
   const profile = findProfile(activeProfileId);
   byId("unlock-vault-name").textContent = profile?.display_name || inspection.display_name || "Personal Vault";
   const dataDir = profile?.data_dir || inspection.data_dir || "";
   byId("unlock-data-dir").textContent = dataDir ? formatFriendlyPath(dataDir) : "";
   const bioName = biometricName();
-  const hero = !harvestLocked && inspection.biometric_available && inspection.biometric_enrolled && !desktopPreferences.lock_requires_password;
+  const hero = !harvestLocked && !passwordRequired && inspection.biometric_available && inspection.biometric_enrolled && !desktopPreferences.lock_requires_password;
   byId("biometric-hero").hidden = !hero;
   byId("unlock-form").hidden = hero && !showMasterPassword;
   byId("biometric-title").textContent = `Unlock with ${bioName}`;
@@ -859,9 +880,14 @@ async function refreshStatusOnce() {
     byId("state-label").textContent = nextState === "unlocked" ? "Unlocked" : "Locked";
     byId("state-dot").style.background = nextState === "unlocked" ? "#63d6ad" : "#edb163";
     byId("lock-button").hidden = nextState !== "unlocked";
+    if (byId("header-lock-group")) byId("header-lock-group").hidden = nextState !== "unlocked";
+    if (byId("require-password-lock-button")) byId("require-password-lock-button").hidden = nextState !== "unlocked";
     byId("sidebar-lock").hidden = nextState !== "unlocked";
     byId("sidebar-preferences").hidden = nextState !== "unlocked";
     byId("lock-button").textContent = "Lock";
+    if (nextState === "unlocked" && currentStatus.master_password_cadence_secs && byId("pref-master-password-cadence")) {
+      byId("pref-master-password-cadence").value = String(currentStatus.master_password_cadence_secs);
+    }
     renderDataFolderStatus();
     renderHomeAdvisories();
     if (nextState !== "unlocked") {
@@ -871,8 +897,9 @@ async function refreshStatusOnce() {
       byId("unlock-harvest-banner").hidden = !harvestLocked;
       if (prevState === "unlocked") {
         scrubAllSecrets();
-        showMasterPassword = harvestLocked;
+        showMasterPassword = harvestLocked || Boolean(inspection?.master_password_required);
         closeAllModals(true);
+        await inspectSelectedProfile();
       }
       byId("navigation").hidden = true;
       if (prevState !== "unlocked" && currentView === "security" && windowRole === "main") {
@@ -925,6 +952,8 @@ async function refreshStatusOnce() {
     byId("state-dot").style.background = "#f0879b";
     byId("navigation").hidden = true;
     byId("lock-button").hidden = true;
+    if (byId("header-lock-group")) byId("header-lock-group").hidden = true;
+    if (byId("require-password-lock-button")) byId("require-password-lock-button").hidden = true;
     showView("auth");
     byId("auth-tabs").hidden = true;
     byId("unlock-panel").hidden = true;
@@ -995,65 +1024,85 @@ async function refreshItems() {
   renderItems();
 }
 
+function buildItemRowElement(item, nowUnix, sortBySize) {
+  const row = document.createElement("div");
+  row.className = "item-row";
+  row.setAttribute("role", "option");
+  row.tabIndex = 0;
+  row.dataset.itemId = item.id;
+  row.setAttribute("aria-selected", String(currentItem?.id === item.id));
+  row.classList.toggle("selected", currentItem?.id === item.id);
+  row.append(itemAvatar(item.item_type));
+  const main = document.createElement("div");
+  main.className = "item-row-main";
+  const title = document.createElement("div");
+  title.className = "item-row-title";
+  const name = document.createElement("span");
+  name.textContent = item.title;
+  title.append(name);
+  if (item.favorite) {
+    const star = document.createElement("span");
+    star.className = "favorite-mark";
+    star.textContent = "★";
+    star.title = "Favorite";
+    title.append(star);
+  }
+  const subtitle = document.createElement("div");
+  subtitle.className = "item-row-subtitle";
+  subtitle.textContent = item.subtitle || item.username || item.url || itemTypeLabel(item.item_type);
+  main.append(title, subtitle);
+  const badges = document.createElement("div");
+  badges.className = "item-row-badges";
+  if (isItemExpired(item, nowUnix)) {
+    const expiredBadge = makeBadge("Expired");
+    expiredBadge.classList.add("expired-badge");
+    badges.append(expiredBadge);
+  }
+  if (item.has_totp) badges.append(makeBadge("2FA"));
+  if (item.attachment_count) {
+    const sizeSuffix = item.attachment_bytes ? ` · ${formatBytes(item.attachment_bytes)}` : "";
+    badges.append(makeBadge(`${item.attachment_count} file${item.attachment_count === 1 ? "" : "s"}${sizeSuffix}`));
+  } else if (sortBySize) {
+    const sizeBadge = makeBadge(formatBytes(itemTotalBytes(item)));
+    sizeBadge.classList.add("size-badge");
+    badges.append(sizeBadge);
+  }
+  if (item.personal_folder_id) badges.append(makeBadge(personalFolderName(item.personal_folder_id)));
+  if (item.folder_id) badges.append(makeBadge(folderName(item.folder_id)));
+  main.append(badges);
+  row.append(main);
+  row.addEventListener("click", () => selectItem(item.id));
+  row.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectItem(item.id); } });
+  return row;
+}
+
+function appendNextItemBatch(minTargetCount = null) {
+  const list = byId("item-list");
+  if (!list || renderedItemCount >= filteredItems.length) return;
+  const nowUnix = Math.floor(Date.now() / 1000);
+  const sortBySize = desktopPreferences.sort_by === "size_desc" || desktopPreferences.sort_by === "size_asc";
+  const target = Math.min(
+    filteredItems.length,
+    Math.max(renderedItemCount + ITEM_RENDER_BATCH_SIZE, minTargetCount || 0)
+  );
+  const batch = [];
+  for (let idx = renderedItemCount; idx < target; idx += 1) {
+    batch.push(buildItemRowElement(filteredItems[idx], nowUnix, sortBySize));
+  }
+  if (batch.length > 0) list.append(...batch);
+  renderedItemCount = target;
+}
+
 function renderItems() {
   const searchValue = byId("item-search").value;
   byId("clear-search").hidden = searchValue.length === 0;
   filteredItems = filteredVaultItems();
-  const nowUnix = Math.floor(Date.now() / 1000);
-  const sortBySize = desktopPreferences.sort_by === "size_desc" || desktopPreferences.sort_by === "size_asc";
   const list = byId("item-list");
   clearChildren(list);
-  for (const item of filteredItems) {
-    const row = document.createElement("div");
-    row.className = "item-row";
-    row.setAttribute("role", "option");
-    row.tabIndex = 0;
-    row.dataset.itemId = item.id;
-    row.setAttribute("aria-selected", String(currentItem?.id === item.id));
-    row.classList.toggle("selected", currentItem?.id === item.id);
-    row.append(itemAvatar(item.item_type));
-    const main = document.createElement("div");
-    main.className = "item-row-main";
-    const title = document.createElement("div");
-    title.className = "item-row-title";
-    const name = document.createElement("span");
-    name.textContent = item.title;
-    title.append(name);
-    if (item.favorite) {
-      const star = document.createElement("span");
-      star.className = "favorite-mark";
-      star.textContent = "★";
-      star.title = "Favorite";
-      title.append(star);
-    }
-    const subtitle = document.createElement("div");
-    subtitle.className = "item-row-subtitle";
-    subtitle.textContent = item.subtitle || item.username || item.url || itemTypeLabel(item.item_type);
-    main.append(title, subtitle);
-    const badges = document.createElement("div");
-    badges.className = "item-row-badges";
-    if (isItemExpired(item, nowUnix)) {
-      const expiredBadge = makeBadge("Expired");
-      expiredBadge.classList.add("expired-badge");
-      badges.append(expiredBadge);
-    }
-    if (item.has_totp) badges.append(makeBadge("2FA"));
-    if (item.attachment_count) {
-      const sizeSuffix = item.attachment_bytes ? ` · ${formatBytes(item.attachment_bytes)}` : "";
-      badges.append(makeBadge(`${item.attachment_count} file${item.attachment_count === 1 ? "" : "s"}${sizeSuffix}`));
-    } else if (sortBySize) {
-      const sizeBadge = makeBadge(formatBytes(itemTotalBytes(item)));
-      sizeBadge.classList.add("size-badge");
-      badges.append(sizeBadge);
-    }
-    if (item.personal_folder_id) badges.append(makeBadge(personalFolderName(item.personal_folder_id)));
-    if (item.folder_id) badges.append(makeBadge(folderName(item.folder_id)));
-    main.append(badges);
-    row.append(main, rowCopyActions(item));
-    row.addEventListener("click", () => selectItem(item.id));
-    row.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectItem(item.id); } });
-    list.append(row);
-  }
+  renderedItemCount = 0;
+  const selectedIdx = currentItem ? filteredItems.findIndex((entry) => entry.id === currentItem.id) : -1;
+  const initialTarget = selectedIdx >= ITEM_RENDER_BATCH_SIZE ? selectedIdx + 40 : ITEM_RENDER_BATCH_SIZE;
+  appendNextItemBatch(initialTarget);
   const showEmpty = allItems.length === 0 && byId("item-form").hidden;
   byId("vault-empty").hidden = !showEmpty;
   byId("vault-content").hidden = showEmpty;
@@ -1072,7 +1121,7 @@ function renderItems() {
   else byId("vault-content").hidden = false;
 }
 
-function fillCurrentItemForm() {
+function fillCurrentItemForm(options = {}) {
   if (!currentItem) return;
   byId("item-id").value = currentItem.id;
   byId("item-title").value = currentItem.title;
@@ -1140,7 +1189,13 @@ function fillCurrentItemForm() {
   historyLoaded = false;
   renderTypeFields();
   resetAllPasswordVisibility();
-  startTotp();
+  if (options.preserveRevealed && totpRevealed && currentItem.has_totp && sessionState === "unlocked") {
+    byId("live-totp").hidden = false;
+    syncTotpEyeIcon(true);
+    if (totpSnapshot) renderTotpSnapshot();
+  } else {
+    startTotp();
+  }
 }
 
 async function selectItem(id) {
@@ -1235,7 +1290,9 @@ async function refreshTotpCode() {
     return true;
   } catch (error) {
     notify(friendlyError(error), true);
-    stopTotp();
+    if (!totpRevealed || sessionState !== "unlocked" || !currentItem?.has_totp) {
+      stopTotp();
+    }
     return false;
   } finally {
     totpRefreshing = false;
@@ -1574,6 +1631,8 @@ function handleHarvestLockTransition() {
   closeVaultSwitcherMenu();
   byId("navigation").hidden = true;
   byId("lock-button").hidden = true;
+  if (byId("header-lock-group")) byId("header-lock-group").hidden = true;
+  if (byId("require-password-lock-button")) byId("require-password-lock-button").hidden = true;
   byId("sidebar-lock").hidden = true;
   byId("state-label").textContent = "Locked";
   byId("state-dot").style.background = "#edb163";
@@ -1674,8 +1733,10 @@ function parkCurrentAuthFields() {
 
 function mountCurrentAuthFields(formId) {
   const form = byId(formId);
+  const firstMount = form.querySelector("[data-auth-mount-first]");
   const submit = form.querySelector("button[type=submit]");
-  if (submit) submit.before(byId("current-auth-fields"));
+  if (firstMount) firstMount.append(byId("current-auth-fields"));
+  else if (submit) submit.before(byId("current-auth-fields"));
   else form.append(byId("current-auth-fields"));
   byId("current-auth-fields").hidden = false;
   byId("current-password").required = true;
@@ -1730,6 +1791,13 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
   activeModal = null;
   if (closing === "recovery-qr-preview-modal") scrubRecoveryQr();
   if (closing === "shared-step-up-modal") pendingSharedStepUp = null;
+  if (closing === "reverify-password-modal") {
+    if (pendingCadenceAfterReverify !== null && byId("pref-master-password-cadence")) {
+      const activeCadence = currentStatus?.master_password_cadence_secs || desktopPreferences.master_password_cadence_seconds || 2592000;
+      byId("pref-master-password-cadence").value = String(activeCadence);
+    }
+    pendingCadenceAfterReverify = null;
+  }
   if (closing === "verify-distress-pin-modal") {
     byId("verify-distress-pin-result").hidden = true;
     byId("verify-distress-pin-result").textContent = "";
@@ -2023,16 +2091,23 @@ byId("init-form").addEventListener("submit", async (event) => {
   }
 });
 
-byId("lock-button").addEventListener("click", async () => {
+async function lockWorkspace(requireMasterPassword = false) {
   closeVaultSwitcherMenu();
   exitCompactWindowIfNeeded();
   try {
-    await invoke("lock_vault", { hard: !inspection?.biometric_enrolled || Boolean(desktopPreferences.lock_requires_password) });
+    await invoke("lock_vault", {
+      hard: requireMasterPassword || !inspection?.biometric_enrolled || Boolean(desktopPreferences.lock_requires_password),
+      requireMasterPassword
+    });
     scrubAllSecrets();
+    showMasterPassword = requireMasterPassword;
     await inspectSelectedProfile();
     await refreshStatus();
   } catch (error) { notify(friendlyError(error), true); }
-});
+}
+
+byId("lock-button").addEventListener("click", () => lockWorkspace(false));
+byId("require-password-lock-button").addEventListener("click", () => lockWorkspace(true));
 
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => {
   if (sessionState !== "unlocked" && button.dataset.view !== "security") return;
@@ -2923,7 +2998,9 @@ let desktopPreferences = {
   keep_in_background: true,
   auto_lock_seconds: 1200,
   fixed_lock_seconds: 0,
-  lock_on_window_close: false
+  lock_on_window_close: false,
+  lock_on_screen_lock: true,
+  master_password_cadence_seconds: 2592000
 };
 
 function resolvedTheme(mode) {
@@ -3347,41 +3424,12 @@ function filteredVaultItems() {
   return scored.map((entry) => entry.item);
 }
 
-function quickCopyButton(label, symbol, handler) {
-  const button = makeButton(label, (event) => { event.stopPropagation(); handler(); });
-  button.append(svgIcon(symbol));
-  button.title = label;
-  button.setAttribute("aria-label", label);
-  return button;
-}
-
 async function copySshPublicKey(id) {
   try {
     const response = await invoke("get_item", { id, reveal: false });
     if (sessionState !== "unlocked") return;
     await copyPublicText(response.item.details?.public_key || "", "Public key copied.");
   } catch (error) { notify(friendlyError(error), true); }
-}
-
-function rowCopyActions(item) {
-  const actions = document.createElement("div");
-  actions.className = "row-copy-actions";
-  const nativeCopy = (field, label) => () => copyItemSecret(item.id, field, label);
-  if (item.item_type === "login") {
-    if (item.username) actions.append(quickCopyButton("Copy Username", "login-symbol", () => copyPublicText(item.username, "Username copied.")));
-    if (item.has_password) actions.append(quickCopyButton("Copy Password", "copy-symbol", nativeCopy("primary_secret", "Password copied")));
-    if (item.has_totp) actions.append(quickCopyButton("Copy 2FA", "health-symbol", () => copyTotpFor(item.id)));
-  } else if (item.item_type === "payment_card") {
-    actions.append(quickCopyButton("Copy Card #", "card-symbol", nativeCopy("primary_secret", "Card number copied")), quickCopyButton("Copy CVV", "copy-symbol", nativeCopy("card_cvv", "CVV copied")));
-  } else if (item.item_type === "ssh_key") {
-    actions.append(quickCopyButton("Copy Public Key", "key-symbol", () => copySshPublicKey(item.id)), quickCopyButton("Copy Private Key", "copy-symbol", nativeCopy("primary_secret", "Private key copied")));
-  } else if (item.item_type === "api_credential") {
-    if (item.username) actions.append(quickCopyButton("Copy Key ID", "login-symbol", () => copyPublicText(item.username, "Key ID copied.")));
-    if (item.has_password) actions.append(quickCopyButton("Copy Secret", "copy-symbol", nativeCopy("primary_secret", "API secret copied")));
-  } else {
-    actions.append(quickCopyButton(item.item_type === "secure_note" ? "Copy Note" : "Copy Primary Field", "copy-symbol", nativeCopy("primary_secret", "Secret copied")));
-  }
-  return actions;
 }
 
 function resetSearchAndFilters() {
@@ -3760,6 +3808,8 @@ async function savePreferences(changes) {
     auto_lock_seconds: desktopPreferences.auto_lock_seconds ?? 1200,
     fixed_lock_seconds: desktopPreferences.fixed_lock_seconds ?? 0,
     lock_on_window_close: Boolean(desktopPreferences.lock_on_window_close),
+    lock_on_screen_lock: desktopPreferences.lock_on_screen_lock !== false,
+    master_password_cadence_seconds: desktopPreferences.master_password_cadence_seconds || 2592000,
     ...changes
   };
   desktopPreferences = candidate;
@@ -3770,6 +3820,10 @@ async function savePreferences(changes) {
     byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
     byId("pref-auto-lock").value = String(desktopPreferences.auto_lock_seconds ?? 1200);
     byId("pref-fixed-lock").value = String(desktopPreferences.fixed_lock_seconds ?? 0);
+    if (byId("pref-lock-on-screen-lock")) byId("pref-lock-on-screen-lock").checked = desktopPreferences.lock_on_screen_lock !== false;
+    if (byId("pref-master-password-cadence") && sessionState !== "unlocked") {
+      byId("pref-master-password-cadence").value = String(desktopPreferences.master_password_cadence_seconds || 2592000);
+    }
     byId("pref-lock-requires-password").checked = Boolean(desktopPreferences.lock_requires_password);
     byId("pref-keep-in-background").checked = desktopPreferences.keep_in_background !== false;
     byId("pref-lock-on-close").checked = Boolean(desktopPreferences.lock_on_window_close);
@@ -3782,6 +3836,66 @@ async function savePreferences(changes) {
   } catch (error) {
     desktopPreferences = previous;
     applyThemeMode(desktopPreferences.theme_mode);
+    notify(friendlyError(error), true);
+  }
+}
+
+function formatMasterPasswordCountdown(dueAtUnix) {
+  const remainingSecs = Math.max(0, Number(dueAtUnix) - Math.floor(Date.now() / 1000));
+  const hoursTotal = Math.max(1, Math.ceil(remainingSecs / 3600));
+  if (hoursTotal >= 24) {
+    const days = Math.floor(hoursTotal / 24);
+    const hours = hoursTotal % 24;
+    return hours > 0
+      ? `${days} day${days === 1 ? "" : "s"}, ${hours} hour${hours === 1 ? "" : "s"}`
+      : `${days} day${days === 1 ? "" : "s"}`;
+  }
+  return `${hoursTotal} hour${hoursTotal === 1 ? "" : "s"}`;
+}
+
+function openReverifyMasterPasswordModal(pendingCadenceSecs = null) {
+  if (sessionState !== "unlocked") return;
+  pendingCadenceAfterReverify = pendingCadenceSecs;
+  const copy = byId("reverify-password-copy");
+  if (copy) {
+    copy.textContent = pendingCadenceSecs
+      ? `Confirm your Master Password to apply the ${pendingCadenceSecs === 604800 ? "7-day (weekly)" : "30-day (monthly)"} periodic security schedule.`
+      : "Confirm your Master Password to reset your periodic security check timer without locking your workspace.";
+  }
+  openModal("reverify-password-modal", "reverify-password-form");
+}
+
+async function applyMasterPasswordCadenceSelection(cadenceSecs) {
+  const normalized = Number(cadenceSecs) === 604800 ? 604800 : 2592000;
+  if (sessionState !== "unlocked") {
+    await savePreferences({ master_password_cadence_seconds: normalized });
+    return;
+  }
+  try {
+    await invoke("set_master_password_cadence", {
+      cadenceSecs: normalized,
+      currentPassword: null,
+      keyfilePaths: null,
+      useYubikey: null,
+      yubikeySerial: null,
+      fido2Pin: null
+    });
+    await savePreferences({ master_password_cadence_seconds: normalized });
+    await refreshStatus();
+    notify(`Master Password requirement updated to every ${normalized === 604800 ? "week (7 days)" : "month (30 days)"}.`);
+  } catch (error) {
+    const msg = String(error);
+    if (
+      msg.includes("Confirm your Master Password") ||
+      msg.includes("Step-Up") ||
+      msg.includes("step_up_required")
+    ) {
+      openReverifyMasterPasswordModal(normalized);
+      return;
+    }
+    if (byId("pref-master-password-cadence") && currentStatus?.master_password_cadence_secs) {
+      byId("pref-master-password-cadence").value = String(currentStatus.master_password_cadence_secs);
+    }
     notify(friendlyError(error), true);
   }
 }
@@ -4185,6 +4299,29 @@ function renderHomeAdvisories() {
         }, "secondary")
       );
     }
+    card.append(copy, actions);
+    cards.push(card);
+  }
+
+  if (currentStatus.master_password_warning_due && currentStatus.master_password_due_at_unix != null) {
+    const remainingLabel = formatMasterPasswordCountdown(currentStatus.master_password_due_at_unix);
+    const cadenceDays = currentStatus.master_password_cadence_secs === 604800 ? 7 : 30;
+    const card = document.createElement("article");
+    card.className = "advisory-card advisory-warning";
+    const copy = document.createElement("div");
+    const badge = document.createElement("span");
+    badge.className = "advisory-pill warn-pill";
+    badge.textContent = "MASTER PASSWORD CHECK";
+    const heading = document.createElement("strong");
+    heading.textContent = `Master Password required in ${remainingLabel}`;
+    const detail = document.createElement("p");
+    detail.textContent = `Less than 2 days remain on your ${cadenceDays}-day Master Password security interval. Verify now to reset the timer without interrupting your session.`;
+    copy.append(badge, heading, detail);
+    const actions = document.createElement("div");
+    actions.className = "advisory-actions";
+    actions.append(
+      makeButton("Verify Master Password…", () => openReverifyMasterPasswordModal(null), "primary")
+    );
     card.append(copy, actions);
     cards.push(card);
   }
@@ -4613,7 +4750,8 @@ function quickAccessCommands(query) {
     ["import", "Import from 1Password", "Preview a complete .1pux graph", "file-symbol"],
     ["lookout", "Run Lookout", "Audit this vault locally", "health-symbol"],
     ["mini", "Toggle Mini Window", "A compact always-on-top launcher", "window-symbol"],
-    ["lock", "Lock Vault", "Clear secrets and lock immediately", "lock-symbol"]
+    ["lock", "Lock Vault", "Clear secrets and lock immediately", "lock-symbol"],
+    ["lock_password", "Lock & Require Master Password", "Require Master Password on next unlock", "key-symbol"]
   ].filter((entry) => entry[1].toLocaleLowerCase().includes(query)).map(([command, title, subtitle, symbol]) => ({ command, title, subtitle, symbol }));
 }
 
@@ -4961,26 +5099,59 @@ async function openQuickDetailInMainApp() {
   }
 }
 
-async function toggleQuickDetailTotpReveal() {
-  if (!quickDetailItem?.has_totp || sessionState !== "unlocked") return;
-  if (quickDetailTotpRevealed) {
-    quickDetailTotpRevealed = false;
-    quickDetailTotpSnapshot = null;
-    byId("quick-totp-code").textContent = "••• •••";
-    syncQuickTotpEyeIcon(false);
-    return;
-  }
+function renderQuickDetailTotpSnapshot() {
+  if (!quickDetailTotpSnapshot || !quickDetailTotpRevealed) return;
+  const code = quickDetailTotpSnapshot.code || "";
+  byId("quick-totp-code").textContent = code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code.length === 8 ? `${code.slice(0, 4)} ${code.slice(4)}` : code;
+  byId("quick-totp-issuer").textContent = `${quickDetailTotpSnapshot.issuer || quickDetailItem?.title || "Authenticator"} · ${quickDetailTotpSnapshot.seconds_remaining}s`;
+}
+
+async function refreshQuickDetailTotpCode() {
+  if (!quickDetailItem?.has_totp || sessionState !== "unlocked") return false;
   const generation = quickDetailGeneration;
   const itemId = quickDetailItem.id;
   try {
     const snapshot = await invoke("generate_totp", { id: itemId });
-    if (generation !== quickDetailGeneration || quickDetailItem?.id !== itemId || sessionState !== "unlocked") return;
+    if (generation !== quickDetailGeneration || quickDetailItem?.id !== itemId || sessionState !== "unlocked") return false;
     quickDetailTotpSnapshot = snapshot;
-    quickDetailTotpRevealed = true;
-    const code = snapshot.code || "";
-    byId("quick-totp-code").textContent = code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
-    syncQuickTotpEyeIcon(true);
-  } catch (error) { notify(friendlyError(error), true); }
+    quickDetailTotpExpiresAtMs = Date.now() + snapshot.seconds_remaining * 1000;
+    if (quickDetailTotpRevealed) renderQuickDetailTotpSnapshot();
+    return true;
+  } catch (error) {
+    notify(friendlyError(error), true);
+    return false;
+  }
+}
+
+async function toggleQuickDetailTotpReveal() {
+  if (!quickDetailItem?.has_totp || sessionState !== "unlocked") return;
+  if (quickDetailTotpRevealed) {
+    if (quickDetailTotpTimer) {
+      clearInterval(quickDetailTotpTimer);
+      quickDetailTotpTimer = null;
+    }
+    quickDetailTotpRevealed = false;
+    quickDetailTotpSnapshot = null;
+    quickDetailTotpExpiresAtMs = 0;
+    byId("quick-totp-code").textContent = "••• •••";
+    byId("quick-totp-issuer").textContent = `${quickDetailItem.title || "Authenticator"} · Click eye to show or copy`;
+    syncQuickTotpEyeIcon(false);
+    return;
+  }
+  quickDetailTotpRevealed = true;
+  syncQuickTotpEyeIcon(true);
+  const ok = await refreshQuickDetailTotpCode();
+  if (!ok || !quickDetailTotpRevealed) return;
+  if (quickDetailTotpTimer) clearInterval(quickDetailTotpTimer);
+  quickDetailTotpTimer = setInterval(() => {
+    if (!quickDetailTotpRevealed || !quickDetailTotpSnapshot || !quickDetailItem?.has_totp || sessionState !== "unlocked") return;
+    const remaining = Math.ceil((quickDetailTotpExpiresAtMs - Date.now()) / 1000);
+    if (remaining <= 0) refreshQuickDetailTotpCode();
+    else {
+      quickDetailTotpSnapshot.seconds_remaining = remaining;
+      renderQuickDetailTotpSnapshot();
+    }
+  }, 1000);
 }
 
 async function copyQuickDetailTotp() {
@@ -5012,7 +5183,7 @@ async function executeQuickAccess(action) {
   if (result.shared) { closeModal(); setActiveScope("shared", result.shared.folder_id); return; }
   if (result.tag) { closeModal(); setActiveScope("tag", result.tag); return; }
   if (result.command) {
-    if (windowRole !== "main" && result.command !== "lock") {
+    if (windowRole !== "main" && !["lock", "lock_password"].includes(result.command)) {
       await invoke("open_item_in_main_window", { id: null }).catch(() => {});
       return;
     }
@@ -5023,7 +5194,8 @@ async function executeQuickAccess(action) {
     if (result.command === "import") open1PuxImport();
     if (result.command === "lookout") { showView("lookout"); openLookoutStepUpModal(); }
     if (result.command === "mini") await toggleCompactWindow();
-    if (result.command === "lock") byId("lock-button").click();
+    if (result.command === "lock") await lockWorkspace(false);
+    if (result.command === "lock_password") await lockWorkspace(true);
     return;
   }
   const item = allItems.find((candidate) => candidate.id === result.item?.id && candidate.trashed_at_unix == null);
@@ -5176,6 +5348,28 @@ function closeAliasPopover(restoreFocus = false) {
     byId("alias-popover-status").hidden = true;
     byId("alias-popover-status").textContent = "";
   }
+  if (byId("alias-custom-preview")) {
+    byId("alias-custom-preview").hidden = true;
+    byId("alias-custom-preview").textContent = "";
+  }
+}
+
+function updateCustomAliasPreview() {
+  const preview = byId("alias-custom-preview");
+  const suffixSelect = byId("alias-custom-suffix");
+  if (!preview || !suffixSelect) return;
+  const prefix = (byId("alias-custom-prefix")?.value || "").replace(/[\t\r\n]/g, "").trim();
+  const selectedOpt = suffixSelect.selectedOptions?.[0]
+    || [...(suffixSelect.options || [])].find((opt) => opt.value === suffixSelect.value)
+    || suffixSelect.options?.[0];
+  const suffixText = selectedOpt?.textContent || "";
+  if (!suffixText) {
+    preview.hidden = true;
+    preview.textContent = "";
+    return;
+  }
+  preview.textContent = `${prefix || "prefix"}${suffixText}`;
+  preview.hidden = false;
 }
 
 function applyAliasToUsername(aliasText, toastLabel) {
@@ -5249,6 +5443,7 @@ function populateAliasPopoverOptions(options) {
   if (!suffixes.length) {
     byId("create-custom-alias-btn").disabled = true;
   }
+  updateCustomAliasPreview();
 
   const mailboxSelect = byId("alias-custom-mailbox");
   clearChildren(mailboxSelect);
@@ -5839,6 +6034,14 @@ byId("use-recommended-alias").addEventListener("click", () => {
 byId("create-random-word-alias").addEventListener("click", () => createAndFillRandomAlias("word"));
 byId("create-random-uuid-alias").addEventListener("click", () => createAndFillRandomAlias("uuid"));
 byId("create-custom-alias-btn").addEventListener("click", createAndFillCustomAlias);
+byId("alias-custom-prefix").addEventListener("input", updateCustomAliasPreview);
+byId("alias-custom-suffix").addEventListener("change", updateCustomAliasPreview);
+byId("item-list").addEventListener("scroll", () => {
+  const list = byId("item-list");
+  if (renderedItemCount < filteredItems.length && list.scrollTop + list.clientHeight >= list.scrollHeight - 360) {
+    appendNextItemBatch();
+  }
+});
 byId("check-data-breaches").addEventListener("click", triggerLookoutBreachCheck);
 byId("cancel-breach-audit").addEventListener("click", cancelLookoutBreachCheck);
 byId("pref-sl-mode").addEventListener("change", syncIntegrationsFormVisibility);
@@ -5947,13 +6150,37 @@ document.querySelectorAll("#theme-switcher [data-theme-mode]").forEach((button) 
 byId("pref-theme").addEventListener("change", () => savePreferences({ theme_mode: byId("pref-theme").value }));
 byId("pref-auto-lock").addEventListener("change", () => savePreferences({ auto_lock_seconds: Number(byId("pref-auto-lock").value) }));
 byId("pref-fixed-lock").addEventListener("change", () => savePreferences({ fixed_lock_seconds: Number(byId("pref-fixed-lock").value) }));
+byId("pref-lock-on-screen-lock").addEventListener("change", () => savePreferences({ lock_on_screen_lock: byId("pref-lock-on-screen-lock").checked }));
+byId("pref-master-password-cadence").addEventListener("change", () => applyMasterPasswordCadenceSelection(byId("pref-master-password-cadence").value));
 byId("pref-keep-in-background").addEventListener("change", () => savePreferences({ keep_in_background: byId("pref-keep-in-background").checked }));
 byId("pref-lock-on-close").addEventListener("change", () => savePreferences({ lock_on_window_close: byId("pref-lock-on-close").checked }));
+byId("reverify-password-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const targetCadence = pendingCadenceAfterReverify;
+  await runForm(event.target, "Verifying Master Password…", async () => {
+    if (targetCadence !== null) {
+      await invoke("set_master_password_cadence", {
+        cadenceSecs: targetCadence,
+        ...currentAuthArgs()
+      });
+      await savePreferences({ master_password_cadence_seconds: targetCadence });
+    } else {
+      await invoke("reverify_master_password", currentAuthArgs());
+    }
+    pendingCadenceAfterReverify = null;
+    closeModal();
+    await refreshStatus();
+    notify(targetCadence !== null
+      ? `Master Password verified and schedule updated to every ${targetCadence === 604800 ? "week (7 days)" : "month (30 days)"}.`
+      : "Master Password verified. Your periodic security check timer has been reset.");
+  });
+});
 byId("quit-app-completely").addEventListener("click", async () => {
   try { await invoke("quit_application"); } catch (error) { notify(friendlyError(error), true); }
 });
 byId("collapse-sidebar").addEventListener("click", () => savePreferences({ sidebar_collapsed: !desktopPreferences.sidebar_collapsed }));
 byId("save-preferences").addEventListener("click", async () => {
+  const desiredCadence = Number(byId("pref-master-password-cadence").value) === 604800 ? 604800 : 2592000;
   await savePreferences({
     theme_mode: byId("pref-theme").value,
     auto_lock_seconds: Number(byId("pref-auto-lock").value),
@@ -5962,8 +6189,14 @@ byId("save-preferences").addEventListener("click", async () => {
     sort_by: byId("pref-sort").value,
     lock_requires_password: byId("pref-lock-requires-password").checked,
     keep_in_background: byId("pref-keep-in-background").checked,
-    lock_on_window_close: byId("pref-lock-on-close").checked
+    lock_on_window_close: byId("pref-lock-on-close").checked,
+    lock_on_screen_lock: byId("pref-lock-on-screen-lock").checked
   });
+  if (sessionState === "unlocked" && currentStatus?.master_password_cadence_secs && desiredCadence !== currentStatus.master_password_cadence_secs) {
+    await applyMasterPasswordCadenceSelection(desiredCadence);
+    return;
+  }
+  await savePreferences({ master_password_cadence_seconds: desiredCadence });
   renderItems();
   notify("Desktop preferences saved.");
 });
@@ -6178,6 +6411,7 @@ document.addEventListener("keydown", async (event) => {
     event.preventDefault();
     if (itemHasLargeTypeValue()) byId("large-type-menu").click();
   }
+  else if (mod && event.altKey && !event.shiftKey && event.key.toLocaleLowerCase() === "l") { event.preventDefault(); await lockWorkspace(true); }
   else if (mod && event.key.toLocaleLowerCase() === "l") { event.preventDefault(); byId("lock-button").click(); }
   else if (
     ["ArrowDown", "ArrowUp"].includes(event.key) &&
@@ -6189,6 +6423,7 @@ document.addEventListener("keydown", async (event) => {
     event.preventDefault();
     const selected = filteredItems.findIndex((item) => item.id === currentItem?.id);
     const next = Math.max(0, Math.min(filteredItems.length - 1, selected + (event.key === "ArrowDown" ? 1 : -1)));
+    if (next >= renderedItemCount) appendNextItemBatch(next + 40);
     const item = filteredItems[next];
     if (item) { await selectItem(item.id); document.querySelector(`[data-item-id="${item.id}"]`)?.focus({ preventScroll: true }); document.querySelector(`[data-item-id="${item.id}"]`)?.scrollIntoView({ block: "nearest" }); }
   }
@@ -6693,12 +6928,15 @@ async function refreshWorkspaceFromBackground() {
       scrubDetail();
     } else {
       const generation = detailGeneration;
+      const prevRevision = currentItem?.revision;
       try {
         const response = await invoke("get_item", { id: selectedId, reveal: false });
         if (generation !== detailGeneration || sessionState !== "unlocked" || currentItem?.id !== selectedId) return;
-        revealedInspectorFields.clear();
+        if (response.item?.revision !== prevRevision) {
+          revealedInspectorFields.clear();
+        }
         currentItem = response.item;
-        fillCurrentItemForm();
+        fillCurrentItemForm({ preserveRevealed: true });
         renderInspector();
       } catch (_error) {
         if (generation === detailGeneration) scrubDetail();
@@ -7056,6 +7294,8 @@ async function start() {
     byId("pref-clipboard").value = String(desktopPreferences.clipboard_clear_seconds);
     byId("pref-auto-lock").value = String(desktopPreferences.auto_lock_seconds ?? 1200);
     byId("pref-fixed-lock").value = String(desktopPreferences.fixed_lock_seconds ?? 0);
+    byId("pref-lock-on-screen-lock").checked = desktopPreferences.lock_on_screen_lock !== false;
+    byId("pref-master-password-cadence").value = String(desktopPreferences.master_password_cadence_seconds || 2592000);
     byId("pref-lock-requires-password").checked = Boolean(desktopPreferences.lock_requires_password);
     byId("pref-keep-in-background").checked = bootstrap.tray_available !== false && desktopPreferences.keep_in_background !== false;
     byId("pref-keep-in-background").disabled = bootstrap.tray_available === false;
@@ -7126,6 +7366,8 @@ function transitionUiToLocked() {
   byId("state-label").textContent = "Locked";
   byId("state-dot").style.background = "#edb163";
   byId("lock-button").hidden = true;
+  if (byId("header-lock-group")) byId("header-lock-group").hidden = true;
+  if (byId("require-password-lock-button")) byId("require-password-lock-button").hidden = true;
   byId("sidebar-lock").hidden = true;
   selectAuthMode("unlock");
   showView("auth");

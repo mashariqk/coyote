@@ -552,11 +552,15 @@ pub fn spawn_tray_activity_monitor(
                             guard.active_until = None;
                             watch_control.cv.notify_all();
                         }
-                        if activity.locked_by_harvest_guard && known_unlocked {
+                        if known_unlocked {
                             watch_state.scrub_active_clipboard();
                             set_active_keyfile(&watch_state, None);
                             hide_auxiliary_windows(&watch_app, true);
-                            let _ = watch_app.emit("coyote-harvest-locked", ());
+                            if activity.locked_by_harvest_guard {
+                                let _ = watch_app.emit("coyote-harvest-locked", ());
+                            } else {
+                                let _ = watch_app.emit("coyote-tray-locked", ());
+                            }
                         }
                     }
 

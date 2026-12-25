@@ -603,6 +603,13 @@ class HTMLSelectDomElement extends HTMLDomElement {
     return this.querySelectorAll("option");
   }
 
+  get selectedOptions() {
+    const opts = this.options;
+    const current = this.value;
+    const matched = opts.filter((opt) => opt.value === current);
+    return matched.length > 0 ? matched : opts.slice(0, 1);
+  }
+
   replaceChildren(...nodes) {
     this._explicitUnmatched = false;
     super.replaceChildren(...nodes);
@@ -1091,7 +1098,16 @@ function createTauriHarness(doc) {
       lock_requires_password: false,
       theme_mode: "system",
       keep_in_background: true,
+      auto_lock_seconds: 1200,
+      fixed_lock_seconds: 0,
+      lock_on_window_close: false,
+      lock_on_screen_lock: true,
+      master_password_cadence_seconds: 2592000,
     },
+    masterPasswordRequired: false,
+    masterPasswordCadenceSecs: 2592000,
+    masterPasswordDueAtUnix: Math.floor(Date.now() / 1000) + 2592000,
+    masterPasswordWarningDue: false,
     personalFolders: [
       {
         folder_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1305,6 +1321,13 @@ function createTauriHarness(doc) {
             unacknowledged_harvest_incidents:
               state.sessionState === "unlocked" ? state.unacknowledgedIncidents || [] : [],
             distress_pin_configured: state.sessionState === "unlocked" && state.distressConfigured,
+            lock_on_screen_lock: state.preferences.lock_on_screen_lock !== false,
+            master_password_cadence_secs:
+              state.sessionState === "unlocked" ? state.masterPasswordCadenceSecs : null,
+            master_password_due_at_unix:
+              state.sessionState === "unlocked" ? state.masterPasswordDueAtUnix : null,
+            master_password_warning_due:
+              state.sessionState === "unlocked" && Boolean(state.masterPasswordWarningDue),
           },
         };
       case "inspect_profile": {
@@ -1331,6 +1354,7 @@ function createTauriHarness(doc) {
             password_only_yubikey: false,
             has_yubikey_slot: false,
             has_fido2_slot: false,
+            master_password_required: Boolean(state.masterPasswordRequired),
           },
         };
       }
@@ -1374,6 +1398,8 @@ function createTauriHarness(doc) {
           throw new Error("authentication failed or vault data tampered");
         }
         state.sessionState = "unlocked";
+        state.masterPasswordRequired = false;
+        state.lastLockReason = null;
         return {
           slot_id: state.slots[0].slot_id,
           item_count: state.items.length,
@@ -1381,6 +1407,9 @@ function createTauriHarness(doc) {
           used_keychain: true,
         };
       case "unlock_biometric":
+        if (state.masterPasswordRequired) {
+          throw new Error("authentication failed or vault data tampered");
+        }
         state.sessionState = "unlocked";
         return {
           slot_id: state.slots[0].slot_id,
@@ -1389,8 +1418,28 @@ function createTauriHarness(doc) {
           used_keychain: true,
         };
       case "lock_vault":
-        state.sessionState = args.hard ? "cold_locked" : "soft_locked";
+        if (args.requireMasterPassword) {
+          state.sessionState = "cold_locked";
+          state.masterPasswordRequired = true;
+          state.lastLockReason = { kind: "master_password_required" };
+        } else {
+          state.sessionState = args.hard ? "cold_locked" : "soft_locked";
+        }
         return { state: state.sessionState };
+      case "reverify_master_password":
+        state.masterPasswordWarningDue = false;
+        state.masterPasswordDueAtUnix = Math.floor(Date.now() / 1000) + state.masterPasswordCadenceSecs;
+        return {};
+      case "set_master_password_cadence":
+        if (args.cadenceSecs > state.masterPasswordCadenceSecs && !args.currentPassword) {
+          throw new Error("[step_up_required] Confirm your Master Password to update this periodic security schedule.");
+        }
+        state.masterPasswordCadenceSecs = args.cadenceSecs;
+        if (args.currentPassword) {
+          state.masterPasswordWarningDue = false;
+        }
+        state.masterPasswordDueAtUnix = Math.floor(Date.now() / 1000) + args.cadenceSecs;
+        return {};
       case "list_items":
         if (state.pendingListItemsHook) {
           const hook = state.pendingListItemsHook;
@@ -3289,5 +3338,227 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   await harness.flushAsync();
   assert.equal(byId("auth-view").hidden, false);
   assert.equal(byId("item-list").children.length, 0, "Stale list_items after lock must be discarded");
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test("clean list rows, 450-item progressive batching, persistent 2FA across refreshes, full alias preview, top-mounted rotate auth, and mandatory Master Password lock/cadence", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  // Unlock vault into the 3-pane workspace
+  byId("show-password-unlock").click();
+  byId("unlock-password").value = "correct horse battery staple";
+  byId("unlock-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("vault-view").hidden, false);
+
+  // 1. Clean list rows (zero .row-copy-actions buttons) & progressive 200-item batched scrolling for 450 items
+  const baselineItems = harness.state.items.map((item) => ({ ...item }));
+  for (let idx = 0; idx < 450; idx += 1) {
+    const hex = String(idx + 1).padStart(12, "0");
+    harness.state.items.push({
+      id: `70707070-7070-4070-8070-${hex}`,
+      revision: 1,
+      title: `Bulk Login ${String(idx).padStart(4, "0")}`,
+      username: `user${idx}@corp.example`,
+      item_type: "login",
+      subtitle: `user${idx}@corp.example`,
+      has_password: true,
+      has_totp: true,
+      password_history_count: 0,
+      url: "corp.example",
+      notes: null,
+      updated_at_unix: 1700010000 + idx,
+      folder_id: null,
+      favorite: false,
+      personal_folder_id: null,
+      tags: ["bulk"],
+      trashed_at_unix: null,
+      attachment_count: 0,
+      attachment_bytes: 0,
+      total_size_bytes: 512,
+      custom_field_labels: [],
+      linked_item_ids: [],
+      custom_fields: [],
+      details: null,
+    });
+  }
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+
+  const itemList = byId("item-list");
+  assert.equal(
+    itemList.children.length,
+    200,
+    "Large vault item list must render an initial 200-row batch instead of stalling DOM layout"
+  );
+  assert.equal(
+    itemList.querySelectorAll(".row-copy-actions").length,
+    0,
+    "Item list rows must not render hover quick-copy buttons"
+  );
+
+  // Scrolling near the bottom progressively appends the next 200 rows, then the remaining items
+  itemList.scrollTop = 10000;
+  itemList.clientHeight = 600;
+  itemList.scrollHeight = 10500;
+  itemList.dispatchEvent(new DomEvent("scroll"));
+  assert.equal(itemList.children.length, 400);
+  itemList.dispatchEvent(new DomEvent("scroll"));
+  assert.ok(itemList.children.length > 450);
+
+  // Restore baseline item set for targeted Inspector & modal checks
+  harness.state.items = baselineItems;
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+
+  // 2. Persistent 2FA reveal across background vault_generation polls (only hides on toggle or item switch)
+  const ghRow = document.querySelector(`[data-item-id="${harness.state.items[0].id}"]`);
+  ghRow.click();
+  await harness.flushAsync();
+  assert.equal(byId("totp-code").textContent, "••• •••");
+  byId("reveal-totp").click();
+  await harness.flushAsync();
+  assert.equal(byId("totp-code").textContent, "482 910");
+
+  // Simulate background daemon sync advancing vault_generation while user is reading 2FA
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  assert.equal(
+    byId("totp-code").textContent,
+    "482 910",
+    "Revealed 2FA code must stay visible across background vault_generation refreshes"
+  );
+
+  // Navigating to a different item resets revealed 2FA cleanly
+  const sshRow = document.querySelector(`[data-item-id="${harness.state.items[1].id}"]`);
+  sshRow.click();
+  await harness.flushAsync();
+  document.querySelector(`[data-item-id="${harness.state.items[0].id}"]`).click();
+  await harness.flushAsync();
+  assert.equal(byId("totp-code").textContent, "••• •••");
+
+  // 3. Full-width custom alias suffix & live untruncated preview (`.bodacious869@8shield.net`)
+  harness.state.aliasOptionsMock = {
+    can_create: true,
+    prefix_suggestion: "ops-team",
+    suffixes: [
+      {
+        suffix: ".bodacious869@8shield.net",
+        signed_suffix: "signed_8shield_tok",
+        is_custom: false,
+        is_premium: false,
+      },
+    ],
+    mailboxes: [{ id: 7, email: "me@example.org", is_default: true, verified: true }],
+    recommendation: null,
+  };
+  byId("new-item").click();
+  document.querySelector('[data-new-type="login"]').click();
+  byId("open-alias-popover").click();
+  await harness.flushAsync();
+  assert.equal(byId("alias-popover").hidden, false);
+  assert.equal(byId("alias-custom-preview").hidden, false);
+  assert.equal(byId("alias-custom-preview").textContent, "ops-team.bodacious869@8shield.net");
+  byId("alias-custom-prefix").value = "billing";
+  byId("alias-custom-prefix").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("alias-custom-preview").textContent, "billing.bodacious869@8shield.net");
+  byId("close-alias-popover").click();
+  byId("cancel-item").click();
+
+  // 4. Change Master Password modal mounts `#current-auth-fields` FIRST inside `[data-auth-mount-first]`
+  document.querySelector('[data-view="security"]').click();
+  await harness.flushAsync();
+  document.querySelector('[data-pref-tab="security"]').click();
+  byId("rotate-password-open").click();
+  assert.equal(byId("rotate-password-modal").hidden, false);
+  const rotateForm = byId("rotate-password-form");
+  const topAuthSection = rotateForm.querySelector("[data-auth-mount-first]");
+  const newCredentialSection = rotateForm.querySelector(".new-credential-group");
+  assert.ok(topAuthSection, "Expected highlighted top current-credentials container");
+  assert.equal(
+    byId("current-auth-fields").parentNode,
+    topAuthSection,
+    "#current-auth-fields must mount inside the highlighted STEP 1 block at the top of #rotate-password-form"
+  );
+  assert.ok(
+    rotateForm.children.indexOf(topAuthSection) < rotateForm.children.indexOf(newCredentialSection),
+    "Current Master Password block must appear before New / Confirm New Master Password"
+  );
+  document.dispatchEvent(new DomEvent("keydown", { key: "Escape" }));
+  assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+
+  // 5. Screen-lock auto-lock toggle + 7-day / 30-day Master Password cadence + < 2 days countdown banner
+  document.querySelector('[data-pref-tab="general"]').click();
+  assert.equal(byId("pref-lock-on-screen-lock").checked, true);
+  byId("pref-lock-on-screen-lock").checked = false;
+  byId("pref-lock-on-screen-lock").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.lock_on_screen_lock, false);
+
+  // Switch cadence 30d -> 7d (immediate), then 7d -> 30d (opens #reverify-password-modal for human Step-Up)
+  byId("pref-master-password-cadence").value = "604800";
+  byId("pref-master-password-cadence").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.equal(harness.state.masterPasswordCadenceSecs, 604800);
+
+  byId("pref-master-password-cadence").value = "2592000";
+  byId("pref-master-password-cadence").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.equal(
+    byId("reverify-password-modal").hidden,
+    false,
+    "Lengthening Master Password cadence 7d -> 30d must prompt for Master Password verification"
+  );
+  byId("current-password").value = "correct horse battery staple";
+  byId("reverify-password-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("reverify-password-modal").hidden, true);
+  assert.equal(harness.state.masterPasswordCadenceSecs, 2592000);
+
+  // Simulate < 2 days left on Master Password cadence and verify homepage countdown banner + re-verify modal
+  harness.state.masterPasswordWarningDue = true;
+  harness.state.masterPasswordDueAtUnix = Math.floor(Date.now() / 1000) + 28 * 3600;
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  assert.equal(byId("home-advisories").hidden, false);
+  assert.ok(byId("home-advisories").textContent.includes("MASTER PASSWORD CHECK"));
+  assert.ok(byId("home-advisories").textContent.includes("Master Password required in"));
+  const verifyNowBtn = [...byId("home-advisories").querySelectorAll("button")].find((b) =>
+    b.textContent.includes("Verify Master Password")
+  );
+  assert.ok(verifyNowBtn, "Expected Verify Master Password… action on < 2-day countdown banner");
+  verifyNowBtn.click();
+  assert.equal(byId("reverify-password-modal").hidden, false);
+  byId("current-password").value = "correct horse battery staple";
+  byId("reverify-password-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(harness.state.masterPasswordWarningDue, false);
+  assert.equal(
+    byId("home-advisories").textContent.includes("MASTER PASSWORD CHECK"),
+    false,
+    "Verifying Master Password must clear the < 2-day countdown banner"
+  );
+
+  // 6. Explicit "Lock & Require Master Password" (#require-password-lock-button) disables biometric unlock and displays #unlock-password-required-banner
+  byId("require-password-lock-button").click();
+  await harness.flushAsync();
+  assert.ok(
+    harness.calls.some((c) => c.cmd === "lock_vault" && c.args.requireMasterPassword === true),
+    "#require-password-lock-button must invoke lock_vault with requireMasterPassword: true"
+  );
+  assert.equal(byId("auth-view").hidden, false);
+  assert.equal(
+    byId("biometric-hero").hidden,
+    true,
+    "Biometric hero must stay hidden when Master Password is required"
+  );
+  assert.equal(byId("unlock-password-required-banner").hidden, false);
+  assert.ok(
+    byId("unlock-password-required-banner").textContent.includes("Master Password required")
+  );
   assert.deepEqual(unhandledRejections, []);
 });

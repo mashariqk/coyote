@@ -703,9 +703,22 @@ fn test_frontend_module_structure_and_consumer_features() {
         "start_breach_audit",
         "cancel_breach_audit",
         "import_kdbx",
+        "reverify_master_password",
+        "set_master_password_cadence",
+        "updateCustomAliasPreview",
+        "appendNextItemBatch",
     ] {
         assert!(app.contains(feature), "missing frontend feature: {feature}");
     }
+    assert!(
+        !app.contains("rowCopyActions"),
+        "item rows must not render hover quick-copy buttons"
+    );
+    let styles = fs::read_to_string(ui.join("styles.css")).unwrap();
+    assert!(
+        !styles.contains(".row-copy-actions"),
+        "styles.css must not retain .row-copy-actions"
+    );
     for forbidden_sl_placeholder in ["Provider default mailbox", "Load Mailboxes"] {
         assert!(
             !html.contains(forbidden_sl_placeholder) && !app.contains(forbidden_sl_placeholder),
@@ -730,6 +743,12 @@ fn test_frontend_module_structure_and_consumer_features() {
         "pref-fixed-lock",
         "pref-keep-in-background",
         "pref-lock-on-close",
+        "pref-lock-on-screen-lock",
+        "pref-master-password-cadence",
+        "require-password-lock-button",
+        "reverify-password-modal",
+        "unlock-password-required-banner",
+        "alias-custom-preview",
         "verify-distress-pin-modal",
         "skip-distress-pin-onboarding",
         "quit-app-completely",

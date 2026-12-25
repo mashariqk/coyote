@@ -7463,3 +7463,68 @@ fn oversized_dirty_delta_batch_splits_across_multiple_valid_sync_commits() -> Re
     assert_eq!(vault_b.list_summaries()?.len(), 40);
     Ok(())
 }
+
+#[test]
+fn master_password_cadence_enforces_week_or_month_ceiling_and_two_day_warning_window()
+-> Result<(), VaultError> {
+    use coyote_vault_core::lookout::{
+        DEFAULT_MASTER_PASSWORD_CADENCE_SECS, MASTER_PASSWORD_CADENCE_MONTH_SECS,
+        MASTER_PASSWORD_CADENCE_WEEK_SECS, MASTER_PASSWORD_WARNING_WINDOW_SECS, VaultSecurityState,
+        validate_master_password_cadence_secs,
+    };
+
+    assert_eq!(DEFAULT_MASTER_PASSWORD_CADENCE_SECS, 2_592_000);
+    assert_eq!(MASTER_PASSWORD_CADENCE_WEEK_SECS, 604_800);
+    assert_eq!(MASTER_PASSWORD_CADENCE_MONTH_SECS, 2_592_000);
+    assert_eq!(MASTER_PASSWORD_WARNING_WINDOW_SECS, 172_800);
+
+    // Only 1 week (7 days) and 1 month (30 days) are valid; 0, intermediate, and > 30 days fail.
+    assert_eq!(
+        validate_master_password_cadence_secs(MASTER_PASSWORD_CADENCE_WEEK_SECS)?,
+        MASTER_PASSWORD_CADENCE_WEEK_SECS
+    );
+    assert_eq!(
+        validate_master_password_cadence_secs(MASTER_PASSWORD_CADENCE_MONTH_SECS)?,
+        MASTER_PASSWORD_CADENCE_MONTH_SECS
+    );
+    for invalid in [0u64, 86_400, 1_209_600, 2_592_001, 5_184_000, u64::MAX] {
+        assert!(validate_master_password_cadence_secs(invalid).is_err());
+    }
+
+    let mut state = VaultSecurityState::default();
+    state.last_master_password_auth_unix = Some(1_800_000_000);
+    state.master_password_cadence_secs = MASTER_PASSWORD_CADENCE_WEEK_SECS;
+    let due_at = 1_800_000_000_i64 + 604_800_i64;
+    assert_eq!(state.master_password_due_at_unix(), due_at);
+    assert!(!state.is_master_password_warning_due(due_at - 172_801));
+    assert!(state.is_master_password_warning_due(due_at - 172_800));
+    assert!(state.is_master_password_warning_due(due_at - 1));
+    assert!(state.is_master_password_warning_due(due_at));
+    assert!(!state.is_master_password_overdue(due_at - 1));
+    assert!(state.is_master_password_overdue(due_at));
+
+    // Round-trip persistence in DEK-encrypted SlotsManifest across cold reopen.
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let path = dir.path().join("cadence-roundtrip.vault");
+    let (mut vault, raw_key) = init_result_vault(&path, OLD_PASSWORD)?;
+    assert_eq!(
+        vault.security_state()?.master_password_cadence_secs,
+        MASTER_PASSWORD_CADENCE_MONTH_SECS
+    );
+    assert!(vault.set_master_password_cadence(5_184_000).is_err());
+    vault.set_master_password_cadence(MASTER_PASSWORD_CADENCE_WEEK_SECS)?;
+    vault.record_master_password_verified(1_810_000_000)?;
+    drop(vault);
+
+    let reopened = open_vault(&path, OLD_PASSWORD, &raw_key)?;
+    let persisted = reopened.security_state()?;
+    assert_eq!(
+        persisted.master_password_cadence_secs,
+        MASTER_PASSWORD_CADENCE_WEEK_SECS
+    );
+    assert_eq!(
+        persisted.last_master_password_auth_unix,
+        Some(1_810_000_000)
+    );
+    Ok(())
+}

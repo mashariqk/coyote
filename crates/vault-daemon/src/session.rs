@@ -55,17 +55,22 @@ const MAX_HARVEST_QUEUE_EVENTS: usize = 256;
 const SOFTLOCK_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-subkey";
 const SOFTLOCK_AAD: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-aad:";
 
-/// Queries OS-wide user input idle time (keyboard, mouse, trackpad across the entire desktop) so
-/// backgrounded sessions remain unlocked while the user is actively working on their machine and
-/// lock once machine activity ceases for `idle_timeout`.
+/// Queries OS-wide user input idle time (keyboard, mouse, trackpad across the entire desktop) and
+/// workstation screen-lock state so backgrounded sessions remain unlocked while the user is
+/// actively working on their machine and lock automatically on inactivity or screen lock.
 pub trait SystemIdleProvider: Send + Sync {
     fn system_idle_duration(&self) -> Option<Duration>;
+
+    fn is_screen_locked(&self) -> bool {
+        false
+    }
 }
 
-/// Deterministic idle provider used by unit and integration tests (`None` falls back to IPC activity).
+/// Deterministic idle and screen-lock provider used by unit and integration tests.
 #[derive(Default)]
 pub struct SimulatedIdleProvider {
     idle: std::sync::Mutex<Option<Duration>>,
+    screen_locked: std::sync::atomic::AtomicBool,
 }
 
 impl SimulatedIdleProvider {
@@ -78,11 +83,20 @@ impl SimulatedIdleProvider {
             *guard = duration;
         }
     }
+
+    pub fn set_screen_locked(&self, locked: bool) {
+        self.screen_locked
+            .store(locked, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SystemIdleProvider for SimulatedIdleProvider {
     fn system_idle_duration(&self) -> Option<Duration> {
         self.idle.lock().ok().and_then(|guard| *guard)
+    }
+
+    fn is_screen_locked(&self) -> bool {
+        self.screen_locked.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -133,12 +147,173 @@ pub(crate) fn parse_mutter_idle_millis(output: &str) -> Option<u64> {
     after.get(..digits_end)?.parse::<u64>().ok()
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn extract_plist_tag_value<'a>(dict_body: &'a str, key_name: &str) -> Option<&'a str> {
+    let needle = format!("<key>{key_name}</key>");
+    let start = dict_body.find(&needle)?;
+    let after_key = dict_body.get(start + needle.len()..)?.trim_start();
+    let end = after_key.find("<key>").unwrap_or(after_key.len());
+    after_key.get(..end).map(str::trim)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_ioreg_screen_locked_for_uid(
+    xml: &str,
+    target_uid: Option<u32>,
+    target_username: Option<&str>,
+) -> bool {
+    let Some(console_pos) = xml.find("<key>IOConsoleUsers</key>") else {
+        return false;
+    };
+    let Some(after_console) = xml.get(console_pos..) else {
+        return false;
+    };
+    let Some(array_start) = after_console.find("<array>") else {
+        return false;
+    };
+    let Some(after_array) = after_console.get(array_start + "<array>".len()..) else {
+        return false;
+    };
+    let Some(array_end) = after_array.find("</array>") else {
+        return false;
+    };
+    let Some(array_body) = after_array.get(..array_end) else {
+        return false;
+    };
+
+    let mut dicts = Vec::new();
+    let mut cursor = array_body;
+    while let Some(d_start) = cursor.find("<dict>") {
+        let Some(rest) = cursor.get(d_start + "<dict>".len()..) else {
+            break;
+        };
+        let Some(d_end) = rest.find("</dict>") else {
+            break;
+        };
+        if let Some(dict_body) = rest.get(..d_end) {
+            dicts.push(dict_body);
+        }
+        cursor = rest.get(d_end + "</dict>".len()..).unwrap_or_default();
+    }
+    if dicts.is_empty() {
+        return false;
+    }
+
+    let matched = dicts
+        .iter()
+        .copied()
+        .find(|dict| {
+            if let Some(uid) = target_uid
+                && let Some(val) = extract_plist_tag_value(dict, "kCGSSessionUserIDKey")
+            {
+                let expected = format!("<integer>{uid}</integer>");
+                return val.starts_with(&expected);
+            }
+            if let Some(user) = target_username
+                && !user.is_empty()
+                && let Some(val) = extract_plist_tag_value(dict, "kCGSSessionUserNameKey")
+            {
+                let expected = format!("<string>{user}</string>");
+                return val.starts_with(&expected);
+            }
+            false
+        })
+        .or_else(|| {
+            if target_uid.is_none() && target_username.is_none() {
+                dicts
+                    .iter()
+                    .copied()
+                    .find(|dict| {
+                        extract_plist_tag_value(dict, "kCGSSessionOnConsoleKey")
+                            .is_some_and(|val| val.starts_with("<true/>"))
+                    })
+                    .or_else(|| dicts.first().copied())
+            } else {
+                None
+            }
+        });
+
+    let Some(session_dict) = matched else {
+        return false;
+    };
+
+    let locked = extract_plist_tag_value(session_dict, "CGSSessionScreenIsLocked")
+        .or_else(|| extract_plist_tag_value(session_dict, "kCGSSessionScreenIsLocked"))
+        .is_some_and(|val| val.starts_with("<true/>"));
+    let off_console = extract_plist_tag_value(session_dict, "kCGSSessionOnConsoleKey")
+        .is_some_and(|val| val.starts_with("<false/>"));
+    locked || off_console
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_uid() -> Option<u32> {
+    static CACHED_UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CACHED_UID.get_or_init(|| {
+        let output = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim_ascii()
+            .parse::<u32>()
+            .ok()
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_windows_tasklist_screen_locked(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.trim_ascii()
+            .to_ascii_lowercase()
+            .contains("logonui.exe")
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_screen_locked_output(output: &str) -> bool {
+    let trimmed = output.trim_ascii();
+    trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.starts_with("(true,")
+        || trimmed.contains("boolean true")
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_trusted_linux_idle_bin(candidates: &[&'static str]) -> Option<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    candidates.iter().copied().find(|path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                return meta.permissions().mode() & 0o022 == 0;
+            }
+            if meta.file_type().is_symlink() && path.starts_with("/run/current-system/sw/bin/") {
+                return std::fs::canonicalize(path).is_ok_and(|resolved| {
+                    resolved.starts_with("/nix/store/")
+                        && std::fs::symlink_metadata(&resolved).is_ok_and(|target| {
+                            target.is_file()
+                                && !target.file_type().is_symlink()
+                                && target.permissions().mode() & 0o022 == 0
+                        })
+                });
+            }
+            false
+        })
+    })
+}
+
 impl SystemIdleProvider for OsSystemIdleProvider {
     #[cfg(target_os = "macos")]
     fn system_idle_duration(&self) -> Option<Duration> {
         let output = std::process::Command::new("/usr/sbin/ioreg")
             .args(["-c", "IOHIDSystem", "-d", "4"])
             .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .output()
             .ok()?;
         if !output.status.success() {
@@ -146,6 +321,29 @@ impl SystemIdleProvider for OsSystemIdleProvider {
         }
         let text = std::str::from_utf8(&output.stdout).ok()?;
         parse_ioreg_hid_idle_nanos(text).map(Duration::from_nanos)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_screen_locked(&self) -> bool {
+        let Ok(output) = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-n", "Root", "-d", "1", "-a"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let Ok(xml) = std::str::from_utf8(&output.stdout) else {
+            return false;
+        };
+        let uid = current_macos_uid();
+        let username = std::env::var("USER")
+            .ok()
+            .or_else(|| std::env::var("LOGNAME").ok());
+        parse_ioreg_screen_locked_for_uid(xml, uid, username.as_deref())
     }
 
     #[cfg(target_os = "windows")]
@@ -181,34 +379,36 @@ impl SystemIdleProvider for OsSystemIdleProvider {
         text.parse::<u64>().ok().map(Duration::from_millis)
     }
 
+    #[cfg(target_os = "windows")]
+    fn is_screen_locked(&self) -> bool {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let tasklist = system_root.join(r"System32\tasklist.exe");
+        if !tasklist.is_file() {
+            return false;
+        }
+        let Ok(output) = std::process::Command::new(tasklist)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/FI", "IMAGENAME eq LogonUI.exe", "/FO", "CSV", "/NH"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        std::str::from_utf8(&output.stdout).is_ok_and(parse_windows_tasklist_screen_locked)
+    }
+
     #[cfg(target_os = "linux")]
     fn system_idle_duration(&self) -> Option<Duration> {
-        use std::os::unix::fs::PermissionsExt;
-        let trusted_bin = |candidates: &[&'static str]| -> Option<&'static str> {
-            candidates.iter().copied().find(|path| {
-                std::fs::symlink_metadata(path).is_ok_and(|meta| {
-                    if meta.is_file() && !meta.file_type().is_symlink() {
-                        return meta.permissions().mode() & 0o022 == 0;
-                    }
-                    if meta.file_type().is_symlink()
-                        && path.starts_with("/run/current-system/sw/bin/")
-                    {
-                        return std::fs::canonicalize(path).is_ok_and(|resolved| {
-                            resolved.starts_with("/nix/store/")
-                                && std::fs::symlink_metadata(&resolved).is_ok_and(|target| {
-                                    target.is_file()
-                                        && !target.file_type().is_symlink()
-                                        && target.permissions().mode() & 0o022 == 0
-                                })
-                        });
-                    }
-                    false
-                })
-            })
-        };
-
         if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            && let Some(xprintidle) = trusted_bin(&[
+            && let Some(xprintidle) = resolve_trusted_linux_idle_bin(&[
                 "/usr/bin/xprintidle",
                 "/bin/xprintidle",
                 "/run/current-system/sw/bin/xprintidle",
@@ -224,7 +424,7 @@ impl SystemIdleProvider for OsSystemIdleProvider {
         }
 
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
-            && let Some(gdbus) = trusted_bin(&[
+            && let Some(gdbus) = resolve_trusted_linux_idle_bin(&[
                 "/usr/bin/gdbus",
                 "/bin/gdbus",
                 "/run/current-system/sw/bin/gdbus",
@@ -250,6 +450,72 @@ impl SystemIdleProvider for OsSystemIdleProvider {
         }
 
         None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_screen_locked(&self) -> bool {
+        if let Some(session_id) = std::env::var("XDG_SESSION_ID")
+            .ok()
+            .filter(|val| !val.trim().is_empty() && val.bytes().all(|b| b.is_ascii_alphanumeric()))
+            && let Some(loginctl) = resolve_trusted_linux_idle_bin(&[
+                "/usr/bin/loginctl",
+                "/bin/loginctl",
+                "/run/current-system/sw/bin/loginctl",
+            ])
+            && let Ok(output) = std::process::Command::new(loginctl)
+                .args(["show-session", &session_id, "-p", "LockedHint", "--value"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+            && output.status.success()
+            && let Ok(text) = std::str::from_utf8(&output.stdout)
+            && parse_linux_screen_locked_output(text)
+        {
+            return true;
+        }
+
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
+            && let Some(gdbus) = resolve_trusted_linux_idle_bin(&[
+                "/usr/bin/gdbus",
+                "/bin/gdbus",
+                "/run/current-system/sw/bin/gdbus",
+            ])
+        {
+            for (dest, path, method) in [
+                (
+                    "org.freedesktop.ScreenSaver",
+                    "/org/freedesktop/ScreenSaver",
+                    "org.freedesktop.ScreenSaver.GetActive",
+                ),
+                (
+                    "org.gnome.ScreenSaver",
+                    "/org/gnome/ScreenSaver",
+                    "org.gnome.ScreenSaver.GetActive",
+                ),
+            ] {
+                if let Ok(output) = std::process::Command::new(gdbus)
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        dest,
+                        "--object-path",
+                        path,
+                        "--method",
+                        method,
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    && output.status.success()
+                    && let Ok(text) = std::str::from_utf8(&output.stdout)
+                    && parse_linux_screen_locked_output(text)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -615,6 +881,7 @@ enum State {
         active_keyfile_paths: Vec<PathBuf>,
         unlocked_at: SessionStamp,
         hard_max_lifetime: Duration,
+        master_password_due_at_unix: i64,
         failed_biometric_attempts: u8,
     },
     Unlocked {
@@ -623,8 +890,10 @@ enum State {
         active_keyfile_paths: Vec<PathBuf>,
         unlocked_at: SessionStamp,
         last_activity: SessionStamp,
+        last_poll: SessionStamp,
         idle_timeout: Duration,
         hard_max_lifetime: Duration,
+        master_password_due_at_unix: i64,
         soft_capsule: Option<SoftCapsule>,
         harvest_monitor: HarvestMonitor,
         lookout_step_up_verified: bool,
@@ -638,10 +907,12 @@ pub struct Session {
     state_dir: PathBuf,
     idle_timeout: Duration,
     hard_max_lifetime: Duration,
+    lock_on_screen_lock: bool,
     allow_soft_biometric: bool,
     anti_harvest_policy: AntiHarvestPolicy,
     last_lock_reason: Option<LockReasonView>,
     biometric_locked_profiles: BTreeSet<Uuid>,
+    pending_forced_password_profiles: BTreeSet<Uuid>,
     biometric_cold_failures: BTreeMap<Uuid, u8>,
     hardware_factory: Arc<dyn HardwareProviderFactory>,
     keychain: Arc<dyn KeychainProvider>,
@@ -702,10 +973,12 @@ impl Session {
             state_dir,
             idle_timeout,
             hard_max_lifetime,
+            lock_on_screen_lock: true,
             allow_soft_biometric,
             anti_harvest_policy: AntiHarvestPolicy::default(),
             last_lock_reason: None,
             biometric_locked_profiles: BTreeSet::new(),
+            pending_forced_password_profiles: BTreeSet::new(),
             biometric_cold_failures: BTreeMap::new(),
             hardware_factory,
             keychain,
@@ -776,12 +1049,100 @@ impl Session {
         self.anti_harvest_policy = policy;
     }
 
-    /// Evaluates both monotonic and wall-clock idle/hard timeouts (catching system sleep jumps).
+    /// Configures whether OS screen lock or system sleep automatically locks an unlocked vault.
+    pub fn set_lock_on_screen_lock(&mut self, enabled: bool, now: Instant) {
+        self.lock_on_screen_lock = enabled;
+        self.enforce_timeouts(now);
+    }
+
+    pub fn lock_on_screen_lock(&self) -> bool {
+        self.lock_on_screen_lock
+    }
+
+    /// Updates the cached `master_password_due_at_unix` deadline on the active session.
+    pub fn update_active_master_password_due(&mut self, due_at_unix: i64) {
+        match &mut self.state {
+            State::Unlocked {
+                profile,
+                master_password_due_at_unix,
+                ..
+            }
+            | State::SoftLocked {
+                profile,
+                master_password_due_at_unix,
+                ..
+            } => {
+                *master_password_due_at_unix = due_at_unix;
+                profile.master_password_due_at_unix = Some(due_at_unix);
+                profile.force_master_password_unlock = false;
+            }
+            State::ColdLocked => {}
+        }
+    }
+
+    /// Drains profile IDs that transitioned to mandatory-Master-Password mode during timeout checks
+    /// so `coyoted` can persist `force_master_password_unlock = true` to `profiles.json`.
+    pub fn take_pending_forced_password_profiles(&mut self) -> Vec<Uuid> {
+        std::mem::take(&mut self.pending_forced_password_profiles)
+            .into_iter()
+            .collect()
+    }
+
+    /// Returns `true` when `profile` currently requires human Master Password unlock (blocking
+    /// both soft-lock resume and biometric cold unlock).
+    pub fn is_profile_master_password_required(
+        &self,
+        profile: &VaultProfileEntry,
+        now_unix: Option<i64>,
+    ) -> bool {
+        profile.force_master_password_unlock
+            || profile
+                .master_password_due_at_unix
+                .is_some_and(|due| now_unix.is_some_and(|ts| ts >= due))
+            || self.biometric_locked_profiles.contains(&profile.profile_id)
+            || matches!(
+                self.last_lock_reason,
+                Some(
+                    LockReasonView::HarvestGuard { .. }
+                        | LockReasonView::MasterPasswordRequired
+                        | LockReasonView::MasterPasswordPeriodic
+                )
+            )
+    }
+
+    /// Evaluates both monotonic and wall-clock idle/hard timeouts (catching system sleep jumps),
+    /// OS screen-lock state, and periodic mandatory Master Password cadence deadlines.
     pub fn enforce_timeouts(&mut self, now: Instant) {
         self.enforce_timeouts_with_wall(now, SystemTime::now());
     }
 
     pub fn enforce_timeouts_with_wall(&mut self, now: Instant, now_wall: SystemTime) {
+        let now_unix = wall_to_unix_seconds(now_wall);
+        let cadence_expired_profile = match &self.state {
+            State::ColdLocked => None,
+            State::SoftLocked {
+                profile,
+                master_password_due_at_unix,
+                ..
+            }
+            | State::Unlocked {
+                profile,
+                master_password_due_at_unix,
+                ..
+            } => now_unix
+                .filter(|ts| *ts >= *master_password_due_at_unix)
+                .map(|_| profile.profile_id),
+        };
+        if let Some(expired_profile_id) = cadence_expired_profile {
+            self.biometric_locked_profiles.insert(expired_profile_id);
+            self.pending_forced_password_profiles
+                .insert(expired_profile_id);
+            self.last_lock_reason = Some(LockReasonView::MasterPasswordPeriodic);
+            self.state = State::ColdLocked;
+            self.sync_notifier_locked_if_needed();
+            return;
+        }
+
         let expired = match &self.state {
             State::ColdLocked => false,
             State::SoftLocked {
@@ -803,19 +1164,40 @@ impl Session {
             self.sync_notifier_locked_if_needed();
             return;
         }
-        if let State::Unlocked {
+
+        let should_lock_from_screen_or_idle = if let State::Unlocked {
             unlocked_at,
             last_activity,
+            last_poll,
             idle_timeout,
             ..
         } = &mut self.state
         {
-            if idle_timeout.is_zero()
+            let sleep_jump = if self.lock_on_screen_lock {
+                let mono_delta = now
+                    .checked_duration_since(last_poll.mono)
+                    .unwrap_or_default();
+                match now_wall.duration_since(last_poll.wall) {
+                    Ok(wall_delta) => {
+                        wall_delta.saturating_sub(mono_delta) > Duration::from_secs(15)
+                    }
+                    Err(skew) => skew.duration() > MAX_CLOCK_BACKWARD_SKEW,
+                }
+            } else {
+                false
+            };
+            *last_poll = SessionStamp {
+                mono: now.max(last_poll.mono),
+                wall: now_wall,
+            };
+
+            if self.lock_on_screen_lock && (sleep_jump || self.idle_provider.is_screen_locked()) {
+                true
+            } else if idle_timeout.is_zero()
                 || !stamp_expired(now, now_wall, *last_activity, *idle_timeout)
             {
-                return;
-            }
-            if let Some(os_idle) = self.idle_provider.system_idle_duration()
+                false
+            } else if let Some(os_idle) = self.idle_provider.system_idle_duration()
                 && os_idle < *idle_timeout
             {
                 let refreshed = SessionStamp {
@@ -830,12 +1212,21 @@ impl Session {
                 };
                 if !stamp_expired(now, now_wall, refreshed, *idle_timeout) {
                     *last_activity = refreshed;
-                    return;
+                    false
+                } else {
+                    true
                 }
+            } else {
+                true
             }
         } else {
             return;
+        };
+
+        if !should_lock_from_screen_or_idle {
+            return;
         }
+
         let can_soft_lock = self.allow_soft_biometric
             && self.biometric.is_available()
             && matches!(
@@ -885,6 +1276,10 @@ impl Session {
             distress_pin_configured: false,
             idle_timeout_secs: self.idle_timeout.as_secs(),
             max_lifetime_secs: self.hard_max_lifetime.as_secs(),
+            lock_on_screen_lock: self.lock_on_screen_lock,
+            master_password_cadence_secs: None,
+            master_password_due_at_unix: None,
+            master_password_warning_due: false,
         };
         match &self.state {
             State::ColdLocked => {}
@@ -1016,7 +1411,7 @@ impl Session {
                 else {
                     continue;
                 };
-                let Ok(vault) = Vault::open_with_factors(
+                let Ok(mut vault) = Vault::open_with_factors(
                     &vault_path,
                     UnlockFactors {
                         master_password: &master_password,
@@ -1031,10 +1426,17 @@ impl Session {
                 ) else {
                     continue;
                 };
-                let profile_id = profile.profile_id;
+                let mut refreshed_profile = profile;
+                if let Some(now_unix) = wall_to_unix_seconds(SystemTime::now())
+                    && let Ok(due_at) = vault.record_master_password_verified(now_unix)
+                {
+                    refreshed_profile.master_password_due_at_unix = Some(due_at);
+                }
+                refreshed_profile.force_master_password_unlock = false;
+                let profile_id = refreshed_profile.profile_id;
                 let (slot_id, item_count) = self.adopt_vault(
                     vault,
-                    profile,
+                    refreshed_profile,
                     master_password,
                     Some(factor),
                     Vec::new(),
@@ -1043,6 +1445,7 @@ impl Session {
                     now,
                 )?;
                 self.biometric_locked_profiles.remove(&profile_id);
+                self.pending_forced_password_profiles.remove(&profile_id);
                 self.biometric_cold_failures.remove(&profile_id);
                 return Ok((slot_id, item_count, true));
             }
@@ -1053,7 +1456,7 @@ impl Session {
         let keyfile = explicit
             .or(fallback)
             .ok_or(VaultError::AuthenticationFailed)?;
-        let vault = Vault::open_with_factors(
+        let mut vault = Vault::open_with_factors(
             &vault_path,
             UnlockFactors {
                 master_password: &master_password,
@@ -1066,15 +1469,22 @@ impl Session {
                 target_slot_id,
             },
         )?;
+        let mut refreshed_profile = profile;
+        if let Some(now_unix) = wall_to_unix_seconds(SystemTime::now())
+            && let Ok(due_at) = vault.record_master_password_verified(now_unix)
+        {
+            refreshed_profile.master_password_due_at_unix = Some(due_at);
+        }
+        refreshed_profile.force_master_password_unlock = false;
         let active_keyfile_paths = if !explicit_paths.is_empty() {
             explicit_paths
         } else {
             fallback_path.into_iter().collect()
         };
-        let profile_id = profile.profile_id;
+        let profile_id = refreshed_profile.profile_id;
         let (slot_id, item_count) = self.adopt_vault(
             vault,
-            profile,
+            refreshed_profile,
             master_password,
             Some(keyfile),
             active_keyfile_paths,
@@ -1083,6 +1493,7 @@ impl Session {
             now,
         )?;
         self.biometric_locked_profiles.remove(&profile_id);
+        self.pending_forced_password_profiles.remove(&profile_id);
         self.biometric_cold_failures.remove(&profile_id);
         Ok((slot_id, item_count, false))
     }
@@ -1097,12 +1508,8 @@ impl Session {
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
-        if self.biometric_locked_profiles.contains(&profile.profile_id)
-            || matches!(
-                self.last_lock_reason,
-                Some(LockReasonView::HarvestGuard { .. })
-            )
-        {
+        let now_unix = wall_to_unix_seconds(SystemTime::now());
+        if self.is_profile_master_password_required(&profile, now_unix) {
             return Err(VaultError::AuthenticationFailed);
         }
         let vault_path = resolve_with_existing_ancestor(&profile.cache_vault_path)?;
@@ -1133,6 +1540,17 @@ impl Session {
                 return Err(error);
             }
         };
+        let sec_state = vault.security_state()?;
+        if now_unix.is_some_and(|ts| sec_state.is_master_password_overdue(ts)) {
+            drop(vault);
+            self.biometric_locked_profiles.insert(profile.profile_id);
+            self.pending_forced_password_profiles
+                .insert(profile.profile_id);
+            self.last_lock_reason = Some(LockReasonView::MasterPasswordPeriodic);
+            self.state = State::ColdLocked;
+            self.sync_notifier_locked_if_needed();
+            return Err(VaultError::AuthenticationFailed);
+        }
         self.adopt_vault(
             vault,
             profile,
@@ -1192,6 +1610,8 @@ impl Session {
             } else {
                 None
             };
+        let master_password_due_at_unix = vault.security_state()?.master_password_due_at_unix();
+        profile.master_password_due_at_unix = Some(master_password_due_at_unix);
         let stamp = SessionStamp::capture_fresh(now);
         self.last_lock_reason = None;
         self.state = State::Unlocked {
@@ -1200,8 +1620,10 @@ impl Session {
             active_keyfile_paths,
             unlocked_at: stamp,
             last_activity: stamp,
+            last_poll: stamp,
             idle_timeout: self.idle_timeout,
             hard_max_lifetime: self.hard_max_lifetime,
+            master_password_due_at_unix,
             soft_capsule,
             harvest_monitor: HarvestMonitor::default(),
             lookout_step_up_verified: false,
@@ -1220,12 +1642,17 @@ impl Session {
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
+        let now_unix = wall_to_unix_seconds(SystemTime::now());
         if self
             .biometric_locked_profiles
             .contains(requested_profile_id)
             || matches!(
                 self.last_lock_reason,
-                Some(LockReasonView::HarvestGuard { .. })
+                Some(
+                    LockReasonView::HarvestGuard { .. }
+                        | LockReasonView::MasterPasswordRequired
+                        | LockReasonView::MasterPasswordPeriodic
+                )
             )
         {
             self.state = State::ColdLocked;
@@ -1241,7 +1668,7 @@ impl Session {
             return Err(VaultError::AuthenticationFailed);
         }
         let State::SoftLocked {
-            profile,
+            mut profile,
             slot_id,
             requires_yubikey,
             yubikey_serial,
@@ -1250,11 +1677,19 @@ impl Session {
             active_keyfile_paths,
             unlocked_at,
             hard_max_lifetime,
+            master_password_due_at_unix,
             mut failed_biometric_attempts,
         } = std::mem::replace(&mut self.state, State::ColdLocked)
         else {
             return Err(VaultError::AuthenticationFailed);
         };
+        if self.is_profile_master_password_required(&profile, now_unix)
+            || now_unix.is_some_and(|ts| ts >= master_password_due_at_unix)
+        {
+            self.biometric_locked_profiles.insert(profile.profile_id);
+            self.sync_notifier_locked_if_needed();
+            return Err(VaultError::AuthenticationFailed);
+        }
         let enrolled_bio_ids = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
         let preauth_slots = Vault::inspect_preauth_slots(&profile.cache_vault_path)
             .map_err(|_| VaultError::AuthenticationFailed)?;
@@ -1303,6 +1738,7 @@ impl Session {
                     active_keyfile_paths,
                     unlocked_at,
                     hard_max_lifetime,
+                    master_password_due_at_unix,
                     failed_biometric_attempts,
                 };
             } else {
@@ -1351,6 +1787,14 @@ impl Session {
                     target_slot_id: Some(slot_id),
                 },
             )?;
+            let sec_state = vault.security_state()?;
+            if now_unix.is_some_and(|ts| sec_state.is_master_password_overdue(ts)) {
+                self.pending_forced_password_profiles.insert(profile_id);
+                self.last_lock_reason = Some(LockReasonView::MasterPasswordPeriodic);
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let due_at = sec_state.master_password_due_at_unix();
+            profile.master_password_due_at_unix = Some(due_at);
             let enrolled_after = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
             let still_has_biometric = vault
                 .list_slots()?
@@ -1371,15 +1815,18 @@ impl Session {
                 None
             };
             let item_count = vault.list_summaries()?.len();
+            let fresh_stamp = SessionStamp::capture_fresh(now);
             self.last_lock_reason = None;
             self.state = State::Unlocked {
                 vault: Box::new(vault),
                 profile,
                 active_keyfile_paths,
                 unlocked_at,
-                last_activity: SessionStamp::capture_fresh(now),
+                last_activity: fresh_stamp,
+                last_poll: fresh_stamp,
                 idle_timeout: self.idle_timeout,
                 hard_max_lifetime,
+                master_password_due_at_unix: due_at,
                 soft_capsule: new_capsule,
                 harvest_monitor: HarvestMonitor::default(),
                 lookout_step_up_verified: false,
@@ -1551,6 +1998,29 @@ impl Session {
         }
         self.sync_notifier_locked_if_needed();
         self.state()
+    }
+
+    /// Immediately drops the unlocked `Vault` and any `SoftCapsule` and marks the profile so
+    /// biometric cold-unlock is disabled until human `Master Password + 512-bit .key` succeeds.
+    pub fn lock_requiring_master_password(
+        &mut self,
+        fallback_profile_id: Option<Uuid>,
+        now: Instant,
+    ) -> (SessionState, Option<Uuid>) {
+        self.enforce_timeouts(now);
+        let active_id = match &self.state {
+            State::Unlocked { profile, .. } | State::SoftLocked { profile, .. } => {
+                Some(profile.profile_id)
+            }
+            State::ColdLocked => fallback_profile_id,
+        };
+        if let Some(pid) = active_id {
+            self.biometric_locked_profiles.insert(pid);
+        }
+        self.last_lock_reason = Some(LockReasonView::MasterPasswordRequired);
+        self.state = State::ColdLocked;
+        self.sync_notifier_locked_if_needed();
+        (self.state(), active_id)
     }
 
     /// Evaluates anti-harvesting velocity bounds **before** decrypting target #10; if tripped,
@@ -1771,6 +2241,7 @@ impl Session {
             active_keyfile_paths: _,
             unlocked_at,
             hard_max_lifetime,
+            master_password_due_at_unix,
             soft_capsule,
             ..
         } = std::mem::replace(&mut self.state, State::ColdLocked)
@@ -1779,7 +2250,12 @@ impl Session {
         };
         drop(vault);
         if let Some(capsule) = soft_capsule {
-            self.state = capsule.into_soft_locked(profile, unlocked_at, hard_max_lifetime);
+            self.state = capsule.into_soft_locked(
+                profile,
+                unlocked_at,
+                hard_max_lifetime,
+                master_password_due_at_unix,
+            );
         }
     }
 }
@@ -1790,6 +2266,7 @@ impl SoftCapsule {
         profile: VaultProfileEntry,
         unlocked_at: SessionStamp,
         hard_max_lifetime: Duration,
+        master_password_due_at_unix: i64,
     ) -> State {
         State::SoftLocked {
             profile,
@@ -1801,6 +2278,7 @@ impl SoftCapsule {
             active_keyfile_paths: self.active_keyfile_paths,
             unlocked_at,
             hard_max_lifetime,
+            master_password_due_at_unix,
             failed_biometric_attempts: 0,
         }
     }
@@ -1848,6 +2326,12 @@ fn softlock_aad(slot_id: Uuid) -> Vec<u8> {
     aad
 }
 
+fn wall_to_unix_seconds(wall: SystemTime) -> Option<i64> {
+    wall.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| i64::try_from(dur.as_secs()).ok())
+}
+
 fn stamp_expired(
     now_mono: Instant,
     now_wall: SystemTime,
@@ -1879,7 +2363,9 @@ mod tests {
     use super::{
         AntiHarvestPolicy, HarvestKey, HarvestMonitor, MAX_HARVEST_QUEUE_EVENTS, SOFTLOCK_SUBKEY,
         SecretTargetKind, SensitiveString, SoftMaterial, VaultActivityNotifier,
-        parse_ioreg_hid_idle_nanos, parse_mutter_idle_millis, seal_soft_material, softlock_aad,
+        parse_ioreg_hid_idle_nanos, parse_ioreg_screen_locked_for_uid,
+        parse_linux_screen_locked_output, parse_mutter_idle_millis,
+        parse_windows_tasklist_screen_locked, seal_soft_material, softlock_aad,
     };
 
     #[test]
@@ -1917,6 +2403,80 @@ mod tests {
         );
         assert_eq!(parse_mutter_idle_millis("(uint64 0,)"), Some(0));
         assert_eq!(parse_mutter_idle_millis("()"), None);
+    }
+
+    #[test]
+    fn screen_lock_parsers_handle_multi_user_macos_fast_user_switching_windows_and_linux() {
+        let multi_user_macos_xml = r#"
+<plist version="1.0">
+<dict>
+    <key>IOConsoleUsers</key>
+    <array>
+        <dict>
+            <key>kCGSSessionOnConsoleKey</key>
+            <true/>
+            <key>kCGSSessionUserIDKey</key>
+            <integer>501</integer>
+            <key>kCGSSessionUserNameKey</key>
+            <string>alice</string>
+        </dict>
+        <dict>
+            <key>CGSSessionScreenIsLocked</key>
+            <true/>
+            <key>kCGSSessionOnConsoleKey</key>
+            <false/>
+            <key>kCGSSessionUserIDKey</key>
+            <integer>502</integer>
+            <key>kCGSSessionUserNameKey</key>
+            <string>bob</string>
+        </dict>
+    </array>
+</dict>
+</plist>
+"#;
+        // User 501 (alice) is unlocked on console even though background user 502 (bob) is locked.
+        assert!(!parse_ioreg_screen_locked_for_uid(
+            multi_user_macos_xml,
+            Some(501),
+            Some("alice")
+        ));
+        // User 502 (bob) is locked and off-console.
+        assert!(parse_ioreg_screen_locked_for_uid(
+            multi_user_macos_xml,
+            Some(502),
+            Some("bob")
+        ));
+
+        let locked_501_xml = r#"
+<key>IOConsoleUsers</key>
+<array>
+    <dict>
+        <key>CGSSessionScreenIsLocked</key>
+        <true/>
+        <key>kCGSSessionOnConsoleKey</key>
+        <true/>
+        <key>kCGSSessionUserIDKey</key>
+        <integer>501</integer>
+    </dict>
+</array>
+"#;
+        assert!(parse_ioreg_screen_locked_for_uid(
+            locked_501_xml,
+            Some(501),
+            None
+        ));
+
+        assert!(parse_windows_tasklist_screen_locked(
+            "\"LogonUI.exe\",\"1120\",\"Console\",\"1\",\"42,100 K\"\r\n"
+        ));
+        assert!(!parse_windows_tasklist_screen_locked(
+            "INFO: No tasks are running which match the specified criteria.\r\n"
+        ));
+
+        assert!(parse_linux_screen_locked_output("yes\n"));
+        assert!(parse_linux_screen_locked_output("(true,)\n"));
+        assert!(!parse_linux_screen_locked_output("no\n"));
+        assert!(!parse_linux_screen_locked_output("(false,)\n"));
     }
 
     #[test]

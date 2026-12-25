@@ -3004,6 +3004,8 @@ fn test_session_timeouts_enforce_wall_clock_across_os_sleep_and_clock_rollback()
         blind_channel_id: "00".repeat(32),
         cache_vault_path: vault_path.clone(),
         last_opened_unix: 1_700_000_000,
+        master_password_due_at_unix: None,
+        force_master_password_unlock: false,
     };
     let t0 = Instant::now();
     let wall0 = SystemTime::now();
@@ -9193,6 +9195,7 @@ fn os_activity_idle_provider_keeps_background_session_unlocked_while_active_and_
             .request(&DaemonRequest::SetSessionTimeouts {
                 idle_timeout_secs: 1200,
                 max_lifetime_secs: 28_800,
+                lock_on_screen_lock: true,
             })
             .unwrap(),
         DaemonResponse::Ack
@@ -10111,4 +10114,260 @@ fn lock_free_ping_and_corrupt_distress_artifact_never_lock_out_valid_vault() {
         })
         .unwrap();
     assert!(!enrollment_file.exists());
+}
+
+#[test]
+fn screen_lock_autolock_explicit_master_password_lock_and_periodic_cadence_enforced() {
+    use coyote_vault_core::lookout::{
+        MASTER_PASSWORD_CADENCE_MONTH_SECS, MASTER_PASSWORD_CADENCE_WEEK_SECS,
+    };
+    use coyote_vault_daemon::{protocol::LockReasonView, session::SimulatedIdleProvider};
+
+    let dir = TempDir::new().unwrap();
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let keychain = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
+    let idle = Arc::new(SimulatedIdleProvider::new());
+    let _server = DaemonServer::start_with_idle_provider(
+        config(dir.path()),
+        biometric.clone(),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+        idle.clone(),
+    )
+    .unwrap();
+
+    let client = crate::client(dir.path());
+    let data_dir = dir.path().join("vault-data-screen-cadence");
+    let keyfile_path = dir.path().join("device.key");
+    let created = client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Cadence & Screen Vault".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(keyfile_path.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: true,
+        })
+        .unwrap();
+    let profile_id = match created {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+    let human_creds = || FactorCredentials {
+        master_password: SensitiveString::new(HUMAN_PASSWORD),
+        keyfile_paths: vec![keyfile_path.clone()],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+
+    // 1. OS screen lock auto-locks an unlocked session by default (`lock_on_screen_lock == true`).
+    idle.set_screen_locked(true);
+    let locked_by_screen = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_ne!(locked_by_screen.state, SessionState::Unlocked);
+    assert!(locked_by_screen.lock_on_screen_lock);
+    assert!(locked_by_screen.last_lock_reason.is_none());
+    idle.set_screen_locked(false);
+
+    // Biometric unlock works after normal screen-lock auto-lock because periodic cadence has not expired.
+    client
+        .request(&DaemonRequest::UnlockWithBiometric {
+            profile_id: Some(profile_id),
+            slot_id: None,
+            yubikey_serial: None,
+            fido2_pin: None,
+        })
+        .unwrap();
+
+    // Disabling `lock_on_screen_lock` keeps the vault unlocked when the OS screen locks.
+    client
+        .request(&DaemonRequest::SetSessionTimeouts {
+            idle_timeout_secs: 1200,
+            max_lifetime_secs: 0,
+            lock_on_screen_lock: false,
+        })
+        .unwrap();
+    idle.set_screen_locked(true);
+    let still_unlocked = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(still_unlocked.state, SessionState::Unlocked);
+    assert!(!still_unlocked.lock_on_screen_lock);
+    idle.set_screen_locked(false);
+
+    // 2. Explicit `LockRequireMasterPassword` blocks both soft-resume and cold `UnlockWithBiometric`.
+    client
+        .request(&DaemonRequest::LockRequireMasterPassword)
+        .unwrap();
+    let forced_lock_status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        forced_lock_status.last_lock_reason,
+        Some(LockReasonView::MasterPasswordRequired)
+    );
+    let inspected_locked = match client
+        .request(&DaemonRequest::InspectProfile {
+            profile_id: Some(profile_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultInspection { ref inspection } => inspection.clone(),
+        _ => unreachable!(),
+    };
+    assert!(inspected_locked.master_password_required);
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithBiometric {
+        profile_id: Some(profile_id),
+        slot_id: None,
+        yubikey_serial: None,
+        fido2_pin: None,
+    }));
+
+    // Human `UnlockWithFactors` succeeds and clears `master_password_required`.
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_id),
+            credentials: human_creds(),
+            target_slot_id: None,
+        })
+        .unwrap();
+    let inspected_cleared = match client
+        .request(&DaemonRequest::InspectProfile {
+            profile_id: Some(profile_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultInspection { ref inspection } => inspection.clone(),
+        _ => unreachable!(),
+    };
+    assert!(!inspected_cleared.master_password_required);
+
+    // 3. Periodic Master Password cadence: 7d or 30d only; lengthening 7d -> 30d requires human Step-Up.
+    assert!(
+        client
+            .request(&DaemonRequest::SetMasterPasswordCadence {
+                cadence_secs: 60 * 86_400,
+                current: Some(human_creds()),
+            })
+            .is_err(),
+        "cadence > 30 days must be rejected"
+    );
+    client
+        .request(&DaemonRequest::SetMasterPasswordCadence {
+            cadence_secs: MASTER_PASSWORD_CADENCE_WEEK_SECS,
+            current: None,
+        })
+        .unwrap();
+    let lengthen_without_stepup = client
+        .request_detailed(&DaemonRequest::SetMasterPasswordCadence {
+            cadence_secs: MASTER_PASSWORD_CADENCE_MONTH_SECS,
+            current: None,
+        })
+        .err()
+        .expect("lengthening 7d -> 30d without credentials must require Step-Up");
+    assert_eq!(
+        lengthen_without_stepup.kind(),
+        Some(DaemonErrorKind::StepUpRequired)
+    );
+    client
+        .request(&DaemonRequest::SetMasterPasswordCadence {
+            cadence_secs: MASTER_PASSWORD_CADENCE_MONTH_SECS,
+            current: Some(human_creds()),
+        })
+        .unwrap();
+    client
+        .request(&DaemonRequest::SetMasterPasswordCadence {
+            cadence_secs: MASTER_PASSWORD_CADENCE_WEEK_SECS,
+            current: None,
+        })
+        .unwrap();
+
+    // 4. Backdate `last_master_password_auth_unix` inside DEK-encrypted SlotsManifest to < 2 days left:
+    // verify `master_password_warning_due == true`, then clear it via `ReverifyMasterPassword`.
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    let cache_vault = active_cache_path(dir.path());
+    let secret_pw = secrecy::SecretString::from(HUMAN_PASSWORD.to_owned());
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    {
+        let mut direct_vault = coyote_vault_core::storage::Vault::open_with_keyfiles(
+            &cache_vault,
+            &secret_pw,
+            &[keyfile_path.as_path()],
+        )
+        .unwrap();
+        // 6 days elapsed on a 7-day cadence => 1 day remaining (<= 2 days warning window).
+        direct_vault
+            .record_master_password_verified(now_ts - 6 * 86_400)
+            .unwrap();
+    }
+
+    // Unlock via Biometric (does NOT refresh `last_master_password_auth_unix`!).
+    client
+        .request(&DaemonRequest::UnlockWithBiometric {
+            profile_id: Some(profile_id),
+            slot_id: None,
+            yubikey_serial: None,
+            fido2_pin: None,
+        })
+        .unwrap();
+    let warning_status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert!(warning_status.master_password_warning_due);
+    assert_eq!(
+        warning_status.master_password_cadence_secs,
+        Some(MASTER_PASSWORD_CADENCE_WEEK_SECS)
+    );
+
+    client
+        .request(&DaemonRequest::ReverifyMasterPassword {
+            current: human_creds(),
+        })
+        .unwrap();
+    let refreshed_status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert!(!refreshed_status.master_password_warning_due);
+
+    // 5. Tamper resistance: backdate `last_master_password_auth_unix` past 7 days inside SlotsManifest
+    // WITHOUT updating `profiles.json` — `UnlockWithBiometric` MUST still reject post-open!
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    {
+        let mut direct_vault = coyote_vault_core::storage::Vault::open_with_keyfiles(
+            &cache_vault,
+            &secret_pw,
+            &[keyfile_path.as_path()],
+        )
+        .unwrap();
+        direct_vault
+            .record_master_password_verified(now_ts - 8 * 86_400)
+            .unwrap();
+    }
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithBiometric {
+        profile_id: Some(profile_id),
+        slot_id: None,
+        yubikey_serial: None,
+        fido2_pin: None,
+    }));
+
+    // Human Master Password unlock succeeds and resets the cadence schedule.
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_id),
+            credentials: human_creds(),
+            target_slot_id: None,
+        })
+        .unwrap();
 }

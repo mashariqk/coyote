@@ -59,11 +59,17 @@ pub struct VaultProfileView {
     pub active: bool,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Non-sensitive reason explaining why the session most recently transitioned to `ColdLocked`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LockReasonView {
     HarvestGuard { detected_at_unix: i64 },
+    MasterPasswordRequired,
+    MasterPasswordPeriodic,
 }
 
 /// Live daemon session, hardware capability, sync, security posture, and unlocked-only Distress PIN status.
@@ -109,6 +115,18 @@ pub struct DaemonStatus {
     /// Optional fixed wall-clock session ceiling in seconds (`0` = disabled, stay unlocked while active).
     #[serde(default)]
     pub max_lifetime_secs: u64,
+    /// Whether locking the OS screen or putting the machine to sleep automatically locks the vault.
+    #[serde(default = "default_true")]
+    pub lock_on_screen_lock: bool,
+    /// Unlocked-only periodic Master Password cadence (`7` days or `30` days; `None` when locked).
+    #[serde(default)]
+    pub master_password_cadence_secs: Option<u64>,
+    /// Unlocked-only Unix timestamp when Master Password re-authentication is next required.
+    #[serde(default)]
+    pub master_password_due_at_unix: Option<i64>,
+    /// Unlocked-only flag (`true` when `<= 2` days remain before Master Password re-authentication).
+    #[serde(default)]
+    pub master_password_warning_due: bool,
 }
 
 /// Pre-authentication unlock capability inspection for a registered Vault Profile.
@@ -134,6 +152,8 @@ pub struct VaultInspectionView {
     pub password_only_yubikey: bool,
     pub has_yubikey_slot: bool,
     pub has_fido2_slot: bool,
+    #[serde(default)]
+    pub master_password_required: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -777,6 +797,15 @@ pub enum DaemonRequest {
     Lock {
         hard: bool,
     },
+    LockRequireMasterPassword,
+    ReverifyMasterPassword {
+        current: FactorCredentials,
+    },
+    SetMasterPasswordCadence {
+        cadence_secs: u64,
+        #[serde(default)]
+        current: Option<FactorCredentials>,
+    },
     SetSoftLockPolicy {
         allow_soft_lock: bool,
     },
@@ -784,6 +813,8 @@ pub enum DaemonRequest {
         idle_timeout_secs: u64,
         #[serde(default)]
         max_lifetime_secs: u64,
+        #[serde(default = "default_true")]
+        lock_on_screen_lock: bool,
     },
     SetDistressPin {
         current: FactorCredentials,
@@ -1478,8 +1509,12 @@ impl Drop for DaemonRequest {
             Self::VerifyDistressPin { candidate_pin } => {
                 candidate_pin.zeroize();
             }
-            Self::ClearDistressPin { current } => current.zeroize(),
-            Self::RotateRecoveryKit { current } => current.zeroize(),
+            Self::ClearDistressPin { current }
+            | Self::RotateRecoveryKit { current }
+            | Self::ReverifyMasterPassword { current } => current.zeroize(),
+            Self::SetMasterPasswordCadence { current, .. } => {
+                current.zeroize();
+            }
             Self::CreatePersonalFolder { name } | Self::RenamePersonalFolder { name, .. } => {
                 name.zeroize();
             }
@@ -1557,6 +1592,7 @@ impl Drop for DaemonRequest {
             | Self::ListProfiles
             | Self::InspectProfile { .. }
             | Self::Lock { .. }
+            | Self::LockRequireMasterPassword
             | Self::SetSoftLockPolicy { .. }
             | Self::SetSessionTimeouts { .. }
             | Self::Shutdown

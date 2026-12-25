@@ -1021,6 +1021,39 @@ impl Vault {
         Ok(until)
     }
 
+    /// Stamps `last_master_password_auth_unix` inside `DEK`-encrypted `SlotsManifest` after human
+    /// `Master Password + 512-bit .key` verification succeeds, returning the next `due_at_unix`.
+    pub fn record_master_password_verified(&mut self, now_unix: i64) -> Result<i64, VaultError> {
+        let mut due_at = now_unix;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        update_security_state(&transaction, &self.dek, |state| {
+            state.last_master_password_auth_unix = Some(now_unix);
+            due_at = state.master_password_due_at_unix();
+        })?;
+        transaction.commit()?;
+        checkpoint(&self.conn)?;
+        Ok(due_at)
+    }
+
+    /// Updates the periodic Master Password cadence (`7` days or `30` days) inside `SlotsManifest`,
+    /// returning the updated `due_at_unix`.
+    pub fn set_master_password_cadence(&mut self, cadence_secs: u64) -> Result<i64, VaultError> {
+        let validated = crate::lookout::validate_master_password_cadence_secs(cadence_secs)?;
+        let mut due_at = 0i64;
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        update_security_state(&transaction, &self.dek, |state| {
+            state.master_password_cadence_secs = validated;
+            due_at = state.master_password_due_at_unix();
+        })?;
+        transaction.commit()?;
+        checkpoint(&self.conn)?;
+        Ok(due_at)
+    }
+
     /// Decrypts the singleton [`IntegrationSettingsRecord`] transiently without retaining raw API
     /// keys in `Vault` memory. Returns [`IntegrationSettingsRecord::default()`] when unconfigured.
     pub fn integration_settings(&self) -> Result<IntegrationSettingsRecord, VaultError> {

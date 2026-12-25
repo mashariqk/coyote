@@ -122,6 +122,8 @@ pub struct DesktopPreferences {
     pub auto_lock_seconds: u64,
     pub fixed_lock_seconds: u64,
     pub lock_on_window_close: bool,
+    pub lock_on_screen_lock: bool,
+    pub master_password_cadence_seconds: u64,
 }
 
 impl Default for DesktopPreferences {
@@ -137,6 +139,8 @@ impl Default for DesktopPreferences {
             auto_lock_seconds: 1200,
             fixed_lock_seconds: 0,
             lock_on_window_close: false,
+            lock_on_screen_lock: true,
+            master_password_cadence_seconds: 30 * 86_400,
         }
     }
 }
@@ -170,6 +174,9 @@ impl DesktopPreferences {
         }
         if ![0, 3600, 14_400, 28_800, 43_200, 86_400].contains(&self.fixed_lock_seconds) {
             self.fixed_lock_seconds = 0;
+        }
+        if ![7 * 86_400, 30 * 86_400].contains(&self.master_password_cadence_seconds) {
+            self.master_password_cadence_seconds = 30 * 86_400;
         }
         self
     }
@@ -466,7 +473,7 @@ impl DesktopState {
             && let Some(client) = self.cached_client()
         {
             let enrolled = self.biometric_enrolled.load(Ordering::SeqCst);
-            let (required, idle_secs, max_secs) = self
+            let (required, idle_secs, max_secs, screen_lock) = self
                 .preferences
                 .lock()
                 .map(|prefs| {
@@ -474,15 +481,17 @@ impl DesktopState {
                         prefs.lock_requires_password,
                         prefs.auto_lock_seconds,
                         prefs.fixed_lock_seconds,
+                        prefs.lock_on_screen_lock,
                     )
                 })
-                .unwrap_or((true, 1200, 0));
+                .unwrap_or((true, 1200, 0, true));
             let _ = client.request_detailed(&DaemonRequest::SetSoftLockPolicy {
                 allow_soft_lock: enrolled && !required,
             });
             let _ = client.request_detailed(&DaemonRequest::SetSessionTimeouts {
                 idle_timeout_secs: idle_secs,
                 max_lifetime_secs: max_secs,
+                lock_on_screen_lock: screen_lock,
             });
         }
         if let Err(error) = channel.send_request(0, &request) {
@@ -579,18 +588,25 @@ impl DesktopState {
         Ok(())
     }
 
-    /// Synchronizes `coyoted`'s inactivity and fixed session timeouts with `DesktopPreferences`.
+    /// Synchronizes `coyoted`'s inactivity, fixed session ceiling, and OS screen-lock policy with `DesktopPreferences`.
     fn apply_session_timeouts(&self) -> Result<(), String> {
-        let (idle_timeout_secs, max_lifetime_secs) = self
+        let (idle_timeout_secs, max_lifetime_secs, lock_on_screen_lock) = self
             .preferences
             .lock()
-            .map(|prefs| (prefs.auto_lock_seconds, prefs.fixed_lock_seconds))
-            .unwrap_or((1200, 0));
+            .map(|prefs| {
+                (
+                    prefs.auto_lock_seconds,
+                    prefs.fixed_lock_seconds,
+                    prefs.lock_on_screen_lock,
+                )
+            })
+            .unwrap_or((1200, 0, true));
         let _ = send(
             self,
             DaemonRequest::SetSessionTimeouts {
                 idle_timeout_secs,
                 max_lifetime_secs,
+                lock_on_screen_lock,
             },
         )?;
         Ok(())
@@ -688,6 +704,14 @@ impl DesktopState {
     /// Locks any live `coyoted` session (reconnecting if `client_cache` was invalidated without
     /// spawning a new daemon on exit) and scrubs any active Coyote clipboard secret.
     fn lock_and_scrub_on_close(&self) {
+        self.lock_and_scrub_with_policy(false);
+    }
+
+    fn lock_and_require_password_on_close(&self) {
+        self.lock_and_scrub_with_policy(true);
+    }
+
+    fn lock_and_scrub_with_policy(&self, require_master_password: bool) {
         self.clipboard_lock_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut active) = self.active_keyfile_path.lock() {
             *active = None;
@@ -696,9 +720,14 @@ impl DesktopState {
             .cached_client()
             .or_else(|| connect_verified(&self.runtime_dir).ok().map(Arc::new));
         if let Some(client) = client {
-            let _ = client.request_detailed(&DaemonRequest::Lock {
-                hard: self.hard_lock_on_close.load(Ordering::SeqCst),
-            });
+            let req = if require_master_password {
+                DaemonRequest::LockRequireMasterPassword
+            } else {
+                DaemonRequest::Lock {
+                    hard: self.hard_lock_on_close.load(Ordering::SeqCst),
+                }
+            };
+            let _ = client.request_detailed(&req);
         }
         self.scrub_active_clipboard();
     }
@@ -2799,6 +2828,20 @@ async fn create_vault(
             ..
         } = &response
         {
+            let cadence_secs = state
+                .preferences
+                .lock()
+                .map(|prefs| prefs.master_password_cadence_seconds)
+                .unwrap_or(30 * 86_400);
+            if cadence_secs == 7 * 86_400 {
+                let _ = send(
+                    &state,
+                    DaemonRequest::SetMasterPasswordCadence {
+                        cadence_secs,
+                        current: None,
+                    },
+                );
+            }
             set_active_keyfile(&state, keyfile_path.clone());
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             state.apply_soft_lock_policy(*biometric_enrolled)?;
@@ -2862,6 +2905,20 @@ async fn connect_vault_data_folder(
             ..
         } = &response
         {
+            let cadence_secs = state
+                .preferences
+                .lock()
+                .map(|prefs| prefs.master_password_cadence_seconds)
+                .unwrap_or(30 * 86_400);
+            if cadence_secs == 7 * 86_400 {
+                let _ = send(
+                    &state,
+                    DaemonRequest::SetMasterPasswordCadence {
+                        cadence_secs,
+                        current: None,
+                    },
+                );
+            }
             set_active_keyfile(&state, keyfile_path.clone());
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             state.apply_soft_lock_policy(*biometric_enrolled)?;
@@ -2962,10 +3019,17 @@ async fn lock_vault(
     app_handle: tauri::AppHandle,
     state: State<'_, DesktopState>,
     hard: bool,
+    require_master_password: Option<bool>,
 ) -> Result<DaemonResponse, String> {
+    let force_password = require_master_password.unwrap_or(false);
     let response = desktop_command!(state, {
         state.clipboard_lock_epoch.fetch_add(1, Ordering::SeqCst);
-        let response = send(&state, DaemonRequest::Lock { hard });
+        let req = if force_password {
+            DaemonRequest::LockRequireMasterPassword
+        } else {
+            DaemonRequest::Lock { hard }
+        };
+        let response = send(&state, req);
         set_active_keyfile(&state, None);
         state.scrub_active_clipboard();
         response
@@ -2973,6 +3037,76 @@ async fn lock_vault(
     hide_auxiliary_windows(&app_handle, true);
     let _ = app_handle.emit("coyote-tray-locked", ());
     Ok(response)
+}
+
+#[tauri::command]
+async fn reverify_master_password(
+    state: State<'_, DesktopState>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let result = send(
+            &state,
+            DaemonRequest::ReverifyMasterPassword {
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn set_master_password_cadence(
+    state: State<'_, DesktopState>,
+    cadence_secs: u64,
+    current_password: Option<SensitiveString>,
+    keyfile_paths: Option<Vec<PathBuf>>,
+    use_yubikey: Option<bool>,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let current = match current_password {
+            Some(password) if !password.as_str().is_empty() => Some(active_credentials(
+                &state,
+                password,
+                keyfile_paths.unwrap_or_default(),
+                use_yubikey.unwrap_or(false),
+                yubikey_serial,
+                fido2_pin,
+            )?),
+            _ => None,
+        };
+        let result = send(
+            &state,
+            DaemonRequest::SetMasterPasswordCadence {
+                cadence_secs,
+                current,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        } else if let Ok(mut prefs) = state.preferences.lock() {
+            prefs.master_password_cadence_seconds = cadence_secs;
+            let _ = write_desktop_preferences(&state.state_dir, &prefs);
+        }
+        result
+    })
 }
 
 /// Exports a verified `0600` `.key` backup copy of the active 512-bit Device Key outside `data_dir`.
@@ -4917,7 +5051,7 @@ fn hide_auxiliary_windows(app_handle: &tauri::AppHandle, locked: bool) {
     };
     for label in ["quick-access", "mini-item"] {
         if let Some(window) = app_handle.get_webview_window(label) {
-            let _ = window.emit(event_name, ());
+            let _ = app_handle.emit_to(label, event_name, ());
             let _ = window.hide();
         }
     }
@@ -4929,13 +5063,14 @@ fn wire_auxiliary_window_events(app_handle: &tauri::AppHandle, window: &tauri::W
     }
     let handle = app_handle.clone();
     let aux_window = window.clone();
+    let label = window.label().to_owned();
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             if handle.state::<DesktopState>().is_explicit_quit() {
                 return;
             }
             api.prevent_close();
-            let _ = aux_window.emit("coyote-window-backgrounded", ());
+            let _ = handle.emit_to(label.as_str(), "coyote-window-backgrounded", ());
             let _ = aux_window.hide();
         }
     });
@@ -4947,7 +5082,7 @@ fn open_or_focus_quick_access_window(app_handle: &tauri::AppHandle) -> Result<()
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        let _ = window.emit("coyote-quick-access-reset", ());
+        let _ = app_handle.emit_to("quick-access", "coyote-quick-access-reset", ());
         return Ok(());
     }
     let window = tauri::WebviewWindowBuilder::new(
@@ -4973,14 +5108,14 @@ fn open_or_focus_quick_access_window(app_handle: &tauri::AppHandle) -> Result<()
 /// Opens or focuses a compact standalone single-item mini window without opening the 3-pane main app.
 fn open_or_focus_mini_item_window(app_handle: &tauri::AppHandle, id: Uuid) -> Result<(), String> {
     if let Some(qa) = app_handle.get_webview_window("quick-access") {
-        let _ = qa.emit("coyote-window-backgrounded", ());
+        let _ = app_handle.emit_to("quick-access", "coyote-window-backgrounded", ());
         let _ = qa.hide();
     }
     if let Some(window) = app_handle.get_webview_window("mini-item") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        let _ = window.emit("coyote-mini-select-item", id);
+        let _ = app_handle.emit_to("mini-item", "coyote-mini-select-item", id);
         return Ok(());
     }
     let window = tauri::WebviewWindowBuilder::new(
@@ -5016,22 +5151,26 @@ fn open_mini_item_window(app_handle: tauri::AppHandle, id: Uuid) -> Result<(), S
 #[tauri::command]
 fn open_item_in_main_window(app_handle: tauri::AppHandle, id: Option<Uuid>) -> Result<(), String> {
     if let Some(qa) = app_handle.get_webview_window("quick-access") {
-        let _ = qa.emit("coyote-window-backgrounded", ());
+        let _ = app_handle.emit_to("quick-access", "coyote-window-backgrounded", ());
         let _ = qa.hide();
     }
     show_and_focus_main_window(&app_handle);
     if let Some(item_id) = id
-        && let Some(main_win) = app_handle.get_webview_window("main")
+        && app_handle.get_webview_window("main").is_some()
     {
-        let _ = main_win.emit("coyote-main-select-item", item_id);
+        let _ = app_handle.emit_to("main", "coyote-main-select-item", item_id);
     }
     Ok(())
 }
 
 #[tauri::command]
-fn hide_auxiliary_window(window: tauri::WebviewWindow) -> Result<(), String> {
-    if window.label() != "main" {
-        let _ = window.emit("coyote-window-backgrounded", ());
+fn hide_auxiliary_window(
+    app_handle: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    let label = window.label().to_owned();
+    if label != "main" {
+        let _ = app_handle.emit_to(label.as_str(), "coyote-window-backgrounded", ());
         window.hide().map_err(command_error)?;
     }
     Ok(())
@@ -5039,8 +5178,8 @@ fn hide_auxiliary_window(window: tauri::WebviewWindow) -> Result<(), String> {
 
 fn open_preferences_in_main_window(app_handle: &tauri::AppHandle) {
     show_and_focus_main_window(app_handle);
-    if let Some(window) = app_handle.get_webview_window("main") {
-        let _ = window.emit("coyote-open-preferences", ());
+    if app_handle.get_webview_window("main").is_some() {
+        let _ = app_handle.emit_to("main", "coyote-open-preferences", ());
     }
 }
 
@@ -5056,8 +5195,8 @@ fn send_window_to_background(app_handle: &tauri::AppHandle) {
     } else {
         "coyote-window-backgrounded"
     };
+    let _ = app_handle.emit(event_name, ());
     for (_, window) in app_handle.webview_windows() {
-        let _ = window.emit(event_name, ());
         let _ = window.hide();
     }
     #[cfg(target_os = "macos")]
@@ -5127,6 +5266,13 @@ fn build_system_tray(
     let preferences_item =
         MenuItem::with_id(app, "tray_preferences", "Preferences…", true, None::<&str>)?;
     let lock_item = MenuItem::with_id(app, "tray_lock", "Lock Vault", true, None::<&str>)?;
+    let require_pw_lock_item = MenuItem::with_id(
+        app,
+        "tray_require_password_lock",
+        "Lock & Require Master Password",
+        true,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(
         app,
@@ -5142,6 +5288,7 @@ fn build_system_tray(
             &open_item,
             &preferences_item,
             &lock_item,
+            &require_pw_lock_item,
             &separator,
             &quit_item,
         ],
@@ -5172,6 +5319,14 @@ fn build_system_tray(
                 let _ = app_handle.emit("coyote-tray-locked", ());
                 std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
                     state.lock_and_scrub_on_close();
+                }));
+            }
+            "tray_require_password_lock" => {
+                let state = app_handle.state::<DesktopState>().inner().clone();
+                hide_auxiliary_windows(app_handle, true);
+                let _ = app_handle.emit("coyote-tray-locked", ());
+                std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+                    state.lock_and_require_password_on_close();
                 }));
             }
             "tray_quit" => {
@@ -5226,6 +5381,13 @@ fn build_macos_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         Some("CmdOrCtrl+Shift+Space"),
     )?;
+    let require_pw_lock_item = MenuItem::with_id(
+        app,
+        "app_require_password_lock",
+        "Lock & Require Master Password",
+        true,
+        Some("CmdOrCtrl+Alt+L"),
+    )?;
     let background_item = MenuItem::with_id(
         app,
         "app_cmd_q",
@@ -5249,6 +5411,7 @@ fn build_macos_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
             &PredefinedMenuItem::separator(app)?,
             &preferences_item,
             &quick_access_item,
+            &require_pw_lock_item,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::services(app, None)?,
             &PredefinedMenuItem::separator(app)?,
@@ -5310,6 +5473,14 @@ pub fn run() -> Result<(), tauri::Error> {
             }
             "app_quick_access" => {
                 let _ = open_or_focus_quick_access_window(app_handle);
+            }
+            "app_require_password_lock" => {
+                let state = app_handle.state::<DesktopState>().inner().clone();
+                hide_auxiliary_windows(app_handle, true);
+                let _ = app_handle.emit("coyote-tray-locked", ());
+                std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+                    state.lock_and_require_password_on_close();
+                }));
             }
             "app_cmd_q" => {
                 if app_handle.state::<DesktopState>().keep_in_background() {
@@ -5413,6 +5584,8 @@ pub fn run() -> Result<(), tauri::Error> {
             unlock_vault,
             unlock_biometric,
             lock_vault,
+            reverify_master_password,
+            set_master_password_cadence,
             list_items,
             get_item,
             add_item,
@@ -5627,6 +5800,8 @@ mod tests {
                 auto_lock_seconds: 13,
                 fixed_lock_seconds: 99,
                 lock_on_window_close: true,
+                lock_on_screen_lock: true,
+                master_password_cadence_seconds: 999,
             })
             .unwrap(),
         )

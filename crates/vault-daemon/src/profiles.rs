@@ -42,6 +42,10 @@ pub const PROFILES_FILENAME: &str = "profiles.json";
 const MAX_PROFILES_BYTES: u64 = 256 * 1024;
 const MAX_PROFILE_COUNT: usize = 256;
 
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Persistent metadata for a locally registered Coyote vault profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +56,10 @@ pub struct VaultProfileEntry {
     pub blind_channel_id: String,
     pub cache_vault_path: PathBuf,
     pub last_opened_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_password_due_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_master_password_unlock: bool,
 }
 
 /// Atomic `0600` local profile registry persisted at `state_dir/profiles.json`.
@@ -273,6 +281,25 @@ impl VaultProfileRegistry {
             .find(|entry| &entry.profile_id == profile_id)
         {
             entry.blind_channel_id = blind_channel_id;
+        }
+    }
+
+    /// Updates pre-auth Master Password requirement metadata for `profile_id`.
+    pub fn set_master_password_schedule(
+        &mut self,
+        profile_id: &Uuid,
+        due_at_unix: Option<i64>,
+        force_unlock: bool,
+    ) {
+        if let Some(entry) = self
+            .profiles
+            .iter_mut()
+            .find(|entry| &entry.profile_id == profile_id)
+        {
+            if let Some(due) = due_at_unix {
+                entry.master_password_due_at_unix = Some(due);
+            }
+            entry.force_master_password_unlock = force_unlock;
         }
     }
 }

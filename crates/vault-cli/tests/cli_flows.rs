@@ -660,6 +660,8 @@ fn write_test_registry(root: &Path) -> coyote_vault_daemon::VaultProfileEntry {
         blind_channel_id: "a".repeat(64),
         cache_vault_path: state_dir.join("vaults/profile.vault"),
         last_opened_unix: 0,
+        master_password_due_at_unix: None,
+        force_master_password_unlock: false,
     };
     let mut registry = coyote_vault_daemon::VaultProfileRegistry::default();
     registry.upsert(entry.clone());

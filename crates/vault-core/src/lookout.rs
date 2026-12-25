@@ -32,6 +32,34 @@ pub const MAX_CACHED_BREACH_ENTRIES: usize = 4096;
 /// Maximum number of breach catalog names persisted per item in [`PersistedBreachEntry`].
 pub const MAX_BREACH_NAMES_PER_ITEM: usize = 64;
 
+/// Seven-day (`1` week) periodic mandatory Master Password re-authentication cadence.
+pub const MASTER_PASSWORD_CADENCE_WEEK_SECS: u64 = 7 * 86_400;
+
+/// Thirty-day (`1` month, maximum permitted) periodic mandatory Master Password cadence.
+pub const MASTER_PASSWORD_CADENCE_MONTH_SECS: u64 = 30 * 86_400;
+
+/// Default periodic mandatory Master Password cadence (`30` days).
+pub const DEFAULT_MASTER_PASSWORD_CADENCE_SECS: u64 = MASTER_PASSWORD_CADENCE_MONTH_SECS;
+
+/// Countdown window (`2` days) before Master Password cadence expiry during which Coyote shows an
+/// unlocked advisory banner offering one-step Master Password verification.
+pub const MASTER_PASSWORD_WARNING_WINDOW_SECS: i64 = 2 * 86_400;
+
+const fn default_master_password_cadence_secs() -> u64 {
+    DEFAULT_MASTER_PASSWORD_CADENCE_SECS
+}
+
+/// Validates that a requested periodic Master Password cadence is strictly `7` days or `30` days
+/// (never disabled and never longer than one month).
+pub fn validate_master_password_cadence_secs(cadence_secs: u64) -> Result<u64, VaultError> {
+    match cadence_secs {
+        MASTER_PASSWORD_CADENCE_WEEK_SECS | MASTER_PASSWORD_CADENCE_MONTH_SECS => Ok(cadence_secs),
+        _ => Err(VaultError::Crypto(
+            "master password requirement interval must be 7 days or 30 days",
+        )),
+    }
+}
+
 pub mod bytes32_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
@@ -268,7 +296,7 @@ impl std::fmt::Debug for HarvestIncident {
 
 /// Persistent `DEK`-encrypted security posture, scan timestamps, and anti-harvesting incident log
 /// stored inside [`crate::crypto::SlotsManifest`].
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct VaultSecurityState {
     pub created_at_unix: i64,
@@ -282,6 +310,28 @@ pub struct VaultSecurityState {
     pub last_breach_audit_at_unix: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breach_cache: Vec<PersistedBreachEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_master_password_auth_unix: Option<i64>,
+    #[serde(default = "default_master_password_cadence_secs")]
+    pub master_password_cadence_secs: u64,
+}
+
+impl Default for VaultSecurityState {
+    fn default() -> Self {
+        Self {
+            created_at_unix: 0,
+            last_lookout_at_unix: None,
+            last_lookout_health_score: None,
+            last_lookout_issue_count: None,
+            lookout_nudge_snoozed_until_unix: None,
+            last_export_at_unix: None,
+            harvest_incidents: Vec::new(),
+            last_breach_audit_at_unix: None,
+            breach_cache: Vec::new(),
+            last_master_password_auth_unix: None,
+            master_password_cadence_secs: DEFAULT_MASTER_PASSWORD_CADENCE_SECS,
+        }
+    }
 }
 
 impl std::fmt::Debug for VaultSecurityState {
@@ -290,6 +340,10 @@ impl std::fmt::Debug for VaultSecurityState {
             .debug_struct("VaultSecurityState")
             .field("has_lookout_scan", &self.last_lookout_at_unix.is_some())
             .field("incident_count", &self.harvest_incidents.len())
+            .field(
+                "master_password_cadence_secs",
+                &self.master_password_cadence_secs,
+            )
             .finish()
     }
 }
@@ -307,11 +361,15 @@ impl VaultSecurityState {
             harvest_incidents: Vec::new(),
             last_breach_audit_at_unix: None,
             breach_cache: Vec::new(),
+            last_master_password_auth_unix: Some(created_at_unix),
+            master_password_cadence_secs: DEFAULT_MASTER_PASSWORD_CADENCE_SECS,
         }
     }
 
     /// Validates bounded lengths before accepting deserialized manifest state.
     pub fn validate(&self) -> Result<(), VaultError> {
+        validate_master_password_cadence_secs(self.master_password_cadence_secs)
+            .map_err(|_| VaultError::AuthenticationFailed)?;
         if self.harvest_incidents.len() > MAX_RECORDED_HARVEST_INCIDENTS
             || self.breach_cache.len() > MAX_CACHED_BREACH_ENTRIES
         {
@@ -346,6 +404,32 @@ impl VaultSecurityState {
             }
         }
         Ok(())
+    }
+
+    /// Returns the baseline Unix timestamp of the most recent verified human Master Password
+    /// authentication (falling back to `created_at_unix`).
+    pub fn effective_master_password_baseline_unix(&self) -> i64 {
+        self.last_master_password_auth_unix
+            .unwrap_or(self.created_at_unix)
+    }
+
+    /// Computes the Unix timestamp at which human Master Password authentication becomes mandatory.
+    pub fn master_password_due_at_unix(&self) -> i64 {
+        let cadence = i64::try_from(self.master_password_cadence_secs)
+            .unwrap_or(i64::try_from(DEFAULT_MASTER_PASSWORD_CADENCE_SECS).unwrap_or(2_592_000));
+        self.effective_master_password_baseline_unix()
+            .saturating_add(cadence)
+    }
+
+    /// Returns `true` when the periodic Master Password deadline has arrived (`now_unix >= due_at`).
+    pub fn is_master_password_overdue(&self, now_unix: i64) -> bool {
+        now_unix >= self.master_password_due_at_unix()
+    }
+
+    /// Returns `true` when `<= 2` days remain before Master Password re-authentication is required.
+    pub fn is_master_password_warning_due(&self, now_unix: i64) -> bool {
+        let remaining = self.master_password_due_at_unix().saturating_sub(now_unix);
+        remaining <= MASTER_PASSWORD_WARNING_WINDOW_SECS
     }
 
     /// Returns `true` when the vault holds at least one active item, 6 months (`180` days) have

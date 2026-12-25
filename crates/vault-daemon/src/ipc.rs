@@ -375,8 +375,14 @@ impl DaemonServer {
                         timer_inner.signal_shutdown();
                         return;
                     }
-                    if let Ok(mut session) = timer_inner.session.lock() {
+                    let pending_forced = if let Ok(mut session) = timer_inner.session.lock() {
                         session.enforce_timeouts(Instant::now());
+                        session.take_pending_forced_password_profiles()
+                    } else {
+                        Vec::new()
+                    };
+                    if !pending_forced.is_empty() {
+                        persist_forced_password_profiles(&timer_inner.state_dir, &pending_forced);
                     }
                 }
             })
@@ -1261,6 +1267,8 @@ fn process_request(
             | DaemonRequest::SnoozeLookoutNudge
             | DaemonRequest::AcknowledgeHarvestIncident { .. }
             | DaemonRequest::ExportVaultToPath { .. }
+            | DaemonRequest::ReverifyMasterPassword { .. }
+            | DaemonRequest::SetMasterPasswordCadence { .. }
     );
     let shared_mutation = if local_mutation {
         shared_folder_mutation(inner, &request, now)?
@@ -1335,6 +1343,12 @@ fn process_request(
                 status.last_lookout_issue_count = security_state.last_lookout_issue_count;
                 status.lookout_scan_overdue =
                     security_state.is_lookout_overdue(now_unix, active_item_count);
+                status.master_password_cadence_secs =
+                    Some(security_state.master_password_cadence_secs);
+                status.master_password_due_at_unix =
+                    Some(security_state.master_password_due_at_unix());
+                status.master_password_warning_due =
+                    security_state.is_master_password_warning_due(now_unix);
                 status.unacknowledged_harvest_incidents = security_state
                     .harvest_incidents
                     .iter()
@@ -1455,6 +1469,30 @@ fn process_request(
                 state: lock_session(inner)?.lock(hard, now),
             })
         }
+        DaemonRequest::LockRequireMasterPassword => {
+            inner.breach_coordinator.request_cancel();
+            let fallback_pid = VaultProfileRegistry::load(&inner.state_dir)
+                .ok()
+                .and_then(|reg| reg.most_recent().map(|entry| entry.profile_id));
+            let (state, locked_pid) =
+                lock_session(inner)?.lock_requiring_master_password(fallback_pid, now);
+            if let Some(pid) = locked_pid {
+                persist_forced_password_profiles(&inner.state_dir, &[pid]);
+            }
+            Ok(DaemonResponse::Locked { state })
+        }
+        DaemonRequest::ReverifyMasterPassword { ref current } => {
+            Ok(reverify_master_password(inner, current, now)?)
+        }
+        DaemonRequest::SetMasterPasswordCadence {
+            cadence_secs,
+            ref current,
+        } => Ok(set_master_password_cadence(
+            inner,
+            cadence_secs,
+            current.as_ref(),
+            now,
+        )?),
         DaemonRequest::SetSoftLockPolicy { allow_soft_lock } => {
             lock_session(inner)?.set_soft_lock_policy(allow_soft_lock);
             Ok(DaemonResponse::Ack)
@@ -1462,17 +1500,25 @@ fn process_request(
         DaemonRequest::SetSessionTimeouts {
             idle_timeout_secs,
             max_lifetime_secs,
+            lock_on_screen_lock,
         } => {
             if (idle_timeout_secs != 0 && !(15..=86_400 * 7).contains(&idle_timeout_secs))
                 || (max_lifetime_secs != 0 && !(60..=86_400 * 30).contains(&max_lifetime_secs))
             {
                 return Err(VaultError::Crypto("invalid session timeout bounds").into());
             }
-            lock_session(inner)?.set_session_timeouts(
+            let mut session = lock_session(inner)?;
+            session.set_lock_on_screen_lock(lock_on_screen_lock, now);
+            session.set_session_timeouts(
                 Duration::from_secs(idle_timeout_secs),
                 Duration::from_secs(max_lifetime_secs),
                 now,
             );
+            let pending = session.take_pending_forced_password_profiles();
+            drop(session);
+            if !pending.is_empty() {
+                persist_forced_password_profiles(&inner.state_dir, &pending);
+            }
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::SetDistressPin {
@@ -2595,6 +2641,7 @@ fn inspect_profile(
                 password_only_yubikey: false,
                 has_yubikey_slot: false,
                 has_fido2_slot: false,
+                master_password_required: false,
             },
         });
     };
@@ -2622,6 +2669,10 @@ fn inspect_profile(
             })
     })
     .and_then(|path| fs::canonicalize(&path).ok().or(Some(path)));
+    let now_unix = current_unix_seconds().ok();
+    let master_password_required = lock_session(inner)
+        .ok()
+        .is_some_and(|session| session.is_profile_master_password_required(&profile, now_unix));
     let mut inspection = VaultInspectionView {
         profile_id: Some(profile.profile_id),
         display_name: Some(profile.display_name),
@@ -2642,6 +2693,7 @@ fn inspect_profile(
         password_only_yubikey: false,
         has_yubikey_slot: false,
         has_fido2_slot: false,
+        master_password_required,
     };
     if vault_exists && let Ok(slots) = Vault::inspect_preauth_slots(&resolved_vault_path) {
         inspection.valid_vault = true;
@@ -2763,10 +2815,15 @@ fn unlock_with_factors(
         target_slot_id,
         now,
     )?;
-    let mut updated_profile = profile;
+    let mut updated_profile = lock_session(inner)?.active_profile(now).unwrap_or(profile);
     if let Ok(now_unix) = current_unix_seconds() {
         let mut reg = VaultProfileRegistry::load(&inner.state_dir).unwrap_or_default();
         reg.touch_opened(&updated_profile.profile_id, now_unix);
+        reg.set_master_password_schedule(
+            &updated_profile.profile_id,
+            updated_profile.master_password_due_at_unix,
+            false,
+        );
         if let Some(saved) = reg.get(&updated_profile.profile_id) {
             updated_profile = saved.clone();
         }
@@ -2805,7 +2862,7 @@ fn unlock_with_biometric(
                 soft = false;
             }
         }
-        if soft {
+        let outcome = if soft {
             session.biometric_resume(
                 &profile.profile_id,
                 slot_id,
@@ -2814,7 +2871,7 @@ fn unlock_with_biometric(
                     .as_ref()
                     .map(|pin| SensitiveString::new(pin.as_str())),
                 now,
-            )?
+            )
         } else {
             session.unlock_with_biometric(
                 profile.clone(),
@@ -2824,13 +2881,24 @@ fn unlock_with_biometric(
                     .as_ref()
                     .map(|pin| SensitiveString::new(pin.as_str())),
                 now,
-            )?
+            )
+        };
+        let pending = session.take_pending_forced_password_profiles();
+        drop(session);
+        if !pending.is_empty() {
+            persist_forced_password_profiles(&inner.state_dir, &pending);
         }
+        outcome?
     };
-    let mut updated_profile = profile;
+    let mut updated_profile = lock_session(inner)?.active_profile(now).unwrap_or(profile);
     if let Ok(now_unix) = current_unix_seconds() {
         let mut reg = VaultProfileRegistry::load(&inner.state_dir).unwrap_or_default();
         reg.touch_opened(&updated_profile.profile_id, now_unix);
+        reg.set_master_password_schedule(
+            &updated_profile.profile_id,
+            updated_profile.master_password_due_at_unix,
+            false,
+        );
         if let Some(saved) = reg.get(&updated_profile.profile_id) {
             updated_profile = saved.clone();
         }
@@ -3344,6 +3412,7 @@ fn create_vault(
         flush_profile_before_switch(inner, Some(profile_id), now)?;
 
         let now_unix = current_unix_seconds()?;
+        let due_at = vault.record_master_password_verified(now_unix)?;
         let entry = VaultProfileEntry {
             profile_id,
             display_name,
@@ -3351,6 +3420,8 @@ fn create_vault(
             blind_channel_id: channel_hex,
             cache_vault_path: vault_path.clone(),
             last_opened_unix: now_unix,
+            master_password_due_at_unix: Some(due_at),
+            force_master_password_unlock: false,
         };
         registry.upsert(entry.clone());
         registry.save(&inner.state_dir)?;
@@ -3773,9 +3844,12 @@ fn rotate_master_password(
         .or(prepared.default_keyfile.as_ref())
         .ok_or(VaultError::AuthenticationFailed)?;
     let mut session = lock_session(inner)?;
+    let now_unix = current_unix_seconds()?;
+    let active_pid = session.active_profile(now)?.profile_id;
+    let mut refreshed_due = None;
     let result = session.with_vault_mut(now, |vault| {
         let password = SecretString::from(new_password.as_str().to_owned());
-        vault.rotate_slot_credentials(
+        let rotated = vault.rotate_slot_credentials(
             UnlockFactors {
                 master_password: &prepared.password,
                 keyfile_factor: current_keyfile,
@@ -3792,14 +3866,25 @@ fn rotate_master_password(
                     .map(|config| (config, prepared.provider.as_ref())),
                 kdf_params: fresh_kdf_params(inner)?,
             },
-        )
+        )?;
+        refreshed_due = Some(vault.record_master_password_verified(now_unix)?);
+        Ok(rotated)
     });
     if result.is_ok() {
         session.clear_soft_capsule();
+        if let Some(due_at) = refreshed_due {
+            session.update_active_master_password_due(due_at);
+        }
     }
     let rotation = result?;
     let slot_id = rotation.slot_id;
     drop(session);
+    if let Some(due_at) = refreshed_due
+        && let Ok(mut reg) = VaultProfileRegistry::load(&inner.state_dir)
+    {
+        reg.set_master_password_schedule(&active_pid, Some(due_at), false);
+        let _ = reg.save(&inner.state_dir);
+    }
     if let Ok(_sync_guard) = lock_sync(inner)
         && let Err(error) = flush_sync_capsule(inner, now, false)
         && let Ok(mut slot) = inner.last_sync_error.lock()
@@ -3807,6 +3892,96 @@ fn rotate_master_password(
         *slot = Some(error.to_string());
     }
     Ok(DaemonResponse::PasswordRotated { slot_id })
+}
+
+fn persist_forced_password_profiles(state_dir: &Path, profile_ids: &[Uuid]) {
+    if profile_ids.is_empty() {
+        return;
+    }
+    let Ok(mut registry) = VaultProfileRegistry::load(state_dir) else {
+        return;
+    };
+    let mut dirty = false;
+    for pid in profile_ids {
+        if let Some(existing) = registry.get(pid)
+            && !existing.force_master_password_unlock
+        {
+            registry.set_master_password_schedule(pid, None, true);
+            dirty = true;
+        }
+    }
+    if dirty {
+        let _ = registry.save(state_dir);
+    }
+}
+
+fn reverify_master_password(
+    inner: &Arc<ServerInner>,
+    current: &FactorCredentials,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let now_unix = current_unix_seconds()?;
+    let mut session = lock_session(inner)?;
+    let profile_id = session.active_profile(now)?.profile_id;
+    let due_at =
+        session.with_vault_mut(now, |vault| vault.record_master_password_verified(now_unix))?;
+    session.update_active_master_password_due(due_at);
+    drop(session);
+    if let Ok(mut registry) = VaultProfileRegistry::load(&inner.state_dir) {
+        registry.set_master_password_schedule(&profile_id, Some(due_at), false);
+        let _ = registry.save(&inner.state_dir);
+    }
+    Ok(DaemonResponse::Ack)
+}
+
+fn set_master_password_cadence(
+    inner: &Arc<ServerInner>,
+    cadence_secs: u64,
+    current: Option<&FactorCredentials>,
+    now: Instant,
+) -> Result<DaemonResponse, RequestError> {
+    let validated =
+        coyote_vault_core::lookout::validate_master_password_cadence_secs(cadence_secs)?;
+    let now_unix = current_unix_seconds()?;
+    let (profile_id, existing) = {
+        let mut session = lock_session(inner)?;
+        let pid = session.active_profile(now)?.profile_id;
+        let sec = session.with_vault(now, Vault::security_state)?;
+        (pid, sec)
+    };
+    let lengthening = validated > existing.master_password_cadence_secs;
+    let projected_due = existing
+        .effective_master_password_baseline_unix()
+        .saturating_add(i64::try_from(validated).unwrap_or(2_592_000));
+    let would_expire_now = now_unix >= projected_due;
+
+    let verified_now = if let Some(creds) = current {
+        let _verified = verify_human_credentials_for_security_op(inner, creds, now)?;
+        true
+    } else if lengthening || would_expire_now {
+        return Err(RequestError::StepUpRequired(
+            "Confirm your Master Password to update the periodic Master Password schedule.",
+        ));
+    } else {
+        false
+    };
+
+    let mut session = lock_session(inner)?;
+    let due_at = session.with_vault_mut(now, |vault| {
+        if verified_now {
+            let _ = vault.record_master_password_verified(now_unix)?;
+        }
+        vault.set_master_password_cadence(validated)
+    })?;
+    session.update_active_master_password_due(due_at);
+    drop(session);
+
+    if let Ok(mut registry) = VaultProfileRegistry::load(&inner.state_dir) {
+        registry.set_master_password_schedule(&profile_id, Some(due_at), false);
+        let _ = registry.save(&inner.state_dir);
+    }
+    Ok(DaemonResponse::Ack)
 }
 
 fn revoke_slot(
@@ -4950,6 +5125,7 @@ fn connect_vault_data_folder(
     }
 
     let now_unix = current_unix_seconds()?;
+    let due_at = vault.record_master_password_verified(now_unix)?;
     let entry = VaultProfileEntry {
         profile_id,
         display_name,
@@ -4957,6 +5133,8 @@ fn connect_vault_data_folder(
         blind_channel_id: channel_hex,
         cache_vault_path: target_cache_path.clone(),
         last_opened_unix: now_unix,
+        master_password_due_at_unix: Some(due_at),
+        force_master_password_unlock: false,
     };
     registry.upsert(entry.clone());
     registry.save(&inner.state_dir)?;

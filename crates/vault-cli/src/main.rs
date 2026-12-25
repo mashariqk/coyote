@@ -662,6 +662,8 @@ enum DaemonCommand {
     Lock {
         #[arg(long)]
         hard: bool,
+        #[arg(long)]
+        require_password: bool,
     },
     Stop,
     List {
@@ -1580,6 +1582,13 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                         "Advisory: Full Lookout checkup recommended (last scan over 6 months ago; run `coyote lookout`)."
                     );
                 }
+                if status.master_password_warning_due
+                    && let Some(due_at) = status.master_password_due_at_unix
+                {
+                    println!(
+                        "Advisory: Periodic Master Password verification due by unix timestamp {due_at}."
+                    );
+                }
             }
             Ok(())
         }
@@ -1651,10 +1660,16 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        DaemonCommand::Lock { hard } => {
-            if let DaemonResponse::Locked { state } =
-                client.request_detailed(&DaemonRequest::Lock { hard: *hard })?
-            {
+        DaemonCommand::Lock {
+            hard,
+            require_password,
+        } => {
+            let req = if *require_password {
+                DaemonRequest::LockRequireMasterPassword
+            } else {
+                DaemonRequest::Lock { hard: *hard }
+            };
+            if let DaemonResponse::Locked { state } = client.request_detailed(&req)? {
                 println!("State: {state:?}");
             }
             Ok(())
@@ -2894,13 +2909,17 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
         return Err(error);
     }
 
+    let now_unix = current_unix_seconds()?;
+    let due_at = vault.record_master_password_verified(now_unix)?;
     let entry = VaultProfileEntry {
         profile_id,
         display_name: display_name.clone(),
         data_dir: canonical_data_dir.clone(),
         blind_channel_id: channel_hex,
         cache_vault_path: target_cache_path.clone(),
-        last_opened_unix: current_unix_seconds()?,
+        last_opened_unix: now_unix,
+        master_password_due_at_unix: Some(due_at),
+        force_master_password_unlock: false,
     };
     registry.upsert(entry);
     registry.save(&state_dir)?;
@@ -3471,13 +3490,17 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
         }
 
         let recovery_qr = seal_recovery_seed(&vault.recovery_seed()?)?;
+        let now_unix = current_unix_seconds()?;
+        let due_at = vault.record_master_password_verified(now_unix)?;
         let entry = VaultProfileEntry {
             profile_id,
             display_name: display_name.clone(),
             data_dir: canonical_data_dir.clone(),
             blind_channel_id: channel_hex,
             cache_vault_path: vault_path.clone(),
-            last_opened_unix: current_unix_seconds()?,
+            last_opened_unix: now_unix,
+            master_password_due_at_unix: Some(due_at),
+            force_master_password_unlock: false,
         };
         registry.upsert(entry);
         registry.save(&state_dir)?;
