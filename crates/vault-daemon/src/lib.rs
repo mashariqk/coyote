@@ -20,6 +20,7 @@ pub mod distress;
 pub mod export_vault;
 pub mod hardware;
 pub mod import_1pux;
+pub mod import_kdbx;
 pub mod integrations;
 pub mod ipc;
 pub mod keychain;
@@ -36,8 +37,9 @@ pub use profiles::{VaultProfileEntry, VaultProfileRegistry};
 pub use protocol::{
     ActivitySnapshotView, BreachAuditPhase, BreachAuditStatusView, DaemonErrorKind, DaemonRequest,
     DaemonResponse, DaemonStatus, ExportFormat, ExportVaultReportView, IntegrationCapabilities,
-    ItemBreachFindingView, LockReasonView, MAX_ACTIVITY_WATCH_TIMEOUT_MS, ProviderMode,
-    RandomAliasKind, SessionState, StepUpAuth, VaultProfileView, extract_valid_recovery_qr,
+    ItemBreachFindingView, KdbxImportReportView, LockReasonView, MAX_ACTIVITY_WATCH_TIMEOUT_MS,
+    ProviderMode, RandomAliasKind, SessionState, StepUpAuth, VaultProfileView,
+    extract_valid_recovery_qr,
 };
 pub use secrecy;
 pub use serde;

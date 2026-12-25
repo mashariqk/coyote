@@ -246,6 +246,7 @@ struct KeySlot {
 
 pub type EntryWithAttachments = (VaultRecord, Vec<(String, Zeroizing<Vec<u8>>)>);
 pub type PreparedImportEntry = (Uuid, VaultRecord, Vec<(String, Zeroizing<Vec<u8>>)>);
+pub type ImportedBatchIds = (Vec<Uuid>, Vec<Uuid>, Vec<Uuid>);
 
 pub struct CredentialRotation {
     pub slot_id: Uuid,
@@ -2743,7 +2744,42 @@ impl Vault {
         &mut self,
         entries: &[PreparedImportEntry],
     ) -> Result<(Vec<Uuid>, Vec<Uuid>), VaultError> {
+        let (_, item_ids, file_ids) = self.import_prepared_entries_with_folders(&[], entries)?;
+        Ok((item_ids, file_ids))
+    }
+
+    pub fn import_prepared_entries_with_folders(
+        &mut self,
+        folders: &[(Uuid, String)],
+        entries: &[PreparedImportEntry],
+    ) -> Result<ImportedBatchIds, VaultError> {
+        self.ensure_chaff_loaded()?;
+        let existing_folders = self.list_personal_folders()?;
         let mut unique_ids = std::collections::BTreeSet::new();
+        let mut planned_folder_ids = std::collections::BTreeSet::new();
+        let mut seen_folder_names = existing_folders
+            .iter()
+            .map(|folder| folder.name.to_ascii_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        for (folder_id, name) in folders {
+            validate_personal_folder_name(name)?;
+            let row_key = canonical_record_row_id(folder_id);
+            let collision = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_items WHERE id = ?1)",
+                params![row_key.as_ref()],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !unique_ids.insert(*folder_id)
+                || *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+                || collision
+            {
+                return Err(VaultError::Crypto("imported folder UUID collision"));
+            }
+            if !seen_folder_names.insert(name.to_ascii_lowercase()) {
+                return Err(VaultError::Crypto("personal folder name already exists"));
+            }
+            planned_folder_ids.insert(*folder_id);
+        }
         for (item_id, record, attachments) in entries {
             let row_key = canonical_record_row_id(item_id);
             let collision = self.conn.query_row(
@@ -2762,29 +2798,83 @@ impl Vault {
             }
             record.validate_real_payload()?;
             self.validate_folder_id(record.folder_id)?;
-            self.validate_personal_folder_id(record.personal_folder_id)?;
+            if let Some(personal_folder_id) = record.personal_folder_id
+                && !planned_folder_ids.contains(&personal_folder_id)
+            {
+                self.personal_folder_record(&personal_folder_id)?;
+            }
         }
         let incoming_files: usize = entries
             .iter()
             .map(|(_, _, attachments)| attachments.len())
             .sum();
+        let mut staged_clock = self.clock.clone();
+        let mut staged_folder_clocks = self.folder_clocks.clone();
+        let now_unix = current_unix_time()?;
+        let mut prepared_folders = Vec::with_capacity(folders.len());
+        for (folder_id, name) in folders {
+            let tick =
+                next_hlc_tick_from_clocks(&mut staged_clock, &mut staged_folder_clocks, None)?;
+            let folder_record = VaultRecord {
+                kind: RecordKind::PersonalFolder,
+                revision: 1,
+                title: name.clone(),
+                username: String::new(),
+                password: String::new(),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: HlcTimestamp::default(),
+                url: None,
+                notes: None,
+                updated_at_unix: now_unix,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+                hlc: tick,
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+            };
+            validate_wire_record(folder_id, &folder_record)
+                .map_err(|_| VaultError::Crypto("invalid imported folder record"))?;
+            prepared_folders.push((*folder_id, folder_record));
+        }
         let mut prepared_entries = Vec::with_capacity(entries.len());
         let mut prepared_files = Vec::new();
         for (item_id, record, attachments) in entries {
             let item_id = *item_id;
             let mut item = record.clone();
             item.revision = 1;
-            item.hlc = self.next_hlc_tick_scoped(record.folder_id)?;
+            item.hlc = next_hlc_tick_from_clocks(
+                &mut staged_clock,
+                &mut staged_folder_clocks,
+                record.folder_id,
+            )?;
             item.clocks = None;
+            validate_wire_record(&item_id, &item)
+                .map_err(|_| VaultError::Crypto("invalid imported item record"))?;
             prepared_entries.push((item_id, item));
             for (filename, bytes) in attachments {
                 validate_filename(filename)?;
                 let file_id = generate_uuid()?;
+                if !unique_ids.insert(file_id) || file_id == INTEGRATION_SETTINGS_RECORD_ID {
+                    return Err(VaultError::Crypto("imported file UUID collision"));
+                }
                 let sealed = seal_file_chunks(&self.subkeys.attachment_key, &file_id, bytes)?;
                 let block_ids = sealed.block_ids;
                 let envelopes = sealed.envelopes;
                 let sha384 = sealed.sha384;
-                let tick = self.next_hlc_tick_scoped(record.folder_id)?;
+                let tick = next_hlc_tick_from_clocks(
+                    &mut staged_clock,
+                    &mut staged_folder_clocks,
+                    record.folder_id,
+                )?;
                 let file = VaultRecord {
                     kind: RecordKind::File,
                     revision: 1,
@@ -2821,6 +2911,8 @@ impl Vault {
                     }),
                     integration_settings: None,
                 };
+                validate_wire_record(&file_id, &file)
+                    .map_err(|_| VaultError::Crypto("invalid imported attachment record"))?;
                 prepared_files.push((file_id, file, block_ids, envelopes));
             }
         }
@@ -2841,7 +2933,8 @@ impl Vault {
         let current_non_chaff = scanned.index.len();
         let current_total = current_non_chaff + scanned.chaff.len();
         let new_non_chaff = current_non_chaff
-            .checked_add(entries.len())
+            .checked_add(prepared_folders.len())
+            .and_then(|count| count.checked_add(entries.len()))
             .and_then(|count| count.checked_add(incoming_files))
             .ok_or(VaultError::Crypto("item count overflow"))?;
         let target_total = quantized_total(new_non_chaff, current_total)?;
@@ -2849,9 +2942,20 @@ impl Vault {
             .checked_sub(new_non_chaff)
             .ok_or(VaultError::Crypto("item count overflow"))?;
         let mut next_chaff = scanned.chaff;
-        let mut item_ids = Vec::new();
-        let mut file_ids = Vec::new();
-        let mut dirty_ids = Vec::with_capacity(entries.len() + incoming_files);
+        let mut folder_ids = Vec::with_capacity(prepared_folders.len());
+        let mut item_ids = Vec::with_capacity(prepared_entries.len());
+        let mut file_ids = Vec::with_capacity(prepared_files.len());
+        let mut dirty_ids = Vec::with_capacity(
+            prepared_folders
+                .len()
+                .saturating_add(entries.len())
+                .saturating_add(incoming_files),
+        );
+        for (id, record) in prepared_folders {
+            write_record_row(&transaction, keys, &id, &record, false, false)?;
+            folder_ids.push(id);
+            dirty_ids.push(id);
+        }
         for (id, record) in prepared_entries {
             write_record_row(&transaction, keys, &id, &record, false, false)?;
             item_ids.push(id);
@@ -2881,8 +2985,10 @@ impl Vault {
         }
         transaction.commit()?;
         checkpoint(&self.conn)?;
+        self.clock = staged_clock;
+        self.folder_clocks = staged_folder_clocks;
         self.set_chaff_snapshot(next_chaff)?;
-        Ok((item_ids, file_ids))
+        Ok((folder_ids, item_ids, file_ids))
     }
 
     fn file_record(&self, file_id: &Uuid) -> Result<VaultRecord, VaultError> {
@@ -4470,6 +4576,9 @@ fn insert_or_update_remote_record_row(
     record: &VaultRecord,
     update: bool,
 ) -> Result<(), VaultError> {
+    if record.kind != RecordKind::Chaff {
+        validate_wire_record(id, record)?;
+    }
     write_record_row(conn, keys, id, record, update, false)
 }
 
@@ -4481,6 +4590,10 @@ fn write_record_row(
     update: bool,
     track_dirty: bool,
 ) -> Result<(), VaultError> {
+    if record.kind != RecordKind::Chaff {
+        validate_wire_record(id, record)
+            .map_err(|_| VaultError::Crypto("invalid vault record payload"))?;
+    }
     let envelope = encrypt_record(keys.record(), id, record)?;
     let row_key = canonical_record_row_id(id);
     let changed = if update {

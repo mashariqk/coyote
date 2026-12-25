@@ -702,8 +702,15 @@ fn test_frontend_module_structure_and_consumer_features() {
         "create_custom_alias",
         "start_breach_audit",
         "cancel_breach_audit",
+        "import_kdbx",
     ] {
         assert!(app.contains(feature), "missing frontend feature: {feature}");
+    }
+    for forbidden_sl_placeholder in ["Provider default mailbox", "Load Mailboxes"] {
+        assert!(
+            !html.contains(forbidden_sl_placeholder) && !app.contains(forbidden_sl_placeholder),
+            "regressed SimpleLogin placeholder/button copy: {forbidden_sl_placeholder}"
+        );
     }
     for id in [
         "item-inspector",
@@ -729,6 +736,8 @@ fn test_frontend_module_structure_and_consumer_features() {
         "sort-files",
         "alias-popover",
         "integrations-preferences-card",
+        "pref-sl-mailbox-row",
+        "import-kdbx-modal",
         "check-data-breaches",
         "breach-audit-pill",
     ] {
@@ -790,14 +799,14 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
     )));
     assert!(cli_manifest.contains(&format!(
-        "coyote-vault-daemon = {{ path = \"../vault-daemon\", version = \"{workspace_version}\" }}"
+        "coyote-vault-daemon = {{ path = \"../vault-daemon\", version = \"{workspace_version}\", default-features = false }}"
     )));
     let desktop_manifest =
         fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
     assert!(desktop_manifest.contains(&format!("version = \"{workspace_version}\"")));
     assert!(desktop_manifest.contains("\"custom-protocol\""));
     assert!(desktop_manifest.contains(&format!(
-        "coyote-vault-daemon = {{ path = \"../../../crates/vault-daemon\", version = \"{workspace_version}\" }}"
+        "coyote-vault-daemon = {{ path = \"../../../crates/vault-daemon\", version = \"{workspace_version}\", default-features = false }}"
     )));
     let desktop_config =
         fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/tauri.conf.json")).unwrap();

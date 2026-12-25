@@ -7377,3 +7377,89 @@ fn shared_folder_fek_commitment_tamper_fails_closed() -> Result<(), VaultError> 
     assert_authentication_failed(bob.merge_shared_folder_bundle(&exported));
     Ok(())
 }
+
+#[test]
+fn atomic_import_with_folders_rolls_back_on_invalid_entry_and_preserves_cold_unlock()
+-> Result<(), VaultError> {
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let path = dir.path().join("atomic-import-rollback.vault");
+    let (mut vault, raw_key) = init_result_vault(&path, OLD_PASSWORD)?;
+    let existing_id = vault.add_item(&record("Baseline Item", "alice", "baseline-secret-123"))?;
+
+    let planned_folder_id = Uuid::new_v4();
+    let folders = vec![(planned_folder_id, "Imported Engineering".to_owned())];
+    let mut valid_item = record("Valid Imported Login", "bob", "imported-secret-456");
+    valid_item.personal_folder_id = Some(planned_folder_id);
+
+    // Second item carries an invalid attachment filename containing a path separator, which must
+    // abort and roll back the ENTIRE batch (including `Imported Engineering` and `Valid Imported Login`)
+    // without poisoning `Vault::open` or `list_summaries()`.
+    let bad_item = record("Bad Attachment Login", "eve", "bad-secret-789");
+    let batch = vec![
+        (
+            Uuid::new_v4(),
+            valid_item,
+            vec![("ok.txt".to_owned(), Zeroizing::new(b"hello".to_vec()))],
+        ),
+        (
+            Uuid::new_v4(),
+            bad_item,
+            vec![("../escape.txt".to_owned(), Zeroizing::new(b"nope".to_vec()))],
+        ),
+    ];
+    let err = vault.import_prepared_entries_with_folders(&folders, &batch);
+    assert!(err.is_err());
+    assert!(!matches!(err, Err(VaultError::AuthenticationFailed)));
+    assert!(vault.list_personal_folders()?.is_empty());
+    assert_eq!(vault.list_summaries()?.len(), 1);
+    assert!(vault.list_files()?.is_empty());
+    drop(vault);
+
+    // Cold reopen + full metadata scan must succeed cleanly with zero orphaned state.
+    let reopened = open_vault(&path, OLD_PASSWORD, &raw_key)?;
+    let summaries = reopened.list_summaries()?;
+    assert_eq!(summaries.len(), 1);
+    assert!(summaries.iter().any(|item| item.id == existing_id));
+    assert!(reopened.list_personal_folders()?.is_empty());
+    assert!(reopened.list_files()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn oversized_dirty_delta_batch_splits_across_multiple_valid_sync_commits() -> Result<(), VaultError>
+{
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let path_a = dir.path().join("split-delta-a.vault");
+    let path_b = dir.path().join("split-delta-b.vault");
+    let (mut vault_a, _key_a) = init_result_vault(&path_a, OLD_PASSWORD)?;
+    let (mut vault_b, _key_b) = bootstrap_peer_vault(&mut vault_a, &path_b, OLD_PASSWORD)?;
+    if let Some(pending) = vault_a.pending_sync_capsule()? {
+        vault_a.commit_pending_sync_capsule(&pending)?;
+    }
+
+    // 40 items * ~950 KiB incompressible random-hex passwords = ~38 MiB > MAX_DELTA_OP_BYTES (32 MiB),
+    // forcing `export_sync_delta` to adaptively split into >= 2 valid delta batches.
+    let mut entries = Vec::with_capacity(40);
+    for idx in 0..40usize {
+        let mut raw_pw = vec![0u8; 480_000];
+        getrandom::fill(raw_pw.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+        let hex_pw = coyote_vault_core::sync::hex_lower(&raw_pw);
+        let rec = record(&format!("Large Secret #{idx}"), "bulk-user", &hex_pw);
+        entries.push((Uuid::new_v4(), rec, Vec::new()));
+    }
+    vault_a.import_prepared_entries(&entries)?;
+
+    let mut batch_count = 0usize;
+    let empty_blobs = std::collections::BTreeMap::new();
+    while let Some(delta) = vault_a.export_sync_delta()? {
+        batch_count = batch_count.saturating_add(1);
+        vault_b.merge_sync_frames(&delta.frames, &empty_blobs)?;
+        vault_a.commit_sync_delta(&delta.token)?;
+    }
+    assert!(
+        batch_count >= 2,
+        "38 MiB dirty set must split into >= 2 bounded delta batches (got {batch_count})"
+    );
+    assert_eq!(vault_b.list_summaries()?.len(), 40);
+    Ok(())
+}

@@ -93,7 +93,7 @@ bash scripts/package-linux-deb.sh --build
 
 ## Why Coyote Over KeePass (`.kdbx`)?
 
-KeePass (KDBX 4.x / KeePassXC) is battle-tested and widely supported, and Coyote ships with a built-in `.kdbx` importer (`coyote import-kdbx`) for seamless migration (including OTP fields and attachments up to 12 MB). Architecturally, Coyote addresses several structural limitations of the `.kdbx` format:
+KeePass (KDBX 4.x / KeePassXC) is battle-tested and widely supported, and Coyote ships with a built-in `.kdbx` v3/v4 importer in both the Desktop app (`Preferences -> Import & Export`) and the CLI (`coyote import-kdbx`) for seamless migration (including groups, OTP fields, custom attributes, history, and attachments up to 12 MB). Architecturally, Coyote addresses several structural limitations of the `.kdbx` format:
 
 | Layer | KeePass (`.kdbx` 4.x) | Coyote (`.vault` v1) |
 | :--- | :--- | :--- |

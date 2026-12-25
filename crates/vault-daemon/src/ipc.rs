@@ -815,6 +815,34 @@ impl DaemonClient {
         })
     }
 
+    pub fn probe_liveness(
+        runtime_dir: &Path,
+        timeout: Duration,
+    ) -> Result<(Self, String, u32), VaultError> {
+        let client = Self::connect(runtime_dir)?;
+        let mut channel = client.open_channel_with_timeout(timeout, timeout)?;
+        channel.send_request(0, &DaemonRequest::Ping)?;
+        let envelope = read_frame_bounded(&mut channel.stream, MAX_IPC_FRAME_BYTES, Some(timeout))?
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let plaintext = aead_open_with_subkey(
+            channel.ipc_key.expose(),
+            RESPONSE_SUBKEY,
+            &envelope,
+            &frame_aad(RESPONSE_AAD, &channel.connection_id, 0),
+        )?;
+        let response: DaemonResponse =
+            serde_json::from_slice(&plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
+        if let DaemonResponse::Pong {
+            ref daemon_version,
+            protocol_revision,
+        } = response
+        {
+            Ok((client, daemon_version.clone(), protocol_revision))
+        } else {
+            Err(VaultError::AuthenticationFailed)
+        }
+    }
+
     pub fn probe_status(
         runtime_dir: &Path,
         timeout: Duration,
@@ -1219,6 +1247,12 @@ fn process_request(
     inner: &Arc<ServerInner>,
     request: DaemonRequest,
 ) -> Result<DaemonResponse, RequestError> {
+    if matches!(&request, DaemonRequest::Ping) {
+        return Ok(DaemonResponse::Pong {
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_revision: crate::protocol::DAEMON_PROTOCOL_REVISION,
+        });
+    }
     let now = Instant::now();
     let local_mutation = request_mutates_vault(&request);
     let local_posture_mutation = matches!(
@@ -1244,6 +1278,10 @@ fn process_request(
         inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
     }
     let response: Result<DaemonResponse, RequestError> = match request {
+        DaemonRequest::Ping => Ok(DaemonResponse::Pong {
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_revision: crate::protocol::DAEMON_PROTOCOL_REVISION,
+        }),
         DaemonRequest::Status => {
             let mut status = lock_session(inner)?.status_without_item_scan(now);
             status.relay_helper_available = crate::sync_transport::locate_verified_relay_helper(
@@ -2290,6 +2328,35 @@ fn process_request(
                 )
             })?;
             Ok(DaemonResponse::OnePuxImported { report })
+        }
+        DaemonRequest::ImportKdbxFromPath {
+            ref input_path,
+            ref kdbx_password,
+            ref keyfile_path,
+            include_recycle_bin,
+            create_group_folders,
+            dry_run,
+        } => {
+            lock_session(inner)?.with_vault(now, |_| Ok(()))?;
+            let input_path = validate_kdbx_input(inner, input_path, now)?;
+            let keyfile_path = keyfile_path
+                .as_deref()
+                .map(|kf| validate_kdbx_keyfile_input(inner, kf, &input_path, now))
+                .transpose()?;
+            let report = lock_session(inner)?.with_vault_mut(now, |vault| {
+                crate::import_kdbx::import_kdbx_from_path(
+                    vault,
+                    &input_path,
+                    kdbx_password.as_ref().map(SensitiveString::as_str),
+                    keyfile_path.as_deref(),
+                    crate::import_kdbx::KdbxImportOptions {
+                        include_recycle_bin,
+                        create_group_folders,
+                        dry_run,
+                    },
+                )
+            })?;
+            Ok(DaemonResponse::KdbxImported { report })
         }
         DaemonRequest::RotateRecoveryKit { ref current } => {
             Ok(rotate_recovery_kit(inner, current, now)?)
@@ -4233,7 +4300,9 @@ fn random_auto_compact_threshold() -> Result<u32, VaultError> {
 }
 
 fn request_mutates_vault(request: &DaemonRequest) -> bool {
-    if let DaemonRequest::Import1PuxFromPath { dry_run, .. } = request {
+    if let DaemonRequest::Import1PuxFromPath { dry_run, .. }
+    | DaemonRequest::ImportKdbxFromPath { dry_run, .. } = request
+    {
         return !*dry_run;
     }
     matches!(
@@ -5358,8 +5427,12 @@ fn sync_pool(
         inner.vault_generation.fetch_add(1, Ordering::SeqCst);
     }
     if !background || inner.outbound_dirty.load(Ordering::SeqCst) {
-        let export = sync_write(inner, now, background, Vault::export_sync_delta)?;
-        if let Some(export) = export {
+        let mut batches = 0usize;
+        while batches < 64 {
+            let Some(export) = sync_write(inner, now, background, Vault::export_sync_delta)? else {
+                break;
+            };
+            batches = batches.saturating_add(1);
             for blob in &export.blobs {
                 transport.write_cas_object_for_bytes(
                     &channel_id,
@@ -5955,6 +6028,87 @@ fn validate_1pux_input(
         .is_none_or(|extension| !extension.eq_ignore_ascii_case("1pux"))
     {
         return Err(VaultError::Crypto("input must be a .1pux file"));
+    }
+    Ok(candidate)
+}
+
+fn validate_kdbx_input(
+    inner: &Arc<ServerInner>,
+    path: &Path,
+    now: Instant,
+) -> Result<PathBuf, VaultError> {
+    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+    if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
+        return Err(VaultError::Crypto(
+            "KDBX input overlaps protected vault material",
+        ));
+    }
+    let candidate = resolve_with_existing_ancestor(path)?;
+    let resolved_state = resolve_with_existing_ancestor(&inner.state_dir)?;
+    let resolved_runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
+    if path_overlaps_root(&candidate, &resolved_state)
+        || path_overlaps_root(&candidate, &resolved_runtime)
+    {
+        return Err(VaultError::Crypto(
+            "KDBX input must be outside Coyote state and runtime directories",
+        ));
+    }
+    for input in [path, candidate.as_path()] {
+        let metadata = fs::symlink_metadata(input)?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > crate::import_kdbx::MAX_KDBX_BYTES
+        {
+            return Err(VaultError::Crypto("invalid KDBX input file"));
+        }
+    }
+    if candidate
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("kdbx"))
+    {
+        return Err(VaultError::Crypto("input must be a .kdbx file"));
+    }
+    Ok(candidate)
+}
+
+fn validate_kdbx_keyfile_input(
+    inner: &Arc<ServerInner>,
+    path: &Path,
+    kdbx_path: &Path,
+    now: Instant,
+) -> Result<PathBuf, VaultError> {
+    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+    if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
+        return Err(VaultError::Crypto(
+            "KDBX keyfile overlaps protected Coyote vault or Device Key material",
+        ));
+    }
+    let candidate = resolve_with_existing_ancestor(path)?;
+    if paths_equal(&candidate, kdbx_path) {
+        return Err(VaultError::Crypto(
+            "KDBX keyfile must differ from its .kdbx database",
+        ));
+    }
+    let resolved_state = resolve_with_existing_ancestor(&inner.state_dir)?;
+    let resolved_runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
+    if path_overlaps_root(&candidate, &resolved_state)
+        || path_overlaps_root(&candidate, &resolved_runtime)
+    {
+        return Err(VaultError::Crypto(
+            "KDBX keyfile must be outside Coyote state and runtime directories",
+        ));
+    }
+    for input in [path, candidate.as_path()] {
+        let metadata = fs::symlink_metadata(input)?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > crate::import_kdbx::MAX_KDBX_BYTES
+        {
+            return Err(VaultError::Crypto("invalid KDBX keyfile"));
+        }
     }
     Ok(candidate)
 }

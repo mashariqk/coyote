@@ -1624,6 +1624,19 @@ function createTauriHarness(doc) {
             truncated_fields: 0,
           },
         };
+      case "import_kdbx":
+        return {
+          report: {
+            imported_items: 3,
+            created_folders: 1,
+            imported_attachments: 1,
+            trashed_items: args.includeRecycleBin ? 1 : 0,
+            skipped_recycle_bin: args.includeRecycleBin ? 0 : 1,
+            skipped_oversized_attachments: 0,
+            skipped_excess_attachments: 0,
+            truncated_fields: 0,
+          },
+        };
       case "rotate_recovery_kit":
         return { qr: recoveryQr() };
       case "load_recovery_kit":
@@ -2572,6 +2585,23 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   await harness.flushAsync();
   assert.equal(byId("import-1pux-modal").hidden, true);
 
+  // 10a. KeePassXC (.kdbx) Dry-Run Preview & Import Modal
+  harness.state.nextDialogFile = "/Users/test/Exports/Passwords.kdbx";
+  byId("import-kdbx-open").click();
+  assert.equal(byId("import-kdbx-modal").hidden, false);
+  byId("choose-kdbx-file").click();
+  await harness.flushAsync();
+  assert.equal(byId("run-kdbx-preview").disabled, false);
+  byId("import-kdbx-password").value = "kdbx-master-pass";
+  byId("run-kdbx-preview").click();
+  await harness.flushAsync();
+  assert.equal(byId("import-kdbx-preview").hidden, false);
+  assert.equal(byId("import-kdbx-submit").disabled, false);
+  byId("import-kdbx-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("import-kdbx-modal").hidden, true);
+  assert.ok(harness.calls.some((c) => c.cmd === "import_kdbx" && c.args.dryRun === false));
+
   // 10b. Multi-Format Vault Export (.kdbx encrypted, .1pux & .csv with plaintext & omission disclosures)
   byId("export-vault-open").click();
   assert.equal(byId("export-vault-modal").hidden, false);
@@ -3140,8 +3170,30 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   assert.equal(byId("preferences-draft-return-bar").hidden, false);
   assert.equal(byId("integrations-preferences-card").hidden, false);
   assert.equal(byId("pref-sl-mode").value, "Byok");
+  assert.equal(
+    byId("pref-sl-mailbox-row").hidden,
+    true,
+    "Mailbox dropdown must stay hidden before SimpleLogin key is entered and verified"
+  );
+  assert.equal(byId("refresh-sl-mailboxes").disabled, true);
   byId("pref-sl-api-key").value = "sl-live-test-key";
+  byId("pref-sl-api-key").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("refresh-sl-mailboxes").disabled, false);
   byId("pref-sl-base-url").value = "app.simplelogin.io";
+  byId("refresh-sl-mailboxes").click();
+  await harness.flushAsync();
+  assert.equal(
+    byId("pref-sl-mailbox-row").hidden,
+    false,
+    "Refreshing/verifying SimpleLogin key must reveal populated destination mailboxes"
+  );
+  assert.ok(
+    ![...byId("pref-sl-default-mailbox").options].some((o) =>
+      o.textContent.includes("Provider default mailbox")
+    ),
+    "SimpleLogin mailbox select must never show 'Provider default mailbox'"
+  );
+  assert.ok(byId("pref-sl-default-mailbox").options.length >= 1);
   byId("pref-hibp-password-source").value = "raw_dump";
   byId("pref-hibp-password-source").dispatchEvent(new DomEvent("change"));
   harness.state.nextDialogFile = "/Users/test/Dumps/pwnedpasswords.txt";

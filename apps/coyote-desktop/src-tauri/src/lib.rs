@@ -334,8 +334,33 @@ impl DesktopState {
         if let Some(client) = self.cached_client() {
             return Ok(client);
         }
-        if let Ok(client) = connect_verified(&self.runtime_dir) {
-            return self.cache_client(client);
+        match connect_verified(&self.runtime_dir) {
+            Ok(client) => return self.cache_client(client),
+            Err(ConnectFailure::Unavailable) => {
+                let child_alive = self
+                    .spawned_daemon
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| {
+                        guard
+                            .as_mut()
+                            .and_then(|child| child.try_wait().ok().map(|status| status.is_none()))
+                    })
+                    .unwrap_or(false);
+                if child_alive {
+                    for _ in 0..30 {
+                        thread::sleep(Duration::from_millis(100));
+                        if let Ok(client) = connect_verified(&self.runtime_dir) {
+                            return self.cache_client(client);
+                        }
+                    }
+                    return Err(
+                        "coyoted is busy completing a vault operation; please retry in a moment"
+                            .into(),
+                    );
+                }
+            }
+            Err(ConnectFailure::IncompatibleOrStale) => {}
         }
         if !self.start_daemon {
             return Err("coyoted is not running or is not responding".into());
@@ -754,15 +779,14 @@ enum ConnectFailure {
 /// Probes `coyoted` over AEAD IPC and shuts down stale daemon instances if protocol or package
 /// versions differ after an upgrade.
 ///
-/// Uses a `10s` timeout so an in-flight Argon2id cold unlock or Distress PIN check holding the
-/// session mutex never causes `coyote-desktop` to mistake a healthy daemon for unresponsive and
-/// spawn a duplicate `coyoted`.
+/// Connects to `coyoted` using a lock-free authenticated `Ping` probe so long-running imports,
+/// exports, or Argon2id KDF operations holding the session mutex never stall liveness checks.
 fn connect_verified(runtime_dir: &Path) -> Result<DaemonClient, ConnectFailure> {
-    let (client, status) = DaemonClient::probe_status(runtime_dir, Duration::from_secs(10))
-        .map_err(|_| ConnectFailure::Unavailable)?;
-    let compatible = status.protocol_revision
-        == coyote_vault_daemon::protocol::DAEMON_PROTOCOL_REVISION
-        && status.daemon_version == env!("CARGO_PKG_VERSION");
+    let (client, daemon_version, protocol_revision) =
+        DaemonClient::probe_liveness(runtime_dir, Duration::from_secs(10))
+            .map_err(|_| ConnectFailure::Unavailable)?;
+    let compatible = protocol_revision == coyote_vault_daemon::protocol::DAEMON_PROTOCOL_REVISION
+        && daemon_version == env!("CARGO_PKG_VERSION");
     if compatible {
         return Ok(client);
     }
@@ -3257,6 +3281,32 @@ async fn import_1pux(
     })
 }
 
+#[tauri::command]
+async fn import_kdbx(
+    state: State<'_, DesktopState>,
+    input_path: PathBuf,
+    kdbx_password: Option<SensitiveString>,
+    keyfile_path: Option<PathBuf>,
+    include_recycle_bin: bool,
+    create_group_folders: bool,
+    dry_run: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let keyfile_path = keyfile_path.map(path).transpose()?;
+        send(
+            &state,
+            DaemonRequest::ImportKdbxFromPath {
+                input_path: path(input_path)?,
+                kdbx_password,
+                keyfile_path,
+                include_recycle_bin,
+                create_group_folders,
+                dry_run,
+            },
+        )
+    })
+}
+
 /// Rotates the immutable `CYQ1` Recovery Kit and cuts the Vault Data Folder over to a fresh
 /// `blind_channel_id` directory (`8` x `512 KiB` initial objects).
 #[tauri::command]
@@ -5378,6 +5428,7 @@ pub fn run() -> Result<(), tauri::Error> {
             empty_trash,
             set_item_favorite,
             import_1pux,
+            import_kdbx,
             rotate_recovery_kit,
             compact_data_directory,
             load_recovery_kit,

@@ -1537,6 +1537,30 @@ input.backup-code { color: var(--text-primary); }
   margin-top: 0;
   border-top: 0;
 }
+.sl-verify-btn {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.sl-verify-btn svg {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+@keyframes coyote-spin {
+  to { transform: rotate(360deg); }
+}
+.sl-verify-btn.is-spinning svg {
+  animation: coyote-spin 0.85s linear infinite;
+}
 
 /* Responsive & Print */
 @media (max-width: 1120px) {

@@ -141,9 +141,12 @@ fn load_pepper(
     locator_id: &str,
 ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     if keychain.is_available() {
-        keychain.load_distress_pepper(locator_id)
+        keychain
+            .load_distress_pepper(locator_id)
+            .or_else(|_| provider_distress::fallback_load(state_dir, locator_id))
     } else {
         provider_distress::fallback_load(state_dir, locator_id)
+            .or_else(|_| keychain.load_distress_pepper(locator_id))
     }
 }
 
@@ -320,7 +323,7 @@ fn read_enrollment(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
     identity_commitment: &[u8; 48],
-) -> Result<Option<(String, DistressEnrollment)>, VaultError> {
+) -> Result<Option<(String, DistressEnrollment, LockedKey)>, VaultError> {
     let locator_id = distress_locator_id(identity_commitment)?;
     let path = enrollment_path(state_dir, &locator_id)?;
     let metadata = match fs::symlink_metadata(&path) {
@@ -360,7 +363,7 @@ fn read_enrollment(
     {
         return Err(VaultError::AuthenticationFailed);
     }
-    Ok(Some((locator_id, enrollment)))
+    Ok(Some((locator_id, enrollment, pepper)))
 }
 
 /// Enrolls or rotates a vault's Keychain-peppered Argon2id Distress PIN verifier.
@@ -422,15 +425,15 @@ pub fn verify_remembered_distress_pin(
 ) -> Result<bool, VaultError> {
     validate_pin(candidate_pin)?;
     let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
-    let Some((locator_id, enrollment)) =
-        read_enrollment(state_dir, keychain, &identity_commitment)?
+    let Some((_locator_id, enrollment, pepper)) =
+        read_enrollment(state_dir, keychain, &identity_commitment).map_err(|_| {
+            VaultError::Crypto("distress PIN verifier is unavailable; re-enroll your Distress PIN")
+        })?
     else {
         return Err(VaultError::Crypto(
             "no distress PIN is configured for this vault",
         ));
     };
-    let mut pepper_bytes = load_pepper(state_dir, keychain, &locator_id)?;
-    let pepper = LockedKey::from_mut_array(&mut pepper_bytes)?;
     let verifier = derive_verifier(
         candidate_pin,
         &pepper,
@@ -449,21 +452,29 @@ pub fn clear_distress_pin(
     vault_path: &Path,
 ) -> Result<(), VaultError> {
     let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
-    let Some((locator_id, _)) = read_enrollment(state_dir, keychain, &identity_commitment)? else {
-        return Ok(());
-    };
-    delete_pepper(state_dir, keychain, &locator_id)?;
-    remove_secret_file(&enrollment_path(state_dir, &locator_id)?)
+    let locator_id = distress_locator_id(&identity_commitment)?;
+    let path = enrollment_path(state_dir, &locator_id)?;
+    let had_file = path.symlink_metadata().is_ok();
+    let pepper_res = delete_pepper(state_dir, keychain, &locator_id);
+    let file_res = remove_secret_file(&path);
+    if had_file {
+        file_res?;
+    }
+    let _ = pepper_res;
+    Ok(())
 }
 
-/// Returns `true` when an Emergency Distress PIN is configured for `vault_path` (unlocked status).
+/// Returns `true` when an Emergency Distress PIN is configured and readable for `vault_path`.
 pub fn configuration_status(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
     vault_path: &Path,
 ) -> Result<bool, VaultError> {
     let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
-    Ok(read_enrollment(state_dir, keychain, &identity_commitment)?.is_some())
+    Ok(read_enrollment(state_dir, keychain, &identity_commitment)
+        .ok()
+        .flatten()
+        .is_some())
 }
 
 /// Verifies in constant time that `proposed_password` does not collide with an active Distress PIN
@@ -478,13 +489,11 @@ pub fn reject_distress_password(
         return Ok(());
     }
     let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
-    let Some((locator_id, enrollment)) =
-        read_enrollment(state_dir, keychain, &identity_commitment)?
+    let Ok(Some((_locator_id, enrollment, pepper))) =
+        read_enrollment(state_dir, keychain, &identity_commitment)
     else {
         return Ok(());
     };
-    let mut random = load_pepper(state_dir, keychain, &locator_id)?;
-    let pepper = LockedKey::from_mut_array(&mut random)?;
     let verifier = derive_verifier(
         proposed_password,
         &pepper,
@@ -689,14 +698,13 @@ pub fn check_and_execute_distress(
     let Ok(identity_commitment) = Vault::inspect_preauth_identity_commitment(vault_path) else {
         return Ok(false);
     };
-    let Some((locator_id, enrollment)) =
-        read_enrollment(runtime.state_dir, runtime.keychain, &identity_commitment)?
+    // Never brick normal Master Password + Device Key authentication if an orphaned or unreadable
+    // distress verifier artifact cannot authenticate its own AEAD enrollment envelope.
+    let Ok(Some((locator_id, enrollment, pepper))) =
+        read_enrollment(runtime.state_dir, runtime.keychain, &identity_commitment)
     else {
         return Ok(false);
     };
-    let mut pepper_bytes = load_pepper(runtime.state_dir, runtime.keychain, &locator_id)
-        .map_err(|_| VaultError::AuthenticationFailed)?;
-    let pepper = LockedKey::from_mut_array(&mut pepper_bytes)?;
     let verifier = derive_verifier(
         candidate,
         &pepper,

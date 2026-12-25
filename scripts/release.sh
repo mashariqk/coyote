@@ -251,14 +251,14 @@ replace_checked(
     "crates/vault-cli/Cargo.toml",
     [
         (rf'(coyote-vault-core = \{{ path = "\.\./vault-core", version = )"{semver}"(\s*\}})', rf'\1"{new_ver}"\2'),
-        (rf'(coyote-vault-daemon = \{{ path = "\.\./vault-daemon", version = )"{semver}"(\s*\}})', rf'\1"{new_ver}"\2'),
+        (rf'(coyote-vault-daemon = \{{ path = "\.\./vault-daemon", version = )"{semver}"((?:,\s*default-features = false)?\s*\}})', rf'\1"{new_ver}"\2'),
     ],
 )
 replace_checked(
     "apps/coyote-desktop/src-tauri/Cargo.toml",
     [
         (rf'^(name = "coyote-desktop"\nversion = )"{semver}"', rf'\1"{new_ver}"'),
-        (rf'(coyote-vault-daemon = \{{ path = "\.\./\.\./\.\./crates/vault-daemon", version = )"{semver}"(\s*\}})', rf'\1"{new_ver}"\2'),
+        (rf'(coyote-vault-daemon = \{{ path = "\.\./\.\./\.\./crates/vault-daemon", version = )"{semver}"((?:,\s*default-features = false)?\s*\}})', rf'\1"{new_ver}"\2'),
     ],
 )
 replace_checked(

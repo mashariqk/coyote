@@ -9498,3 +9498,617 @@ fn integration_settings_sync_without_raw_key_projection_and_raw_dump_breach_audi
     assert!(!caps_b.local_raw_dump_configured);
     assert!(caps_b.hibp_raw_dump_path.is_none());
 }
+
+fn push_test_zip_entry(
+    local_buf: &mut Vec<u8>,
+    central_records: &mut Vec<(String, u32, u32, u32, u32)>,
+    name: &str,
+    payload: &[u8],
+    external_attrs: u32,
+) {
+    let offset = u32::try_from(local_buf.len()).unwrap();
+    let crc = {
+        // Simple IEEE CRC-32 for uncompressed test entries (0 for empty directories).
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in payload {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    };
+    let size = u32::try_from(payload.len()).unwrap();
+    let name_len = u16::try_from(name.len()).unwrap();
+    local_buf.extend_from_slice(b"PK\x03\x04");
+    local_buf.extend_from_slice(&20u16.to_le_bytes());
+    local_buf.extend_from_slice(&0x0800u16.to_le_bytes());
+    local_buf.extend_from_slice(&0u16.to_le_bytes()); // stored
+    local_buf.extend_from_slice(&0u16.to_le_bytes());
+    local_buf.extend_from_slice(&0x5421u16.to_le_bytes());
+    local_buf.extend_from_slice(&crc.to_le_bytes());
+    local_buf.extend_from_slice(&size.to_le_bytes());
+    local_buf.extend_from_slice(&size.to_le_bytes());
+    local_buf.extend_from_slice(&name_len.to_le_bytes());
+    local_buf.extend_from_slice(&0u16.to_le_bytes());
+    local_buf.extend_from_slice(name.as_bytes());
+    local_buf.extend_from_slice(payload);
+    central_records.push((name.to_owned(), crc, size, external_attrs, offset));
+}
+
+fn finish_test_zip(mut buf: Vec<u8>, central_records: &[(String, u32, u32, u32, u32)]) -> Vec<u8> {
+    let central_offset = u32::try_from(buf.len()).unwrap();
+    for (name, crc, size, external, local_offset) in central_records {
+        let name_len = u16::try_from(name.len()).unwrap();
+        buf.extend_from_slice(b"PK\x01\x02");
+        buf.extend_from_slice(&0x0314u16.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0x5421u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&name_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&external.to_le_bytes());
+        buf.extend_from_slice(&local_offset.to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+    }
+    let central_size = u32::try_from(buf.len()).unwrap() - central_offset;
+    let count = u16::try_from(central_records.len()).unwrap();
+    buf.extend_from_slice(b"PK\x05\x06");
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&central_size.to_le_bytes());
+    buf.extend_from_slice(&central_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+#[test]
+fn real_world_1pux_with_dir_entries_v2_header_crlf_ssh_and_duplicate_uuids_imports_and_cold_unlocks()
+ {
+    let dir = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = crate::client(dir.path());
+    let data_dir = dir.path().join("vault-data-1pux-realworld");
+    let created = client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Real-World 1PUX".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(dir.path().join("realworld.key")),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let profile_id = match created {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+
+    let attrs = serde_json::json!({
+        "version": 2,
+        "description": "1Password 8 real-world export",
+        "createdAt": 1_735_000_000
+    });
+    let export_data = serde_json::json!({
+        "accounts": [{
+            "attrs": { "name": "Personal Account", "uuid": "acct-1" },
+            "vaults": [{
+                "attrs": { "uuid": "vault-eng", "name": "Engineering", "type": "U" },
+                "items": [
+                    {
+                        "uuid": "dup-item-uuid",
+                        "state": "active",
+                        "categoryUuid": "001",
+                        "createdAt": 1_735_000_000,
+                        "updatedAt": 1_735_000_010,
+                        "overview": { "title": "Padded Space Login", "url": "https://eng.example.org" },
+                        "details": {
+                            "loginFields": [
+                                { "name": "username", "designation": "username", "fieldType": "T", "value": "alice" },
+                                { "name": "password", "designation": "password", "fieldType": "P", "value": "  exact-leading-and-trailing-spaces  " }
+                            ],
+                            "passwordHistory": [
+                                { "value": "", "time": 1_734_000_000 },
+                                { "value": "older-secret-pw", "time": 1_734_500_000 }
+                            ],
+                            "sections": [{
+                                "title": "Attachments",
+                                "fields": [{
+                                    "title": "cert",
+                                    "value": {
+                                        "file": {
+                                            "documentId": "doc01",
+                                            "fileName": "root-ca.pem",
+                                            "decryptedSize": 17
+                                        }
+                                    }
+                                }]
+                            }]
+                        }
+                    },
+                    {
+                        "uuid": "dup-item-uuid",
+                        "state": "active",
+                        "categoryUuid": "114",
+                        "createdAt": 1_735_000_020,
+                        "updatedAt": 1_735_000_030,
+                        "overview": { "title": "Legacy PEM SSH Key" },
+                        "details": {
+                            "publicKey": "-----BEGIN PUBLIC KEY-----\r\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\t\r\n-----END PUBLIC KEY-----\r\n",
+                            "privateKey": "-----BEGIN RSA PRIVATE KEY-----\r\nMIIEpAIBAAKCAQEA\t\r\n-----END RSA PRIVATE KEY-----\r\n",
+                            "fingerprint": "SHA256:testfp\r\n",
+                            "keyType": "rsa\t2048"
+                        }
+                    }
+                ]
+            }]
+        }]
+    });
+
+    let mut zip_buf = Vec::new();
+    let mut central = Vec::new();
+    push_test_zip_entry(
+        &mut zip_buf,
+        &mut central,
+        "export.attributes",
+        serde_json::to_vec(&attrs).unwrap().as_slice(),
+        0o100644 << 16,
+    );
+    // Real 1Password 8 archives include a `files/` directory entry (S_IFDIR = 0o040755)
+    // and macOS re-zips can include `__MACOSX/.DS_Store`.
+    push_test_zip_entry(
+        &mut zip_buf,
+        &mut central,
+        "files/",
+        &[],
+        (0o040755 << 16) | 0x10,
+    );
+    push_test_zip_entry(
+        &mut zip_buf,
+        &mut central,
+        "__MACOSX/.DS_Store",
+        b"ignored",
+        0o100644 << 16,
+    );
+    push_test_zip_entry(
+        &mut zip_buf,
+        &mut central,
+        "files/doc01__root-ca.pem",
+        b"CERT-PAYLOAD-DATA",
+        0o100600 << 16,
+    );
+    push_test_zip_entry(
+        &mut zip_buf,
+        &mut central,
+        "export.data",
+        serde_json::to_vec(&export_data).unwrap().as_slice(),
+        0o100600 << 16,
+    );
+    let archive_path = dir.path().join("realworld.1pux");
+    fs::write(&archive_path, finish_test_zip(zip_buf, &central)).unwrap();
+
+    let preview = match client
+        .request(&DaemonRequest::Import1PuxFromPath {
+            input_path: archive_path.clone(),
+            include_archived: true,
+            include_trashed: true,
+            create_vault_folders: true,
+            dry_run: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::OnePuxImported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(preview.imported_items, 2);
+    assert_eq!(preview.created_folders, 1);
+    assert_eq!(preview.imported_attachments, 1);
+
+    let imported = match client
+        .request(&DaemonRequest::Import1PuxFromPath {
+            input_path: archive_path,
+            include_archived: true,
+            include_trashed: true,
+            create_vault_folders: true,
+            dry_run: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::OnePuxImported { ref report } => report.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(imported.imported_items, 2);
+
+    // Cold-lock and unlock from scratch to prove every written record & folder passes `scan_metadata`!
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![dir.path().join("realworld.key")],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    let items = match client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => items.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(items.len(), 2);
+    let login_summary = items
+        .iter()
+        .find(|item| item.title == "Padded Space Login")
+        .unwrap();
+    let full_login = match client
+        .request(&DaemonRequest::GetItem {
+            id: login_summary.id,
+            reveal: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => (**item).clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        full_login.password.as_ref().unwrap().as_str(),
+        "  exact-leading-and-trailing-spaces  "
+    );
+    assert_eq!(full_login.password_history_count, 1);
+}
+
+#[cfg(feature = "kdbx-import")]
+#[test]
+fn ipc_kdbx_v4_import_preserves_groups_recycle_bin_totp_attachments_and_cold_unlocks() {
+    use coyote_vault_daemon::{ExportFormat, StepUpAuth};
+
+    let dir = TempDir::new().unwrap();
+    let _server = DaemonServer::start(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = crate::client(dir.path());
+
+    // 1. Seed a source vault with a Personal Folder, favorite login + TOTP + hidden custom field +
+    //    attachment, and a trashed login, then export it as an encrypted KDBX 4.0 database!
+    let src_data_dir = dir.path().join("vault-data-kdbx-src");
+    let src_key = dir.path().join("src-device.key");
+    client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "KDBX Source".into(),
+            data_dir: src_data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(src_key.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let work_folder = match client
+        .request(&DaemonRequest::CreatePersonalFolder {
+            name: "Work".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::PersonalFolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+    let active_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Prod Postgres".into(),
+            username: "db_admin".into(),
+            password: SensitiveString::new("pg-super-secret-2026"),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: Some(SensitiveString::new(
+                "otpauth://totp/Postgres?secret=JBSWY3DPEHPK3PXP",
+            )),
+            details: None,
+            custom_fields: vec![coyote_vault_daemon::protocol::CustomFieldInput {
+                label: "Recovery Token".into(),
+                kind: coyote_vault_core::envelope::CustomFieldKind::Hidden,
+                value: Some(SensitiveString::new("hidden-custom-token")),
+                existing_index: None,
+            }],
+            url: Some("https://db.example.org".into()),
+            notes: Some("Primary cluster".into()),
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: Some(work_folder),
+            tags: vec!["database".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let ca_path = dir.path().join("ca.pem");
+    fs::write(&ca_path, b"PG-CA-BUNDLE").unwrap();
+    client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: ca_path,
+            filename: "ca.pem".into(),
+            mime_type: "application/x-pem-file".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: Some(active_id),
+        })
+        .unwrap();
+    let trashed_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Old Staging Key".into(),
+            username: "staging".into(),
+            password: SensitiveString::new("retired-pw"),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    client
+        .request(&DaemonRequest::TrashItem { id: trashed_id })
+        .unwrap();
+
+    let kdbx_path = dir.path().join("import-source.kdbx");
+    client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: StepUpAuth::HumanCredentials {
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new(HUMAN_PASSWORD),
+                    keyfile_paths: vec![src_key],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            },
+            format: ExportFormat::Kdbx,
+            out_path: kdbx_path.clone(),
+            kdbx_password: Some(SensitiveString::new("kdbx-archive-pass")),
+            include_trashed: true,
+        })
+        .unwrap();
+
+    // 2. Create a clean destination vault and import the KDBX 4.0 archive over IPC!
+    let data_dir = dir.path().join("vault-data-kdbx-ipc");
+    let keyfile_path = dir.path().join("coyote-device.key");
+    let created = client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "KDBX IPC Vault".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(keyfile_path.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let profile_id = match created {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+
+    // Wrong KDBX password must return InvalidInput (NOT AuthenticationFailed) and leave session unlocked!
+    let wrong_pw = client.request_detailed(&DaemonRequest::ImportKdbxFromPath {
+        input_path: kdbx_path.clone(),
+        kdbx_password: Some(SensitiveString::new("wrong-kdbx-pass")),
+        keyfile_path: None,
+        include_recycle_bin: false,
+        create_group_folders: true,
+        dry_run: true,
+    });
+    assert!(matches!(
+        wrong_pw,
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::InvalidInput,
+            ..
+        })
+    ));
+
+    // Dry-run excluding Recycle Bin
+    let dry = match client
+        .request(&DaemonRequest::ImportKdbxFromPath {
+            input_path: kdbx_path.clone(),
+            kdbx_password: Some(SensitiveString::new("kdbx-archive-pass")),
+            keyfile_path: None,
+            include_recycle_bin: false,
+            create_group_folders: true,
+            dry_run: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::KdbxImported { ref report } => *report,
+        _ => unreachable!(),
+    };
+    assert_eq!(dry.imported_items, 1);
+    assert_eq!(dry.created_folders, 1);
+    assert_eq!(dry.skipped_recycle_bin, 1);
+
+    // Live import including Recycle Bin -> Trash
+    let live = match client
+        .request(&DaemonRequest::ImportKdbxFromPath {
+            input_path: kdbx_path,
+            kdbx_password: Some(SensitiveString::new("kdbx-archive-pass")),
+            keyfile_path: None,
+            include_recycle_bin: true,
+            create_group_folders: true,
+            dry_run: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::KdbxImported { ref report } => *report,
+        _ => unreachable!(),
+    };
+    assert_eq!(live.imported_items, 2);
+    assert_eq!(live.created_folders, 1);
+    assert_eq!(live.trashed_items, 1);
+    assert_eq!(live.imported_attachments, 1);
+
+    // Cold-lock and unlock from scratch to verify `scan_metadata` integrity!
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![keyfile_path],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    let folders = match client.request(&DaemonRequest::ListPersonalFolders).unwrap() {
+        DaemonResponse::PersonalFolders { ref folders } => folders.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0].name, "Work");
+
+    let items = match client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => items.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(items.len(), 2);
+    let active = items
+        .iter()
+        .find(|item| item.title == "Prod Postgres")
+        .unwrap();
+    assert!(active.favorite);
+    assert!(active.has_totp);
+    assert_eq!(active.personal_folder_id, Some(folders[0].folder_id));
+    assert!(active.trashed_at_unix.is_none());
+    let trashed = items
+        .iter()
+        .find(|item| item.title == "Old Staging Key")
+        .unwrap();
+    assert!(trashed.trashed_at_unix.is_some());
+}
+
+#[test]
+fn lock_free_ping_and_corrupt_distress_artifact_never_lock_out_valid_vault() {
+    let dir = TempDir::new().unwrap();
+    let keychain = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
+    let _server = DaemonServer::start_with_all_providers(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain,
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+
+    let (_probe_client, version, revision) =
+        DaemonClient::probe_liveness(&dir.path().join("runtime"), Duration::from_secs(2)).unwrap();
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        revision,
+        coyote_vault_daemon::protocol::DAEMON_PROTOCOL_REVISION
+    );
+
+    let client = crate::client(dir.path());
+    let data_dir = dir.path().join("vault-data-corrupt-distress");
+    let created = client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Resilient Vault".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: true,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let profile_id = match created {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+    let human_creds = || FactorCredentials {
+        master_password: SensitiveString::new(HUMAN_PASSWORD),
+        keyfile_paths: Vec::new(),
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: human_creds(),
+            distress_pin: SensitiveString::new("7391"),
+        })
+        .unwrap();
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    // Corrupt the on-disk distress enrollment file to simulate disk corruption or orphaned state.
+    let distress_dir = dir.path().join("state").join("distress");
+    let enrollment_file = fs::read_dir(&distress_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|e| e.to_str()) == Some("bin"))
+        .unwrap();
+    fs::write(&enrollment_file, b"corrupted-unreadable-enrollment-bytes").unwrap();
+
+    // Normal Master Password + Keychain Device Key unlock MUST still succeed!
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_id),
+            credentials: human_creds(),
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    // Status and ClearDistressPin must also succeed cleanly so the user can repair or clear it!
+    let status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(status.state, SessionState::Unlocked);
+    assert!(!status.distress_pin_configured);
+    client
+        .request(&DaemonRequest::ClearDistressPin {
+            current: human_creds(),
+        })
+        .unwrap();
+    assert!(!enrollment_file.exists());
+}

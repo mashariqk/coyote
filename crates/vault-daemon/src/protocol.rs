@@ -643,6 +643,7 @@ pub struct ExportVaultReportView {
 
 pub type LookoutReportView = coyote_vault_core::lookout::LookoutReport;
 pub type OnePuxImportReportView = crate::import_1pux::OnePuxImportReport;
+pub type KdbxImportReportView = crate::import_kdbx::KdbxImportReport;
 
 /// Progress phase of an opt-in Lookout data-breach check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
@@ -732,6 +733,7 @@ pub enum DaemonErrorKind {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
+    Ping,
     Status,
     ListProfiles,
     InspectProfile {
@@ -1020,6 +1022,16 @@ pub enum DaemonRequest {
         create_vault_folders: bool,
         dry_run: bool,
     },
+    ImportKdbxFromPath {
+        input_path: PathBuf,
+        #[serde(default)]
+        kdbx_password: Option<SensitiveString>,
+        #[serde(default)]
+        keyfile_path: Option<PathBuf>,
+        include_recycle_bin: bool,
+        create_group_folders: bool,
+        dry_run: bool,
+    },
     RotateRecoveryKit {
         current: FactorCredentials,
     },
@@ -1080,6 +1092,10 @@ pub enum DaemonRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonResponse {
+    Pong {
+        daemon_version: String,
+        protocol_revision: u32,
+    },
     Status {
         status: DaemonStatus,
     },
@@ -1224,6 +1240,9 @@ pub enum DaemonResponse {
     },
     OnePuxImported {
         report: OnePuxImportReportView,
+    },
+    KdbxImported {
+        report: KdbxImportReportView,
     },
     VaultExported {
         report: ExportVaultReportView,
@@ -1530,7 +1549,11 @@ impl Drop for DaemonRequest {
             Self::StartBreachAudit { auth, .. } => {
                 auth.zeroize();
             }
-            Self::Status
+            Self::ImportKdbxFromPath { kdbx_password, .. } => {
+                kdbx_password.zeroize();
+            }
+            Self::Ping
+            | Self::Status
             | Self::ListProfiles
             | Self::InspectProfile { .. }
             | Self::Lock { .. }
@@ -1579,6 +1602,9 @@ impl Drop for DaemonRequest {
 impl Drop for DaemonResponse {
     fn drop(&mut self) {
         match self {
+            Self::Pong { daemon_version, .. } => {
+                daemon_version.zeroize();
+            }
             Self::Status { status } => {
                 status.daemon_version.zeroize();
                 status.biometric_backend.zeroize();
@@ -1699,6 +1725,7 @@ impl Drop for DaemonResponse {
             | Self::PersonalFolderUpdated { .. }
             | Self::TrashEmptied { .. }
             | Self::OnePuxImported { .. }
+            | Self::KdbxImported { .. }
             | Self::VaultExported { .. }
             | Self::DataDirectoryCompacted { .. }
             | Self::DistressPinVerified { .. }

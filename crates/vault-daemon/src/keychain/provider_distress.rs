@@ -138,8 +138,10 @@ pub(super) fn load_system(
     validate_locator(locator_id)?;
     if provider.is_available() {
         platform::load(provider, locator_id)
+            .or_else(|_| fallback_load(&provider.state_dir, locator_id))
     } else {
         fallback_load(&provider.state_dir, locator_id)
+            .or_else(|_| platform::load(provider, locator_id))
     }
 }
 

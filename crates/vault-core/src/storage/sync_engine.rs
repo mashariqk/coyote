@@ -81,8 +81,11 @@ type ExportRecordParts = (
     BTreeMap<Uuid, crate::sync::HlcTimestamp>,
 );
 
+/// Maximum queued dirty record IDs tracked across multi-batch outbound delta drains.
+const MAX_DIRTY_RECORD_IDS: usize = 3 * crate::sync::MAX_SYNC_RECORDS_PER_FRAME;
+
 fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultError> {
-    if state.dirty_record_ids.len() > crate::sync::MAX_SYNC_RECORDS_PER_FRAME
+    if state.dirty_record_ids.len() > MAX_DIRTY_RECORD_IDS
         || state.applied_op_ids.len() > MAX_APPLIED_OP_IDS
         || state.ignored_object_ids.len() > MAX_APPLIED_OP_IDS
         || state.pending_file_manifests.len() > crate::sync::MAX_SYNC_RECORDS_PER_FRAME
@@ -160,6 +163,11 @@ pub(super) fn mark_dirty_many(
         if state.dirty_record_ids.insert(*id) {
             changed = true;
         }
+    }
+    if state.dirty_record_ids.len() > MAX_DIRTY_RECORD_IDS {
+        return Err(VaultError::Crypto(
+            "too many unsynced changes pending; sync your Vault Data Folder first",
+        ));
     }
     if changed {
         store_sync_state(conn, dek, state)?;
@@ -790,38 +798,67 @@ impl Vault {
         Ok((records, files, blobs, token_records))
     }
 
-    /// Exports all pending dirty records and attachments into a single batched `0x02` delta group.
+    /// Exports pending dirty records and attachments into a bounded `0x02` delta group,
+    /// adaptively splitting oversized imports across multiple valid delta batches when needed.
     pub fn export_sync_delta(&mut self) -> Result<Option<SyncDeltaExport>, VaultError> {
         let state = self.sync_state()?;
         check_outbound_channel_writable(&state)?;
         if state.dirty_record_ids.is_empty() {
             return Ok(None);
         }
-        let (records, files, blobs, record_hlcs) =
-            self.collect_export_records(Some(&state.dirty_record_ids), false, None)?;
-        if record_hlcs.is_empty() {
-            return Ok(None);
+        let dirty_vec = state.dirty_record_ids.iter().copied().collect::<Vec<_>>();
+        let mut batch_len = dirty_vec.len().min(crate::sync::MAX_SYNC_RECORDS_PER_FRAME);
+        while batch_len >= 1 {
+            let candidate_ids = dirty_vec
+                .get(..batch_len)
+                .ok_or(VaultError::Serialization)?
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>();
+            let (records, files, blobs, record_hlcs) =
+                self.collect_export_records(Some(&candidate_ids), false, None)?;
+            if record_hlcs.is_empty() {
+                if batch_len == dirty_vec.len() {
+                    return Ok(None);
+                }
+                batch_len = dirty_vec.len();
+                continue;
+            }
+            if records.len().saturating_add(files.len()) > crate::sync::MAX_SYNC_RECORDS_PER_FRAME
+                && batch_len > 1
+            {
+                batch_len /= 2;
+                continue;
+            }
+            let payload = SyncDeltaPayload {
+                op_id: random_frame_id()?,
+                sync_epoch: state.channel.sync_epoch,
+                emitted_hlc: self.next_hlc_tick_scoped(None)?,
+                device_metadata: SyncDeviceMetadata::default(),
+                notices: Vec::new(),
+                records,
+                files,
+            };
+            match seal_delta_op(&state.channel, &payload) {
+                Ok(frames) => {
+                    let object_ids = frames.iter().map(|frame| frame.id).collect();
+                    return Ok(Some(SyncDeltaExport {
+                        token: SyncCommitToken {
+                            frame_id: payload.op_id,
+                            object_ids,
+                            record_hlcs,
+                        },
+                        frames,
+                        blobs,
+                    }));
+                }
+                Err(_) if batch_len > 1 => {
+                    batch_len /= 2;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let payload = SyncDeltaPayload {
-            op_id: random_frame_id()?,
-            sync_epoch: state.channel.sync_epoch,
-            emitted_hlc: self.next_hlc_tick_scoped(None)?,
-            device_metadata: SyncDeviceMetadata::default(),
-            notices: Vec::new(),
-            records,
-            files,
-        };
-        let frames = seal_delta_op(&state.channel, &payload)?;
-        let object_ids = frames.iter().map(|frame| frame.id).collect();
-        Ok(Some(SyncDeltaExport {
-            token: SyncCommitToken {
-                frame_id: payload.op_id,
-                object_ids,
-                record_hlcs,
-            },
-            frames,
-            blobs,
-        }))
+        Ok(None)
     }
 
     /// Exports a full-state `0x03` checkpoint recording `superseded_group_ids`.

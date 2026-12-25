@@ -21,7 +21,7 @@ path = "src/main.rs"
 tauri-build = { version = "2.5", features = [] }
 
 [dependencies]
-coyote-vault-daemon = { path = "../../../crates/vault-daemon", version = "0.2.6" }
+coyote-vault-daemon = { path = "../../../crates/vault-daemon", version = "0.2.6", default-features = false }
 tauri = { version = "2.13", features = ["tray-icon", "custom-protocol"] }
 serde_json = "1.0"
 uuid = { version = "1.29", features = ["v4", "serde"] }

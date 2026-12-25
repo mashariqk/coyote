@@ -12,8 +12,9 @@ keywords = ["password-manager", "post-quantum", "daemon", "biometrics", "fido2"]
 categories = ["cryptography", "authentication"]
 
 [features]
-default = []
+default = ["kdbx-import"]
 fido2-hid = ["dep:ctap-hid-fido2"]
+kdbx-import = ["dep:keepass"]
 
 [lib]
 name = "coyote_vault_daemon"
@@ -47,9 +48,11 @@ flate2.workspace = true
 chacha20.workspace = true
 cipher.workspace = true
 ctap-hid-fido2 = { version = "3.6", optional = true }
+keepass = { version = "0.18", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.19"
+keepass = { version = "0.18", default-features = false, features = ["save_kdbx4"] }

@@ -308,13 +308,33 @@ impl ZipArchive {
                 return Err(invalid_archive());
             }
             let file_kind = (external >> 16) & 0o170000;
-            if !matches!(file_kind, 0 | 0o100000)
-                || name.starts_with('/')
+            if name.starts_with('/')
                 || name.starts_with('\\')
                 || name.split(['/', '\\']).any(|segment| segment == "..")
-                || names
-                    .iter()
-                    .any(|existing| existing.as_str() == name.as_str())
+            {
+                return Err(invalid_archive());
+            }
+            let is_directory = file_kind == 0o040000
+                || ((external & 0x10) != 0 && uncompressed_u32 == 0)
+                || name.ends_with('/');
+            if is_directory {
+                if uncompressed_u32 != 0 {
+                    return Err(invalid_archive());
+                }
+                continue;
+            }
+            if !matches!(file_kind, 0 | 0o100000) {
+                return Err(invalid_archive());
+            }
+            if name.starts_with("__MACOSX/")
+                || name.as_str() == ".DS_Store"
+                || name.ends_with("/.DS_Store")
+            {
+                continue;
+            }
+            if names
+                .iter()
+                .any(|existing| existing.as_str() == name.as_str())
             {
                 return Err(invalid_archive());
             }
@@ -487,21 +507,69 @@ fn direct_value(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
         })
 }
 
-fn sanitize_text(raw: &str, maximum: usize, multiline: bool) -> String {
-    raw.chars()
-        .filter_map(|character| {
-            if coyote_vault_core::envelope::is_bidi_control(character) {
-                Some(' ')
-            } else if character.is_control() {
-                (multiline && matches!(character, '\n' | '\t')).then_some(character)
-            } else {
-                Some(character)
+fn sanitize_text_with_options(
+    raw: &str,
+    maximum: usize,
+    multiline: bool,
+    allow_tabs: bool,
+) -> String {
+    let mut normalized = String::with_capacity(raw.len().min(maximum.saturating_mul(4)));
+    let mut chars = raw.chars().peekable();
+    let mut count = 0usize;
+    while let Some(character) = chars.next() {
+        if count >= maximum {
+            break;
+        }
+        let mapped = match character {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if multiline { '\n' } else { ' ' }
             }
-        })
-        .take(maximum)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+            '\n' => {
+                if multiline {
+                    '\n'
+                } else {
+                    ' '
+                }
+            }
+            '\t' => {
+                if multiline && allow_tabs {
+                    '\t'
+                } else {
+                    ' '
+                }
+            }
+            other if coyote_vault_core::envelope::is_bidi_control(other) || other.is_control() => {
+                ' '
+            }
+            other => other,
+        };
+        normalized.push(mapped);
+        count += 1;
+    }
+    normalized.trim().to_owned()
+}
+
+fn sanitize_text(raw: &str, maximum: usize, multiline: bool) -> String {
+    sanitize_text_with_options(raw, maximum, multiline, false)
+}
+
+fn sanitize_notes_text(raw: &str, maximum: usize) -> String {
+    sanitize_text_with_options(raw, maximum, true, true)
+}
+
+fn clamp_password_bytes(raw: &str) -> String {
+    let max_bytes = coyote_vault_core::envelope::MAX_ITEM_PASSWORD_BYTES;
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw.get(..end).unwrap_or_default().to_owned()
 }
 
 fn field_label(section: Option<&str>, raw: Option<&str>) -> String {
@@ -519,7 +587,7 @@ fn field_label(section: Option<&str>, raw: Option<&str>) -> String {
 }
 
 fn append_note(record: &mut VaultRecord, text: &str) {
-    let text = sanitize_text(text, 65_536, true);
+    let text = sanitize_notes_text(text, 65_536);
     if text.is_empty() {
         return;
     }
@@ -528,7 +596,7 @@ fn append_note(record: &mut VaultRecord, text: &str) {
         notes.push_str("\n\n");
     }
     notes.push_str(&text);
-    record.notes = Some(sanitize_text(&notes, 65_536, true));
+    record.notes = Some(sanitize_notes_text(&notes, 65_536));
 }
 
 fn parse_history(details: &Map<String, Value>) -> Vec<PasswordHistoryEntry> {
@@ -539,8 +607,14 @@ fn parse_history(details: &Map<String, Value>) -> Vec<PasswordHistoryEntry> {
         .flatten()
         .filter_map(Value::as_object)
         .filter_map(|entry| {
+            let password = value_text(entry.get("value")?)?;
+            if password.is_empty()
+                || password.len() > coyote_vault_core::envelope::MAX_ITEM_PASSWORD_BYTES
+            {
+                return None;
+            }
             Some(PasswordHistoryEntry {
-                password: value_text(entry.get("value")?)?,
+                password,
                 replaced_at_unix: entry.get("time").and_then(value_text)?.parse().ok()?,
                 replaced_hlc: HlcTimestamp::default(),
             })
@@ -672,7 +746,7 @@ fn apply_category(
                     .unwrap_or_default();
                 match designation {
                     "username" => record.username = sanitize_text(&value, 4096, false),
-                    "password" => record.password = sanitize_text(&value, 1024 * 1024, false),
+                    "password" => record.password = clamp_password_bytes(&value),
                     _ if !value.is_empty() => record.custom_fields.push(CustomField {
                         label: field_label(None, field.get("name").and_then(Value::as_str)),
                         kind: match field.get("fieldType").and_then(Value::as_str) {
@@ -687,11 +761,8 @@ fn apply_category(
             }
         }
         if category == "005" && record.password.is_empty() {
-            record.password = sanitize_text(
-                &direct_value(details, &["password"]).unwrap_or_default(),
-                1024 * 1024,
-                false,
-            );
+            record.password =
+                clamp_password_bytes(&direct_value(details, &["password"]).unwrap_or_default());
         }
         if record.username.is_empty() {
             record.username = sanitize_text(
@@ -701,11 +772,8 @@ fn apply_category(
             );
         }
         if record.password.is_empty() && category != "005" {
-            record.password = sanitize_text(
-                &direct_value(details, &["password"]).unwrap_or_default(),
-                1024 * 1024,
-                false,
-            );
+            record.password =
+                clamp_password_bytes(&direct_value(details, &["password"]).unwrap_or_default());
         }
     };
     match category {
@@ -754,7 +822,7 @@ fn apply_category(
         "003" | "006" => {
             record.item_type = ItemType::SecureNote;
             record.notes = direct_value(details, &["notesPlain", "notes"])
-                .map(|value| sanitize_text(&value, 65_536, true));
+                .map(|value| sanitize_notes_text(&value, 65_536));
         }
         "004" | "103" | "104" | "106" | "108" => {
             let first = direct_value(details, &["firstname", "firstName"]).unwrap_or_default();
@@ -817,22 +885,28 @@ fn apply_category(
             .unwrap_or_default();
             let public_key =
                 direct_value(details, &["publicKey", "public_key"]).unwrap_or_default();
+            let sanitized_public = sanitize_text(&public_key, 32_768, true);
+            let sanitized_private = sanitize_text(&private_key, 131_072, true);
             let inspected = inspect_openssh_key(
-                (!public_key.is_empty()).then_some(public_key.as_str()),
-                (!private_key.is_empty()).then_some(private_key.as_str()),
+                (!sanitized_public.is_empty()).then_some(sanitized_public.as_str()),
+                (!sanitized_private.is_empty()).then_some(sanitized_private.as_str()),
             )
             .ok();
             record.item_type = ItemType::SshKey;
             record.details = Some(ItemDetails::SshKey(SshKeyDetails {
                 public_key: inspected
                     .as_ref()
-                    .map(|key| key.public_key.clone())
-                    .unwrap_or(public_key),
-                private_key: sanitize_text(&private_key, 131_072, true),
+                    .map(|key| sanitize_text(&key.public_key, 32_768, true))
+                    .unwrap_or(sanitized_public),
+                private_key: sanitized_private,
                 fingerprint: direct_value(details, &["fingerprint"])
-                    .or_else(|| inspected.as_ref().map(|key| key.fingerprint.clone())),
+                    .or_else(|| inspected.as_ref().map(|key| key.fingerprint.clone()))
+                    .map(|fp| sanitize_text(&fp, 256, false))
+                    .filter(|fp| !fp.is_empty()),
                 key_type: direct_value(details, &["keyType", "key_type"])
-                    .or_else(|| inspected.as_ref().map(|key| key.key_type.clone())),
+                    .or_else(|| inspected.as_ref().map(|key| key.key_type.clone()))
+                    .map(|kt| sanitize_text(&kt, 64, false))
+                    .filter(|kt| !kt.is_empty()),
             }));
             for key in [
                 "sshKey",
@@ -855,18 +929,18 @@ fn apply_category(
             )
             .unwrap_or_default();
             record.username = sanitize_text(&access_key_id, 4096, false);
-            record.password = sanitize_text(
+            record.password = clamp_password_bytes(
                 &direct_value(details, &["credential", "password", "secret"]).unwrap_or_default(),
-                1024 * 1024,
-                false,
             );
             record.url = direct_value(details, &["hostname", "host"])
-                .map(|value| sanitize_text(&value, 65_536, false));
+                .map(|value| sanitize_text(&value, 65_536, false))
+                .filter(|value| !value.is_empty());
             record.item_type = ItemType::ApiCredential;
             record.details = Some(ItemDetails::ApiCredential(ApiCredentialDetails {
                 access_key_id: sanitize_text(&access_key_id, 512, false),
                 scope: direct_value(details, &["scope", "validFrom", "filename"])
-                    .map(|value| sanitize_text(&value, 1024, false)),
+                    .map(|value| sanitize_text(&value, 1024, true))
+                    .filter(|value| !value.is_empty()),
                 expires_at_unix: direct_value(details, &["expires", "expiresAt", "expiration"])
                     .and_then(|value| date_to_unix(&value)),
             }));
@@ -892,14 +966,14 @@ fn apply_category(
             } else {
                 record.item_type = ItemType::SecureNote;
                 record.notes = direct_value(details, &["notesPlain", "notes"])
-                    .map(|value| sanitize_text(&value, 65_536, true));
+                    .map(|value| sanitize_notes_text(&value, 65_536));
             }
         }
     }
     if record.notes.is_none()
         && let Some(notes) = direct_value(details, &["notesPlain", "notes"])
     {
-        let sanitized = sanitize_text(&notes, 65_536, true);
+        let sanitized = sanitize_notes_text(&notes, 65_536);
         if !sanitized.is_empty() {
             record.notes = Some(sanitized);
         }
@@ -973,16 +1047,16 @@ fn apply_category(
 
 #[derive(Default)]
 struct GraphIds {
+    by_position: BTreeMap<(usize, usize), Uuid>,
     by_vault: BTreeMap<(String, String), Uuid>,
     fallback: BTreeMap<String, Option<Uuid>>,
 }
 
 impl GraphIds {
-    fn insert(&mut self, vault_uuid: &str, item_uuid: &str, id: Uuid) -> Result<(), VaultError> {
+    fn insert(&mut self, position: (usize, usize), vault_uuid: &str, item_uuid: &str, id: Uuid) {
+        self.by_position.insert(position, id);
         let key = (vault_uuid.to_owned(), item_uuid.to_owned());
-        if self.by_vault.insert(key, id).is_some() {
-            return Err(VaultError::Crypto("duplicate 1Password item UUID"));
-        }
+        self.by_vault.entry(key).or_insert(id);
         self.fallback
             .entry(item_uuid.to_owned())
             .and_modify(|existing| {
@@ -991,7 +1065,10 @@ impl GraphIds {
                 }
             })
             .or_insert(Some(id));
-        Ok(())
+    }
+
+    fn id_for_position(&self, position: (usize, usize)) -> Option<Uuid> {
+        self.by_position.get(&position).copied()
     }
 
     fn resolve(&self, vault_uuid: &str, item_uuid: &str) -> Option<Uuid> {
@@ -1272,20 +1349,13 @@ fn item_included(vault: &Value, item: &Value, options: OnePuxImportOptions) -> b
 
 fn convert_item(
     conversion: &mut Conversion<'_>,
+    id: Uuid,
     vault_uuid: &str,
     vault: &Value,
     item: &Value,
     personal_folder_id: Option<Uuid>,
 ) -> Result<PreparedImportEntry, VaultError> {
-    let item_uuid = item
-        .get("uuid")
-        .or_else(|| item.get("itemUuid"))
-        .and_then(Value::as_str)
-        .ok_or_else(invalid_archive)?;
-    let id = conversion
-        .ids
-        .resolve(vault_uuid, item_uuid)
-        .ok_or_else(invalid_archive)?;
+    let _ = vault_uuid;
     let overview = item
         .get("overview")
         .and_then(Value::as_object)
@@ -1471,13 +1541,40 @@ fn convert_item(
 }
 
 struct FolderPlan {
-    folders: BTreeMap<String, Option<Uuid>>,
+    folders: BTreeMap<usize, Option<Uuid>>,
     create: Vec<(Uuid, String)>,
+}
+
+fn collect_1pux_vaults(data: &Value) -> Vec<&Value> {
+    let from_accounts = data
+        .get("accounts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|account| account.get("vaults").and_then(Value::as_array))
+        .flatten()
+        .collect::<Vec<_>>();
+    if !from_accounts.is_empty() {
+        return from_accounts;
+    }
+    data.get("vaults")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn is_supported_1pux_version(attributes: &Map<String, Value>) -> bool {
+    attributes
+        .get("version")
+        .and_then(value_text)
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .is_some_and(|version| (1..=10).contains(&version))
 }
 
 fn plan_folders(
     vault: &Vault,
-    data: &Value,
+    vault_entries: &[&Value],
     options: OnePuxImportOptions,
 ) -> Result<FolderPlan, VaultError> {
     let existing = vault.list_personal_folders()?;
@@ -1486,23 +1583,15 @@ fn plan_folders(
         folders: BTreeMap::new(),
         create: Vec::new(),
     };
-    for vault_value in data
-        .get("accounts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|account| account.get("vaults").and_then(Value::as_array))
-        .flatten()
-    {
+    for (vault_index, vault_value) in vault_entries.iter().enumerate() {
         let attributes = vault_value
             .get("attrs")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let vault_uuid = direct_value(&attributes, &["uuid"]).unwrap_or_default();
         let name = sanitize_text(
             &direct_value(&attributes, &["name"]).unwrap_or_default(),
-            128,
+            coyote_vault_core::envelope::MAX_PERSONAL_FOLDER_NAME_CHARS,
             false,
         );
         let is_default_personal = attributes
@@ -1512,13 +1601,14 @@ fn plan_folders(
             && direct_value(&attributes, &["type"])
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("P"));
         let folder = if options.create_vault_folders && !name.is_empty() && !is_default_personal {
+            coyote_vault_core::storage::validate_personal_folder_name(&name)?;
             if let Some(existing) = existing
                 .iter()
-                .find(|folder| folder.name.to_lowercase() == name.to_lowercase())
+                .find(|folder| folder.name.eq_ignore_ascii_case(&name))
             {
                 Some(existing.folder_id)
             } else {
-                let normalized = name.to_lowercase();
+                let normalized = name.to_ascii_lowercase();
                 if let Some(id) = planned.get(&normalized) {
                     Some(*id)
                 } else {
@@ -1531,7 +1621,7 @@ fn plan_folders(
         } else {
             None
         };
-        plan.folders.insert(vault_uuid, folder);
+        plan.folders.insert(vault_index, folder);
     }
     Ok(plan)
 }
@@ -1544,35 +1634,30 @@ pub fn import_1pux_from_path(
     let archive = ZipArchive::open(path)?;
     let attributes = archive.json("export.attributes")?;
     let attributes = attributes.as_object().ok_or_else(invalid_archive)?;
-    if attributes.get("version").and_then(value_text).as_deref() != Some("1") {
+    if !is_supported_1pux_version(attributes) {
         return Err(invalid_archive());
     }
     let data = archive.json("export.data")?;
+    let vault_entries = collect_1pux_vaults(&data);
     let mut ids = GraphIds::default();
     let mut item_count = 0usize;
-    for vault in data
-        .get("accounts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|account| account.get("vaults").and_then(Value::as_array))
-        .flatten()
-    {
-        let vault_uuid = vault
+    for (vault_index, vault_entry) in vault_entries.iter().enumerate() {
+        let vault_uuid = vault_entry
             .pointer("/attrs/uuid")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        for item in vault
+        for (item_index, item) in vault_entry
             .get("items")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            .enumerate()
         {
             item_count += 1;
             if item_count > MAX_1PUX_ITEMS {
                 return Err(VaultError::Crypto("1PUX item limit exceeded"));
             }
-            if !item_included(vault, item, options) {
+            if !item_included(vault_entry, item, options) {
                 continue;
             }
             let item_uuid = item
@@ -1580,16 +1665,21 @@ pub fn import_1pux_from_path(
                 .or_else(|| item.get("itemUuid"))
                 .and_then(Value::as_str)
                 .ok_or_else(invalid_archive)?;
-            ids.insert(vault_uuid, item_uuid, Uuid::new_v4())?;
+            ids.insert(
+                (vault_index, item_index),
+                vault_uuid,
+                item_uuid,
+                Uuid::new_v4(),
+            );
         }
     }
-    let folders = plan_folders(vault, &data, options)?;
+    let folders = plan_folders(vault, &vault_entries, options)?;
     let report_folder_count = folders.create.len();
     let mut report = OnePuxImportReport {
         created_folders: report_folder_count,
         ..OnePuxImportReport::default()
     };
-    let mut entries = {
+    let entries = {
         let mut conversion = Conversion {
             archive: &archive,
             ids: &ids,
@@ -1597,32 +1687,35 @@ pub fn import_1pux_from_path(
             attachment_bytes: 0,
         };
         let mut entries = Vec::new();
-        for vault in data
-            .get("accounts")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|account| account.get("vaults").and_then(Value::as_array))
-            .flatten()
-        {
-            let vault_uuid = vault
+        for (vault_index, vault_entry) in vault_entries.iter().enumerate() {
+            let vault_uuid = vault_entry
                 .pointer("/attrs/uuid")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let folder_id = if options.dry_run {
                 None
             } else {
-                folders.folders.get(vault_uuid).copied().flatten()
+                folders.folders.get(&vault_index).copied().flatten()
             };
-            for item in vault
+            for (item_index, item) in vault_entry
                 .get("items")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
+                .enumerate()
             {
-                if item_included(vault, item, options) {
-                    let converted =
-                        convert_item(&mut conversion, vault_uuid, vault, item, folder_id)?;
+                if item_included(vault_entry, item, options) {
+                    let target_id = ids
+                        .id_for_position((vault_index, item_index))
+                        .ok_or_else(invalid_archive)?;
+                    let converted = convert_item(
+                        &mut conversion,
+                        target_id,
+                        vault_uuid,
+                        vault_entry,
+                        item,
+                        folder_id,
+                    )?;
                     converted.1.validate_real_payload()?;
                     entries.push(converted);
                 }
@@ -1632,21 +1725,7 @@ pub fn import_1pux_from_path(
     };
     report.imported_items = entries.len();
     if !options.dry_run {
-        let mut created_remap = BTreeMap::new();
-        for (planned_id, name) in &folders.create {
-            let id = vault.create_personal_folder(name)?;
-            created_remap.insert(*planned_id, id);
-        }
-        if !created_remap.is_empty() {
-            for (_, record, _) in &mut entries {
-                if let Some(planned) = record.personal_folder_id
-                    && let Some(&actual) = created_remap.get(&planned)
-                {
-                    record.personal_folder_id = Some(actual);
-                }
-            }
-        }
-        vault.import_prepared_entries(&entries)?;
+        vault.import_prepared_entries_with_folders(&folders.create, &entries)?;
     }
     Ok(report)
 }

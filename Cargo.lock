@@ -596,6 +596,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "keepass",
  "libc",
  "rpassword",
  "secrecy",

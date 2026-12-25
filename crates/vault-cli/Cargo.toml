@@ -13,7 +13,7 @@ categories = ["command-line-utilities", "cryptography"]
 [features]
 default = ["kdbx-import"]
 fido2-hid = ["coyote-vault-daemon/fido2-hid"]
-kdbx-import = ["dep:keepass"]
+kdbx-import = ["dep:keepass", "coyote-vault-daemon/kdbx-import"]
 
 [[bin]]
 name = "coyote"
@@ -21,7 +21,7 @@ path = "src/main.rs"
 
 [dependencies]
 coyote-vault-core = { path = "../vault-core", version = "0.2.6" }
-coyote-vault-daemon = { path = "../vault-daemon", version = "0.2.6" }
+coyote-vault-daemon = { path = "../vault-daemon", version = "0.2.6", default-features = false }
 anyhow.workspace = true
 base64.workspace = true
 clap.workspace = true

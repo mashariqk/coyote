@@ -95,6 +95,8 @@ let personalFoldersRefreshSeq = 0;
 let slotsRefreshSeq = 0;
 let integrationsRefreshSeq = 0;
 let integrationCapabilities = null;
+let verifiedSimpleLoginMailboxes = [];
+let simpleLoginVerifySeq = 0;
 let pendingClearSimpleLoginKey = false;
 let pendingClearHibpKey = false;
 let pendingClearRawDumpPath = false;
@@ -104,6 +106,8 @@ let aliasRequestGeneration = 0;
 let breachAuditStatus = null;
 let breachPollTimer = null;
 let pendingBreachCheckAfterLookout = false;
+let importPreviewGeneration = 0;
+let kdbxPreviewGeneration = 0;
 const searchIndexById = new Map();
 
 // --- Notifications & Input Helpers ---
@@ -569,6 +573,8 @@ function scrubAllSecrets() {
   onboardingRecoveryQr = null;
   pendingDraftReturnToVault = false;
   integrationCapabilities = null;
+  verifiedSimpleLoginMailboxes = [];
+  simpleLoginVerifySeq += 1;
   pendingClearSimpleLoginKey = false;
   pendingClearHibpKey = false;
   pendingClearRawDumpPath = false;
@@ -605,6 +611,12 @@ function scrubAllSecrets() {
   clearChildren(byId("slot-list"));
   clearChildren(byId("import-preview"));
   byId("import-preview").hidden = true;
+  if (byId("import-kdbx-preview")) {
+    clearChildren(byId("import-kdbx-preview"));
+    byId("import-kdbx-preview").hidden = true;
+  }
+  setPathInput("import-kdbx-path", "");
+  setPathInput("import-kdbx-keyfile", "");
   clearChildren(byId("home-advisories"));
   byId("home-advisories").hidden = true;
 }
@@ -674,6 +686,9 @@ function openPreferences(tab = null, preserveItemDraft = false) {
   else if (sessionState !== "unlocked") activePreferencesTab = "general";
   showView("security", false, preserveItemDraft);
   syncPreferencesView();
+  if (sessionState === "unlocked" && integrationCapabilities?.can_generate_aliases && verifiedSimpleLoginMailboxes.length === 0) {
+    loadSimpleLoginMailboxes(true);
+  }
 }
 
 function showView(name, preserveNotices = false, preserveItemDraft = false) {
@@ -1700,6 +1715,7 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
   }
   if (activeModal === "large-type-modal") clearLargeType();
   if (activeModal === "import-1pux-modal") importPreviewGeneration += 1;
+  if (activeModal === "import-kdbx-modal") kdbxPreviewGeneration += 1;
   if (activeModal === "harvest-incident-modal") scrubHarvestIncidentModal();
   if (!preserveNotices) clearNotices();
   stopRecoveryCamera();
@@ -5380,12 +5396,58 @@ function setRawDumpSelection(rawPath) {
   if (byId("clear-hibp-dump-path")) byId("clear-hibp-dump-path").hidden = !clean;
 }
 
+function syncSimpleLoginMailboxControls() {
+  const slMode = byId("pref-sl-mode").value;
+  const typedKey = byId("pref-sl-api-key").value.trim();
+  const hasSavedKey = Boolean(integrationCapabilities?.has_simplelogin_key) && !pendingClearSimpleLoginKey;
+  const canVerify = slMode === "Byok" && (Boolean(typedKey) || hasSavedKey);
+  const refreshBtn = byId("refresh-sl-mailboxes");
+  if (refreshBtn && !refreshBtn.classList.contains("is-spinning")) {
+    refreshBtn.disabled = !canVerify;
+  }
+
+  const mailboxRow = byId("pref-sl-mailbox-row");
+  const mbSelect = byId("pref-sl-default-mailbox");
+  if (!mailboxRow || !mbSelect) return;
+
+  if (slMode !== "Byok" || pendingClearSimpleLoginKey || verifiedSimpleLoginMailboxes.length === 0) {
+    clearChildren(mbSelect);
+    mailboxRow.hidden = true;
+    return;
+  }
+
+  const previous = mbSelect.value;
+  const savedMailboxId = Array.isArray(integrationCapabilities?.simplelogin_default_mailbox_ids)
+    && integrationCapabilities.simplelogin_default_mailbox_ids.length > 0
+    ? String(integrationCapabilities.simplelogin_default_mailbox_ids[0])
+    : "";
+  clearChildren(mbSelect);
+  let defaultId = "";
+  for (const mb of verifiedSimpleLoginMailboxes) {
+    const opt = document.createElement("option");
+    const idStr = String(mb.id);
+    opt.value = idStr;
+    opt.textContent = mb.is_default ? `${mb.email} (Default)` : mb.email;
+    if (mb.is_default && !defaultId) defaultId = idStr;
+    mbSelect.append(opt);
+  }
+  const preferred = [previous, savedMailboxId, defaultId]
+    .find((candidate) => candidate && [...mbSelect.options].some((o) => o.value === candidate));
+  if (preferred) {
+    mbSelect.value = preferred;
+  } else if (mbSelect.options.length > 0) {
+    mbSelect.selectedIndex = 0;
+  }
+  mailboxRow.hidden = false;
+}
+
 function syncIntegrationsFormVisibility() {
   const slMode = byId("pref-sl-mode").value;
   const supportedAlias = Array.isArray(integrationCapabilities?.supported_alias_modes)
     ? integrationCapabilities.supported_alias_modes
     : ["Disabled", "Byok"];
   byId("pref-sl-byok-fields").hidden = !(slMode === "Byok" && supportedAlias.includes("Byok"));
+  syncSimpleLoginMailboxControls();
 
   const pwdSource = byId("pref-hibp-password-source").value;
   byId("pref-raw-dump-row").hidden = pwdSource !== "raw_dump";
@@ -5403,6 +5465,9 @@ function renderIntegrationCapabilities(caps) {
   pendingClearSimpleLoginKey = false;
   pendingClearHibpKey = false;
   pendingClearRawDumpPath = false;
+  if (!caps.has_simplelogin_key || caps.email_alias_mode === "Disabled") {
+    verifiedSimpleLoginMailboxes = [];
+  }
 
   const slModeSelect = byId("pref-sl-mode");
   const supportedAlias = Array.isArray(caps.supported_alias_modes) ? caps.supported_alias_modes : ["Disabled", "Byok"];
@@ -5436,19 +5501,6 @@ function renderIntegrationCapabilities(caps) {
   byId("clear-sl-api-key").hidden = !caps.has_simplelogin_key;
   byId("pref-sl-base-url").value = stripUrlSchemeForDisplay(caps.simplelogin_base_url || "");
   byId("pref-sl-share-hostname").checked = Boolean(caps.simplelogin_share_hostname);
-
-  const mbSelect = byId("pref-sl-default-mailbox");
-  const existingOptions = [...mbSelect.options].filter((o) => o.value !== "");
-  const savedMailboxId = Array.isArray(caps.simplelogin_default_mailbox_ids) && caps.simplelogin_default_mailbox_ids.length > 0
-    ? String(caps.simplelogin_default_mailbox_ids[0])
-    : "";
-  if (savedMailboxId && !existingOptions.some((o) => o.value === savedMailboxId)) {
-    const opt = document.createElement("option");
-    opt.value = savedMailboxId;
-    opt.textContent = `Mailbox #${savedMailboxId}`;
-    mbSelect.append(opt);
-  }
-  mbSelect.value = savedMailboxId;
 
   const accModeSelect = byId("pref-hibp-account-mode");
   const supportedAccount = Array.isArray(caps.supported_account_modes)
@@ -5485,6 +5537,9 @@ function renderIntegrationCapabilities(caps) {
       : "k-Anonymity Active";
 
   syncIntegrationsFormVisibility();
+  if (currentView === "security" && caps.can_generate_aliases && verifiedSimpleLoginMailboxes.length === 0) {
+    loadSimpleLoginMailboxes(true);
+  }
 }
 
 async function refreshIntegrationCapabilities() {
@@ -5501,10 +5556,15 @@ async function refreshIntegrationCapabilities() {
   }
 }
 
-async function loadSimpleLoginMailboxes() {
+async function loadSimpleLoginMailboxes(silent = false) {
   if (sessionState !== "unlocked") return;
+  const verifySeq = ++simpleLoginVerifySeq;
+  const epoch = workspaceEpoch;
   const loadBtn = byId("refresh-sl-mailboxes");
-  if (loadBtn) loadBtn.disabled = true;
+  if (loadBtn) {
+    loadBtn.disabled = true;
+    loadBtn.classList.add("is-spinning");
+  }
   try {
     const typedSlKey = byId("pref-sl-api-key").value.trim();
     if (typedSlKey && byId("pref-sl-mode").value === "Disabled") {
@@ -5519,13 +5579,19 @@ async function loadSimpleLoginMailboxes() {
     const shareHostname = byId("pref-sl-share-hostname").checked;
 
     if (slMode === "Disabled") {
-      throw new Error("Select SimpleLogin (Bring Your Own Key) and enter your API key before loading mailboxes.");
+      if (!silent) {
+        throw new Error("Select SimpleLogin API Key (BYOK) and enter your API key first.");
+      }
+      return;
     }
     if (slMode === "Byok" && !typedSlKey && (!integrationCapabilities?.has_simplelogin_key || pendingClearSimpleLoginKey)) {
-      throw new Error("Enter your SimpleLogin API key before loading destination mailboxes.");
+      if (!silent) {
+        throw new Error("Enter your SimpleLogin API key before verifying mailboxes.");
+      }
+      return;
     }
 
-    const needsAutoSave = Boolean(
+    const needsAutoSave = !silent && Boolean(
       typedSlKey ||
       pendingClearSimpleLoginKey ||
       slMode !== savedSlMode ||
@@ -5552,30 +5618,43 @@ async function loadSimpleLoginMailboxes() {
         hibpRawDumpPath: preservedRawDump,
         clearHibpRawDumpPath: !preservedRawDump
       });
-      if (saveResp?.capabilities) renderIntegrationCapabilities(saveResp.capabilities);
+      if (epoch !== workspaceEpoch || verifySeq !== simpleLoginVerifySeq || sessionState !== "unlocked") return;
+      if (saveResp?.capabilities) {
+        integrationCapabilities = saveResp.capabilities;
+        pendingClearSimpleLoginKey = false;
+        byId("pref-sl-api-key").value = "";
+        byId("pref-sl-api-key").placeholder = saveResp.capabilities.has_simplelogin_key
+          ? "API key saved in encrypted vault (enter to replace)"
+          : "Enter SimpleLogin API key";
+        byId("clear-sl-api-key").hidden = !saveResp.capabilities.has_simplelogin_key;
+      }
     }
 
     const response = await invoke("fetch_alias_options", { urlOrHost: null, title: null });
+    if (epoch !== workspaceEpoch || verifySeq !== simpleLoginVerifySeq || sessionState !== "unlocked") return;
     const mailboxes = Array.isArray(response?.options?.mailboxes) ? response.options.mailboxes : [];
-    const select = byId("pref-sl-default-mailbox");
-    const prev = select.value;
-    clearChildren(select);
-    const defOpt = document.createElement("option");
-    defOpt.value = "";
-    defOpt.textContent = "Provider default mailbox";
-    select.append(defOpt);
-    for (const mb of mailboxes) {
-      const opt = document.createElement("option");
-      opt.value = String(mb.id);
-      opt.textContent = mb.is_default ? `${mb.email} (Default)` : mb.email;
-      select.append(opt);
+    verifiedSimpleLoginMailboxes = mailboxes;
+    syncSimpleLoginMailboxControls();
+    if (mailboxes.length > 0) {
+      byId("pref-sl-status-badge").textContent = "SimpleLogin Verified";
     }
-    if (prev && [...select.options].some((o) => o.value === prev)) select.value = prev;
-    notify(`Loaded ${mailboxes.length} verified destination mailbox(es).`);
+    if (!silent) {
+      notify(mailboxes.length > 0
+        ? `SimpleLogin key verified (${mailboxes.length} mailbox${mailboxes.length === 1 ? "" : "es"} ready).`
+        : "SimpleLogin key verified.");
+    }
   } catch (error) {
-    notify(friendlyError(error), true);
+    if (epoch !== workspaceEpoch || verifySeq !== simpleLoginVerifySeq) return;
+    verifiedSimpleLoginMailboxes = [];
+    syncSimpleLoginMailboxControls();
+    if (!silent) {
+      notify(friendlyError(error), true);
+    }
   } finally {
-    if (loadBtn) loadBtn.disabled = false;
+    if (loadBtn) {
+      loadBtn.classList.remove("is-spinning");
+      syncSimpleLoginMailboxControls();
+    }
   }
 }
 
@@ -5621,6 +5700,9 @@ async function saveIntegrationSettingsForm() {
     clearHibpRawDumpPath: clearRawDump
   });
   resetAllPasswordVisibility();
+  if (slKeyRaw || pendingClearSimpleLoginKey || slMode === "Disabled") {
+    verifiedSimpleLoginMailboxes = [];
+  }
   if (response?.capabilities) renderIntegrationCapabilities(response.capabilities);
   if (pendingDraftReturnToVault) {
     returnToPreservedDraft();
@@ -5760,14 +5842,17 @@ byId("create-custom-alias-btn").addEventListener("click", createAndFillCustomAli
 byId("check-data-breaches").addEventListener("click", triggerLookoutBreachCheck);
 byId("cancel-breach-audit").addEventListener("click", cancelLookoutBreachCheck);
 byId("pref-sl-mode").addEventListener("change", syncIntegrationsFormVisibility);
+byId("pref-sl-api-key").addEventListener("input", syncSimpleLoginMailboxControls);
 byId("pref-hibp-password-source").addEventListener("change", syncIntegrationsFormVisibility);
 byId("pref-hibp-account-mode").addEventListener("change", syncIntegrationsFormVisibility);
-byId("refresh-sl-mailboxes").addEventListener("click", loadSimpleLoginMailboxes);
+byId("refresh-sl-mailboxes").addEventListener("click", () => loadSimpleLoginMailboxes(false));
 byId("clear-sl-api-key").addEventListener("click", () => {
   pendingClearSimpleLoginKey = true;
+  verifiedSimpleLoginMailboxes = [];
   byId("pref-sl-api-key").value = "";
   byId("pref-sl-api-key").placeholder = "Key marked for removal on Save";
   byId("clear-sl-api-key").hidden = true;
+  syncSimpleLoginMailboxControls();
 });
 byId("clear-hibp-api-key").addEventListener("click", () => {
   pendingClearHibpKey = true;
@@ -6359,8 +6444,6 @@ async function showLargeType(label, options = {}) {
 
 // --- 1Password (.1pux) Migration, Unified CYQ1 Connect, Sync & Distress PIN ---
 
-let importPreviewGeneration = 0;
-
 function open1PuxImport() {
   if (sessionState !== "unlocked") return;
   setPathInput("import-1pux-path", "");
@@ -6424,6 +6507,95 @@ async function run1PuxImport(dryRun) {
   } catch (error) { notify(friendlyError(error), true); }
   finally {
     if (activeModal === "import-1pux-modal") submit.disabled = byId("import-preview").hidden;
+  }
+}
+
+function openKdbxImport() {
+  if (sessionState !== "unlocked") return;
+  setPathInput("import-kdbx-path", "");
+  setPathInput("import-kdbx-keyfile", "");
+  byId("clear-kdbx-keyfile").hidden = true;
+  byId("import-kdbx-keyfile-details").open = false;
+  byId("import-kdbx-password").value = "";
+  setPasswordVisibility(byId("import-kdbx-password"), false);
+  byId("import-kdbx-create-folders").checked = true;
+  byId("import-kdbx-include-recycle").checked = false;
+  clearChildren(byId("import-kdbx-preview"));
+  byId("import-kdbx-preview").hidden = true;
+  byId("run-kdbx-preview").disabled = true;
+  byId("import-kdbx-submit").disabled = true;
+  openModal("import-kdbx-modal");
+  byId("choose-kdbx-file").focus();
+}
+
+function renderKdbxImportPreview(report) {
+  const preview = byId("import-kdbx-preview");
+  clearChildren(preview);
+  for (const [label, value] of [
+    ["Items", report.imported_items],
+    ["Personal Folders", report.created_folders],
+    ["Encrypted Attachments", report.imported_attachments],
+    ["Recycle Bin items to Trash", report.trashed_items],
+    ["Recycle Bin items skipped", report.skipped_recycle_bin],
+    ["Oversized attachments skipped", report.skipped_oversized_attachments],
+    ["Excess attachments skipped", report.skipped_excess_attachments],
+    ["Fields clamped to limits", report.truncated_fields]
+  ]) {
+    const metric = document.createElement("div");
+    metric.className = "import-metric";
+    const number = document.createElement("strong");
+    number.textContent = String(value ?? 0);
+    const text = document.createElement("span");
+    text.textContent = label;
+    metric.append(number, text);
+    preview.append(metric);
+  }
+  preview.hidden = false;
+  byId("import-kdbx-submit").disabled = report.imported_items === 0;
+}
+
+async function runKdbxImport(dryRun) {
+  const inputPath = pathValue("import-kdbx-path");
+  if (!inputPath) {
+    notify("Choose a .kdbx database first.", true);
+    return;
+  }
+  const generation = ++kdbxPreviewGeneration;
+  const previewBtn = byId("run-kdbx-preview");
+  const submit = byId("import-kdbx-submit");
+  previewBtn.disabled = true;
+  submit.disabled = true;
+  try {
+    const passwordValue = byId("import-kdbx-password").value;
+    const keyfilePath = pathValue("import-kdbx-keyfile") || null;
+    const response = await invoke("import_kdbx", {
+      inputPath,
+      kdbxPassword: passwordValue ? passwordValue : null,
+      keyfilePath,
+      includeRecycleBin: byId("import-kdbx-include-recycle").checked,
+      createGroupFolders: byId("import-kdbx-create-folders").checked,
+      dryRun
+    });
+    if (generation !== kdbxPreviewGeneration || sessionState !== "unlocked") return;
+    if (dryRun) {
+      renderKdbxImportPreview(response.report);
+      notify("Preview complete. Nothing has been written to your vault yet.");
+    } else {
+      closeModal();
+      await refreshAll();
+      notify(`Imported ${response.report.imported_items} item(s) from KeePassXC.`);
+    }
+  } catch (error) {
+    if (generation === kdbxPreviewGeneration && activeModal === "import-kdbx-modal") {
+      clearChildren(byId("import-kdbx-preview"));
+      byId("import-kdbx-preview").hidden = true;
+    }
+    notify(friendlyError(error), true);
+  } finally {
+    if (activeModal === "import-kdbx-modal") {
+      previewBtn.disabled = !pathValue("import-kdbx-path");
+      submit.disabled = byId("import-kdbx-preview").hidden;
+    }
   }
 }
 
@@ -6585,6 +6757,56 @@ byId("run-1pux-preview").addEventListener("click", () => run1PuxImport(true));
 byId("import-1pux-submit").addEventListener("click", () => run1PuxImport(false));
 for (const id of ["import-create-folders", "import-include-archived", "import-include-trashed"]) {
   byId(id).addEventListener("change", () => { if (pathValue("import-1pux-path")) run1PuxImport(true); });
+}
+byId("import-kdbx-open").addEventListener("click", openKdbxImport);
+byId("choose-kdbx-file").addEventListener("click", async () => {
+  const selected = await invoke("choose_file", { prompt: "Choose a KeePassXC .kdbx database" });
+  if (!selected) return;
+  setPathInput("import-kdbx-path", selected);
+  clearChildren(byId("import-kdbx-preview"));
+  byId("import-kdbx-preview").hidden = true;
+  byId("run-kdbx-preview").disabled = false;
+  byId("import-kdbx-submit").disabled = true;
+  byId("import-kdbx-password").focus();
+});
+byId("choose-kdbx-keyfile").addEventListener("click", async () => {
+  const selected = await invoke("choose_file", { prompt: "Choose your optional KeePassXC keyfile" });
+  if (!selected) return;
+  setPathInput("import-kdbx-keyfile", selected);
+  byId("clear-kdbx-keyfile").hidden = false;
+  clearChildren(byId("import-kdbx-preview"));
+  byId("import-kdbx-preview").hidden = true;
+  byId("import-kdbx-submit").disabled = true;
+});
+byId("clear-kdbx-keyfile").addEventListener("click", () => {
+  setPathInput("import-kdbx-keyfile", "");
+  byId("clear-kdbx-keyfile").hidden = true;
+  clearChildren(byId("import-kdbx-preview"));
+  byId("import-kdbx-preview").hidden = true;
+  byId("import-kdbx-submit").disabled = true;
+});
+byId("import-kdbx-password").addEventListener("input", () => {
+  if (!byId("import-kdbx-preview").hidden) {
+    clearChildren(byId("import-kdbx-preview"));
+    byId("import-kdbx-preview").hidden = true;
+    byId("import-kdbx-submit").disabled = true;
+  }
+});
+byId("run-kdbx-preview").addEventListener("click", () => runKdbxImport(true));
+byId("import-kdbx-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (byId("import-kdbx-preview").hidden) {
+    await runKdbxImport(true);
+  } else {
+    await runKdbxImport(false);
+  }
+});
+for (const id of ["import-kdbx-create-folders", "import-kdbx-include-recycle"]) {
+  byId(id).addEventListener("change", () => {
+    if (pathValue("import-kdbx-path") && !byId("import-kdbx-preview").hidden) {
+      runKdbxImport(true);
+    }
+  });
 }
 
 byId("open-connect-vault").addEventListener("click", openConnectVault);
