@@ -459,7 +459,10 @@ mod tests {
 
         let server = thread::spawn(move || {
             for _ in 0..4 {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = crate::http_client::accept_test_stream(
+                    &listener,
+                    std::time::Duration::from_secs(5),
+                ) else {
                     break;
                 };
                 let req = read_test_http_request(&mut stream);

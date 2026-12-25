@@ -295,7 +295,7 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     let vault = Vault::init_with_enrollment(
         &path,
         NewSlotEnrollment {
-            label: "primary".into(),
+            label: "primary-slot-sentinel".into(),
             master_password: &secrecy::SecretString::from("test password"),
             keyfile_factor: &keyfile,
             yubikey: None,
@@ -368,7 +368,7 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     assert_eq!(valid_blocks, 16);
     let raw = fs::read(&path).unwrap();
     for needle in [
-        b"primary".as_slice(),
+        b"primary-slot-sentinel".as_slice(),
         b"m_cost_kib".as_slice(),
         b"\"salt\"".as_slice(),
         b"otp_hmac_sha1".as_slice(),

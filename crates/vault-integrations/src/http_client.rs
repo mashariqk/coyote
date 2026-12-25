@@ -460,6 +460,30 @@ fn read_bounded_response(
 }
 
 #[cfg(test)]
+pub(crate) fn accept_test_stream(
+    listener: &std::net::TcpListener,
+    timeout: Duration,
+) -> Option<std::net::TcpStream> {
+    let _ = listener.set_nonblocking(true);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                return Some(stream);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn read_test_http_request(stream: &mut std::net::TcpStream) -> String {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::with_capacity(4096);
@@ -595,7 +619,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || -> Vec<u8> {
-            let (mut accepted, _) = listener.accept().unwrap();
+            let Some(mut accepted) = super::accept_test_stream(&listener, Duration::from_secs(5))
+            else {
+                return Vec::new();
+            };
             let _ = accepted.set_read_timeout(Some(Duration::from_secs(5)));
             let mut prefix = [0u8; 5];
             let n = accepted.read(&mut prefix).unwrap_or(0);

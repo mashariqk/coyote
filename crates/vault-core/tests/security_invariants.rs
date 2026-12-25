@@ -178,7 +178,7 @@ fn init_vault(path: &Path, master_password: &str) -> (Vault, Zeroizing<String>) 
     let vault = Vault::init_with_enrollment(
         path,
         NewSlotEnrollment {
-            label: "primary".into(),
+            label: "primary-slot-sentinel".into(),
             master_password: &password(master_password),
             keyfile_factor: &keyfile,
             yubikey: None,
@@ -2103,7 +2103,7 @@ fn test_zero_preauth_metadata_json_or_pubkey_leakage_on_disk_and_json_exports() 
 
     let raw = fs::read(&alice_path).unwrap();
     for needle in [
-        b"primary".as_slice(),
+        b"primary-slot-sentinel".as_slice(),
         b"m_cost_kib".as_slice(),
         b"\"salt\"".as_slice(),
         b"otp_hmac_sha1".as_slice(),
@@ -5079,8 +5079,9 @@ fn test_lookout_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage() {
     let second = vault
         .add_item(&record("reused-two", "bob", reused_password))
         .unwrap();
+    let weak_password = "weak-short1";
     let weak = vault
-        .add_item(&record("weak-login", "carol", "short"))
+        .add_item(&record("weak-login", "carol", weak_password))
         .unwrap();
     let empty = vault
         .add_item(&record("empty-login", "nobody", ""))
@@ -5140,12 +5141,20 @@ fn test_lookout_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage() {
             .any(|item| { item.item_id == api_id && item.issues.contains(&LookoutIssue::Expired) })
     );
     let debug = format!("{report:?}");
-    for secret in [reused_password, "short", "another-strong-api-secret-value"] {
+    for secret in [
+        reused_password,
+        weak_password,
+        "another-strong-api-secret-value",
+    ] {
         assert!(!debug.contains(secret));
     }
     drop(report);
     let raw = fs::read(&path).unwrap();
-    for secret in [reused_password, "short", "another-strong-api-secret-value"] {
+    for secret in [
+        reused_password,
+        weak_password,
+        "another-strong-api-secret-value",
+    ] {
         assert!(
             !raw.windows(secret.len())
                 .any(|window| window == secret.as_bytes())
@@ -5230,7 +5239,7 @@ fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
     let mut organized = record("organized-login", "alice", "organized-password");
     organized.favorite = true;
     organized.personal_folder_id = Some(folder_id);
-    organized.tags = vec!["#production".into(), "desktop".into()];
+    organized.tags = vec!["#production-sentinel".into(), "desktop-sentinel".into()];
     let organized_id = vault.add_item(&organized).unwrap();
     let summary = vault
         .list_summaries()
@@ -5267,7 +5276,7 @@ fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
     });
     let mut organization_edit = original.clone();
     organization_edit.favorite = false;
-    organization_edit.tags = vec!["#offline".into()];
+    organization_edit.tags = vec!["#offline-sentinel".into()];
     organization_edit.hlc = HlcTimestamp {
         wall_ms: 1_800_000_001_000,
         logical: 0,
@@ -5282,7 +5291,7 @@ fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
     assert_eq!(ab, ba);
     assert_eq!(ab.title, "offline-title");
     assert!(!ab.favorite);
-    assert_eq!(ab.tags, ["#offline"]);
+    assert_eq!(ab.tags, ["#offline-sentinel"]);
     assert_eq!(ab.personal_folder_id, Some(folder_id));
 
     drop(vault);
@@ -5317,9 +5326,9 @@ fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
     for sentinel in [
         "Work Sentinel",
         "Work Renamed Sentinel",
-        "#production",
-        "#offline",
-        "desktop",
+        "#production-sentinel",
+        "#offline-sentinel",
+        "desktop-sentinel",
     ] {
         assert!(
             !raw.windows(sentinel.len())
@@ -5329,7 +5338,11 @@ fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
     let wal = directory.path().join("organization.vault-wal");
     if wal.exists() {
         let raw = fs::read(wal).unwrap();
-        for sentinel in ["Work Sentinel", "Work Renamed Sentinel", "#production"] {
+        for sentinel in [
+            "Work Sentinel",
+            "Work Renamed Sentinel",
+            "#production-sentinel",
+        ] {
             assert!(
                 !raw.windows(sentinel.len())
                     .any(|window| window == sentinel.as_bytes())
@@ -6530,7 +6543,7 @@ fn init_result_vault(
     let vault = Vault::init_with_enrollment(
         path,
         NewSlotEnrollment {
-            label: "primary".into(),
+            label: "primary-slot-sentinel".into(),
             master_password: &password(master_password),
             keyfile_factor: &keyfile,
             yubikey: None,
