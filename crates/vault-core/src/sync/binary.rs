@@ -114,8 +114,10 @@ pub const MAX_DELTA_OP_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CHECKPOINT_BYTES: usize = 192 * 1024 * 1024;
 /// Aggregate decoded payload byte budget retained across reassembled groups in a single batch (`256 MiB`).
 pub const MAX_BATCH_REASSEMBLED_BYTES: usize = 256 * 1024 * 1024;
-/// Maximum record or file manifest entries permitted inside a single sync payload.
+/// Maximum record or file manifest entries permitted inside a single `0x02` delta payload.
 pub const MAX_SYNC_RECORDS_PER_FRAME: usize = 32_768;
+/// Maximum record or file manifest entries permitted inside a full-state `0x03` checkpoint payload.
+pub const MAX_CHECKPOINT_RECORDS: usize = 262_144;
 /// Sliding-window cap on tracked applied/ignored 16-byte object and group IDs.
 pub const MAX_APPLIED_OP_IDS: usize = 65_536;
 /// Production Argon2id memory cost for the Setup Capsule's inner password-bound box (`256 MiB`).
@@ -516,14 +518,256 @@ pub struct PendingSyncCapsule {
     pub sealed_capsule_box: Zeroizing<Vec<u8>>,
 }
 
+const MAX_PACKED_UUID_SET_BYTES: usize = 3 * MAX_SYNC_RECORDS_PER_FRAME * 16;
+const MAX_PACKED_ID16_SET_BYTES: usize = MAX_APPLIED_OP_IDS * 16;
+const MAX_PACKED_CHANNEL_CHAFF_CHANNELS: usize = 256;
+const MAX_PACKED_CHANNEL_CHAFF_BYTES: usize = 512 * 16;
+const MAX_PACKED_FILE_BLOBS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PACKED_BLOBS_PER_FILE: usize = 256;
+
+mod packed_uuid_set {
+    use std::collections::BTreeSet;
+
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserializer, Serializer};
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S>(value: &BTreeSet<Uuid>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut raw = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(16)));
+        for id in value {
+            raw.extend_from_slice(id.as_bytes());
+        }
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(raw.as_slice()))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeSet<Uuid>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = crate::pqc::deserialize_bounded_base64_str(
+            deserializer,
+            super::MAX_PACKED_UUID_SET_BYTES,
+        )?;
+        if encoded.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let decoded = crate::pqc::decode_base64_bounded(&encoded, super::MAX_PACKED_UUID_SET_BYTES)
+            .map_err(|_| serde::de::Error::custom("invalid packed UUID set"))?;
+        let (chunks, remainder) = decoded.as_chunks::<16>();
+        if !remainder.is_empty() {
+            return Err(serde::de::Error::custom("invalid packed UUID set length"));
+        }
+        let mut out = BTreeSet::new();
+        for chunk in chunks {
+            if !out.insert(Uuid::from_bytes(*chunk)) {
+                return Err(serde::de::Error::custom("duplicate UUID in packed set"));
+            }
+        }
+        Ok(out)
+    }
+}
+
+mod packed_id16_set {
+    use std::collections::BTreeSet;
+
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S>(value: &BTreeSet<[u8; 16]>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut raw = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(16)));
+        for id in value {
+            raw.extend_from_slice(id);
+        }
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(raw.as_slice()))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeSet<[u8; 16]>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = crate::pqc::deserialize_bounded_base64_str(
+            deserializer,
+            super::MAX_PACKED_ID16_SET_BYTES,
+        )?;
+        if encoded.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let decoded = crate::pqc::decode_base64_bounded(&encoded, super::MAX_PACKED_ID16_SET_BYTES)
+            .map_err(|_| serde::de::Error::custom("invalid packed object ID set"))?;
+        let (chunks, remainder) = decoded.as_chunks::<16>();
+        if !remainder.is_empty() {
+            return Err(serde::de::Error::custom(
+                "invalid packed object ID set length",
+            ));
+        }
+        let mut out = BTreeSet::new();
+        for chunk in chunks {
+            if !out.insert(*chunk) {
+                return Err(serde::de::Error::custom(
+                    "duplicate object ID in packed set",
+                ));
+            }
+        }
+        Ok(out)
+    }
+}
+
+mod packed_channel_id16_map {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S>(
+        value: &BTreeMap<String, BTreeSet<[u8; 16]>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut encoded_map = BTreeMap::new();
+        for (channel, ids) in value {
+            let mut raw = Zeroizing::new(Vec::with_capacity(ids.len().saturating_mul(16)));
+            for id in ids {
+                raw.extend_from_slice(id);
+            }
+            encoded_map.insert(channel.as_str(), STANDARD_NO_PAD.encode(raw.as_slice()));
+        }
+        encoded_map.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, BTreeSet<[u8; 16]>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded_map = BTreeMap::<String, String>::deserialize(deserializer)?;
+        if encoded_map.len() > super::MAX_PACKED_CHANNEL_CHAFF_CHANNELS {
+            return Err(serde::de::Error::custom("too many chaff channels"));
+        }
+        let mut out = BTreeMap::new();
+        for (channel, encoded) in encoded_map {
+            if encoded.is_empty() {
+                out.insert(channel, BTreeSet::new());
+                continue;
+            }
+            let decoded =
+                crate::pqc::decode_base64_bounded(&encoded, super::MAX_PACKED_CHANNEL_CHAFF_BYTES)
+                    .map_err(|_| serde::de::Error::custom("invalid packed chaff IDs"))?;
+            let (chunks, remainder) = decoded.as_chunks::<16>();
+            if !remainder.is_empty() {
+                return Err(serde::de::Error::custom("invalid packed chaff IDs length"));
+            }
+            let mut ids = BTreeSet::new();
+            for chunk in chunks {
+                if !ids.insert(*chunk) {
+                    return Err(serde::de::Error::custom("duplicate packed chaff ID"));
+                }
+            }
+            out.insert(channel, ids);
+        }
+        Ok(out)
+    }
+}
+
+mod packed_file_blob_map {
+    use std::collections::BTreeMap;
+
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserializer, Serializer};
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S>(
+        value: &BTreeMap<Uuid, Vec<[u8; 16]>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut raw = Zeroizing::new(Vec::new());
+        for (file_id, blobs) in value {
+            let count = u16::try_from(blobs.len()).map_err(serde::ser::Error::custom)?;
+            raw.extend_from_slice(file_id.as_bytes());
+            raw.extend_from_slice(&count.to_le_bytes());
+            for blob_id in blobs {
+                raw.extend_from_slice(blob_id);
+            }
+        }
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(raw.as_slice()))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<Uuid, Vec<[u8; 16]>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = crate::pqc::deserialize_bounded_base64_str(
+            deserializer,
+            super::MAX_PACKED_FILE_BLOBS_BYTES,
+        )?;
+        if encoded.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let decoded =
+            crate::pqc::decode_base64_bounded(&encoded, super::MAX_PACKED_FILE_BLOBS_BYTES)
+                .map_err(|_| serde::de::Error::custom("invalid packed file CAS blob map"))?;
+        let mut cursor = decoded.as_slice();
+        let mut out = BTreeMap::new();
+        while !cursor.is_empty() {
+            let (id_bytes, rest) = cursor
+                .split_at_checked(16)
+                .ok_or_else(|| serde::de::Error::custom("truncated file ID in CAS blob map"))?;
+            let (count_bytes, rest) = rest
+                .split_at_checked(2)
+                .ok_or_else(|| serde::de::Error::custom("truncated count in CAS blob map"))?;
+            let id_array = <[u8; 16]>::try_from(id_bytes).map_err(serde::de::Error::custom)?;
+            let count_array = <[u8; 2]>::try_from(count_bytes).map_err(serde::de::Error::custom)?;
+            let count = usize::from(u16::from_le_bytes(count_array));
+            if count > super::MAX_PACKED_BLOBS_PER_FILE {
+                return Err(serde::de::Error::custom("too many CAS blobs for file"));
+            }
+            let blob_byte_len = count
+                .checked_mul(16)
+                .ok_or_else(|| serde::de::Error::custom("CAS blob length overflow"))?;
+            let (blobs_bytes, rest) = rest
+                .split_at_checked(blob_byte_len)
+                .ok_or_else(|| serde::de::Error::custom("truncated CAS blobs"))?;
+            let (chunks, remainder) = blobs_bytes.as_chunks::<16>();
+            if !remainder.is_empty() {
+                return Err(serde::de::Error::custom("misaligned CAS blobs"));
+            }
+            let file_id = Uuid::from_bytes(id_array);
+            if out.insert(file_id, chunks.to_vec()).is_some() {
+                return Err(serde::de::Error::custom(
+                    "duplicate file ID in CAS blob map",
+                ));
+            }
+            cursor = rest;
+        }
+        Ok(out)
+    }
+}
+
 /// Persistent `DEK`-encrypted sync state stored inside [`crate::crypto::SlotsManifest`].
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudSyncState {
     pub channel: SyncChannelSecrets,
+    #[serde(with = "packed_uuid_set")]
     pub dirty_record_ids: BTreeSet<Uuid>,
+    #[serde(with = "packed_id16_set")]
     pub applied_op_ids: BTreeSet<[u8; 16]>,
-    #[serde(default)]
+    #[serde(default, with = "packed_id16_set")]
     pub ignored_object_ids: BTreeSet<[u8; 16]>,
     #[serde(default)]
     pub applied_delta_groups: u32,
@@ -543,8 +787,12 @@ pub struct CloudSyncState {
     /// maintenance therefore only ever trims chaff it can *prove* it created; any other
     /// unrecognized `.bin` file (a peer's freshly-arriving shard, capsule, CAS slice, or a peer's
     /// own chaff) is preserved and counted toward quantization instead of being deleted.
-    #[serde(default)]
+    #[serde(default, with = "packed_channel_id16_map")]
     pub local_chaff_ids: BTreeMap<String, BTreeSet<[u8; 16]>>,
+    /// Content-addressed `0x04` CAS slice IDs referenced by locally materialized `RecordKind::File`
+    /// items on the current personal channel, enabling `O(1)` `sync_structured_object_ids`.
+    #[serde(default, with = "packed_file_blob_map")]
+    pub file_cas_blobs: BTreeMap<Uuid, Vec<[u8; 16]>>,
 }
 
 impl Zeroize for CloudSyncState {
@@ -572,6 +820,11 @@ impl Zeroize for CloudSyncState {
             channel.zeroize();
             for mut id in ids {
                 id.zeroize();
+            }
+        }
+        for (_, mut blobs) in std::mem::take(&mut self.file_cas_blobs) {
+            for blob in &mut blobs {
+                blob.zeroize();
             }
         }
     }
@@ -1833,8 +2086,8 @@ pub fn seal_checkpoint(
     payload: &SyncCheckpointPayload,
 ) -> Result<Vec<CloudSyncFrame>, VaultError> {
     if payload.sync_epoch != channel.sync_epoch
-        || payload.records.len() > MAX_SYNC_RECORDS_PER_FRAME
-        || payload.files.len() > MAX_SYNC_RECORDS_PER_FRAME
+        || payload.records.len() > MAX_CHECKPOINT_RECORDS
+        || payload.files.len() > MAX_CHECKPOINT_RECORDS
         || payload.superseded_group_ids.len() > MAX_APPLIED_OP_IDS
     {
         return Err(VaultError::Serialization);
@@ -2082,8 +2335,9 @@ fn validate_records(
     object_bytes: u32,
     records: &[SyncRecord],
     files: &[FileSyncManifest],
+    max_records: usize,
 ) -> Result<(), VaultError> {
-    if records.len() > MAX_SYNC_RECORDS_PER_FRAME || files.len() > MAX_SYNC_RECORDS_PER_FRAME {
+    if records.len() > max_records || files.len() > max_records {
         return Err(VaultError::AuthenticationFailed);
     }
     for file in files {
@@ -2287,7 +2541,13 @@ fn decode_personal_group(
                 || payload.sync_epoch != channel.sync_epoch
                 || payload.notices.len() > 16
                 || payload.device_metadata.validate().is_err()
-                || validate_records(channel.object_bytes, &payload.records, &payload.files).is_err()
+                || validate_records(
+                    channel.object_bytes,
+                    &payload.records,
+                    &payload.files,
+                    MAX_SYNC_RECORDS_PER_FRAME,
+                )
+                .is_err()
             {
                 return Err(object_ids);
             }
@@ -2305,7 +2565,13 @@ fn decode_personal_group(
                 || payload.superseded_group_ids.len() > MAX_APPLIED_OP_IDS
                 || payload.notices.len() > 16
                 || payload.device_metadata.validate().is_err()
-                || validate_records(channel.object_bytes, &payload.records, &payload.files).is_err()
+                || validate_records(
+                    channel.object_bytes,
+                    &payload.records,
+                    &payload.files,
+                    MAX_CHECKPOINT_RECORDS,
+                )
+                .is_err()
             {
                 return Err(object_ids);
             }
@@ -2425,7 +2691,12 @@ pub fn open_personal_objects(
                     return Err(VaultError::AuthenticationFailed);
                 }
                 payload.device_metadata.validate()?;
-                validate_records(channel.object_bytes, &payload.records, &payload.files)?;
+                validate_records(
+                    channel.object_bytes,
+                    &payload.records,
+                    &payload.files,
+                    MAX_SYNC_RECORDS_PER_FRAME,
+                )?;
                 output.push(PersonalSyncObject::Delta {
                     object_ids,
                     payload,
@@ -2442,7 +2713,12 @@ pub fn open_personal_objects(
                     return Err(VaultError::AuthenticationFailed);
                 }
                 payload.device_metadata.validate()?;
-                validate_records(channel.object_bytes, &payload.records, &payload.files)?;
+                validate_records(
+                    channel.object_bytes,
+                    &payload.records,
+                    &payload.files,
+                    MAX_CHECKPOINT_RECORDS,
+                )?;
                 output.push(PersonalSyncObject::Checkpoint {
                     object_ids,
                     payload,

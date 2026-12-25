@@ -1424,7 +1424,7 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
                 Some(&provider),
             )?;
             println!("Unlocked slot: {}", vault.unlocked_via_slot_id());
-            println!("Items: {}", vault.list_summaries()?.len());
+            println!("Items: {}", vault.item_count()?);
             Ok(())
         }
         BiometricCommand::Revoke {
@@ -1992,9 +1992,7 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
             let session = unlock_session(cli)?;
             let file = session
                 .vault
-                .list_files()?
-                .into_iter()
-                .find(|file| &file.id == file_id)
+                .get_file_summary(file_id)
                 .context("file not found")?;
             println!("File: {}", file.id);
             println!("Filename: {}", sanitize_terminal_line(&file.filename));
@@ -2113,9 +2111,7 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
             let mut session = unlock_session(cli)?;
             let existing = session
                 .vault
-                .list_files()?
-                .into_iter()
-                .find(|file| &file.id == file_id)
+                .get_file_summary(file_id)
                 .context("file not found")?;
             let parent_id = if *detach {
                 None
@@ -2243,7 +2239,7 @@ fn flush_cli_mutation_to_data_dir(session: &mut Session) -> anyhow::Result<()> {
             &maintenance.removed,
         )?;
     }
-    if let Some(export) = session.vault.export_sync_delta()? {
+    while let Some(export) = session.vault.export_sync_delta()? {
         for blob in &export.blobs {
             transport.write_cas_blob(&channel_hex, &blob.frame, &state.channel)?;
         }
@@ -2878,7 +2874,7 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
                 }
             }
         }
-        Ok((vault.list_summaries()?.len(), vault.list_files()?.len()))
+        Ok((vault.item_count()?, vault.file_count()?))
     })();
 
     let (items, files) = match ingest_result {

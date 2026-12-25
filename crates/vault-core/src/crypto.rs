@@ -769,6 +769,57 @@ impl std::fmt::Debug for SlotMetadata {
     }
 }
 
+/// `DEK`-encrypted `O(1)` structural and count index persisted inside [`SlotsManifest`].
+///
+/// Tracks aggregate item counts, HLC floors, decoy chaff rows, and folder/file topology without
+/// storing per-item entries for personal `RecordKind::Real` items (`~1.7 KiB` at 50,000+ items).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultRuntimeIndex {
+    pub non_chaff_rows: u32,
+    pub total_real_items: u32,
+    pub active_real_items: u32,
+    pub max_personal_hlc: crate::sync::HlcTimestamp,
+    #[serde(default)]
+    pub folder_hlc_floors: std::collections::BTreeMap<Uuid, crate::sync::HlcTimestamp>,
+    pub chaff_entries_base64: String,
+    #[serde(default)]
+    pub shared_folder_ids_base64: String,
+    #[serde(default)]
+    pub personal_folder_ids_base64: String,
+    #[serde(default)]
+    pub file_parents_base64: String,
+    #[serde(default)]
+    pub shared_folder_members_base64: std::collections::BTreeMap<Uuid, String>,
+}
+
+impl Zeroize for VaultRuntimeIndex {
+    fn zeroize(&mut self) {
+        self.non_chaff_rows.zeroize();
+        self.total_real_items.zeroize();
+        self.active_real_items.zeroize();
+        self.max_personal_hlc.zeroize();
+        for (_, mut floor) in std::mem::take(&mut self.folder_hlc_floors) {
+            floor.zeroize();
+        }
+        self.chaff_entries_base64.zeroize();
+        self.shared_folder_ids_base64.zeroize();
+        self.personal_folder_ids_base64.zeroize();
+        self.file_parents_base64.zeroize();
+        for (_, mut members) in std::mem::take(&mut self.shared_folder_members_base64) {
+            members.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for VaultRuntimeIndex {}
+
+impl Drop for VaultRuntimeIndex {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// `DEK`-encrypted manifest stored in `vault_header.wrapped_slots_manifest` (512-byte padded).
 ///
 /// Binds every active `vault_key_slots` row via `all_slots_sha384`, holds the immutable 32-byte
@@ -781,6 +832,7 @@ pub struct SlotsManifest {
     pub slots: Vec<SlotMetadata>,
     pub sync_state: Box<crate::sync::CloudSyncState>,
     pub security_state: crate::lookout::VaultSecurityState,
+    pub runtime_index: VaultRuntimeIndex,
 }
 
 impl std::fmt::Debug for SlotsManifest {

@@ -7528,3 +7528,119 @@ fn master_password_cadence_enforces_week_or_month_ceiling_and_two_day_warning_wi
     );
     Ok(())
 }
+
+#[test]
+fn single_item_crud_and_sync_delta_scale_o1_at_50k_items() -> Result<(), VaultError> {
+    use std::{collections::BTreeMap, time::Instant};
+
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let source_path = dir.path().join("scale-50k-source.vault");
+    let peer_path = dir.path().join("scale-50k-peer.vault");
+    let (mut source, raw_key) = init_result_vault(&source_path, OLD_PASSWORD)?;
+
+    let seed_records = (0..50_000usize)
+        .map(|idx| {
+            record(
+                &format!("entry-{idx:05}"),
+                &format!("user-{idx:05}@example.test"),
+                &format!("Correct-Horse-Battery-Staple-{idx:05}!"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let seeded_ids = source.import_items(&seed_records)?;
+    assert_eq!(seeded_ids.len(), 50_000);
+    let initial_checkpoint = source.export_sync_checkpoint(&[])?;
+    source.commit_sync_checkpoint(&initial_checkpoint)?;
+    assert!(source.export_sync_delta()?.is_none());
+    drop(source);
+
+    // Clone the converged 50,000-item SQLite cache to verify O(1) incoming delta merge on a peer.
+    fs::copy(&source_path, &peer_path).map_err(VaultError::Io)?;
+
+    // Reopen cold so runtime_index, HLC floors, and pool counts load strictly from SlotsManifest.
+    let mut vault = open_vault(&source_path, OLD_PASSWORD, &raw_key)?;
+    let mut peer = open_vault(&peer_path, OLD_PASSWORD, &raw_key)?;
+
+    let status_start = Instant::now();
+    let posture = vault.status_posture()?;
+    let status_elapsed = status_start.elapsed();
+    assert_eq!(posture.total_real_items, 50_000);
+    assert_eq!(posture.active_real_items, 50_000);
+    assert!(
+        status_elapsed < std::time::Duration::from_millis(120),
+        "50k-item status_posture took {status_elapsed:?} (expected O(1) SlotsManifest read)"
+    );
+
+    let first_seeded = seeded_ids
+        .first()
+        .copied()
+        .ok_or(VaultError::Crypto("missing seeded item"))?;
+
+    // Run 10 consecutive single-item add + delta export + commit + structured-ID cycles at N = 50,000.
+    let burst_start = Instant::now();
+    let mut last_frames = Vec::new();
+    let mut last_added_id = first_seeded;
+    for step in 0..10usize {
+        let added = vault.add_item(&record(
+            &format!("live-o1-add-{step}"),
+            "live-user",
+            &format!("Live-Secret-Value-{step:04}!"),
+        ))?;
+        last_added_id = added;
+        let export = vault
+            .export_sync_delta()?
+            .ok_or(VaultError::Crypto("expected single-item sync delta"))?;
+        assert_eq!(export.frames.len(), 1);
+        assert!(export.blobs.is_empty());
+        last_frames = export.frames.clone();
+        vault.commit_sync_delta(&export.token)?;
+        let structured = vault.sync_structured_object_ids()?;
+        assert!(structured.len() >= 2);
+    }
+    let avg_add_cycle = burst_start.elapsed() / 10;
+    assert!(
+        avg_add_cycle < std::time::Duration::from_millis(120),
+        "50k-item add + delta export + commit + structured-ID cycle averaged {avg_add_cycle:?} (expected O(1))"
+    );
+
+    // Verify single-item update, trash, restore, and delete at 50,010 items stay O(1).
+    let mut edited = vault.get_item(&first_seeded)?;
+    edited.password = "Rotated-At-50k-Scale-9912!".into();
+    edited.title = "entry-00000-edited".into();
+    let edit_start = Instant::now();
+    vault.update_item(&first_seeded, &edited)?;
+    vault.trash_item(&last_added_id)?;
+    assert_eq!(vault.status_posture()?.active_real_items, 50_009);
+    vault.restore_item(&last_added_id)?;
+    assert_eq!(vault.status_posture()?.active_real_items, 50_010);
+    let edit_export = vault
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected edit sync delta"))?;
+    assert_eq!(edit_export.frames.len(), 1);
+    vault.commit_sync_delta(&edit_export.token)?;
+    let edit_elapsed = edit_start.elapsed();
+    assert!(
+        edit_elapsed < std::time::Duration::from_millis(250),
+        "50k-item update + trash + restore + delta export took {edit_elapsed:?} (expected O(1))"
+    );
+
+    // Peer at 50,000 items merges incoming 1-item deltas in O(1) without scanning 50,000 rows.
+    let mut incoming_frames = last_frames;
+    incoming_frames.extend(edit_export.frames.clone());
+    let merge_start = Instant::now();
+    let merged = peer.merge_sync_frames_isolated(&incoming_frames, &BTreeMap::new())?;
+    let merge_elapsed = merge_start.elapsed();
+    assert!(merged.rejected_object_ids.is_empty());
+    assert_eq!(merged.report.inserted, 1);
+    assert_eq!(merged.report.merged, 2);
+    assert_eq!(peer.get_item(&first_seeded)?.title, "entry-00000-edited");
+    assert_eq!(peer.get_item(&last_added_id)?.title, "live-o1-add-9");
+    assert!(
+        merge_elapsed < std::time::Duration::from_millis(200),
+        "50k-item peer delta merge took {merge_elapsed:?} (expected O(1))"
+    );
+
+    // Full scan cross-verifies VaultRuntimeIndex counts and structural invariants across all 50,010 items.
+    assert_eq!(vault.list_summaries()?.len(), 50_010);
+    Ok(())
+}

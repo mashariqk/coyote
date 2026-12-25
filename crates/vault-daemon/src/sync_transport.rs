@@ -488,6 +488,32 @@ impl BlindSyncPool {
         Ok((frames, newly_ignored))
     }
 
+    /// Returns `true` when `<data_dir>/<channel>/` already contains at least one authenticated
+    /// `0x06` shared-folder checkpoint shard header (reading only 64-byte outer prefixes).
+    pub fn has_shared_checkpoint(
+        &self,
+        channel: &str,
+        discovery_key: &[u8; 32],
+        folder_id: &Uuid,
+        object_bytes: u32,
+    ) -> Result<bool, VaultError> {
+        ensure_supported_object_bytes(object_bytes)?;
+        for path in self.object_paths_for_bytes(channel, object_bytes)? {
+            let id = object_id_from_path(&path)?;
+            let prefix = match read_object_prefix_for_bytes(&path, object_bytes) {
+                Ok(prefix) => prefix,
+                Err(error) if is_vanished(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            if shared_shard_locator(discovery_key, folder_id, object_bytes, &id, &prefix)?
+                .is_some_and(|descriptor| descriptor.kind == 0x06)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Scans a shared-folder channel directory immediately for `0x05`/`0x06` shards.
     pub fn shared_frames(
         &self,

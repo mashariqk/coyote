@@ -193,6 +193,9 @@ struct ServerInner {
     auto_compact_threshold: AtomicU32,
     outbound_dirty: AtomicBool,
     dirty_shared_folders: Mutex<BTreeSet<Uuid>>,
+    dirty_shared_records: Mutex<BTreeMap<Uuid, BTreeSet<Uuid>>>,
+    full_shared_checkpoint_folders: Mutex<BTreeSet<Uuid>>,
+    first_dirty_mutation_ms: AtomicU64,
     last_local_mutation_ms: AtomicU64,
     vault_generation: AtomicU64,
     last_synced_unix: AtomicI64,
@@ -345,6 +348,9 @@ impl DaemonServer {
             auto_compact_threshold: AtomicU32::new(auto_compact_threshold),
             outbound_dirty: AtomicBool::new(false),
             dirty_shared_folders: Mutex::new(BTreeSet::new()),
+            dirty_shared_records: Mutex::new(BTreeMap::new()),
+            full_shared_checkpoint_folders: Mutex::new(BTreeSet::new()),
+            first_dirty_mutation_ms: AtomicU64::new(0),
             last_local_mutation_ms: AtomicU64::new(0),
             vault_generation: AtomicU64::new(0),
             last_synced_unix: AtomicI64::new(0),
@@ -1306,43 +1312,17 @@ fn process_request(
                     .ok()
                     .and_then(|value| value.clone());
                 let now_unix = current_unix_seconds()?;
-                let ((_initialized, rekey_pending), upgrade_bytes, posture) = lock_session(inner)?
-                    .with_vault_background(now, |vault| {
-                        let mut upgrade = vault.required_sync_upgrade_bytes()?;
-                        if let Ok(folders) = vault.list_shared_folders() {
-                            for folder in folders {
-                                if let Err(VaultError::UpdateRequired {
-                                    required_object_bytes,
-                                }) = vault.shared_folder_object_bytes(&folder.folder_id)
-                                {
-                                    upgrade = Some(upgrade.map_or(required_object_bytes, |prev| {
-                                        prev.max(required_object_bytes)
-                                    }));
-                                }
-                            }
-                        }
-                        let summaries = vault.list_summaries()?;
-                        let total_items = summaries.len();
-                        let active_items = summaries
-                            .iter()
-                            .filter(|item| item.trashed_at_unix.is_none())
-                            .count();
-                        let security_state = vault.security_state()?;
-                        Ok((
-                            vault.sync_status()?,
-                            upgrade,
-                            (total_items, active_items, security_state),
-                        ))
-                    })?;
-                status.sync_capsule_rekey_pending = rekey_pending;
-                status.update_required_bytes = upgrade_bytes;
-                let (total_item_count, active_item_count, security_state) = posture;
-                status.item_count = Some(total_item_count);
+                let posture =
+                    lock_session(inner)?.with_vault_background(now, Vault::status_posture)?;
+                status.sync_capsule_rekey_pending = posture.sync_capsule_rekey_pending;
+                status.update_required_bytes = posture.required_upgrade_bytes;
+                let security_state = posture.security_state;
+                status.item_count = Some(posture.total_real_items);
                 status.last_lookout_at_unix = security_state.last_lookout_at_unix;
                 status.last_lookout_health_score = security_state.last_lookout_health_score;
                 status.last_lookout_issue_count = security_state.last_lookout_issue_count;
                 status.lookout_scan_overdue =
-                    security_state.is_lookout_overdue(now_unix, active_item_count);
+                    security_state.is_lookout_overdue(now_unix, posture.active_real_items);
                 status.master_password_cadence_secs =
                     Some(security_state.master_password_cadence_secs);
                 status.master_password_due_at_unix =
@@ -1901,11 +1881,7 @@ fn process_request(
             validate_mime_type(mime_type)?;
             let (existing_folder, effective_folder_id) =
                 lock_session(inner)?.with_vault(now, |vault| {
-                    let existing_file = vault
-                        .list_files()?
-                        .into_iter()
-                        .find(|file| file.id == file_id)
-                        .ok_or(VaultError::FileNotFound(file_id))?;
+                    let existing_file = vault.get_file_summary(&file_id)?;
                     let effective = if folder_id.is_none()
                         && let Some(parent) = parent_id
                     {
@@ -2121,7 +2097,23 @@ fn process_request(
                     &inner.runtime_dir,
                     false,
                 )?;
-                let report = sync_shared_pool(inner, &data_dir, folder_id, false, None, true)?;
+                let report = sync_shared_pool(
+                    inner,
+                    &data_dir,
+                    folder_id,
+                    false,
+                    None,
+                    SharedPushMode::FullCheckpoint,
+                )?;
+                if let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
+                    dirty.remove(&folder_id);
+                }
+                if let Ok(mut records) = inner.dirty_shared_records.lock() {
+                    records.remove(&folder_id);
+                }
+                if let Ok(mut full) = inner.full_shared_checkpoint_folders.lock() {
+                    full.remove(&folder_id);
+                }
                 Ok(DaemonResponse::SyncReport { report })
             } else {
                 if shared_dir.is_some() {
@@ -4463,15 +4455,34 @@ fn current_millis() -> u64 {
         .unwrap_or(0)
 }
 
+const OUTBOUND_QUIET_DEBOUNCE_MS: u64 = 1_500;
+const OUTBOUND_MAX_COALESCE_MS: u64 = 5_000;
+const AUTO_COMPACT_IDLE_QUIET_MS: u64 = 30_000;
+const AUTO_COMPACT_HARD_CEILING_DELTAS: u32 = 2_048;
+
+fn outbound_debounce_remaining_ms(inner: &ServerInner) -> u64 {
+    let now_ms = current_millis();
+    let quiet_elapsed = now_ms.saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst));
+    if quiet_elapsed >= OUTBOUND_QUIET_DEBOUNCE_MS {
+        return 0;
+    }
+    let first_ms = inner.first_dirty_mutation_ms.load(Ordering::SeqCst);
+    if first_ms > 0 {
+        let batch_age = now_ms.saturating_sub(first_ms);
+        if batch_age >= OUTBOUND_MAX_COALESCE_MS {
+            return 0;
+        }
+        return (OUTBOUND_QUIET_DEBOUNCE_MS - quiet_elapsed)
+            .min(OUTBOUND_MAX_COALESCE_MS - batch_age);
+    }
+    OUTBOUND_QUIET_DEBOUNCE_MS - quiet_elapsed
+}
+
 fn random_auto_compact_threshold() -> Result<u32, VaultError> {
     let mut byte = [0u8; 1];
-    loop {
-        getrandom::fill(&mut byte).map_err(|_| VaultError::Rng)?;
-        let sample = byte.first().copied().unwrap_or(0);
-        if sample < 255 {
-            return Ok(32 + u32::from(sample % 17));
-        }
-    }
+    getrandom::fill(&mut byte).map_err(|_| VaultError::Rng)?;
+    let sample = byte.first().copied().unwrap_or(0);
+    Ok(512 + u32::from(sample) / 2)
 }
 
 fn request_mutates_vault(request: &DaemonRequest) -> bool {
@@ -4517,8 +4528,18 @@ fn request_mutates_vault(request: &DaemonRequest) -> bool {
 
 enum SharedFolderMutation {
     None,
-    Folders(BTreeSet<Uuid>),
-    All,
+    Delta {
+        folders: BTreeSet<Uuid>,
+        known_record_id: Option<Uuid>,
+    },
+    FullFolders(BTreeSet<Uuid>),
+    AllFull,
+}
+
+enum SharedPushMode {
+    None,
+    Delta(BTreeSet<Uuid>),
+    FullCheckpoint,
 }
 
 fn shared_folder_mutation(
@@ -4526,6 +4547,22 @@ fn shared_folder_mutation(
     request: &DaemonRequest,
     now: Instant,
 ) -> Result<SharedFolderMutation, VaultError> {
+    if matches!(
+        request,
+        DaemonRequest::EmptyTrash
+            | DaemonRequest::CompactTombstones { .. }
+            | DaemonRequest::Import1PuxFromPath { dry_run: false, .. }
+            | DaemonRequest::ImportKdbxFromPath { dry_run: false, .. }
+    ) {
+        return Ok(SharedFolderMutation::AllFull);
+    }
+    if let DaemonRequest::InviteFolderMemberToPath { folder_id, .. }
+    | DaemonRequest::RevokeFolderMemberToPath { folder_id, .. } = request
+    {
+        let mut folders = BTreeSet::new();
+        folders.insert(*folder_id);
+        return Ok(SharedFolderMutation::FullFolders(folders));
+    }
     let requested = match request {
         DaemonRequest::AddItem { folder_id, .. }
         | DaemonRequest::AddFileFromPath { folder_id, .. }
@@ -4550,6 +4587,11 @@ fn shared_folder_mutation(
             Ok(vault.get_item(&id).ok().and_then(|record| record.folder_id))
         })?;
         folders.extend(previous);
+        if let DaemonRequest::UpdateItem { folder_id, .. } = request
+            && let Some(fid) = *folder_id
+        {
+            folders.insert(fid);
+        }
     }
     let parent_id = match request {
         DaemonRequest::AddFileFromPath { parent_id, .. }
@@ -4569,34 +4611,26 @@ fn shared_folder_mutation(
         DaemonRequest::TrashFile { file_id }
         | DaemonRequest::RestoreFile { file_id }
         | DaemonRequest::DeleteFile { file_id }
-        | DaemonRequest::UpdateFileMetadata { file_id, .. } => Some(*file_id),
+        | DaemonRequest::UpdateFileMetadata { file_id, .. }
+        | DaemonRequest::ReplaceFileFromPath { file_id, .. } => Some(*file_id),
         _ => None,
     };
     if let Some(file_id) = file_id {
         let folder_id = lock_session(inner)?.with_vault(now, |vault| {
             Ok(vault
-                .list_files()?
-                .into_iter()
-                .find(|file| file.id == file_id)
+                .get_file_summary(&file_id)
+                .ok()
                 .and_then(|file| file.folder_id))
         })?;
         folders.extend(folder_id);
     }
-    if let DaemonRequest::InviteFolderMemberToPath { folder_id, .. }
-    | DaemonRequest::RevokeFolderMemberToPath { folder_id, .. } = request
-    {
-        folders.insert(*folder_id);
-    }
-    if matches!(
-        request,
-        DaemonRequest::EmptyTrash | DaemonRequest::CompactTombstones { .. }
-    ) {
-        return Ok(SharedFolderMutation::All);
-    }
     if folders.is_empty() {
         Ok(SharedFolderMutation::None)
     } else {
-        Ok(SharedFolderMutation::Folders(folders))
+        Ok(SharedFolderMutation::Delta {
+            folders,
+            known_record_id: item_id.or(file_id),
+        })
     }
 }
 
@@ -4606,22 +4640,62 @@ fn note_local_mutation(
     response: &DaemonResponse,
 ) {
     inner.vault_generation.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
-        match shared {
-            SharedFolderMutation::None => {}
-            SharedFolderMutation::Folders(folders) => dirty.extend(folders.iter().copied()),
-            SharedFolderMutation::All => {
-                if let Ok(folders) = lock_session(inner).and_then(|mut session| {
-                    session.with_vault_background(Instant::now(), Vault::list_shared_folders)
-                }) {
-                    dirty.extend(folders.into_iter().map(|folder| folder.folder_id));
+    let created_record_id = match response {
+        DaemonResponse::ItemAdded { id } | DaemonResponse::FileAdded { id } => Some(*id),
+        _ => None,
+    };
+    match shared {
+        SharedFolderMutation::None => {}
+        SharedFolderMutation::Delta {
+            folders,
+            known_record_id,
+        } => {
+            if let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
+                dirty.extend(folders.iter().copied());
+            }
+            if let Some(record_id) = (*known_record_id).or(created_record_id) {
+                if let Ok(mut records) = inner.dirty_shared_records.lock() {
+                    for fid in folders {
+                        records.entry(*fid).or_default().insert(record_id);
+                    }
+                }
+            } else if let Ok(mut full) = inner.full_shared_checkpoint_folders.lock() {
+                full.extend(folders.iter().copied());
+            }
+        }
+        SharedFolderMutation::FullFolders(folders) => {
+            if let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
+                dirty.extend(folders.iter().copied());
+            }
+            if let Ok(mut full) = inner.full_shared_checkpoint_folders.lock() {
+                full.extend(folders.iter().copied());
+            }
+        }
+        SharedFolderMutation::AllFull => {
+            if let Ok(folders) = lock_session(inner).and_then(|mut session| {
+                session.with_vault_background(Instant::now(), Vault::list_shared_folders)
+            }) {
+                let all_ids = folders
+                    .into_iter()
+                    .map(|folder| folder.folder_id)
+                    .collect::<Vec<_>>();
+                if let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
+                    dirty.extend(all_ids.iter().copied());
+                }
+                if let Ok(mut full) = inner.full_shared_checkpoint_folders.lock() {
+                    full.extend(all_ids);
                 }
             }
         }
-        if let DaemonResponse::FolderCreated { folder_id }
-        | DaemonResponse::FolderAccepted { folder_id } = response
-        {
+    }
+    if let DaemonResponse::FolderCreated { folder_id }
+    | DaemonResponse::FolderAccepted { folder_id } = response
+    {
+        if let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
             dirty.insert(*folder_id);
+        }
+        if let Ok(mut full) = inner.full_shared_checkpoint_folders.lock() {
+            full.insert(*folder_id);
         }
     }
     if !matches!(
@@ -4632,9 +4706,14 @@ fn note_local_mutation(
             | DaemonResponse::RecoveryKitRotated { .. }
     ) && !inner.watcher_paused.load(Ordering::SeqCst)
     {
-        inner
-            .last_local_mutation_ms
-            .store(current_millis(), Ordering::SeqCst);
+        let now_ms = current_millis();
+        inner.last_local_mutation_ms.store(now_ms, Ordering::SeqCst);
+        let _ = inner.first_dirty_mutation_ms.compare_exchange(
+            0,
+            now_ms,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         inner.outbound_dirty.store(true, Ordering::SeqCst);
     }
 }
@@ -5078,8 +5157,8 @@ fn connect_vault_data_folder(
                 }
             }
         }
-        let imported_items = vault.list_summaries()?.len();
-        let imported_files = vault.list_files()?.len();
+        let imported_items = vault.item_count()?;
+        let imported_files = vault.file_count()?;
         Ok((imported_items, imported_files))
     })();
 
@@ -5202,7 +5281,7 @@ fn sync_shared_pool(
     folder_id: Uuid,
     background: bool,
     mut observed: Option<&mut ObservedPeers>,
-    push: bool,
+    push_mode: SharedPushMode,
 ) -> Result<SyncReportView, VaultError> {
     let now = Instant::now();
     let transport = BlindSyncPool::new(sync_dir.to_path_buf())?;
@@ -5365,26 +5444,55 @@ fn sync_shared_pool(
     }
     if total.inserted > 0 || total.merged > 0 {
         inner.vault_generation.fetch_add(1, Ordering::SeqCst);
-        if !push && let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
-            dirty.insert(folder_id);
+        if matches!(push_mode, SharedPushMode::None) {
+            if let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
+                dirty.insert(folder_id);
+            }
+            if let Ok(mut full) = inner.full_shared_checkpoint_folders.lock() {
+                full.insert(folder_id);
+            }
         }
     }
-    if push {
-        let bundle = sync_read(inner, now, background, |vault| {
-            vault.export_shared_folder_bundle(&folder_id)
-        })?;
+    if !matches!(push_mode, SharedPushMode::None) {
+        let (bundle, is_checkpoint) = match &push_mode {
+            SharedPushMode::Delta(record_ids)
+                if !record_ids.is_empty()
+                    && transport.has_shared_checkpoint(
+                        &channel,
+                        &discovery,
+                        &folder_id,
+                        object_bytes,
+                    )? =>
+            {
+                let delta_bundle = sync_read(inner, now, background, |vault| {
+                    vault.export_shared_folder_delta(&folder_id, record_ids)
+                })?;
+                (delta_bundle, false)
+            }
+            _ => {
+                let full_bundle = sync_read(inner, now, background, |vault| {
+                    vault.export_shared_folder_bundle(&folder_id)
+                })?;
+                (full_bundle, true)
+            }
+        };
         let group_id = coyote_vault_core::sync::random_object_id()?;
         let frames = coyote_vault_core::sync::seal_shared_folder_objects(
-            &discovery, &group_id, &bundle, true,
+            &discovery,
+            &group_id,
+            &bundle,
+            is_checkpoint,
         )?;
         for frame in &frames {
             transport.write_object_for_bytes(&channel, frame, object_bytes)?;
         }
-        for (ids, was_grantless, merged_epoch) in merged_groups {
-            if !bundle.recipient_grants.is_empty()
-                || (was_grantless && merged_epoch <= bundle.key_epoch)
-            {
-                let _ = transport.delete_objects(&channel, &ids)?;
+        if is_checkpoint {
+            for (ids, was_grantless, merged_epoch) in merged_groups {
+                if !bundle.recipient_grants.is_empty()
+                    || (was_grantless && merged_epoch <= bundle.key_epoch)
+                {
+                    let _ = transport.delete_objects(&channel, &ids)?;
+                }
             }
         }
         let remaining_shared = transport
@@ -5397,9 +5505,15 @@ fn sync_shared_pool(
         })?;
         let maintenance =
             transport.quantize_shared(&channel, &remaining_shared, &local_chaff, object_bytes)?;
-        sync_write(inner, now, background, |vault| {
-            vault.record_sync_pool_maintenance(&channel, &maintenance.created, &maintenance.removed)
-        })?;
+        if !maintenance.created.is_empty() || !maintenance.removed.is_empty() {
+            sync_write(inner, now, background, |vault| {
+                vault.record_sync_pool_maintenance(
+                    &channel,
+                    &maintenance.created,
+                    &maintenance.removed,
+                )
+            })?;
+        }
         if let Some(observed) = observed {
             for frame in frames {
                 let path = transport.channel_path(&channel)?.join(format!(
@@ -5637,11 +5751,28 @@ fn sync_pool(
     let maintenance = transport
         .ensure_pool_quantized(&channel_id, &structured, &local_chaff, channel.object_bytes)
         .map_err(|error| sync_io_stage(error, "quantize personal sync pool"))?;
-    sync_write(inner, now, background, |vault| {
-        vault.record_sync_pool_maintenance(&channel_id, &maintenance.created, &maintenance.removed)
-    })?;
-    if background && inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+    if !maintenance.created.is_empty() || !maintenance.removed.is_empty() {
+        sync_write(inner, now, background, |vault| {
+            vault.record_sync_pool_maintenance(
+                &channel_id,
+                &maintenance.created,
+                &maintenance.removed,
+            )
+        })?;
+    }
+    if background {
+        if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+            inner.outbound_dirty.store(false, Ordering::SeqCst);
+            inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
+        } else {
+            inner.first_dirty_mutation_ms.store(
+                inner.last_local_mutation_ms.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        }
+    } else if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
         inner.outbound_dirty.store(false, Ordering::SeqCst);
+        inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
     }
     inner
         .last_synced_unix
@@ -5838,6 +5969,7 @@ fn compact_pool(
 
     if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
         inner.outbound_dirty.store(false, Ordering::SeqCst);
+        inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
     }
     inner
         .last_synced_unix
@@ -5888,10 +6020,7 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
     let Ok(_sync_guard) = inner.sync_lock.try_lock() else {
         return Ok(());
     };
-    if inner.outbound_dirty.load(Ordering::SeqCst)
-        && current_millis().saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst))
-            < 1_500
-    {
+    if inner.outbound_dirty.load(Ordering::SeqCst) && outbound_debounce_remaining_ms(inner) > 0 {
         return Ok(());
     }
     let now = Instant::now();
@@ -5908,7 +6037,12 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
 
     let applied_deltas = lock_session(inner)?
         .with_vault_background(Instant::now(), Vault::sync_applied_delta_count)?;
-    if applied_deltas >= inner.auto_compact_threshold.load(Ordering::SeqCst) {
+    let quiet_ms =
+        current_millis().saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst));
+    if applied_deltas >= inner.auto_compact_threshold.load(Ordering::SeqCst)
+        && (quiet_ms >= AUTO_COMPACT_IDLE_QUIET_MS
+            || applied_deltas >= AUTO_COMPACT_HARD_CEILING_DELTAS)
+    {
         let transport = BlindSyncPool::new(data_dir.clone())?;
         let capsule = lock_session(inner)?
             .with_vault_background(Instant::now(), Vault::prepare_sync_capsule_compaction)?;
@@ -5920,6 +6054,11 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
         }
     }
 
+    let has_shared_folders =
+        lock_session(inner)?.with_vault_background(Instant::now(), Vault::has_shared_folders)?;
+    if !has_shared_folders {
+        return Ok(());
+    }
     let folders =
         lock_session(inner)?.with_vault_background(Instant::now(), Vault::list_shared_folders)?;
     for folder in folders {
@@ -5928,16 +6067,45 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
             .lock()
             .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
             .remove(&folder.folder_id);
+        let needs_full = inner
+            .full_shared_checkpoint_folders
+            .lock()
+            .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
+            .remove(&folder.folder_id);
+        let delta_records = inner
+            .dirty_shared_records
+            .lock()
+            .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
+            .remove(&folder.folder_id)
+            .unwrap_or_default();
+        let push_mode = if !dirty && !needs_full && delta_records.is_empty() {
+            SharedPushMode::None
+        } else if needs_full || delta_records.is_empty() {
+            SharedPushMode::FullCheckpoint
+        } else {
+            SharedPushMode::Delta(delta_records.clone())
+        };
         if let Err(error) = sync_shared_pool(
             inner,
             &data_dir,
             folder.folder_id,
             true,
             Some(observed),
-            dirty,
+            push_mode,
         ) {
             if dirty && let Ok(mut pending) = inner.dirty_shared_folders.lock() {
                 pending.insert(folder.folder_id);
+            }
+            if needs_full && let Ok(mut full) = inner.full_shared_checkpoint_folders.lock() {
+                full.insert(folder.folder_id);
+            }
+            if !delta_records.is_empty()
+                && let Ok(mut records) = inner.dirty_shared_records.lock()
+            {
+                records
+                    .entry(folder.folder_id)
+                    .or_default()
+                    .extend(delta_records);
             }
             if matches!(error, VaultError::UpdateRequired { .. }) {
                 continue;
@@ -5960,11 +6128,9 @@ fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
             continue;
         }
         if inner.outbound_dirty.load(Ordering::SeqCst) {
-            let since_mutation = current_millis()
-                .saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst));
-            if since_mutation < 1_500 {
-                let quiet_wait = Duration::from_millis(1_500 - since_mutation);
-                if inner.wait_shutdown_timeout(quiet_wait) {
+            let remaining_ms = outbound_debounce_remaining_ms(&inner);
+            if remaining_ms > 0 {
+                if inner.wait_shutdown_timeout(Duration::from_millis(remaining_ms)) {
                     return;
                 }
                 continue;

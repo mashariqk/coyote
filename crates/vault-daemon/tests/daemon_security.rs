@@ -1,7 +1,13 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fs, path::Path, sync::Arc, thread, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use coyote_vault_core::{
     VaultError,
@@ -10370,4 +10376,235 @@ fn screen_lock_autolock_explicit_master_password_lock_and_periodic_cadence_enfor
             target_slot_id: None,
         })
         .unwrap();
+}
+
+#[test]
+fn test_o1_daemon_status_single_item_mutations_and_shared_folder_delta_push() {
+    use coyote_vault_daemon::sync_transport::BlindSyncPool;
+
+    let directory = TempDir::new().unwrap();
+    let alice = directory.path().join("alice");
+    let bob = directory.path().join("bob");
+    let shared_cloud = directory.path().join("cloud");
+    fs::create_dir_all(&shared_cloud).unwrap();
+
+    let mut alice_cfg = sync_config(&alice);
+    alice_cfg.auto_sync_interval = Duration::from_millis(200);
+    let alice_server =
+        DaemonServer::start(alice_cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let bob_server = DaemonServer::start(
+        sync_config(&bob),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let alice_client = client(&alice);
+    let bob_client = client(&bob);
+
+    let keyfile_path = alice.join("vault.key");
+    let (profile_a, _, _) = initialize_in_data_dir(
+        &alice_client,
+        &alice,
+        &shared_cloud,
+        Some(keyfile_path.clone()),
+        false,
+    );
+    initialize(&bob_client, &bob);
+
+    // Seed 5,000 items directly into Alice's cache and establish a compacted baseline in data_dir.
+    alice_client
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    {
+        let secret_pw = secrecy::SecretString::from(HUMAN_PASSWORD.to_owned());
+        let mut direct_vault = coyote_vault_core::storage::Vault::open_with_keyfiles(
+            &active_cache_path(&alice),
+            &secret_pw,
+            &[keyfile_path.as_path()],
+        )
+        .unwrap();
+        let batch = (0..5_000usize)
+            .map(|idx| coyote_vault_core::envelope::VaultRecord {
+                kind: coyote_vault_core::envelope::RecordKind::Real,
+                revision: 1,
+                title: format!("seeded-{idx:04}"),
+                username: format!("user-{idx:04}"),
+                password: format!("Seeded-Pass-{idx:04}!"),
+                item_type: coyote_vault_core::envelope::ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: coyote_vault_core::sync::HlcTimestamp::default(),
+                url: None,
+                notes: None,
+                updated_at_unix: 1_750_000_000,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+                hlc: coyote_vault_core::sync::HlcTimestamp::default(),
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+            })
+            .collect::<Vec<_>>();
+        direct_vault.import_items(&batch).unwrap();
+    }
+    alice_client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a.profile_id),
+            credentials: credentials(&alice),
+            target_slot_id: None,
+        })
+        .unwrap();
+    alice_client
+        .request(&DaemonRequest::CompactDataDirectory)
+        .unwrap();
+
+    let pool = BlindSyncPool::new(shared_cloud.clone()).unwrap();
+    let baseline_ids = pool.object_ids(&profile_a.blind_channel_id).unwrap();
+    assert!(!baseline_ids.is_empty() && baseline_ids.len().is_multiple_of(8));
+
+    // Measure 20 CLI-equivalent Status + AddItem + GetItem(reveal: false) + UpdateItem cycles on
+    // the 5,000-item unlocked daemon (also confirming non-reveal CLI edits never trip HarvestMonitor).
+    let start = Instant::now();
+    let mut last_id = uuid::Uuid::nil();
+    for idx in 0..20usize {
+        match alice_client.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => {
+                assert_eq!(status.item_count, Some(5_000 + idx));
+            }
+            _ => unreachable!(),
+        }
+        last_id = add_sync_item(&alice_client, &format!("o1-cli-item-{idx}"));
+        let response = alice_client
+            .request(&DaemonRequest::GetItem {
+                id: last_id,
+                reveal: false,
+            })
+            .unwrap();
+        let item = match response {
+            DaemonResponse::Item { ref item } => item,
+            _ => unreachable!(),
+        };
+        alice_client
+            .request(&DaemonRequest::UpdateItem {
+                item_type: item.item_type,
+                totp: None,
+                details: None,
+                custom_fields: None,
+                id: last_id,
+                title: format!("o1-cli-item-{idx}-edited"),
+                username: item.username.clone(),
+                password: None,
+                url: item.url.clone(),
+                notes: item.notes.clone(),
+                keep_existing_notes: true,
+                folder_id: item.folder_id,
+                favorite: item.favorite,
+                personal_folder_id: item.personal_folder_id,
+                tags: item.tags.clone(),
+                step_up_auth: None,
+            })
+            .unwrap();
+    }
+    let avg_cycle = start.elapsed() / 20;
+    assert!(
+        avg_cycle < Duration::from_millis(450),
+        "Status + AddItem + UpdateItem at 5,000 items averaged {avg_cycle:?}"
+    );
+    assert_ne!(last_id, uuid::Uuid::nil());
+
+    // Foreground delta sync writes an incremental 0x02 delta without rewriting baseline checkpoint shards.
+    sync_dir(&alice_client, &alice, &shared_cloud, None);
+    let after_delta_ids = pool.object_ids(&profile_a.blind_channel_id).unwrap();
+    assert!(after_delta_ids.len().is_multiple_of(8));
+    let preserved_baseline = baseline_ids.intersection(&after_delta_ids).count();
+    assert!(
+        preserved_baseline >= 2,
+        "single-item delta sync must preserve baseline capsule/checkpoint objects instead of rewriting the full pool"
+    );
+
+    // Verify background shared-folder single-item edit pushes a 0x05 SharedDelta that converges on Bob.
+    let folder_id = match alice_client
+        .request(&DaemonRequest::CreateSharedFolder {
+            name: "Delta Folder".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+    let bob_pub = match bob_client.request(&DaemonRequest::ExportPubkey).unwrap() {
+        DaemonResponse::PublicKey { ref public_key } => public_key.clone(),
+        _ => unreachable!(),
+    };
+    let invite_path = directory.path().join("delta-bob.invite.json");
+    alice_client
+        .request(&DaemonRequest::InviteFolderMemberToPath {
+            folder_id,
+            member_label: "Bob".into(),
+            recipient: bob_pub,
+            out_path: invite_path.clone(),
+            step_up_auth: Some(coyote_vault_daemon::StepUpAuth::HumanCredentials {
+                credentials: credentials(&alice),
+            }),
+        })
+        .unwrap();
+    bob_client
+        .request(&DaemonRequest::AcceptFolderInviteFromPath {
+            input_path: invite_path,
+        })
+        .unwrap();
+    // Establish initial 0x06 shared checkpoint in shared_cloud.
+    sync_dir(&alice_client, &alice, &shared_cloud, Some(folder_id));
+    sync_dir(&bob_client, &bob, &shared_cloud, Some(folder_id));
+
+    // Add one shared item on Alice and let background auto_sync push a 0x05 SharedDelta after debounce.
+    let shared_item_id = match alice_client
+        .request(&DaemonRequest::AddItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            title: "shared-delta-entry".into(),
+            username: "bob@example.test".into(),
+            password: SensitiveString::new("Shared-Delta-Secret-1!"),
+            url: None,
+            notes: None,
+            folder_id: Some(folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut converged = false;
+    while Instant::now() < deadline {
+        let report = sync_dir(&bob_client, &bob, &shared_cloud, Some(folder_id));
+        if report.inserted > 0 {
+            converged = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        converged,
+        "Bob did not receive Alice's background 0x05 SharedDelta"
+    );
+    assert_item_fields(
+        &bob_client,
+        shared_item_id,
+        "shared-delta-entry",
+        "bob@example.test",
+    );
+
+    drop(alice_server);
+    drop(bob_server);
 }

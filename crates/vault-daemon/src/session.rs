@@ -1319,7 +1319,7 @@ impl Session {
     pub fn status(&mut self, now: Instant) -> Result<DaemonStatus, VaultError> {
         let mut status = self.status_without_item_scan(now);
         if let State::Unlocked { vault, .. } = &self.state {
-            status.item_count = Some(vault.list_summaries()?.len());
+            status.item_count = Some(vault.item_count()?);
         }
         Ok(status)
     }
@@ -1587,7 +1587,7 @@ impl Session {
         let requires_yubikey = slots
             .iter()
             .any(|slot| slot.slot_id == slot_id && slot.yubikey_config.is_some());
-        let item_count = vault.list_summaries()?.len();
+        let item_count = vault.item_count()?;
         let material = SoftMaterial {
             master_password: SensitiveString::new(password.expose_secret()),
             keyfile_key: keyfile_factor.as_ref().map(|factor| *factor.expose()),
@@ -1814,7 +1814,7 @@ impl Session {
             } else {
                 None
             };
-            let item_count = vault.list_summaries()?.len();
+            let item_count = vault.item_count()?;
             let fresh_stamp = SessionStamp::capture_fresh(now);
             self.last_lock_reason = None;
             self.state = State::Unlocked {
@@ -2104,10 +2104,11 @@ impl Session {
             ));
         };
         let summary = vault
-            .list_files()?
-            .into_iter()
-            .find(|entry| entry.id == file_id)
-            .ok_or(VaultError::ItemNotFound(file_id))?;
+            .get_file_summary(&file_id)
+            .map_err(|error| match error {
+                VaultError::FileNotFound(id) => VaultError::ItemNotFound(id),
+                other => other,
+            })?;
         let target = match summary.parent_id {
             Some(parent_id) => HarvestKey {
                 kind: SecretTargetKind::Item,

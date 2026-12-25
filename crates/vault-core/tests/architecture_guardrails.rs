@@ -575,6 +575,15 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     let ipc_source = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
     assert!(!ipc_source.contains("resolve_path_preserving_leaf"));
     assert!(ipc_source.contains("require_human_step_up_for_shared_boundary"));
+    assert!(ipc_source.contains("Vault::status_posture"));
+    assert!(ipc_source.contains("first_dirty_mutation_ms"));
+    assert!(ipc_source.contains("export_shared_folder_delta"));
+    let core_crypto_source =
+        fs::read_to_string(root.join("crates/vault-core/src/crypto.rs")).unwrap();
+    assert!(core_crypto_source.contains("pub struct VaultRuntimeIndex"));
+    let core_sync_binary =
+        fs::read_to_string(root.join("crates/vault-core/src/sync/binary.rs")).unwrap();
+    assert!(core_sync_binary.contains("pub file_cas_blobs:"));
     let cli_source = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
     assert!(!cli_source.contains("fn resolve_with_existing_ancestor"));
     let bridge = fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();

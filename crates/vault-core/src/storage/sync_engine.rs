@@ -82,13 +82,42 @@ type ExportRecordParts = (
 );
 
 /// Maximum queued dirty record IDs tracked across multi-batch outbound delta drains.
-const MAX_DIRTY_RECORD_IDS: usize = 3 * crate::sync::MAX_SYNC_RECORDS_PER_FRAME;
+pub(super) const MAX_DIRTY_RECORD_IDS: usize = 3 * crate::sync::MAX_SYNC_RECORDS_PER_FRAME;
+const MAX_TRACKED_CAS_FILES: usize = 65_536;
+const MAX_CAS_BLOBS_PER_FILE: usize = 256;
 
-fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultError> {
+pub(super) fn cas_blob_ids_for_bytes(
+    channel: &SyncChannelSecrets,
+    bytes: &[u8],
+) -> Result<Vec<[u8; 16]>, VaultError> {
+    let chunk_cap = max_cas_chunk_bytes(channel.object_bytes);
+    if chunk_cap == 0 {
+        return Err(VaultError::Serialization);
+    }
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(chunk_cap));
+    for chunk in bytes.chunks(chunk_cap) {
+        out.push(crate::sync::cas_blob_id(
+            channel,
+            channel.object_bytes,
+            chunk,
+        )?);
+    }
+    Ok(out)
+}
+
+pub(super) fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultError> {
     if state.dirty_record_ids.len() > MAX_DIRTY_RECORD_IDS
         || state.applied_op_ids.len() > MAX_APPLIED_OP_IDS
         || state.ignored_object_ids.len() > MAX_APPLIED_OP_IDS
-        || state.pending_file_manifests.len() > crate::sync::MAX_SYNC_RECORDS_PER_FRAME
+        || state.pending_file_manifests.len() > MAX_TRACKED_CAS_FILES
+        || state.file_cas_blobs.len() > MAX_TRACKED_CAS_FILES
+        || state
+            .file_cas_blobs
+            .values()
+            .any(|blobs| blobs.len() > MAX_CAS_BLOBS_PER_FILE)
         || state.channel.sync_epoch == 0
         || !is_valid_object_bytes_shape(state.channel.object_bytes)
         || state.capsule_seq == 0
@@ -145,38 +174,6 @@ fn store_sync_state(
     let mut manifest = verify_slots_manifest(dek, &header, &slots)?;
     *manifest.sync_state = state;
     refresh_slots_manifest(conn, dek, &header.identity_commitment(), &manifest)
-}
-
-/// Marks a batch of non-chaff record IDs dirty in a single `SlotsManifest` update so multi-item
-/// imports, trash purges, and folder deletions coalesce into one `SyncDeltaPayload`.
-pub(super) fn mark_dirty_many(
-    conn: &Connection,
-    dek: &LockedKey,
-    ids: &[Uuid],
-) -> Result<(), VaultError> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let mut state = load_sync_state(conn, dek)?;
-    let mut changed = false;
-    for id in ids {
-        if state.dirty_record_ids.insert(*id) {
-            changed = true;
-        }
-    }
-    if state.dirty_record_ids.len() > MAX_DIRTY_RECORD_IDS {
-        return Err(VaultError::Crypto(
-            "too many unsynced changes pending; sync your Vault Data Folder first",
-        ));
-    }
-    if changed {
-        store_sync_state(conn, dek, state)?;
-    }
-    Ok(())
-}
-
-pub(super) fn mark_dirty(conn: &Connection, dek: &LockedKey, id: &Uuid) -> Result<(), VaultError> {
-    mark_dirty_many(conn, dek, &[*id])
 }
 
 fn random_frame_id() -> Result<[u8; 16], VaultError> {
@@ -254,6 +251,7 @@ pub(super) fn initial_sync_state(
         channel_created_at_unix: now,
         required_upgrade_object_bytes: None,
         local_chaff_ids: BTreeMap::new(),
+        file_cas_blobs: BTreeMap::new(),
     })
 }
 
@@ -551,9 +549,10 @@ impl Vault {
 
     /// Returns all known structured `.bin` object IDs for the personal sync pool (active and
     /// pending Setup Capsules, applied delta/checkpoint shards, and referenced CAS attachment
-    /// slices) so `BlindSyncPool::ensure_pool_quantized` maintains exact `Quantum: 8` (`>= 3`
-    /// decoy chaff) counts without ever trimming structured objects.
+    /// slices) in `O(1)` from `DEK`-encrypted `CloudSyncState` without scanning `vault_items` or
+    /// `vault_blocks`.
     pub fn sync_structured_object_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
+        self.ensure_pool_verified()?;
         let state = self.sync_state()?;
         let mut ids = state.applied_op_ids.clone();
         ids.insert(state.capsule_object_id);
@@ -563,24 +562,8 @@ impl Vault {
         for manifest in state.pending_file_manifests.values() {
             ids.extend(manifest.blob_ids.iter().copied());
         }
-        let chunk_cap = max_cas_chunk_bytes(state.channel.object_bytes);
-        let scanned =
-            super::scan_items_filtered_inner(&self.conn, self.key_ring(), None, true, false)?;
-        for (id, mut record) in scanned.records {
-            if record.kind == RecordKind::File
-                && let Some(meta) = record.file.as_ref()
-                && meta.local_storage.is_some()
-            {
-                let bytes = local_file_blocks(&self.conn, &self.subkeys.attachment_key, &id, meta)?;
-                for chunk in bytes.chunks(chunk_cap) {
-                    ids.insert(crate::sync::cas_blob_id(
-                        &state.channel,
-                        state.channel.object_bytes,
-                        chunk,
-                    )?);
-                }
-            }
-            record.zeroize();
+        for blob_ids in state.file_cas_blobs.values() {
+            ids.extend(blob_ids.iter().copied());
         }
         Ok(ids)
     }
@@ -714,6 +697,7 @@ impl Vault {
             channel_created_at_unix: payload.channel_created_at_unix,
             required_upgrade_object_bytes: None,
             local_chaff_ids: BTreeMap::new(),
+            file_cas_blobs: BTreeMap::new(),
         };
         create_vault_file(vault_path)?;
         let result = super::initialize_with_identity(
@@ -752,18 +736,31 @@ impl Vault {
         check_outbound_channel_writable(&state)?;
         let channel = &state.channel;
         let chunk_cap = max_cas_chunk_bytes(channel.object_bytes);
-        let scanned =
-            super::scan_items_filtered_inner(&self.conn, self.key_ring(), None, true, false)?;
+        let candidate_records = if let Some(selected_ids) = selected {
+            self.ensure_pool_verified()?;
+            let mut rows = Vec::with_capacity(selected_ids.len());
+            for id in selected_ids {
+                let Some(record) = read_record_optional(&self.conn, &self.subkeys.record_key, id)?
+                else {
+                    continue;
+                };
+                if record.kind == RecordKind::Chaff {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                super::validate_wire_record(id, &record)?;
+                rows.push((*id, record));
+            }
+            rows
+        } else {
+            super::scan_items_filtered_inner(&self.conn, self.key_ring(), true)?.records
+        };
         let cutoff = current_unix_time()?.saturating_sub(TOMBSTONE_RETENTION_SECS);
         let mut records = Vec::new();
         let mut files = Vec::new();
         let mut blobs = Vec::new();
         let mut token_records = BTreeMap::new();
-        for (id, mut record) in scanned.records {
-            if selected.is_some_and(|selected| !selected.contains(&id))
-                || (checkpoint
-                    && record.kind == RecordKind::Tombstone
-                    && record.updated_at_unix < cutoff)
+        for (id, mut record) in candidate_records {
+            if checkpoint && record.kind == RecordKind::Tombstone && record.updated_at_unix < cutoff
             {
                 record.zeroize();
                 continue;
@@ -819,6 +816,16 @@ impl Vault {
                 self.collect_export_records(Some(&candidate_ids), false, None)?;
             if record_hlcs.is_empty() {
                 if batch_len == dirty_vec.len() {
+                    let transaction = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let mut latest = load_sync_state(&transaction, &self.dek)?;
+                    for vanished in &candidate_ids {
+                        latest.dirty_record_ids.remove(vanished);
+                    }
+                    store_sync_state(&transaction, &self.dek, latest)?;
+                    transaction.commit()?;
+                    checkpoint(&self.conn)?;
                     return Ok(None);
                 }
                 batch_len = dirty_vec.len();
@@ -842,11 +849,15 @@ impl Vault {
             match seal_delta_op(&state.channel, &payload) {
                 Ok(frames) => {
                     let object_ids = frames.iter().map(|frame| frame.id).collect();
+                    let mut token_hlcs = record_hlcs;
+                    for candidate in &candidate_ids {
+                        token_hlcs.entry(*candidate).or_default();
+                    }
                     return Ok(Some(SyncDeltaExport {
                         token: SyncCommitToken {
                             frame_id: payload.op_id,
                             object_ids,
-                            record_hlcs,
+                            record_hlcs: token_hlcs,
                         },
                         frames,
                         blobs,
@@ -1085,10 +1096,11 @@ impl Vault {
         files: Vec<FileSyncManifest>,
         blob_frames: &BlobFrames,
     ) -> Result<(CloudSyncMergeReport, Vec<Uuid>, Vec<FileSyncManifest>), VaultError> {
+        self.ensure_pool_verified()?;
         let (wire, pending, imported_files) =
             self.prepare_wire(channel, records, files, blob_frames)?;
-        let mut personal_clock = self.clock.clone();
-        let mut folder_clocks = self.folder_clocks.clone();
+        let mut personal_clock = self.clock.borrow().clone();
+        let mut folder_clocks = self.folder_clocks.borrow().clone();
         let now = super::current_wall_ms()?;
         for (_, record) in &wire.records {
             if let Some(folder_id) = record.folder_id {
