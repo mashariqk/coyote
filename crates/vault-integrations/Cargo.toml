@@ -11,7 +11,7 @@ keywords = ["password-manager", "hibp", "simplelogin", "privacy", "security"]
 categories = ["authentication", "cryptography"]
 
 [dependencies]
-coyote-vault-core = { path = "../vault-core", version = "0.2.5" }
+coyote-vault-core = { path = "../vault-core", version = "0.2.6" }
 getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true

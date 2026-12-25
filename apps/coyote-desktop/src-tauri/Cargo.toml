@@ -2,7 +2,7 @@
 
 [package]
 name = "coyote-desktop"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.92"
@@ -21,7 +21,7 @@ path = "src/main.rs"
 tauri-build = { version = "2.5", features = [] }
 
 [dependencies]
-coyote-vault-daemon = { path = "../../../crates/vault-daemon", version = "0.2.5" }
+coyote-vault-daemon = { path = "../../../crates/vault-daemon", version = "0.2.6" }
 tauri = { version = "2.13", features = ["tray-icon", "custom-protocol"] }
 serde_json = "1.0"
 uuid = { version = "1.29", features = ["v4", "serde"] }
