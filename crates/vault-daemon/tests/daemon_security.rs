@@ -26,6 +26,24 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const HUMAN_PASSWORD: &str = "human master password never enrolled";
+const MIN_RAW_LEAK_SENTINEL_BYTES: usize = 14;
+
+fn assert_no_raw_leak(haystack: &[u8], needle: &[u8]) {
+    assert!(
+        needle.len() >= MIN_RAW_LEAK_SENTINEL_BYTES,
+        "raw-ciphertext leakage sentinel {:?} ({} bytes) must be >= {} bytes to prevent random AEAD false positives",
+        String::from_utf8_lossy(needle),
+        needle.len(),
+        MIN_RAW_LEAK_SENTINEL_BYTES,
+    );
+    assert!(
+        !haystack
+            .windows(needle.len())
+            .any(|window| window == needle),
+        "plaintext sentinel {:?} leaked into encrypted bytes",
+        String::from_utf8_lossy(needle),
+    );
+}
 
 struct SimulatedHardware;
 
@@ -2003,12 +2021,7 @@ fn assert_sync_directory_is_blind(root: &Path, sentinels: &[&str]) {
             let path_text = path.display().to_string();
             for sentinel in sentinels {
                 assert!(!path_text.contains(sentinel));
-                assert!(
-                    !bytes
-                        .windows(sentinel.len())
-                        .any(|window| window == sentinel.as_bytes()),
-                    "plaintext sentinel {sentinel:?} found in {path:?}"
-                );
+                assert_no_raw_leak(&bytes, sentinel.as_bytes());
             }
         }
     }
@@ -3629,10 +3642,7 @@ fn test_one_pux_full_graph_import_and_adversarial_archives() {
             "ATTACHMENT_SENTINEL",
             "Imported Trash",
         ] {
-            assert!(
-                !raw.windows(sentinel.len())
-                    .any(|window| window == sentinel.as_bytes())
-            );
+            assert_no_raw_leak(&raw, sentinel.as_bytes());
         }
     }
 
@@ -7342,12 +7352,7 @@ fn set_distress_pin_generates_fresh_argon2id_salt() {
     // Primary vault slot KDF salt (stored unencrypted in `vault_key_slots.kdf_params`) must differ
     // from distress verifier salt, and consecutive SetDistressPin enrollments must mint fresh salts.
     let raw_vault_bytes = fs::read(&cache_path).unwrap();
-    assert!(
-        !raw_vault_bytes
-            .windows(first_salt.len())
-            .any(|window| window == first_salt),
-        "distress verifier salt reused primary vault KDF salt"
-    );
+    assert_no_raw_leak(&raw_vault_bytes, &first_salt);
 
     client
         .request(&DaemonRequest::SetDistressPin {

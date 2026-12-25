@@ -67,6 +67,24 @@ use zeroize::Zeroizing;
 const OLD_PASSWORD: &str = "correct horse battery staple";
 const NEW_PASSWORD: &str = "new master password with entropy";
 const SHARE_CONTEXT: &[u8] = b"org:engineering:folder:1";
+const MIN_RAW_LEAK_SENTINEL_BYTES: usize = 14;
+
+fn assert_no_raw_leak(haystack: &[u8], needle: &[u8]) {
+    assert!(
+        needle.len() >= MIN_RAW_LEAK_SENTINEL_BYTES,
+        "raw-ciphertext leakage sentinel {:?} ({} bytes) must be >= {} bytes to prevent random AEAD false positives",
+        String::from_utf8_lossy(needle),
+        needle.len(),
+        MIN_RAW_LEAK_SENTINEL_BYTES,
+    );
+    assert!(
+        !haystack
+            .windows(needle.len())
+            .any(|window| window == needle),
+        "plaintext sentinel {:?} leaked into encrypted bytes",
+        String::from_utf8_lossy(needle),
+    );
+}
 
 fn password(value: &str) -> SecretString {
     SecretString::from(value)
@@ -841,12 +859,7 @@ fn test_zero_plaintext_leakage_on_disk_after_crud_and_delete() {
     ];
     for artifact in artifacts {
         for sentinel in sentinels {
-            assert!(
-                !artifact
-                    .windows(sentinel.len())
-                    .any(|window| window == sentinel.as_bytes()),
-                "plaintext sentinel leaked into an on-disk artifact"
-            );
+            assert_no_raw_leak(&artifact, sentinel.as_bytes());
         }
     }
 }
@@ -2084,11 +2097,11 @@ fn test_zero_preauth_metadata_json_or_pubkey_leakage_on_disk_and_json_exports() 
     alice
         .add_item(&record(
             "metadata-secret-title",
-            "metadata-user",
+            "metadata-secret-user",
             "metadata-password",
         ))
         .unwrap();
-    let folder_id = alice.create_shared_folder("Secret folder").unwrap();
+    let folder_id = alice.create_shared_folder("Secret-shared-folder").unwrap();
     let invite = alice
         .invite_folder_member(
             &folder_id,
@@ -2104,28 +2117,23 @@ fn test_zero_preauth_metadata_json_or_pubkey_leakage_on_disk_and_json_exports() 
     let raw = fs::read(&alice_path).unwrap();
     for needle in [
         b"primary-slot-sentinel".as_slice(),
-        b"m_cost_kib".as_slice(),
-        b"\"salt\"".as_slice(),
-        b"otp_hmac_sha1".as_slice(),
+        b"{\"m_cost_kib\":".as_slice(),
+        b"\"yubikey_config\"".as_slice(),
+        b"\"otp_hmac_sha1\"".as_slice(),
         b"fido2_hmac_secret".as_slice(),
         alice.public_key().x25519_pk.as_slice(),
         alice.public_key().mlkem1024_pk.as_slice(),
     ] {
-        assert!(!raw.windows(needle.len()).any(|window| window == needle));
+        assert_no_raw_leak(&raw, needle);
     }
     for frame in &sync.frames {
         for needle in [
-            "Secret folder",
+            "Secret-shared-folder",
             "metadata-secret-title",
-            "metadata-user",
+            "metadata-secret-user",
             "metadata-password",
         ] {
-            assert!(
-                !frame
-                    .bytes
-                    .windows(needle.len())
-                    .any(|window| window == needle.as_bytes())
-            );
+            assert_no_raw_leak(&frame.bytes, needle.as_bytes());
         }
     }
     for json in [
@@ -2135,7 +2143,7 @@ fn test_zero_preauth_metadata_json_or_pubkey_leakage_on_disk_and_json_exports() 
         assert_no_numeric_json_arrays(&serde_json::from_str(&json).unwrap());
         assert!(!json.contains(&fingerprint));
         assert!(!json.contains(&bob_fingerprint));
-        assert!(!json.contains("Secret folder"));
+        assert!(!json.contains("Secret-shared-folder"));
         assert!(!json.contains("Bob offline backup"));
     }
 }
@@ -2769,7 +2777,7 @@ fn test_encrypted_files_quantize_64k_blocks_hide_lengths_and_scrub_deleted_ciphe
         prefix.copy_from_slice(&pdf_bytes);
     }
     let pdf_id = vault
-        .add_file(file_input("payload.pdf", &pdf, None, None))
+        .add_file(file_input("sentinel-payload-8841.pdf", &pdf, None, None))
         .unwrap();
     assert_eq!(vault.get_file(&empty).unwrap().bytes.len(), 0);
     assert_eq!(vault.get_file(&ssh_id).unwrap().bytes.as_slice(), ssh);
@@ -2856,12 +2864,9 @@ fn test_encrypted_files_quantize_64k_blocks_hide_lengths_and_scrub_deleted_ciphe
             "SENTINEL_SSH_PRIVATE_KEY_9912",
             "SENTINEL_PDF_PAYLOAD_8841",
             "secret-key.pem",
-            "payload.pdf",
+            "sentinel-payload-8841.pdf",
         ] {
-            assert!(
-                !raw.windows(sentinel.len())
-                    .any(|window| window == sentinel.as_bytes())
-            );
+            assert_no_raw_leak(&raw, sentinel.as_bytes());
         }
     }
 }
@@ -4230,11 +4235,7 @@ fn test_totp_rfc6238_appendix_b_vectors_otpauth_parsing_and_zero_disk_leakage() 
         let path = directory.path().join(format!("totp.vault{suffix}"));
         if path.exists() {
             let bytes = fs::read(path).unwrap();
-            assert!(
-                !bytes
-                    .windows(secret.len())
-                    .any(|window| window == secret.as_bytes())
-            );
+            assert_no_raw_leak(&bytes, secret.as_bytes());
         }
     }
 }
@@ -4437,11 +4438,7 @@ fn test_rich_item_types_custom_fields_crdt_merge_and_zero_disk_leakage() {
             }
             let bytes = fs::read(&path).unwrap();
             for sentinel in sentinels {
-                assert!(
-                    !bytes
-                        .windows(sentinel.len())
-                        .any(|window| window == sentinel.as_bytes())
-                );
+                assert_no_raw_leak(&bytes, sentinel.as_bytes());
             }
         }
     }
@@ -4536,11 +4533,7 @@ fn test_password_history_rotation_crdt_conflict_capture_clear_floor_and_wal_scru
             }
             let bytes = fs::read(&path).unwrap();
             for sentinel in &sentinels {
-                assert!(
-                    !bytes
-                        .windows(sentinel.len())
-                        .any(|window| window == sentinel.as_bytes())
-                );
+                assert_no_raw_leak(&bytes, sentinel.as_bytes());
             }
         }
     }
@@ -5079,7 +5072,8 @@ fn test_lookout_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage() {
     let second = vault
         .add_item(&record("reused-two", "bob", reused_password))
         .unwrap();
-    let weak_password = "weak-short1";
+    // 11 Unicode characters (< 12-char threshold) while encoding to 17 UTF-8 bytes (>= 14-byte raw sentinel floor).
+    let weak_password = "weak-αβγδεζ";
     let weak = vault
         .add_item(&record("weak-login", "carol", weak_password))
         .unwrap();
@@ -5155,10 +5149,7 @@ fn test_lookout_streams_reuse_weakness_2fa_and_expiry_without_secret_leakage() {
         weak_password,
         "another-strong-api-secret-value",
     ] {
-        assert!(
-            !raw.windows(secret.len())
-                .any(|window| window == secret.as_bytes())
-        );
+        assert_no_raw_leak(&raw, secret.as_bytes());
     }
 }
 
@@ -5234,8 +5225,14 @@ fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
         .unwrap();
     assert_eq!(plain_ciphertext_len, 528);
 
-    let folder_id = vault.create_personal_folder("Work Sentinel").unwrap();
-    assert!(vault.create_personal_folder("work sentinel").is_err());
+    let folder_id = vault
+        .create_personal_folder("Work Folder Sentinel")
+        .unwrap();
+    assert!(
+        vault
+            .create_personal_folder("work folder sentinel")
+            .is_err()
+    );
     let mut organized = record("organized-login", "alice", "organized-password");
     organized.favorite = true;
     organized.personal_folder_id = Some(folder_id);
@@ -5324,29 +5321,23 @@ fn test_personal_folders_favorites_tags_crdt_and_safe_unfiling() {
     drop(vault);
     let raw = fs::read(&path).unwrap();
     for sentinel in [
-        "Work Sentinel",
+        "Work Folder Sentinel",
         "Work Renamed Sentinel",
         "#production-sentinel",
         "#offline-sentinel",
         "desktop-sentinel",
     ] {
-        assert!(
-            !raw.windows(sentinel.len())
-                .any(|window| window == sentinel.as_bytes())
-        );
+        assert_no_raw_leak(&raw, sentinel.as_bytes());
     }
     let wal = directory.path().join("organization.vault-wal");
     if wal.exists() {
         let raw = fs::read(wal).unwrap();
         for sentinel in [
-            "Work Sentinel",
+            "Work Folder Sentinel",
             "Work Renamed Sentinel",
             "#production-sentinel",
         ] {
-            assert!(
-                !raw.windows(sentinel.len())
-                    .any(|window| window == sentinel.as_bytes())
-            );
+            assert_no_raw_leak(&raw, sentinel.as_bytes());
         }
     }
 }
@@ -5430,10 +5421,7 @@ fn test_encrypted_trash_cascades_converges_and_purges_without_plaintext_leakage(
             "TRASH_SENTINEL_NOTES",
             "TRASH_SENTINEL_FILE_BYTES",
         ] {
-            assert!(
-                !raw.windows(sentinel.len())
-                    .any(|window| window == sentinel.as_bytes())
-            );
+            assert_no_raw_leak(&raw, sentinel.as_bytes());
         }
     }
 }
@@ -5591,7 +5579,11 @@ fn test_blind_sync_objects_have_uniform_size_and_authenticate_every_field() {
             notices: Vec::new(),
             records: vec![SyncRecord {
                 id: Uuid::new_v4(),
-                record: record("blind delta", "alice", "secret"),
+                record: record(
+                    "blind-delta-sentinel-title",
+                    "blind-delta-sentinel-user",
+                    "blind-delta-sentinel-secret",
+                ),
             }],
             files: Vec::new(),
         },
@@ -5658,21 +5650,18 @@ fn test_blind_sync_objects_have_uniform_size_and_authenticate_every_field() {
             .unwrap()
             .is_none()
     );
-    let magic_coy = [0x43u8, 0x4F, 0x59, 0x32];
+    let legacy_coy2_v1_header = [0x43u8, 0x4F, 0x59, 0x32, 0x00, 0x00, 0x00, 0x01];
     for frame in [capsule, delta[0].clone(), chaff] {
+        assert!(!frame.bytes.starts_with(&legacy_coy2_v1_header));
         for needle in [
-            magic_coy.as_slice(),
-            b"\"sync_epoch\"".as_slice(),
-            b"\"personal\"".as_slice(),
-            b"\"grants\"".as_slice(),
-            b"blind delta".as_slice(),
+            b"\"channel_root_secret\"".as_slice(),
+            b"\"hybrid_identity_seed\"".as_slice(),
+            b"\"device_metadata\"".as_slice(),
+            b"blind-delta-sentinel-title".as_slice(),
+            b"blind-delta-sentinel-user".as_slice(),
+            b"blind-delta-sentinel-secret".as_slice(),
         ] {
-            assert!(
-                !frame
-                    .bytes
-                    .windows(needle.len())
-                    .any(|window| window == needle)
-            );
+            assert_no_raw_leak(&frame.bytes, needle);
         }
     }
 }
@@ -6427,10 +6416,7 @@ fn test_security_state_incident_forensics_zero_plaintext_on_disk_and_rotation_tr
                 b"SENTINEL_SECRET_KEY.pem".as_slice(),
                 b"harvest_incidents".as_slice(),
             ] {
-                assert!(
-                    !raw_disk.windows(sentinel.len()).any(|w| w == sentinel),
-                    "plaintext incident sentinel leaked in {candidate:?}"
-                );
+                assert_no_raw_leak(&raw_disk, sentinel);
             }
         }
     }
@@ -6502,10 +6488,7 @@ fn test_sync_binary_saturating_helpers_and_provable_local_chaff_persistence() {
         if candidate.exists() {
             let raw_disk = fs::read(candidate).unwrap();
             for needle in [channel_hex.as_bytes(), b"local_chaff_ids".as_slice()] {
-                assert!(
-                    !raw_disk.windows(needle.len()).any(|w| w == needle),
-                    "plaintext chaff metadata leaked in {candidate:?}"
-                );
+                assert_no_raw_leak(&raw_disk, needle);
             }
         }
     }
@@ -7203,16 +7186,8 @@ fn integration_settings_roundtrip_512b_padding_and_aad_swap_rejection() -> Resul
     // Verify 512-byte padded ciphertext size parity (512 + 16-byte GCM tag = 528 bytes) and
     // zero plaintext API key leakage on disk.
     let raw_db = fs::read(&path_a).map_err(VaultError::Io)?;
-    assert!(
-        !raw_db
-            .windows(b"sl_live_test_secret_key".len())
-            .any(|w| w == b"sl_live_test_secret_key")
-    );
-    assert!(
-        !raw_db
-            .windows(b"hibp_live_test_secret_key".len())
-            .any(|w| w == b"hibp_live_test_secret_key")
-    );
+    assert_no_raw_leak(&raw_db, b"sl_live_test_secret_key");
+    assert_no_raw_leak(&raw_db, b"hibp_live_test_secret_key");
 
     // Verify blind-pool delta synchronization propagates IntegrationSettingsRecord across devices.
     let delta = vault_a

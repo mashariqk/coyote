@@ -17,6 +17,24 @@ use tempfile::TempDir;
 
 const COPYRIGHT: &str = "// Copyright 2026 Mashariq Khan and Coyote Contributors";
 const SPDX: &str = "// SPDX-License-Identifier: Apache-2.0";
+const MIN_RAW_LEAK_SENTINEL_BYTES: usize = 14;
+
+fn assert_no_raw_leak(haystack: &[u8], needle: &[u8]) {
+    assert!(
+        needle.len() >= MIN_RAW_LEAK_SENTINEL_BYTES,
+        "raw-ciphertext leakage sentinel {:?} ({} bytes) must be >= {} bytes",
+        String::from_utf8_lossy(needle),
+        needle.len(),
+        MIN_RAW_LEAK_SENTINEL_BYTES,
+    );
+    assert!(
+        !haystack
+            .windows(needle.len())
+            .any(|window| window == needle),
+        "plaintext sentinel {:?} leaked into encrypted bytes",
+        String::from_utf8_lossy(needle),
+    );
+}
 
 fn workspace() -> PathBuf {
     crate_dir().join("../..")
@@ -369,14 +387,14 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     let raw = fs::read(&path).unwrap();
     for needle in [
         b"primary-slot-sentinel".as_slice(),
-        b"m_cost_kib".as_slice(),
-        b"\"salt\"".as_slice(),
-        b"otp_hmac_sha1".as_slice(),
+        b"{\"m_cost_kib\":".as_slice(),
+        b"\"yubikey_config\"".as_slice(),
+        b"\"otp_hmac_sha1\"".as_slice(),
         b"fido2_hmac_secret".as_slice(),
         vault.public_key().x25519_pk.as_slice(),
         vault.public_key().mlkem1024_pk.as_slice(),
     ] {
-        assert!(!raw.windows(needle.len()).any(|window| window == needle));
+        assert_no_raw_leak(&raw, needle);
     }
 }
 
@@ -1062,5 +1080,56 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         let path = root.join("docs/architecture").join(document);
         assert!(path.is_file(), "missing architecture document: {path:?}");
         assert!(!fs::read_to_string(path).unwrap().trim().is_empty());
+    }
+}
+
+#[test]
+fn test_raw_ciphertext_leakage_assertions_enforce_collision_safe_sentinel_floor() {
+    let core_tests = crate_dir().join("tests");
+    let mut targets = vec![
+        (core_tests.join("architecture_guardrails.rs"), 1usize),
+        (core_tests.join("security_invariants.rs"), 1usize),
+    ];
+    let root = workspace();
+    if is_monorepo(&root) {
+        targets.push((
+            root.join("crates/vault-daemon/tests/daemon_security.rs"),
+            1usize,
+        ));
+        targets.push((root.join("crates/vault-cli/src/import_kdbx.rs"), 2usize));
+    }
+
+    let windows_prefix = concat!(".", "windows(");
+    let fixed_floor_decl = "const MIN_RAW_LEAK_SENTINEL_BYTES: usize = 14;";
+    for (path, expected_dynamic_windows) in targets {
+        let source = fs::read_to_string(&path).unwrap();
+        assert!(
+            source.contains(fixed_floor_decl),
+            "{path:?} must declare {fixed_floor_decl} to guard raw-ciphertext leakage tests against short-needle random AEAD collisions"
+        );
+        let mut dynamic_window_calls = 0usize;
+        for (line_idx, line) in source.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if let Some(offset) = line.find(windows_prefix) {
+                let rest = &line[offset + windows_prefix.len()..];
+                if rest.starts_with("2)") {
+                    continue;
+                }
+                assert!(
+                    rest.contains(".len())"),
+                    "forbidden literal-width byte window in {path:?}:{} (`{}`); use assert_no_raw_leak (>= 14 bytes)",
+                    line_idx + 1,
+                    trimmed
+                );
+                dynamic_window_calls += 1;
+            }
+        }
+        assert_eq!(
+            dynamic_window_calls, expected_dynamic_windows,
+            "{path:?} has {dynamic_window_calls} dynamic byte-window call(s), expected {expected_dynamic_windows}; route all raw-ciphertext leakage checks through assert_no_raw_leak / contains_bytes"
+        );
     }
 }

@@ -903,6 +903,7 @@ mod tests {
     const ENTRY_PASSWORD: &str = "AWS-SECRET-9941";
     const OTP: &str = "otpauth://totp/AWS?secret=JBSWY3DPEHPK3PXP";
     const RECOVERY_PIN: &str = "RECOVERY-PIN-SECRET-7F3A9C2E-9941";
+    const MIN_RAW_LEAK_SENTINEL_BYTES: usize = 14;
 
     fn test_device_key(label: &[u8]) -> coyote_vault_core::memory::LockedKey {
         let mut raw = [0u8; 64];
@@ -1032,7 +1033,10 @@ mod tests {
         assert_eq!(report.imported_count, 1);
         let summaries = vault.list_summaries().unwrap();
         assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].title, "Engineering / AWS / Production");
+        assert_eq!(
+            summaries[0].title,
+            "Engineering / AWS / Production-Bastion-9941"
+        );
         let record = vault.get_item(&summaries[0].id).unwrap();
         assert_eq!(record.password, ENTRY_PASSWORD);
         assert_eq!(record.url.as_deref(), Some("https://aws.example"));
@@ -1071,7 +1075,7 @@ mod tests {
             ENTRY_PASSWORD,
             OTP,
             RECOVERY_PIN,
-            "Production",
+            "Production-Bastion-9941",
             "DELETED-ENTRY-SECRET",
         ] {
             assert!(
@@ -1225,7 +1229,7 @@ mod tests {
             let mut aws = engineering.add_group();
             aws.edit(|group| group.name = "AWS".into());
             aws.add_entry().edit(|entry| {
-                entry.set_unprotected(fields::TITLE, "Production");
+                entry.set_unprotected(fields::TITLE, "Production-Bastion-9941");
                 entry.set_unprotected(fields::USERNAME, "deployer");
                 entry.set_protected(fields::PASSWORD, ENTRY_PASSWORD);
                 entry.set_unprotected(fields::URL, "https://aws.example");
@@ -1264,6 +1268,13 @@ mod tests {
     }
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        assert!(
+            needle.len() >= MIN_RAW_LEAK_SENTINEL_BYTES,
+            "raw-ciphertext leakage sentinel {:?} ({} bytes) must be >= {} bytes",
+            String::from_utf8_lossy(needle),
+            needle.len(),
+            MIN_RAW_LEAK_SENTINEL_BYTES,
+        );
         haystack
             .windows(needle.len())
             .any(|window| window == needle)
@@ -1498,8 +1509,7 @@ mod tests {
         let raw = std::fs::read(&export_path).unwrap();
         validate_kdbx_outer_header(&raw).unwrap();
         assert!(
-            !raw.windows(ENTRY_PASSWORD.len())
-                .any(|w| w == ENTRY_PASSWORD.as_bytes()),
+            !contains_bytes(&raw, ENTRY_PASSWORD.as_bytes()),
             "KDBX export must encrypt entry passwords"
         );
 
