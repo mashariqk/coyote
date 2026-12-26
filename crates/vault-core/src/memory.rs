@@ -64,24 +64,22 @@ impl<const N: usize> LockedBuffer<N> {
     }
 
     /// Moves secret bytes from `source` into a newly pinned 64 KiB page and immediately zeroizes
-    /// both `source` and staging memory.
+    /// `source` without staging secret copies on the thread stack.
     pub fn from_mut_array(source: &mut [u8; N]) -> Result<Self, VaultError> {
         const {
             assert!(N > 0 && N <= ISOLATED_PAGE_ALIGN);
         }
-        let mut staged = zeroize::Zeroizing::new(*source);
-        source.zeroize();
         let mut page = Box::new(IsolatedPage { data: [0u8; N] });
         let guard = match region::lock(page.data.as_ptr(), N) {
             Ok(guard) => guard,
             Err(error) => {
                 page.data.zeroize();
-                staged.zeroize();
+                source.zeroize();
                 return Err(VaultError::MemoryLock(error.to_string()));
             }
         };
-        page.data.copy_from_slice(staged.as_slice());
-        staged.zeroize();
+        page.data.copy_from_slice(source);
+        source.zeroize();
         Ok(Self {
             page,
             _guard: Some(guard),

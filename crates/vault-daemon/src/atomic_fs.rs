@@ -16,7 +16,70 @@
 //! - Windows can briefly refuse the rename with a sharing violation while an antivirus or indexer
 //!   holds the destination open; those transient errors are retried for up to ~500 ms.
 
-use std::{fs, io, path::Path, thread, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    thread,
+    time::Duration,
+};
+
+#[derive(Default)]
+struct ParentSyncFaultState {
+    target_root: Option<PathBuf>,
+    error_kind: Option<io::ErrorKind>,
+}
+
+static PARENT_SYNC_FAULT: Mutex<ParentSyncFaultState> = Mutex::new(ParentSyncFaultState {
+    target_root: None,
+    error_kind: None,
+});
+
+/// RAII test guard injecting a synthetic parent-directory `sync_all()` error under `root`.
+#[doc(hidden)]
+pub struct ParentSyncFaultGuard;
+
+#[doc(hidden)]
+pub fn install_test_parent_sync_fault(root: &Path, kind: io::ErrorKind) -> ParentSyncFaultGuard {
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if let Ok(mut guard) = PARENT_SYNC_FAULT.lock() {
+        guard.target_root = Some(canonical);
+        guard.error_kind = Some(kind);
+    }
+    ParentSyncFaultGuard
+}
+
+impl Drop for ParentSyncFaultGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = PARENT_SYNC_FAULT.lock() {
+            guard.target_root = None;
+            guard.error_kind = None;
+        }
+    }
+}
+
+/// Best-effort parent-directory `fsync` after an atomic `rename(2)` has already succeeded.
+///
+/// Network mounts, FUSE filesystems, cloud-provider virtual drives, and Windows directories can
+/// return `EINVAL`, `ENOTSUP`, `EBADF`, `EISDIR`, or `EACCES` when `sync_all()` is called on a
+/// directory handle. Because the atomic `rename` has already committed the new directory entry,
+/// directory `sync_all()` errors must never cause callers to return `Err` or unlink `destination`.
+pub(crate) fn best_effort_sync_parent_dir(directory: &Path) {
+    let injected = PARENT_SYNC_FAULT.lock().ok().and_then(|guard| {
+        let root = guard.target_root.as_ref()?;
+        let kind = guard.error_kind?;
+        directory.starts_with(root).then_some(kind)
+    });
+    if injected.is_some() {
+        return;
+    }
+    #[cfg(unix)]
+    if let Ok(dir_file) = fs::File::open(directory) {
+        let _ = dir_file.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
+}
 
 /// Atomically moves `temporary` over `destination`, replacing any existing file in one step.
 ///
@@ -30,14 +93,21 @@ pub fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
                 attempt += 1;
                 thread::sleep(Duration::from_millis(25));
             }
-            result => return result,
+            Ok(()) => {
+                if let Some(parent) = destination.parent() {
+                    best_effort_sync_parent_dir(parent);
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         }
     }
 }
 
-/// `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32) on Windows; never on Unix.
+/// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32), or `ERROR_DELETE_PENDING` (303) on
+/// Windows; never on Unix.
 fn is_transient_sharing_error(error: &io::Error) -> bool {
-    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 303))
 }
 
 #[cfg(test)]

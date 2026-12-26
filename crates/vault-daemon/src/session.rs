@@ -17,7 +17,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU8, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -50,10 +53,80 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1200;
 pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 0;
 /// Maximum consecutive failed biometric soft-resume attempts before forcing `ColdLocked`.
 pub const MAX_BIOMETRIC_RESUME_FAILURES: u8 = 3;
+/// Default fail-closed grace period before a stale or `Unknown` screen-lock probe locks an
+/// unlocked session when `lock_on_screen_lock` is enabled (`15` seconds).
+pub const DEFAULT_SCREEN_LOCK_PROBE_GRACE: Duration = Duration::from_secs(15);
 const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
 const MAX_HARVEST_QUEUE_EVENTS: usize = 256;
 const SOFTLOCK_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-subkey";
 const SOFTLOCK_AAD: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-aad:";
+
+/// Three-valued workstation screen state distinguishing confirmed unlock, confirmed lock, and
+/// probe failure/indeterminacy so screen-lock protection never silently fails open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenLockState {
+    Unlocked,
+    Locked,
+    Unknown,
+}
+
+/// Timestamped idle/screen-lock sample captured outside `Session`'s mutex by `coyoted-idle-probe`.
+#[derive(Clone, Copy, Debug)]
+pub struct IdleProbeSnapshot {
+    pub sampled_at: Instant,
+    pub idle_duration: Option<Duration>,
+    pub screen_state: ScreenLockState,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct IdleProbeCacheInner {
+    latest: Option<IdleProbeSnapshot>,
+    last_unlocked_screen_at: Option<Instant>,
+    last_idle_sample: Option<(Instant, Duration)>,
+}
+
+/// Thread-safe snapshot store written by the background OS probe worker and read lock-free-of-I/O
+/// inside `Session::enforce_timeouts`.
+#[derive(Default)]
+pub struct IdleProbeCache {
+    inner: Mutex<IdleProbeCacheInner>,
+}
+
+impl IdleProbeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_sample(
+        &self,
+        sampled_at: Instant,
+        idle_duration: Option<Duration>,
+        screen_state: ScreenLockState,
+    ) {
+        let mut guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.latest = Some(IdleProbeSnapshot {
+            sampled_at,
+            idle_duration,
+            screen_state,
+        });
+        if screen_state == ScreenLockState::Unlocked {
+            guard.last_unlocked_screen_at = Some(sampled_at);
+        }
+        if let Some(idle) = idle_duration {
+            guard.last_idle_sample = Some((sampled_at, idle));
+        }
+    }
+
+    fn read(&self) -> IdleProbeCacheInner {
+        match self.inner.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+}
 
 /// Queries OS-wide user input idle time (keyboard, mouse, trackpad across the entire desktop) and
 /// workstation screen-lock state so backgrounded sessions remain unlocked while the user is
@@ -64,13 +137,21 @@ pub trait SystemIdleProvider: Send + Sync {
     fn is_screen_locked(&self) -> bool {
         false
     }
+
+    fn screen_lock_state(&self) -> ScreenLockState {
+        if self.is_screen_locked() {
+            ScreenLockState::Locked
+        } else {
+            ScreenLockState::Unlocked
+        }
+    }
 }
 
 /// Deterministic idle and screen-lock provider used by unit and integration tests.
 #[derive(Default)]
 pub struct SimulatedIdleProvider {
     idle: std::sync::Mutex<Option<Duration>>,
-    screen_locked: std::sync::atomic::AtomicBool,
+    screen_state: AtomicU8,
 }
 
 impl SimulatedIdleProvider {
@@ -85,8 +166,20 @@ impl SimulatedIdleProvider {
     }
 
     pub fn set_screen_locked(&self, locked: bool) {
-        self.screen_locked
-            .store(locked, std::sync::atomic::Ordering::SeqCst);
+        self.set_screen_lock_state(if locked {
+            ScreenLockState::Locked
+        } else {
+            ScreenLockState::Unlocked
+        });
+    }
+
+    pub fn set_screen_lock_state(&self, state: ScreenLockState) {
+        let code = match state {
+            ScreenLockState::Unlocked => 0,
+            ScreenLockState::Locked => 1,
+            ScreenLockState::Unknown => 2,
+        };
+        self.screen_state.store(code, AtomicOrdering::SeqCst);
     }
 }
 
@@ -96,7 +189,15 @@ impl SystemIdleProvider for SimulatedIdleProvider {
     }
 
     fn is_screen_locked(&self) -> bool {
-        self.screen_locked.load(std::sync::atomic::Ordering::SeqCst)
+        self.screen_lock_state() == ScreenLockState::Locked
+    }
+
+    fn screen_lock_state(&self) -> ScreenLockState {
+        match self.screen_state.load(AtomicOrdering::SeqCst) {
+            1 => ScreenLockState::Locked,
+            2 => ScreenLockState::Unknown,
+            _ => ScreenLockState::Unlocked,
+        }
     }
 }
 
@@ -157,28 +258,28 @@ fn extract_plist_tag_value<'a>(dict_body: &'a str, key_name: &str) -> Option<&'a
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn parse_ioreg_screen_locked_for_uid(
+pub(crate) fn parse_ioreg_screen_lock_state_for_uid(
     xml: &str,
     target_uid: Option<u32>,
     target_username: Option<&str>,
-) -> bool {
+) -> ScreenLockState {
     let Some(console_pos) = xml.find("<key>IOConsoleUsers</key>") else {
-        return false;
+        return ScreenLockState::Unknown;
     };
     let Some(after_console) = xml.get(console_pos..) else {
-        return false;
+        return ScreenLockState::Unknown;
     };
     let Some(array_start) = after_console.find("<array>") else {
-        return false;
+        return ScreenLockState::Unknown;
     };
     let Some(after_array) = after_console.get(array_start + "<array>".len()..) else {
-        return false;
+        return ScreenLockState::Unknown;
     };
     let Some(array_end) = after_array.find("</array>") else {
-        return false;
+        return ScreenLockState::Unknown;
     };
     let Some(array_body) = after_array.get(..array_end) else {
-        return false;
+        return ScreenLockState::Unknown;
     };
 
     let mut dicts = Vec::new();
@@ -196,7 +297,7 @@ pub(crate) fn parse_ioreg_screen_locked_for_uid(
         cursor = rest.get(d_end + "</dict>".len()..).unwrap_or_default();
     }
     if dicts.is_empty() {
-        return false;
+        return ScreenLockState::Unknown;
     }
 
     let matched = dicts
@@ -234,7 +335,7 @@ pub(crate) fn parse_ioreg_screen_locked_for_uid(
         });
 
     let Some(session_dict) = matched else {
-        return false;
+        return ScreenLockState::Unknown;
     };
 
     let locked = extract_plist_tag_value(session_dict, "CGSSessionScreenIsLocked")
@@ -242,19 +343,35 @@ pub(crate) fn parse_ioreg_screen_locked_for_uid(
         .is_some_and(|val| val.starts_with("<true/>"));
     let off_console = extract_plist_tag_value(session_dict, "kCGSSessionOnConsoleKey")
         .is_some_and(|val| val.starts_with("<false/>"));
-    locked || off_console
+    if locked || off_console {
+        ScreenLockState::Locked
+    } else {
+        ScreenLockState::Unlocked
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn parse_ioreg_screen_locked_for_uid(
+    xml: &str,
+    target_uid: Option<u32>,
+    target_username: Option<&str>,
+) -> bool {
+    parse_ioreg_screen_lock_state_for_uid(xml, target_uid, target_username)
+        == ScreenLockState::Locked
 }
 
 #[cfg(target_os = "macos")]
 fn current_macos_uid() -> Option<u32> {
     static CACHED_UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *CACHED_UID.get_or_init(|| {
-        let output = std::process::Command::new("/usr/bin/id")
-            .arg("-u")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
+        let mut cmd = std::process::Command::new("/usr/bin/id");
+        cmd.arg("-u");
+        let output = crate::subprocess::run_command_with_timeout(
+            &mut cmd,
+            None,
+            crate::subprocess::PROBE_TIMEOUT,
+        )
+        .ok()?;
         if !output.status.success() {
             return None;
         }
@@ -284,6 +401,23 @@ pub(crate) fn parse_linux_screen_locked_output(output: &str) -> bool {
         || trimmed.contains("boolean true")
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_screen_lock_state_output(output: &str) -> ScreenLockState {
+    if parse_linux_screen_locked_output(output) {
+        return ScreenLockState::Locked;
+    }
+    let trimmed = output.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.starts_with("(false,")
+        || trimmed.contains("boolean false")
+    {
+        ScreenLockState::Unlocked
+    } else {
+        ScreenLockState::Unknown
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn resolve_trusted_linux_idle_bin(candidates: &[&'static str]) -> Option<&'static str> {
     use std::os::unix::fs::PermissionsExt;
@@ -310,12 +444,14 @@ fn resolve_trusted_linux_idle_bin(candidates: &[&'static str]) -> Option<&'stati
 impl SystemIdleProvider for OsSystemIdleProvider {
     #[cfg(target_os = "macos")]
     fn system_idle_duration(&self) -> Option<Duration> {
-        let output = std::process::Command::new("/usr/sbin/ioreg")
-            .args(["-c", "IOHIDSystem", "-d", "4"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
+        let mut cmd = std::process::Command::new("/usr/sbin/ioreg");
+        cmd.args(["-c", "IOHIDSystem", "-d", "4"]);
+        let output = crate::subprocess::run_command_with_timeout(
+            &mut cmd,
+            None,
+            crate::subprocess::PROBE_TIMEOUT,
+        )
+        .ok()?;
         if !output.status.success() {
             return None;
         }
@@ -325,25 +461,31 @@ impl SystemIdleProvider for OsSystemIdleProvider {
 
     #[cfg(target_os = "macos")]
     fn is_screen_locked(&self) -> bool {
-        let Ok(output) = std::process::Command::new("/usr/sbin/ioreg")
-            .args(["-n", "Root", "-d", "1", "-a"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        else {
-            return false;
+        self.screen_lock_state() == ScreenLockState::Locked
+    }
+
+    #[cfg(target_os = "macos")]
+    fn screen_lock_state(&self) -> ScreenLockState {
+        let mut cmd = std::process::Command::new("/usr/sbin/ioreg");
+        cmd.args(["-n", "Root", "-d", "1", "-a"]);
+        let Ok(output) = crate::subprocess::run_command_with_timeout(
+            &mut cmd,
+            None,
+            crate::subprocess::PROBE_TIMEOUT,
+        ) else {
+            return ScreenLockState::Unknown;
         };
         if !output.status.success() {
-            return false;
+            return ScreenLockState::Unknown;
         }
         let Ok(xml) = std::str::from_utf8(&output.stdout) else {
-            return false;
+            return ScreenLockState::Unknown;
         };
         let uid = current_macos_uid();
         let username = std::env::var("USER")
             .ok()
             .or_else(|| std::env::var("LOGNAME").ok());
-        parse_ioreg_screen_locked_for_uid(xml, uid, username.as_deref())
+        parse_ioreg_screen_lock_state_for_uid(xml, uid, username.as_deref())
     }
 
     #[cfg(target_os = "windows")]
@@ -358,20 +500,22 @@ impl SystemIdleProvider for OsSystemIdleProvider {
             return None;
         }
         let script = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CoyoteIdle { [StructLayout(LayoutKind.Sequential)] public struct LII { public uint cbSize; public uint dwTime; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LII plii); public static uint IdleMs() { LII lii = new LII(); lii.cbSize = (uint)Marshal.SizeOf(typeof(LII)); if (!GetLastInputInfo(ref lii)) return uint.MaxValue; return unchecked((uint)Environment.TickCount - lii.dwTime); } }'; $ms = [CoyoteIdle]::IdleMs(); if ($ms -eq [uint32]::MaxValue) { exit 1 }; [Console]::Out.Write($ms)";
-        let output = std::process::Command::new(powershell)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
+        let mut cmd = std::process::Command::new(powershell);
+        cmd.creation_flags(CREATE_NO_WINDOW).args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ]);
+        let output = crate::subprocess::run_command_with_timeout(
+            &mut cmd,
+            None,
+            crate::subprocess::PROBE_TIMEOUT,
+        )
+        .ok()?;
         if !output.status.success() {
             return None;
         }
@@ -381,6 +525,11 @@ impl SystemIdleProvider for OsSystemIdleProvider {
 
     #[cfg(target_os = "windows")]
     fn is_screen_locked(&self) -> bool {
+        self.screen_lock_state() == ScreenLockState::Locked
+    }
+
+    #[cfg(target_os = "windows")]
+    fn screen_lock_state(&self) -> ScreenLockState {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let system_root = std::env::var_os("SystemRoot")
@@ -388,21 +537,31 @@ impl SystemIdleProvider for OsSystemIdleProvider {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let tasklist = system_root.join(r"System32\tasklist.exe");
         if !tasklist.is_file() {
-            return false;
+            return ScreenLockState::Unknown;
         }
-        let Ok(output) = std::process::Command::new(tasklist)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/FI", "IMAGENAME eq LogonUI.exe", "/FO", "CSV", "/NH"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        else {
-            return false;
+        let mut cmd = std::process::Command::new(tasklist);
+        cmd.creation_flags(CREATE_NO_WINDOW).args([
+            "/FI",
+            "IMAGENAME eq LogonUI.exe",
+            "/FO",
+            "CSV",
+            "/NH",
+        ]);
+        let Ok(output) = crate::subprocess::run_command_with_timeout(
+            &mut cmd,
+            None,
+            crate::subprocess::PROBE_TIMEOUT,
+        ) else {
+            return ScreenLockState::Unknown;
         };
         if !output.status.success() {
-            return false;
+            return ScreenLockState::Unknown;
         }
-        std::str::from_utf8(&output.stdout).is_ok_and(parse_windows_tasklist_screen_locked)
+        match std::str::from_utf8(&output.stdout) {
+            Ok(text) if parse_windows_tasklist_screen_locked(text) => ScreenLockState::Locked,
+            Ok(_) => ScreenLockState::Unlocked,
+            Err(_) => ScreenLockState::Unknown,
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -413,14 +572,18 @@ impl SystemIdleProvider for OsSystemIdleProvider {
                 "/bin/xprintidle",
                 "/run/current-system/sw/bin/xprintidle",
             ])
-            && let Ok(output) = std::process::Command::new(xprintidle)
-                .stdin(std::process::Stdio::null())
-                .output()
-            && output.status.success()
-            && let Ok(text) = std::str::from_utf8(&output.stdout)
-            && let Ok(ms) = text.trim_ascii().parse::<u64>()
         {
-            return Some(Duration::from_millis(ms));
+            let mut cmd = std::process::Command::new(xprintidle);
+            if let Ok(output) = crate::subprocess::run_command_with_timeout(
+                &mut cmd,
+                None,
+                crate::subprocess::PROBE_TIMEOUT,
+            ) && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+                && let Ok(ms) = text.trim_ascii().parse::<u64>()
+            {
+                return Some(Duration::from_millis(ms));
+            }
         }
 
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
@@ -429,24 +592,28 @@ impl SystemIdleProvider for OsSystemIdleProvider {
                 "/bin/gdbus",
                 "/run/current-system/sw/bin/gdbus",
             ])
-            && let Ok(output) = std::process::Command::new(gdbus)
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.gnome.Mutter.IdleMonitor",
-                    "--object-path",
-                    "/org/gnome/Mutter/IdleMonitor/Core",
-                    "--method",
-                    "org.gnome.Mutter.IdleMonitor.GetIdletime",
-                ])
-                .stdin(std::process::Stdio::null())
-                .output()
-            && output.status.success()
-            && let Ok(text) = std::str::from_utf8(&output.stdout)
-            && let Some(ms) = parse_mutter_idle_millis(text)
         {
-            return Some(Duration::from_millis(ms));
+            let mut cmd = std::process::Command::new(gdbus);
+            cmd.args([
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.Mutter.IdleMonitor",
+                "--object-path",
+                "/org/gnome/Mutter/IdleMonitor/Core",
+                "--method",
+                "org.gnome.Mutter.IdleMonitor.GetIdletime",
+            ]);
+            if let Ok(output) = crate::subprocess::run_command_with_timeout(
+                &mut cmd,
+                None,
+                crate::subprocess::PROBE_TIMEOUT,
+            ) && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+                && let Some(ms) = parse_mutter_idle_millis(text)
+            {
+                return Some(Duration::from_millis(ms));
+            }
         }
 
         None
@@ -454,6 +621,11 @@ impl SystemIdleProvider for OsSystemIdleProvider {
 
     #[cfg(target_os = "linux")]
     fn is_screen_locked(&self) -> bool {
+        self.screen_lock_state() == ScreenLockState::Locked
+    }
+
+    #[cfg(target_os = "linux")]
+    fn screen_lock_state(&self) -> ScreenLockState {
         if let Some(session_id) = std::env::var("XDG_SESSION_ID")
             .ok()
             .filter(|val| !val.trim().is_empty() && val.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -462,16 +634,21 @@ impl SystemIdleProvider for OsSystemIdleProvider {
                 "/bin/loginctl",
                 "/run/current-system/sw/bin/loginctl",
             ])
-            && let Ok(output) = std::process::Command::new(loginctl)
-                .args(["show-session", &session_id, "-p", "LockedHint", "--value"])
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-            && output.status.success()
-            && let Ok(text) = std::str::from_utf8(&output.stdout)
-            && parse_linux_screen_locked_output(text)
         {
-            return true;
+            let mut cmd = std::process::Command::new(loginctl);
+            cmd.args(["show-session", &session_id, "-p", "LockedHint", "--value"]);
+            if let Ok(output) = crate::subprocess::run_command_with_timeout(
+                &mut cmd,
+                None,
+                crate::subprocess::PROBE_TIMEOUT,
+            ) && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+            {
+                let parsed = parse_linux_screen_lock_state_output(text);
+                if parsed != ScreenLockState::Unknown {
+                    return parsed;
+                }
+            }
         }
 
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
@@ -493,34 +670,42 @@ impl SystemIdleProvider for OsSystemIdleProvider {
                     "org.gnome.ScreenSaver.GetActive",
                 ),
             ] {
-                if let Ok(output) = std::process::Command::new(gdbus)
-                    .args([
-                        "call",
-                        "--session",
-                        "--dest",
-                        dest,
-                        "--object-path",
-                        path,
-                        "--method",
-                        method,
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .output()
-                    && output.status.success()
+                let mut cmd = std::process::Command::new(gdbus);
+                cmd.args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    dest,
+                    "--object-path",
+                    path,
+                    "--method",
+                    method,
+                ]);
+                if let Ok(output) = crate::subprocess::run_command_with_timeout(
+                    &mut cmd,
+                    None,
+                    crate::subprocess::PROBE_TIMEOUT,
+                ) && output.status.success()
                     && let Ok(text) = std::str::from_utf8(&output.stdout)
-                    && parse_linux_screen_locked_output(text)
                 {
-                    return true;
+                    let parsed = parse_linux_screen_lock_state_output(text);
+                    if parsed != ScreenLockState::Unknown {
+                        return parsed;
+                    }
                 }
             }
         }
-        false
+        ScreenLockState::Unknown
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     fn system_idle_duration(&self) -> Option<Duration> {
         None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    fn screen_lock_state(&self) -> ScreenLockState {
+        ScreenLockState::Unknown
     }
 }
 
@@ -574,6 +759,7 @@ struct ActivityState {
     unlocked: bool,
     seq: u64,
     locked_by_harvest_guard: bool,
+    recent_secret_targets_in_window: u8,
     shutdown: bool,
 }
 
@@ -583,6 +769,11 @@ impl ActivityState {
             unlocked: self.unlocked,
             seq: self.seq,
             locked_by_harvest_guard: self.locked_by_harvest_guard,
+            recent_secret_targets_in_window: if self.unlocked {
+                self.recent_secret_targets_in_window
+            } else {
+                0
+            },
         }
     }
 }
@@ -604,16 +795,26 @@ impl VaultActivityNotifier {
             guard.unlocked = true;
             guard.seq = 0;
             guard.locked_by_harvest_guard = false;
+            guard.recent_secret_targets_in_window = 0;
             self.cv.notify_all();
         }
     }
 
-    pub fn on_secret_access(&self) {
+    pub fn on_secret_access(&self, recent_targets: u8) {
         if let Ok(mut guard) = self.state.lock()
             && guard.unlocked
         {
             guard.seq = guard.seq.saturating_add(1);
+            guard.recent_secret_targets_in_window = recent_targets;
             self.cv.notify_all();
+        }
+    }
+
+    pub fn sync_recent_targets(&self, recent_targets: u8) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.unlocked
+        {
+            guard.recent_secret_targets_in_window = recent_targets;
         }
     }
 
@@ -621,10 +822,12 @@ impl VaultActivityNotifier {
         if let Ok(mut guard) = self.state.lock() {
             let changed = guard.unlocked
                 || guard.seq != 0
-                || guard.locked_by_harvest_guard != by_harvest_guard;
+                || guard.locked_by_harvest_guard != by_harvest_guard
+                || guard.recent_secret_targets_in_window != 0;
             guard.unlocked = false;
             guard.seq = 0;
             guard.locked_by_harvest_guard = by_harvest_guard;
+            guard.recent_secret_targets_in_window = 0;
             if changed {
                 self.cv.notify_all();
             }
@@ -636,6 +839,7 @@ impl VaultActivityNotifier {
             guard.shutdown = true;
             guard.unlocked = false;
             guard.seq = 0;
+            guard.recent_secret_targets_in_window = 0;
             self.cv.notify_all();
         }
     }
@@ -750,6 +954,11 @@ impl HarvestMonitor {
     fn prune_expired(&mut self, now: Instant, window: Duration) {
         self.secret_events
             .retain(|_, ev| now.saturating_duration_since(ev.at) <= window);
+    }
+
+    fn active_count(&mut self, now: Instant, window: Duration) -> u8 {
+        self.prune_expired(now, window);
+        u8::try_from(self.secret_events.len()).unwrap_or(u8::MAX)
     }
 
     /// Evaluates whether accessing `target` would reach `policy.secret_burst_distinct_items`
@@ -917,6 +1126,8 @@ pub struct Session {
     hardware_factory: Arc<dyn HardwareProviderFactory>,
     keychain: Arc<dyn KeychainProvider>,
     idle_provider: Arc<dyn SystemIdleProvider>,
+    idle_probe_cache: Option<Arc<IdleProbeCache>>,
+    screen_lock_probe_grace: Duration,
     activity_notifier: Arc<VaultActivityNotifier>,
 }
 
@@ -983,8 +1194,22 @@ impl Session {
             hardware_factory,
             keychain,
             idle_provider: Arc::new(SimulatedIdleProvider::new()),
+            idle_probe_cache: None,
+            screen_lock_probe_grace: DEFAULT_SCREEN_LOCK_PROBE_GRACE,
             activity_notifier: Arc::new(VaultActivityNotifier::new()),
         }
+    }
+
+    /// Installs a shared [`IdleProbeCache`] updated by a background worker thread outside
+    /// `Session`'s mutex so `enforce_timeouts` never blocks on OS helpers.
+    pub fn set_idle_probe_cache(&mut self, cache: Arc<IdleProbeCache>, grace: Duration) {
+        self.idle_probe_cache = Some(cache);
+        self.screen_lock_probe_grace = grace;
+    }
+
+    /// Configures the fail-closed grace duration for `Unknown` or stale screen-lock probes.
+    pub fn set_screen_lock_probe_grace(&mut self, grace: Duration) {
+        self.screen_lock_probe_grace = grace;
     }
 
     /// Installs a shared [`VaultActivityNotifier`] held outside `Session`'s mutex for
@@ -1191,7 +1416,60 @@ impl Session {
                 wall: now_wall,
             };
 
-            if self.lock_on_screen_lock && (sleep_jump || self.idle_provider.is_screen_locked()) {
+            if let Some(cache) = &self.idle_probe_cache {
+                let snapshot = cache.read();
+                let explicit_locked = snapshot
+                    .latest
+                    .is_some_and(|sample| sample.screen_state == ScreenLockState::Locked);
+                let reference = snapshot
+                    .last_unlocked_screen_at
+                    .map_or(unlocked_at.mono, |t_ok| t_ok.max(unlocked_at.mono));
+                let probe_unhealthy_past_grace = !self.screen_lock_probe_grace.is_zero()
+                    && now.saturating_duration_since(reference) >= self.screen_lock_probe_grace;
+
+                if self.lock_on_screen_lock
+                    && (sleep_jump || explicit_locked || probe_unhealthy_past_grace)
+                {
+                    true
+                } else if idle_timeout.is_zero()
+                    || !stamp_expired(now, now_wall, *last_activity, *idle_timeout)
+                {
+                    false
+                } else if let Some((sampled_at, raw_idle)) = snapshot.last_idle_sample {
+                    let sample_age = now.saturating_duration_since(sampled_at);
+                    let max_fresh = if self.screen_lock_probe_grace.is_zero() {
+                        DEFAULT_SCREEN_LOCK_PROBE_GRACE
+                    } else {
+                        self.screen_lock_probe_grace
+                    };
+                    let effective_idle = raw_idle.saturating_add(sample_age);
+                    if sample_age <= max_fresh && effective_idle < *idle_timeout {
+                        let refreshed = SessionStamp {
+                            mono: now
+                                .checked_sub(effective_idle)
+                                .unwrap_or(unlocked_at.mono)
+                                .max(last_activity.mono),
+                            wall: now_wall
+                                .checked_sub(effective_idle)
+                                .unwrap_or(unlocked_at.wall)
+                                .max(last_activity.wall),
+                        };
+                        if !stamp_expired(now, now_wall, refreshed, *idle_timeout) {
+                            *last_activity = refreshed;
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else if self.lock_on_screen_lock
+                && (sleep_jump
+                    || self.idle_provider.screen_lock_state() != ScreenLockState::Unlocked)
+            {
                 true
             } else if idle_timeout.is_zero()
                 || !stamp_expired(now, now_wall, *last_activity, *idle_timeout)
@@ -1280,8 +1558,11 @@ impl Session {
             master_password_cadence_secs: None,
             master_password_due_at_unix: None,
             master_password_warning_due: false,
+            recent_secret_targets_in_window: 0,
+            pending_recovery_kit_rotation: false,
         };
-        match &self.state {
+        let window = self.anti_harvest_policy.secret_burst_window;
+        match &mut self.state {
             State::ColdLocked => {}
             State::SoftLocked {
                 slot_id, profile, ..
@@ -1291,15 +1572,31 @@ impl Session {
                 status.data_dir = Some(profile.data_dir.clone());
                 status.unlocked_slot_id = Some(*slot_id);
             }
-            State::Unlocked { vault, profile, .. } => {
+            State::Unlocked {
+                vault,
+                profile,
+                harvest_monitor,
+                ..
+            } => {
                 status.active_profile_id = Some(profile.profile_id);
                 status.active_profile_name = Some(profile.display_name.clone());
                 status.data_dir = Some(profile.data_dir.clone());
                 status.unlocked_slot_id = Some(vault.unlocked_via_slot_id());
                 status.public_key_fingerprint = Some(vault.public_key().short_fingerprint());
+                let recent = harvest_monitor.active_count(now, window);
+                status.recent_secret_targets_in_window = recent;
+                self.activity_notifier.sync_recent_targets(recent);
             }
         }
         status
+    }
+
+    /// Drains any non-fatal post-commit SQLite checkpoint maintenance warning from the open vault.
+    pub(crate) fn take_vault_maintenance_warning(&mut self) -> Option<String> {
+        match &mut self.state {
+            State::Unlocked { vault, .. } => vault.take_maintenance_warning(),
+            State::ColdLocked | State::SoftLocked { .. } => None,
+        }
     }
 
     /// Enforces session timeouts and returns the unlocked profile without probing OS providers or
@@ -1498,13 +1795,28 @@ impl Session {
         Ok((slot_id, item_count, false))
     }
 
-    /// Cold-unlocks a profile's SQLite cache using an enrolled split-secret biometric slot.
-    pub fn unlock_with_biometric(
+    /// Pre-checks a cold biometric unlock under `Session` lock and returns the resolved `.vault`
+    /// path so interactive Touch ID / Windows Hello prompts run outside `Session`'s mutex.
+    pub(crate) fn prepare_cold_biometric_unlock(
+        &mut self,
+        profile: &VaultProfileEntry,
+        now: Instant,
+    ) -> Result<PathBuf, VaultError> {
+        self.enforce_timeouts(now);
+        let now_unix = wall_to_unix_seconds(SystemTime::now());
+        if self.is_profile_master_password_required(profile, now_unix) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        resolve_with_existing_ancestor(&profile.cache_vault_path)
+    }
+
+    /// Commits (or records failure of) an out-of-lock cold biometric unlock attempt.
+    pub(crate) fn finish_cold_biometric_unlock(
         &mut self,
         profile: VaultProfileEntry,
-        slot_id: Option<Uuid>,
-        yubikey_serial: Option<u32>,
+        opened: Result<(Vault, SecretString, LockedKey, PathBuf), VaultError>,
         fido2_pin: Option<SensitiveString>,
+        yubikey_serial: Option<u32>,
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
@@ -1512,18 +1824,7 @@ impl Session {
         if self.is_profile_master_password_required(&profile, now_unix) {
             return Err(VaultError::AuthenticationFailed);
         }
-        let vault_path = resolve_with_existing_ancestor(&profile.cache_vault_path)?;
-        let pin = fido2_pin
-            .as_ref()
-            .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
-        let provider = self.hardware_factory.create(yubikey_serial, pin);
-        let (vault, password, keyfile, _keyfile_path) = match unlock_with_biometric_slot_for_session(
-            &vault_path,
-            &self.state_dir,
-            self.biometric.as_ref(),
-            slot_id,
-            Some(provider.as_ref()),
-        ) {
+        let (vault, password, keyfile, _keyfile_path) = match opened {
             Ok(unlocked) => {
                 self.biometric_cold_failures.remove(&profile.profile_id);
                 unlocked
@@ -1561,6 +1862,30 @@ impl Session {
             yubikey_serial,
             now,
         )
+    }
+
+    /// Cold-unlocks a profile's SQLite cache using an enrolled split-secret biometric slot.
+    pub fn unlock_with_biometric(
+        &mut self,
+        profile: VaultProfileEntry,
+        slot_id: Option<Uuid>,
+        yubikey_serial: Option<u32>,
+        fido2_pin: Option<SensitiveString>,
+        now: Instant,
+    ) -> Result<(Uuid, usize), VaultError> {
+        let vault_path = self.prepare_cold_biometric_unlock(&profile, now)?;
+        let pin = fido2_pin
+            .as_ref()
+            .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
+        let provider = self.hardware_factory.create(yubikey_serial, pin);
+        let opened = unlock_with_biometric_slot_for_session(
+            &vault_path,
+            &self.state_dir,
+            self.biometric.as_ref(),
+            slot_id,
+            Some(provider.as_ref()),
+        );
+        self.finish_cold_biometric_unlock(profile, opened, fido2_pin, yubikey_serial, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1632,11 +1957,112 @@ impl Session {
         Ok((slot_id, item_count))
     }
 
-    /// Resumes a `SoftLocked` session after verifying biometric presence.
-    pub fn biometric_resume(
+    /// Validates `SoftLocked` resume preconditions without holding `Session`'s mutex across
+    /// interactive biometric prompts. Returns `Ok(Some(slot_id))` when soft-lock resume applies,
+    /// or `Ok(None)` when the session is `ColdLocked` (or soft-locked for another profile, after
+    /// transitioning cleanly to `ColdLocked`).
+    pub(crate) fn prepare_soft_lock_resume(
         &mut self,
         requested_profile_id: &Uuid,
         requested_slot: Option<Uuid>,
+        now: Instant,
+    ) -> Result<Option<Uuid>, VaultError> {
+        self.enforce_timeouts(now);
+        let State::SoftLocked {
+            profile,
+            slot_id,
+            active_keyfile_paths,
+            master_password_due_at_unix,
+            ..
+        } = &self.state
+        else {
+            return Ok(None);
+        };
+        if &profile.profile_id != requested_profile_id {
+            self.lock(true, now);
+            return Ok(None);
+        }
+        let target_slot_id = *slot_id;
+        let cache_vault_path = profile.cache_vault_path.clone();
+        let active_paths = active_keyfile_paths.clone();
+        let due_unix = *master_password_due_at_unix;
+        let profile_clone = profile.clone();
+        let now_unix = wall_to_unix_seconds(SystemTime::now());
+        if self
+            .biometric_locked_profiles
+            .contains(requested_profile_id)
+            || matches!(
+                self.last_lock_reason,
+                Some(
+                    LockReasonView::HarvestGuard { .. }
+                        | LockReasonView::MasterPasswordRequired
+                        | LockReasonView::MasterPasswordPeriodic
+                )
+            )
+        {
+            self.state = State::ColdLocked;
+            self.sync_notifier_locked_if_needed();
+            return Err(VaultError::AuthenticationFailed);
+        }
+        if requested_slot.is_some_and(|requested| requested != target_slot_id) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        if self.is_profile_master_password_required(&profile_clone, now_unix)
+            || now_unix.is_some_and(|ts| ts >= due_unix)
+        {
+            self.biometric_locked_profiles
+                .insert(profile_clone.profile_id);
+            self.state = State::ColdLocked;
+            self.sync_notifier_locked_if_needed();
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let enrolled_bio_ids = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
+        let Ok(preauth_slots) = Vault::inspect_preauth_slots(&cache_vault_path) else {
+            self.state = State::ColdLocked;
+            self.sync_notifier_locked_if_needed();
+            return Err(VaultError::AuthenticationFailed);
+        };
+        let has_enrolled_biometric = preauth_slots
+            .iter()
+            .any(|slot| enrolled_bio_ids.contains(&slot.slot_id));
+        let disk_keyfiles_intact = active_paths.iter().all(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && meta.len() > 0
+                    && meta.len() <= MAX_KEYFILE_BYTES
+            })
+        });
+        let default_profile_key =
+            crate::profiles::default_profile_key_path(&self.state_dir, &profile_clone.profile_id);
+        let has_default_profile_key =
+            std::fs::symlink_metadata(&default_profile_key).is_ok_and(|meta| {
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && meta.len() > 0
+                    && meta.len() <= MAX_KEYFILE_BYTES
+            });
+        let backing_key_intact = if !active_paths.is_empty() {
+            disk_keyfiles_intact
+        } else {
+            (self.keychain.is_available() && self.keychain.has_slot_key(&target_slot_id))
+                || enrolled_bio_ids.contains(&target_slot_id)
+                || has_default_profile_key
+        };
+        if !has_enrolled_biometric || !disk_keyfiles_intact || !backing_key_intact {
+            self.state = State::ColdLocked;
+            self.sync_notifier_locked_if_needed();
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(Some(target_slot_id))
+    }
+
+    /// Completes a `SoftLocked` resume after `biometric.verify_presence` ran outside `Session`'s mutex.
+    pub(crate) fn finish_soft_lock_resume(
+        &mut self,
+        requested_profile_id: &Uuid,
+        expected_slot: Uuid,
+        presence_outcome: Result<(), VaultError>,
         yubikey_serial_override: Option<u32>,
         fido2_pin_override: Option<SensitiveString>,
         now: Instant,
@@ -1662,8 +2088,7 @@ impl Session {
         if !matches!(
             &self.state,
             State::SoftLocked { profile, slot_id, .. }
-                if &profile.profile_id == requested_profile_id
-                    && requested_slot.is_none_or(|requested| requested == *slot_id)
+                if &profile.profile_id == requested_profile_id && *slot_id == expected_slot
         ) {
             return Err(VaultError::AuthenticationFailed);
         }
@@ -1690,42 +2115,8 @@ impl Session {
             self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
         }
-        let enrolled_bio_ids = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
-        let preauth_slots = Vault::inspect_preauth_slots(&profile.cache_vault_path)
-            .map_err(|_| VaultError::AuthenticationFailed)?;
-        let has_enrolled_biometric = preauth_slots
-            .iter()
-            .any(|slot| enrolled_bio_ids.contains(&slot.slot_id));
-        let disk_keyfiles_intact = active_keyfile_paths.iter().all(|path| {
-            std::fs::symlink_metadata(path).is_ok_and(|meta| {
-                meta.is_file()
-                    && !meta.file_type().is_symlink()
-                    && meta.len() > 0
-                    && meta.len() <= MAX_KEYFILE_BYTES
-            })
-        });
-        let default_profile_key =
-            crate::profiles::default_profile_key_path(&self.state_dir, &profile.profile_id);
-        let has_default_profile_key =
-            std::fs::symlink_metadata(&default_profile_key).is_ok_and(|meta| {
-                meta.is_file()
-                    && !meta.file_type().is_symlink()
-                    && meta.len() > 0
-                    && meta.len() <= MAX_KEYFILE_BYTES
-            });
-        let backing_key_intact = if !active_keyfile_paths.is_empty() {
-            disk_keyfiles_intact
-        } else {
-            (self.keychain.is_available() && self.keychain.has_slot_key(&slot_id))
-                || enrolled_bio_ids.contains(&slot_id)
-                || has_default_profile_key
-        };
-        if !has_enrolled_biometric || !disk_keyfiles_intact || !backing_key_intact {
-            self.sync_notifier_locked_if_needed();
-            return Err(VaultError::AuthenticationFailed);
-        }
         let profile_id = profile.profile_id;
-        if let Err(error) = self.biometric.verify_presence("unlock your vault") {
+        if let Err(error) = presence_outcome {
             failed_biometric_attempts = failed_biometric_attempts.saturating_add(1);
             if failed_biometric_attempts < MAX_BIOMETRIC_RESUME_FAILURES {
                 self.state = State::SoftLocked {
@@ -1841,6 +2232,31 @@ impl Session {
             self.sync_notifier_locked_if_needed();
         }
         outcome
+    }
+
+    /// Resumes a `SoftLocked` session after verifying biometric presence.
+    pub fn biometric_resume(
+        &mut self,
+        requested_profile_id: &Uuid,
+        requested_slot: Option<Uuid>,
+        yubikey_serial_override: Option<u32>,
+        fido2_pin_override: Option<SensitiveString>,
+        now: Instant,
+    ) -> Result<(Uuid, usize), VaultError> {
+        let Some(expected_slot) =
+            self.prepare_soft_lock_resume(requested_profile_id, requested_slot, now)?
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        let presence_outcome = self.biometric.verify_presence("unlock your vault");
+        self.finish_soft_lock_resume(
+            requested_profile_id,
+            expected_slot,
+            presence_outcome,
+            yubikey_serial_override,
+            fido2_pin_override,
+            now,
+        )
     }
 
     /// Updates idle/close soft-lock eligibility (`biometric_enrolled && !lock_requires_password`).
@@ -2074,7 +2490,8 @@ impl Session {
             false,
             access_kind,
         );
-        self.activity_notifier.on_secret_access();
+        let recent = harvest_monitor.active_count(now, policy.secret_burst_window);
+        self.activity_notifier.on_secret_access(recent);
         let result = operation(vault, record)?;
         self.touch(now);
         Ok(result)
@@ -2147,7 +2564,8 @@ impl Session {
             true,
             access_kind,
         );
-        self.activity_notifier.on_secret_access();
+        let recent = harvest_monitor.active_count(now, policy.secret_burst_window);
+        self.activity_notifier.on_secret_access(recent);
         let result = operation(file)?;
         self.touch(now);
         Ok(result)
@@ -2516,10 +2934,11 @@ mod tests {
                 false,
                 SecretAccessKind::SecretCopy,
             );
-            notifier.on_secret_access();
+            notifier.on_secret_access(1);
         }
         assert_eq!(monitor.secret_events.len(), 1);
         assert_eq!(notifier.snapshot().seq, 15);
+        assert_eq!(notifier.snapshot().recent_secret_targets_in_window, 1);
         assert!(notifier.snapshot().unlocked);
 
         // 9 distinct secret targets within 10s succeed (`seq` advances by 8 more to 23);
@@ -2545,9 +2964,10 @@ mod tests {
                 false,
                 SecretAccessKind::SecretCopy,
             );
-            notifier.on_secret_access();
+            notifier.on_secret_access((idx + 1) as u8);
         }
         assert_eq!(monitor.secret_events.len(), 9);
+        assert_eq!(notifier.snapshot().recent_secret_targets_in_window, 9);
 
         let tenth_id = Uuid::new_v4();
         let tenth_key = HarvestKey {
@@ -2597,7 +3017,7 @@ mod tests {
                 false,
                 SecretAccessKind::SecretCopy,
             );
-            fresh_notifier.on_secret_access();
+            fresh_notifier.on_secret_access((idx + 1) as u8);
         }
         assert_eq!(fresh_notifier.snapshot().seq, 9);
         let after_window = start + Duration::from_millis(10_100);
@@ -2622,7 +3042,7 @@ mod tests {
             false,
             SecretAccessKind::SecretCopy,
         );
-        fresh_notifier.on_secret_access();
+        fresh_notifier.on_secret_access(1);
         assert_eq!(fresh_notifier.snapshot().seq, 10);
 
         // Even with velocity thresholds disabled (0), queue length stays capped at MAX_HARVEST_QUEUE_EVENTS.
@@ -2659,5 +3079,17 @@ mod tests {
             );
         }
         assert_eq!(fresh_monitor.secret_events.len(), MAX_HARVEST_QUEUE_EVENTS);
+        assert_eq!(
+            super::parse_linux_screen_lock_state_output("yes\n"),
+            super::ScreenLockState::Locked
+        );
+        assert_eq!(
+            super::parse_linux_screen_lock_state_output("   boolean false\n"),
+            super::ScreenLockState::Unlocked
+        );
+        assert_eq!(
+            super::parse_linux_screen_lock_state_output(""),
+            super::ScreenLockState::Unknown
+        );
     }
 }

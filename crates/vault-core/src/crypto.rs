@@ -634,6 +634,7 @@ pub(crate) fn argon2_hash_into_zeroized(
     salt: &[u8; 16],
     out: &mut [u8],
 ) -> Result<(), VaultError> {
+    crate::failpoints::record_argon2_evaluation();
     let block_count = argon2.params().block_count();
     let mut blocks = Zeroizing::new(vec![argon2::Block::default(); block_count]);
     argon2

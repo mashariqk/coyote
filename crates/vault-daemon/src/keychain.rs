@@ -3,9 +3,8 @@
 
 use std::{
     collections::BTreeMap,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -15,7 +14,11 @@ use std::{
 use coyote_vault_core::{VaultError, keyfile::derive_keyfile_slices_factor, memory::LockedKey};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::subprocess::PROBE_TIMEOUT;
+use crate::subprocess::{NON_INTERACTIVE_TIMEOUT, run_command_with_timeout};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::sync_transport::RELAY_TOKEN_SERVICE;
@@ -151,30 +154,14 @@ fn command_output(
     command: &mut Command,
     input: Option<&[u8]>,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(VaultError::Io)?;
-    if let Some(input) = input {
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            VaultError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "keychain command stdin unavailable",
-            ))
-        })?;
-        stdin.write_all(input).map_err(VaultError::Io)?;
-        drop(stdin);
-    }
-    let mut output = child.wait_with_output().map_err(VaultError::Io)?;
-    output.stderr.zeroize();
+    let output = run_command_with_timeout(command, input, NON_INTERACTIVE_TIMEOUT)
+        .map_err(VaultError::Io)?;
     if !output.status.success() {
-        output.stdout.zeroize();
         return Err(VaultError::InvalidKeyfile(
             "system keychain operation failed".into(),
         ));
     }
-    Ok(Zeroizing::new(output.stdout))
+    Ok(output.stdout)
 }
 
 fn verify_stored_material(
@@ -216,27 +203,21 @@ impl KeychainProvider for SystemKeychainProvider {
 
     fn is_available(&self) -> bool {
         self.cached_availability(|| {
-            Command::new("/usr/bin/security")
-                .arg("default-keychain")
-                .output()
-                .is_ok_and(|mut output| {
-                    let ok = output.status.success() && !output.stdout.trim_ascii().is_empty();
-                    output.stdout.zeroize();
-                    output.stderr.zeroize();
-                    ok
-                })
+            let mut cmd = Command::new("/usr/bin/security");
+            cmd.arg("default-keychain");
+            run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT).is_ok_and(|output| {
+                output.status.success() && !output.stdout.trim_ascii().is_empty()
+            })
         })
     }
 
     fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
-        let mut output = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", SLOT_KEY_SERVICE, "-a"])
-            .arg(slot_id.to_string())
-            .output()
+        let mut cmd = Command::new("/usr/bin/security");
+        cmd.args(["find-generic-password", "-s", SLOT_KEY_SERVICE, "-a"])
+            .arg(slot_id.to_string());
+        let output = run_command_with_timeout(&mut cmd, None, NON_INTERACTIVE_TIMEOUT)
             .map_err(VaultError::Io)?;
         let status = output.status;
-        output.stdout.zeroize();
-        output.stderr.zeroize();
         if status.success() {
             Ok(true)
         } else if status.code() == Some(44) {
@@ -324,21 +305,16 @@ impl KeychainProvider for SystemKeychainProvider {
     }
 
     fn delete_relay_token(&self) -> Result<(), VaultError> {
-        let exists = Command::new("/usr/bin/security")
-            .args([
-                "find-generic-password",
-                "-s",
-                RELAY_TOKEN_SERVICE,
-                "-a",
-                "default",
-            ])
-            .output()
-            .is_ok_and(|mut output| {
-                let ok = output.status.success();
-                output.stdout.zeroize();
-                output.stderr.zeroize();
-                ok
-            });
+        let mut find_cmd = Command::new("/usr/bin/security");
+        find_cmd.args([
+            "find-generic-password",
+            "-s",
+            RELAY_TOKEN_SERVICE,
+            "-a",
+            "default",
+        ]);
+        let exists = run_command_with_timeout(&mut find_cmd, None, NON_INTERACTIVE_TIMEOUT)
+            .is_ok_and(|output| output.status.success());
         if !exists {
             return Ok(());
         }
@@ -570,22 +546,19 @@ impl KeychainProvider for SystemKeychainProvider {
             };
             let bus_present =
                 std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
-            let ok = bus_present
-                && Command::new(secret_tool)
-                    .args([
-                        "lookup",
-                        "service",
-                        SLOT_KEY_SERVICE,
-                        "slot_id",
-                        MISSING_SLOT,
-                    ])
-                    .output()
-                    .is_ok_and(|mut output| {
-                        let ok = output.status.success() || output.stderr.trim_ascii().is_empty();
-                        output.stdout.zeroize();
-                        output.stderr.zeroize();
-                        ok
-                    });
+            let ok = bus_present && {
+                let mut cmd = Command::new(secret_tool);
+                cmd.args([
+                    "lookup",
+                    "service",
+                    SLOT_KEY_SERVICE,
+                    "slot_id",
+                    MISSING_SLOT,
+                ]);
+                run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT).is_ok_and(|output| {
+                    output.status.success() || output.stderr.trim_ascii().is_empty()
+                })
+            };
             if ok {
                 self.verified_available.store(true, Ordering::SeqCst);
             }
@@ -594,16 +567,14 @@ impl KeychainProvider for SystemKeychainProvider {
     }
 
     fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
-        let mut output = Command::new(linux_secret_tool_bin()?)
-            .args(["lookup", "service", SLOT_KEY_SERVICE, "slot_id"])
-            .arg(slot_id.to_string())
-            .output()
+        let mut cmd = Command::new(linux_secret_tool_bin()?);
+        cmd.args(["lookup", "service", SLOT_KEY_SERVICE, "slot_id"])
+            .arg(slot_id.to_string());
+        let output = run_command_with_timeout(&mut cmd, None, NON_INTERACTIVE_TIMEOUT)
             .map_err(VaultError::Io)?;
         let status = output.status;
         let stdout_non_empty = !output.stdout.trim_ascii().is_empty();
         let stderr_empty = output.stderr.trim_ascii().is_empty();
-        output.stdout.zeroize();
-        output.stderr.zeroize();
         if status.success() || stdout_non_empty {
             Ok(true)
         } else if status.code().is_some() && stderr_empty {

@@ -17,7 +17,7 @@
 use std::{
     cell::{Cell, RefCell},
     fs::OpenOptions,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -91,6 +91,8 @@ pub const MIN_CHAFF_RESERVE: usize = 16;
 const HARDENING_PRAGMAS: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
+PRAGMA fullfsync = ON;
+PRAGMA checkpoint_fullfsync = ON;
 PRAGMA secure_delete = ON;
 PRAGMA foreign_keys = ON;
 PRAGMA temp_store = MEMORY;
@@ -262,6 +264,18 @@ pub struct RecoveryKitRotation {
     pub capsule: crate::sync::CloudSyncFrame,
 }
 
+/// Staged two-phase `CYQ1` Recovery Kit rotation prepared purely in memory without modifying SQLite.
+pub struct PreparedRecoveryKitRotation {
+    pub recovery_qr: RecoveryQrBundle,
+    pub old_channel_id_hex: String,
+    pub new_channel_id_hex: String,
+    pub capsule: crate::sync::CloudSyncFrame,
+    pub checkpoint: crate::sync::SyncCheckpointExport,
+    pub channel_secrets: crate::sync::SyncChannelSecrets,
+    recovery_seed: LockedKey,
+    staged_sync_state: crate::sync::CloudSyncState,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct VaultKeyRing<'a> {
     pub(super) dek: &'a LockedKey,
@@ -290,6 +304,7 @@ pub struct VaultStatusPosture {
     pub active_real_items: usize,
     pub total_files: usize,
     pub sync_capsule_rekey_pending: bool,
+    pub pending_recovery_rotation: bool,
     pub required_upgrade_bytes: Option<u32>,
     pub security_state: crate::lookout::VaultSecurityState,
 }
@@ -681,6 +696,7 @@ impl InMemoryRuntimeIndex {
 }
 
 pub struct Vault {
+    db_path: PathBuf,
     conn: Connection,
     dek: LockedKey,
     subkeys: SessionSubkeys,
@@ -694,9 +710,28 @@ pub struct Vault {
     blocks_verified_version: Cell<Option<i64>>,
     clock: RefCell<HlcClock>,
     folder_clocks: RefCell<std::collections::BTreeMap<Uuid, HlcClock>>,
+    last_maintenance_warning: RefCell<Option<String>>,
 }
 
 impl Vault {
+    /// Returns the filesystem path of this open SQLite cache `.vault` file.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Takes any non-fatal post-commit WAL checkpoint maintenance warning recorded since the last check.
+    pub fn take_maintenance_warning(&self) -> Option<String> {
+        self.last_maintenance_warning.borrow_mut().take()
+    }
+
+    pub(super) fn checkpoint_post_commit(&self) {
+        if let Err(error) = checkpoint(&self.conn, &self.db_path) {
+            *self.last_maintenance_warning.borrow_mut() = Some(format!(
+                "vault mutation committed, but SQLite WAL checkpoint deferred: {error}"
+            ));
+        }
+    }
+
     pub(super) fn key_ring(&self) -> VaultKeyRing<'_> {
         VaultKeyRing {
             dek: &self.dek,
@@ -845,8 +880,8 @@ impl Vault {
             dek_nonce.zeroize();
             random.zeroize();
         }
-        transaction.commit()?;
-        checkpoint(&conn)
+        commit_tx(transaction, path)?;
+        checkpoint(&conn, path)
     }
 
     pub fn inspect_preauth_slots(path: &Path) -> Result<Vec<PreAuthSlotInfo>, VaultError> {
@@ -911,6 +946,7 @@ impl Vault {
             folder_clocks.insert(*fid, fc);
         }
         Ok(Self {
+            db_path: path.to_path_buf(),
             conn,
             dek,
             subkeys,
@@ -924,6 +960,7 @@ impl Vault {
             blocks_verified_version: Cell::new(Some(data_version)),
             clock: RefCell::new(clock),
             folder_clocks: RefCell::new(folder_clocks),
+            last_maintenance_warning: RefCell::new(None),
         })
     }
 
@@ -942,6 +979,224 @@ impl Vault {
         let recovery_seed = self.recovery_seed()?;
         self.reverify_current_slot(current_slot_verification)?;
         seal_recovery_seed(&recovery_seed)
+    }
+
+    /// Prepares a two-phase `CYQ1` Recovery Kit rotation purely in memory without modifying SQLite.
+    ///
+    /// Callers write and fsync the returned `capsule`, `checkpoint`, and quantized decoy chaff
+    /// into `<data_dir>/<new_channel_id_hex>/` while leaving `<old_channel_id_hex>/` untouched,
+    /// then call [`Self::commit_recovery_kit_rotation`].
+    pub fn prepare_recovery_kit_rotation(
+        &mut self,
+        current_slot_verification: UnlockFactors<'_>,
+        profile: crate::sync::BootstrapKdfProfile,
+    ) -> Result<PreparedRecoveryKitRotation, VaultError> {
+        let master_password = SecretString::from(
+            current_slot_verification
+                .master_password
+                .expose_secret()
+                .to_owned(),
+        );
+        self.reverify_current_slot(current_slot_verification)?;
+        let header = read_header(&self.conn)?;
+        let slots = read_slots(&self.conn)?;
+        let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
+        let old_channel_id_hex = manifest.sync_state.channel.blind_channel_id_hex()?;
+        let recovery_seed = LockedKey::generate()?;
+        let recovery_qr = seal_recovery_seed(&recovery_seed)?;
+        let mut state = sync_engine::initial_sync_state(
+            &recovery_seed,
+            &self.hybrid_seed,
+            &master_password,
+            profile,
+        )?;
+        let new_channel_id_hex = state.channel.blind_channel_id_hex()?;
+        state.local_chaff_ids = manifest.sync_state.local_chaff_ids.clone();
+        state.ignored_shared_object_ids = manifest.sync_state.ignored_shared_object_ids.clone();
+        let pending = state
+            .pending_capsule
+            .as_ref()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let capsule = crate::sync::CloudSyncFrame {
+            id: pending.object_id,
+            bytes: pending.bytes.clone(),
+        };
+        let (records, files, blobs, record_hlcs) = self.collect_export_records_for_channel(
+            &state.channel,
+            None,
+            true,
+            Some(&std::collections::BTreeSet::new()),
+        )?;
+        for file_manifest in &files {
+            state
+                .file_cas_blobs
+                .insert(file_manifest.file_id, file_manifest.blob_ids.clone());
+        }
+        let covered = records
+            .iter()
+            .map(|entry| entry.record.max_hlc())
+            .chain(files.iter().map(|entry| entry.record.max_hlc()))
+            .max()
+            .unwrap_or_default()
+            .max(manifest.sync_state.last_checkpoint_hlc);
+        let checkpoint_id = crate::sync::random_object_id()?;
+        let payload = crate::sync::SyncCheckpointPayload {
+            checkpoint_id,
+            sync_epoch: state.channel.sync_epoch,
+            covered_up_to_hlc: covered,
+            superseded_group_ids: Vec::new(),
+            device_metadata: SyncDeviceMetadata::default(),
+            notices: Vec::new(),
+            records,
+            files,
+        };
+        let frames = crate::sync::seal_checkpoint(&state.channel, &payload)?;
+        let object_ids: Vec<[u8; 16]> = frames.iter().map(|frame| frame.id).collect();
+        state.applied_op_ids.insert(checkpoint_id);
+        state.applied_op_ids.extend(object_ids.iter().copied());
+        state.last_checkpoint_hlc = covered;
+        state.dirty_record_ids.clear();
+        state.applied_delta_groups = 0;
+        if old_channel_id_hex != new_channel_id_hex {
+            state.pending_recovery_rotation = Some(crate::sync::PendingRecoveryRotation {
+                previous_channel_id: old_channel_id_hex.clone(),
+                new_channel_id: new_channel_id_hex.clone(),
+                rotated_at_unix: state.channel_created_at_unix,
+            });
+        }
+        let checkpoint = crate::sync::SyncCheckpointExport {
+            token: crate::sync::SyncCommitToken {
+                frame_id: checkpoint_id,
+                object_ids,
+                record_hlcs,
+            },
+            covered_up_to_hlc: covered,
+            frames,
+            blobs,
+            superseded_group_ids: Vec::new(),
+        };
+        let channel_secrets = state.channel.clone();
+        Ok(PreparedRecoveryKitRotation {
+            recovery_qr,
+            old_channel_id_hex,
+            new_channel_id_hex,
+            capsule,
+            checkpoint,
+            channel_secrets,
+            recovery_seed,
+            staged_sync_state: state,
+        })
+    }
+
+    /// Atomically commits a published [`PreparedRecoveryKitRotation`] into `SlotsManifest` once the
+    /// new blind-pool channel is complete and fsynced on disk.
+    pub fn commit_recovery_kit_rotation(
+        &mut self,
+        mut prepared: PreparedRecoveryKitRotation,
+        published_new_chaff_ids: &[[u8; 16]],
+    ) -> Result<RecoveryQrBundle, VaultError> {
+        prepared.staged_sync_state.pending_capsule = None;
+        if !published_new_chaff_ids.is_empty() {
+            let entry = prepared
+                .staged_sync_state
+                .local_chaff_ids
+                .entry(prepared.new_channel_id_hex.clone())
+                .or_default();
+            for id in published_new_chaff_ids {
+                if !prepared.staged_sync_state.applied_op_ids.contains(id) {
+                    prepared.staged_sync_state.ignored_object_ids.insert(*id);
+                }
+                if entry.len() < 512 {
+                    entry.insert(*id);
+                }
+            }
+        }
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let header = read_header(&transaction)?;
+        let slots = read_slots(&transaction)?;
+        let mut manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
+        if manifest.sync_state.channel.blind_channel_id_hex()? != prepared.old_channel_id_hex {
+            return Err(VaultError::Crypto(
+                "sync channel changed concurrently during recovery kit rotation",
+            ));
+        }
+        manifest.recovery_seed = *prepared.recovery_seed.expose();
+        *manifest.sync_state = prepared.staged_sync_state;
+        refresh_slots_manifest(
+            &transaction,
+            &self.dek,
+            &header.identity_commitment(),
+            &manifest,
+        )?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(prepared.recovery_qr)
+    }
+
+    /// Returns any committed recovery-kit rotation awaiting acknowledgment and old-channel purge,
+    /// allowing recovery of the new `CYQ1` kit after an interrupted IPC response or crash.
+    pub fn pending_recovery_rotation(
+        &self,
+    ) -> Result<Option<(crate::sync::PendingRecoveryRotation, RecoveryQrBundle)>, VaultError> {
+        let header = read_header(&self.conn)?;
+        let slots = read_slots(&self.conn)?;
+        let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
+        let Some(pending) = manifest.sync_state.pending_recovery_rotation.clone() else {
+            return Ok(None);
+        };
+        let mut seed = Zeroizing::new(manifest.recovery_seed);
+        let locked_seed = LockedKey::from_mut_array(&mut seed)?;
+        let qr = seal_recovery_seed(&locked_seed)?;
+        Ok(Some((pending, qr)))
+    }
+
+    /// Finalizes a two-phase recovery-kit rotation after the user acknowledges the new `CYQ1` kit
+    /// and the superseded channel directory has been purged.
+    pub fn clear_pending_recovery_rotation(
+        &mut self,
+        purged_old_channel_hex: Option<&str>,
+    ) -> Result<(), VaultError> {
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let header = read_header(&transaction)?;
+        let slots = read_slots(&transaction)?;
+        let mut manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
+        let mut changed = false;
+        if let Some(old_hex) = purged_old_channel_hex
+            && manifest
+                .sync_state
+                .local_chaff_ids
+                .remove(old_hex)
+                .is_some()
+        {
+            changed = true;
+        }
+        if let Some(pending) = manifest.sync_state.pending_recovery_rotation.take() {
+            if manifest
+                .sync_state
+                .local_chaff_ids
+                .remove(&pending.previous_channel_id)
+                .is_some()
+            {
+                // cleaned up old channel chaff records
+            }
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        refresh_slots_manifest(
+            &transaction,
+            &self.dek,
+            &header.identity_commitment(),
+            &manifest,
+        )?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
     }
 
     /// Mints a fresh 32-byte `recovery_seed`, derives a new blind sync channel, seals a fresh
@@ -1014,8 +1269,8 @@ impl Vault {
                 slots_manifest.ciphertext.as_slice()
             ],
         )?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         let recovery_qr = seal_recovery_seed(&recovery_seed)?;
         Ok(RecoveryKitRotation {
             recovery_qr,
@@ -1201,7 +1456,7 @@ impl Vault {
             &next_index,
             (&dirty_ids, rotated_slice),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
         Ok(next_revision)
     }
@@ -1326,6 +1581,7 @@ impl Vault {
             active_real_items: index.active_real_items as usize,
             total_files: index.file_parents.len(),
             sync_capsule_rekey_pending: manifest.sync_state.pending_capsule.is_some(),
+            pending_recovery_rotation: manifest.sync_state.pending_recovery_rotation.is_some(),
             required_upgrade_bytes: upgrade,
             security_state: manifest.security_state.clone(),
         })
@@ -1490,8 +1746,8 @@ impl Vault {
             state.last_lookout_issue_count = Some(report.items.len());
             state.lookout_nudge_snoozed_until_unix = None;
         })?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         Ok(report)
     }
 
@@ -1512,8 +1768,8 @@ impl Vault {
         update_security_state(&transaction, &self.dek, |state| {
             state.lookout_nudge_snoozed_until_unix = Some(until);
         })?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         Ok(until)
     }
 
@@ -1528,8 +1784,8 @@ impl Vault {
             state.last_master_password_auth_unix = Some(now_unix);
             due_at = state.master_password_due_at_unix();
         })?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         Ok(due_at)
     }
 
@@ -1545,8 +1801,8 @@ impl Vault {
             state.master_password_cadence_secs = validated;
             due_at = state.master_password_due_at_unix();
         })?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         Ok(due_at)
     }
 
@@ -1758,8 +2014,8 @@ impl Vault {
             state.last_breach_audit_at_unix = Some(checked_at_unix);
             state.breach_cache = entries;
         })?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         Ok(())
     }
 
@@ -1771,8 +2027,9 @@ impl Vault {
         update_security_state(&transaction, &self.dek, |state| {
             state.last_export_at_unix = Some(now_unix);
         })?;
-        transaction.commit()?;
-        checkpoint(&self.conn)
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
     }
 
     /// Persists an anti-harvesting incident (`DEK`-encrypted inside `SlotsManifest`, bounded to the
@@ -1798,8 +2055,9 @@ impl Vault {
                 state.harvest_incidents.drain(..excess);
             }
         })?;
-        transaction.commit()?;
-        checkpoint(&self.conn)
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
     }
 
     /// Marks an anti-harvesting incident acknowledged so it no longer surfaces on the homepage.
@@ -1823,8 +2081,9 @@ impl Vault {
         if !matched {
             return Err(VaultError::Crypto("security incident not found"));
         }
-        transaction.commit()?;
-        checkpoint(&self.conn)
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
     }
 
     pub fn trash_item(&mut self, id: &Uuid) -> Result<u64, VaultError> {
@@ -1958,7 +2217,7 @@ impl Vault {
             &next_index,
             (&dirty_ids, &[]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation(next_index)?;
@@ -2061,7 +2320,7 @@ impl Vault {
             &next_index,
             (&dirty_ids, &dirty_ids),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation(next_index)?;
@@ -2181,7 +2440,7 @@ impl Vault {
             &next_index,
             (&dirty_ids, &dirty_ids),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation(next_index)?;
@@ -2246,7 +2505,7 @@ impl Vault {
             &next_index,
             (&ids, &[]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
         Ok(ids)
     }
@@ -2377,8 +2636,8 @@ impl Vault {
             &header.identity_commitment(),
             &manifest,
         )?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         Ok(slot_id)
     }
 
@@ -2416,8 +2675,8 @@ impl Vault {
             &header.identity_commitment(),
             &manifest,
         )?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         Ok(())
     }
 
@@ -2539,17 +2798,18 @@ impl Vault {
         }
         rotation_sync_state.pending_capsule = Some(sync_capsule);
         *manifest.sync_state = rotation_sync_state;
+        manifest.security_state.last_master_password_auth_unix = Some(current_unix_time()?);
         refresh_slots_manifest(
             &transaction,
             &self.dek,
             &header.identity_commitment(),
             &manifest,
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         if slot_id == self.unlocked_via_slot_id {
             self.unlocked_slot_requires_keyfile = new_requires_keyfile;
         }
-        checkpoint(&self.conn)?;
+        self.checkpoint_post_commit();
         Ok(CredentialRotation { slot_id })
     }
 
@@ -2680,13 +2940,14 @@ impl Vault {
     }
 
     fn finish_local_mutation(&self, next_index: InMemoryRuntimeIndex) -> Result<(), VaultError> {
-        checkpoint(&self.conn)?;
-        let dv = sqlite_data_version(&self.conn)?;
         self.observe_index_hlc_floors(&next_index);
         *self.runtime_index.borrow_mut() = next_index;
-        self.index_data_version.set(Some(dv));
-        self.items_verified_version.set(Some(dv));
-        self.blocks_verified_version.set(Some(dv));
+        self.checkpoint_post_commit();
+        if let Ok(dv) = sqlite_data_version(&self.conn) {
+            self.index_data_version.set(Some(dv));
+            self.items_verified_version.set(Some(dv));
+            self.blocks_verified_version.set(Some(dv));
+        }
         Ok(())
     }
 
@@ -2763,7 +3024,7 @@ impl Vault {
             &next_index,
             (&[id], &[]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)
     }
 
@@ -2803,7 +3064,7 @@ impl Vault {
             &next_index,
             (&[*id], &[]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)
     }
 
@@ -2974,7 +3235,7 @@ impl Vault {
             &next_index,
             (&unfiled_dirty_ids, &[]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = candidate_personal_clock;
         *self.folder_clocks.borrow_mut() = candidate_folder_clocks;
         self.finish_local_mutation(next_index)?;
@@ -3036,7 +3297,7 @@ impl Vault {
                 (&[], &[]),
             )?;
         }
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation(next_index)?;
@@ -3155,7 +3416,7 @@ impl Vault {
             &next_index,
             (&[file_id], &[]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
         Ok(file_id)
     }
@@ -3389,7 +3650,7 @@ impl Vault {
             &next_index,
             (&[*file_id], &[*file_id]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
         Ok(record.revision)
     }
@@ -3464,7 +3725,7 @@ impl Vault {
             &next_index,
             (&[*file_id], &[*file_id]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
         Ok(())
     }
@@ -3740,7 +4001,7 @@ impl Vault {
             &next_index,
             (&dirty_ids, &[]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = staged_clock;
         *self.folder_clocks.borrow_mut() = staged_folder_clocks;
         self.finish_local_mutation(next_index)?;
@@ -4010,7 +4271,7 @@ impl Vault {
             &next_index,
             (&dirty_ids, &[]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation(next_index)?;
@@ -4794,7 +5055,7 @@ impl Vault {
             &next_index,
             (&[], &[]),
         )?;
-        transaction.commit()?;
+        commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = candidate_personal_clock;
         *self.folder_clocks.borrow_mut() = candidate_folder_clocks;
         self.finish_local_mutation(next_index)?;
@@ -6174,10 +6435,11 @@ fn initialize_with_identity(
     for (chaff_id, chaff_record) in &prepared_chaff {
         write_record_row(&transaction, keys, chaff_id, chaff_record, false)?;
     }
-    transaction.commit()?;
-    checkpoint(&conn)?;
+    commit_tx(transaction, path)?;
+    checkpoint(&conn, path)?;
     let data_version = sqlite_data_version(&conn)?;
     Ok(Vault {
+        db_path: path.to_path_buf(),
         conn,
         dek,
         subkeys,
@@ -6191,6 +6453,7 @@ fn initialize_with_identity(
         blocks_verified_version: Cell::new(Some(data_version)),
         clock: RefCell::new(HlcClock::new()?),
         folder_clocks: RefCell::new(std::collections::BTreeMap::new()),
+        last_maintenance_warning: RefCell::new(None),
     })
 }
 
@@ -6229,9 +6492,38 @@ fn open_readonly_query_connection(path: &Path) -> Result<Connection, VaultError>
     Ok(conn)
 }
 
-fn checkpoint(conn: &Connection) -> Result<(), VaultError> {
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+pub(super) fn commit_tx(transaction: Transaction<'_>, db_path: &Path) -> Result<(), VaultError> {
+    crate::failpoints::check(
+        db_path,
+        crate::failpoints::CoreFailpoint::BeforeSqliteCommit,
+    )?;
+    transaction.commit()?;
+    crate::failpoints::check(db_path, crate::failpoints::CoreFailpoint::AfterSqliteCommit)?;
     Ok(())
+}
+
+fn checkpoint(conn: &Connection, db_path: &Path) -> Result<(), VaultError> {
+    crate::failpoints::check(db_path, crate::failpoints::CoreFailpoint::WalCheckpoint)?;
+    const MAX_CHECKPOINT_ATTEMPTS: usize = 5;
+    for attempt in 0..MAX_CHECKPOINT_ATTEMPTS {
+        let (busy, log, checkpointed) =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+        if busy == 0 && (log <= 0 || log == checkpointed) {
+            return Ok(());
+        }
+        if attempt + 1 < MAX_CHECKPOINT_ATTEMPTS {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Err(VaultError::Crypto(
+        "SQLite WAL checkpoint busy; active reader prevented WAL truncation",
+    ))
 }
 
 fn password_entropy_bits(password: &str) -> f64 {

@@ -193,6 +193,7 @@ fn derive_verifier(
             blocks.as_mut_slice(),
         )
         .map_err(|_| VaultError::Crypto("distress Argon2id derivation failed"))?;
+    coyote_vault_core::failpoints::record_argon2_evaluation();
     let hkdf = Hkdf::<Sha384>::new(Some(&params.salt), muk.as_slice());
     let mut info = Vec::with_capacity(VERIFIER_INFO.len() + identity_commitment.len());
     info.extend_from_slice(VERIFIER_INFO);
@@ -366,6 +367,164 @@ fn read_enrollment(
     Ok(Some((locator_id, enrollment, pepper)))
 }
 
+/// Evaluates a dummy keyed Argon2id KDF at `params` cost to equalize failed-unlock KDF counts
+/// across unenrolled vaults, Distress-enrolled vaults, Distress PIN triggers, and shredded caches.
+pub fn run_dummy_argon2_equalizer(candidate: &str, params: &KdfParams) -> Result<(), VaultError> {
+    params.validate()?;
+    let mut salt = Zeroizing::new([0u8; 32]);
+    let mut secret = Zeroizing::new([0u8; 32]);
+    getrandom::fill(salt.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+    getrandom::fill(secret.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+    let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(48))
+        .map_err(|_| VaultError::Crypto("invalid equalizer Argon2id parameters"))?;
+    let argon2 = Argon2::new_with_secret(
+        secret.as_slice(),
+        Algorithm::Argon2id,
+        Version::V0x13,
+        argon_params,
+    )
+    .map_err(|_| VaultError::Crypto("invalid equalizer Argon2id secret"))?;
+    let mut blocks = Zeroizing::new(vec![
+        argon2::Block::default();
+        argon2.params().block_count()
+    ]);
+    let mut output = Zeroizing::new([0u8; 48]);
+    argon2
+        .hash_password_into_with_memory(
+            candidate.as_bytes(),
+            salt.as_slice(),
+            output.as_mut_slice(),
+            blocks.as_mut_slice(),
+        )
+        .map_err(|_| VaultError::Crypto("equalizer Argon2id derivation failed"))?;
+    coyote_vault_core::failpoints::record_argon2_evaluation();
+    std::hint::black_box(&output);
+    Ok(())
+}
+
+const MIN_DISTRESS_PASSWORD_EDIT_DISTANCE: usize = 4;
+
+fn contains_char_subslice(haystack: &[char], needle: &[char]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Returns `true` when the Unicode scalar Levenshtein edit distance between `left` and `right`
+/// is strictly less than `threshold` (`O(N * threshold)` banded DP with zeroizing row buffers).
+fn edit_distance_below(left: &[char], right: &[char], threshold: usize) -> bool {
+    if threshold == 0 {
+        return false;
+    }
+    let max_dist = threshold - 1;
+    if left.len().abs_diff(right.len()) > max_dist {
+        return false;
+    }
+    let width = max_dist.saturating_mul(2).saturating_add(3);
+    let sentinel = threshold;
+    let mut prev = Zeroizing::new(vec![sentinel; width]);
+    let mut curr = Zeroizing::new(vec![sentinel; width]);
+
+    let band_index = |row: usize, col: usize| -> Option<usize> {
+        let center = row;
+        let offset = (col + max_dist + 1).checked_sub(center)?;
+        (offset < width).then_some(offset)
+    };
+
+    for col in 0..=max_dist.min(right.len()) {
+        if let Some(idx) = band_index(0, col)
+            && let Some(cell) = prev.get_mut(idx)
+        {
+            *cell = col;
+        }
+    }
+
+    for (row_minus_one, &left_ch) in left.iter().enumerate() {
+        let row = row_minus_one + 1;
+        curr.fill(sentinel);
+        let col_start = row.saturating_sub(max_dist);
+        let col_end = row.saturating_add(max_dist).min(right.len());
+        let mut row_min = sentinel;
+        for col in col_start..=col_end {
+            let mut best = sentinel;
+            // Deletion from `left` (`(row - 1, col) + 1`)
+            if let Some(idx) = band_index(row - 1, col)
+                && let Some(&above) = prev.get(idx)
+            {
+                best = best.min(above.saturating_add(1));
+            }
+            // Insertion into `left` (`(row, col - 1) + 1`)
+            if col > 0
+                && let Some(idx) = band_index(row, col - 1)
+                && let Some(&left_cell) = curr.get(idx)
+            {
+                best = best.min(left_cell.saturating_add(1));
+            }
+            // Substitution / match (`(row - 1, col - 1) + cost`)
+            if col > 0
+                && let Some(idx) = band_index(row - 1, col - 1)
+                && let Some(&diag) = prev.get(idx)
+                && let Some(&right_ch) = right.get(col - 1)
+            {
+                let cost = usize::from(left_ch != right_ch);
+                best = best.min(diag.saturating_add(cost));
+            }
+            if let Some(idx) = band_index(row, col)
+                && let Some(cell) = curr.get_mut(idx)
+            {
+                *cell = best;
+            }
+            row_min = row_min.min(best);
+        }
+        if row_min >= threshold {
+            return false;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    band_index(left.len(), right.len())
+        .and_then(|idx| prev.get(idx).copied())
+        .is_some_and(|dist| dist < threshold)
+}
+
+fn ensure_pin_distinct_from_master_password(
+    distress_pin: &str,
+    current_master_password: &str,
+) -> Result<(), VaultError> {
+    if bool::from(
+        distress_pin
+            .as_bytes()
+            .ct_eq(current_master_password.as_bytes()),
+    ) {
+        return Err(VaultError::Crypto(
+            "distress PIN must differ from the Master Password",
+        ));
+    }
+    let pin_lower: Zeroizing<Vec<char>> =
+        Zeroizing::new(distress_pin.chars().flat_map(char::to_lowercase).collect());
+    let pw_lower: Zeroizing<Vec<char>> = Zeroizing::new(
+        current_master_password
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect(),
+    );
+    if contains_char_subslice(&pw_lower, &pin_lower)
+        || contains_char_subslice(&pin_lower, &pw_lower)
+        || edit_distance_below(&pin_lower, &pw_lower, MIN_DISTRESS_PASSWORD_EDIT_DISTANCE)
+    {
+        return Err(VaultError::Crypto(
+            "distress PIN is too similar to the Master Password (avoid shared prefixes/substrings and keep at least 4 edits apart)",
+        ));
+    }
+    Ok(())
+}
+
 /// Enrolls or rotates a vault's Keychain-peppered Argon2id Distress PIN verifier.
 #[allow(clippy::too_many_arguments)]
 pub fn set_distress_pin(
@@ -379,15 +538,7 @@ pub fn set_distress_pin(
     known_keyfile_paths: Vec<PathBuf>,
 ) -> Result<(), VaultError> {
     validate_pin(distress_pin)?;
-    if bool::from(
-        distress_pin
-            .as_bytes()
-            .ct_eq(current_master_password.as_bytes()),
-    ) {
-        return Err(VaultError::Crypto(
-            "distress PIN must differ from the Master Password",
-        ));
-    }
+    ensure_pin_distinct_from_master_password(distress_pin, current_master_password)?;
     let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
     let locator_id = distress_locator_id(&identity_commitment)?;
     let mut random = Zeroizing::new([0u8; 32]);

@@ -14,14 +14,26 @@
 
 use std::path::Path;
 
-use coyote_vault_core::{VaultError, storage::Vault};
+use coyote_vault_core::{
+    VaultError,
+    storage::{PreparedImportEntry, Vault},
+};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// Maximum `.kdbx` file or keyfile size accepted on disk (`256 MiB`).
 pub const MAX_KDBX_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Validated, pre-commit output produced by [`prepare_kdbx_from_path`].
+pub type PreparedKdbxOutput = (
+    Vec<(Uuid, String)>,
+    Vec<PreparedImportEntry>,
+    KdbxImportReport,
+);
+
 /// Options controlling how a KeePassXC `.kdbx` archive is previewed or imported into an unlocked vault.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KdbxImportOptions {
     pub include_recycle_bin: bool,
     pub create_group_folders: bool,
@@ -73,7 +85,7 @@ mod imp {
     use uuid::Uuid;
     use zeroize::Zeroizing;
 
-    use super::{KdbxImportOptions, KdbxImportReport, MAX_KDBX_BYTES};
+    use super::{KdbxImportOptions, KdbxImportReport, MAX_KDBX_BYTES, PreparedKdbxOutput};
 
     const MAX_KDBX_GROUP_DEPTH: usize = 64;
     const MAX_KDBX_ENTRIES: usize = 131_072;
@@ -109,16 +121,16 @@ mod imp {
     }
 
     impl FolderState {
-        fn from_vault(vault: &Vault) -> Result<Self, VaultError> {
+        fn from_existing(existing_folders: &[(Uuid, String)]) -> Self {
             let mut existing_by_lower = BTreeMap::new();
-            for folder in vault.list_personal_folders()? {
-                existing_by_lower.insert(folder.name.to_ascii_lowercase(), folder.folder_id);
+            for (folder_id, name) in existing_folders {
+                existing_by_lower.insert(name.to_ascii_lowercase(), *folder_id);
             }
-            Ok(Self {
+            Self {
                 existing_by_lower,
                 planned_by_lower: BTreeMap::new(),
                 create: Vec::new(),
-            })
+            }
         }
 
         fn resolve_or_plan(&mut self, raw_group_path: &str) -> Result<Option<Uuid>, VaultError> {
@@ -159,13 +171,13 @@ mod imp {
         updated_at_unix: i64,
     }
 
-    pub(super) fn run_import(
-        vault: &mut Vault,
+    pub(super) fn prepare_import(
+        existing_folders: &[(Uuid, String)],
         kdbx_path: &Path,
         kdbx_password: Option<&str>,
         kdbx_keyfile: Option<&Path>,
         options: KdbxImportOptions,
-    ) -> Result<KdbxImportReport, VaultError> {
+    ) -> Result<PreparedKdbxOutput, VaultError> {
         let keyfile_bytes = kdbx_keyfile.map(read_bounded_file).transpose()?;
         let source_bytes = read_bounded_file(kdbx_path)?;
         validate_kdbx_outer_header(source_bytes.as_slice())?;
@@ -208,7 +220,7 @@ mod imp {
         };
         let mut acc = ImportAccumulator {
             entries: Vec::new(),
-            folders: FolderState::from_vault(vault)?,
+            folders: FolderState::from_existing(existing_folders),
             options,
             report: KdbxImportReport::default(),
             total_attachment_bytes: 0,
@@ -220,10 +232,31 @@ mod imp {
         acc.report.imported_items = acc.entries.len();
         acc.report.created_folders = acc.folders.create.len();
 
-        if !options.dry_run {
-            vault.import_prepared_entries_with_folders(&acc.folders.create, &acc.entries)?;
+        if options.dry_run {
+            Ok((Vec::new(), Vec::new(), acc.report))
+        } else {
+            Ok((acc.folders.create, acc.entries, acc.report))
         }
-        Ok(acc.report)
+    }
+
+    pub(super) fn run_import(
+        vault: &mut Vault,
+        kdbx_path: &Path,
+        kdbx_password: Option<&str>,
+        kdbx_keyfile: Option<&Path>,
+        options: KdbxImportOptions,
+    ) -> Result<KdbxImportReport, VaultError> {
+        let existing = vault
+            .list_personal_folders()?
+            .into_iter()
+            .map(|folder| (folder.folder_id, folder.name))
+            .collect::<Vec<_>>();
+        let (created_folders, entries, report) =
+            prepare_import(&existing, kdbx_path, kdbx_password, kdbx_keyfile, options)?;
+        if !options.dry_run {
+            vault.import_prepared_entries_with_folders(&created_folders, &entries)?;
+        }
+        Ok(report)
     }
 
     fn invalid_kdbx_credentials() -> VaultError {
@@ -1232,6 +1265,39 @@ mod imp {
             file: None,
             integration_settings: None,
         }
+    }
+}
+
+/// Validates and parses a KeePassXC `.kdbx` v3.1 / v4.x database without holding an open [`Vault`].
+pub fn prepare_kdbx_from_path(
+    existing_folders: &[(Uuid, String)],
+    kdbx_path: &Path,
+    kdbx_password: Option<&str>,
+    kdbx_keyfile: Option<&Path>,
+    options: KdbxImportOptions,
+) -> Result<PreparedKdbxOutput, VaultError> {
+    #[cfg(feature = "kdbx-import")]
+    {
+        imp::prepare_import(
+            existing_folders,
+            kdbx_path,
+            kdbx_password,
+            kdbx_keyfile,
+            options,
+        )
+    }
+    #[cfg(not(feature = "kdbx-import"))]
+    {
+        let _ = (
+            existing_folders,
+            kdbx_path,
+            kdbx_password,
+            kdbx_keyfile,
+            options,
+        );
+        Err(VaultError::Crypto(
+            "KeePass (.kdbx) import is not enabled in this minimal build",
+        ))
     }
 }
 

@@ -126,20 +126,24 @@ fn take_bytes<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], Vault
 }
 
 fn read_u16(input: &mut &[u8]) -> Result<u16, VaultError> {
-    let bytes = take_bytes(input, 2)?;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    let bytes: [u8; 2] = take_bytes(input, 2)?
+        .try_into()
+        .map_err(|_| invalid_archive())?;
+    Ok(u16::from_le_bytes(bytes))
 }
 
 fn read_u32(input: &mut &[u8]) -> Result<u32, VaultError> {
-    let bytes = take_bytes(input, 4)?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    let bytes: [u8; 4] = take_bytes(input, 4)?
+        .try_into()
+        .map_err(|_| invalid_archive())?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
 fn read_u64(input: &mut &[u8]) -> Result<u64, VaultError> {
-    let bytes = take_bytes(input, 8)?;
-    Ok(u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]))
+    let bytes: [u8; 8] = take_bytes(input, 8)?
+        .try_into()
+        .map_err(|_| invalid_archive())?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 fn checked_window(bytes: &[u8], offset: usize, length: usize) -> Result<&[u8], VaultError> {
@@ -1572,12 +1576,18 @@ fn is_supported_1pux_version(attributes: &Map<String, Value>) -> bool {
         .is_some_and(|version| (1..=10).contains(&version))
 }
 
+/// Validated, pre-commit output produced by [`prepare_1pux_from_path`].
+pub type PreparedOnePuxOutput = (
+    Vec<(Uuid, String)>,
+    Vec<PreparedImportEntry>,
+    OnePuxImportReport,
+);
+
 fn plan_folders(
-    vault: &Vault,
+    existing: &[(Uuid, String)],
     vault_entries: &[&Value],
     options: OnePuxImportOptions,
 ) -> Result<FolderPlan, VaultError> {
-    let existing = vault.list_personal_folders()?;
     let mut planned = BTreeMap::new();
     let mut plan = FolderPlan {
         folders: BTreeMap::new(),
@@ -1602,11 +1612,11 @@ fn plan_folders(
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("P"));
         let folder = if options.create_vault_folders && !name.is_empty() && !is_default_personal {
             coyote_vault_core::storage::validate_personal_folder_name(&name)?;
-            if let Some(existing) = existing
+            if let Some((existing_id, _)) = existing
                 .iter()
-                .find(|folder| folder.name.eq_ignore_ascii_case(&name))
+                .find(|(_, folder_name)| folder_name.eq_ignore_ascii_case(&name))
             {
-                Some(existing.folder_id)
+                Some(*existing_id)
             } else {
                 let normalized = name.to_ascii_lowercase();
                 if let Some(id) = planned.get(&normalized) {
@@ -1626,11 +1636,12 @@ fn plan_folders(
     Ok(plan)
 }
 
-pub fn import_1pux_from_path(
-    vault: &mut Vault,
+/// Validates and converts a `.1pux` archive without holding an open [`Vault`] handle.
+pub fn prepare_1pux_from_path(
+    existing_folders: &[(Uuid, String)],
     path: &Path,
     options: OnePuxImportOptions,
-) -> Result<OnePuxImportReport, VaultError> {
+) -> Result<PreparedOnePuxOutput, VaultError> {
     let archive = ZipArchive::open(path)?;
     let attributes = archive.json("export.attributes")?;
     let attributes = attributes.as_object().ok_or_else(invalid_archive)?;
@@ -1673,7 +1684,7 @@ pub fn import_1pux_from_path(
             );
         }
     }
-    let folders = plan_folders(vault, &vault_entries, options)?;
+    let folders = plan_folders(existing_folders, &vault_entries, options)?;
     let report_folder_count = folders.create.len();
     let mut report = OnePuxImportReport {
         created_folders: report_folder_count,
@@ -1724,8 +1735,26 @@ pub fn import_1pux_from_path(
         entries
     };
     report.imported_items = entries.len();
+    if options.dry_run {
+        Ok((Vec::new(), Vec::new(), report))
+    } else {
+        Ok((folders.create, entries, report))
+    }
+}
+
+pub fn import_1pux_from_path(
+    vault: &mut Vault,
+    path: &Path,
+    options: OnePuxImportOptions,
+) -> Result<OnePuxImportReport, VaultError> {
+    let existing = vault
+        .list_personal_folders()?
+        .into_iter()
+        .map(|folder| (folder.folder_id, folder.name))
+        .collect::<Vec<_>>();
+    let (created_folders, entries, report) = prepare_1pux_from_path(&existing, path, options)?;
     if !options.dry_run {
-        vault.import_prepared_entries_with_folders(&folders.create, &entries)?;
+        vault.import_prepared_entries_with_folders(&created_folders, &entries)?;
     }
     Ok(report)
 }

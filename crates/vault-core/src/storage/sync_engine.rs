@@ -21,9 +21,8 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    Vault, checkpoint, cleanup_vault_files, create_vault_file, current_unix_time,
-    local_file_blocks, read_record_optional, read_slots, refresh_slots_manifest,
-    verify_slots_manifest,
+    Vault, cleanup_vault_files, commit_tx, create_vault_file, current_unix_time, local_file_blocks,
+    read_record_optional, read_slots, refresh_slots_manifest, verify_slots_manifest,
 };
 use crate::{
     VaultError,
@@ -134,6 +133,19 @@ pub(super) fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultErr
         || state.local_chaff_ids.iter().any(|(channel, ids)| {
             ids.len() > MAX_LOCAL_CHAFF_PER_CHANNEL || !is_channel_hex(channel)
         })
+        || state.ignored_shared_object_ids.len() > MAX_LOCAL_CHAFF_CHANNELS
+        || state.ignored_shared_object_ids.iter().any(|(scope, ids)| {
+            ids.len() > MAX_LOCAL_CHAFF_PER_CHANNEL || !is_shared_ignore_scope(scope)
+        })
+        || state.pending_recovery_rotation.as_ref().is_some_and(|rot| {
+            !is_channel_hex(&rot.previous_channel_id)
+                || !is_channel_hex(&rot.new_channel_id)
+                || rot.previous_channel_id == rot.new_channel_id
+                || state
+                    .channel
+                    .blind_channel_id_hex()
+                    .map_or(true, |active| active != rot.new_channel_id)
+        })
     {
         return Err(VaultError::AuthenticationFailed);
     }
@@ -147,11 +159,24 @@ const MAX_LOCAL_CHAFF_CHANNELS: usize = 256;
 const MAX_LOCAL_CHAFF_PER_CHANNEL: usize = 512;
 
 /// Returns `true` for a canonical 64-character lowercase hex channel directory name.
-fn is_channel_hex(channel: &str) -> bool {
+pub(super) fn is_channel_hex(channel: &str) -> bool {
     channel.len() == 64
         && channel
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_shared_ignore_scope(scope: &str) -> bool {
+    if is_channel_hex(scope) {
+        return true;
+    }
+    let Some((channel, epoch)) = scope.split_once(':') else {
+        return false;
+    };
+    is_channel_hex(channel)
+        && !epoch.is_empty()
+        && epoch.len() <= 20
+        && epoch.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn load_sync_state(conn: &Connection, dek: &LockedKey) -> Result<CloudSyncState, VaultError> {
@@ -252,6 +277,8 @@ pub(super) fn initial_sync_state(
         required_upgrade_object_bytes: None,
         local_chaff_ids: BTreeMap::new(),
         file_cas_blobs: BTreeMap::new(),
+        ignored_shared_object_ids: BTreeMap::new(),
+        pending_recovery_rotation: None,
     })
 }
 
@@ -407,8 +434,75 @@ impl Vault {
         }
         prune_sync_caches(&mut state);
         store_sync_state(&transaction, &self.dek, state)?;
-        transaction.commit()?;
-        checkpoint(&self.conn)
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
+    }
+
+    /// Returns cached 16-byte object IDs ignored for a shared-folder channel or `<channel>:<epoch>` scope.
+    pub fn sync_ignored_shared_object_ids(
+        &self,
+        scope_key: &str,
+    ) -> Result<BTreeSet<[u8; 16]>, VaultError> {
+        Ok(self
+            .sync_state()?
+            .ignored_shared_object_ids
+            .get(scope_key)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Persists non-matching `.bin` object IDs for a shared-folder channel or `<channel>:<epoch>`
+    /// scope so uniform `512 KiB` first-touch scans read chaff/irrelevant objects at most once.
+    pub fn record_sync_ignored_shared_object_ids(
+        &mut self,
+        scope_key: &str,
+        ids: &[[u8; 16]],
+    ) -> Result<(), VaultError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if !is_shared_ignore_scope(scope_key) {
+            return Err(VaultError::Serialization);
+        }
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = load_sync_state(&transaction, &self.dek)?;
+        let entry = state
+            .ignored_shared_object_ids
+            .entry(scope_key.to_owned())
+            .or_default();
+        let mut changed = false;
+        for id in ids {
+            if entry.len() >= MAX_LOCAL_CHAFF_PER_CHANNEL {
+                let Some(first) = entry.first().copied() else {
+                    break;
+                };
+                entry.remove(&first);
+            }
+            if entry.insert(*id) {
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        while state.ignored_shared_object_ids.len() > MAX_LOCAL_CHAFF_CHANNELS {
+            let Some(oldest) = state
+                .ignored_shared_object_ids
+                .keys()
+                .find(|key| key.as_str() != scope_key)
+                .cloned()
+            else {
+                break;
+            };
+            state.ignored_shared_object_ids.remove(&oldest);
+        }
+        store_sync_state(&transaction, &self.dek, state)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
     }
 
     /// Returns the decoy chaff object IDs this device minted for `channel_hex` (see
@@ -485,8 +579,9 @@ impl Vault {
             state.local_chaff_ids.remove(&oldest);
         }
         store_sync_state(&transaction, &self.dek, state)?;
-        transaction.commit()?;
-        checkpoint(&self.conn)
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
     }
 
     /// Forgets every locally-minted chaff ID for a channel directory that no longer exists (for
@@ -500,8 +595,9 @@ impl Vault {
             return Ok(());
         }
         store_sync_state(&transaction, &self.dek, state)?;
-        transaction.commit()?;
-        checkpoint(&self.conn)
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
     }
 
     /// Returns the count of delta groups applied since the last checkpoint compaction.
@@ -533,8 +629,9 @@ impl Vault {
         }
         state.required_upgrade_object_bytes = Some(next);
         store_sync_state(&transaction, &self.dek, state)?;
-        transaction.commit()?;
-        checkpoint(&self.conn)
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
     }
 
     /// Returns CAS `blob_id`s still needed to materialize incomplete synced file attachments.
@@ -698,6 +795,8 @@ impl Vault {
             required_upgrade_object_bytes: None,
             local_chaff_ids: BTreeMap::new(),
             file_cas_blobs: BTreeMap::new(),
+            ignored_shared_object_ids: BTreeMap::new(),
+            pending_recovery_rotation: None,
         };
         create_vault_file(vault_path)?;
         let result = super::initialize_with_identity(
@@ -734,7 +833,22 @@ impl Vault {
     ) -> Result<ExportRecordParts, VaultError> {
         let state = self.sync_state()?;
         check_outbound_channel_writable(&state)?;
-        let channel = &state.channel;
+        self.collect_export_records_for_channel(
+            &state.channel,
+            selected,
+            checkpoint,
+            existing_blobs,
+        )
+    }
+
+    pub(super) fn collect_export_records_for_channel(
+        &self,
+        channel: &SyncChannelSecrets,
+        selected: Option<&BTreeSet<Uuid>>,
+        checkpoint: bool,
+        existing_blobs: Option<&BTreeSet<[u8; 16]>>,
+    ) -> Result<ExportRecordParts, VaultError> {
+        ensure_supported_object_bytes(channel.object_bytes)?;
         let chunk_cap = max_cas_chunk_bytes(channel.object_bytes);
         let candidate_records = if let Some(selected_ids) = selected {
             self.ensure_pool_verified()?;
@@ -824,8 +938,8 @@ impl Vault {
                         latest.dirty_record_ids.remove(vanished);
                     }
                     store_sync_state(&transaction, &self.dek, latest)?;
-                    transaction.commit()?;
-                    checkpoint(&self.conn)?;
+                    commit_tx(transaction, &self.db_path)?;
+                    self.checkpoint_post_commit();
                     return Ok(None);
                 }
                 batch_len = dirty_vec.len();
@@ -959,8 +1073,8 @@ impl Vault {
         }
         prune_sync_caches(&mut state);
         store_sync_state(&transaction, &self.dek, state)?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         Ok(())
     }
 
@@ -1178,8 +1292,8 @@ impl Vault {
         }
         prune_sync_caches(&mut state);
         store_sync_state(&transaction, &self.dek, state)?;
-        transaction.commit()?;
-        checkpoint(&self.conn)?;
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
         Ok(())
     }
 
@@ -1575,8 +1689,9 @@ impl Vault {
         state.sealed_capsule_box = committed.sealed_capsule_box.clone();
         state.pending_capsule = None;
         store_sync_state(&transaction, &self.dek, state)?;
-        transaction.commit()?;
-        checkpoint(&self.conn)
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        Ok(())
     }
 }
 

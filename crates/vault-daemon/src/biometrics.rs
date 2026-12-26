@@ -275,6 +275,26 @@ pub fn enrolled_biometric_slot_ids(state_dir: &Path) -> Vec<Uuid> {
     ids
 }
 
+pub fn validate_biometric_device_label(device_label: &str) -> Result<(), VaultError> {
+    if device_label.is_empty()
+        || device_label.chars().count() > MAX_BIOMETRIC_DEVICE_LABEL_CHARS
+        || device_label
+            .chars()
+            .any(|ch| ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch))
+    {
+        return Err(VaultError::Crypto("invalid biometric device label"));
+    }
+    Ok(())
+}
+
+pub fn enroll_biometric_presence_prompt() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "enable Touch ID unlock"
+    } else {
+        "enable biometric unlock"
+    }
+}
+
 pub fn enroll_biometric_slot(
     vault: &mut Vault,
     current_factors: UnlockFactors<'_>,
@@ -284,19 +304,29 @@ pub fn enroll_biometric_slot(
     yubikey: Option<(&YubiKeyConfig, &dyn HardwareKeyProvider)>,
     kdf_params: KdfParams,
 ) -> Result<Uuid, VaultError> {
-    if device_label.is_empty()
-        || device_label.chars().count() > MAX_BIOMETRIC_DEVICE_LABEL_CHARS
-        || device_label
-            .chars()
-            .any(|ch| ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch))
-    {
-        return Err(VaultError::Crypto("invalid biometric device label"));
-    }
-    biometric.verify_presence(if cfg!(target_os = "macos") {
-        "enable Touch ID unlock"
-    } else {
-        "enable biometric unlock"
-    })?;
+    validate_biometric_device_label(device_label)?;
+    biometric.verify_presence(enroll_biometric_presence_prompt())?;
+    enroll_biometric_slot_preverified(
+        vault,
+        current_factors,
+        state_dir,
+        biometric,
+        device_label,
+        yubikey,
+        kdf_params,
+    )
+}
+
+pub(crate) fn enroll_biometric_slot_preverified(
+    vault: &mut Vault,
+    current_factors: UnlockFactors<'_>,
+    state_dir: &Path,
+    biometric: &dyn BiometricProvider,
+    device_label: &str,
+    yubikey: Option<(&YubiKeyConfig, &dyn HardwareKeyProvider)>,
+    kdf_params: KdfParams,
+) -> Result<Uuid, VaultError> {
+    validate_biometric_device_label(device_label)?;
     let directory = biometric_directory(state_dir);
     create_private_directory(&directory)?;
     let temporary_id = random_uuid()?;
@@ -653,15 +683,16 @@ fn classify_pkcheck_status(code: Option<i32>) -> Result<(), VaultError> {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
+    use std::{io::Write, process::Command};
 
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use coyote_vault_core::VaultError;
     use uuid::Uuid;
-    use zeroize::{Zeroize, Zeroizing};
+    use zeroize::Zeroizing;
+
+    use crate::subprocess::{
+        INTERACTIVE_TIMEOUT, NON_INTERACTIVE_TIMEOUT, PROBE_TIMEOUT, run_command_with_timeout,
+    };
 
     use super::{LockedKey, decode_locked_key};
 
@@ -786,12 +817,11 @@ mod platform {
         let Ok(executable) = ensure_helper(state_dir) else {
             return false;
         };
-        Command::new(executable)
-            .arg("check")
-            .output()
-            .is_ok_and(|output| {
-                output.status.success() && output.stdout.trim_ascii() == b"available"
-            })
+        let mut cmd = Command::new(executable);
+        cmd.arg("check");
+        run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT).is_ok_and(|output| {
+            output.status.success() && output.stdout.trim_ascii() == b"available"
+        })
     }
 
     pub fn verify_presence(state_dir: &Path, reason: &str) -> Result<(), VaultError> {
@@ -807,10 +837,9 @@ mod platform {
         };
         let localized = cleaned.trim_end_matches('.');
         let executable = ensure_helper(state_dir)?;
-        let output = Command::new(executable)
-            .arg("verify")
-            .env("COYOTE_BIO_REASON", localized)
-            .output()
+        let mut cmd = Command::new(executable);
+        cmd.arg("verify").env("COYOTE_BIO_REASON", localized);
+        let output = run_command_with_timeout(&mut cmd, None, INTERACTIVE_TIMEOUT)
             .map_err(|_| VaultError::AuthenticationFailed)?;
         if output.status.success() && output.stdout.trim_ascii() == b"ok" {
             Ok(())
@@ -825,19 +854,11 @@ mod platform {
             "add-generic-password -U -s \"{SERVICE}\" -a \"{slot_id}\" -w \"{}\"\n",
             encoded.as_str()
         ));
-        let mut child = Command::new("/usr/bin/security")
-            .arg("-i")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(VaultError::Io)?;
-        let mut stdin = child.stdin.take().ok_or(VaultError::AuthenticationFailed)?;
-        stdin.write_all(command.as_bytes())?;
-        drop(stdin);
-        let mut output = child.wait_with_output()?;
-        output.stdout.zeroize();
-        output.stderr.zeroize();
+        let mut cmd = Command::new("/usr/bin/security");
+        cmd.arg("-i");
+        let output =
+            run_command_with_timeout(&mut cmd, Some(command.as_bytes()), NON_INTERACTIVE_TIMEOUT)
+                .map_err(VaultError::Io)?;
         if !output.status.success() {
             return Err(VaultError::AuthenticationFailed);
         }
@@ -845,27 +866,25 @@ mod platform {
     }
 
     pub fn load_biometric_secret(slot_id: &Uuid) -> Result<LockedKey, VaultError> {
-        let mut output = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", SERVICE, "-a"])
+        let mut cmd = Command::new("/usr/bin/security");
+        cmd.args(["find-generic-password", "-s", SERVICE, "-a"])
             .arg(slot_id.to_string())
-            .arg("-w")
-            .output()
+            .arg("-w");
+        let output = run_command_with_timeout(&mut cmd, None, NON_INTERACTIVE_TIMEOUT)
             .map_err(|_| VaultError::AuthenticationFailed)?;
-        output.stderr.zeroize();
         if !output.status.success() {
-            output.stdout.zeroize();
             return Err(VaultError::AuthenticationFailed);
         }
-        decode_locked_key(&Zeroizing::new(output.stdout))
+        decode_locked_key(output.stdout.as_slice())
     }
 
     pub fn delete_biometric_secret(slot_id: &Uuid) -> Result<(), VaultError> {
-        let status = Command::new("/usr/bin/security")
-            .args(["delete-generic-password", "-s", SERVICE, "-a"])
-            .arg(slot_id.to_string())
-            .status()
+        let mut cmd = Command::new("/usr/bin/security");
+        cmd.args(["delete-generic-password", "-s", SERVICE, "-a"])
+            .arg(slot_id.to_string());
+        let output = run_command_with_timeout(&mut cmd, None, NON_INTERACTIVE_TIMEOUT)
             .map_err(|_| VaultError::AuthenticationFailed)?;
-        if status.success() {
+        if output.status.success() {
             Ok(())
         } else {
             Err(VaultError::AuthenticationFailed)
@@ -877,15 +896,19 @@ mod platform {
 mod platform {
     use std::{
         fs,
-        io::Write,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::Command,
+        time::Duration,
     };
 
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use coyote_vault_core::VaultError;
     use uuid::Uuid;
     use zeroize::Zeroizing;
+
+    use crate::subprocess::{
+        INTERACTIVE_TIMEOUT, NON_INTERACTIVE_TIMEOUT, run_command_with_timeout,
+    };
 
     use super::{LockedKey, decode_locked_key};
 
@@ -923,19 +946,15 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
         }
     }
 
-    fn powershell(script: &str, input: Option<&[u8]>) -> Result<Vec<u8>, VaultError> {
-        let mut child = Command::new(system_powershell_path()?)
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+    fn powershell(
+        script: &str,
+        input: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let mut cmd = Command::new(system_powershell_path()?);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        let output = run_command_with_timeout(&mut cmd, input, timeout)
             .map_err(|_| VaultError::AuthenticationFailed)?;
-        if let Some(input) = input {
-            let mut stdin = child.stdin.take().ok_or(VaultError::AuthenticationFailed)?;
-            stdin.write_all(input)?;
-        }
-        let output = child.wait_with_output()?;
         if output.status.success() {
             Ok(output.stdout)
         } else {
@@ -948,35 +967,25 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
         input: &[u8],
         environment_name: &str,
         environment_value: &str,
+        timeout: Duration,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        use zeroize::Zeroize;
-        let mut output = Command::new(system_powershell_path()?)
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env(environment_name, environment_value)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                let mut stdin = child.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
-                stdin.write_all(input)?;
-                drop(stdin);
-                child.wait_with_output()
-            })
+        let mut cmd = Command::new(system_powershell_path()?);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env(environment_name, environment_value);
+        let output = run_command_with_timeout(&mut cmd, Some(input), timeout)
             .map_err(|_| VaultError::AuthenticationFailed)?;
-        output.stderr.zeroize();
         if !output.status.success() {
-            output.stdout.zeroize();
             return Err(VaultError::AuthenticationFailed);
         }
-        Ok(Zeroizing::new(output.stdout))
+        Ok(output.stdout)
     }
 
     pub fn is_available(_state_dir: &Path) -> bool {
         let script = format!(
             "{WINRT_PRELUDE}\n$op = [Windows.Security.Credentials.KeyCredentialManager,Windows.Security.Credentials,ContentType=WindowsRuntime]::IsSupportedAsync();\n$result = Await-WinRt $op ([bool]);\nif ($result) {{ [Console]::Out.Write('available') }} else {{ [Console]::Out.Write('unavailable') }}"
         );
-        powershell(&script, None).is_ok_and(|output| output.trim_ascii() == b"available")
+        powershell(&script, None, NON_INTERACTIVE_TIMEOUT)
+            .is_ok_and(|output| output.trim_ascii() == b"available")
     }
 
     pub fn verify_presence(_state_dir: &Path, reason: &str) -> Result<(), VaultError> {
@@ -1009,7 +1018,13 @@ if ([string]::IsNullOrWhiteSpace($signature)) {{ exit 1; }}
 [Console]::Out.Write($signature);
 "#
         );
-        let output = powershell_secret(&script, encoded.as_bytes(), "COYOTE_BIO_REASON", &reason)?;
+        let output = powershell_secret(
+            &script,
+            encoded.as_bytes(),
+            "COYOTE_BIO_REASON",
+            &reason,
+            INTERACTIVE_TIMEOUT,
+        )?;
         if output.is_empty() {
             Err(VaultError::AuthenticationFailed)
         } else {
@@ -1038,7 +1053,13 @@ $protectedBytes = [System.Security.Cryptography.ProtectedData]::Protect($secretB
 [Console]::Out.Write([Convert]::ToBase64String($protectedBytes));
 "#;
         let input = Zeroizing::new(STANDARD_NO_PAD.encode(secret));
-        let output = powershell_secret(script, input.as_bytes(), "COYOTE_DPAPI_ENTROPY", &entropy)?;
+        let output = powershell_secret(
+            script,
+            input.as_bytes(),
+            "COYOTE_DPAPI_ENTROPY",
+            &entropy,
+            NON_INTERACTIVE_TIMEOUT,
+        )?;
         if output.is_empty() {
             return Err(VaultError::AuthenticationFailed);
         }
@@ -1060,7 +1081,13 @@ $secretBytes = [System.Security.Cryptography.ProtectedData]::Unprotect($protecte
 [Console]::Out.Write([Convert]::ToBase64String($secretBytes));
 [Array]::Clear($secretBytes, 0, $secretBytes.Length);
 "#;
-        let output = powershell_secret(script, &encrypted, "COYOTE_DPAPI_ENTROPY", &entropy)?;
+        let output = powershell_secret(
+            script,
+            &encrypted,
+            "COYOTE_DPAPI_ENTROPY",
+            &entropy,
+            NON_INTERACTIVE_TIMEOUT,
+        )?;
         decode_locked_key(&output)
     }
 
@@ -1071,12 +1098,16 @@ $secretBytes = [System.Security.Cryptography.ProtectedData]::Unprotect($protecte
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use std::{fs, io::Write, process::Command};
+    use std::{fs, process::Command};
 
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use coyote_vault_core::VaultError;
     use uuid::Uuid;
-    use zeroize::{Zeroize, Zeroizing};
+    use zeroize::Zeroizing;
+
+    use crate::subprocess::{
+        INTERACTIVE_TIMEOUT, NON_INTERACTIVE_TIMEOUT, PROBE_TIMEOUT, run_command_with_timeout,
+    };
 
     use super::{LockedKey, decode_locked_key};
 
@@ -1109,23 +1140,29 @@ mod platform {
         };
         let secret_service = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
             .is_some_and(|value| !value.is_empty())
-            && Command::new(secret_tool)
-                .arg("--version")
-                .output()
-                .is_ok_and(|output| output.status.success());
+            && {
+                let mut cmd = Command::new(secret_tool);
+                cmd.arg("--version");
+                run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT)
+                    .is_ok_and(|output| output.status.success())
+            };
         if !secret_service {
             return false;
         }
         let polkit = trusted_linux_tool(&["/usr/bin/pkcheck", "/bin/pkcheck"]).is_some_and(|bin| {
-            Command::new(bin)
-                .arg("--version")
-                .output()
+            let mut cmd = Command::new(bin);
+            cmd.arg("--version");
+            run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT)
                 .is_ok_and(|output| output.status.success())
         });
         let fingerprint = trusted_linux_tool(&["/usr/bin/fprintd-verify", "/bin/fprintd-verify"])
-            .is_some_and(|bin| match Command::new(bin).arg("--help").output() {
-                Ok(_) => true,
-                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            .is_some_and(|bin| {
+                let mut cmd = Command::new(bin);
+                cmd.arg("--help");
+                match run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT) {
+                    Ok(_) => true,
+                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                }
             });
         polkit || fingerprint
     }
@@ -1134,7 +1171,9 @@ mod platform {
         if let Some(fprintd) =
             trusted_linux_tool(&["/usr/bin/fprintd-verify", "/bin/fprintd-verify"])
         {
-            match Command::new(fprintd).env("LC_ALL", "C").output() {
+            let mut cmd = Command::new(fprintd);
+            cmd.env("LC_ALL", "C");
+            match run_command_with_timeout(&mut cmd, None, INTERACTIVE_TIMEOUT) {
                 Ok(output) => {
                     if let Some(result) = super::classify_fprintd_result(
                         output.status.success(),
@@ -1162,12 +1201,11 @@ mod platform {
         use std::os::unix::fs::MetadataExt;
         let uid = fs::metadata("/proc/self")?.uid();
         let process = format!("{},{},{}", std::process::id(), start_time, uid);
-        match Command::new(pkcheck)
-            .args(["--action-id", "org.freedesktop.policykit.exec", "--process"])
+        let mut cmd = Command::new(pkcheck);
+        cmd.args(["--action-id", "org.freedesktop.policykit.exec", "--process"])
             .arg(process)
-            .arg("--allow-user-interaction")
-            .output()
-        {
+            .arg("--allow-user-interaction");
+        match run_command_with_timeout(&mut cmd, None, INTERACTIVE_TIMEOUT) {
             Ok(output) => super::classify_pkcheck_status(output.status.code()),
             Err(_) => Err(VaultError::AuthenticationFailed),
         }
@@ -1175,26 +1213,18 @@ mod platform {
 
     pub fn store_biometric_secret(slot_id: &Uuid, secret: &[u8; 32]) -> Result<(), VaultError> {
         let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(secret));
-        let mut child = Command::new(secret_tool_bin()?)
-            .args([
-                "store",
-                "--label=Coyote Biometric Slot",
-                "service",
-                SERVICE,
-                "slot_id",
-            ])
-            .arg(slot_id.to_string())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|_| VaultError::AuthenticationFailed)?;
-        let mut stdin = child.stdin.take().ok_or(VaultError::AuthenticationFailed)?;
-        stdin.write_all(encoded.as_bytes())?;
-        drop(stdin);
-        let mut output = child.wait_with_output()?;
-        output.stdout.zeroize();
-        output.stderr.zeroize();
+        let mut cmd = Command::new(secret_tool_bin()?);
+        cmd.args([
+            "store",
+            "--label=Coyote Biometric Slot",
+            "service",
+            SERVICE,
+            "slot_id",
+        ])
+        .arg(slot_id.to_string());
+        let output =
+            run_command_with_timeout(&mut cmd, Some(encoded.as_bytes()), NON_INTERACTIVE_TIMEOUT)
+                .map_err(|_| VaultError::AuthenticationFailed)?;
         if !output.status.success() {
             return Err(VaultError::AuthenticationFailed);
         }
@@ -1202,26 +1232,24 @@ mod platform {
     }
 
     pub fn load_biometric_secret(slot_id: &Uuid) -> Result<LockedKey, VaultError> {
-        let mut output = Command::new(secret_tool_bin()?)
-            .args(["lookup", "service", SERVICE, "slot_id"])
-            .arg(slot_id.to_string())
-            .output()
+        let mut cmd = Command::new(secret_tool_bin()?);
+        cmd.args(["lookup", "service", SERVICE, "slot_id"])
+            .arg(slot_id.to_string());
+        let output = run_command_with_timeout(&mut cmd, None, NON_INTERACTIVE_TIMEOUT)
             .map_err(|_| VaultError::AuthenticationFailed)?;
-        output.stderr.zeroize();
         if !output.status.success() {
-            output.stdout.zeroize();
             return Err(VaultError::AuthenticationFailed);
         }
-        decode_locked_key(&Zeroizing::new(output.stdout))
+        decode_locked_key(output.stdout.as_slice())
     }
 
     pub fn delete_biometric_secret(slot_id: &Uuid) -> Result<(), VaultError> {
-        let status = Command::new(secret_tool_bin()?)
-            .args(["clear", "service", SERVICE, "slot_id"])
-            .arg(slot_id.to_string())
-            .status()
+        let mut cmd = Command::new(secret_tool_bin()?);
+        cmd.args(["clear", "service", SERVICE, "slot_id"])
+            .arg(slot_id.to_string());
+        let output = run_command_with_timeout(&mut cmd, None, NON_INTERACTIVE_TIMEOUT)
             .map_err(|_| VaultError::AuthenticationFailed)?;
-        if status.success() {
+        if output.status.success() {
             Ok(())
         } else {
             Err(VaultError::AuthenticationFailed)

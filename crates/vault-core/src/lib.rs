@@ -44,6 +44,8 @@
 pub mod crypto;
 pub mod envelope;
 pub mod error;
+#[doc(hidden)]
+pub mod failpoints;
 pub mod files;
 pub mod hardware;
 pub mod keyfile;

@@ -11,6 +11,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -118,18 +119,19 @@ impl PasswordBreachProvider for HibpOnlinePasswordProvider {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let (suffix_upper, count) = parse_dump_record_line(trimmed.as_bytes(), 35)
+                let (raw_suffix_upper, count) = parse_dump_record_line(trimmed.as_bytes(), 35)
                     .map_err(|_| {
                         IntegrationError::MalformedResponse(
                             "malformed line in HIBP range response".into(),
                         )
                     })?;
+                let suffix_upper = Zeroizing::new(raw_suffix_upper);
                 // Ignore `:0` padded decoy rows added by `Add-Padding: true`.
                 if count == 0 {
                     continue;
                 }
                 for (digest_idx, expected_suffix) in targets {
-                    if suffix_upper.as_slice() == expected_suffix.as_slice()
+                    if bool::from(suffix_upper.as_slice().ct_eq(expected_suffix.as_slice()))
                         && let Some(slot) = counts.get_mut(*digest_idx)
                     {
                         *slot = count;
@@ -336,13 +338,14 @@ impl AccountBreachProvider for HibpAccountProvider {
         if trimmed.is_empty() || !trimmed.contains('@') {
             return Ok(Vec::new());
         }
-        let encoded = percent_encode_component(trimmed);
-        let url = format!(
-            "{}/api/v3/breachedaccount/{encoded}?truncateResponse=false",
-            self.base_url
-        );
+        let encoded = Zeroizing::new(percent_encode_component(trimmed));
+        let url = Zeroizing::new(format!(
+            "{}/api/v3/breachedaccount/{}?truncateResponse=false",
+            self.base_url,
+            encoded.as_str()
+        ));
         let response = self.client.get(
-            &url,
+            url.as_str(),
             &[
                 ("hibp-api-key", api_key.as_str()),
                 ("Accept", "application/json"),

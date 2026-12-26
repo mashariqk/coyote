@@ -758,6 +758,17 @@ mod packed_file_blob_map {
     }
 }
 
+/// Durable two-phase recovery-kit rotation state stored inside `DEK`-encrypted [`CloudSyncState`]
+/// until the caller acknowledges receipt of the new `CYQ1` Recovery Kit and the superseded
+/// `<data_dir>/<previous_channel_id>/` directory is purged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PendingRecoveryRotation {
+    pub previous_channel_id: String,
+    pub new_channel_id: String,
+    pub rotated_at_unix: i64,
+}
+
 /// Persistent `DEK`-encrypted sync state stored inside [`crate::crypto::SlotsManifest`].
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -793,6 +804,14 @@ pub struct CloudSyncState {
     /// items on the current personal channel, enabling `O(1)` `sync_structured_object_ids`.
     #[serde(default, with = "packed_file_blob_map")]
     pub file_cas_blobs: BTreeMap<Uuid, Vec<[u8; 16]>>,
+    /// Per-shared-channel / epoch cache of non-matching `.bin` object IDs so uniform `512 KiB`
+    /// first-touch scans read decoy chaff at most once.
+    #[serde(default, with = "packed_channel_id16_map")]
+    pub ignored_shared_object_ids: BTreeMap<String, BTreeSet<[u8; 16]>>,
+    /// Active unacknowledged recovery-kit rotation awaiting client receipt confirmation and
+    /// superseded channel purge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_recovery_rotation: Option<PendingRecoveryRotation>,
 }
 
 impl Zeroize for CloudSyncState {
@@ -827,6 +846,13 @@ impl Zeroize for CloudSyncState {
                 blob.zeroize();
             }
         }
+        for (mut scope, ids) in std::mem::take(&mut self.ignored_shared_object_ids) {
+            scope.zeroize();
+            for mut id in ids {
+                id.zeroize();
+            }
+        }
+        self.pending_recovery_rotation.zeroize();
     }
 }
 

@@ -34,11 +34,18 @@ struct Arguments {
     max_lifetime_secs: u64,
     #[arg(long)]
     no_soft_biometric: bool,
+    #[arg(long, hide = true)]
+    internal_parse_archive: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
     disable_core_dumps()?;
     let arguments = Arguments::parse();
+    if let Some(kind) = arguments.internal_parse_archive.as_deref() {
+        coyote_vault_daemon::archive_worker::run_archive_worker_stdio(kind)
+            .map_err(|msg| anyhow::anyhow!(msg))?;
+        return Ok(());
+    }
     if arguments.idle_timeout_secs > 86_400 * 7 || arguments.max_lifetime_secs > 86_400 * 30 {
         bail!("session timeouts exceed maximum bounds");
     }

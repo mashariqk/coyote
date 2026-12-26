@@ -30,9 +30,11 @@ use coyote_vault_integrations::{
     http_client::normalize_custom_https_base_url,
     raw_dump::validate_raw_dump_target,
 };
+use hmac::{Hmac, Mac, digest::KeyInit};
 use serde::{Deserialize, Serialize};
+use sha2::Sha384;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     biometrics::create_private_directory,
@@ -637,6 +639,45 @@ fn cancellable_sleep(
     !cancel_flag.load(Ordering::SeqCst) && still_unlocked()
 }
 
+fn ephemeral_email_correlation_tag(key: &[u8; 32], email: &[u8]) -> [u8; 32] {
+    let mut tag = [0u8; 32];
+    if let Ok(mut mac) = <Hmac<Sha384> as KeyInit>::new_from_slice(key) {
+        mac.update(b"coyote.breach.email.v1\0");
+        mac.update(email);
+        let digest = mac.finalize().into_bytes();
+        if let Some(prefix) = digest.get(..32) {
+            tag.copy_from_slice(prefix);
+        }
+    }
+    tag
+}
+
+fn sort_and_dedup_digests_zeroizing(digests: &mut Vec<[u8; 20]>) {
+    digests.sort_unstable();
+    if digests.len() <= 1 {
+        return;
+    }
+    let mut write = 1usize;
+    for read in 1..digests.len() {
+        let is_distinct = digests.get(read) != digests.get(write.saturating_sub(1));
+        if is_distinct {
+            if write != read
+                && let Some(value) = digests.get(read).copied()
+                && let Some(slot) = digests.get_mut(write)
+            {
+                *slot = value;
+            }
+            write = write.saturating_add(1);
+        }
+    }
+    if let Some(tail) = digests.get_mut(write..) {
+        for duplicate in tail {
+            duplicate.zeroize();
+        }
+    }
+    digests.truncate(write);
+}
+
 /// Runs the full password + site-catalog + paced account-email breach check and returns updated
 /// [`PersistedBreachEntry`] records to persist if the session remained unlocked and uncancelled.
 pub(crate) fn run_breach_job_checks(
@@ -655,6 +696,10 @@ pub(crate) fn run_breach_job_checks(
     };
     check_alive()?;
 
+    let mut job_tag_key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(job_tag_key.as_mut_slice())
+        .map_err(|_| IntegrationError::Transport("CSPRNG unavailable".into()))?;
+
     let caps: IntegrationCapabilities =
         registry.capabilities(&job.settings, job.local_raw_dump_path.as_deref());
     let check_accounts = matches!(
@@ -662,9 +707,10 @@ pub(crate) fn run_breach_job_checks(
         ProviderMode::Byok | ProviderMode::ManagedRelay
     );
 
-    // Collect unique emails needing account check so progress steps are deterministic upfront.
-    let mut unique_emails_to_query: Vec<Zeroizing<String>> = Vec::new();
-    let mut seen_emails: BTreeSet<String> = BTreeSet::new();
+    // Collect unique emails needing account check using keyed BLAKE3 correlation tags so raw
+    // email addresses never populate non-zeroizing tree keys.
+    let mut unique_emails_to_query: Vec<([u8; 32], Zeroizing<String>)> = Vec::new();
+    let mut seen_email_tags: BTreeSet<[u8; 32]> = BTreeSet::new();
     if check_accounts {
         for item in &job.items {
             if let Some(email) = &item.normalized_email {
@@ -674,8 +720,11 @@ pub(crate) fn run_breach_job_checks(
                             && cached.email_hmac_tag.is_some()
                             && cached.email_hmac_tag == item.email_hmac_tag
                     });
-                if !cached_valid && seen_emails.insert(email.as_str().to_owned()) {
-                    unique_emails_to_query.push(email.clone());
+                if !cached_valid {
+                    let tag = ephemeral_email_correlation_tag(&job_tag_key, email.as_bytes());
+                    if seen_email_tags.insert(tag) {
+                        unique_emails_to_query.push((tag, email.clone()));
+                    }
                 }
             }
         }
@@ -689,8 +738,10 @@ pub(crate) fn run_breach_job_checks(
         total_steps,
     );
 
-    // Step 1: Deduplicated sorted SHA-1 password breach lookup (online k-anonymity or raw dump).
-    let mut unique_digests_set: BTreeSet<[u8; 20]> = BTreeSet::new();
+    // Step 1: Deduplicated sorted SHA-1 password breach lookup inside one contiguous Zeroizing<Vec>
+    // with 1:1 index-aligned counts (zero raw SHA-1 BTreeSet or BTreeMap allocations).
+    let mut sorted_digests: Zeroizing<Vec<[u8; 20]>> =
+        Zeroizing::new(Vec::with_capacity(job.items.len()));
     for item in &job.items {
         let needs_pwd_check = job.force_refresh
             || !job
@@ -698,20 +749,23 @@ pub(crate) fn run_breach_job_checks(
                 .get(&item.item_id)
                 .is_some_and(|cached| cached.password_hmac_tag == item.password_hmac_tag);
         if needs_pwd_check && let Some(digest) = &item.sha1_digest {
-            unique_digests_set.insert(**digest);
+            sorted_digests.push(**digest);
         }
     }
-    let sorted_digests: Zeroizing<Vec<[u8; 20]>> =
-        Zeroizing::new(unique_digests_set.into_iter().collect());
-    let mut pwned_by_digest: BTreeMap<[u8; 20], u64> = BTreeMap::new();
-    if !sorted_digests.is_empty() {
+    sort_and_dedup_digests_zeroizing(&mut sorted_digests);
+    let aligned_pwned_counts: Vec<u64> = if !sorted_digests.is_empty() {
         let pwd_provider =
             registry.password_provider(job.local_raw_dump_path.as_deref(), &job.forbidden_roots)?;
         let counts = pwd_provider.check_sorted_sha1(&sorted_digests)?;
-        for (digest, count) in sorted_digests.iter().zip(counts) {
-            pwned_by_digest.insert(*digest, count);
+        if counts.len() != sorted_digests.len() {
+            return Err(IntegrationError::MalformedResponse(
+                "password breach provider returned misaligned digest count".into(),
+            ));
         }
-    }
+        counts
+    } else {
+        Vec::new()
+    };
     check_alive()?;
     coordinator.update_progress(
         job.profile_id,
@@ -721,7 +775,8 @@ pub(crate) fn run_breach_job_checks(
         total_steps,
     );
 
-    // Step 2: Public site breach catalog check for active login domains.
+    // Step 2: Public site breach catalog check for active login domains (skipped completely when
+    // `hibp_account_mode == ProviderMode::Disabled`, keeping local raw-dump audits 100% offline).
     let account_provider = registry.account_provider(&job.settings)?;
     let mut site_hits_by_item: BTreeMap<Uuid, Vec<String>> = BTreeMap::new();
     if let Some(ref provider) = account_provider {
@@ -759,15 +814,15 @@ pub(crate) fn run_breach_job_checks(
         total_steps,
     );
 
-    // Step 3: Paced BYOK / ManagedRelay account email breach lookups.
-    let mut account_hits_by_email: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Step 3: Paced BYOK / ManagedRelay account email breach lookups keyed by BLAKE3 correlation tag.
+    let mut account_hits_by_email_tag: BTreeMap<[u8; 32], Vec<String>> = BTreeMap::new();
     if check_accounts
         && let Some(ref provider) = account_provider
         && !unique_emails_to_query.is_empty()
     {
         let rpm = u64::from(job.settings.hibp_rpm_limit.clamp(1, 6000));
         let pace_ms = (60_000 / rpm).max(10);
-        for (idx, email) in unique_emails_to_query.iter().enumerate() {
+        for (idx, (email_tag, email)) in unique_emails_to_query.iter().enumerate() {
             check_alive()?;
             if idx > 0 && !cancellable_sleep(pace_ms, cancel_flag, &still_unlocked) {
                 return Err(IntegrationError::Cancelled);
@@ -789,7 +844,7 @@ pub(crate) fn run_breach_job_checks(
                     names.push(hit.breach_title.clone());
                 }
             }
-            account_hits_by_email.insert(email.as_str().to_owned(), names);
+            account_hits_by_email_tag.insert(*email_tag, names);
             coordinator.update_progress(
                 job.profile_id,
                 cancel_flag,
@@ -810,9 +865,10 @@ pub(crate) fn run_breach_job_checks(
             .filter(|cached| cached.password_hmac_tag == item.password_hmac_tag);
 
         let pwned_count = match &item.sha1_digest {
-            Some(digest) => pwned_by_digest
-                .get(digest.as_ref())
-                .copied()
+            Some(digest) => sorted_digests
+                .binary_search(&**digest)
+                .ok()
+                .and_then(|idx| aligned_pwned_counts.get(idx).copied())
                 .or_else(|| prev.map(|c| c.pwned_count))
                 .unwrap_or(0),
             None => 0,
@@ -826,7 +882,8 @@ pub(crate) fn run_breach_job_checks(
         };
 
         let account_breach_names = if let Some(email) = &item.normalized_email {
-            if let Some(fresh_names) = account_hits_by_email.get(email.as_str()) {
+            let email_tag = ephemeral_email_correlation_tag(&job_tag_key, email.as_bytes());
+            if let Some(fresh_names) = account_hits_by_email_tag.get(&email_tag) {
                 fresh_names.clone()
             } else if check_accounts
                 && let Some(c) = prev

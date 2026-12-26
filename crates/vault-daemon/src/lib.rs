@@ -13,7 +13,19 @@
 //!   never leak platform dependencies into `coyote-vault-core`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing
+    )
+)]
 
+pub mod archive_worker;
 pub mod atomic_fs;
 pub mod biometrics;
 pub mod distress;
@@ -27,6 +39,7 @@ pub mod keychain;
 pub mod profiles;
 pub mod protocol;
 pub mod session;
+pub mod subprocess;
 pub mod sync_transport;
 
 pub use base64;
@@ -45,7 +58,7 @@ pub use secrecy;
 pub use serde;
 pub use session::{
     AntiHarvestPolicy, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_LIFETIME_SECS,
-    MAX_BIOMETRIC_RESUME_FAILURES, OsSystemIdleProvider, SimulatedIdleProvider, SystemIdleProvider,
-    VaultActivityNotifier,
+    MAX_BIOMETRIC_RESUME_FAILURES, OsSystemIdleProvider, ScreenLockState, SimulatedIdleProvider,
+    SystemIdleProvider, VaultActivityNotifier,
 };
 pub use zeroize::Zeroizing;

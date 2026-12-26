@@ -185,7 +185,7 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
     for zeroize_dep in [
         "argon2 = { version = \"0.6\", default-features = false, features = [\"alloc\", \"zeroize\"] }",
         "chacha20poly1305 = { version = \"0.11\", default-features = false, features = [\"alloc\", \"zeroize\"] }",
-        "blake3 = { version = \"1.8\", default-features = false, features = [\"std\", \"pure\", \"zeroize\"] }",
+        "blake3 = { version = \"1.8\", default-features = false, features = [\"std\", \"zeroize\"] }",
         "sha2 = { version = \"0.11\", features = [\"zeroize\"] }",
         "hmac = { version = \"0.13\", features = [\"zeroize\"] }",
         "sha1 = { version = \"0.11\", features = [\"zeroize\"] }",
@@ -195,6 +195,7 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
             "missing zeroize feature in root Cargo.toml: {zeroize_dep}"
         );
     }
+    assert!(!root_manifest.contains("\"pure\""));
     assert!(!root_manifest.contains("reduced-round"));
     assert!(
         !fs::read_to_string(root.join("crates/vault-core/Cargo.toml"))
@@ -576,12 +577,26 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     let protocol_source =
         fs::read_to_string(root.join("crates/vault-daemon/src/protocol.rs")).unwrap();
     assert!(protocol_source.contains("StepUpRequired"));
+    assert!(protocol_source.contains("RetrievePendingRecoveryKit"));
+    assert!(protocol_source.contains("FinalizeRecoveryKitRotation"));
+    assert!(protocol_source.contains("recent_secret_targets_in_window"));
     let ipc_source = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
     assert!(!ipc_source.contains("resolve_path_preserving_leaf"));
     assert!(ipc_source.contains("require_human_step_up_for_shared_boundary"));
-    assert!(ipc_source.contains("Vault::status_posture"));
+    assert!(ipc_source.contains("status_posture("));
     assert!(ipc_source.contains("first_dirty_mutation_ms"));
     assert!(ipc_source.contains("export_shared_folder_delta"));
+    assert!(ipc_source.contains("coyoted-idle-probe"));
+    let daemon_integrations =
+        fs::read_to_string(root.join("crates/vault-daemon/src/integrations.rs")).unwrap();
+    assert!(!daemon_integrations.contains("BTreeSet<[u8; 20]>"));
+    assert!(!daemon_integrations.contains("BTreeMap<String"));
+    let core_storage_source =
+        fs::read_to_string(root.join("crates/vault-core/src/storage.rs")).unwrap();
+    assert!(core_storage_source.contains("PRAGMA fullfsync = ON;"));
+    assert!(core_storage_source.contains("PRAGMA checkpoint_fullfsync = ON;"));
+    assert!(core_storage_source.contains("pub fn prepare_recovery_kit_rotation("));
+    assert!(core_storage_source.contains("pub fn commit_recovery_kit_rotation("));
     let core_crypto_source =
         fs::read_to_string(root.join("crates/vault-core/src/crypto.rs")).unwrap();
     assert!(core_crypto_source.contains("pub struct VaultRuntimeIndex"));
@@ -591,6 +606,27 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     let cli_source = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
     assert!(!cli_source.contains("fn resolve_with_existing_ancestor"));
     let bridge = fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
+    for (crate_label, strict_source) in [
+        (
+            "vault-daemon",
+            fs::read_to_string(root.join("crates/vault-daemon/src/lib.rs")).unwrap(),
+        ),
+        ("vault-cli", cli_source.clone()),
+        ("coyote-desktop", bridge.clone()),
+    ] {
+        for lint in [
+            "clippy::unwrap_used",
+            "clippy::expect_used",
+            "clippy::panic",
+            "clippy::indexing_slicing",
+        ] {
+            assert!(
+                strict_source.contains(lint),
+                "{crate_label} missing non-test deny({lint})"
+            );
+        }
+    }
+    assert!(bridge.contains("org.nspasteboard.LocalOnlyType"));
     assert!(!bridge.contains("fn path_starts_with"));
     assert!(!bridge.contains("fn path_overlaps_root"));
     assert!(bridge.contains("TRUSTED_LINUX_CLIPBOARD_DIRS"));
@@ -772,6 +808,11 @@ fn test_frontend_module_structure_and_consumer_features() {
         "import-kdbx-modal",
         "check-data-breaches",
         "breach-audit-pill",
+        "workspace-degraded-banner",
+        "velocity-warning-banner",
+        "lookout-breach-privacy-note",
+        "pref-hibp-privacy-disclosure",
+        "harvest-incident-form",
     ] {
         assert!(ids.contains(id), "missing consumer surface: {id}");
     }

@@ -306,10 +306,17 @@ fn read_bounded_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
 }
 
 fn validate_kdbx_outer_header(bytes: &[u8]) -> anyhow::Result<()> {
-    if bytes.len() < 12 || bytes[..4] != KDBX_SIG_PRIMARY || bytes[4..8] != KDBX_SIG_SECONDARY {
+    if bytes.len() < 12
+        || bytes.get(..4) != Some(KDBX_SIG_PRIMARY.as_slice())
+        || bytes.get(4..8) != Some(KDBX_SIG_SECONDARY.as_slice())
+    {
         bail!("KDBX authentication or parsing failed");
     }
-    let major = u16::from_le_bytes([bytes[10], bytes[11]]);
+    let major_bytes: [u8; 2] = bytes
+        .get(10..12)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| anyhow!("truncated KDBX outer header"))?;
+    let major = u16::from_le_bytes(major_bytes);
     let mut cursor = 12usize;
     match major {
         3 => {
@@ -318,16 +325,18 @@ fn validate_kdbx_outer_header(bytes: &[u8]) -> anyhow::Result<()> {
                 let field_id = *bytes
                     .get(cursor)
                     .ok_or_else(|| anyhow!("truncated KDBX v3 header"))?;
-                let len_bytes = bytes
+                let len_bytes: [u8; 2] = bytes
                     .get(cursor + 1..cursor + 3)
+                    .and_then(|slice| slice.try_into().ok())
                     .ok_or_else(|| anyhow!("truncated KDBX v3 header field length"))?;
-                let field_len = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
+                let field_len = usize::from(u16::from_le_bytes(len_bytes));
                 let field_start = cursor + 3;
                 let field_end = field_start
                     .checked_add(field_len)
-                    .filter(|end| *end <= bytes.len())
                     .ok_or_else(|| anyhow!("truncated KDBX v3 header field payload"))?;
-                let payload = &bytes[field_start..field_end];
+                let payload = bytes
+                    .get(field_start..field_end)
+                    .ok_or_else(|| anyhow!("truncated KDBX v3 header field payload"))?;
                 cursor = field_end;
                 if field_id == 0 {
                     if !saw_rounds {
@@ -336,11 +345,9 @@ fn validate_kdbx_outer_header(bytes: &[u8]) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 if field_id == 6 {
-                    if payload.len() != 8 {
-                        bail!("invalid KDBX v3 transform rounds field");
-                    }
-                    let mut raw = [0u8; 8];
-                    raw.copy_from_slice(payload);
+                    let raw: [u8; 8] = payload
+                        .try_into()
+                        .map_err(|_| anyhow!("invalid KDBX v3 transform rounds field"))?;
                     let rounds = u64::from_le_bytes(raw);
                     if !(1..=MAX_KDBX_AES_ROUNDS).contains(&rounds) {
                         bail!(
@@ -358,11 +365,10 @@ fn validate_kdbx_outer_header(bytes: &[u8]) -> anyhow::Result<()> {
                 let field_id = *bytes
                     .get(cursor)
                     .ok_or_else(|| anyhow!("truncated KDBX v4 header"))?;
-                let len_bytes = bytes
+                let raw_len: [u8; 4] = bytes
                     .get(cursor + 1..cursor + 5)
+                    .and_then(|slice| slice.try_into().ok())
                     .ok_or_else(|| anyhow!("truncated KDBX v4 header field length"))?;
-                let mut raw_len = [0u8; 4];
-                raw_len.copy_from_slice(len_bytes);
                 let field_len = usize::try_from(u32::from_le_bytes(raw_len))
                     .context("KDBX header field exceeds address space")?;
                 if field_len > 1024 * 1024 {
@@ -371,9 +377,10 @@ fn validate_kdbx_outer_header(bytes: &[u8]) -> anyhow::Result<()> {
                 let field_start = cursor + 5;
                 let field_end = field_start
                     .checked_add(field_len)
-                    .filter(|end| *end <= bytes.len())
                     .ok_or_else(|| anyhow!("truncated KDBX v4 header field payload"))?;
-                let payload = &bytes[field_start..field_end];
+                let payload = bytes
+                    .get(field_start..field_end)
+                    .ok_or_else(|| anyhow!("truncated KDBX v4 header field payload"))?;
                 cursor = field_end;
                 if field_id == 0 {
                     if !saw_kdf {
@@ -393,10 +400,12 @@ fn validate_kdbx_outer_header(bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 fn validate_kdbx4_kdf_parameters(dict: &[u8]) -> anyhow::Result<()> {
-    if dict.len() < 3 {
-        bail!("truncated KDBX v4 KDF VariantDictionary");
-    }
-    let version = u16::from_le_bytes([dict[0], dict[1]]);
+    let ver_bytes: [u8; 2] = dict
+        .get(..2)
+        .and_then(|slice| slice.try_into().ok())
+        .filter(|_| dict.len() >= 3)
+        .ok_or_else(|| anyhow!("truncated KDBX v4 KDF VariantDictionary"))?;
+    let version = u16::from_le_bytes(ver_bytes);
     if version & 0xFF00 != 0x0100 {
         bail!("unsupported KDBX VariantDictionary version");
     }
@@ -454,10 +463,12 @@ fn validate_kdbx4_kdf_parameters(dict: &[u8]) -> anyhow::Result<()> {
         let key_start = cursor + 4;
         let key_end = key_start
             .checked_add(key_len)
-            .filter(|end| *end <= dict.len())
             .ok_or_else(|| anyhow!("truncated VariantDictionary key"))?;
-        let key = std::str::from_utf8(&dict[key_start..key_end])
-            .context("invalid UTF-8 in VariantDictionary key")?;
+        let key_slice = dict
+            .get(key_start..key_end)
+            .ok_or_else(|| anyhow!("truncated VariantDictionary key"))?;
+        let key =
+            std::str::from_utf8(key_slice).context("invalid UTF-8 in VariantDictionary key")?;
         let val_len_bytes = dict
             .get(key_end..key_end + 4)
             .ok_or_else(|| anyhow!("truncated VariantDictionary value length"))?;
@@ -468,9 +479,10 @@ fn validate_kdbx4_kdf_parameters(dict: &[u8]) -> anyhow::Result<()> {
         let val_start = key_end + 4;
         let val_end = val_start
             .checked_add(val_len)
-            .filter(|end| *end <= dict.len())
             .ok_or_else(|| anyhow!("truncated VariantDictionary value"))?;
-        let val = &dict[val_start..val_end];
+        let val = dict
+            .get(val_start..val_end)
+            .ok_or_else(|| anyhow!("truncated VariantDictionary value"))?;
         cursor = val_end;
 
         match (key, value_type) {

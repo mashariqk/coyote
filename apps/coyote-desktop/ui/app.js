@@ -111,6 +111,14 @@ let pendingBreachCheckAfterLookout = false;
 let importPreviewGeneration = 0;
 let kdbxPreviewGeneration = 0;
 let pendingCadenceAfterReverify = null;
+let lockTransitionEpoch = 0;
+let consecutiveStatusFailures = 0;
+let daemonDegraded = false;
+let degradedRetryTimer = null;
+let itemFormDirty = false;
+let lastVelocityWarningCount = 0;
+let pendingRotatedKitNeedsFinalize = false;
+let retrievingPendingRotatedKit = false;
 let renderedItemCount = 0;
 const ITEM_RENDER_BATCH_SIZE = 200;
 const searchIndexById = new Map();
@@ -529,6 +537,7 @@ function scrubDetail() {
   closeAliasPopover(false);
   renderTypeFields();
   resetAllPasswordVisibility();
+  itemFormDirty = false;
   byId("item-form").hidden = true;
   byId("empty-detail").hidden = false;
 }
@@ -573,9 +582,195 @@ function exitCompactWindowIfNeeded() {
   invoke("set_quick_access_window", { compact: false, alwaysOnTop: false }).catch(() => {});
 }
 
+function clearDegradedRetryTimer() {
+  if (degradedRetryTimer) {
+    clearTimeout(degradedRetryTimer);
+    degradedRetryTimer = null;
+  }
+}
+
+function resetDegradedWorkspaceState() {
+  clearDegradedRetryTimer();
+  consecutiveStatusFailures = 0;
+  daemonDegraded = false;
+  if (byId("workspace-degraded-banner")) byId("workspace-degraded-banner").hidden = true;
+  if (byId("degraded-discard-draft")) byId("degraded-discard-draft").hidden = true;
+}
+
+function hasOpenItemDraft() {
+  const form = byId("item-form");
+  return Boolean(form && !form.hidden);
+}
+
+function hideRevealedReadOnlySecretsForOutage() {
+  stopTotp();
+  hideClipboardCountdown();
+  if (activeModal === "large-type-modal") {
+    closeModal();
+  } else {
+    clearLargeType();
+  }
+  if (revealedInspectorFields.size > 0) {
+    revealedInspectorFields.clear();
+    if (hasOpenItemDraft() || !currentItem || byId("inspector-content").hidden) return;
+    renderInspector();
+  }
+}
+
+function scheduleDegradedStatusRetry() {
+  clearDegradedRetryTimer();
+  if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const lockEpoch = lockTransitionEpoch;
+  const delayMs = Math.min(8000, 1000 * (2 ** Math.max(0, Math.min(3, consecutiveStatusFailures - 1))));
+  degradedRetryTimer = setTimeout(() => {
+    degradedRetryTimer = null;
+    if (epoch !== workspaceEpoch || lockEpoch !== lockTransitionEpoch || sessionState !== "unlocked") return;
+    refreshStatus();
+  }, delayMs);
+}
+
+function handleTransientWorkspaceFailure(error) {
+  const text = String(error || "");
+  if (
+    text.includes("rapid bulk secret access") ||
+    text.includes("unusual rapid access") ||
+    text.includes("Rapid automated secret access was blocked") ||
+    text.includes("rapid automated secret access blocked")
+  ) {
+    handleHarvestLockTransition();
+    return;
+  }
+  consecutiveStatusFailures += 1;
+  daemonDegraded = true;
+  byId("state-label").textContent = "Reconnecting…";
+  byId("state-dot").style.background = "#edb163";
+  const banner = byId("workspace-degraded-banner");
+  const title = byId("workspace-degraded-title");
+  const detail = byId("workspace-degraded-detail");
+  const discardBtn = byId("degraded-discard-draft");
+  if (consecutiveStatusFailures >= 3) {
+    hideRevealedReadOnlySecretsForOutage();
+    if (title) title.textContent = "Background service connection is still unavailable.";
+    if (detail) {
+      detail.textContent = hasOpenItemDraft()
+        ? `Revealed secrets were hidden for safety. Your ${itemFormDirty ? "unsaved draft" : "open editor"} stays preserved until reconnection or explicit discard.`
+        : "Revealed secrets were hidden for safety while Coyote keeps retrying automatically.";
+    }
+    if (discardBtn) {
+      discardBtn.textContent = hasOpenItemDraft() ? "Discard Unsaved Draft & Reset" : "Reset Workspace View";
+      discardBtn.hidden = false;
+    }
+  } else {
+    if (title) title.textContent = "Reconnecting to Coyote background service…";
+    if (detail) detail.textContent = "Your open view and unsaved changes are preserved while Coyote reconnects.";
+    if (discardBtn) discardBtn.hidden = true;
+  }
+  if (banner) banner.hidden = false;
+  scheduleDegradedStatusRetry();
+}
+
+function discardDraftAndExitDegradedWorkspace() {
+  resetDegradedWorkspaceState();
+  exitCompactWindowIfNeeded();
+  scrubAllSecrets();
+  closeAllModals(true);
+  sessionState = null;
+  currentStatus = null;
+  byId("vault-switcher").hidden = true;
+  closeVaultSwitcherMenu();
+  byId("state-label").textContent = "Service unavailable";
+  byId("state-dot").style.background = "#f0879b";
+  byId("navigation").hidden = true;
+  byId("lock-button").hidden = true;
+  if (byId("header-lock-group")) byId("header-lock-group").hidden = true;
+  if (byId("require-password-lock-button")) byId("require-password-lock-button").hidden = true;
+  showView("auth");
+  byId("auth-tabs").hidden = true;
+  byId("unlock-panel").hidden = true;
+  byId("init-panel").hidden = true;
+  byId("daemon-error").hidden = false;
+  byId("daemon-error-detail").textContent = "Make sure Coyote can start its local background service, then try again.";
+}
+
+function updateVelocitySlowdownBanner(status) {
+  const banner = byId("velocity-warning-banner");
+  const textEl = byId("velocity-warning-text");
+  const count = sessionState === "unlocked" ? Number(status?.recent_secret_targets_in_window || 0) : 0;
+  if (count >= 7 && count < 10) {
+    const message = `Rapid secret access (${count} of 10 in 10s) — pause briefly to avoid automatic security lock.`;
+    if (textEl) textEl.textContent = message;
+    if (banner) banner.hidden = false;
+    if (count > lastVelocityWarningCount) {
+      notify(message);
+    }
+    lastVelocityWarningCount = count;
+  } else {
+    lastVelocityWarningCount = 0;
+    if (banner) banner.hidden = true;
+  }
+}
+
+function checkVelocityAfterSecretAccess() {
+  if (sessionState === "unlocked") {
+    refreshStatus();
+  }
+}
+
+function breachPrivacyDisclosureText(passwordSource, accountMode) {
+  if (passwordSource === "raw_dump") {
+    if (accountMode === "Disabled") {
+      return "Zero-network mode active: password hashes are searched strictly against your local HIBP dump on this device and zero site or email network requests are sent.";
+    }
+    if (accountMode === "Byok") {
+      return "Passwords are searched strictly against your local HIBP dump (never sent over the network). BYOK account checks send full email addresses to HIBP with rate-limit spacing.";
+    }
+    return "Passwords are searched strictly against your local HIBP dump (zero password prefixes sent). Check Data Breaches fetches only the public HIBP site catalog; set Site & account breach checks to Off for zero network requests.";
+  }
+  if (accountMode === "Byok") {
+    return "Passwords are never sent: Online k-Anonymity sends 5-hex SHA-1 prefixes (padded request count and timing are visible to HIBP), and BYOK account checks send full email addresses to HIBP.";
+  }
+  if (accountMode === "Disabled") {
+    return "Passwords are never sent: Online k-Anonymity sends only 5-hex SHA-1 prefixes (padded request count and timing are visible to HIBP; site and email checks are disabled).";
+  }
+  return "Passwords are never sent: Online k-Anonymity sends only 5-hex SHA-1 prefixes (padded request count and timing are visible to HIBP; no email addresses are sent). Choose Offline Local Raw Dump + Off for zero network requests.";
+}
+
+function updateLookoutPrivacyDisclosure() {
+  const note = byId("lookout-breach-privacy-note");
+  if (!note) return;
+  const passwordSource = integrationCapabilities?.local_raw_dump_configured ? "raw_dump" : "online";
+  const accountMode = integrationCapabilities?.account_breach_mode || "PublicDefault";
+  note.textContent = `Local Lookout scans make zero network requests. ${breachPrivacyDisclosureText(passwordSource, accountMode)}`;
+}
+
+async function finalizeRotatedRecoveryKitIfNeeded() {
+  if (!pendingRotatedKitNeedsFinalize) return;
+  pendingRotatedKitNeedsFinalize = false;
+  try {
+    await invoke("finalize_recovery_kit_rotation");
+    await refreshStatus();
+  } catch (_error) {
+    await refreshStatus();
+    notify("Your new CYQ1 Recovery Kit is active; cleanup of the superseded sync folder will retry automatically.");
+  }
+}
+
+function openPendingRotatedRecoveryKitModal() {
+  retrievingPendingRotatedKit = true;
+  byId("recovery-view-title").textContent = "Confirm Rotated CYQ1 Recovery Kit";
+  openModal("recovery-view-modal", "recovery-view-form");
+}
+
 function scrubAllSecrets() {
+  lockTransitionEpoch += 1;
   workspaceEpoch += 1;
+  resetDegradedWorkspaceState();
+  lastVelocityWarningCount = 0;
+  if (byId("velocity-warning-banner")) byId("velocity-warning-banner").hidden = true;
   onboardingRecoveryQr = null;
+  pendingRotatedKitNeedsFinalize = false;
+  retrievingPendingRotatedKit = false;
   pendingDraftReturnToVault = false;
   integrationCapabilities = null;
   verifiedSimpleLoginMailboxes = [];
@@ -861,9 +1056,14 @@ function renderDataFolderStatus() {
 }
 
 async function refreshStatusOnce() {
+  const capturedLockEpoch = lockTransitionEpoch;
   try {
     const prevState = sessionState;
     const response = await invoke("daemon_status");
+    if (capturedLockEpoch !== lockTransitionEpoch && response?.status?.state === "unlocked") {
+      return;
+    }
+    resetDegradedWorkspaceState();
     currentStatus = response.status;
     const generation = currentStatus.vault_generation || 0;
     const generationChanged = lastVaultGeneration !== null && generation !== lastVaultGeneration;
@@ -872,6 +1072,7 @@ async function refreshStatusOnce() {
     const nextState = stateName(currentStatus);
     const stateChanged = prevState !== nextState;
     sessionState = nextState;
+    updateVelocitySlowdownBanner(currentStatus);
     byId("vault-switcher").hidden = nextState !== "unlocked";
     if (nextState !== "unlocked") closeVaultSwitcherMenu();
     if (currentStatus.active_profile_id && (nextState === "unlocked" || (!userSwitchedVault && stateChanged))) {
@@ -940,7 +1141,12 @@ async function refreshStatusOnce() {
     byId("distress-pin-status").textContent = distressConfigured
       ? "Distress PIN is configured. Entering it instead of your Master Password wipes local device keys, biometric secrets, relay tokens, and local SQLite cache unlock headers while leaving your Vault Data Folder untouched."
       : "If entered instead of your Master Password, this PIN destroys local unlock secrets, shreds local SQLite cache unlock headers, and locks the vault. Your Vault Data Folder remains untouched for recovery on a clean device.";
-  } catch (_error) {
+  } catch (error) {
+    if (sessionState === "unlocked") {
+      handleTransientWorkspaceFailure(error);
+      return;
+    }
+    resetDegradedWorkspaceState();
     exitCompactWindowIfNeeded();
     scrubAllSecrets();
     closeAllModals(true);
@@ -1229,6 +1435,7 @@ async function revealSelected(inputId) {
   const generation = detailGeneration;
   try {
     const value = await invoke("reveal_item_secret", { id: targetId, field });
+    checkVelocityAfterSecretAccess();
     if (generation !== detailGeneration || currentItem?.id !== targetId || sessionState !== "unlocked") return false;
     revealCleanInput(inputId, value);
     return true;
@@ -1789,7 +1996,16 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
   modal.hidden = true;
   if (!transitioningToAnotherModal) byId("modal-backdrop").hidden = true;
   activeModal = null;
-  if (closing === "recovery-qr-preview-modal") scrubRecoveryQr();
+  if (closing === "recovery-qr-preview-modal") {
+    scrubRecoveryQr();
+    if (pendingRotatedKitNeedsFinalize && sessionState === "unlocked") {
+      finalizeRotatedRecoveryKitIfNeeded();
+    }
+  }
+  if (closing === "recovery-view-modal") {
+    retrievingPendingRotatedKit = false;
+    byId("recovery-view-title").textContent = "View / Print CYQ1 Recovery Kit";
+  }
   if (closing === "shared-step-up-modal") pendingSharedStepUp = null;
   if (closing === "reverify-password-modal") {
     if (pendingCadenceAfterReverify !== null && byId("pref-master-password-cadence")) {
@@ -1933,6 +2149,8 @@ byId("notice-close").addEventListener("click", clearNotices);
 byId("show-unlock").addEventListener("click", () => selectAuthMode("unlock"));
 byId("show-init").addEventListener("click", () => selectAuthMode("init"));
 byId("retry-daemon").addEventListener("click", refreshStatus);
+byId("degraded-retry-daemon").addEventListener("click", refreshStatus);
+byId("degraded-discard-draft").addEventListener("click", discardDraftAndExitDegradedWorkspace);
 byId("show-password-unlock").addEventListener("click", () => {
   showMasterPassword = true;
   renderAuth();
@@ -2095,14 +2313,30 @@ async function lockWorkspace(requireMasterPassword = false) {
   closeVaultSwitcherMenu();
   exitCompactWindowIfNeeded();
   try {
+    const hard = requireMasterPassword || !inspection?.biometric_enrolled || Boolean(desktopPreferences.lock_requires_password);
     await invoke("lock_vault", {
-      hard: requireMasterPassword || !inspection?.biometric_enrolled || Boolean(desktopPreferences.lock_requires_password),
+      hard,
       requireMasterPassword
     });
+    sessionState = hard ? "cold_locked" : "soft_locked";
     scrubAllSecrets();
+    closeAllModals(true);
+    byId("vault-switcher").hidden = true;
+    byId("sidebar-preferences").hidden = true;
+    byId("navigation").hidden = true;
+    byId("state-label").textContent = "Locked";
+    byId("state-dot").style.background = "#edb163";
+    byId("lock-button").hidden = true;
+    if (byId("header-lock-group")) byId("header-lock-group").hidden = true;
+    if (byId("require-password-lock-button")) byId("require-password-lock-button").hidden = true;
+    byId("sidebar-lock").hidden = true;
     showMasterPassword = requireMasterPassword;
+    selectAuthMode("unlock");
+    showView("auth", true);
+    byId("auth-tabs").hidden = windowRole !== "main";
     await inspectSelectedProfile();
-    await refreshStatus();
+    renderAuth();
+    refreshStatus();
   } catch (error) { notify(friendlyError(error), true); }
 }
 
@@ -2887,7 +3121,13 @@ byId("save-recovery-png").addEventListener("click", async () => {
     button.disabled = false;
   }
 });
-byId("finish-recovery-preview").addEventListener("click", () => closeModal());
+byId("finish-recovery-preview").addEventListener("click", async () => {
+  const needsFinalize = pendingRotatedKitNeedsFinalize;
+  closeModal();
+  if (needsFinalize && sessionState === "unlocked") {
+    await finalizeRotatedRecoveryKitIfNeeded();
+  }
+});
 
 function normalizedRecoveryCode(value) {
   let upper = value.trim().toUpperCase();
@@ -3480,6 +3720,7 @@ async function copyItemSecret(id, field, label) {
     const countdown = await invoke("copy_item_secret", { id, field });
     startClipboardCountdown(countdown);
     notify(`${label}. Clipboard clears in ${countdown.clear_after_secs} seconds.`);
+    checkVelocityAfterSecretAccess();
     return true;
   } catch (error) { notify(friendlyError(error), true); return false; }
 }
@@ -3515,6 +3756,7 @@ async function copyTotpFor(id) {
   try {
     const snapshot = await invoke("generate_totp", { id });
     await copy_secret(snapshot.code, `2FA code copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
+    checkVelocityAfterSecretAccess();
   } catch (error) { notify(friendlyError(error), true); }
 }
 
@@ -3616,6 +3858,7 @@ function inspectorField(label, options = {}) {
       const generation = detailGeneration;
       try {
         const secret = await invoke("reveal_item_secret", { id: itemId, field: options.field });
+        checkVelocityAfterSecretAccess();
         if (generation !== detailGeneration || currentItem?.id !== itemId || sessionState !== "unlocked") return;
         revealedInspectorFields.set(options.fieldKey, secret);
         value.textContent = secret;
@@ -4289,16 +4532,27 @@ function renderHomeAdvisories() {
     actions.append(
       makeButton("Review Affected Items…", () => openHarvestIncidentModal(preferredIncident), "danger")
     );
-    if (incidents.length === 1) {
-      actions.append(
-        makeButton("Acknowledge", async () => {
-          try {
-            await invoke("acknowledge_harvest_incident", { incidentId: latest.incident_id });
-            await refreshStatus();
-          } catch (error) { notify(friendlyError(error), true); }
-        }, "secondary")
-      );
-    }
+    card.append(copy, actions);
+    cards.push(card);
+  }
+
+  if (currentStatus.pending_recovery_kit_rotation) {
+    const card = document.createElement("article");
+    card.className = "advisory-card advisory-warning";
+    const copy = document.createElement("div");
+    const badge = document.createElement("span");
+    badge.className = "advisory-pill warn-pill";
+    badge.textContent = "RECOVERY KIT CONFIRMATION";
+    const heading = document.createElement("strong");
+    heading.textContent = "Confirm and save your rotated CYQ1 Recovery Kit";
+    const detail = document.createElement("p");
+    detail.textContent = "Your vault rotated to a new blind sync channel. View and confirm your new CYQ1 Recovery Kit before Coyote removes the superseded sync folder.";
+    copy.append(badge, heading, detail);
+    const actions = document.createElement("div");
+    actions.className = "advisory-actions";
+    actions.append(
+      makeButton("Verify & View New CYQ1 Kit…", () => openPendingRotatedRecoveryKitModal(), "primary")
+    );
     card.append(copy, actions);
     cards.push(card);
   }
@@ -4481,7 +4735,7 @@ function renderHarvestIncidentDetail(incident) {
 
 function openHarvestIncidentModal(incident) {
   if (!incident) return;
-  openModal("harvest-incident-modal");
+  openModal("harvest-incident-modal", "harvest-incident-form");
   renderHarvestIncidentDetail(incident);
 }
 
@@ -5652,6 +5906,10 @@ function syncIntegrationsFormVisibility() {
     ? integrationCapabilities.supported_account_modes
     : ["Disabled", "PublicDefault", "Byok"];
   byId("pref-hibp-byok-fields").hidden = !(accMode === "Byok" && supportedAccount.includes("Byok"));
+  if (byId("pref-hibp-privacy-disclosure")) {
+    byId("pref-hibp-privacy-disclosure").textContent = breachPrivacyDisclosureText(pwdSource, accMode);
+  }
+  updateLookoutPrivacyDisclosure();
 }
 
 function renderIntegrationCapabilities(caps) {
@@ -6293,11 +6551,13 @@ byId("step-up-lookout-form").addEventListener("submit", async (event) => {
   const useBio = stepUpAuthMode === "biometric" && canUseBiometricStepUp();
   await runStepUpModalAction("lookout", useBio, "Scanning vault…", () => executeLookoutScan(useBio));
 });
-byId("acknowledge-incident-button").addEventListener("click", async () => {
+byId("harvest-incident-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
   if (!activeIncidentId) return;
   const targetId = activeIncidentId;
-  try {
-    await invoke("acknowledge_harvest_incident", { incidentId: targetId });
+  await runForm(event.target, "Verifying Master Password…", async () => {
+    await invoke("acknowledge_harvest_incident", { incidentId: targetId, ...currentAuthArgs() });
+    byId("current-password").value = "";
     await refreshStatus();
     const remaining = currentStatus?.unacknowledged_harvest_incidents || [];
     if (remaining.length > 0 && activeModal === "harvest-incident-modal") {
@@ -6307,7 +6567,7 @@ byId("acknowledge-incident-button").addEventListener("click", async () => {
       closeModal();
       notify("Security incident acknowledged.");
     }
-  } catch (error) { notify(friendlyError(error), true); }
+  });
 });
 byId("export-vault-open").addEventListener("click", openExportVaultModal);
 byId("export-format").addEventListener("change", syncExportModalFormat);
@@ -6918,9 +7178,18 @@ async function compactNowDataFolder() {
 
 async function refreshWorkspaceFromBackground() {
   if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
   const editing = !byId("item-form").hidden;
   const selectedId = currentItem?.id;
-  await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshPersonalFolders()]);
+  try {
+    await Promise.all([refreshItems(), refreshFiles(), refreshFolders(), refreshPersonalFolders()]);
+  } catch (error) {
+    if (epoch === workspaceEpoch && sessionState === "unlocked") {
+      handleTransientWorkspaceFailure(error);
+    }
+    return;
+  }
+  if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
   if (!editing && selectedId && !byId("inspector-content").hidden) {
     const summary = allItems.find((entry) => entry.id === selectedId);
     const inMatchingScope = summary && ((activeScope.kind === "trash") === (summary.trashed_at_unix != null));
@@ -7162,13 +7431,24 @@ byId("connect-vault-form").addEventListener("submit", async (event) => {
 });
 
 byId("view-recovery-kit").addEventListener("click", () => {
+  if (currentStatus?.pending_recovery_kit_rotation) {
+    openPendingRotatedRecoveryKitModal();
+    return;
+  }
+  retrievingPendingRotatedKit = false;
+  byId("recovery-view-title").textContent = "View / Print CYQ1 Recovery Kit";
   openModal("recovery-view-modal", "recovery-view-form");
 });
 byId("recovery-view-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  const pendingMode = retrievingPendingRotatedKit || Boolean(currentStatus?.pending_recovery_kit_rotation);
   await runForm(event.target, "Verifying…", async () => {
-    const response = await invoke("generate_recovery_qr", currentAuthArgs());
-    closeModal();
+    const response = await invoke(
+      pendingMode ? "retrieve_pending_recovery_kit" : "generate_recovery_qr",
+      currentAuthArgs()
+    );
+    closeModal(true);
+    pendingRotatedKitNeedsFinalize = pendingMode;
     showRecoveryKit(response.qr);
   });
 });
@@ -7179,7 +7459,8 @@ byId("recovery-rotate-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   await runForm(event.target, "Rotating CYQ1 Kit…", async () => {
     const response = await invoke("rotate_recovery_kit", { ...currentAuthArgs() });
-    closeModal();
+    closeModal(true);
+    pendingRotatedKitNeedsFinalize = true;
     await Promise.all([refreshProfiles(), refreshStatus()]);
     showRecoveryKit(response.qr);
   });
@@ -7403,6 +7684,9 @@ window.__TAURI__?.event?.listen?.("coyote-open-preferences", () => {
 window.matchMedia?.("(prefers-color-scheme: light)")?.addEventListener?.("change", () => {
   if (desktopPreferences.theme_mode === "system") applyThemeMode("system");
 });
+
+byId("item-form").addEventListener("input", () => { itemFormDirty = true; });
+byId("item-form").addEventListener("change", () => { itemFormDirty = true; });
 
 start();
 window.addEventListener("focus", syncForegroundState);

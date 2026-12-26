@@ -290,12 +290,22 @@ impl ProviderRegistry {
     /// raw dump, free `HIBP` site breach catalog + BYOK `HIBP` account checks, and BYOK
     /// `SimpleLogin` aliases).
     pub fn open_source_defaults() -> Self {
+        Self::with_http_client(Arc::new(http_client::HardenedHttpClient::new()))
+    }
+
+    /// Constructs a [`ProviderRegistry`] using a caller-supplied [`http_client::HardenedHttpClient`].
+    pub fn with_http_client(http_client: Arc<http_client::HardenedHttpClient>) -> Self {
         Self {
-            http_client: Arc::new(http_client::HardenedHttpClient::new()),
+            http_client,
             catalog_cache: Arc::new(hibp::SiteCatalogCache::default()),
             managed_alias_factory: None,
             managed_account_factory: None,
         }
+    }
+
+    /// Returns the total number of outbound HTTP requests attempted by this registry's client.
+    pub fn outbound_request_count(&self) -> usize {
+        self.http_client.outbound_request_count()
     }
 
     /// Injects an optional commercial managed-relay alias provider factory at the binary

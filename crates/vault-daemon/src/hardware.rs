@@ -18,7 +18,9 @@ use coyote_vault_core::{
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig, YubiKeyOtpSlot},
 };
 use rpassword as _;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
+
+use crate::subprocess::{INTERACTIVE_TIMEOUT, NON_INTERACTIVE_TIMEOUT, run_command_with_timeout};
 
 fn is_trusted_ykman_binary(path: &Path) -> bool {
     if !path.is_absolute() {
@@ -186,15 +188,15 @@ impl SystemHardwareProvider {
             return serials.clone();
         }
         let ykman = Self::locate_trusted_ykman()?;
-        let serials = Command::new(ykman)
-            .args(["list", "--serials"])
-            .output()
+        let mut cmd = Command::new(ykman);
+        cmd.args(["list", "--serials"]);
+        let serials = run_command_with_timeout(&mut cmd, None, NON_INTERACTIVE_TIMEOUT)
             .ok()
             .and_then(|output| {
                 if !output.status.success() {
                     return None;
                 }
-                let text = String::from_utf8(output.stdout).ok()?;
+                let text = std::str::from_utf8(output.stdout.as_slice()).ok()?;
                 Some(
                     text.lines()
                         .filter_map(|line| line.trim_ascii().parse().ok())
@@ -259,19 +261,17 @@ impl SystemHardwareProvider {
                 slot.number()
             );
         }
-        let mut output = command
-            .output()
-            .map_err(|_| VaultError::HardwareKey("failed to invoke ykman".into()))?;
-        output.stderr.zeroize();
+        let output =
+            run_command_with_timeout(&mut command, None, INTERACTIVE_TIMEOUT).map_err(|_| {
+                VaultError::HardwareKey("ykman OTP challenge failed or timed out".into())
+            })?;
         if !output.status.success() {
-            output.stdout.zeroize();
             return Err(VaultError::HardwareKey(
                 "ykman OTP challenge failed or timed out".into(),
             ));
         }
-        let stdout = Zeroizing::new(output.stdout);
         let decoded = Zeroizing::new(
-            hex::decode(stdout.as_slice().trim_ascii())
+            hex::decode(output.stdout.as_slice().trim_ascii())
                 .map_err(|_| VaultError::HardwareKey("invalid ykman response".into()))?,
         );
         if decoded.len() != 20 {

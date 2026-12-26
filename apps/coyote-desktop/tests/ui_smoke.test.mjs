@@ -1290,6 +1290,11 @@ function createTauriHarness(doc) {
         };
       case "daemon_status":
       case "ensure_daemon":
+        if (state.pendingDaemonStatusHook) {
+          const hook = state.pendingDaemonStatusHook;
+          state.pendingDaemonStatusHook = null;
+          return hook();
+        }
         return {
           status: {
             state: state.sessionState,
@@ -1313,6 +1318,10 @@ function createTauriHarness(doc) {
             last_sync_error: null,
             update_required_bytes: state.updateRequiredBytes,
             sync_capsule_rekey_pending: false,
+            pending_recovery_kit_rotation:
+              state.sessionState === "unlocked" && Boolean(state.pendingRecoveryKitRotation),
+            recent_secret_targets_in_window:
+              state.sessionState === "unlocked" ? Number(state.recentSecretTargetsInWindow || 0) : 0,
             last_lock_reason: state.lastLockReason || null,
             last_lookout_at_unix: state.sessionState === "unlocked" ? state.lastLookoutAtUnix ?? null : null,
             last_lookout_health_score: state.sessionState === "unlocked" ? state.lastLookoutHealthScore ?? null : null,
@@ -1638,6 +1647,9 @@ function createTauriHarness(doc) {
         state.lookoutScanOverdue = false;
         return {};
       case "acknowledge_harvest_incident":
+        if (!args.currentPassword) {
+          throw new Error("authentication failed or vault data tampered");
+        }
         state.unacknowledgedIncidents = (state.unacknowledgedIncidents || []).filter(
           (entry) => entry.incident_id !== args.incidentId
         );
@@ -1687,7 +1699,16 @@ function createTauriHarness(doc) {
           },
         };
       case "rotate_recovery_kit":
+        state.pendingRecoveryKitRotation = true;
         return { qr: recoveryQr() };
+      case "retrieve_pending_recovery_kit":
+        if (!args.currentPassword) {
+          throw new Error("authentication failed or vault data tampered");
+        }
+        return { qr: recoveryQr() };
+      case "finalize_recovery_kit_rotation":
+        state.pendingRecoveryKitRotation = false;
+        return {};
       case "load_recovery_kit":
         return validCyq1Key;
       case "connect_vault_data_folder":
@@ -2621,7 +2642,9 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   assert.ok(harness.calls.some((call) => call.cmd === "rotate_recovery_kit"));
   assert.equal(byId("recovery-qr-preview-modal").hidden, false);
   byId("finish-recovery-preview").click();
+  await harness.flushAsync();
   assert.equal(byId("recovery-qr-preview-modal").hidden, true);
+  assert.ok(harness.calls.some((call) => call.cmd === "finalize_recovery_kit_rotation"));
 
   // 10. 1Password (.1pux) Dry-Run Preview & Import Modal
   byId("import-1pux-open").click();
@@ -2763,19 +2786,27 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   assert.ok(byId("home-advisories").textContent.includes("1 still awaiting secret rotation"));
   assert.equal(byId("home-advisories").textContent.includes("cold-locked"), false);
 
-  // Open Harvest Incident forensic modal (auto-selects the incident with exposed items), distinguish metadata vs secret exposure, and acknowledge both events
+  // Open Harvest Incident forensic modal (auto-selects the incident with exposed items), distinguish metadata vs secret exposure, and verify human Master Password authentication before acknowledging both events
   byId("home-advisories").querySelector("button.danger").click();
   assert.equal(byId("harvest-incident-modal").hidden, false);
+  assert.equal(
+    Boolean(byId("harvest-incident-form").querySelector("#current-auth-fields")),
+    true,
+    "#current-auth-fields must mount inside #harvest-incident-form"
+  );
   assert.equal(byId("harvest-incident-switcher").hidden, false);
   assert.ok(byId("harvest-incident-list").textContent.includes("Rotate secret"));
   assert.ok(byId("harvest-incident-list").textContent.includes("Details viewed"));
+  byId("current-password").value = "new strong master passphrase";
   byId("acknowledge-incident-button").click();
   await harness.flushAsync();
   assert.equal(byId("harvest-incident-modal").hidden, false);
+  byId("current-password").value = "new strong master passphrase";
   byId("acknowledge-incident-button").click();
   await harness.flushAsync();
   assert.equal(byId("harvest-incident-modal").hidden, true);
-  assert.ok(harness.calls.some((c) => c.cmd === "acknowledge_harvest_incident"));
+  assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+  assert.ok(harness.calls.some((c) => c.cmd === "acknowledge_harvest_incident" && Boolean(c.args.currentPassword)));
   assert.equal(byId("home-advisories").children.length, 1);
 
   // Snooze the 6-month Lookout nudge -> #home-advisories returns to completely hidden
@@ -3560,5 +3591,308 @@ test("clean list rows, 450-item progressive batching, persistent 2FA across refr
   assert.ok(
     byId("unlock-password-required-banner").textContent.includes("Master Password required")
   );
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test("transient_status_failure_preserves_dirty_editor_and_recovers", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  byId("unlock-password").value = "correct horse battery staple";
+  byId("unlock-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("vault-view").hidden, false);
+
+  // Open new Login composer and populate unsaved dirty draft fields
+  byId("new-item").click();
+  byId("item-type-grid").querySelector('[data-new-type="login"]').click();
+  assert.equal(byId("item-form").hidden, false);
+  byId("item-title").value = "Unsaved Production Draft";
+  byId("item-title").dispatchEvent(new DomEvent("input"));
+  byId("item-username").value = "ops@example.org";
+  byId("item-username").dispatchEvent(new DomEvent("input"));
+  byId("item-password").value = "UnsavedDraftSecret!2026";
+  byId("item-password").dispatchEvent(new DomEvent("input"));
+
+  // Transient daemon_status IPC error must NOT destroy the dirty draft or switch to #auth-view
+  harness.state.pendingDaemonStatusHook = () => {
+    throw new Error("Background daemon connection closed unexpectedly. Please try again.");
+  };
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+
+  assert.equal(byId("vault-view").hidden, false);
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-title").value, "Unsaved Production Draft");
+  assert.equal(byId("item-username").value, "ops@example.org");
+  assert.equal(byId("item-password").value, "UnsavedDraftSecret!2026");
+  assert.equal(byId("workspace-degraded-banner").hidden, false);
+  assert.equal(byId("state-label").textContent, "Reconnecting…");
+  assert.equal(byId("degraded-discard-draft").hidden, true);
+
+  // Clicking Retry Now recovers cleanly without touching the dirty editor
+  byId("degraded-retry-daemon").click();
+  await harness.flushAsync();
+  assert.equal(byId("workspace-degraded-banner").hidden, true);
+  assert.equal(byId("state-label").textContent, "Unlocked");
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-title").value, "Unsaved Production Draft");
+  assert.equal(byId("item-password").value, "UnsavedDraftSecret!2026");
+
+  byId("cancel-item").click();
+  assert.equal(byId("item-form").hidden, true);
+});
+
+test("transient_workspace_refresh_failure_does_not_close_security_modal", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  // Open Preferences -> Change Master Password modal
+  byId("header-preferences").click();
+  byId("rotate-password-open").click();
+  assert.equal(byId("rotate-password-modal").hidden, false);
+  assert.equal(Boolean(byId("rotate-password-form").querySelector("#current-auth-fields")), true);
+  byId("current-password").value = "typed-in-progress-password";
+
+  // Simulate background vault_generation bump where list_items fails transiently
+  harness.state.vaultGeneration += 1;
+  harness.state.pendingListItemsHook = () => {
+    throw new Error("temporary IPC read timeout");
+  };
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+
+  assert.equal(byId("rotate-password-modal").hidden, false);
+  assert.equal(Boolean(byId("rotate-password-form").querySelector("#current-auth-fields")), true);
+  assert.equal(byId("current-password").value, "typed-in-progress-password");
+  assert.equal(byId("workspace-degraded-banner").hidden, false);
+
+  // Recovery clears degraded banner while keeping the modal open
+  byId("degraded-retry-daemon").click();
+  await harness.flushAsync();
+  assert.equal(byId("workspace-degraded-banner").hidden, true);
+  assert.equal(byId("rotate-password-modal").hidden, false);
+
+  byId("rotate-password-modal").querySelector("[data-close-modal]").click();
+  assert.equal(byId("rotate-password-modal").hidden, true);
+  assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+});
+
+test("confirmed_lock_during_degraded_state_still_scrubs_everything", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  byId("new-item").click();
+  byId("item-type-grid").querySelector('[data-new-type="login"]').click();
+  byId("item-title").value = "Draft Before Confirmed Lock";
+  byId("item-title").dispatchEvent(new DomEvent("input"));
+  byId("item-password").value = "SecretToScrubOnConfirmedLock!";
+  byId("item-password").dispatchEvent(new DomEvent("input"));
+
+  // Enter degraded state first
+  harness.state.pendingDaemonStatusHook = () => {
+    throw new Error("IPC socket busy");
+  };
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  assert.equal(byId("workspace-degraded-banner").hidden, false);
+  assert.equal(byId("item-password").value, "SecretToScrubOnConfirmedLock!");
+
+  // Daemon now reports confirmed ColdLocked state -> must immediately scrub all secrets and drafts
+  harness.state.sessionState = "cold_locked";
+  byId("degraded-retry-daemon").click();
+  await harness.flushAsync();
+
+  assert.equal(byId("workspace-degraded-banner").hidden, true);
+  assert.equal(byId("auth-view").hidden, false);
+  assert.equal(byId("item-form").hidden, true);
+  assert.equal(byId("item-title").value, "");
+  assert.equal(byId("item-password").value, "");
+  assert.equal(byId("state-label").textContent, "Locked");
+});
+
+test("prolonged_outage_requires_explicit_draft_discard", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  byId("unlock-password").value = "correct horse battery staple";
+  byId("unlock-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+
+  // Select an item and reveal its secret in read-only Inspector first, then check prolonged outage hiding
+  const firstRow = byId("item-list").querySelector(".item-row");
+  assert.ok(firstRow);
+  firstRow.click();
+  await harness.flushAsync();
+  const eyeBtn = byId("inspector-fields").querySelector(".field-eye");
+  assert.ok(eyeBtn);
+  eyeBtn.click();
+  await harness.flushAsync();
+  assert.ok(
+    byId("inspector-fields").textContent.includes("revealed"),
+    "Expected revealed secret in Inspector before prolonged outage"
+  );
+
+  // Trigger 3 consecutive transient daemon_status failures: read-only revealed secret hides on #3!
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    harness.state.pendingDaemonStatusHook = () => {
+      throw new Error("prolonged daemon socket timeout");
+    };
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
+  }
+  assert.equal(
+    byId("inspector-fields").textContent.includes("revealed"),
+    false,
+    "Prolonged outage (>= 3 failures) must hide revealed read-only Inspector secrets"
+  );
+  assert.equal(byId("degraded-discard-draft").hidden, false);
+
+  // Recover, open a dirty draft, then trigger 3 consecutive failures: draft MUST remain until explicit discard!
+  byId("degraded-retry-daemon").click();
+  await harness.flushAsync();
+  assert.equal(byId("workspace-degraded-banner").hidden, true);
+
+  byId("new-item").click();
+  byId("item-type-grid").querySelector('[data-new-type="login"]').click();
+  byId("item-title").value = "Draft Preserved Across Prolonged Outage";
+  byId("item-title").dispatchEvent(new DomEvent("input"));
+  byId("item-password").value = "DraftPasswordStillHere!";
+  byId("item-password").dispatchEvent(new DomEvent("input"));
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    harness.state.pendingDaemonStatusHook = () => {
+      throw new Error("prolonged daemon socket timeout");
+    };
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
+  }
+
+  // Even after 3 failures, draft is NOT auto-discarded; explicit button is required
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-title").value, "Draft Preserved Across Prolonged Outage");
+  assert.equal(byId("item-password").value, "DraftPasswordStillHere!");
+  assert.equal(byId("degraded-discard-draft").hidden, false);
+  assert.ok(byId("degraded-discard-draft").textContent.includes("Discard Unsaved Draft"));
+
+  // Explicit user click discards draft and exits to service recovery screen
+  byId("degraded-discard-draft").click();
+  await harness.flushAsync();
+  assert.equal(byId("item-form").hidden, true);
+  assert.equal(byId("item-title").value, "");
+  assert.equal(byId("item-password").value, "");
+  assert.equal(byId("daemon-error").hidden, false);
+
+  // Retry brings auth screen back cleanly
+  harness.state.sessionState = "cold_locked";
+  byId("retry-daemon").click();
+  await harness.flushAsync();
+  assert.equal(byId("daemon-error").hidden, true);
+});
+
+test("stale_retry_response_cannot_repopulate_locked_workspace", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  byId("unlock-password").value = "correct horse battery staple";
+  byId("unlock-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("vault-view").hidden, false);
+
+  let resolveStaleListItems;
+  harness.state.pendingListItemsHook = () =>
+    new Promise((resolve) => {
+      resolveStaleListItems = resolve;
+    });
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(typeof resolveStaleListItems, "function");
+
+  // Lock the vault while `list_items` is still in flight
+  byId("lock-button").click();
+  await harness.flushAsync();
+  assert.equal(byId("auth-view").hidden, false);
+  assert.equal(byId("item-list").children.length, 0);
+
+  // Resolve the stale in-flight list_items response after lock -> must be dropped by workspaceEpoch
+  resolveStaleListItems({
+    items: [
+      {
+        ...harness.state.items[0],
+        title: "Stale Post-Lock Item Should Never Render",
+      },
+    ],
+  });
+  await harness.flushAsync();
+  assert.equal(byId("auth-view").hidden, false);
+  assert.equal(byId("item-list").children.length, 0);
+  assert.equal(byId("item-list").textContent.includes("Stale Post-Lock Item"), false);
+});
+
+test("online_breach_ui_discloses_prefix_email_and_metadata_behavior", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  byId("unlock-password").value = "correct horse battery staple";
+  byId("unlock-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+
+  // 1. Verify Lookout view inline privacy disclosure across configured offline dump and online k-Anonymity modes
+  document.querySelector('[data-view="lookout"]').click();
+  await harness.flushAsync();
+  const initialLookoutNote = byId("lookout-breach-privacy-note").textContent;
+  assert.ok(initialLookoutNote.includes("Local Lookout scans make zero network requests"));
+
+  // 2. Verify Integrations breach privacy disclosure updates dynamically across modes (and updates Lookout disclosure too)
+  byId("header-preferences").click();
+  await harness.flushAsync();
+  byId("pref-hibp-password-source").value = "online";
+  byId("pref-hibp-password-source").dispatchEvent(new DomEvent("change"));
+  byId("pref-hibp-account-mode").value = "PublicDefault";
+  byId("pref-hibp-account-mode").dispatchEvent(new DomEvent("change"));
+  assert.ok(byId("pref-hibp-privacy-disclosure").textContent.includes("Passwords are never sent"));
+  assert.ok(byId("pref-hibp-privacy-disclosure").textContent.includes("5-hex SHA-1 prefixes"));
+  assert.ok(byId("pref-hibp-privacy-disclosure").textContent.includes("timing"));
+
+  byId("pref-hibp-account-mode").value = "Byok";
+  byId("pref-hibp-account-mode").dispatchEvent(new DomEvent("change"));
+  assert.ok(byId("pref-hibp-privacy-disclosure").textContent.includes("5-hex SHA-1 prefixes"));
+  assert.ok(byId("pref-hibp-privacy-disclosure").textContent.includes("full email addresses"));
+
+  byId("pref-hibp-password-source").value = "raw_dump";
+  byId("pref-hibp-password-source").dispatchEvent(new DomEvent("change"));
+  byId("pref-hibp-account-mode").value = "Disabled";
+  byId("pref-hibp-account-mode").dispatchEvent(new DomEvent("change"));
+  assert.ok(byId("pref-hibp-privacy-disclosure").textContent.includes("Zero-network mode active"));
+
+  // 3. Verify Velocity Guard 7/10 amber slowdown warning banner + pending rotated CYQ1 kit recovery
+  harness.state.recentSecretTargetsInWindow = 7;
+  harness.state.pendingRecoveryKitRotation = true;
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  assert.equal(byId("velocity-warning-banner").hidden, false);
+  assert.ok(byId("velocity-warning-text").textContent.includes("7 of 10 in 10s"));
+
+  assert.equal(byId("home-advisories").hidden, false);
+  assert.ok(byId("home-advisories").textContent.includes("RECOVERY KIT CONFIRMATION"));
+  const confirmKitBtn = [...byId("home-advisories").querySelectorAll("button")].find((b) =>
+    b.textContent.includes("Verify & View New CYQ1 Kit")
+  );
+  assert.ok(confirmKitBtn);
+  confirmKitBtn.click();
+  assert.equal(byId("recovery-view-modal").hidden, false);
+  byId("current-password").value = "correct horse battery staple";
+  byId("recovery-view-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "retrieve_pending_recovery_kit"));
+  assert.equal(byId("recovery-qr-preview-modal").hidden, false);
+  byId("finish-recovery-preview").click();
+  await harness.flushAsync();
+  assert.ok(harness.calls.some((c) => c.cmd === "finalize_recovery_kit_rotation"));
+  assert.equal(harness.state.pendingRecoveryKitRotation, false);
+
+  harness.state.recentSecretTargetsInWindow = 0;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  assert.equal(byId("velocity-warning-banner").hidden, true);
   assert.deepEqual(unhandledRejections, []);
 });

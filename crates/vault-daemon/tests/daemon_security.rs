@@ -4628,6 +4628,11 @@ fn test_compaction_rotates_capsule_and_channel_rotation_separates_pools() {
     .unwrap();
     assert_ne!(new_recovery, old_recovery);
     assert_ne!(new_channel, old_channel);
+    // Two-phase rotation keeps `<old_channel>/` intact until explicit acknowledgment.
+    assert!(shared.join(&old_channel).exists());
+    client
+        .request(&DaemonRequest::FinalizeRecoveryKitRotation)
+        .unwrap();
     assert!(!shared.join(&old_channel).exists());
     assert_eq!(pool.object_paths(&new_channel).unwrap().len(), 8);
     let rotated_item = add_sync_item(&client, "post-rotation");
@@ -5479,6 +5484,10 @@ fn test_immutable_cyq1_password_rotation_and_recovery_rotation_cover_data_folder
         .blind_channel_id
         .clone();
     assert_ne!(new_channel, initial_channel);
+    assert!(shared.join(&initial_channel).exists());
+    client_a
+        .request(&DaemonRequest::FinalizeRecoveryKitRotation)
+        .unwrap();
     assert!(!shared.join(&initial_channel).exists());
 
     let carol = directory.path().join("carol");
@@ -5928,10 +5937,31 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
         .unwrap();
     assert!(rotated_ref.rotated_since_incident);
 
-    // Acknowledge dismisses the homepage incident banner.
+    // Biometric step-up is rejected for acknowledging an anti-harvesting incident; human credentials are required.
+    let Err(bio_reject) = client.request_detailed(&DaemonRequest::AcknowledgeHarvestIncident {
+        incident_id: incident.incident_id,
+        auth: StepUpAuth::Biometric {
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+    }) else {
+        panic!("expected StepUpRequired when acknowledging harvest incident via Biometric");
+    };
+    assert!(matches!(
+        bio_reject,
+        DaemonClientError::Remote {
+            kind: DaemonErrorKind::StepUpRequired,
+            ..
+        }
+    ));
+
+    // Human-credential acknowledgment dismisses the homepage incident banner.
     client
         .request(&DaemonRequest::AcknowledgeHarvestIncident {
             incident_id: incident.incident_id,
+            auth: StepUpAuth::HumanCredentials {
+                credentials: credentials(directory.path()),
+            },
         })
         .unwrap();
     let after_ack = match client.request(&DaemonRequest::Status).unwrap() {
@@ -10133,8 +10163,11 @@ fn screen_lock_autolock_explicit_master_password_lock_and_periodic_cadence_enfor
     let biometric = Arc::new(SimulatedBiometricProvider::new());
     let keychain = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
     let idle = Arc::new(SimulatedIdleProvider::new());
+    let mut cfg = config(dir.path());
+    cfg.idle_probe_interval = Duration::from_millis(20);
+    cfg.autolock_check_interval = Duration::from_millis(20);
     let _server = DaemonServer::start_with_idle_provider(
-        config(dir.path()),
+        cfg,
         biometric.clone(),
         keychain.clone(),
         Arc::new(SimulatedHardwareFactory),
@@ -10171,14 +10204,26 @@ fn screen_lock_autolock_explicit_master_password_lock_and_periodic_cadence_enfor
 
     // 1. OS screen lock auto-locks an unlocked session by default (`lock_on_screen_lock == true`).
     idle.set_screen_locked(true);
-    let locked_by_screen = match client.request(&DaemonRequest::Status).unwrap() {
-        DaemonResponse::Status { ref status } => status.clone(),
-        _ => unreachable!(),
+    let screen_lock_deadline = Instant::now() + Duration::from_secs(3);
+    let locked_by_screen = loop {
+        let status = match client.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => status.clone(),
+            _ => unreachable!(),
+        };
+        if status.state != SessionState::Unlocked {
+            break status;
+        }
+        assert!(
+            Instant::now() < screen_lock_deadline,
+            "expected asynchronous idle probe to observe screen lock and lock session"
+        );
+        thread::sleep(Duration::from_millis(25));
     };
     assert_ne!(locked_by_screen.state, SessionState::Unlocked);
     assert!(locked_by_screen.lock_on_screen_lock);
     assert!(locked_by_screen.last_lock_reason.is_none());
     idle.set_screen_locked(false);
+    thread::sleep(Duration::from_millis(80));
 
     // Biometric unlock works after normal screen-lock auto-lock because periodic cadence has not expired.
     client
@@ -10199,6 +10244,7 @@ fn screen_lock_autolock_explicit_master_password_lock_and_periodic_cadence_enfor
         })
         .unwrap();
     idle.set_screen_locked(true);
+    thread::sleep(Duration::from_millis(100));
     let still_unlocked = match client.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => status.clone(),
         _ => unreachable!(),
@@ -10206,6 +10252,7 @@ fn screen_lock_autolock_explicit_master_password_lock_and_periodic_cadence_enfor
     assert_eq!(still_unlocked.state, SessionState::Unlocked);
     assert!(!still_unlocked.lock_on_screen_lock);
     idle.set_screen_locked(false);
+    thread::sleep(Duration::from_millis(80));
 
     // 2. Explicit `LockRequireMasterPassword` blocks both soft-resume and cold `UnlockWithBiometric`.
     client

@@ -13,6 +13,18 @@
 //! - Every human and YubiKey slot permanently requires the 512-bit (`.key`) Device Key, and `.key`
 //!   paths resolving inside any Vault Data Folder are strictly rejected.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+    )
+)]
+
 #[cfg(feature = "kdbx-import")]
 mod import_kdbx;
 
@@ -2215,7 +2227,24 @@ fn validate_sync_root_cli(cli: &Cli, directory: &Path) -> anyhow::Result<PathBuf
     )?)
 }
 
+fn drain_cli_vault_warning(vault: &mut Vault) {
+    if let Some(warning) = vault.take_maintenance_warning() {
+        eprintln!("Warning: committed locally; post-commit maintenance deferred ({warning})");
+    }
+}
+
 fn flush_cli_mutation_to_data_dir(session: &mut Session) -> anyhow::Result<()> {
+    drain_cli_vault_warning(&mut session.vault);
+    if let Err(error) = flush_cli_mutation_to_data_dir_inner(session) {
+        eprintln!(
+            "Warning: committed locally; Vault Data Folder sync deferred until 'coyote sync' ({error})"
+        );
+    }
+    drain_cli_vault_warning(&mut session.vault);
+    Ok(())
+}
+
+fn flush_cli_mutation_to_data_dir_inner(session: &mut Session) -> anyhow::Result<()> {
     let transport = BlindSyncPool::new(session.profile.data_dir.clone())?;
     let state = session.vault.sync_state()?;
     let channel_hex = state.channel.blind_channel_id_hex()?;
@@ -2975,6 +3004,13 @@ fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
                 "Rotated Recovery Kit and blind sync channel: {}",
                 profile.blind_channel_id
             );
+            let _ = std::io::stdout().flush();
+            if let Err(error) = client.request_detailed(&DaemonRequest::FinalizeRecoveryKitRotation)
+            {
+                eprintln!(
+                    "Warning: new Recovery Kit is active; superseded sync folder cleanup deferred ({error})"
+                );
+            }
         } else {
             let _ = profile;
             bail!("unexpected recovery kit rotation response from daemon");
@@ -2992,7 +3028,7 @@ fn rotate_recovery_standalone_with_password(
     let mut session = unlock_session_with_password(cli, current_password)?;
     cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
     let root = validate_sync_root_cli(cli, &session.profile.data_dir)?;
-    let rotation = session.vault.rotate_recovery_kit(
+    let prepared = session.vault.prepare_recovery_kit_rotation(
         UnlockFactors {
             master_password: &session.master_password,
             keyfile_factor: &session.keyfile_factor,
@@ -3004,54 +3040,96 @@ fn rotate_recovery_standalone_with_password(
         },
         coyote_vault_core::sync::BootstrapKdfProfile::Production,
     )?;
-    let channel_secrets = session.vault.sync_state()?.channel.clone();
-    let object_bytes = channel_secrets.object_bytes;
+    let object_bytes = prepared.channel_secrets.object_bytes;
     let transport = BlindSyncPool::new(root)?;
-    transport.write_object_for_bytes(
-        &rotation.new_channel_id_hex,
-        &rotation.capsule,
-        object_bytes,
-    )?;
-    let checkpoint = session.vault.export_sync_checkpoint(&[])?;
-    for blob in &checkpoint.blobs {
-        transport.write_cas_blob(&rotation.new_channel_id_hex, &blob.frame, &channel_secrets)?;
+    let publish_outcome = (|| -> anyhow::Result<_> {
+        transport.write_object_for_bytes(
+            &prepared.new_channel_id_hex,
+            &prepared.capsule,
+            object_bytes,
+        )?;
+        for blob in &prepared.checkpoint.blobs {
+            transport.write_cas_blob(
+                &prepared.new_channel_id_hex,
+                &blob.frame,
+                &prepared.channel_secrets,
+            )?;
+        }
+        for frame in &prepared.checkpoint.frames {
+            transport.write_object_for_bytes(&prepared.new_channel_id_hex, frame, object_bytes)?;
+        }
+        let mut new_structured = BTreeSet::new();
+        new_structured.insert(prepared.capsule.id);
+        new_structured.extend(prepared.checkpoint.token.object_ids.iter().copied());
+        new_structured.extend(prepared.checkpoint.blobs.iter().map(|b| b.frame.id));
+        Ok(transport.ensure_pool_quantized(
+            &prepared.new_channel_id_hex,
+            &new_structured,
+            &BTreeSet::new(),
+            object_bytes,
+        )?)
+    })();
+    let maintenance = match publish_outcome {
+        Ok(maintenance) => maintenance,
+        Err(error) => {
+            if prepared.new_channel_id_hex != prepared.old_channel_id_hex {
+                let _ = transport.purge_channel(&prepared.new_channel_id_hex);
+            }
+            return Err(error);
+        }
+    };
+    let new_channel_id_hex = prepared.new_channel_id_hex.clone();
+    let old_channel_id_hex = prepared.old_channel_id_hex.clone();
+    let recovery_qr = match session
+        .vault
+        .commit_recovery_kit_rotation(prepared, &maintenance.created)
+    {
+        Ok(qr) => qr,
+        Err(error) => {
+            if new_channel_id_hex != old_channel_id_hex {
+                let _ = transport.purge_channel(&new_channel_id_hex);
+            }
+            return Err(error.into());
+        }
+    };
+    drain_cli_vault_warning(&mut session.vault);
+    display_recovery_kit(cli, Some(&session.profile.data_dir), &recovery_qr, None)?;
+    println!("Rotated Recovery Kit and blind sync channel: {new_channel_id_hex}");
+    let _ = std::io::stdout().flush();
+
+    match VaultProfileRegistry::load(&state_dir) {
+        Ok(mut registry) => {
+            registry.update_channel(&session.profile.profile_id, new_channel_id_hex.clone());
+            if let Err(error) = registry.save(&state_dir) {
+                eprintln!(
+                    "Warning: new Recovery Kit is active; profile registry metadata will self-heal automatically ({error})"
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "Warning: new Recovery Kit is active; profile registry metadata will self-heal automatically ({error})"
+            );
+        }
     }
-    for frame in &checkpoint.frames {
-        transport.write_object_for_bytes(&rotation.new_channel_id_hex, frame, object_bytes)?;
+    if old_channel_id_hex != new_channel_id_hex {
+        match transport.purge_channel(&old_channel_id_hex) {
+            Ok(()) => {
+                let _ = session
+                    .vault
+                    .clear_pending_recovery_rotation(Some(&old_channel_id_hex));
+                drain_cli_vault_warning(&mut session.vault);
+            }
+            Err(error) => {
+                eprintln!(
+                    "Warning: new Recovery Kit is active; superseded sync folder cleanup deferred ({error})"
+                );
+            }
+        }
+    } else {
+        let _ = session.vault.clear_pending_recovery_rotation(None);
+        drain_cli_vault_warning(&mut session.vault);
     }
-    session.vault.commit_sync_checkpoint(&checkpoint)?;
-    if let Some(pending) = session.vault.pending_sync_capsule()? {
-        session.vault.commit_pending_sync_capsule(&pending)?;
-    }
-    let structured = session.vault.sync_structured_object_ids()?;
-    transport.quantize_pool_for_vault(
-        &mut session.vault,
-        &rotation.new_channel_id_hex,
-        &structured,
-        object_bytes,
-    )?;
-    let mut registry = VaultProfileRegistry::load(&state_dir)?;
-    registry.update_channel(
-        &session.profile.profile_id,
-        rotation.new_channel_id_hex.clone(),
-    );
-    registry.save(&state_dir)?;
-    if rotation.old_channel_id_hex != rotation.new_channel_id_hex {
-        transport.purge_channel(&rotation.old_channel_id_hex)?;
-        session
-            .vault
-            .forget_sync_local_chaff_channel(&rotation.old_channel_id_hex)?;
-    }
-    display_recovery_kit(
-        cli,
-        Some(&session.profile.data_dir),
-        &rotation.recovery_qr,
-        None,
-    )?;
-    println!(
-        "Rotated Recovery Kit and blind sync channel: {}",
-        rotation.new_channel_id_hex
-    );
     Ok(())
 }
 
@@ -3987,6 +4065,16 @@ where
         },
         updated,
     )?;
+    if let Ok(state) = session.vault.security_state()
+        && let Ok(mut reg) = VaultProfileRegistry::load(&state_dir)
+    {
+        reg.set_master_password_schedule(
+            &session.profile.profile_id,
+            Some(state.master_password_due_at_unix()),
+            false,
+        );
+        let _ = reg.save(&state_dir);
+    }
     flush_cli_mutation_to_data_dir(&mut session)?;
     let fingerprint_after = session.vault.public_key().short_fingerprint();
     if fingerprint_before != fingerprint_after {
@@ -4466,7 +4554,10 @@ fn zero_wipe_and_remove(path: &Path) {
         let mut remaining = len;
         while remaining > 0 {
             let chunk = remaining.min(zeros.len());
-            if file.write_all(&zeros[..chunk]).is_err() {
+            let Some(slice) = zeros.get(..chunk) else {
+                break;
+            };
+            if file.write_all(slice).is_err() {
                 break;
             }
             remaining -= chunk;
@@ -6715,5 +6806,92 @@ mod daemon_path_tests {
         assert!(relative.ends_with("coyote.key"));
         let absolute = std::env::current_dir().unwrap().join("custom.vault");
         assert_eq!(super::absolute_path(&absolute), absolute);
+    }
+
+    #[test]
+    fn standalone_flush_and_two_phase_recovery_rotation_handle_post_commit_warnings_cleanly() {
+        use std::sync::Arc;
+
+        use coyote_vault_core::failpoints::{CoreFailpoint, FailpointAction, install_failpoint};
+        use coyote_vault_daemon::{
+            DaemonClient, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
+            VaultProfileRegistry, biometrics::SimulatedBiometricProvider,
+            protocol::SensitiveString,
+        };
+        use secrecy::SecretString;
+        use tempfile::TempDir;
+
+        let directory = TempDir::new().unwrap();
+        let runtime_dir = directory.path().join("rt");
+        let state_dir = directory.path().join("state");
+        let data_dir = directory.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let keyfile_path = directory.path().join("device.key");
+
+        let mut config = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+        config.set_kdf_costs(19_456, 3, 4).unwrap();
+        let mut server =
+            DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+        let client = DaemonClient::connect(&runtime_dir).unwrap();
+        let (profile_id, old_channel) = match client
+            .request(&DaemonRequest::CreateVault {
+                display_name: "Standalone CLI Resilience".into(),
+                data_dir: data_dir.clone(),
+                master_password: SensitiveString::new("standalone-resilience-passphrase!"),
+                label: "primary".into(),
+                keyfile_path: Some(keyfile_path.clone()),
+                remember_in_keychain: false,
+                enroll_biometric: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultCreated { ref profile, .. } => {
+                (profile.profile_id, profile.blind_channel_id.clone())
+            }
+            _ => unreachable!(),
+        };
+        server.stop();
+
+        let cli = super::Cli {
+            profile: Some(profile_id.to_string()),
+            cache_path: None,
+            key_file: vec![keyfile_path],
+            yubikey: false,
+            yubikey_serial: None,
+            fido2_pin_stdin: false,
+            target_slot_id: None,
+            runtime_dir: Some(runtime_dir),
+            state_dir: Some(state_dir.clone()),
+            command: super::Command::RotateRecoveryKit,
+        };
+
+        // Install a post-commit WAL checkpoint failpoint and run standalone two-phase recovery rotation:
+        // must still succeed, commit the new channel, purge `old_channel`, and update `profiles.json`!
+        let cache_db = VaultProfileRegistry::load(&state_dir)
+            .unwrap()
+            .get(&profile_id)
+            .unwrap()
+            .cache_vault_path
+            .clone();
+        let _guard = install_failpoint(
+            Some(cache_db),
+            CoreFailpoint::WalCheckpoint,
+            FailpointAction::IoErrorAlways("synthetic CLI post-commit checkpoint failure"),
+        );
+
+        super::rotate_recovery_standalone_with_password(
+            &cli,
+            SecretString::from("standalone-resilience-passphrase!".to_owned()),
+        )
+        .unwrap();
+
+        let updated = VaultProfileRegistry::load(&state_dir)
+            .unwrap()
+            .get(&profile_id)
+            .unwrap()
+            .clone();
+        assert_ne!(updated.blind_channel_id, old_channel);
+        assert!(data_dir.join(&updated.blind_channel_id).is_dir());
+        assert!(!data_dir.join(&old_channel).exists());
     }
 }

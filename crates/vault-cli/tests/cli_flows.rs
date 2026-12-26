@@ -1052,3 +1052,94 @@ fn explicit_profile_b_export_and_lookout_switch_from_unlocked_profile_a() {
         _ => unreachable!(),
     }
 }
+
+#[test]
+fn cli_add_after_checkpoint_failure_does_not_duplicate_on_retry() {
+    use coyote_vault_core::failpoints::{CoreFailpoint, FailpointAction, install_failpoint};
+    use coyote_vault_daemon::{
+        DaemonClient, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
+        VaultProfileRegistry, biometrics::SimulatedBiometricProvider, protocol::SensitiveString,
+    };
+    use std::sync::Arc;
+
+    let directory = TempDir::new().unwrap();
+    let state = directory.path().join("state");
+    let runtime = directory.path().join("rt");
+    let data_dir = directory.path().join("data");
+    let key_path = directory.path().join("device.key");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let mut cfg = ServerConfig::new(runtime.clone(), state.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 3, 4).unwrap();
+    let mut server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = DaemonClient::connect(&runtime).unwrap();
+    let profile_id = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "CLI Checkpoint Test".into(),
+            data_dir,
+            master_password: SensitiveString::new("cli-checkpoint-passphrase!"),
+            label: "primary".into(),
+            keyfile_path: Some(key_path),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+
+    let cache_db = VaultProfileRegistry::load(&state)
+        .unwrap()
+        .get(&profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    let _guard = install_failpoint(
+        Some(cache_db),
+        CoreFailpoint::WalCheckpoint,
+        FailpointAction::IoErrorAlways("synthetic post-commit WAL checkpoint failure"),
+    );
+
+    // Invoke `coyote add --type ssh-key --generate-ssh-key`: must succeed cleanly and output the
+    // committed UUID despite the post-commit checkpoint failure so callers never retry and duplicate!
+    let add_out = Command::new(binary())
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .args([
+            "add",
+            "--title",
+            "CLI Checkpoint Resilient SSH Key",
+            "--item-type",
+            "ssh-key",
+            "--generate-ssh-key",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "coyote add must succeed after SQLite commit even when post-commit checkpoint warns: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let first_line = String::from_utf8_lossy(&add_out.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let created_id = uuid::Uuid::parse_str(&first_line).expect("expected printed item UUID");
+
+    match client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, created_id);
+        }
+        _ => unreachable!(),
+    }
+    server.stop();
+}

@@ -161,7 +161,7 @@ pub(super) fn delete_system(
 mod platform {
     use std::process::Command;
 
-    use zeroize::Zeroize;
+    use crate::subprocess::{NON_INTERACTIVE_TIMEOUT, run_command_with_timeout};
 
     use super::*;
 
@@ -197,16 +197,12 @@ mod platform {
     }
 
     pub fn delete(_provider: &SystemKeychainProvider, locator_id: &str) -> Result<(), VaultError> {
-        let exists = Command::new("/usr/bin/security")
+        let mut find_cmd = Command::new("/usr/bin/security");
+        find_cmd
             .args(["find-generic-password", "-s", DISTRESS_PEPPER_SERVICE, "-a"])
-            .arg(locator_id)
-            .output()
-            .is_ok_and(|mut output| {
-                let ok = output.status.success();
-                output.stdout.zeroize();
-                output.stderr.zeroize();
-                ok
-            });
+            .arg(locator_id);
+        let exists = run_command_with_timeout(&mut find_cmd, None, NON_INTERACTIVE_TIMEOUT)
+            .is_ok_and(|output| output.status.success());
         if exists {
             let _ = super::super::command_output(
                 Command::new("/usr/bin/security")

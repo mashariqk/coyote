@@ -30,13 +30,16 @@ pub const DAEMON_PROTOCOL_REVISION: u32 = 1;
 /// Maximum long-poll wait duration accepted by `WatchVaultActivity` (`25` seconds).
 pub const MAX_ACTIVITY_WATCH_TIMEOUT_MS: u64 = 25_000;
 
-/// Non-secret vault activity counter snapshot driving the `2s` system-tray amber ring sweep.
+/// Non-secret vault activity counter snapshot driving the `2s` system-tray amber ring sweep
+/// and `7/10` rapid-access slowdown warnings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivitySnapshotView {
     pub unlocked: bool,
     pub seq: u64,
     pub locked_by_harvest_guard: bool,
+    #[serde(default)]
+    pub recent_secret_targets_in_window: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +130,14 @@ pub struct DaemonStatus {
     /// Unlocked-only flag (`true` when `<= 2` days remain before Master Password re-authentication).
     #[serde(default)]
     pub master_password_warning_due: bool,
+    /// Unlocked-only count (`0..=9`) of distinct secret-bearing targets accessed in the current
+    /// anti-harvesting window (`0` when locked).
+    #[serde(default)]
+    pub recent_secret_targets_in_window: u8,
+    /// Unlocked-only flag indicating a rotated CYQ1 Recovery Kit is awaiting confirmation and
+    /// superseded-channel cleanup (`false` when locked).
+    #[serde(default)]
+    pub pending_recovery_kit_rotation: bool,
 }
 
 /// Pre-authentication unlock capability inspection for a registered Vault Profile.
@@ -136,6 +147,8 @@ pub struct VaultInspectionView {
     pub profile_id: Option<Uuid>,
     pub display_name: Option<String>,
     pub data_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub data_dir_accessible: bool,
     pub vault_exists: bool,
     pub valid_vault: bool,
     pub biometric_available: bool,
@@ -1013,6 +1026,7 @@ pub enum DaemonRequest {
     SnoozeLookoutNudge,
     AcknowledgeHarvestIncident {
         incident_id: Uuid,
+        auth: StepUpAuth,
     },
     ExportVaultToPath {
         auth: StepUpAuth,
@@ -1066,6 +1080,10 @@ pub enum DaemonRequest {
     RotateRecoveryKit {
         current: FactorCredentials,
     },
+    RetrievePendingRecoveryKit {
+        current: FactorCredentials,
+    },
+    FinalizeRecoveryKitRotation,
     CompactDataDirectory,
     CompactTombstones {
         max_age_ms: u64,
@@ -1511,6 +1529,7 @@ impl Drop for DaemonRequest {
             }
             Self::ClearDistressPin { current }
             | Self::RotateRecoveryKit { current }
+            | Self::RetrievePendingRecoveryKit { current }
             | Self::ReverifyMasterPassword { current } => current.zeroize(),
             Self::SetMasterPasswordCadence { current, .. } => {
                 current.zeroize();
@@ -1546,6 +1565,7 @@ impl Drop for DaemonRequest {
                 step_up_auth.zeroize();
             }
             Self::AuditLookout { auth } => auth.zeroize(),
+            Self::AcknowledgeHarvestIncident { auth, .. } => auth.zeroize(),
             Self::ExportVaultToPath {
                 auth,
                 kdbx_password,
@@ -1615,7 +1635,6 @@ impl Drop for DaemonRequest {
             | Self::ListPersonalFolders
             | Self::DeletePersonalFolder { .. }
             | Self::SnoozeLookoutNudge
-            | Self::AcknowledgeHarvestIncident { .. }
             | Self::CopyItemSecret { .. }
             | Self::RevealItemSecret { .. }
             | Self::TrashItem { .. }
@@ -1625,6 +1644,7 @@ impl Drop for DaemonRequest {
             | Self::EmptyTrash
             | Self::SetItemFavorite { .. }
             | Self::Import1PuxFromPath { .. }
+            | Self::FinalizeRecoveryKitRotation
             | Self::CompactDataDirectory
             | Self::CompactTombstones { .. }
             | Self::WatchVaultActivity { .. }

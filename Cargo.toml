@@ -19,7 +19,7 @@ rust-version = "1.89"
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
-blake3 = { version = "1.8", default-features = false, features = ["std", "pure", "zeroize"] }
+blake3 = { version = "1.8", default-features = false, features = ["std", "zeroize"] }
 hkdf = "0.13"
 sha2 = { version = "0.11", features = ["zeroize"] }
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem1024"] }

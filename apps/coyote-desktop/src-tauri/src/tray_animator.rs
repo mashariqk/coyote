@@ -224,19 +224,26 @@ fn blend_over(dst: &mut [u8; 4], src_rgb: [u8; 3], src_alpha: f32) {
     if sa <= 0.0 {
         return;
     }
-    let da = f32::from(dst[3]) / 255.0;
+    let [dr, dg, db, da_byte] = *dst;
+    let [sr, sg, sb] = src_rgb;
+    let da = f32::from(da_byte) / 255.0;
     let out_a = sa + da * (1.0 - sa);
     if out_a <= 1e-5 {
         *dst = [0, 0, 0, 0];
         return;
     }
-    for ch in 0..3 {
-        let sc = f32::from(src_rgb[ch]) / 255.0;
-        let dc = f32::from(dst[ch]) / 255.0;
+    let blend_channel = |sc_byte: u8, dc_byte: u8| -> u8 {
+        let sc = f32::from(sc_byte) / 255.0;
+        let dc = f32::from(dc_byte) / 255.0;
         let out_c = (sc * sa + dc * da * (1.0 - sa)) / out_a;
-        dst[ch] = (out_c * 255.0).round().clamp(0.0, 255.0) as u8;
-    }
-    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        (out_c * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    *dst = [
+        blend_channel(sr, dr),
+        blend_channel(sg, dg),
+        blend_channel(sb, db),
+        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+    ];
 }
 
 fn render_tray_rgba(monochrome_template: bool, draw_slate_badge: bool, ring: RingMode) -> Vec<u8> {

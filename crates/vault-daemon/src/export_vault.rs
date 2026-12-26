@@ -1086,8 +1086,14 @@ impl KdbxXmlWriter {
         digest.copy_from_slice(Sha512::digest(inner_stream_key).as_slice());
         let mut key = Zeroizing::new([0u8; 32]);
         let mut nonce = Zeroizing::new([0u8; 12]);
-        key.copy_from_slice(&digest[0..32]);
-        nonce.copy_from_slice(&digest[32..44]);
+        let key_slice = digest
+            .get(..32)
+            .ok_or(VaultError::Crypto("invalid KDBX stream digest length"))?;
+        let nonce_slice = digest
+            .get(32..44)
+            .ok_or(VaultError::Crypto("invalid KDBX stream digest length"))?;
+        key.copy_from_slice(key_slice);
+        nonce.copy_from_slice(nonce_slice);
         let inner_cipher = ChaCha20::new((&*key).into(), (&*nonce).into());
         Ok(Self {
             xml: Zeroizing::new(String::with_capacity(16_384)),

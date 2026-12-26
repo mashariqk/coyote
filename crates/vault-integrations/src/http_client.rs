@@ -5,8 +5,13 @@
 
 use std::{
     io::Read,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
     time::Duration,
 };
 
@@ -16,7 +21,7 @@ use ureq::{
     http::Uri,
     tls::{TlsConfig, TlsProvider},
     unversioned::{
-        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+        resolver::{ResolvedSocketAddrs, Resolver},
         transport::{DefaultConnector, NextTimeout},
     },
 };
@@ -60,6 +65,10 @@ pub fn is_public_routable_ipv4(ip: Ipv4Addr) -> bool {
     if o0 == 192 && o1 == 0 && (o2 == 0 || o2 == 2) {
         return false;
     }
+    // 192.88.99.0/24 (deprecated 6to4 relay anycast, RFC 7526)
+    if o0 == 192 && o1 == 88 && o2 == 99 {
+        return false;
+    }
     // 192.168.0.0/16 (RFC 1918)
     if o0 == 192 && o1 == 168 {
         return false;
@@ -79,7 +88,10 @@ pub fn is_public_routable_ipv4(ip: Ipv4Addr) -> bool {
     true
 }
 
-/// Returns `true` only for globally routable unicast public IPv6 addresses.
+/// Returns `true` only for globally routable unicast public IPv6 addresses (`2000::/3`),
+/// rejecting NAT64, 6to4 non-public embeddings, IPv4-mapped/compatible private targets,
+/// Teredo/benchmarking/ORCHIDv2 (`2001::/23`), documentation, discard, site-local, ULA,
+/// link-local, and multicast ranges.
 pub fn is_public_routable_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
         return false;
@@ -88,38 +100,64 @@ pub fn is_public_routable_ipv6(ip: Ipv6Addr) -> bool {
         return is_public_routable_ipv4(mapped_v4);
     }
     let [s0, s1, s2, s3, s4, s5, s6, s7] = ip.segments();
-    // ::ffff:0:0/96 or IPv4-compatible ::x.x.x.x
-    if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && (s5 == 0 || s5 == 0xffff) {
-        let v4 = Ipv4Addr::new(
-            (s6 >> 8) as u8,
-            (s6 & 0xff) as u8,
-            (s7 >> 8) as u8,
-            (s7 & 0xff) as u8,
+    // IPv4-compatible `::x.x.x.x` and SIIT IPv4-translated `::ffff:0:x.x.x.x`
+    if s0 == 0
+        && s1 == 0
+        && s2 == 0
+        && s3 == 0
+        && ((s4 == 0 && s5 == 0) || (s4 == 0xffff && s5 == 0))
+    {
+        let _ = (s6, s7);
+        return false;
+    }
+    // NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48` (RFC 6052 / RFC 8215)
+    if s0 == 0x0064 && s1 == 0xff9b && ((s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0) || s2 == 0x0001)
+    {
+        return false;
+    }
+    // Discard-only `100::/64` (RFC 6666)
+    if s0 == 0x0100 && s1 == 0 && s2 == 0 && s3 == 0 {
+        return false;
+    }
+    // fc00::/7 (RFC 4193 unique-local), fe80::/10 (link-local), fec0::/10 (deprecated site-local)
+    if (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80 || (s0 & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    // Require IANA Global Unicast space `2000::/3` (blocks `5f00::/16` SRv6 and reserved space)
+    if (s0 & 0xe000) != 0x2000 {
+        return false;
+    }
+    // `2001::/23` IETF protocol assignments (includes Teredo `2001:0::/32`,
+    // benchmarking `2001:2::/48`, and ORCHIDv2 `2001:20::/28`) and `2001:db8::/32` documentation
+    if s0 == 0x2001 && (s1 <= 0x01ff || s1 == 0x0db8) {
+        return false;
+    }
+    // `2002::/16` 6to4 (RFC 3056): validate embedded 32-bit IPv4 destination
+    if s0 == 0x2002 {
+        let embedded_v4 = Ipv4Addr::new(
+            (s1 >> 8) as u8,
+            (s1 & 0xff) as u8,
+            (s2 >> 8) as u8,
+            (s2 & 0xff) as u8,
         );
-        return is_public_routable_ipv4(v4);
+        return is_public_routable_ipv4(embedded_v4);
     }
-    // fc00::/7 (RFC 4193 unique-local)
-    if (s0 & 0xfe00) == 0xfc00 {
-        return false;
-    }
-    // fe80::/10 (link-local)
-    if (s0 & 0xffc0) == 0xfe80 {
-        return false;
-    }
-    // 2001:db8::/32 (documentation)
-    if s0 == 0x2001 && s1 == 0x0db8 {
-        return false;
-    }
-    true
+    // `3fff::/20` documentation prefix (RFC 9637)
+    !(s0 == 0x3fff && (s1 & 0xf000) == 0)
 }
 
 /// Checks whether `ip` is globally routable (blocking loopback, RFC 1918, RFC 4193, link-local,
-/// cloud IMDS `169.254.169.254`, CGNAT, and multicast/reserved space).
+/// cloud IMDS `169.254.169.254`, CGNAT, NAT64, non-public 6to4, and multicast/reserved space).
 pub fn is_public_routable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_routable_ipv4(v4),
         IpAddr::V6(v6) => is_public_routable_ipv6(v6),
     }
+}
+
+/// Alias of [`is_public_routable_ip`] verifying global public routability across IPv4 and IPv6.
+pub fn is_publicly_routable_ip(ip: IpAddr) -> bool {
+    is_public_routable_ip(ip)
 }
 
 /// Validates and normalizes an HTTPS base URL (`https://host[:port][/base]`), stripping trailing
@@ -253,21 +291,89 @@ pub fn normalize_custom_https_base_url(raw: &str) -> Result<String, IntegrationE
         .to_owned())
 }
 
-/// Custom DNS resolver enforcing Coyote's SSRF IP blocklist at connection time so DNS rebinding
-/// between validation and socket connect cannot reach loopback, link-local, or RFC 1918/4193 hosts.
-#[derive(Debug, Default)]
+type HostLookupFn = Arc<dyn Fn(&str, u16) -> Result<Vec<SocketAddr>, std::io::Error> + Send + Sync>;
+
+fn system_dns_lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, std::io::Error> {
+    (host, port).to_socket_addrs().map(Iterator::collect)
+}
+
+/// Custom DNS resolver enforcing a `<= 5s` resolution deadline and Coyote's SSRF IP blocklist at
+/// connection time so hung `getaddrinfo()` calls or DNS rebinding cannot stall workers or reach
+/// non-public IPv4/IPv6 destinations.
 struct SsrfGuardedResolver {
-    inner: DefaultResolver,
+    lookup: HostLookupFn,
+    max_resolve_timeout: Duration,
+}
+
+impl std::fmt::Debug for SsrfGuardedResolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SsrfGuardedResolver")
+            .field("max_resolve_timeout", &self.max_resolve_timeout)
+            .finish()
+    }
+}
+
+impl Default for SsrfGuardedResolver {
+    fn default() -> Self {
+        Self {
+            lookup: Arc::new(system_dns_lookup),
+            max_resolve_timeout: CONNECT_TIMEOUT,
+        }
+    }
+}
+
+impl SsrfGuardedResolver {
+    fn resolve_with_deadline(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Duration,
+    ) -> Result<Vec<SocketAddr>, ureq::Error> {
+        let stripped = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = stripped.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let lookup = Arc::clone(&self.lookup);
+        let host_owned = stripped.to_owned();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(lookup(&host_owned, port));
+        });
+        match rx.recv_timeout(deadline) {
+            Ok(Ok(addrs)) => Ok(addrs),
+            Ok(Err(io_err)) => Err(ureq::Error::Io(io_err)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "DNS resolution timed out",
+            ))),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ureq::Error::HostNotFound),
+        }
+    }
 }
 
 impl Resolver for SsrfGuardedResolver {
     fn resolve(
         &self,
         uri: &Uri,
-        config: &Config,
+        _config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let resolved = self.inner.resolve(uri, config, timeout)?;
+        let Some(host) = uri.host() else {
+            return Err(ureq::Error::HostNotFound);
+        };
+        let port = uri.port_u16().unwrap_or_else(|| {
+            if uri.scheme_str() == Some("http") {
+                80
+            } else {
+                443
+            }
+        });
+        let budget = (*timeout.after).min(self.max_resolve_timeout);
+        let resolved = self.resolve_with_deadline(host, port, budget)?;
         let mut filtered = self.empty();
         for addr in &resolved {
             if !is_public_routable_ip(addr.ip()) {
@@ -293,10 +399,17 @@ pub struct BoundedHttpResponse {
     pub body: Zeroizing<Vec<u8>>,
 }
 
+/// Custom transport interceptor signature `(method, url)` used by deterministic integration tests
+/// to verify exact outbound request counts and endpoints without live internet dependencies.
+pub type HttpTransportHook =
+    Arc<dyn Fn(&str, &str) -> Result<BoundedHttpResponse, IntegrationError> + Send + Sync>;
+
 /// Reusable `rustls` (TLS 1.2/1.3) HTTP client enforcing SSRF IP filtering, zero redirects,
 /// `5s` connect / `15s` read timeouts, and `2 MiB` bounded body reads.
 pub struct HardenedHttpClient {
     agent: Agent,
+    request_count: AtomicUsize,
+    transport_hook: Option<HttpTransportHook>,
 }
 
 impl Default for HardenedHttpClient {
@@ -332,7 +445,24 @@ impl HardenedHttpClient {
             .user_agent(COYOTE_USER_AGENT)
             .build();
         let agent = Agent::with_parts(config, DefaultConnector::default(), resolver);
-        Self { agent }
+        Self {
+            agent,
+            request_count: AtomicUsize::new(0),
+            transport_hook: None,
+        }
+    }
+
+    /// Constructs a [`HardenedHttpClient`] backed by an in-memory transport hook while counting
+    /// every attempted outbound HTTP call.
+    pub fn with_transport_hook(hook: HttpTransportHook) -> Self {
+        let mut client = Self::new();
+        client.transport_hook = Some(hook);
+        client
+    }
+
+    /// Returns the total number of outbound HTTP requests attempted through this client.
+    pub fn outbound_request_count(&self) -> usize {
+        self.request_count.load(Ordering::SeqCst)
     }
 
     /// Test-only constructor pinning resolution to an ephemeral local mock socket without enabling
@@ -361,10 +491,14 @@ impl HardenedHttpClient {
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<BoundedHttpResponse, IntegrationError> {
+        self.request_count.fetch_add(1, Ordering::SeqCst);
         if !cfg!(test) && !url.starts_with("https://") {
             return Err(IntegrationError::BlockedOrigin(
                 "outbound integration requests require https://".into(),
             ));
+        }
+        if let Some(hook) = &self.transport_hook {
+            return hook("GET", url);
         }
         let mut req = self.agent.get(url);
         for (name, value) in headers {
@@ -380,10 +514,14 @@ impl HardenedHttpClient {
         headers: &[(&str, &str)],
         json_body: Option<&[u8]>,
     ) -> Result<BoundedHttpResponse, IntegrationError> {
+        self.request_count.fetch_add(1, Ordering::SeqCst);
         if !cfg!(test) && !url.starts_with("https://") {
             return Err(IntegrationError::BlockedOrigin(
                 "outbound integration requests require https://".into(),
             ));
+        }
+        if let Some(hook) = &self.transport_hook {
+            return hook("POST", url);
         }
         let mut req = self
             .agent
@@ -531,7 +669,117 @@ mod tests {
         time::Duration,
     };
 
-    use super::{is_public_routable_ip, normalize_custom_https_base_url, read_test_http_request};
+    use super::{
+        HardenedHttpClient, SsrfGuardedResolver, is_public_routable_ip, is_publicly_routable_ip,
+        normalize_custom_https_base_url, read_test_http_request,
+    };
+
+    #[test]
+    fn ssrf_blocks_ipv4_mapped_ipv6_cgnat_and_nat64() {
+        for blocked in [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.0.1",
+            "192.0.2.10",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "198.51.100.7",
+            "203.0.113.42",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a00:1",
+            "2002:7f00:0001::1",
+            "2002:0a00:0001::1",
+            "2002:6440:0001::1",
+            "100::1",
+            "2001:0::1",
+            "2001:2::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "3fff::1",
+            "5f00::1",
+            "fec0::1",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+        ] {
+            let parsed: IpAddr = blocked.parse().unwrap();
+            assert!(
+                !is_publicly_routable_ip(parsed),
+                "expected {blocked} to be rejected as non-public"
+            );
+            let url = if parsed.is_ipv6() {
+                format!("https://[{blocked}]/api")
+            } else {
+                format!("https://{blocked}/api")
+            };
+            assert_eq!(
+                normalize_custom_https_base_url(&url).map_err(|err| match err {
+                    crate::IntegrationError::BlockedOrigin(_) => "blocked",
+                    _ => "other",
+                }),
+                Err("blocked"),
+                "expected origin {url} to return IntegrationError::BlockedOrigin"
+            );
+        }
+
+        // Valid global public IPv4, IPv6, and 6to4 over a public IPv4 remain usable.
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "2002:0101:0101::1",
+        ] {
+            let parsed: IpAddr = allowed.parse().unwrap();
+            assert!(
+                is_publicly_routable_ip(parsed),
+                "expected {allowed} to remain routable"
+            );
+        }
+
+        // Mixed public + private DNS answers must fail closed with BlockedOrigin.
+        let mixed_client = HardenedHttpClient::build_with_resolver(SsrfGuardedResolver {
+            lookup: std::sync::Arc::new(|_host, port| {
+                Ok(vec![
+                    std::net::SocketAddr::new("1.1.1.1".parse().unwrap(), port),
+                    std::net::SocketAddr::new("64:ff9b::7f00:1".parse().unwrap(), port),
+                ])
+            }),
+            max_resolve_timeout: Duration::from_secs(1),
+        });
+        assert!(matches!(
+            mixed_client.get("https://rebind.example.org/api", &[]),
+            Err(crate::IntegrationError::BlockedOrigin(_))
+        ));
+
+        // Hung DNS lookup must abort at the bounded resolver deadline.
+        let hung_client = HardenedHttpClient::build_with_resolver(SsrfGuardedResolver {
+            lookup: std::sync::Arc::new(|_host, _port| {
+                thread::sleep(Duration::from_secs(10));
+                Ok(Vec::new())
+            }),
+            max_resolve_timeout: Duration::from_millis(60),
+        });
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            hung_client.get("https://stalled-dns.example.org/api", &[]),
+            Err(crate::IntegrationError::Transport(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn split_segment_http_mock_reader_waits_for_full_content_length_body() {

@@ -10,6 +10,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use zeroize::Zeroizing;
+
 use crate::{IntegrationError, PasswordBreachProvider};
 
 const READ_WINDOW_BYTES: usize = 4096;
@@ -253,9 +255,9 @@ fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> Result<usize, In
     }
 }
 
-fn upper_hex_40(digest: &[u8; 20]) -> [u8; 40] {
+fn upper_hex_40(digest: &[u8; 20]) -> Zeroizing<[u8; 40]> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = [0u8; 40];
+    let mut out = Zeroizing::new([0u8; 40]);
     for (idx, byte) in digest.iter().copied().enumerate() {
         if let Some(hi) = out.get_mut(idx * 2)
             && let Some(ch) = HEX.get(usize::from(byte >> 4))
@@ -298,7 +300,7 @@ fn search_monolithic_file(path: &Path, digests: &[[u8; 20]]) -> Result<Vec<u64>,
     for digest in digests {
         let hex40 = upper_hex_40(digest);
         let (count, next_lower_bound) =
-            binary_search_sorted_lines(&file, file_len, lower_bound_offset, &hex40)?;
+            binary_search_sorted_lines(&file, file_len, lower_bound_offset, hex40.as_slice())?;
         lower_bound_offset = next_lower_bound;
         results.push(count);
     }
@@ -400,9 +402,9 @@ fn binary_search_sorted_lines(
     let mut low = initial_low.min(file_len);
     let mut high = file_len;
     let mut steps = 0usize;
-    let mut buf = [0u8; READ_WINDOW_BYTES];
-    let mut last_less_line_start: Option<(u64, Vec<u8>)> = None;
-    let mut last_greater_line_start: Option<(u64, Vec<u8>)> = None;
+    let mut buf = Zeroizing::new([0u8; READ_WINDOW_BYTES]);
+    let mut last_less_line_start: Option<(u64, Zeroizing<Vec<u8>>)> = None;
+    let mut last_greater_line_start: Option<(u64, Zeroizing<Vec<u8>>)> = None;
 
     while low < high {
         steps = steps.saturating_add(1);
@@ -488,7 +490,7 @@ fn binary_search_sorted_lines(
 struct DumpRecordLine {
     line_start: u64,
     line_end: u64,
-    key_hex: Vec<u8>,
+    key_hex: Zeroizing<Vec<u8>>,
     count: u64,
 }
 
@@ -601,7 +603,7 @@ fn read_record_at_or_after(
     Ok(Some(DumpRecordLine {
         line_start: line_start_offset,
         line_end: next_offset,
-        key_hex: key_upper,
+        key_hex: Zeroizing::new(key_upper),
         count,
     }))
 }
