@@ -766,6 +766,10 @@ fn test_frontend_module_structure_and_consumer_features() {
         "set_master_password_cadence",
         "updateCustomAliasPreview",
         "appendNextItemBatch",
+        "contextualNewItemType",
+        "updateNewItemSplitButton",
+        "toggleNewItemMenu",
+        "preview_system_chime",
     ] {
         assert!(app.contains(feature), "missing frontend feature: {feature}");
     }
@@ -784,9 +788,17 @@ fn test_frontend_module_structure_and_consumer_features() {
             "regressed SimpleLogin placeholder/button copy: {forbidden_sl_placeholder}"
         );
     }
+    assert!(
+        !html.contains("data-new-type=\"login\"><svg><use href=\"#login-symbol\"/></svg><span><strong>Login</strong><small>Website, app, or account</small></span><kbd>1</kbd>"),
+        "item-type-picker cards must not display count-like numeric <kbd> badges"
+    );
     for id in [
         "item-inspector",
         "item-type-picker",
+        "new-item-split",
+        "new-item-label",
+        "new-item-menu-toggle",
+        "new-item-menu",
         "generator-modal",
         "quick-access-modal",
         "quick-access-detail",
@@ -823,6 +835,10 @@ fn test_frontend_module_structure_and_consumer_features() {
         "lookout-breach-privacy-note",
         "pref-hibp-privacy-disclosure",
         "harvest-incident-form",
+        "pref-amber-activity-cue",
+        "pref-sound-activity-cue",
+        "pref-activity-chime",
+        "preview-activity-chime",
     ] {
         assert!(ids.contains(id), "missing consumer surface: {id}");
     }

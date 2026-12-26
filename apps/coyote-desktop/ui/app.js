@@ -237,6 +237,10 @@ function preferencesShortcutLabel() {
   return bootstrap.platform === "macos" ? "⌘," : "Ctrl+,";
 }
 
+function newItemShortcutLabel() {
+  return bootstrap.platform === "macos" ? "⌘N" : "Ctrl+N";
+}
+
 function biometricName() {
   if (bootstrap.platform === "macos") return "Touch ID";
   if (bootstrap.platform === "windows") return "Windows Hello";
@@ -314,6 +318,17 @@ let secretInputSequence = 0;
 
 function itemTypeLabel(itemType) {
   return ({ login: "Login", secure_note: "Note", payment_card: "Card", identity: "Identity", ssh_key: "SSH", api_credential: "API" })[itemType] || "Item";
+}
+
+function itemTypeFullLabel(itemType) {
+  return ({
+    login: "Login",
+    secure_note: "Secure Note",
+    payment_card: "Payment Card",
+    identity: "Identity",
+    ssh_key: "SSH Key",
+    api_credential: "API Credential"
+  })[itemType] || "Item";
 }
 
 function makeEyeToggle(input) {
@@ -905,6 +920,7 @@ function showView(name, preserveNotices = false, preserveItemDraft = false) {
     closeVaultSwitcherMenu();
     clearLargeType();
     closeInspectorMenu();
+    closeNewItemMenu();
     closeAliasPopover(false);
     if (!preserveItemDraft) {
       pendingDraftReturnToVault = false;
@@ -1018,6 +1034,8 @@ function renderAuth() {
   byId("emergency-reveal").textContent = revealLabel();
   const prefShortcut = preferencesShortcutLabel();
   byId("prefs-shortcut-hint").textContent = prefShortcut;
+  if (byId("new-item-shortcut")) byId("new-item-shortcut").textContent = newItemShortcutLabel();
+  updateNewItemSplitButton();
   byId("sidebar-preferences").title = `Preferences (${prefShortcut})`;
   byId("header-preferences").title = `Preferences (${prefShortcut})`;
   byId("init-protection-title").textContent = "Protected by Two Keys: Master Password + 512-Bit Device Key";
@@ -1309,7 +1327,7 @@ function renderItems() {
   const selectedIdx = currentItem ? filteredItems.findIndex((entry) => entry.id === currentItem.id) : -1;
   const initialTarget = selectedIdx >= ITEM_RENDER_BATCH_SIZE ? selectedIdx + 40 : ITEM_RENDER_BATCH_SIZE;
   appendNextItemBatch(initialTarget);
-  const showEmpty = allItems.length === 0 && byId("item-form").hidden;
+  const showEmpty = allItems.length === 0 && activeScope.kind === "all" && byId("item-form").hidden;
   byId("vault-empty").hidden = !showEmpty;
   byId("vault-content").hidden = showEmpty;
   byId("filtered-empty").hidden = !(allItems.length > 0 && filteredItems.length === 0);
@@ -1961,6 +1979,7 @@ function focusFirstModalControl(modal) {
 }
 
 function openModal(id, formId) {
+  closeNewItemMenu();
   if (activeModal && activeModal !== id) {
     closeModal(true);
   }
@@ -2451,13 +2470,71 @@ byId("emergency-copy").addEventListener("click", async () => {
 
 // --- Item CRUD & Clipboard Actions ---
 
+function contextualNewItemType() {
+  if (currentView === "vault" && activeScope.kind === "category" && activeScope.id && activeScope.id !== "files") {
+    return activeScope.id;
+  }
+  return null;
+}
+
+function updateNewItemSplitButton() {
+  const labelEl = byId("new-item-label");
+  const buttonEl = byId("new-item");
+  if (!labelEl || !buttonEl) return;
+  const scopedType = contextualNewItemType();
+  const label = scopedType ? `New ${itemTypeFullLabel(scopedType)}` : "New Item";
+  labelEl.textContent = label;
+  buttonEl.title = `${label} (${newItemShortcutLabel()})`;
+}
+
+function closeNewItemMenu() {
+  const menu = byId("new-item-menu");
+  const toggle = byId("new-item-menu-toggle");
+  if (menu) menu.hidden = true;
+  if (toggle) toggle.setAttribute("aria-expanded", "false");
+}
+
+function toggleNewItemMenu() {
+  if (sessionState !== "unlocked") return;
+  const menu = byId("new-item-menu");
+  const toggle = byId("new-item-menu-toggle");
+  if (!menu || !toggle) return;
+  const opening = menu.hidden;
+  closeInspectorMenu();
+  closeVaultSwitcherMenu();
+  menu.hidden = !opening;
+  toggle.setAttribute("aria-expanded", String(opening));
+  if (opening) {
+    menu.querySelector("button")?.focus();
+  }
+}
+
 function newItem() {
   if (sessionState !== "unlocked") return;
+  closeNewItemMenu();
+  const scopedType = contextualNewItemType();
+  if (scopedType) {
+    openItemComposer(scopedType);
+    return;
+  }
   typePickerIndex = 0;
   openModal("item-type-picker");
   highlightTypePicker();
 }
 byId("new-item").addEventListener("click", newItem);
+byId("new-item-menu-toggle").addEventListener("click", toggleNewItemMenu);
+document.querySelectorAll("[data-new-menu-type]").forEach((button) => {
+  button.addEventListener("click", () => {
+    closeNewItemMenu();
+    if (sessionState !== "unlocked") return;
+    if (button.dataset.newMenuType === "file") {
+      showView("files");
+      byId("file-name").focus();
+    } else {
+      openItemComposer(button.dataset.newMenuType);
+    }
+  });
+});
 byId("first-item").addEventListener("click", newItem);
 byId("cancel-item").addEventListener("click", () => { scrubDetail(); renderItems(); });
 byId("item-search").addEventListener("input", renderItems);
@@ -3240,8 +3317,45 @@ let desktopPreferences = {
   fixed_lock_seconds: 0,
   lock_on_window_close: false,
   lock_on_screen_lock: true,
-  master_password_cadence_seconds: 2592000
+  master_password_cadence_seconds: 2592000,
+  secret_access_amber_cue: true,
+  secret_access_sound_cue: true,
+  secret_access_chime: "system_beep"
 };
+let availableSystemChimes = [{ id: "system_beep", label: "System Beep" }];
+
+function syncActivityCueControls() {
+  const soundToggle = byId("pref-sound-activity-cue");
+  const chimeSelect = byId("pref-activity-chime");
+  const previewBtn = byId("preview-activity-chime");
+  const soundEnabled = soundToggle ? soundToggle.checked : desktopPreferences.secret_access_sound_cue !== false;
+  if (chimeSelect) chimeSelect.disabled = !soundEnabled;
+  if (previewBtn) previewBtn.disabled = !soundEnabled;
+}
+
+function populateSystemChimeSelect(chimes) {
+  const select = byId("pref-activity-chime");
+  if (!select) return;
+  const list = Array.isArray(chimes) && chimes.length > 0
+    ? chimes.filter((entry) => entry && typeof entry.id === "string" && entry.id.length > 0)
+    : [{ id: "system_beep", label: "System Beep" }];
+  availableSystemChimes = list.length > 0 ? list : [{ id: "system_beep", label: "System Beep" }];
+  clearChildren(select);
+  for (const entry of availableSystemChimes) {
+    const opt = document.createElement("option");
+    opt.value = entry.id;
+    opt.textContent = entry.label || entry.id;
+    select.append(opt);
+  }
+  const desired = desktopPreferences.secret_access_chime;
+  if (desired && availableSystemChimes.some((entry) => entry.id === desired)) {
+    select.value = desired;
+  } else if (availableSystemChimes[0]) {
+    select.value = availableSystemChimes[0].id;
+    desktopPreferences.secret_access_chime = availableSystemChimes[0].id;
+  }
+  syncActivityCueControls();
+}
 
 function resolvedTheme(mode) {
   if (mode === "light" || mode === "dark") return mode;
@@ -3612,7 +3726,9 @@ function setActiveScope(kind, id = null) {
   activeScope = { kind, id };
   quickFilters.clear();
   byId("item-search").value = "";
+  closeNewItemMenu();
   showView("vault");
+  updateNewItemSplitButton();
   renderSidebar();
   renderItems();
 }
@@ -3676,6 +3792,8 @@ function resetSearchAndFilters() {
   byId("item-search").value = "";
   quickFilters.clear();
   activeScope = { kind: "all", id: null };
+  closeNewItemMenu();
+  updateNewItemSplitButton();
   renderSidebar();
   renderItems();
 }
@@ -3782,13 +3900,13 @@ function openItemComposer(type = "login") {
   byId("item-form").hidden = false;
   byId("empty-detail").hidden = true;
   byId("inspector-content").hidden = true;
-  byId("composer-title").textContent = `New ${itemTypeLabel(type)}`;
+  byId("composer-title").textContent = `New ${itemTypeFullLabel(type)}`;
   renderTypeFields();
   byId("item-title").focus();
 }
 
 function highlightTypePicker() {
-  const buttons = [...document.querySelectorAll("[data-new-type]")];
+  const buttons = [...document.querySelectorAll("#item-type-grid [data-new-type]")];
   buttons.forEach((button, index) => button.classList.toggle("keyboard-active", index === typePickerIndex));
   buttons[typePickerIndex]?.focus();
 }
@@ -4053,6 +4171,9 @@ async function savePreferences(changes) {
     lock_on_window_close: Boolean(desktopPreferences.lock_on_window_close),
     lock_on_screen_lock: desktopPreferences.lock_on_screen_lock !== false,
     master_password_cadence_seconds: desktopPreferences.master_password_cadence_seconds || 2592000,
+    secret_access_amber_cue: desktopPreferences.secret_access_amber_cue !== false,
+    secret_access_sound_cue: desktopPreferences.secret_access_sound_cue !== false,
+    secret_access_chime: desktopPreferences.secret_access_chime || availableSystemChimes[0]?.id || "system_beep",
     ...changes
   };
   desktopPreferences = candidate;
@@ -4070,6 +4191,14 @@ async function savePreferences(changes) {
     byId("pref-lock-requires-password").checked = Boolean(desktopPreferences.lock_requires_password);
     byId("pref-keep-in-background").checked = desktopPreferences.keep_in_background !== false;
     byId("pref-lock-on-close").checked = Boolean(desktopPreferences.lock_on_window_close);
+    if (byId("pref-amber-activity-cue")) byId("pref-amber-activity-cue").checked = desktopPreferences.secret_access_amber_cue !== false;
+    if (byId("pref-sound-activity-cue")) byId("pref-sound-activity-cue").checked = desktopPreferences.secret_access_sound_cue !== false;
+    if (byId("pref-activity-chime") && desktopPreferences.secret_access_chime) {
+      if (availableSystemChimes.some((entry) => entry.id === desktopPreferences.secret_access_chime)) {
+        byId("pref-activity-chime").value = desktopPreferences.secret_access_chime;
+      }
+    }
+    syncActivityCueControls();
     byId("pref-sort").value = desktopPreferences.sort_by;
     byId("sort-items").value = desktopPreferences.sort_by;
     byId("app").classList.toggle("sidebar-collapsed", desktopPreferences.sidebar_collapsed);
@@ -6258,6 +6387,7 @@ async function cancelLookoutBreachCheck() {
 
 function handleEscape() {
   if (!byId("vault-switcher-menu").hidden) { closeVaultSwitcherMenu(); return; }
+  if (byId("new-item-menu") && !byId("new-item-menu").hidden) { closeNewItemMenu(); byId("new-item-menu-toggle")?.focus(); return; }
   if (!byId("inspector-more-menu").hidden) { closeInspectorMenu(); return; }
   if (byId("alias-popover") && !byId("alias-popover").hidden) { closeAliasPopover(true); return; }
   if (activeModal === "quick-access-modal") {
@@ -6412,6 +6542,19 @@ byId("pref-lock-on-screen-lock").addEventListener("change", () => savePreference
 byId("pref-master-password-cadence").addEventListener("change", () => applyMasterPasswordCadenceSelection(byId("pref-master-password-cadence").value));
 byId("pref-keep-in-background").addEventListener("change", () => savePreferences({ keep_in_background: byId("pref-keep-in-background").checked }));
 byId("pref-lock-on-close").addEventListener("change", () => savePreferences({ lock_on_window_close: byId("pref-lock-on-close").checked }));
+byId("pref-amber-activity-cue").addEventListener("change", () => savePreferences({ secret_access_amber_cue: byId("pref-amber-activity-cue").checked }));
+byId("pref-sound-activity-cue").addEventListener("change", () => {
+  syncActivityCueControls();
+  savePreferences({ secret_access_sound_cue: byId("pref-sound-activity-cue").checked });
+});
+byId("pref-activity-chime").addEventListener("change", () => savePreferences({ secret_access_chime: byId("pref-activity-chime").value }));
+byId("preview-activity-chime").addEventListener("click", async () => {
+  try {
+    await invoke("preview_system_chime", { chimeId: byId("pref-activity-chime").value });
+  } catch (error) {
+    notify(friendlyError(error), true);
+  }
+});
 byId("reverify-password-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const targetCadence = pendingCadenceAfterReverify;
@@ -6448,7 +6591,10 @@ byId("save-preferences").addEventListener("click", async () => {
     lock_requires_password: byId("pref-lock-requires-password").checked,
     keep_in_background: byId("pref-keep-in-background").checked,
     lock_on_window_close: byId("pref-lock-on-close").checked,
-    lock_on_screen_lock: byId("pref-lock-on-screen-lock").checked
+    lock_on_screen_lock: byId("pref-lock-on-screen-lock").checked,
+    secret_access_amber_cue: byId("pref-amber-activity-cue").checked,
+    secret_access_sound_cue: byId("pref-sound-activity-cue").checked,
+    secret_access_chime: byId("pref-activity-chime").value
   });
   if (sessionState === "unlocked" && currentStatus?.master_password_cadence_secs && desiredCadence !== currentStatus.master_password_cadence_secs) {
     await applyMasterPasswordCadenceSelection(desiredCadence);
@@ -6632,8 +6778,18 @@ document.addEventListener("keydown", async (event) => {
     return;
   }
   if (activeModal === "item-type-picker" && !mod && !event.altKey) {
-    if (/^[1-7]$/.test(event.key)) { event.preventDefault(); document.querySelectorAll("[data-new-type]")[Number(event.key) - 1]?.click(); return; }
+    if (/^[1-7]$/.test(event.key)) { event.preventDefault(); document.querySelectorAll("#item-type-grid [data-new-type]")[Number(event.key) - 1]?.click(); return; }
     if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(event.key)) { event.preventDefault(); typePickerIndex = (typePickerIndex + (["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1) + 7) % 7; highlightTypePicker(); return; }
+  }
+  if (byId("new-item-menu") && !byId("new-item-menu").hidden && !mod && !event.altKey && ["ArrowDown", "ArrowUp"].includes(event.key)) {
+    event.preventDefault();
+    const menuItems = [...byId("new-item-menu").querySelectorAll('button[role="menuitem"]')];
+    if (menuItems.length > 0) {
+      const currentIdx = menuItems.indexOf(document.activeElement);
+      const nextIdx = currentIdx < 0 ? 0 : (currentIdx + (event.key === "ArrowDown" ? 1 : -1) + menuItems.length) % menuItems.length;
+      menuItems[nextIdx]?.focus();
+    }
+    return;
   }
   if (activeModal === "quick-access-modal") {
     if (!byId("quick-access-detail").hidden) {
@@ -7539,6 +7695,7 @@ byId("clear-distress-pin-form").addEventListener("submit", async (event) => {
 document.addEventListener("click", (event) => {
   if (!(event.target instanceof Element)) return;
   if (!event.target.closest("#inspector-more-menu") && !event.target.closest("#inspector-more-button")) closeInspectorMenu();
+  if (!event.target.closest("#new-item-split")) closeNewItemMenu();
   if (!event.target.closest("#vault-switcher-menu") && !event.target.closest("#vault-switcher")) closeVaultSwitcherMenu();
 });
 byId("item-tag-entry").addEventListener("keydown", (event) => {
@@ -7585,6 +7742,11 @@ async function start() {
     byId("pref-keep-in-background").checked = bootstrap.tray_available !== false && desktopPreferences.keep_in_background !== false;
     byId("pref-keep-in-background").disabled = bootstrap.tray_available === false;
     byId("pref-lock-on-close").checked = Boolean(desktopPreferences.lock_on_window_close);
+    byId("pref-amber-activity-cue").checked = desktopPreferences.secret_access_amber_cue !== false;
+    byId("pref-sound-activity-cue").checked = desktopPreferences.secret_access_sound_cue !== false;
+    populateSystemChimeSelect(bootstrap.system_chimes);
+    if (byId("new-item-shortcut")) byId("new-item-shortcut").textContent = newItemShortcutLabel();
+    updateNewItemSplitButton();
     byId("app").classList.toggle("sidebar-collapsed", Boolean(desktopPreferences.sidebar_collapsed));
     const rememberedId = bootstrap.remembered_profile_id || registeredProfiles[0]?.profile_id || "";
     byId("unlock-profile-id").value = rememberedId;

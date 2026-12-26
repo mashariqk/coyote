@@ -4,8 +4,8 @@
 //! Pure-Rust OpenSSH `ssh-ed25519` keypair generation, PEM parsing, and `SHA256` fingerprinting.
 //!
 //! Generates standard `openssh-key-v1` unencrypted private keys (for immediate storage inside
-//! Coyote's `AES-256-GCM` item records) and validates imported OpenSSH public/private keys using
-//! constant-time check-int comparisons and zeroized intermediate buffers.
+//! Coyote's `XChaCha20-Poly1305` item records) and validates imported OpenSSH public/private keys
+//! using constant-time check-int comparisons and zeroized intermediate buffers.
 
 use base64::{
     Engine,

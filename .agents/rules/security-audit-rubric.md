@@ -9,7 +9,7 @@ Audit a target diff or the full workspace against all six gates. Report `Critica
 
 1. **Cryptographic and memory hygiene (`vault-core`)**
    - No unsafe Rust, panics, unchecked indexing, unwrap/expect, stdout/stderr, OS I/O, or transport code in the core library.
-   - Every HKDF `info` and AEAD AAD label starts with `coyote:v1:cnsa2:` and binds version, slot/object context, and `u32::le(object_bytes)` where applicable.
+   - Every HKDF `info` and AES-256-GCM AAD label starts with `coyote:v1:cnsa2:` (binding version, slot/object context, and `u32::le(object_bytes)` where applicable), while v2 BLAKE3/XChaCha20-Poly1305 contexts use `coyote.v2.*`, `coyote.record.v2\0`, and `coyote.file.v2\0`.
    - Use locked page-isolated long-term keys, zeroizing transient buffers, heap allocation for 512 KiB objects, pre-KDF validation, and opaque authentication errors.
 2. **Blind pool, `.key`, and `CYQ1`**
    - Current objects are `524,288` bytes, with Quantum-8 and at least three decoys. Only known `local_chaff_ids` may be trimmed; compaction is write-first and increments `capsule_seq`.
@@ -24,7 +24,7 @@ Audit a target diff or the full workspace against all six gates. Report `Critica
    - Require `createElement`/`textContent`, single-definition handlers, strict CSP, `contentProtected`, and no forbidden HTML/remote-content APIs.
    - Check direct Rust concealed copy, generation-checked clipboard timers, explicit secret reveal, Large Type/modal scrubbing, enrolled-only biometric UI, and safe background editor/inspector updates.
 6. **CI and supply-chain parity**
-   - Run `bash .agents/skills/verify-and-commit/scripts/full-check.sh`; require all nine stages without failures or warnings.
+   - Run `bash .agents/skills/verify-and-commit/scripts/full-check.sh`; require all ten stages without failures or warnings.
    - Cover root default/all-feature and minimal CLI builds, documentation, packaging, isolated Tauri tests, Node UI tests/wordlist validation, `cargo deny`, and `cargo audit` on both lockfiles.
 
 Read @docs/architecture/CURRENT_ARCHITECTURE.md before judging protocol/storage behavior and @docs/architecture/DECISIONS.md before recommending rejected alternatives.

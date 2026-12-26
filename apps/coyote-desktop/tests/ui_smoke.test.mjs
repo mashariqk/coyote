@@ -1282,8 +1282,21 @@ function createTauriHarness(doc) {
           platform: "macos",
           keychain_available: true,
           keychain_backend: "macos-keychain",
+          system_chimes: state.systemChimes || [
+            { id: "Tink", label: "Tink" },
+            { id: "Pop", label: "Pop" },
+            { id: "Glass", label: "Glass" },
+          ],
           preferences: { ...state.preferences },
         };
+      case "list_system_chimes":
+        return state.systemChimes || [
+          { id: "Tink", label: "Tink" },
+          { id: "Pop", label: "Pop" },
+          { id: "Glass", label: "Glass" },
+        ];
+      case "preview_system_chime":
+        return null;
       case "list_profiles":
         return {
           profiles: state.profiles.map((p) => ({ ...p })),
@@ -2015,7 +2028,13 @@ globalThis.setTimeout = (fn, ms, ...args) => {
   return handle;
 };
 globalThis.setInterval = (fn, ms, ...args) => {
-  const handle = realSetInterval(fn, ms, ...args);
+  const wrapped = (...cbArgs) => {
+    if (ms >= 5000 && (harness.state.pendingDaemonStatusHook || harness.state.pendingListItemsHook || harness.state.pauseBackgroundHeartbeat)) {
+      return;
+    }
+    return fn(...cbArgs);
+  };
+  const handle = realSetInterval(wrapped, ms, ...args);
   handle.unref?.();
   activeTimers.add(handle);
   return handle;
@@ -3689,18 +3708,23 @@ test("confirmed_lock_during_degraded_state_still_scrubs_everything", async () =>
   byId("item-password").dispatchEvent(new DomEvent("input"));
 
   // Enter degraded state first
-  harness.state.pendingDaemonStatusHook = () => {
-    throw new Error("IPC socket busy");
-  };
-  window.dispatchEvent(new DomEvent("focus"));
-  await harness.flushAsync();
-  assert.equal(byId("workspace-degraded-banner").hidden, false);
-  assert.equal(byId("item-password").value, "SecretToScrubOnConfirmedLock!");
+  harness.state.pauseBackgroundHeartbeat = true;
+  try {
+    harness.state.pendingDaemonStatusHook = () => {
+      throw new Error("IPC socket busy");
+    };
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
+    assert.equal(byId("workspace-degraded-banner").hidden, false);
+    assert.equal(byId("item-password").value, "SecretToScrubOnConfirmedLock!");
 
-  // Daemon now reports confirmed ColdLocked state -> must immediately scrub all secrets and drafts
-  harness.state.sessionState = "cold_locked";
-  byId("degraded-retry-daemon").click();
-  await harness.flushAsync();
+    // Daemon now reports confirmed ColdLocked state -> must immediately scrub all secrets and drafts
+    harness.state.sessionState = "cold_locked";
+    byId("degraded-retry-daemon").click();
+    await harness.flushAsync();
+  } finally {
+    harness.state.pauseBackgroundHeartbeat = false;
+  }
 
   assert.equal(byId("workspace-degraded-banner").hidden, true);
   assert.equal(byId("auth-view").hidden, false);
@@ -3894,5 +3918,115 @@ test("online_breach_ui_discloses_prefix_email_and_metadata_behavior", async () =
   window.dispatchEvent(new DomEvent("focus"));
   await harness.flushAsync();
   assert.equal(byId("velocity-warning-banner").hidden, true);
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test("contextual_new_item_split_button_badge_free_picker_and_activity_cue_preferences", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  // Ensure unlocked state in All Items scope
+  if (byId("auth-view").hidden === false) {
+    byId("unlock-password").value = "correct horse battery staple";
+    byId("unlock-form").dispatchEvent(new DomEvent("submit"));
+    await harness.flushAsync();
+  }
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+
+  // 1. In All Items, primary split button reads "New Item" and opens #item-type-picker without "1" badge on Login
+  assert.equal(byId("new-item-label").textContent, "New Item");
+  const loginPickerCard = byId("item-type-grid").querySelector('[data-new-type="login"]');
+  assert.ok(loginPickerCard);
+  assert.equal(
+    byId("item-type-grid").querySelectorAll("kbd").length,
+    0,
+    "item-type-grid cards must not render count-like numeric <kbd> badges"
+  );
+  assert.equal(loginPickerCard.textContent.includes("1"), false);
+
+  byId("new-item").click();
+  assert.equal(byId("item-type-picker").hidden, false);
+  byId("item-type-picker").querySelector("[data-close-modal]").click();
+  assert.equal(byId("item-type-picker").hidden, true);
+
+  // 2. Selecting Secure Notes in the sidebar switches primary button to "New Secure Note"
+  //    and clicking it opens the Secure Note composer directly without opening #item-type-picker!
+  const secureNotesNav = byId("category-nav").querySelector('[data-category="secure_note"]');
+  assert.ok(secureNotesNav, "Expected Secure Notes category button in sidebar");
+  secureNotesNav.click();
+  await harness.flushAsync();
+  assert.equal(byId("new-item-label").textContent, "New Secure Note");
+
+  byId("new-item").click();
+  assert.equal(byId("item-type-picker").hidden, true);
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-type").value, "secure_note");
+  assert.equal(byId("composer-title").textContent, "New Secure Note");
+  byId("cancel-item").click();
+  assert.equal(byId("item-form").hidden, true);
+
+  // 3. While still viewing Secure Notes, clicking the split dropdown chevron allows creating another item type (e.g. Login)
+  assert.equal(byId("new-item-menu").hidden, true);
+  byId("new-item-menu-toggle").click();
+  assert.equal(byId("new-item-menu").hidden, false);
+  assert.equal(byId("new-item-menu-toggle").getAttribute("aria-expanded"), "true");
+
+  byId("new-item-menu").querySelector('[data-new-menu-type="login"]').click();
+  assert.equal(byId("new-item-menu").hidden, true);
+  assert.equal(byId("new-item-menu-toggle").getAttribute("aria-expanded"), "false");
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-type").value, "login");
+  assert.equal(byId("composer-title").textContent, "New Login");
+  byId("cancel-item").click();
+
+  // Returning to All Items restores "New Item" modal behavior
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  assert.equal(byId("new-item-label").textContent, "New Item");
+
+  // 4. Preferences -> General: Amber display and OS system chime are both ON by default and user-configurable
+  byId("header-preferences").click();
+  await harness.flushAsync();
+  assert.equal(byId("pref-amber-activity-cue").checked, true);
+  assert.equal(byId("pref-sound-activity-cue").checked, true);
+  assert.equal(byId("pref-activity-chime").disabled, false);
+  assert.deepEqual(
+    [...byId("pref-activity-chime").querySelectorAll("option")].map((o) => o.value),
+    ["Tink", "Pop", "Glass"]
+  );
+
+  // Select "Glass" chime and preview it
+  byId("pref-activity-chime").value = "Glass";
+  byId("pref-activity-chime").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.secret_access_chime, "Glass");
+
+  const previewsBefore = harness.calls.filter((c) => c.cmd === "preview_system_chime").length;
+  byId("preview-activity-chime").click();
+  await harness.flushAsync();
+  const previewCalls = harness.calls.filter((c) => c.cmd === "preview_system_chime");
+  assert.equal(previewCalls.length, previewsBefore + 1);
+  assert.equal(previewCalls.at(-1).args.chimeId, "Glass");
+
+  // Unchecking sound cue disables chime select + preview button and persists false; unchecking amber cue persists false
+  byId("pref-sound-activity-cue").checked = false;
+  byId("pref-sound-activity-cue").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.equal(byId("pref-activity-chime").disabled, true);
+  assert.equal(byId("preview-activity-chime").disabled, true);
+  assert.equal(harness.state.preferences.secret_access_sound_cue, false);
+
+  byId("pref-amber-activity-cue").checked = false;
+  byId("pref-amber-activity-cue").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.secret_access_amber_cue, false);
+
+  // Re-enable both back to defaults
+  byId("pref-amber-activity-cue").checked = true;
+  byId("pref-sound-activity-cue").checked = true;
+  byId("save-preferences").click();
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.secret_access_amber_cue, true);
+  assert.equal(harness.state.preferences.secret_access_sound_cue, true);
   assert.deepEqual(unhandledRejections, []);
 });

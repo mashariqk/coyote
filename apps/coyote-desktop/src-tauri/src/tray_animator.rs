@@ -383,12 +383,18 @@ pub fn spawn_tray_activity_monitor(
                             return;
                         }
                         if let Some(deadline) = guard.active_until {
-                            if Instant::now() < deadline {
+                            if !anim_state.amber_activity_cue_enabled() {
+                                guard.active_until = None;
+                                if showing_active {
+                                    break false;
+                                }
+                            } else if Instant::now() < deadline {
                                 break true;
-                            }
-                            guard.active_until = None;
-                            if showing_active {
-                                break false;
+                            } else {
+                                guard.active_until = None;
+                                if showing_active {
+                                    break false;
+                                }
                             }
                         } else if showing_active {
                             break false;
@@ -548,9 +554,15 @@ pub fn spawn_tray_activity_monitor(
                             || (!known_unlocked && activity.seq > 0));
 
                     if secret_accessed {
-                        if let Ok(mut guard) = watch_control.state.lock() {
+                        let prefs = watch_state.preferences_snapshot().unwrap_or_default();
+                        if prefs.secret_access_amber_cue
+                            && let Ok(mut guard) = watch_control.state.lock()
+                        {
                             guard.active_until = Some(Instant::now() + watch_frames.hold_duration);
                             watch_control.cv.notify_all();
+                        }
+                        if prefs.secret_access_sound_cue {
+                            crate::trigger_secret_access_chime(&prefs.secret_access_chime);
                         }
                     } else if !activity.unlocked {
                         if let Ok(mut guard) = watch_control.state.lock()

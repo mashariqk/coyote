@@ -116,6 +116,349 @@ fn windows_powershell_path() -> Result<PathBuf, String> {
     windows_system_binary(r"System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
+const SYSTEM_CHIME_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_SYSTEM_CHIME_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SYSTEM_CHIMES: usize = 28;
+const MIN_CHIME_INTERVAL_MS: u64 = 350;
+static LAST_CHIME_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// OS-provided system chime option surfaced to Desktop Preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "coyote_vault_daemon::serde")]
+pub struct SystemChimeOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedSystemChime {
+    option: SystemChimeOption,
+    path: Option<PathBuf>,
+}
+
+fn is_safe_chime_stem(stem: &str) -> bool {
+    let count = stem.chars().count();
+    (1..=64).contains(&count)
+        && stem
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '_'))
+        && !stem.trim().is_empty()
+}
+
+fn humanize_chime_label(stem: &str) -> String {
+    let trimmed = stem
+        .strip_prefix("Windows ")
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(stem);
+    let mut words = Vec::new();
+    for raw_word in trimmed.split([' ', '-', '_']) {
+        if raw_word.is_empty() {
+            continue;
+        }
+        let mut chars = raw_word.chars();
+        if let Some(first) = chars.next() {
+            let mut word = first.to_uppercase().collect::<String>();
+            word.push_str(chars.as_str());
+            words.push(word);
+        }
+    }
+    if words.is_empty() {
+        stem.to_owned()
+    } else {
+        words.join(" ")
+    }
+}
+
+fn chime_preference_rank(id: &str) -> u8 {
+    match id {
+        "Tink" | "Windows Ding" | "ding" | "bell" => 0,
+        "Pop" | "Windows Notify System Generic" | "notify" | "message" => 1,
+        "Ping" | "chimes" | "Windows Balloon" | "message-new-instant" => 2,
+        "Morse" | "Glass" | "Purr" | "dialog-information" | "complete" => 3,
+        "Hero" | "Submarine" | "Sosumi" | "chord" | "audio-volume-change" => 4,
+        _ => 10,
+    }
+}
+
+/// Discovers regular non-symlink audio files inside trusted system chime directories without
+/// traversing subdirectories or symlinks.
+fn discover_system_chimes_in_dirs(
+    dirs_and_exts: &[(&Path, &[&str])],
+    max_entries: usize,
+) -> Vec<ResolvedSystemChime> {
+    let mut discovered: Vec<ResolvedSystemChime> = Vec::new();
+    let mut seen_lower = std::collections::BTreeSet::new();
+
+    for &(dir, allowed_exts) in dirs_and_exts {
+        let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.len() == 0
+                || meta.len() > MAX_SYSTEM_CHIME_FILE_BYTES
+            {
+                continue;
+            }
+            let Some(ext) = candidate.extension().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if !allowed_exts
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            {
+                continue;
+            }
+            let Some(stem) = candidate.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if !is_safe_chime_stem(stem) {
+                continue;
+            }
+            let dedup_key = stem.to_ascii_lowercase();
+            if dedup_key == "system_beep" || !seen_lower.insert(dedup_key) {
+                continue;
+            }
+            discovered.push(ResolvedSystemChime {
+                option: SystemChimeOption {
+                    id: stem.to_owned(),
+                    label: humanize_chime_label(stem),
+                },
+                path: Some(candidate),
+            });
+        }
+    }
+
+    discovered.sort_by(|left, right| {
+        chime_preference_rank(&left.option.id)
+            .cmp(&chime_preference_rank(&right.option.id))
+            .then_with(|| left.option.label.cmp(&right.option.label))
+            .then_with(|| left.option.id.cmp(&right.option.id))
+    });
+    if discovered.len() > max_entries {
+        discovered.truncate(max_entries);
+    }
+    if discovered.is_empty() {
+        discovered.push(ResolvedSystemChime {
+            option: SystemChimeOption {
+                id: "system_beep".into(),
+                label: "System Beep".into(),
+            },
+            path: None,
+        });
+    }
+    discovered
+}
+
+fn discover_system_chimes() -> Vec<ResolvedSystemChime> {
+    #[cfg(target_os = "macos")]
+    {
+        let dir = Path::new("/System/Library/Sounds");
+        let exts: &[&str] = &["aiff"];
+        discover_system_chimes_in_dirs(&[(dir, exts)], MAX_SYSTEM_CHIMES)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let media_dir = root.join("Media");
+        let exts: &[&str] = &["wav"];
+        let mut list =
+            discover_system_chimes_in_dirs(&[(media_dir.as_path(), exts)], MAX_SYSTEM_CHIMES);
+        if !list.iter().any(|item| item.option.id == "system_beep") {
+            list.push(ResolvedSystemChime {
+                option: SystemChimeOption {
+                    id: "system_beep".into(),
+                    label: "System Asterisk".into(),
+                },
+                path: None,
+            });
+        }
+        list
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let freedesktop = Path::new("/usr/share/sounds/freedesktop/stereo");
+        let alsa = Path::new("/usr/share/sounds/alsa");
+        let oga_exts: &[&str] = &["oga", "ogg", "wav"];
+        let wav_exts: &[&str] = &["wav"];
+        let mut list = discover_system_chimes_in_dirs(
+            &[(freedesktop, oga_exts), (alsa, wav_exts)],
+            MAX_SYSTEM_CHIMES,
+        );
+        if !list.iter().any(|item| item.option.id == "system_beep") {
+            list.push(ResolvedSystemChime {
+                option: SystemChimeOption {
+                    id: "system_beep".into(),
+                    label: "System Bell".into(),
+                },
+                path: None,
+            });
+        }
+        list
+    }
+}
+
+fn list_system_chimes_options() -> Vec<SystemChimeOption> {
+    discover_system_chimes()
+        .into_iter()
+        .map(|entry| entry.option)
+        .collect()
+}
+
+fn default_secret_access_chime_id() -> String {
+    discover_system_chimes()
+        .into_iter()
+        .next()
+        .map(|entry| entry.option.id)
+        .unwrap_or_else(|| "system_beep".into())
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn play_system_chime_blocking(chime_id: &str) -> Result<(), String> {
+    let available = discover_system_chimes();
+    let resolved = available
+        .into_iter()
+        .find(|entry| entry.option.id == chime_id)
+        .ok_or_else(|| "selected system chime is not available on this computer".to_owned())?;
+
+    if let Some(ref sound_path) = resolved.path {
+        let meta = std::fs::symlink_metadata(sound_path)
+            .map_err(|_| "system chime file is unavailable".to_owned())?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > MAX_SYSTEM_CHIME_FILE_BYTES
+        {
+            return Err("system chime file failed regular-file verification".into());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(sound_path) = resolved.path {
+            let afplay = Path::new("/usr/bin/afplay");
+            if afplay.is_file() {
+                let mut cmd = Command::new(afplay);
+                cmd.arg("-v").arg("0.45").arg(sound_path);
+                let (status, _) =
+                    run_desktop_command_bounded(cmd, None, false, SYSTEM_CHIME_TIMEOUT)?;
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+        let osascript = Path::new("/usr/bin/osascript");
+        if osascript.is_file() {
+            let mut cmd = Command::new(osascript);
+            cmd.arg("-e").arg("beep");
+            let _ = run_desktop_command_bounded(cmd, None, false, SYSTEM_CHIME_TIMEOUT);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let powershell = windows_powershell_path()?;
+        let mut cmd = Command::new(powershell);
+        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden"]);
+        if let Some(sound_path) = resolved.path {
+            cmd.env("COYOTE_CHIME_PATH", sound_path);
+            cmd.arg("-Command").arg(
+                "if (Test-Path -LiteralPath $env:COYOTE_CHIME_PATH) { \
+                 (New-Object System.Media.SoundPlayer $env:COYOTE_CHIME_PATH).PlaySync() \
+                 }",
+            );
+        } else {
+            cmd.arg("-Command")
+                .arg("[System.Media.SystemSounds]::Asterisk.Play(); Start-Sleep -Milliseconds 180");
+        }
+        let (status, _) = run_desktop_command_bounded(cmd, None, false, SYSTEM_CHIME_TIMEOUT)?;
+        if !status.success() {
+            return Err("Windows system chime playback failed".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(sound_path) = resolved.path {
+            for player in ["pw-play", "paplay", "aplay"] {
+                if let Some(binary) = resolve_trusted_linux_system_binary(player) {
+                    let mut cmd = Command::new(binary);
+                    cmd.arg(&sound_path);
+                    if let Ok((status, _)) =
+                        run_desktop_command_bounded(cmd, None, false, SYSTEM_CHIME_TIMEOUT)
+                        && status.success()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if let Some(canberra) = resolve_trusted_linux_system_binary("canberra-gtk-play") {
+            let mut cmd = Command::new(canberra);
+            cmd.args(["-i", "bell"]);
+            let _ = run_desktop_command_bounded(cmd, None, false, SYSTEM_CHIME_TIMEOUT);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn trigger_secret_access_chime(chime_id: &str) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let prev = LAST_CHIME_EPOCH_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < MIN_CHIME_INTERVAL_MS {
+        return;
+    }
+    if LAST_CHIME_EPOCH_MS
+        .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let selected = chime_id.to_owned();
+    let _ = thread::Builder::new()
+        .name("coyote-chime".into())
+        .spawn(move || {
+            let _ = play_system_chime_blocking(&selected);
+        });
+}
+
+#[tauri::command]
+async fn list_system_chimes() -> Result<Vec<SystemChimeOption>, String> {
+    tauri::async_runtime::spawn_blocking(list_system_chimes_options)
+        .await
+        .map_err(|_| "system chime discovery task failed".to_owned())
+}
+
+#[tauri::command]
+async fn preview_system_chime(chime_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || play_system_chime_blocking(&chime_id))
+        .await
+        .map_err(|_| "system chime preview task failed".to_owned())?
+}
+
 /// Non-secret presentation and lock preferences persisted at `state_dir/desktop-prefs.json`.
 ///
 /// Vault contents, keys, and raw SQLite cache paths are never stored here; profile selection
@@ -135,6 +478,12 @@ pub struct DesktopPreferences {
     pub lock_on_window_close: bool,
     pub lock_on_screen_lock: bool,
     pub master_password_cadence_seconds: u64,
+    #[serde(default = "default_true")]
+    pub secret_access_amber_cue: bool,
+    #[serde(default = "default_true")]
+    pub secret_access_sound_cue: bool,
+    #[serde(default = "default_secret_access_chime_id")]
+    pub secret_access_chime: String,
 }
 
 impl Default for DesktopPreferences {
@@ -152,6 +501,9 @@ impl Default for DesktopPreferences {
             lock_on_window_close: false,
             lock_on_screen_lock: true,
             master_password_cadence_seconds: 30 * 86_400,
+            secret_access_amber_cue: true,
+            secret_access_sound_cue: true,
+            secret_access_chime: default_secret_access_chime_id(),
         }
     }
 }
@@ -188,6 +540,16 @@ impl DesktopPreferences {
         }
         if ![7 * 86_400, 30 * 86_400].contains(&self.master_password_cadence_seconds) {
             self.master_password_cadence_seconds = 30 * 86_400;
+        }
+        let chimes = discover_system_chimes();
+        if !chimes
+            .iter()
+            .any(|entry| entry.option.id == self.secret_access_chime)
+        {
+            self.secret_access_chime = chimes
+                .first()
+                .map(|entry| entry.option.id.clone())
+                .unwrap_or_else(|| "system_beep".into());
         }
         self
     }
@@ -547,6 +909,13 @@ impl DesktopState {
             .lock()
             .map(|preferences| preferences.clone())
             .map_err(|_| "desktop preferences are unavailable".into())
+    }
+
+    pub(crate) fn amber_activity_cue_enabled(&self) -> bool {
+        self.preferences
+            .lock()
+            .map(|preferences| preferences.secret_access_amber_cue)
+            .unwrap_or(true)
     }
 
     fn clipboard_clear_seconds(&self) -> u64 {
@@ -2857,6 +3226,7 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
             "keychain_available": keychain_available,
             "keychain_backend": keychain_backend,
             "tray_available": state.tray_available.load(Ordering::SeqCst),
+            "system_chimes": list_system_chimes_options(),
             "preferences": preferences,
         }))
     })
@@ -5863,6 +6233,8 @@ pub fn run() -> Result<(), tauri::Error> {
             ensure_daemon,
             desktop_bootstrap,
             save_desktop_preferences,
+            list_system_chimes,
+            preview_system_chime,
             send_to_background,
             quit_application,
             list_profiles,
@@ -6106,6 +6478,9 @@ mod tests {
                 lock_on_window_close: true,
                 lock_on_screen_lock: true,
                 master_password_cadence_seconds: 999,
+                secret_access_amber_cue: false,
+                secret_access_sound_cue: false,
+                secret_access_chime: "../etc/passwd".into(),
             })
             .unwrap(),
         )
@@ -6115,6 +6490,14 @@ mod tests {
         assert_eq!(normalized.sort_by, "title_asc");
         assert_eq!(normalized.theme_mode, "system");
         assert!(normalized.keep_in_background);
+        assert!(!normalized.secret_access_amber_cue);
+        assert!(!normalized.secret_access_sound_cue);
+        assert_ne!(normalized.secret_access_chime, "../etc/passwd");
+        assert!(
+            super::list_system_chimes_options()
+                .iter()
+                .any(|chime| chime.id == normalized.secret_access_chime)
+        );
         assert_eq!(normalized.last_profile_id, Some(profile_id));
 
         assert!(!state.keep_in_background());
@@ -7230,5 +7613,43 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
         });
         assert_eq!(t1.join().unwrap(), SessionState::Unlocked);
         assert_eq!(t2.join().unwrap(), SessionState::Unlocked);
+    }
+
+    #[test]
+    fn system_chime_discovery_enforces_regular_files_ranking_and_beep_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let empty_dir = tmp.path().join("empty-sounds");
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        let fallback = super::discover_system_chimes_in_dirs(&[(&empty_dir, &["aiff", "wav"])], 16);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].option.id, "system_beep");
+        assert!(fallback[0].path.is_none());
+
+        let sounds_dir = tmp.path().join("os-sounds");
+        fs::create_dir_all(&sounds_dir).unwrap();
+        fs::write(sounds_dir.join("Glass.aiff"), b"AIFF-glass").unwrap();
+        fs::write(sounds_dir.join("Tink.aiff"), b"AIFF-tink").unwrap();
+        fs::write(sounds_dir.join("dialog-information.oga"), b"OGA-dialog").unwrap();
+        fs::write(sounds_dir.join("bad..name.aiff"), b"rejected-dots").unwrap();
+        fs::write(sounds_dir.join("ignored.txt"), b"wrong-ext").unwrap();
+        fs::write(sounds_dir.join("empty.aiff"), b"").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.aiff");
+            fs::write(&outside, b"AIFF-outside").unwrap();
+            std::os::unix::fs::symlink(&outside, sounds_dir.join("Symlinked.aiff")).unwrap();
+        }
+
+        let discovered =
+            super::discover_system_chimes_in_dirs(&[(&sounds_dir, &["aiff", "oga"])], 16);
+        let ids: Vec<&str> = discovered.iter().map(|c| c.option.id.as_str()).collect();
+        assert_eq!(ids, vec!["Tink", "dialog-information", "Glass"]);
+        // Exact stem IDs preserved for lookup while labels are humanized.
+        assert_eq!(discovered[0].option.id, "Tink");
+        assert_eq!(discovered[1].option.id, "dialog-information");
+        assert_eq!(discovered[1].option.label, "Dialog Information");
+        assert_eq!(discovered[2].option.id, "Glass");
     }
 }

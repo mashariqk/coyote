@@ -9,7 +9,7 @@
 [![PQC](https://img.shields.io/badge/PQC-X25519%20%2B%20ML--KEM--1024%20(FIPS%20203)-blue.svg)](#how-coyote-protects-your-vault)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license--attribution)
 
-Coyote is an open-source, local-first password and secret manager built in memory-safe Rust for **macOS, Windows, Linux, and the terminal**. It combines a fast native desktop app (Tauri v2, zero `npm`/Node.js dependencies) with a process-isolated background daemon (`coyoted`), blind BYO-cloud sync, active anti-harvesting circuit breakers, duress protection, and hybrid post-quantum (`X25519` + `ML-KEM-1024`) folder sharing.
+Coyote is an open-source, local-first password and secret manager built in memory-safe Rust for **macOS, Windows, Linux, and the terminal**. It pairs a fast native desktop app (Tauri v2, zero `npm`/Node.js dependencies) with a process-isolated background daemon (`coyoted`), `XChaCha20-Poly1305` on-demand decryption, blind BYO-cloud sync, `10-in-10s` anti-harvesting circuit breakers, an **Emergency Distress (duress) PIN** that wipes local unlock keys while preserving clean-device recovery, built-in **SimpleLogin email aliasing** and breach checks, and hybrid post-quantum (`X25519` + `ML-KEM-1024`) folder sharing.
 
 ---
 
@@ -18,7 +18,7 @@ Coyote is an open-source, local-first password and secret manager built in memor
 Most password managers force a trade-off between **hosted SaaS convenience** (trusting a vendor account, cloud server, and always-in-RAM unlocked vault) and **monolithic local files** (sync conflicts, whole-file re-encryption, and no sharing or breach tooling). Coyote eliminates that trade-off:
 
 - **Cloud-Vault UX, Zero Vendor Cloud:** Point Coyote at any folder in iCloud Drive, Dropbox, OneDrive, Syncthing, a NAS, or local disk. Field-level Hybrid Logical Clock (HLC) CRDTs merge concurrent offline edits automatically, while your sync provider sees only uniform, magic-free **`512 KiB` `.bin` objects** quantized with CSPRNG decoy chaff.
-- **Built for the Infostealer & Rogue-Agent Era:** No full decrypted vault blob ever sits in RAM. `coyoted` pins keys in `mlock`/`VirtualLock` pages, decrypts a single record on demand, flashes a `2s` amber menu-bar/tray activity ring on secret reads, and **cold-locks before secret #10 in 10 seconds**—saving encrypted forensics so you know which 9 items to rotate.
+- **Built for the Infostealer & Rogue-Agent Era:** No full decrypted vault blob ever sits in RAM. `coyoted` pins keys in `mlock`/`VirtualLock` pages, decrypts a single record on demand, signals secret reads with a configurable `2s` amber menu-bar/tray ring and subtle OS system chime, and **cold-locks before secret #10 in 10 seconds**—saving encrypted forensics so you know which 9 items to rotate.
 - **Post-Quantum & Key-Committed Today:** `XChaCha20-Poly1305` per-row and per-chunk encryption with `BLAKE3` key commitments, `256 MiB` `Argon2id` paired with a mandatory 512-bit Device Key (`.key` sealed in macOS Keychain, Windows DPAPI, or Linux Secret Service), additive YubiKey/FIDO2 presence, and hybrid **`X25519` + `ML-KEM-1024` (FIPS 203)** shared folders.
 - **Physical Coercion Defense & Reprint-Free Recovery:** An optional **Emergency Distress PIN** wipes local keychain secrets, biometric split-keys, and `.key` files and shreds SQLite cache headers—while leaving your synced Vault Data Folder untouched for clean-device recovery. Your printed 37-byte **`CYQ1` Recovery Kit** holds zero password oracle and remains valid across Master Password changes.
 - **Built-In Privacy & Developer Stack:** Native **SimpleLogin** email alias creation, **Have I Been Pwned (HIBP)** `k`-anonymity or 100% offline raw-dump breach audits, live RFC 6238 TOTP 2FA, SSH key generation/inspection, and encrypted attachments up to **12 MB**.
@@ -122,7 +122,7 @@ bash scripts/package-linux-deb.sh --build
 
 ### 2. Active Threat, Harvesting & Coercion Defense
 - **Zero-Knowledge UI & Concealed Native Clipboards:** The WebView enforces `connect-src 'none'` and `contentProtected: true` and never holds the `DEK` or a SQLite handle. Secrets copy directly from `coyoted` into concealed OS pasteboards (excluding clipboard history/cloud sync and auto-clearing on a timer or lock).
-- **`10-in-10s` Anti-Harvesting Velocity Guard & Tray Ring:** `coyoted` tracks distinct secret-bearing reads in a `10s` monotonic window (excluding normal metadata browsing) and pulses a `0%`-idle-CPU `2s` amber tray ring on every secret access. On target #10, Coyote blocks decryption, records `DEK`-encrypted forensics for the 9 accessed items (tracking `Rotated ✓` as you update them), scrubs clipboards, and cold-locks.
+- **`10-in-10s` Anti-Harvesting Velocity Guard, Tray Ring & System Chime:** `coyoted` tracks distinct secret-bearing reads in a `10s` monotonic window (excluding normal metadata browsing) and triggers a configurable `0%`-idle-CPU `2s` amber tray ring and OS system chime (both on by default, with native OS chime selection in Preferences) on every secret access. On target #10, Coyote blocks decryption, records `DEK`-encrypted forensics for the 9 accessed items (tracking `Rotated ✓` as you update them), scrubs clipboards, and cold-locks.
 - **Permanent Two-Factor Unlock & Step-Up Gates:** Every human/YubiKey slot permanently pairs the Master Password with a 512-bit Device Key (`.key`); YubiKey OTP and FIDO2 `hmac-secret` add third-factor hardware presence. Bulk operations (`Lookout` health scans and vault exports) require explicit cryptographic Step-Up verification.
 - **Emergency Distress PIN:** Verifiable non-destructively anytime (`Verify Remembered PIN…` / `coyote distress verify`). Under duress, entering the Distress PIN destroys verified keychain, biometric, and `.key` credentials, unconditionally shreds local SQLite unlock headers (`PRAGMA secure_delete = ON` + `WAL` truncation), self-destructs its verifier, and returns an opaque authentication error without touching your Vault Data Folder.
 
@@ -142,7 +142,7 @@ bash scripts/package-linux-deb.sh --build
 
 - **100% Safe, Panic-Free Core:** `crates/vault-core` enforces `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`panic!()`, and zero unchecked slice indexing.
 - **Memory & Disk Hygiene:** 64 KiB page-isolated RAM pinning (`mlock`/`VirtualLock`), deterministic `zeroize` before unlock, `PRAGMA secure_delete = ON`, `PRAGMA wal_checkpoint(TRUNCATE)`, and Unix `RLIMIT_CORE = 0`.
-- **Approved Primitives Only:** `Argon2id` (256 MiB, `t=3`, `p=4`), `BLAKE3` (`blake3::derive_key` unlock-time domain subkeys and 32-byte key commitments), `XChaCha20-Poly1305` (fresh 24-byte `XNonce` per record, attachment chunk, and shared-folder bundle), `HKDF-SHA384` + single-use `AES-256-GCM` subkeys (slot/manifest/blind-pool/IPC framing), and hybrid `X25519` + `libcrux-ml-kem` (`ML-KEM-1024`).
+- **Approved Primitives Only:** `Argon2id` (256 MiB, `t=3`, `p=4`), `BLAKE3` (`blake3::derive_key` unlock-time domain subkeys and 32-byte key commitments), `XChaCha20-Poly1305` (`cipher_suite = 0x01`, fresh 24-byte `XNonce` for all vault item records, synced integration settings, 64 KiB file blocks, and shared-folder bundles), `HKDF-SHA384` + single-use `AES-256-GCM` subkeys (exclusively for key-slot/manifest wrapping, `512 KiB` blind-pool outer transport framing, and local IPC envelopes), and hybrid `X25519` + `libcrux-ml-kem` (`ML-KEM-1024`).
 
 See [`SECURITY.md`](SECURITY.md) and [`docs/architecture/CURRENT_ARCHITECTURE.md`](docs/architecture/CURRENT_ARCHITECTURE.md) for threat-model boundaries, binary wire specifications, and private vulnerability disclosure.
 
@@ -218,7 +218,8 @@ coyote slot add --label "Emergency Key" --generate-key-file emergency.key
 coyote slot revoke <SLOT_UUID> [--allow-active]
 coyote keyfile generate emergency.key
 coyote keyfile export-backup --out emergency-backup.key
-coyote keyfile qr-export [--out recovery.txt]
+coyote keyfile qr-export [--acknowledge-tradeoff] [--out recovery.txt]
+coyote personal-folder create "Work" | list | rename <FOLDER_UUID> "Ops" | delete <FOLDER_UUID>
 coyote recovery-kit                         # display the immutable 37-byte CYQ1 QR + text kit
 coyote rotate-recovery-kit                  # mint a new seed + cut over to a fresh 8-file 512 KiB channel
 

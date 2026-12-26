@@ -89,7 +89,8 @@ fn default_hibp_account_mode() -> ProviderMode {
 }
 
 /// `DEK`-encrypted synced integration credentials stored inside the singleton
-/// [`INTEGRATION_SETTINGS_RECORD_ID`] row under row-kind-bound `AES-256-GCM` AAD.
+/// [`INTEGRATION_SETTINGS_RECORD_ID`] row under row-kind-bound `XChaCha20-Poly1305` AAD
+/// (`coyote.record.v2\0`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationSettingsRecord {

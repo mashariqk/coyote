@@ -12,7 +12,8 @@
 //!   `XChaCha20-Poly1305` (192-bit CSPRNG nonces, row-bound AAD, and `BLAKE3` header key
 //!   commitment) for SQLite records and 64 KiB file chunks, Argon2id (`V0x13`) with
 //!   possession-factor secrets bound into the RFC 9106 secret slot, single-use HKDF-SHA384
-//!   AES-256-GCM subkeys for blind-sync framing, and `X25519` + `ML-KEM-1024` hybrid KEM.
+//!   AES-256-GCM subkeys for key-slot/manifest wrapping and blind-sync outer framing, and
+//!   `X25519` + `ML-KEM-1024` hybrid KEM.
 //! - **Mandatory 512-bit Device Key (`keyfile`, `hardware`)**: Every local SQLite cache slot
 //!   permanently binds both the Master Password and a non-zero 64-byte `.key` factor, with
 //!   optional YubiKey hardware presence layered on top as a third factor.
