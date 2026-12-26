@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-desktop"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "coyote-vault-daemon",
  "serde_json",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-daemon"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "argon2",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-integrations"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "coyote-vault-core",
  "getrandom 0.4.4",

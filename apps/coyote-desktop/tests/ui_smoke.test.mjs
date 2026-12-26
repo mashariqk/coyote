@@ -1293,7 +1293,7 @@ function createTauriHarness(doc) {
         return {
           status: {
             state: state.sessionState,
-            daemon_version: "0.2.6",
+            daemon_version: "0.2.7",
             protocol_revision: 1,
             biometric_backend: "macos-touch-id",
             biometric_available: state.biometricAvailable,

@@ -9,7 +9,7 @@ members = [
 exclude = ["apps/coyote-desktop/src-tauri"]
 
 [workspace.package]
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/mashariqk/coyote"
