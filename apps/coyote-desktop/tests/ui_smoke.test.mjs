@@ -2022,14 +2022,21 @@ globalThis.Image = class {
   }
 };
 globalThis.setTimeout = (fn, ms, ...args) => {
-  const handle = realSetTimeout(fn, ms, ...args);
+  const wrapped = (...cbArgs) => {
+    activeTimers.delete(handle);
+    if (Number(ms) >= 1000 && harness.state.pauseBackgroundHeartbeat) {
+      return;
+    }
+    return fn(...cbArgs);
+  };
+  const handle = realSetTimeout(wrapped, ms, ...args);
   handle.unref?.();
   activeTimers.add(handle);
   return handle;
 };
 globalThis.setInterval = (fn, ms, ...args) => {
   const wrapped = (...cbArgs) => {
-    if (ms >= 5000 && (harness.state.pendingDaemonStatusHook || harness.state.pendingListItemsHook || harness.state.pauseBackgroundHeartbeat)) {
+    if (Number(ms) >= 5000 && (harness.state.pendingDaemonStatusHook || harness.state.pendingListItemsHook || harness.state.pauseBackgroundHeartbeat)) {
       return;
     }
     return fn(...cbArgs);
@@ -3615,84 +3622,92 @@ test("clean list rows, 450-item progressive batching, persistent 2FA across refr
 
 test("transient_status_failure_preserves_dirty_editor_and_recovers", async () => {
   const byId = (id) => document.getElementById(id);
+  harness.state.pauseBackgroundHeartbeat = true;
+  try {
+    byId("unlock-password").value = "correct horse battery staple";
+    byId("unlock-form").dispatchEvent(new DomEvent("submit"));
+    await harness.flushAsync();
+    assert.equal(byId("vault-view").hidden, false);
 
-  byId("unlock-password").value = "correct horse battery staple";
-  byId("unlock-form").dispatchEvent(new DomEvent("submit"));
-  await harness.flushAsync();
-  assert.equal(byId("vault-view").hidden, false);
+    // Open new Login composer and populate unsaved dirty draft fields
+    byId("new-item").click();
+    byId("item-type-grid").querySelector('[data-new-type="login"]').click();
+    assert.equal(byId("item-form").hidden, false);
+    byId("item-title").value = "Unsaved Production Draft";
+    byId("item-title").dispatchEvent(new DomEvent("input"));
+    byId("item-username").value = "ops@example.org";
+    byId("item-username").dispatchEvent(new DomEvent("input"));
+    byId("item-password").value = "UnsavedDraftSecret!2026";
+    byId("item-password").dispatchEvent(new DomEvent("input"));
 
-  // Open new Login composer and populate unsaved dirty draft fields
-  byId("new-item").click();
-  byId("item-type-grid").querySelector('[data-new-type="login"]').click();
-  assert.equal(byId("item-form").hidden, false);
-  byId("item-title").value = "Unsaved Production Draft";
-  byId("item-title").dispatchEvent(new DomEvent("input"));
-  byId("item-username").value = "ops@example.org";
-  byId("item-username").dispatchEvent(new DomEvent("input"));
-  byId("item-password").value = "UnsavedDraftSecret!2026";
-  byId("item-password").dispatchEvent(new DomEvent("input"));
+    // Transient daemon_status IPC error must NOT destroy the dirty draft or switch to #auth-view
+    harness.state.pendingDaemonStatusHook = () => {
+      throw new Error("Background daemon connection closed unexpectedly. Please try again.");
+    };
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
 
-  // Transient daemon_status IPC error must NOT destroy the dirty draft or switch to #auth-view
-  harness.state.pendingDaemonStatusHook = () => {
-    throw new Error("Background daemon connection closed unexpectedly. Please try again.");
-  };
-  window.dispatchEvent(new DomEvent("focus"));
-  await harness.flushAsync();
+    assert.equal(byId("vault-view").hidden, false);
+    assert.equal(byId("item-form").hidden, false);
+    assert.equal(byId("item-title").value, "Unsaved Production Draft");
+    assert.equal(byId("item-username").value, "ops@example.org");
+    assert.equal(byId("item-password").value, "UnsavedDraftSecret!2026");
+    assert.equal(byId("workspace-degraded-banner").hidden, false);
+    assert.equal(byId("state-label").textContent, "Reconnecting…");
+    assert.equal(byId("degraded-discard-draft").hidden, true);
 
-  assert.equal(byId("vault-view").hidden, false);
-  assert.equal(byId("item-form").hidden, false);
-  assert.equal(byId("item-title").value, "Unsaved Production Draft");
-  assert.equal(byId("item-username").value, "ops@example.org");
-  assert.equal(byId("item-password").value, "UnsavedDraftSecret!2026");
-  assert.equal(byId("workspace-degraded-banner").hidden, false);
-  assert.equal(byId("state-label").textContent, "Reconnecting…");
-  assert.equal(byId("degraded-discard-draft").hidden, true);
+    // Clicking Retry Now recovers cleanly without touching the dirty editor
+    byId("degraded-retry-daemon").click();
+    await harness.flushAsync();
+    assert.equal(byId("workspace-degraded-banner").hidden, true);
+    assert.equal(byId("state-label").textContent, "Unlocked");
+    assert.equal(byId("item-form").hidden, false);
+    assert.equal(byId("item-title").value, "Unsaved Production Draft");
+    assert.equal(byId("item-password").value, "UnsavedDraftSecret!2026");
 
-  // Clicking Retry Now recovers cleanly without touching the dirty editor
-  byId("degraded-retry-daemon").click();
-  await harness.flushAsync();
-  assert.equal(byId("workspace-degraded-banner").hidden, true);
-  assert.equal(byId("state-label").textContent, "Unlocked");
-  assert.equal(byId("item-form").hidden, false);
-  assert.equal(byId("item-title").value, "Unsaved Production Draft");
-  assert.equal(byId("item-password").value, "UnsavedDraftSecret!2026");
-
-  byId("cancel-item").click();
-  assert.equal(byId("item-form").hidden, true);
+    byId("cancel-item").click();
+    assert.equal(byId("item-form").hidden, true);
+  } finally {
+    harness.state.pauseBackgroundHeartbeat = false;
+  }
 });
 
 test("transient_workspace_refresh_failure_does_not_close_security_modal", async () => {
   const byId = (id) => document.getElementById(id);
+  harness.state.pauseBackgroundHeartbeat = true;
+  try {
+    // Open Preferences -> Change Master Password modal
+    byId("header-preferences").click();
+    byId("rotate-password-open").click();
+    assert.equal(byId("rotate-password-modal").hidden, false);
+    assert.equal(Boolean(byId("rotate-password-form").querySelector("#current-auth-fields")), true);
+    byId("current-password").value = "typed-in-progress-password";
 
-  // Open Preferences -> Change Master Password modal
-  byId("header-preferences").click();
-  byId("rotate-password-open").click();
-  assert.equal(byId("rotate-password-modal").hidden, false);
-  assert.equal(Boolean(byId("rotate-password-form").querySelector("#current-auth-fields")), true);
-  byId("current-password").value = "typed-in-progress-password";
+    // Simulate background vault_generation bump where list_items fails transiently
+    harness.state.vaultGeneration += 1;
+    harness.state.pendingListItemsHook = () => {
+      throw new Error("temporary IPC read timeout");
+    };
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
 
-  // Simulate background vault_generation bump where list_items fails transiently
-  harness.state.vaultGeneration += 1;
-  harness.state.pendingListItemsHook = () => {
-    throw new Error("temporary IPC read timeout");
-  };
-  window.dispatchEvent(new DomEvent("focus"));
-  await harness.flushAsync();
+    assert.equal(byId("rotate-password-modal").hidden, false);
+    assert.equal(Boolean(byId("rotate-password-form").querySelector("#current-auth-fields")), true);
+    assert.equal(byId("current-password").value, "typed-in-progress-password");
+    assert.equal(byId("workspace-degraded-banner").hidden, false);
 
-  assert.equal(byId("rotate-password-modal").hidden, false);
-  assert.equal(Boolean(byId("rotate-password-form").querySelector("#current-auth-fields")), true);
-  assert.equal(byId("current-password").value, "typed-in-progress-password");
-  assert.equal(byId("workspace-degraded-banner").hidden, false);
+    // Recovery clears degraded banner while keeping the modal open
+    byId("degraded-retry-daemon").click();
+    await harness.flushAsync();
+    assert.equal(byId("workspace-degraded-banner").hidden, true);
+    assert.equal(byId("rotate-password-modal").hidden, false);
 
-  // Recovery clears degraded banner while keeping the modal open
-  byId("degraded-retry-daemon").click();
-  await harness.flushAsync();
-  assert.equal(byId("workspace-degraded-banner").hidden, true);
-  assert.equal(byId("rotate-password-modal").hidden, false);
-
-  byId("rotate-password-modal").querySelector("[data-close-modal]").click();
-  assert.equal(byId("rotate-password-modal").hidden, true);
-  assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+    byId("rotate-password-modal").querySelector("[data-close-modal]").click();
+    assert.equal(byId("rotate-password-modal").hidden, true);
+    assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
+  } finally {
+    harness.state.pauseBackgroundHeartbeat = false;
+  }
 });
 
 test("confirmed_lock_during_degraded_state_still_scrubs_everything", async () => {
@@ -3736,80 +3751,84 @@ test("confirmed_lock_during_degraded_state_still_scrubs_everything", async () =>
 
 test("prolonged_outage_requires_explicit_draft_discard", async () => {
   const byId = (id) => document.getElementById(id);
-
-  byId("unlock-password").value = "correct horse battery staple";
-  byId("unlock-form").dispatchEvent(new DomEvent("submit"));
-  await harness.flushAsync();
-
-  // Select an item and reveal its secret in read-only Inspector first, then check prolonged outage hiding
-  const firstRow = byId("item-list").querySelector(".item-row");
-  assert.ok(firstRow);
-  firstRow.click();
-  await harness.flushAsync();
-  const eyeBtn = byId("inspector-fields").querySelector(".field-eye");
-  assert.ok(eyeBtn);
-  eyeBtn.click();
-  await harness.flushAsync();
-  assert.ok(
-    byId("inspector-fields").textContent.includes("revealed"),
-    "Expected revealed secret in Inspector before prolonged outage"
-  );
-
-  // Trigger 3 consecutive transient daemon_status failures: read-only revealed secret hides on #3!
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    harness.state.pendingDaemonStatusHook = () => {
-      throw new Error("prolonged daemon socket timeout");
-    };
-    window.dispatchEvent(new DomEvent("focus"));
+  harness.state.pauseBackgroundHeartbeat = true;
+  try {
+    byId("unlock-password").value = "correct horse battery staple";
+    byId("unlock-form").dispatchEvent(new DomEvent("submit"));
     await harness.flushAsync();
-  }
-  assert.equal(
-    byId("inspector-fields").textContent.includes("revealed"),
-    false,
-    "Prolonged outage (>= 3 failures) must hide revealed read-only Inspector secrets"
-  );
-  assert.equal(byId("degraded-discard-draft").hidden, false);
 
-  // Recover, open a dirty draft, then trigger 3 consecutive failures: draft MUST remain until explicit discard!
-  byId("degraded-retry-daemon").click();
-  await harness.flushAsync();
-  assert.equal(byId("workspace-degraded-banner").hidden, true);
-
-  byId("new-item").click();
-  byId("item-type-grid").querySelector('[data-new-type="login"]').click();
-  byId("item-title").value = "Draft Preserved Across Prolonged Outage";
-  byId("item-title").dispatchEvent(new DomEvent("input"));
-  byId("item-password").value = "DraftPasswordStillHere!";
-  byId("item-password").dispatchEvent(new DomEvent("input"));
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    harness.state.pendingDaemonStatusHook = () => {
-      throw new Error("prolonged daemon socket timeout");
-    };
-    window.dispatchEvent(new DomEvent("focus"));
+    // Select an item and reveal its secret in read-only Inspector first, then check prolonged outage hiding
+    const firstRow = byId("item-list").querySelector(".item-row");
+    assert.ok(firstRow);
+    firstRow.click();
     await harness.flushAsync();
+    const eyeBtn = byId("inspector-fields").querySelector(".field-eye");
+    assert.ok(eyeBtn);
+    eyeBtn.click();
+    await harness.flushAsync();
+    assert.ok(
+      byId("inspector-fields").textContent.includes("revealed"),
+      "Expected revealed secret in Inspector before prolonged outage"
+    );
+
+    // Trigger 3 consecutive transient daemon_status failures: read-only revealed secret hides on #3!
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      harness.state.pendingDaemonStatusHook = () => {
+        throw new Error("prolonged daemon socket timeout");
+      };
+      window.dispatchEvent(new DomEvent("focus"));
+      await harness.flushAsync();
+    }
+    assert.equal(
+      byId("inspector-fields").textContent.includes("revealed"),
+      false,
+      "Prolonged outage (>= 3 failures) must hide revealed read-only Inspector secrets"
+    );
+    assert.equal(byId("degraded-discard-draft").hidden, false);
+
+    // Recover, open a dirty draft, then trigger 3 consecutive failures: draft MUST remain until explicit discard!
+    byId("degraded-retry-daemon").click();
+    await harness.flushAsync();
+    assert.equal(byId("workspace-degraded-banner").hidden, true);
+
+    byId("new-item").click();
+    byId("item-type-grid").querySelector('[data-new-type="login"]').click();
+    byId("item-title").value = "Draft Preserved Across Prolonged Outage";
+    byId("item-title").dispatchEvent(new DomEvent("input"));
+    byId("item-password").value = "DraftPasswordStillHere!";
+    byId("item-password").dispatchEvent(new DomEvent("input"));
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      harness.state.pendingDaemonStatusHook = () => {
+        throw new Error("prolonged daemon socket timeout");
+      };
+      window.dispatchEvent(new DomEvent("focus"));
+      await harness.flushAsync();
+    }
+
+    // Even after 3 failures, draft is NOT auto-discarded; explicit button is required
+    assert.equal(byId("item-form").hidden, false);
+    assert.equal(byId("item-title").value, "Draft Preserved Across Prolonged Outage");
+    assert.equal(byId("item-password").value, "DraftPasswordStillHere!");
+    assert.equal(byId("degraded-discard-draft").hidden, false);
+    assert.ok(byId("degraded-discard-draft").textContent.includes("Discard Unsaved Draft"));
+
+    // Explicit user click discards draft and exits to service recovery screen
+    byId("degraded-discard-draft").click();
+    await harness.flushAsync();
+    assert.equal(byId("item-form").hidden, true);
+    assert.equal(byId("item-title").value, "");
+    assert.equal(byId("item-password").value, "");
+    assert.equal(byId("daemon-error").hidden, false);
+
+    // Retry brings auth screen back cleanly
+    harness.state.sessionState = "cold_locked";
+    byId("retry-daemon").click();
+    await harness.flushAsync();
+    assert.equal(byId("daemon-error").hidden, true);
+  } finally {
+    harness.state.pauseBackgroundHeartbeat = false;
   }
-
-  // Even after 3 failures, draft is NOT auto-discarded; explicit button is required
-  assert.equal(byId("item-form").hidden, false);
-  assert.equal(byId("item-title").value, "Draft Preserved Across Prolonged Outage");
-  assert.equal(byId("item-password").value, "DraftPasswordStillHere!");
-  assert.equal(byId("degraded-discard-draft").hidden, false);
-  assert.ok(byId("degraded-discard-draft").textContent.includes("Discard Unsaved Draft"));
-
-  // Explicit user click discards draft and exits to service recovery screen
-  byId("degraded-discard-draft").click();
-  await harness.flushAsync();
-  assert.equal(byId("item-form").hidden, true);
-  assert.equal(byId("item-title").value, "");
-  assert.equal(byId("item-password").value, "");
-  assert.equal(byId("daemon-error").hidden, false);
-
-  // Retry brings auth screen back cleanly
-  harness.state.sessionState = "cold_locked";
-  byId("retry-daemon").click();
-  await harness.flushAsync();
-  assert.equal(byId("daemon-error").hidden, true);
 });
 
 test("stale_retry_response_cannot_repopulate_locked_workspace", async () => {
