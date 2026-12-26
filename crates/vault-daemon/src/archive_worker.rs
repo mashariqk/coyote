@@ -460,7 +460,7 @@ fn current_unix_euid() -> Option<u32> {
     })
 }
 
-fn is_trusted_worker_binary(path: &Path) -> bool {
+pub(crate) fn is_trusted_worker_binary(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };

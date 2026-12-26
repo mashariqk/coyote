@@ -1646,7 +1646,8 @@ pub enum RelayHelperResponse {
     },
 }
 
-/// Verifies ownership and non-group/world-writable permissions on an optional relay helper binary.
+/// Verifies ownership and non-group/world-writable permissions on an optional relay helper binary
+/// and its containing parent directory.
 pub fn locate_verified_relay_helper(override_path: Option<&Path>) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "coyote-sync-relay.exe"
@@ -1657,24 +1658,7 @@ pub fn locate_verified_relay_helper(override_path: Option<&Path>) -> Option<Path
         Some(path) => path.to_path_buf(),
         None => std::env::current_exe().ok()?.parent()?.join(name),
     };
-    let metadata = fs::symlink_metadata(&candidate).ok()?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o022 != 0 {
-            return None;
-        }
-        if let Some(parent) = candidate.parent()
-            && let Ok(parent_meta) = fs::symlink_metadata(parent)
-            && parent_meta.permissions().mode() & 0o022 != 0
-        {
-            return None;
-        }
-    }
-    Some(candidate)
+    crate::archive_worker::is_trusted_worker_binary(&candidate).then_some(candidate)
 }
 
 fn encode_frame<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -1919,11 +1903,12 @@ pub fn clear_relay_token(provider: &dyn KeychainProvider) -> Result<(), VaultErr
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::{fs, io::Cursor};
 
     use super::{
         MAX_RELAY_FRAME_BYTES, RelayHelperRequest, RelayHelperResponse, RelayReasonCode,
-        SYNC_OBJECT_BYTES, decode_frame, encode_frame, relay_reason, validate_relay_token,
+        SYNC_OBJECT_BYTES, decode_frame, encode_frame, locate_verified_relay_helper, relay_reason,
+        validate_relay_token,
     };
 
     #[test]
@@ -1966,5 +1951,45 @@ mod tests {
         }
         assert!(validate_relay_token(&"x".repeat(513)).is_err());
         assert!(validate_relay_token("non-ascii-✓").is_err());
+    }
+
+    #[test]
+    fn locate_verified_relay_helper_enforces_regular_file_and_parent_permissions() {
+        let root = tempfile::TempDir::new().unwrap();
+        let safe_dir = root.path().join("bin");
+        fs::create_dir(&safe_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(locate_verified_relay_helper(Some(&safe_dir)).is_none());
+        assert!(locate_verified_relay_helper(Some(&safe_dir.join("missing"))).is_none());
+
+        let helper = safe_dir.join("coyote-sync-relay");
+        fs::write(&helper, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                locate_verified_relay_helper(Some(&helper)),
+                Some(helper.clone())
+            );
+
+            let linked = safe_dir.join("linked-relay");
+            symlink(&helper, &linked).unwrap();
+            assert!(locate_verified_relay_helper(Some(&linked)).is_none());
+
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(locate_verified_relay_helper(Some(&helper)).is_none());
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+            fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(locate_verified_relay_helper(Some(&helper)).is_none());
+            fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        assert_eq!(locate_verified_relay_helper(Some(&helper)), Some(helper));
     }
 }
