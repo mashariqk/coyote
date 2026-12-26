@@ -1,14 +1,46 @@
 # Coyote
 
-**Zero-knowledge by design. Post-quantum by default. Native desktop app with zero `npm`.**
+**Cloud-vault UX with zero vendor cloud. Post-quantum by default. Real-time anti-harvesting protection.**
 
 [![Rust 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![Crates.io](https://img.shields.io/crates/v/coyote-vault-cli.svg)](https://crates.io/crates/coyote-vault-cli)
 [![Unsafe Forbidden](https://img.shields.io/badge/vault--core-forbid(unsafe__code)-brightgreen.svg)](#security--cryptographic-foundation)
+[![Cipher](https://img.shields.io/badge/AEAD-XChaCha20--Poly1305%20%2B%20BLAKE3-0f766e.svg)](#security--cryptographic-foundation)
 [![PQC](https://img.shields.io/badge/PQC-X25519%20%2B%20ML--KEM--1024%20(FIPS%20203)-blue.svg)](#how-coyote-protects-your-vault)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license--attribution)
 
-Coyote is an open-source, local-first password manager written in Rust. It pairs a clean native desktop UI (Tauri v2, zero Node.js/npm) with a process-isolated background daemon (`coyoted`), OS biometric unlock (Touch ID, Windows Hello, Linux Secret Service), conflict-free multi-device sync, encrypted file attachments, live TOTP authenticators, and hybrid post-quantum (`X25519` + `ML-KEM-1024`) folder sharing.
+Coyote is an open-source, local-first password and secret manager built in memory-safe Rust for **macOS, Windows, Linux, and the terminal**. It combines a fast native desktop app (Tauri v2, zero `npm`/Node.js dependencies) with a process-isolated background daemon (`coyoted`), blind BYO-cloud sync, active anti-harvesting circuit breakers, duress protection, and hybrid post-quantum (`X25519` + `ML-KEM-1024`) folder sharing.
+
+---
+
+## Why Coyote?
+
+Most password managers force a trade-off between **hosted SaaS convenience** (trusting a vendor account, cloud server, and always-in-RAM unlocked vault) and **monolithic local files** (sync conflicts, whole-file re-encryption, and no sharing or breach tooling). Coyote eliminates that trade-off:
+
+- **Cloud-Vault UX, Zero Vendor Cloud:** Point Coyote at any folder in iCloud Drive, Dropbox, OneDrive, Syncthing, a NAS, or local disk. Field-level Hybrid Logical Clock (HLC) CRDTs merge concurrent offline edits automatically, while your sync provider sees only uniform, magic-free **`512 KiB` `.bin` objects** quantized with CSPRNG decoy chaff.
+- **Built for the Infostealer & Rogue-Agent Era:** No full decrypted vault blob ever sits in RAM. `coyoted` pins keys in `mlock`/`VirtualLock` pages, decrypts a single record on demand, flashes a `2s` amber menu-bar/tray activity ring on secret reads, and **cold-locks before secret #10 in 10 seconds**—saving encrypted forensics so you know which 9 items to rotate.
+- **Post-Quantum & Key-Committed Today:** `XChaCha20-Poly1305` per-row and per-chunk encryption with `BLAKE3` key commitments, `256 MiB` `Argon2id` paired with a mandatory 512-bit Device Key (`.key` sealed in macOS Keychain, Windows DPAPI, or Linux Secret Service), additive YubiKey/FIDO2 presence, and hybrid **`X25519` + `ML-KEM-1024` (FIPS 203)** shared folders.
+- **Physical Coercion Defense & Reprint-Free Recovery:** An optional **Emergency Distress PIN** wipes local keychain secrets, biometric split-keys, and `.key` files and shreds SQLite cache headers—while leaving your synced Vault Data Folder untouched for clean-device recovery. Your printed 37-byte **`CYQ1` Recovery Kit** holds zero password oracle and remains valid across Master Password changes.
+- **Built-In Privacy & Developer Stack:** Native **SimpleLogin** email alias creation, **Have I Been Pwned (HIBP)** `k`-anonymity or 100% offline raw-dump breach audits, live RFC 6238 TOTP 2FA, SSH key generation/inspection, and encrypted attachments up to **12 MB**.
+- **`O(1)` at 100,000+ Items & Zero Lock-In:** Primary-key delta sync and `O(1)` single-item mutations scale cleanly past 50k–131k items, with built-in KeePass (`.kdbx` v3/v4) and 1Password (`.1pux`) import and export.
+
+---
+
+## How Coyote Compares
+
+| Capability | Hosted Cloud Vaults | KeePass (`.kdbx` 4.x) | Coyote |
+| :--- | :--- | :--- | :--- |
+| **Account & Server Trust** | Mandatory vendor account; vendor hosts encrypted vault & access logs | None (local file) | **None:** BYO folder (iCloud, Dropbox, OneDrive, Syncthing, NAS, or offline) |
+| **What Sync Providers See** | Account graph, vault activity timestamps, item/attachment sizes | Single `.kdbx` file whose byte length & mtime track vault growth | **Uniform `512 KiB` blind `.bin` pool** (`Quantum: 8` + CSPRNG decoy chaff) |
+| **In-Memory & Bulk-Read Defense** | Unlocked state cached in client process; no bulk-read circuit breaker | Full XML tree (titles, URLs, usernames, notes) in single-process RAM | **Process-isolated `coyoted`:** 1-row on-demand decrypt + **`10-in-10s` anti-harvesting cold-lock** & amber tray cue |
+| **Key Hierarchy & Rotation** | Master Password + static Secret Key managed via vendor servers | Composite key hashes directly into payload key; password change rewrites whole file | **LUKS-style key wrapping (up to 16 local slots):** rotate passwords or revoke YubiKeys/biometrics without re-encrypting items |
+| **Multi-Device Conflict Handling** | Server-arbitrated item revisions | Whole-file or whole-entry wall-clock merge; shared master credentials | **Field-level HLC CRDTs** + independent per-device unlock slots |
+| **Post-Quantum Folder Sharing** | Classical RSA/ECDH (or none) | None (symmetric file only) | **Hybrid `X25519` + `ML-KEM-1024` (FIPS 203)** with forward-secure member revocation |
+| **Duress / Seizure Protection** | Manual account deletion or none | None native | **Emergency Distress PIN** (bricks local keys & SQLite headers; preserves clean-device `CYQ1` recovery) |
+| **Paper Recovery Kit** | Vendor-coupled Secret Key sheet | Raw keyfile copy | **Passwordless 37-byte `CYQ1` QR** (zero offline password oracle; survives password changes) |
+| **Aliases & Offline Breach Audits** | Cloud-coupled add-ons | Third-party plugins | **Built-in SimpleLogin aliases + HIBP `k`-anonymity & zero-network raw-dump search** |
+
+*(Trade-off: KeePass and hosted cloud managers have mature mobile/browser ecosystems today, whereas Coyote's browser Native Messaging bridge and mobile clients are on the Phase 4 roadmap, and a fresh Coyote cache pre-allocates decoy buckets—~1 MiB locally and `4 MiB` in the blind sync pool—to mask vault size from day one.)*
 
 ---
 
@@ -18,24 +50,27 @@ Coyote is an open-source, local-first password manager written in Rust. It pairs
 
 ---
 
-## Install or Build the Desktop App (Quickstart)
+## Install Coyote Desktop & CLI
 
-### Install on macOS (`.dmg`), Windows (`-setup.exe`), or Linux (`.deb`)
-Download the single-file desktop installer for your platform from [GitHub Releases](https://github.com/mashariqk/coyote/releases)—each installer bundles **Coyote Vault**, the background daemon (`coyoted`), and the full-hardware `coyote` CLI in one package with zero binary juggling:
+### Single-File Installers for macOS (`.dmg`), Windows (`-setup.exe`), and Linux (`.deb`)
+
+Download the installer for your platform from [GitHub Releases](https://github.com/mashariqk/coyote/releases). Each single-file package bundles **Coyote Vault**, the background daemon (`coyoted`), and the full-hardware `coyote` CLI together with zero binary juggling:
+
 - **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.6-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
 - **macOS (Intel):** `coyote-v0.2.6-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
-- **Windows (x86_64):** `coyote-v0.2.6-x86_64-pc-windows-msvc-setup.exe` (single-file per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
+- **Windows (x86_64):** `coyote-v0.2.6-x86_64-pc-windows-msvc-setup.exe` (per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
 - **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.6-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.6-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, and the desktop launcher)
 
-On macOS, to expose the bundled `coyote` CLI on your terminal `PATH`, create a symlink:
+On macOS, to expose the bundled `coyote` CLI on your terminal `PATH`:
 
 ```bash
 ln -sf "/Applications/Coyote Vault.app/Contents/MacOS/coyote" /usr/local/bin/coyote
 ```
 
-### Build from Source
+<details>
+<summary><strong>Build & Package from Source (Zero <code>npm</code> / Node.js)</strong></summary>
 
-The desktop app runs in an isolated Cargo workspace (`apps/coyote-desktop/src-tauri`) with **zero `npm` or Node.js dependencies** and automatically launches `coyoted` in the background.
+The desktop app runs in an isolated Cargo workspace (`apps/coyote-desktop/src-tauri`) with **zero `npm` or Node.js runtime dependencies** and automatically launches `coyoted` in the background.
 
 #### Prerequisites
 - **Rust `1.92+`** (Edition 2024). SQLite is bundled statically.
@@ -45,7 +80,7 @@ The desktop app runs in an isolated Cargo workspace (`apps/coyote-desktop/src-ta
     libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libudev-dev zenity wl-clipboard xclip
   ```
 
-### Build & Launch
+#### Build & Launch (`--release`)
 
 Always build in `--release` mode (`Argon2id` at 256 MiB is intentionally slow in unoptimized debug builds):
 
@@ -57,7 +92,7 @@ cargo build --release
 cargo run --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
 ```
 
-To build a standalone desktop binary—or package a self-contained single-file installer locally (`.dmg` on macOS, `-setup.exe` on Windows, `.deb` on Debian/Ubuntu):
+#### Build Local Single-File Installers
 
 ```bash
 # Standalone binary (apps/coyote-desktop/src-tauri/target/release/coyote-desktop)
@@ -73,37 +108,33 @@ pwsh -NoProfile -File scripts/package-windows-installer.ps1 -Build
 bash scripts/package-linux-deb.sh --build
 ```
 
-### What You Get in the UI
-- **Mandatory Vault Data Folder & Private Local Cache:** Every vault is created against a user-chosen Vault Data Folder (inside iCloud Drive, Dropbox, OneDrive, Syncthing, a NAS, or a local directory for single-device storage). Coyote manages each `.vault` SQLite file privately inside its local `0700` state directory and watches the Vault Data Folder automatically while unlocked—with zero opt-in sync setup or loose `.vault` file juggling.
-- **Permanent Two-Factor Unlock (`.key` Never Removable):** Every human and YubiKey unlock slot permanently requires both the Master Password and a nonzero 512-bit (`64-byte`) Device Key sealed in macOS Keychain, Windows DPAPI, or Linux Secret Service (or an explicit `0600` `.key` file strictly isolated outside any Vault Data Folder). YubiKey OTP and FIDO2 `hmac-secret` add third-factor hardware presence and never replace `.key`.
-- **One Immutable 37-Byte `CYQ1` Recovery Kit:** A 37-byte `CYQ1` payload (`version = 1` + 256-bit `recovery_seed` + IEEE `CRC-32`, zero password bytes on paper) pairs new devices and recovers from lost local device keys through a single unified `"Connect Existing Vault Folder"` flow (`data_dir` + `CYQ1` + current Master Password). Routine Master Password changes re-wrap the Data Folder's two-layer password-bound Setup Capsule under a fresh `.bin` filename, rejecting the old password immediately while keeping your printed `CYQ1` sheet valid. Rotating the Recovery Kit mints a new seed and cuts over to a new blind channel directory.
-- **Biometric & Hardware Unlock:** Touch ID, Windows Hello, Linux fingerprint/Polkit, YubiKey OTP, and FIDO2 `hmac-secret` add convenience or hardware presence without weakening the mandatory 512-bit Device Key.
-- **Rich Vault Items & Live 2FA:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, live RFC 6238 TOTP codes, and 20-entry CRDT password history.
-- **Native 3-Pane Spatial UX, Standalone Quick Access, `⌘,` Preferences & Menu Bar Backgrounding:** A tactile 3-pane workspace with zero-scroll single-screen onboarding, clean uncluttered list rows with progressive batched scrolling for multi-thousand-item vaults, elevated single-click-copy Inspector field cards, vibrant category squircles, 1-click **Auto / Light / Dark** appearance modes, `⌘,` (`Ctrl+,`) **Preferences** (exposing General preferences anytime while strictly gating vault security/sync/migration tabs until unlocked), and a resident macOS Menu Bar / Windows & Linux System Tray icon (`Quick Access`, `Open Coyote Vault`, `Preferences…`, `Lock Vault`, `Lock & Require Master Password`, `Quit Coyote Completely`). Triggering `Quick Access` from the menu bar opens a standalone floating launcher—without opening the main app behind it—where selecting an item shows just that item with one-click secret copy, persistent 2FA reveal with live 30-second rollover, `Open in Browser`, `Mini Window` (floating single-item card), or `Open in App`. Pressing `⌘Q` (or closing the window) scrubs transient revealed fields and keeps Coyote ready in the menu bar—locking automatically when your OS screen locks or sleeps (enabled by default, configurable in Preferences) or once system-wide keyboard/mouse/trackpad activity ceases for your configured inactivity limit (`20` minutes by default), while offering one-click **Lock & Require Master Password** (`⌥⌘L`) and a mandatory **1-week or 1-month Master Password cadence** (with a `< 2 days` homepage countdown reminder so biometrics stay convenient without letting your Master Password go stale).
-- **Instant Structured Search & Sort by Size:** Pre-indexed multi-token search matches titles, website domains/URLs, usernames, tags (`tag:` / `#`), personal & shared folders (`in:`), item categories (`type:`), custom-field labels, and live credential status (`has:2fa`, `has:files`, `is:fav`, `is:active`, `is:expired`)—badging expired Payment Cards and API Credentials automatically, excluding trashed records and expired Quick Access hits by default, and supporting deterministic sorting by title, update date, item type, or exact byte size (`Size (Largest First)` / `Size (Smallest First)`).
-- **Encrypted Files (Up to 12 MB) & Uniform `512 KiB` (`Quantum: 8`) Blind Object Pool:** Store standalone files or login attachments (up to 12 MB each in 64 KiB AEAD blocks). Personal and shared sync channels use flat `<blind_channel_id>/<object_id>.bin` pools of magic-free, uniformly sized `512 KiB` (`524,288`-byte) objects quantized to multiples of `8` with at least `3` pure CSPRNG chaff objects (`4 MiB` initial pool) and forward-compatible `u32` `object_bytes` anchors. Cloud providers cannot distinguish Setup Capsules, batched CRDT delta shards, checkpoints, content-addressed attachment slices, and decoys by filename, subdirectory, or byte length.
-- **Anti-Harvesting Velocity Guard, Tray Activity Ring & Compromised-Item Forensics:** Because Coyote decrypts records on demand without holding a decrypted vault blob in RAM, `coyoted` monitors secret-bearing reads in a `10s` monotonic sliding window (`10` distinct secret targets—items or standalone files, with attachments grouped under their parent item—and live TOTP codes fetched only on explicit reveal or copy gestures so normal browsing never triggers false positives) while driving a `0%`-idle-CPU `2s` `#F59E0B` amber menu-bar/tray activity ring via `WatchVaultActivity`. If a compromised client attempts rapid bulk secret harvesting, Coyote blocks target #10 before decrypting its record or file chunks, persists a `DEK`-encrypted forensic incident for the 9 prior targets (automatically tracking `Rotated ✓` as you update passwords or files), scrubs active OS clipboards and DOM nodes, and immediately cold-locks the vault so your Master Password is required.
-- **Open-Core Breach Intelligence & Email Aliases:** Inside `Lookout`, opt-in **Check Data Breaches** checks deduplicated password hashes via HIBP `k`-anonymity range lookups (`Add-Padding: true`, `:0` decoy filtering, CSPRNG prefix shuffling) or a zero-`mmap` positioned-read offline HIBP raw dump (`Preferences -> Integrations`), cross-references active login domains against the public HIBP site breach catalog, supports paced cancellable BYOK email breach checks, and caches non-secret BLAKE3-keyed results inside encrypted vault metadata. In the Login Composer, a draft-preserving **Alias** popover generates random (`word`/`uuid`) or custom signed-suffix SimpleLogin aliases (with `?hostname=` redacted by default and local registrable-domain prefix suggestions), syncing BYOK credentials across devices in a row-kind-bound (`0x02`, `"system:integrations:v1"`) `IntegrationSettingsRecord` while keeping host dump paths local.
-- **Step-Up Full-Vault Operations & Sparse Homepage Advisories:** Full-vault operations (`Lookout` password health audits and full-vault `Export`) never auto-run unprompted—they require explicit user initiation plus cryptographically verified Touch ID / Windows Hello / Linux Polkit slot unlock or Master Password + `.key` confirmation. A quiet Homepage Advisory section stays completely hidden during normal use and surfaces alerts sparingly when needed (such as an anti-harvesting lock incident or a gentle 6-month Lookout checkup reminder with 30-day snooze).
-- **Portable Multi-Format Import & Export (`.kdbx`, `.1pux`, `.csv`):** Import from KeePass (`.kdbx`) and 1Password (`.1pux`), or export your vault anytime in encrypted **KeePass KDBX 4.0** (`12+` character archive password, `Argon2id` + `ChaCha20` + `HMAC-SHA256` block stream + attachments), **1Password `.1pux`** (full folder/link/history/attachment graph), or a limited **RFC 4180 `.csv`** credential table (with explicit omission disclosures for files/history and spreadsheet formula neutralization on descriptive fields without altering passwords)—published atomically without overwriting existing files and strictly isolated outside synced Vault Data Folders.
-- **Emergency Distress PIN:** Prompted optionally during vault onboarding (and configurable or non-destructively verifiable in one fast step anytime via `Verify Remembered PIN…` / `coyote distress verify`), a human-verified duress PIN locks the session, deletes and verifies removal of OS Keychain slot keys (`Result<bool>`), biometric secrets/files, and local `.key` files (including external `.key` symlink targets outside `data_dir`), clears local relay tokens, pauses directory watching, unconditionally shreds local SQLite cache unlock headers (`PRAGMA secure_delete = ON` + `WAL` truncation) so even a copied physical `.key` backup cannot unlock the seized machine's cache, self-destructs its own verifier once bricking succeeds, and returns a standard authentication error—while never touching the Vault Data Folder so recovery remains available on a clean device with `CYQ1` + Master Password.
-- **Zero-Knowledge UI Boundary:** The desktop WebView never holds the Master Vault Key or a SQLite handle; secrets are decrypted on demand by `coyoted` and scrubbed on lock, close, or a configurable clipboard timeout.
+</details>
 
 ---
 
-## Why Coyote Over KeePass (`.kdbx`)?
+## Feature Highlights
 
-KeePass (KDBX 4.x / KeePassXC) is battle-tested and widely supported, and Coyote ships with a built-in `.kdbx` v3/v4 importer in both the Desktop app (`Preferences -> Import & Export`) and the CLI (`coyote import-kdbx`) for seamless migration (including groups, OTP fields, custom attributes, history, and attachments up to 12 MB). Architecturally, Coyote addresses several structural limitations of the `.kdbx` format:
+### 1. Everyday Desktop Workflow & Menu-Bar Quick Access
+- **3-Pane Spatial Workspace & Themes:** Tactile 3-pane layout with single-screen onboarding, progressive batched scrolling for 50k–131k-item vaults, elevated single-click-copy Inspector cards, **Auto / Light / Dark** themes, and lock-gated `⌘,` (`Ctrl+,`) **Preferences**.
+- **Standalone Menu-Bar Quick Access & Mini Windows:** Resident macOS Menu Bar / Windows & Linux System Tray icon opens a floating **Quick Access** launcher—keeping the main window hidden—with concealed secret copy, persistent 30-second live 2FA reveal, `Open in Browser`, floating single-item `Mini Window`, or `Open in App`.
+- **Rich Item Categories & Instant Structured Search:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, 20-entry CRDT password history, and 12 MB encrypted attachments. Pre-indexed conjunctive search supports `tag:`, `in:`, `type:`, `has:2fa`, `has:files`, `is:fav`, `is:active`, and `is:expired`, plus sorting by title, modified time, category, or exact byte size.
+- **Activity-Aware Backgrounding & Cadence Guards:** Pressing `⌘Q` scrubs revealed DOM fields and keeps Coyote ready in the menu bar—locking automatically on OS screen lock/sleep or after `20` minutes of system-wide input inactivity, while full application quit (`Quit Coyote Completely` / Dock `Quit`) terminates `coyoted` and cold-locks cleanly. Includes one-click **Lock & Require Master Password** (`⌥⌘L`) and a configurable **7-day or 30-day Master Password cadence** so biometrics stay convenient without letting your password go forgotten.
 
-| Layer | KeePass (`.kdbx` 4.x) | Coyote (`.vault` v1) |
-| :--- | :--- | :--- |
-| **Key Hierarchy** | Direct composite key: password + keyfile + YubiKey hash directly into the payload key. Rotating a password re-encrypts the whole file; backup YubiKeys must clone the same static HMAC secret. | **LUKS-style key wrapping (up to 16 device-bound slots):** independent local slots (`Master Password + 512-bit .key`, Touch ID / Windows Hello, additive YubiKeys) wrap one random local `DEK`, while `CYQ1` recovery lives strictly in the Data Folder's password-bound Setup Capsule. Rotate passwords or revoke lost keys without re-encrypting items. |
-| **Disk Layout & Metadata** | Single GZip-compressed XML blob behind an unencrypted outer TLV header; file size reflects compressed vault volume. | **4-table SQLite with `BLAKE3` + `XChaCha20-Poly1305` per-row AEAD:** unlock-time `BLAKE3` session subkeys + 32-byte `dek_commitment`, fresh 24-byte `XNonce` per write (`HChaCha20`, zero per-row `record_salt`), row-bound `coyote.record.v2\0` AAD, 512-byte padded records, 64-row quantized decoy chaff, differential write churn, and `WAL` truncation hide item counts and edit patterns. |
-| **In-Memory Exposure** | Single process: titles, URLs, usernames, and notes sit parsed in plaintext RAM while unlocked. | **Process-isolated daemon (`coyoted`):** UI holds no `DEK` or DB handle; `DEK` is pinned in 64 KiB `mlock`/`VirtualLock` pages, and list queries decrypt and zeroize one row at a time. |
-| **Multi-Device Sync** | Requires identical master credentials on all devices; merges at the **whole-entry** level by wall-clock timestamp. | **Field-level HLC CRDTs:** each device keeps its own unlock slots; concurrent offline edits to different fields converge automatically, and concurrent password edits preserve the loser in encrypted history. |
-| **Sharing & Quantum Resistance** | Symmetric-only format; no native public-key or post-quantum sharing layer. | **Native hybrid PQC (`X25519` + `ML-KEM-1024`, FIPS 203):** anonymous encrypted folder grants with per-folder keys and forward-secure epoch rotation on member revocation. |
+### 2. Active Threat, Harvesting & Coercion Defense
+- **Zero-Knowledge UI & Concealed Native Clipboards:** The WebView enforces `connect-src 'none'` and `contentProtected: true` and never holds the `DEK` or a SQLite handle. Secrets copy directly from `coyoted` into concealed OS pasteboards (excluding clipboard history/cloud sync and auto-clearing on a timer or lock).
+- **`10-in-10s` Anti-Harvesting Velocity Guard & Tray Ring:** `coyoted` tracks distinct secret-bearing reads in a `10s` monotonic window (excluding normal metadata browsing) and pulses a `0%`-idle-CPU `2s` amber tray ring on every secret access. On target #10, Coyote blocks decryption, records `DEK`-encrypted forensics for the 9 accessed items (tracking `Rotated ✓` as you update them), scrubs clipboards, and cold-locks.
+- **Permanent Two-Factor Unlock & Step-Up Gates:** Every human/YubiKey slot permanently pairs the Master Password with a 512-bit Device Key (`.key`); YubiKey OTP and FIDO2 `hmac-secret` add third-factor hardware presence. Bulk operations (`Lookout` health scans and vault exports) require explicit cryptographic Step-Up verification.
+- **Emergency Distress PIN:** Verifiable non-destructively anytime (`Verify Remembered PIN…` / `coyote distress verify`). Under duress, entering the Distress PIN destroys verified keychain, biometric, and `.key` credentials, unconditionally shreds local SQLite unlock headers (`PRAGMA secure_delete = ON` + `WAL` truncation), self-destructs its verifier, and returns an opaque authentication error without touching your Vault Data Folder.
 
-*(Trade-off: KeePass has decades of third-party mobile/browser clients and smaller empty files, whereas a fresh Coyote `.vault` pre-allocates decoy item and file-block buckets—~1 MiB on disk—to mask vault size from day one.)*
+### 3. Blind BYO-Cloud Sync & Post-Quantum Shared Folders
+- **Mandatory Vault Data Folder & Private Cache:** Every vault pairs a user-selected Vault Data Folder with a private local SQLite cache in `0700` `state_dir/vaults/`. Both personal vaults and shared folders sync through flat `<blind_channel_id>/<object_id>.bin` pools of uniform `512 KiB` (`524,288`-byte) AEAD objects quantized to multiples of `8` with at least `3` decoys—hiding operation kinds, attachment boundaries, and item counts from cloud providers.
+- **Immutable 37-Byte `CYQ1` Recovery Kit:** A single 37-byte QR/text code (`version = 1` + 256-bit `recovery_seed` + `CRC-32`) pairs new devices and recovers from lost local device keys via `"Connect Existing Vault Folder"`. Master Password rotation re-wraps only the blind pool's two-layer Setup Capsule under a fresh `.bin` filename, invalidating the old password immediately without reprinting your paper kit.
+- **Hybrid Post-Quantum Shared Folders:** Share folders using hybrid `X25519` + `ML-KEM-1024` (FIPS 203) key encapsulation with anonymous recipient grants, grantless `0x05` single-item delta updates, and forward-secure epoch key rotation on member revocation.
+
+### 4. Email Aliases, Breach Intelligence & Portable Migration
+- **SimpleLogin Email Aliases:** Generate random (`word`/`uuid`) or custom signed-suffix SimpleLogin aliases directly inside the Login Composer (with `?hostname=` redacted by default and synced `DEK`-encrypted BYOK credentials).
+- **HIBP Online `k`-Anonymity & Offline Raw-Dump Audits:** Opt-in `Lookout` breach scans check deduplicated password hashes via padded, shuffled HIBP `k`-anonymity range queries or a zero-`mmap` positioned-read local HIBP raw dump, cross-reference domains against the HIBP breach catalog, and support paced BYOK email breach checks.
+- **Multi-Format Import & Export (`.kdbx`, `.1pux`, `.csv`):** Preview (`--dry-run`) and atomically import up to `131,072` entries per archive from KeePass (`.kdbx` v3.1/v4.x) and 1Password (`.1pux`), or export anytime to encrypted **KeePass KDBX 4.0**, **1Password `.1pux`**, or disclosure-guarded **RFC 4180 `.csv`**.
 
 ---
 
@@ -113,7 +144,7 @@ KeePass (KDBX 4.x / KeePassXC) is battle-tested and widely supported, and Coyote
 - **Memory & Disk Hygiene:** 64 KiB page-isolated RAM pinning (`mlock`/`VirtualLock`), deterministic `zeroize` before unlock, `PRAGMA secure_delete = ON`, `PRAGMA wal_checkpoint(TRUNCATE)`, and Unix `RLIMIT_CORE = 0`.
 - **Approved Primitives Only:** `Argon2id` (256 MiB, `t=3`, `p=4`), `BLAKE3` (`blake3::derive_key` unlock-time domain subkeys and 32-byte key commitments), `XChaCha20-Poly1305` (fresh 24-byte `XNonce` per record, attachment chunk, and shared-folder bundle), `HKDF-SHA384` + single-use `AES-256-GCM` subkeys (slot/manifest/blind-pool/IPC framing), and hybrid `X25519` + `libcrux-ml-kem` (`ML-KEM-1024`).
 
-See [`SECURITY.md`](SECURITY.md) for full threat-model boundaries, build editions, and private vulnerability disclosure.
+See [`SECURITY.md`](SECURITY.md) and [`docs/architecture/CURRENT_ARCHITECTURE.md`](docs/architecture/CURRENT_ARCHITECTURE.md) for threat-model boundaries, binary wire specifications, and private vulnerability disclosure.
 
 ---
 
@@ -123,17 +154,17 @@ See [`SECURITY.md`](SECURITY.md) for full threat-model boundaries, build edition
 coyote/
 ├── apps/coyote-desktop/  # Isolated Tauri v2 desktop UI (zero npm)
 ├── crates/
-│   ├── vault-core/         # Headless zero-knowledge, PQC & SQLite engine
+│   ├── vault-core/         # Headless zero-knowledge, PQC, O(1) index & SQLite engine
 │   ├── vault-integrations/ # Open-core HIBP, raw-dump & SimpleLogin providers
-│   ├── vault-daemon/       # `coyoted` daemon, biometrics, keychain & AEAD IPC
+│   ├── vault-daemon/       # `coyoted` daemon, biometrics, keychain, Velocity Guard & AEAD IPC
 │   └── vault-cli/          # Headless `coyote` CLI & KDBX importer
-├── docs/                 # Architecture overview graphic
+├── docs/                 # Architecture overview graphic & living specifications
 ├── AGENTS.md             # Contributor & verified-commit policy
 └── SECURITY.md           # Security boundaries & disclosure policy
 ```
 
-- [x] **Phase 1–3:** Core PQC engine, 16-slot key wrapping, quantized chaff, field-level CRDT sync, PQC shared folders, encrypted 64 KiB file blocks, TOTP, rich item types, CRDT password history, `coyoted` daemon, OS biometrics/keychain, and Tauri v2 desktop app.
-- [ ] **Phase 4:** Clickjacking-proof Native Messaging browser bridge (origin-scoped, rate-limited, out-of-band confirmation) & WebAuthn Passkeys.
+- [x] **Phase 1–3:** Core PQC engine, 16-slot key wrapping, quantized chaff, `O(1)` 100k-item delta sync, PQC shared folders, 12 MB encrypted file blocks, TOTP, rich item types, CRDT password history, `coyoted` daemon with `10-in-10s` Velocity Guard & Distress PIN, SimpleLogin & HIBP integrations, and single-file macOS/Windows/Linux desktop installers.
+- [ ] **Phase 4:** Origin-bound Native Messaging browser extensions (Chrome, Firefox, Safari), WebAuthn Passkeys, and `UniFFI`-backed iOS & Android apps.
 
 ---
 
