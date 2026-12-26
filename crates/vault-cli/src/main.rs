@@ -159,6 +159,24 @@ impl ItemTypeArg {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum SshKeyAlgorithmArg {
+    #[default]
+    Ed25519,
+    EcdsaP256,
+    EcdsaP384,
+}
+
+impl SshKeyAlgorithmArg {
+    fn core(self) -> coyote_vault_core::ssh::SshKeyAlgorithm {
+        match self {
+            Self::Ed25519 => coyote_vault_core::ssh::SshKeyAlgorithm::Ed25519,
+            Self::EcdsaP256 => coyote_vault_core::ssh::SshKeyAlgorithm::EcdsaP256,
+            Self::EcdsaP384 => coyote_vault_core::ssh::SshKeyAlgorithm::EcdsaP384,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ExportFormatArg {
     #[value(name = "1pux")]
@@ -360,6 +378,8 @@ enum Command {
         personal_folder: Option<Uuid>,
         #[arg(long)]
         generate_ssh_key: bool,
+        #[arg(long, value_enum, default_value_t = SshKeyAlgorithmArg::Ed25519)]
+        ssh_key_type: SshKeyAlgorithmArg,
     },
     Update {
         id: Uuid,
@@ -966,6 +986,7 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             tags,
             personal_folder,
             generate_ssh_key,
+            ssh_key_type,
         } => add_cli_item(
             cli,
             title,
@@ -979,6 +1000,7 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             tags,
             *personal_folder,
             *generate_ssh_key,
+            ssh_key_type.core(),
         ),
         Command::Update {
             id,
@@ -5067,6 +5089,7 @@ fn add_cli_item(
     tags: &[String],
     personal_folder: Option<Uuid>,
     generate_ssh_key: bool,
+    ssh_algorithm: coyote_vault_core::ssh::SshKeyAlgorithm,
 ) -> anyhow::Result<()> {
     validate_rich_item_inputs(cli, options)?;
     validate_tag_list(tags)?;
@@ -5095,7 +5118,8 @@ fn add_cli_item(
         };
         let mut generated_public = None;
         let details = if generate_ssh_key {
-            let generated = coyote_vault_core::ssh::generate_ed25519_openssh_keypair(Some(title))?;
+            let generated =
+                coyote_vault_core::ssh::generate_openssh_keypair(ssh_algorithm, Some(title))?;
             generated_public = Some((generated.public_key.clone(), generated.fingerprint.clone()));
             Some(ItemDetails::SshKey(SshKeyDetails {
                 public_key: generated.public_key,
@@ -5156,7 +5180,8 @@ fn add_cli_item(
     };
     let mut generated_public = None;
     let details = if generate_ssh_key {
-        let generated = coyote_vault_core::ssh::generate_ed25519_openssh_keypair(Some(title))?;
+        let generated =
+            coyote_vault_core::ssh::generate_openssh_keypair(ssh_algorithm, Some(title))?;
         generated_public = Some((generated.public_key.clone(), generated.fingerprint.clone()));
         Some(ItemDetails::SshKey(SshKeyDetails {
             public_key: generated.public_key,

@@ -5040,21 +5040,36 @@ fn test_ed25519_openssh_generation_inspection_and_system_interoperability() {
 
     #[cfg(unix)]
     if Path::new("/usr/bin/ssh-keygen").is_file() {
+        use coyote_vault_core::ssh::{SshKeyAlgorithm, generate_openssh_keypair};
         use std::os::unix::fs::PermissionsExt;
         let directory = TempDir::new().unwrap();
-        let path = directory.path().join("generated-key");
-        fs::write(&path, generated.private_key.as_bytes()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let output = std::process::Command::new("/usr/bin/ssh-keygen")
-            .args(["-y", "-f"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            generated.public_key
-        );
+        for (index, pair) in [
+            generated,
+            generate_openssh_keypair(SshKeyAlgorithm::EcdsaP256, Some("NIST P-256 Key")).unwrap(),
+            generate_openssh_keypair(SshKeyAlgorithm::EcdsaP384, Some("NIST P-384 Key")).unwrap(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = directory.path().join(format!("generated-key-{index}"));
+            fs::write(&path, pair.private_key.as_bytes()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let output = std::process::Command::new("/usr/bin/ssh-keygen")
+                .args(["-y", "-f"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "ssh-keygen -y rejected {}: {}",
+                pair.key_type,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                pair.public_key
+            );
+        }
     }
 }
 

@@ -643,6 +643,11 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(bridge.contains("resolve_trusted_linux_clipboard_binary"));
     assert!(bridge.contains("tauri::WindowEvent::CloseRequested"));
     assert!(bridge.contains("tauri::RunEvent::Reopen"));
+    assert!(bridge.contains("fn reveal_auxiliary_window("));
+    assert!(bridge.contains(".visible(false)"));
+    let core_ssh_source = fs::read_to_string(root.join("crates/vault-core/src/ssh.rs")).unwrap();
+    assert!(core_ssh_source.contains("EcdsaP256"));
+    assert!(core_ssh_source.contains("EcdsaP384"));
     assert!(
         root.join("apps/coyote-desktop/src-tauri/Cargo.lock")
             .is_file()
@@ -770,6 +775,11 @@ fn test_frontend_module_structure_and_consumer_features() {
         "updateNewItemSplitButton",
         "toggleNewItemMenu",
         "preview_system_chime",
+        "reveal_auxiliary_window",
+        "markAuxiliaryWindowReady",
+        "openListItemMenu",
+        "resolveWebsiteBrand",
+        "syncSshAlgorithmLabel",
     ] {
         assert!(app.contains(feature), "missing frontend feature: {feature}");
     }
@@ -839,6 +849,11 @@ fn test_frontend_module_structure_and_consumer_features() {
         "pref-sound-activity-cue",
         "pref-activity-chime",
         "preview-activity-chime",
+        "header-workspace-tools",
+        "list-item-menu",
+        "menu-copy-primary",
+        "ssh-algorithm",
+        "composer-credentials-card",
     ] {
         assert!(ids.contains(id), "missing consumer surface: {id}");
     }

@@ -3184,34 +3184,57 @@ fn test_personal_folder_ssh_lookout_and_targeted_secret_ipc() {
             && items[0].personal_folder_id == Some(folder_id)
             && items[0].has_password
     ));
-    let generated = match client
-        .request(&DaemonRequest::GenerateSshKey {
-            comment: Some("IPC Test".into()),
-        })
-        .unwrap()
-    {
-        DaemonResponse::SshKeyGenerated {
-            ref key_type,
-            ref public_key,
-            ref private_key,
-            ref fingerprint,
-        } => (
-            key_type.clone(),
-            public_key.clone(),
-            private_key.clone(),
-            fingerprint.clone(),
+    for (algorithm, expected_key_type) in [
+        (
+            coyote_vault_core::ssh::SshKeyAlgorithm::Ed25519,
+            "ssh-ed25519",
         ),
-        _ => unreachable!(),
-    };
-    assert_eq!(generated.0, "ssh-ed25519");
-    assert!(generated.3.starts_with("SHA256:"));
-    assert!(matches!(
-        client.request(&DaemonRequest::InspectSshKey {
-            public_key: None,
-            private_key: Some(generated.2.clone()),
-        }).unwrap(),
-        DaemonResponse::SshKeyInspected { ref fingerprint, .. } if fingerprint == &generated.3
-    ));
+        (
+            coyote_vault_core::ssh::SshKeyAlgorithm::EcdsaP256,
+            "ecdsa-sha2-nistp256",
+        ),
+        (
+            coyote_vault_core::ssh::SshKeyAlgorithm::EcdsaP384,
+            "ecdsa-sha2-nistp384",
+        ),
+    ] {
+        let generated = match client
+            .request(&DaemonRequest::GenerateSshKey {
+                algorithm,
+                comment: Some("IPC Test".into()),
+            })
+            .unwrap()
+        {
+            DaemonResponse::SshKeyGenerated {
+                ref key_type,
+                ref public_key,
+                ref private_key,
+                ref fingerprint,
+            } => (
+                key_type.clone(),
+                public_key.clone(),
+                private_key.clone(),
+                fingerprint.clone(),
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(generated.0, expected_key_type);
+        assert!(generated.1.starts_with(expected_key_type));
+        assert!(generated.3.starts_with("SHA256:"));
+        assert!(matches!(
+            client
+                .request(&DaemonRequest::InspectSshKey {
+                    public_key: None,
+                    private_key: Some(generated.2.clone()),
+                })
+                .unwrap(),
+            DaemonResponse::SshKeyInspected {
+                ref key_type,
+                ref fingerprint,
+                ..
+            } if key_type == expected_key_type && fingerprint == &generated.3
+        ));
+    }
     assert!(matches!(
         client.request(&DaemonRequest::CopyItemSecret {
             id: item_id,
@@ -3254,7 +3277,10 @@ fn test_personal_folder_ssh_lookout_and_targeted_secret_ipc() {
             credentials: credentials(directory.path()),
         },
     }));
-    assert_authentication_failed(client.request(&DaemonRequest::GenerateSshKey { comment: None }));
+    assert_authentication_failed(client.request(&DaemonRequest::GenerateSshKey {
+        algorithm: coyote_vault_core::ssh::SshKeyAlgorithm::Ed25519,
+        comment: None,
+    }));
     assert_authentication_failed(client.request(&DaemonRequest::CopyItemSecret {
         id: item_id,
         field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,

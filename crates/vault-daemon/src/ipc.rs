@@ -2284,10 +2284,13 @@ fn process_request_inner(
                 .with_vault_mut(now, |vault| vault.delete_personal_folder(&folder_id))?;
             Ok(DaemonResponse::Ack)
         }
-        DaemonRequest::GenerateSshKey { ref comment } => {
+        DaemonRequest::GenerateSshKey {
+            algorithm,
+            ref comment,
+        } => {
             lock_session(inner)?.with_vault(now, |_| Ok(()))?;
             let generated =
-                coyote_vault_core::ssh::generate_ed25519_openssh_keypair(comment.as_deref())?;
+                coyote_vault_core::ssh::generate_openssh_keypair(algorithm, comment.as_deref())?;
             Ok(DaemonResponse::SshKeyGenerated {
                 key_type: generated.key_type,
                 public_key: generated.public_key,

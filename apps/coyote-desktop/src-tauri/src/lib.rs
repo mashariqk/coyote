@@ -5064,10 +5064,23 @@ async fn delete_personal_folder(
 #[tauri::command]
 async fn generate_ssh_key(
     state: State<'_, DesktopState>,
+    algorithm: Option<String>,
     comment: Option<String>,
 ) -> Result<DaemonResponse, String> {
+    let parsed_algorithm = match algorithm.as_deref() {
+        None | Some("ed25519") => coyote_vault_daemon::protocol::SshKeyAlgorithm::Ed25519,
+        Some("ecdsa_p256") => coyote_vault_daemon::protocol::SshKeyAlgorithm::EcdsaP256,
+        Some("ecdsa_p384") => coyote_vault_daemon::protocol::SshKeyAlgorithm::EcdsaP384,
+        Some(_) => return Err("Unsupported SSH key algorithm.".into()),
+    };
     desktop_command!(state, {
-        send(&state, DaemonRequest::GenerateSshKey { comment })
+        send(
+            &state,
+            DaemonRequest::GenerateSshKey {
+                algorithm: parsed_algorithm,
+                comment,
+            },
+        )
     })
 }
 
@@ -5760,13 +5773,30 @@ fn wire_auxiliary_window_events(app_handle: &tauri::AppHandle, window: &tauri::W
     });
 }
 
+fn schedule_auxiliary_window_fallback_reveal(app_handle: &tauri::AppHandle, label: &'static str) {
+    let handle = app_handle.clone();
+    std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+        thread::sleep(Duration::from_millis(1200));
+        if let Some(window) = handle.get_webview_window(label)
+            && !window.is_visible().unwrap_or(true)
+        {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+}
+
 /// Opens or focuses the standalone Quick Access launcher window without opening the 3-pane main app.
 fn open_or_focus_quick_access_window(app_handle: &tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app_handle.get_webview_window("quick-access") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
         let _ = app_handle.emit_to("quick-access", "coyote-quick-access-reset", ());
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        } else {
+            schedule_auxiliary_window_fallback_reveal(app_handle, "quick-access");
+        }
         return Ok(());
     }
     let window = tauri::WebviewWindowBuilder::new(
@@ -5778,28 +5808,32 @@ fn open_or_focus_quick_access_window(app_handle: &tauri::AppHandle) -> Result<()
     .inner_size(560.0, 460.0)
     .min_inner_size(400.0, 320.0)
     .center()
+    .visible(false)
     .always_on_top(true)
     .content_protected(true)
     .focused(true)
     .build()
     .map_err(command_error)?;
     wire_auxiliary_window_events(app_handle, &window);
-    let _ = window.show();
-    let _ = window.set_focus();
+    schedule_auxiliary_window_fallback_reveal(app_handle, "quick-access");
     Ok(())
 }
 
-/// Opens or focuses a compact standalone single-item mini window without opening the 3-pane main app.
+/// Opens or focuses a compact standalone single-item mini window without opening the 3-pane main app
+/// or flashing the lock screen before the target item finishes rendering.
 fn open_or_focus_mini_item_window(app_handle: &tauri::AppHandle, id: Uuid) -> Result<(), String> {
     if let Some(qa) = app_handle.get_webview_window("quick-access") {
         let _ = app_handle.emit_to("quick-access", "coyote-window-backgrounded", ());
         let _ = qa.hide();
     }
     if let Some(window) = app_handle.get_webview_window("mini-item") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
         let _ = app_handle.emit_to("mini-item", "coyote-mini-select-item", id);
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        } else {
+            schedule_auxiliary_window_fallback_reveal(app_handle, "mini-item");
+        }
         return Ok(());
     }
     let window = tauri::WebviewWindowBuilder::new(
@@ -5808,17 +5842,17 @@ fn open_or_focus_mini_item_window(app_handle: &tauri::AppHandle, id: Uuid) -> Re
         tauri::WebviewUrl::App(format!("index.html?window=mini-item&item={id}").into()),
     )
     .title("Coyote Item")
-    .inner_size(410.0, 470.0)
+    .inner_size(420.0, 490.0)
     .min_inner_size(340.0, 320.0)
     .center()
+    .visible(false)
     .always_on_top(true)
     .content_protected(true)
     .focused(true)
     .build()
     .map_err(command_error)?;
     wire_auxiliary_window_events(app_handle, &window);
-    let _ = window.show();
-    let _ = window.set_focus();
+    schedule_auxiliary_window_fallback_reveal(app_handle, "mini-item");
     Ok(())
 }
 
@@ -5843,6 +5877,16 @@ fn open_item_in_main_window(app_handle: tauri::AppHandle, id: Option<Uuid>) -> R
         && app_handle.get_webview_window("main").is_some()
     {
         let _ = app_handle.emit_to("main", "coyote-main-select-item", item_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_auxiliary_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        let _ = window.unminimize();
+        window.show().map_err(command_error)?;
+        let _ = window.set_focus();
     }
     Ok(())
 }
@@ -6260,6 +6304,7 @@ pub fn run() -> Result<(), tauri::Error> {
             open_quick_access_window,
             open_mini_item_window,
             open_item_in_main_window,
+            reveal_auxiliary_window,
             hide_auxiliary_window,
             open_item_url,
             save_recovery_png,

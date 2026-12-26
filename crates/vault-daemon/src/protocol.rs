@@ -13,6 +13,7 @@ pub use coyote_vault_core::{
     envelope::{CustomFieldKind, ItemType, ProviderMode},
     lookout::{CompromisedItemRef, HarvestIncident, HarvestTriggerReason, SecretAccessKind},
     pqc::RecipientKeyBundle,
+    ssh::SshKeyAlgorithm,
 };
 use coyote_vault_core::{
     recovery_qr::{RECOVERY_QR_CODE_CHARS, inspect_recovery_qr},
@@ -1014,6 +1015,8 @@ pub enum DaemonRequest {
         folder_id: Uuid,
     },
     GenerateSshKey {
+        #[serde(default)]
+        algorithm: coyote_vault_core::ssh::SshKeyAlgorithm,
         comment: Option<String>,
     },
     InspectSshKey {
@@ -1537,7 +1540,7 @@ impl Drop for DaemonRequest {
             Self::CreatePersonalFolder { name } | Self::RenamePersonalFolder { name, .. } => {
                 name.zeroize();
             }
-            Self::GenerateSshKey { comment } => comment.zeroize(),
+            Self::GenerateSshKey { comment, .. } => comment.zeroize(),
             Self::InspectSshKey {
                 public_key,
                 private_key,

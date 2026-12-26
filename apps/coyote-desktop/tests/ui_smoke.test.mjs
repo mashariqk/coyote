@@ -83,6 +83,8 @@ class DomEvent {
     this.altKey = Boolean(init.altKey);
     this.shiftKey = Boolean(init.shiftKey);
     this.isComposing = Boolean(init.isComposing);
+    this.clientX = typeof init.clientX === "number" ? init.clientX : undefined;
+    this.clientY = typeof init.clientY === "number" ? init.clientY : undefined;
     this.defaultPrevented = false;
     this._propagationStopped = false;
     this.target = null;
@@ -329,7 +331,14 @@ class DomElement extends DomNode {
     super(1, ownerDocument);
     this.tagName = tagName.toUpperCase();
     this._attrs = new Map();
-    this.style = {};
+    this.style = {
+      setProperty(prop, val) {
+        this[prop] = String(val);
+      },
+      removeProperty(prop) {
+        delete this[prop];
+      },
+    };
     this.classList = new ClassList(this);
     this._value = undefined;
     this._checked = false;
@@ -1527,6 +1536,7 @@ function createTauriHarness(doc) {
       case "open_mini_item_window":
       case "open_item_in_main_window":
       case "hide_auxiliary_window":
+      case "reveal_auxiliary_window":
       case "open_item_url":
       case "reveal_in_folder":
       case "send_to_background":
@@ -1625,7 +1635,21 @@ function createTauriHarness(doc) {
         return "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
       case "read_private_key_file":
         return "-----BEGIN OPENSSH PRIVATE KEY-----\nmock\n-----END OPENSSH PRIVATE KEY-----\n";
-      case "generate_ssh_key":
+      case "generate_ssh_key": {
+        const algo = args.algorithm || "ed25519";
+        const keyType =
+          algo === "ecdsa_p256"
+            ? "ecdsa-sha2-nistp256"
+            : algo === "ecdsa_p384"
+              ? "ecdsa-sha2-nistp384"
+              : "ssh-ed25519";
+        return {
+          key_type: keyType,
+          public_key: `${keyType} AAAAMockPublicKey ${args.comment || "mock"}`,
+          private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nmock\n-----END OPENSSH PRIVATE KEY-----\n",
+          fingerprint: `SHA256:mockfingerprint-${algo}`,
+        };
+      }
       case "inspect_ssh_key":
         return {
           key_type: "ssh-ed25519",
@@ -4047,5 +4071,315 @@ test("contextual_new_item_split_button_badge_free_picker_and_activity_cue_prefer
   await harness.flushAsync();
   assert.equal(harness.state.preferences.secret_access_amber_cue, true);
   assert.equal(harness.state.preferences.secret_access_sound_cue, true);
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test("list_menu_and_inspector_copy_offline_brand_icons_multi_algo_ssh_stacked_custom_fields_alias_studio_and_zero_flash_mini_window", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  if (byId("auth-view").hidden === false) {
+    byId("unlock-password").value = "correct horse battery staple";
+    byId("unlock-form").dispatchEvent(new DomEvent("submit"));
+    await harness.flushAsync();
+  }
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  assert.equal(byId("vault-view").hidden, false);
+  assert.equal(byId("header-workspace-tools").hidden, false);
+
+  // 1. Offline Zero-Knowledge Website Brand & Monogram Icons in #item-list and #inspector-icon
+  const githubRow = document.querySelector(`[data-item-id="${harness.state.items[0].id}"]`);
+  assert.ok(githubRow, "Expected GitHub row in #item-list");
+  const rowAvatar = githubRow.querySelector(".item-avatar");
+  assert.ok(rowAvatar.classList.contains("brand-avatar"), "GitHub login row must render offline brand avatar");
+  assert.equal(rowAvatar.dataset.brandHost, "github.com");
+  assert.equal(rowAvatar.querySelector("use")?.getAttribute("href"), "#brand-github-symbol");
+
+  // 2. List Menu Copy via right-click (`contextmenu`) AND single subtle `.item-row-menu-btn` (zero .row-copy-actions)
+  assert.equal(githubRow.querySelectorAll(".row-copy-actions").length, 0);
+  const rowMenuBtn = githubRow.querySelector(".item-row-menu-btn");
+  assert.ok(rowMenuBtn, "Expected single quiet .item-row-menu-btn on list row");
+
+  const secretCopiesBeforeList = harness.calls.filter((c) => c.cmd === "copy_item_secret").length;
+  githubRow.dispatchEvent(new DomEvent("contextmenu", { clientX: 210, clientY: 180 }));
+  assert.equal(byId("list-item-menu").hidden, false);
+  const listMenuLabels = [...byId("list-item-menu").querySelectorAll('button[role="menuitem"]')].map(
+    (b) => b.textContent
+  );
+  assert.ok(listMenuLabels.includes("Copy Password"));
+  assert.ok(listMenuLabels.includes("Copy Username"));
+  assert.ok(listMenuLabels.includes("Copy 2FA Code"));
+  assert.ok(listMenuLabels.includes("Open Website ↗"));
+  assert.ok(listMenuLabels.includes("Open in Mini Window"));
+
+  const copyPwMenuItem = [...byId("list-item-menu").querySelectorAll('button[role="menuitem"]')].find(
+    (b) => b.textContent === "Copy Password"
+  );
+  copyPwMenuItem.click();
+  await harness.flushAsync();
+  assert.equal(byId("list-item-menu").hidden, true);
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "copy_item_secret").length,
+    secretCopiesBeforeList + 1,
+    "List menu Copy Password must invoke concealed copy_item_secret"
+  );
+
+  // Clicking `.item-row-menu-btn` opens #list-item-menu and copies public username cleanly
+  const publicCopiesBeforeList = harness.calls.filter((c) => c.cmd === "copy_public_text").length;
+  rowMenuBtn.click();
+  assert.equal(byId("list-item-menu").hidden, false);
+  const copyUserMenuItem = [...byId("list-item-menu").querySelectorAll('button[role="menuitem"]')].find(
+    (b) => b.textContent === "Copy Username"
+  );
+  copyUserMenuItem.click();
+  await harness.flushAsync();
+  assert.equal(byId("list-item-menu").hidden, true);
+  assert.equal(harness.calls.filter((c) => c.cmd === "copy_public_text").length, publicCopiesBeforeList + 1);
+  assert.equal(harness.calls.filter((c) => c.cmd === "copy_public_text").at(-1).args.text, "alice");
+
+  // SSH Key list row menu exposes Copy Private Key + Copy Public Key
+  const sshRow = document.querySelector(`[data-item-id="${harness.state.items[1].id}"]`);
+  sshRow.querySelector(".item-row-menu-btn").click();
+  assert.equal(byId("list-item-menu").hidden, false);
+  const sshPubMenuBtn = [...byId("list-item-menu").querySelectorAll('button[role="menuitem"]')].find(
+    (b) => b.textContent === "Copy Public Key"
+  );
+  assert.ok(sshPubMenuBtn, "SSH row menu must offer Copy Public Key");
+  sshPubMenuBtn.click();
+  await harness.flushAsync();
+  assert.ok(
+    harness.calls
+      .filter((c) => c.cmd === "copy_public_text")
+      .at(-1)
+      .args.text.startsWith("ssh-ed25519")
+  );
+
+  // 3. Inspector `⋯` menu (#inspector-more-menu) exposes Copy Password, Copy Username, Copy 2FA Code
+  githubRow.click();
+  await harness.flushAsync();
+  assert.equal(byId("inspector-icon").dataset.brandHost, "github.com");
+  byId("inspector-more-button").click();
+  assert.equal(byId("inspector-more-menu").hidden, false);
+  assert.equal(byId("menu-copy-primary").hidden, false);
+  assert.equal(byId("menu-copy-primary").textContent, "Copy Password");
+  assert.equal(byId("menu-copy-secondary").hidden, false);
+  assert.equal(byId("menu-copy-secondary").textContent, "Copy Username");
+  assert.equal(byId("menu-copy-totp").hidden, false);
+
+  const secretCopiesBeforeInsp = harness.calls.filter((c) => c.cmd === "copy_item_secret").length;
+  byId("menu-copy-primary").click();
+  await harness.flushAsync();
+  assert.equal(byId("inspector-more-menu").hidden, true);
+  assert.equal(harness.calls.filter((c) => c.cmd === "copy_item_secret").length, secretCopiesBeforeInsp + 1);
+
+  const totpBeforeInspMenu = harness.calls.filter((c) => c.cmd === "generate_totp").length;
+  byId("inspector-more-button").click();
+  byId("menu-copy-totp").click();
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "generate_totp").length, totpBeforeInspMenu + 1);
+
+  // 4. Inset-Grouped Composer: Live Website Brand Avatar, Alias Studio (`Forwards to`, local prefix fallback, prefix validation), and Stacked Custom Fields
+  harness.state.integrationCapabilities = {
+    ...(harness.state.integrationCapabilities || {}),
+    email_alias_mode: "Byok",
+    can_generate_aliases: true,
+    has_simplelogin_key: true,
+    supported_alias_modes: ["Disabled", "Byok"],
+    supported_account_modes: ["Disabled", "PublicDefault", "Byok"],
+  };
+  harness.state.aliasOptionsMock = {
+    can_create: true,
+    prefix_suggestion: "", // Simulate privacy-redacted hostname mode
+    suffixes: [
+      {
+        suffix: ".coyote42@simplelogin.com",
+        signed_suffix: "signed_sl_tok",
+        is_custom: false,
+        is_premium: true,
+      },
+    ],
+    mailboxes: [{ id: 11, email: "vault-owner@proton.me", is_default: true, verified: true }],
+    recommendation: null,
+  };
+
+  byId("new-item-menu-toggle").click();
+  byId("new-item-menu").querySelector('[data-new-menu-type="login"]').click();
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("composer-credentials-card").hidden, false);
+  assert.equal(byId("save-item-label").textContent, "Create Login");
+
+  // Typing URL morphs composer avatar live between Google SVG and custom domain monogram
+  byId("item-url").value = "accounts.google.com";
+  byId("item-url").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("item-type-avatar").dataset.brandHost, "accounts.google.com");
+  assert.equal(byId("item-type-avatar").querySelector("use")?.getAttribute("href"), "#brand-google-symbol");
+
+  byId("item-url").value = "portal.acme-cloud.io/signin";
+  byId("item-url").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("item-type-avatar").dataset.brandHost, "portal.acme-cloud.io");
+  assert.equal(byId("item-type-avatar").querySelector(".domain-monogram")?.textContent, "AC");
+
+  // Alias Studio auto-derives local prefix ("acme-cloud"), shows `Forwards to` even with 1 mailbox, validates empty prefix, and confirms
+  byId("open-alias-popover").click();
+  await harness.flushAsync();
+  assert.equal(byId("alias-popover").hidden, false);
+  assert.equal(byId("alias-custom-prefix").value, "acme-cloud");
+  assert.equal(byId("alias-custom-preview").textContent, "acme-cloud.coyote42@simplelogin.com");
+  assert.equal(byId("alias-mailbox-row").hidden, false, "Forwards to card must display for 1+ verified mailboxes");
+  assert.equal(byId("alias-custom-mailbox").options[0]?.textContent, "vault-owner@proton.me");
+
+  byId("alias-custom-prefix").value = "";
+  byId("alias-custom-prefix").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("alias-prefix-error").hidden, false);
+  byId("alias-custom-prefix").value = "acme.ops";
+  byId("alias-custom-prefix").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("alias-prefix-error").hidden, true);
+  assert.equal(byId("alias-custom-preview").textContent, "acme.ops.coyote42@simplelogin.com");
+  byId("create-custom-alias-btn").click();
+  await harness.flushAsync();
+  assert.equal(byId("alias-popover").hidden, true);
+  assert.equal(byId("item-username").value, "acme.ops@alias.example.org");
+
+  // Stacked two-tier Custom Fields + `+ Secret` quick-type trigger + inline generator wand
+  document.querySelector('[data-add-custom-kind="hidden"]').click();
+  assert.equal(byId("custom-field-list").children.length, 1);
+  const customRow = byId("custom-field-list").children[0];
+  assert.ok(customRow.querySelector(".custom-field-top"), "Expected two-tier .custom-field-top");
+  assert.ok(customRow.querySelector(".custom-field-bottom"), "Expected two-tier .custom-field-bottom");
+  assert.equal(customRow.querySelector("[data-custom-kind]").value, "hidden");
+  const customValueInput = customRow.querySelector("[data-custom-value]");
+  assert.equal(customValueInput.type, "password");
+  const customWandBtn = customRow.querySelector(".custom-field-bottom .accent-soft-btn");
+  assert.ok(customWandBtn && !customWandBtn.hidden, "Hidden custom field must expose inline generator wand");
+  customWandBtn.click();
+  assert.equal(byId("generator-modal").hidden, false);
+  byId("fill-generated-secret").click();
+  await harness.flushAsync();
+  assert.ok(customValueInput.value.length >= 16);
+
+  // Payment Card hides #composer-credentials-card cleanly
+  byId("item-type").value = "payment_card";
+  byId("item-type").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("composer-credentials-card").hidden, true);
+
+  // 5. Multi-Algorithm SSH Key Studio (`ed25519`, `ecdsa_p256`, `ecdsa_p384`)
+  byId("item-type").value = "ssh_key";
+  byId("item-type").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("composer-credentials-card").hidden, false);
+  assert.equal(byId("item-password-label").textContent, "Key passphrase (optional)");
+  assert.equal(byId("ssh-algorithm").value, "ed25519");
+  assert.equal(byId("generate-ssh-key-label").textContent, "Generate Ed25519 Keypair");
+
+  byId("ssh-algorithm").value = "ecdsa_p256";
+  byId("ssh-algorithm").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("generate-ssh-key-label").textContent, "Generate ECDSA P-256 Keypair");
+  byId("item-title").value = "Cloud Bastion P256";
+  byId("generate-ssh-key").click();
+  await harness.flushAsync();
+  assert.equal(byId("ssh-key-type").value, "ecdsa-sha2-nistp256");
+  assert.ok(byId("ssh-public-key").value.startsWith("ecdsa-sha2-nistp256 "));
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "generate_ssh_key").at(-1).args.algorithm,
+    "ecdsa_p256"
+  );
+
+  byId("ssh-algorithm").value = "ecdsa_p384";
+  byId("ssh-algorithm").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("generate-ssh-key-label").textContent, "Generate ECDSA P-384 Keypair");
+  byId("generate-ssh-key").click();
+  await harness.flushAsync();
+  assert.equal(byId("ssh-key-type").value, "ecdsa-sha2-nistp384");
+  assert.ok(byId("ssh-public-key").value.startsWith("ecdsa-sha2-nistp384 "));
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "generate_ssh_key").at(-1).args.algorithm,
+    "ecdsa_p384"
+  );
+  byId("composer-close-btn").click();
+  assert.equal(byId("item-form").hidden, true);
+
+  // 6. Zero-Flash Auxiliary `mini-item` Window Boot: `#auth-view` NEVER shows while waiting on async IPC,
+  //    and `reveal_auxiliary_window` fires strictly after `get_item` hydrates the mini-item card!
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const timersBeforeAux = new Set(activeTimers);
+  const auxDoc = parseHtmlDocument(rawHtml);
+  const auxHarness = createTauriHarness(auxDoc);
+  auxHarness.state.sessionState = "unlocked";
+  let resolveDelayedAuxStatus;
+  const defaultStatusPromise = auxHarness.invoke("daemon_status");
+  auxHarness.calls.length = 0;
+  auxHarness.state.pendingDaemonStatusHook = () =>
+    new Promise((resolve) => {
+      resolveDelayedAuxStatus = resolve;
+    });
+
+  const auxWindow = {
+    ...windowStub,
+    location: {
+      search: `?window=mini-item&item=${auxHarness.state.items[0].id}`,
+    },
+    __TAURI__: {
+      core: { invoke: (cmd, args) => auxHarness.invoke(cmd, args) },
+      event: {
+        listen: (name, cb) => {
+          auxHarness.tauriEvents.set(name, cb);
+          return Promise.resolve(() => auxHarness.tauriEvents.delete(name));
+        },
+      },
+    },
+    addEventListener(type, cb, opts) {
+      auxDoc.addEventListener(`window:${type}`, cb, opts);
+    },
+    dispatchEvent(event) {
+      return auxDoc.dispatchEvent(new DomEvent(`window:${event.type}`));
+    },
+  };
+
+  try {
+    globalThis.window = auxWindow;
+    globalThis.document = auxDoc;
+    await import(`${APP_JS_URL}?aux_mini_boot=1`);
+
+    // While daemon_status is still pending in the background:
+    assert.equal(auxDoc.documentElement.dataset.windowRole, "mini-item");
+    assert.equal(auxDoc.documentElement.dataset.auxReady, "false");
+    assert.equal(
+      auxDoc.getElementById("auth-view").hidden,
+      true,
+      "Auxiliary mini-item window must keep #auth-view hidden while awaiting daemon_status"
+    );
+    assert.equal(
+      auxHarness.calls.some((c) => c.cmd === "reveal_auxiliary_window"),
+      false,
+      "reveal_auxiliary_window must NOT fire before item detail hydration completes"
+    );
+
+    // Resolve daemon_status -> app fetches items + target item -> reveals window ready!
+    const resolvedStatus = await defaultStatusPromise;
+    resolveDelayedAuxStatus(resolvedStatus);
+    await auxHarness.flushAsync();
+
+    assert.equal(auxDoc.getElementById("auth-view").hidden, true);
+    assert.equal(auxDoc.getElementById("quick-access-modal").hidden, false);
+    assert.equal(auxDoc.getElementById("quick-access-detail").hidden, false);
+    assert.equal(auxDoc.getElementById("quick-detail-title").textContent, "GitHub");
+    assert.equal(auxDoc.getElementById("quick-detail-icon").dataset.brandHost, "github.com");
+    assert.equal(auxDoc.documentElement.dataset.auxReady, "true");
+
+    const getItemIdx = auxHarness.calls.findIndex((c) => c.cmd === "get_item");
+    const revealIdx = auxHarness.calls.findIndex((c) => c.cmd === "reveal_auxiliary_window");
+    assert.ok(getItemIdx >= 0 && revealIdx > getItemIdx, "reveal_auxiliary_window must occur strictly after get_item");
+  } finally {
+    for (const timer of [...activeTimers]) {
+      if (!timersBeforeAux.has(timer)) {
+        realClearTimeout(timer);
+        realClearInterval(timer);
+        activeTimers.delete(timer);
+      }
+    }
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+
   assert.deepEqual(unhandledRejections, []);
 });
