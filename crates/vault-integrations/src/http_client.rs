@@ -32,6 +32,7 @@ use crate::IntegrationError;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CONCURRENT_DNS_LOOKUPS: usize = 8;
 pub const COYOTE_USER_AGENT: &str = "CoyoteVault/1.0";
 
 /// Returns `true` only for globally routable unicast public IPv4 addresses.
@@ -227,33 +228,41 @@ pub fn normalize_custom_https_base_url(raw: &str) -> Result<String, IntegrationE
         ));
     }
 
-    let host_only = if authority.starts_with('[') {
+    let (host_only, explicit_port) = if authority.starts_with('[') {
         let close = authority.find(']').ok_or_else(|| {
             IntegrationError::InvalidConfig("unclosed IPv6 literal in base URL".into())
         })?;
         let after_bracket = authority.get(close + 1..).unwrap_or("");
-        if !after_bracket.is_empty() {
+        let port = if after_bracket.is_empty() {
+            None
+        } else {
             let port_str = after_bracket.strip_prefix(':').ok_or_else(|| {
                 IntegrationError::InvalidConfig("invalid authority after IPv6 literal".into())
             })?;
-            let port = port_str.parse::<u16>().map_err(|_| {
+            let parsed = port_str.parse::<u16>().map_err(|_| {
                 IntegrationError::InvalidConfig("invalid TCP port in base URL".into())
             })?;
-            if port == 0 {
+            if parsed == 0 {
                 return Err(IntegrationError::InvalidConfig("port 0 is invalid".into()));
             }
-        }
-        authority.get(1..close).unwrap_or("")
+            Some(parsed)
+        };
+        (authority.get(1..close).unwrap_or(""), port)
     } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(IntegrationError::InvalidConfig(
+                "IPv6 literals in base URL must be enclosed in brackets".into(),
+            ));
+        }
         let port = port_str
             .parse::<u16>()
             .map_err(|_| IntegrationError::InvalidConfig("invalid TCP port in base URL".into()))?;
         if port == 0 {
             return Err(IntegrationError::InvalidConfig("port 0 is invalid".into()));
         }
-        h
+        (h, Some(port))
     } else {
-        authority
+        (authority, None)
     };
 
     let lower_host = host_only.trim_end_matches('.').to_ascii_lowercase();
@@ -268,17 +277,56 @@ pub fn normalize_custom_https_base_url(raw: &str) -> Result<String, IntegrationE
         ));
     }
 
-    if let Ok(ip) = lower_host.parse::<IpAddr>() {
+    let canonical_host = if let Ok(ip) = lower_host.parse::<IpAddr>() {
         if !is_public_routable_ip(ip) {
             return Err(IntegrationError::BlockedOrigin(
                 "private, loopback, and link-local IP addresses are blocked".into(),
             ));
         }
-    } else if !lower_host.contains('.') {
-        return Err(IntegrationError::BlockedOrigin(
-            "single-label intranet hostnames are blocked".into(),
-        ));
-    }
+        match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        }
+    } else {
+        if !lower_host.contains('.') {
+            return Err(IntegrationError::BlockedOrigin(
+                "single-label intranet hostnames are blocked".into(),
+            ));
+        }
+        let labels: Vec<&str> = lower_host.split('.').collect();
+        if labels.iter().any(|label| label.is_empty()) {
+            return Err(IntegrationError::InvalidConfig(
+                "empty hostname label in base URL".into(),
+            ));
+        }
+        let is_numeric_or_hex_label = |label: &str| {
+            label.bytes().all(|byte| byte.is_ascii_digit())
+                || label.strip_prefix("0x").is_some_and(|hex| {
+                    !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        };
+        if labels.iter().all(|label| is_numeric_or_hex_label(label))
+            || labels
+                .last()
+                .is_some_and(|tld| is_numeric_or_hex_label(tld))
+        {
+            return Err(IntegrationError::BlockedOrigin(
+                "non-canonical numeric and hex IPv4 aliases are blocked".into(),
+            ));
+        }
+        if labels.iter().any(|label| {
+            label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        }) {
+            return Err(IntegrationError::InvalidConfig(
+                "invalid hostname characters in base URL".into(),
+            ));
+        }
+        lower_host
+    };
 
     let cleaned_path = path_tail.trim_end_matches('/');
     if cleaned_path.contains("..") {
@@ -286,7 +334,11 @@ pub fn normalize_custom_https_base_url(raw: &str) -> Result<String, IntegrationE
             "relative path traversal segments are forbidden in base URL".into(),
         ));
     }
-    Ok(format!("https://{authority}{cleaned_path}")
+    let canonical_authority = match explicit_port {
+        Some(port) => format!("{canonical_host}:{port}"),
+        None => canonical_host,
+    };
+    Ok(format!("https://{canonical_authority}{cleaned_path}")
         .trim_end_matches('/')
         .to_owned())
 }
@@ -297,12 +349,45 @@ fn system_dns_lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, std::io::
     (host, port).to_socket_addrs().map(Iterator::collect)
 }
 
-/// Custom DNS resolver enforcing a `<= 5s` resolution deadline and Coyote's SSRF IP blocklist at
-/// connection time so hung `getaddrinfo()` calls or DNS rebinding cannot stall workers or reach
-/// non-public IPv4/IPv6 destinations.
+struct DnsLookupPermit {
+    active_lookups: Arc<AtomicUsize>,
+}
+
+impl DnsLookupPermit {
+    fn try_acquire(active_lookups: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = active_lookups.load(Ordering::SeqCst);
+        while current < MAX_CONCURRENT_DNS_LOOKUPS {
+            match active_lookups.compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active_lookups: Arc::clone(active_lookups),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for DnsLookupPermit {
+    fn drop(&mut self) {
+        self.active_lookups.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Custom DNS resolver enforcing a `<= 5s` resolution deadline, a `MAX_CONCURRENT_DNS_LOOKUPS`
+/// thread cap, and Coyote's SSRF IP blocklist at connection time so hung `getaddrinfo()` calls or
+/// DNS rebinding cannot spawn unbounded worker threads or reach non-public IPv4/IPv6 destinations.
 struct SsrfGuardedResolver {
     lookup: HostLookupFn,
     max_resolve_timeout: Duration,
+    active_lookups: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for SsrfGuardedResolver {
@@ -310,20 +395,29 @@ impl std::fmt::Debug for SsrfGuardedResolver {
         formatter
             .debug_struct("SsrfGuardedResolver")
             .field("max_resolve_timeout", &self.max_resolve_timeout)
+            .field(
+                "active_lookups",
+                &self.active_lookups.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
 
 impl Default for SsrfGuardedResolver {
     fn default() -> Self {
-        Self {
-            lookup: Arc::new(system_dns_lookup),
-            max_resolve_timeout: CONNECT_TIMEOUT,
-        }
+        Self::with_lookup(Arc::new(system_dns_lookup), CONNECT_TIMEOUT)
     }
 }
 
 impl SsrfGuardedResolver {
+    fn with_lookup(lookup: HostLookupFn, max_resolve_timeout: Duration) -> Self {
+        Self {
+            lookup,
+            max_resolve_timeout,
+            active_lookups: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
     fn resolve_with_deadline(
         &self,
         host: &str,
@@ -337,12 +431,24 @@ impl SsrfGuardedResolver {
         if let Ok(ip) = stripped.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
+        let Some(permit) = DnsLookupPermit::try_acquire(&self.active_lookups) else {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "concurrent DNS lookup limit reached",
+            )));
+        };
         let lookup = Arc::clone(&self.lookup);
         let host_owned = stripped.to_owned();
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = tx.send(lookup(&host_owned, port));
-        });
+        if let Err(spawn_err) = thread::Builder::new()
+            .name("coyote-dns".into())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = tx.send(lookup(&host_owned, port));
+            })
+        {
+            return Err(ureq::Error::Io(spawn_err));
+        }
         match rx.recv_timeout(deadline) {
             Ok(Ok(addrs)) => Ok(addrs),
             Ok(Err(io_err)) => Err(ureq::Error::Io(io_err)),
@@ -751,28 +857,30 @@ mod tests {
         }
 
         // Mixed public + private DNS answers must fail closed with BlockedOrigin.
-        let mixed_client = HardenedHttpClient::build_with_resolver(SsrfGuardedResolver {
-            lookup: std::sync::Arc::new(|_host, port| {
-                Ok(vec![
-                    std::net::SocketAddr::new("1.1.1.1".parse().unwrap(), port),
-                    std::net::SocketAddr::new("64:ff9b::7f00:1".parse().unwrap(), port),
-                ])
-            }),
-            max_resolve_timeout: Duration::from_secs(1),
-        });
+        let mixed_client =
+            HardenedHttpClient::build_with_resolver(SsrfGuardedResolver::with_lookup(
+                std::sync::Arc::new(|_host, port| {
+                    Ok(vec![
+                        std::net::SocketAddr::new("1.1.1.1".parse().unwrap(), port),
+                        std::net::SocketAddr::new("64:ff9b::7f00:1".parse().unwrap(), port),
+                    ])
+                }),
+                Duration::from_secs(1),
+            ));
         assert!(matches!(
             mixed_client.get("https://rebind.example.org/api", &[]),
             Err(crate::IntegrationError::BlockedOrigin(_))
         ));
 
         // Hung DNS lookup must abort at the bounded resolver deadline.
-        let hung_client = HardenedHttpClient::build_with_resolver(SsrfGuardedResolver {
-            lookup: std::sync::Arc::new(|_host, _port| {
-                thread::sleep(Duration::from_secs(10));
-                Ok(Vec::new())
-            }),
-            max_resolve_timeout: Duration::from_millis(60),
-        });
+        let hung_client =
+            HardenedHttpClient::build_with_resolver(SsrfGuardedResolver::with_lookup(
+                std::sync::Arc::new(|_host, _port| {
+                    thread::sleep(Duration::from_secs(10));
+                    Ok(Vec::new())
+                }),
+                Duration::from_millis(60),
+            ));
         let started = std::time::Instant::now();
         assert!(matches!(
             hung_client.get("https://stalled-dns.example.org/api", &[]),
@@ -893,5 +1001,111 @@ mod tests {
                 && record_header.get(1) == Some(&0x03),
             "expected TLS Handshake ClientHello header, got {record_header:?}"
         );
+    }
+
+    #[test]
+    fn http_client_canonicalizes_authority_rejects_numeric_ipv4_aliases_and_caps_dns_threads() {
+        use std::{
+            net::SocketAddr,
+            sync::{
+                Arc, Condvar, Mutex,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        for bad_alias in [
+            "https://0x7f.0.0.1",
+            "https://127.1",
+            "https://0177.0.0.1",
+            "https://0x7f000001",
+            "https://127.0.1:8443",
+        ] {
+            assert!(
+                matches!(
+                    normalize_custom_https_base_url(bad_alias),
+                    Err(crate::IntegrationError::BlockedOrigin(_))
+                ),
+                "expected numeric/hex IPv4 alias {bad_alias} to be blocked"
+            );
+        }
+
+        assert_eq!(
+            normalize_custom_https_base_url("https://App.SimpleLogin.io.:8443/").unwrap(),
+            "https://app.simplelogin.io:8443"
+        );
+        assert_eq!(
+            normalize_custom_https_base_url("App.SimpleLogin.io./v2/").unwrap(),
+            "https://app.simplelogin.io/v2"
+        );
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let spawned_threads = Arc::new(AtomicUsize::new(0));
+        let release_for_lookup = Arc::clone(&release);
+        let spawned_for_lookup = Arc::clone(&spawned_threads);
+        let resolver = SsrfGuardedResolver::with_lookup(
+            Arc::new(move |_host, port| {
+                spawned_for_lookup.fetch_add(1, Ordering::SeqCst);
+                let mut unblocked = release_for_lookup.0.lock().unwrap();
+                while !*unblocked {
+                    let (next, _) = release_for_lookup
+                        .1
+                        .wait_timeout(unblocked, Duration::from_secs(5))
+                        .unwrap();
+                    unblocked = next;
+                }
+                Ok(vec![SocketAddr::new("1.1.1.1".parse().unwrap(), port)])
+            }),
+            Duration::from_millis(30),
+        );
+
+        // Saturate all `MAX_CONCURRENT_DNS_LOOKUPS` (`8`) slots with stalled OS lookup threads.
+        for _ in 0..super::MAX_CONCURRENT_DNS_LOOKUPS {
+            let err = resolver
+                .resolve_with_deadline("stalled.example.org", 443, Duration::from_millis(20))
+                .unwrap_err();
+            assert!(
+                matches!(err, ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut)
+            );
+        }
+
+        // Wait briefly for the 8 spawned threads to enter the lookup closure.
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while spawned_threads.load(Ordering::SeqCst) < super::MAX_CONCURRENT_DNS_LOOKUPS
+            && std::time::Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            spawned_threads.load(Ordering::SeqCst),
+            super::MAX_CONCURRENT_DNS_LOOKUPS
+        );
+
+        // Lookups #9 and #10 fail fast with `WouldBlock` without spawning any new OS threads!
+        for _ in 0..2 {
+            let err = resolver
+                .resolve_with_deadline("excess.example.org", 443, Duration::from_secs(2))
+                .unwrap_err();
+            assert!(
+                matches!(err, ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        }
+        assert_eq!(
+            spawned_threads.load(Ordering::SeqCst),
+            super::MAX_CONCURRENT_DNS_LOOKUPS
+        );
+
+        // Release the 8 stalled threads and verify slots recover automatically.
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        let recover_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while resolver.active_lookups.load(Ordering::SeqCst) > 0
+            && std::time::Instant::now() < recover_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let resolved = resolver
+            .resolve_with_deadline("recovered.example.org", 443, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
     }
 }

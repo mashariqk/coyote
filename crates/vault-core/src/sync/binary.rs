@@ -767,6 +767,8 @@ pub struct PendingRecoveryRotation {
     pub previous_channel_id: String,
     pub new_channel_id: String,
     pub rotated_at_unix: i64,
+    #[serde(default)]
+    pub acknowledged: bool,
 }
 
 /// Persistent `DEK`-encrypted sync state stored inside [`crate::crypto::SlotsManifest`].

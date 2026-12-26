@@ -689,6 +689,8 @@ pub struct SimulatedKeychainProvider {
     slot_deletion_allowed: AtomicBool,
     /// Fault injection: when `false`, `try_has_slot_key` fails with an I/O lookup error.
     slot_lookup_allowed: AtomicBool,
+    /// Fault injection: when `false`, `delete_distress_pepper` fails with an I/O deletion error.
+    pepper_deletion_allowed: AtomicBool,
     slots: Mutex<BTreeMap<Uuid, Zeroizing<String>>>,
     relay_token: Mutex<Option<Zeroizing<String>>>,
     distress_peppers: Mutex<BTreeMap<String, Zeroizing<[u8; 32]>>>,
@@ -700,6 +702,7 @@ impl SimulatedKeychainProvider {
             available: AtomicBool::new(true),
             slot_deletion_allowed: AtomicBool::new(true),
             slot_lookup_allowed: AtomicBool::new(true),
+            pepper_deletion_allowed: AtomicBool::new(true),
             slots: Mutex::new(BTreeMap::new()),
             relay_token: Mutex::new(None),
             distress_peppers: Mutex::new(BTreeMap::new()),
@@ -713,6 +716,12 @@ impl SimulatedKeychainProvider {
     /// Simulates an OS keychain that refuses to delete entries (locked keyring, denied ACL).
     pub fn set_slot_deletion_allowed(&self, allowed: bool) {
         self.slot_deletion_allowed.store(allowed, Ordering::SeqCst);
+    }
+
+    /// Simulates an OS keychain that refuses to delete the Distress PIN pepper entry.
+    pub fn set_pepper_deletion_allowed(&self, allowed: bool) {
+        self.pepper_deletion_allowed
+            .store(allowed, Ordering::SeqCst);
     }
 
     /// Simulates an OS keychain whose lookup/existence probe returns an error (e.g. D-Bus or `security` failure).
@@ -767,10 +776,24 @@ impl KeychainProvider for SimulatedKeychainProvider {
     }
 
     fn delete_distress_pepper(&self, locator_id: &str) -> Result<(), VaultError> {
-        self.distress_peppers
+        let mut peppers = self
+            .distress_peppers
             .lock()
-            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
-            .remove(locator_id);
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?;
+        if !peppers.contains_key(locator_id) {
+            return Ok(());
+        }
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        if !self.pepper_deletion_allowed.load(Ordering::SeqCst) {
+            return Err(VaultError::Io(std::io::Error::other(
+                "simulated keychain refused distress pepper deletion",
+            )));
+        }
+        peppers.remove(locator_id);
         Ok(())
     }
 

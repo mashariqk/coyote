@@ -1062,6 +1062,7 @@ impl Vault {
                 previous_channel_id: old_channel_id_hex.clone(),
                 new_channel_id: new_channel_id_hex.clone(),
                 rotated_at_unix: state.channel_created_at_unix,
+                acknowledged: false,
             });
         }
         let checkpoint = crate::sync::SyncCheckpointExport {
@@ -1150,6 +1151,36 @@ impl Vault {
         let locked_seed = LockedKey::from_mut_array(&mut seed)?;
         let qr = seal_recovery_seed(&locked_seed)?;
         Ok(Some((pending, qr)))
+    }
+
+    /// Marks a committed recovery-kit rotation as acknowledged by the client so background sync
+    /// can retry purging `<previous_channel_id>/` if immediate directory removal failed, without
+    /// clearing `pending_recovery_rotation` until `purge_channel` actually succeeds.
+    pub fn acknowledge_pending_recovery_rotation(
+        &mut self,
+    ) -> Result<Option<crate::sync::PendingRecoveryRotation>, VaultError> {
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let header = read_header(&transaction)?;
+        let slots = read_slots(&transaction)?;
+        let mut manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
+        let Some(mut pending) = manifest.sync_state.pending_recovery_rotation.clone() else {
+            return Ok(None);
+        };
+        if !pending.acknowledged {
+            pending.acknowledged = true;
+            manifest.sync_state.pending_recovery_rotation = Some(pending.clone());
+            refresh_slots_manifest(
+                &transaction,
+                &self.dek,
+                &header.identity_commitment(),
+                &manifest,
+            )?;
+            commit_tx(transaction, &self.db_path)?;
+            self.checkpoint_post_commit();
+        }
+        Ok(Some(pending))
     }
 
     /// Finalizes a two-phase recovery-kit rotation after the user acknowledges the new `CYQ1` kit

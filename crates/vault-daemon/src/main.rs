@@ -7,6 +7,18 @@
 //! authenticated local IPC endpoint inside `runtime_dir`, and runs session auto-lock and
 //! `BlindSyncPool` directory watching until a graceful shutdown request arrives.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+    )
+)]
+
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, bail};

@@ -20,7 +20,9 @@ use coyote_vault_core::{
 use rpassword as _;
 use zeroize::Zeroizing;
 
-use crate::subprocess::{INTERACTIVE_TIMEOUT, NON_INTERACTIVE_TIMEOUT, run_command_with_timeout};
+use crate::subprocess::{
+    HARDWARE_TOUCH_TIMEOUT, NON_INTERACTIVE_TIMEOUT, run_command_with_timeout,
+};
 
 fn is_trusted_ykman_binary(path: &Path) -> bool {
     if !path.is_absolute() {
@@ -262,7 +264,7 @@ impl SystemHardwareProvider {
             );
         }
         let output =
-            run_command_with_timeout(&mut command, None, INTERACTIVE_TIMEOUT).map_err(|_| {
+            run_command_with_timeout(&mut command, None, HARDWARE_TOUCH_TIMEOUT).map_err(|_| {
                 VaultError::HardwareKey("ykman OTP challenge failed or timed out".into())
             })?;
         if !output.status.success() {

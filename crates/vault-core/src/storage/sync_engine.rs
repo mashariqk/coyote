@@ -1644,6 +1644,25 @@ impl Vault {
         &mut self,
         committed: &PendingSyncCapsule,
     ) -> Result<(), VaultError> {
+        self.commit_pending_sync_capsule_inner(committed, false, None)
+    }
+
+    /// Marks `committed` durable in SQLite during on-disk Setup Capsule rotation, atomically
+    /// demoting `previous_id` into `local_chaff_ids` before the superseded `.bin` file is unlinked.
+    pub fn commit_rotated_sync_capsule(
+        &mut self,
+        committed: &PendingSyncCapsule,
+        previous_id: Option<[u8; 16]>,
+    ) -> Result<(), VaultError> {
+        self.commit_pending_sync_capsule_inner(committed, true, previous_id)
+    }
+
+    fn commit_pending_sync_capsule_inner(
+        &mut self,
+        committed: &PendingSyncCapsule,
+        record_superseded_as_local_chaff: bool,
+        explicit_previous_id: Option<[u8; 16]>,
+    ) -> Result<(), VaultError> {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1684,10 +1703,51 @@ impl Vault {
         {
             return Err(VaultError::AuthenticationFailed);
         }
+        let superseded_previous = explicit_previous_id
+            .or(committed.previous_object_id)
+            .or(Some(state.capsule_object_id))
+            .filter(|prev| *prev != committed.object_id);
         state.capsule_seq = committed.sequence;
         state.capsule_object_id = committed.object_id;
         state.sealed_capsule_box = committed.sealed_capsule_box.clone();
         state.pending_capsule = None;
+        if record_superseded_as_local_chaff {
+            let active_channel = state.channel.blind_channel_id_hex()?;
+            if let Some(chaff_set) = state.local_chaff_ids.get_mut(&active_channel) {
+                chaff_set.remove(&committed.object_id);
+                if chaff_set.is_empty() {
+                    state.local_chaff_ids.remove(&active_channel);
+                }
+            }
+            if let Some(prev_id) = superseded_previous {
+                if !state.applied_op_ids.contains(&prev_id) {
+                    state.ignored_object_ids.insert(prev_id);
+                }
+                prune_sync_caches(&mut state);
+                let chaff_set = state
+                    .local_chaff_ids
+                    .entry(active_channel.clone())
+                    .or_default();
+                if !chaff_set.contains(&prev_id)
+                    && chaff_set.len() >= MAX_LOCAL_CHAFF_PER_CHANNEL
+                    && let Some(oldest) = chaff_set.first().copied()
+                {
+                    chaff_set.remove(&oldest);
+                }
+                chaff_set.insert(prev_id);
+                while state.local_chaff_ids.len() > MAX_LOCAL_CHAFF_CHANNELS {
+                    let Some(oldest_channel) = state
+                        .local_chaff_ids
+                        .keys()
+                        .find(|key| key.as_str() != active_channel)
+                        .cloned()
+                    else {
+                        break;
+                    };
+                    state.local_chaff_ids.remove(&oldest_channel);
+                }
+            }
+        }
         store_sync_state(&transaction, &self.dek, state)?;
         commit_tx(transaction, &self.db_path)?;
         self.checkpoint_post_commit();

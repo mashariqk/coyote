@@ -5088,7 +5088,7 @@ fn test_yubikey_slots_can_authorize_all_sync_recovery_operations() {
         client
             .request(&DaemonRequest::SetDistressPin {
                 current: yubikey_credentials(directory.path()),
-                distress_pin: SensitiveString::new("8426"),
+                distress_pin: SensitiveString::new("8426-1935"),
             })
             .unwrap(),
         DaemonResponse::Ack
@@ -5116,7 +5116,7 @@ fn test_distress_pin_set_clear_and_master_password_collision() {
     .unwrap();
     let client = client(directory.path());
     initialize(&client, directory.path());
-    for pin in ["123", HUMAN_PASSWORD] {
+    for pin in ["123", "7391", "7391846", HUMAN_PASSWORD] {
         assert!(
             client
                 .request(&DaemonRequest::SetDistressPin {
@@ -5130,7 +5130,7 @@ fn test_distress_pin_set_clear_and_master_password_collision() {
         client
             .request(&DaemonRequest::SetDistressPin {
                 current: credentials(directory.path()),
-                distress_pin: SensitiveString::new("7391"),
+                distress_pin: SensitiveString::new("7391-8462"),
             })
             .unwrap(),
         DaemonResponse::Ack
@@ -5145,7 +5145,7 @@ fn test_distress_pin_set_clear_and_master_password_collision() {
         client
             .request(&DaemonRequest::RotateMasterPassword {
                 current: credentials(directory.path()),
-                new_password: SensitiveString::new("7391"),
+                new_password: SensitiveString::new("7391-8462"),
             })
             .is_err()
     );
@@ -5246,7 +5246,7 @@ fn exercise_distress_wipe() {
         client
             .request(&DaemonRequest::SetDistressPin {
                 current: credentials(&seized_root),
-                distress_pin: SensitiveString::new("7391"),
+                distress_pin: SensitiveString::new("7391-8462"),
             })
             .unwrap(),
         DaemonResponse::Ack
@@ -5258,7 +5258,7 @@ fn exercise_distress_wipe() {
         .request_detailed(&DaemonRequest::UnlockWithFactors {
             profile_id: Some(profile.profile_id),
             credentials: FactorCredentials {
-                master_password: SensitiveString::new("7391"),
+                master_password: SensitiveString::new("7391-8462"),
                 keyfile_paths: vec![seized_root.join("vault.key")],
                 default_keyfile_path: None,
                 use_yubikey: true,
@@ -6340,7 +6340,7 @@ fn test_distress_pin_fault_injection_forces_header_shred_fallback_and_retries_ac
     seized_client
         .request(&DaemonRequest::SetDistressPin {
             current: credentials(&seized_root),
-            distress_pin: SensitiveString::new("9417"),
+            distress_pin: SensitiveString::new("9417-2853"),
         })
         .unwrap();
     seized_client
@@ -6369,7 +6369,7 @@ fn test_distress_pin_fault_injection_forces_header_shred_fallback_and_retries_ac
     assert_authentication_failed(seized_client.request(&DaemonRequest::UnlockWithFactors {
         profile_id: Some(profile.profile_id),
         credentials: FactorCredentials {
-            master_password: SensitiveString::new("9417"),
+            master_password: SensitiveString::new("9417-2853"),
             keyfile_paths: vec![keyfile_path.clone()],
             default_keyfile_path: None,
             use_yubikey: false,
@@ -6438,7 +6438,7 @@ fn test_distress_pin_fault_injection_forces_header_shred_fallback_and_retries_ac
     assert_authentication_failed(restarted_client.request(&DaemonRequest::UnlockWithFactors {
         profile_id: Some(profile.profile_id),
         credentials: FactorCredentials {
-            master_password: SensitiveString::new("9417"),
+            master_password: SensitiveString::new("9417-2853"),
             keyfile_paths: Vec::new(),
             default_keyfile_path: None,
             use_yubikey: false,
@@ -8805,7 +8805,7 @@ fn distress_pin_wipes_or_forces_header_shred_on_symlinked_device_keys() {
                 yubikey_serial: None,
                 fido2_pin: None,
             },
-            distress_pin: SensitiveString::new("7391"),
+            distress_pin: SensitiveString::new("7391-8462"),
         })
         .unwrap();
     client_a
@@ -8835,7 +8835,7 @@ fn distress_pin_wipes_or_forces_header_shred_on_symlinked_device_keys() {
     assert_authentication_failed(client_a.request(&DaemonRequest::UnlockWithFactors {
         profile_id: Some(profile_id),
         credentials: FactorCredentials {
-            master_password: SensitiveString::new("7391"),
+            master_password: SensitiveString::new("7391-8462"),
             keyfile_paths: Vec::new(),
             default_keyfile_path: None,
             use_yubikey: false,
@@ -8892,7 +8892,7 @@ fn distress_pin_wipes_or_forces_header_shred_on_symlinked_device_keys() {
                 yubikey_serial: None,
                 fido2_pin: None,
             },
-            distress_pin: SensitiveString::new("7391"),
+            distress_pin: SensitiveString::new("7391-8462"),
         })
         .unwrap();
     client_b
@@ -8906,7 +8906,7 @@ fn distress_pin_wipes_or_forces_header_shred_on_symlinked_device_keys() {
     assert_authentication_failed(client_b.request(&DaemonRequest::UnlockWithFactors {
         profile_id: Some(profile_b),
         credentials: FactorCredentials {
-            master_password: SensitiveString::new("7391"),
+            master_password: SensitiveString::new("7391-8462"),
             keyfile_paths: Vec::new(),
             default_keyfile_path: None,
             use_yubikey: false,
@@ -8974,7 +8974,7 @@ fn distress_pin_keychain_lookup_failures_force_header_shred() {
                 yubikey_serial: None,
                 fido2_pin: None,
             },
-            distress_pin: SensitiveString::new("7391"),
+            distress_pin: SensitiveString::new("7391-8462"),
         })
         .unwrap();
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
@@ -8986,7 +8986,7 @@ fn distress_pin_keychain_lookup_failures_force_header_shred() {
     assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
         profile_id: Some(profile_id),
         credentials: FactorCredentials {
-            master_password: SensitiveString::new("7391"),
+            master_password: SensitiveString::new("7391-8462"),
             keyfile_paths: Vec::new(),
             default_keyfile_path: None,
             use_yubikey: false,
@@ -9052,11 +9052,11 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
         fido2_pin: None,
     };
 
-    // Enroll initial Distress PIN "7391".
+    // Enroll initial Distress PIN "7391-8462".
     client
         .request(&DaemonRequest::SetDistressPin {
             current: human_creds(),
-            distress_pin: SensitiveString::new("7391"),
+            distress_pin: SensitiveString::new("7391-8462"),
         })
         .unwrap();
 
@@ -9064,7 +9064,7 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
     // and checks both non-matching and matching candidates without locking or wiping.
     match client
         .request(&DaemonRequest::VerifyDistressPin {
-            candidate_pin: SensitiveString::new("0000"),
+            candidate_pin: SensitiveString::new("0000-0000"),
         })
         .unwrap()
     {
@@ -9073,7 +9073,7 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
     }
     match client
         .request(&DaemonRequest::VerifyDistressPin {
-            candidate_pin: SensitiveString::new("7391"),
+            candidate_pin: SensitiveString::new("7391-8462"),
         })
         .unwrap()
     {
@@ -9098,7 +9098,7 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
         client
             .request(&DaemonRequest::SetDistressPin {
                 current: human_creds(),
-                distress_pin: SensitiveString::new("8462"),
+                distress_pin: SensitiveString::new("8462-9173"),
             })
             .is_err()
     );
@@ -9107,10 +9107,10 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
     fs::write(&enrollment_file, &saved_enrollment_bytes).unwrap();
 
     // Because `stage_enrollment_temp_file` failed before touching the keychain pepper, the previous
-    // enrollment ("7391") AND normal Master Password unlock remain 100% functional!
+    // enrollment ("7391-8462") AND normal Master Password unlock remain 100% functional!
     match client
         .request(&DaemonRequest::VerifyDistressPin {
-            candidate_pin: SensitiveString::new("7391"),
+            candidate_pin: SensitiveString::new("7391-8462"),
         })
         .unwrap()
     {
@@ -9119,7 +9119,7 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
     }
 
     // Sliding-window rate limit caps VerifyDistressPin at 5 checks per 60s without locking/wiping!
-    for candidate in ["1111", "2222"] {
+    for candidate in ["1111-1111", "2222-2222"] {
         match client
             .request(&DaemonRequest::VerifyDistressPin {
                 candidate_pin: SensitiveString::new(candidate),
@@ -9131,7 +9131,7 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
         }
     }
     let rate_limited = client.request_detailed(&DaemonRequest::VerifyDistressPin {
-        candidate_pin: SensitiveString::new("7391"),
+        candidate_pin: SensitiveString::new("7391-8462"),
     });
     assert!(matches!(
         rate_limited,
@@ -9154,7 +9154,7 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
     assert!(
         client
             .request(&DaemonRequest::VerifyDistressPin {
-                candidate_pin: SensitiveString::new("7391"),
+                candidate_pin: SensitiveString::new("7391-8462"),
             })
             .is_err()
     );
@@ -10113,7 +10113,7 @@ fn lock_free_ping_and_corrupt_distress_artifact_never_lock_out_valid_vault() {
     client
         .request(&DaemonRequest::SetDistressPin {
             current: human_creds(),
-            distress_pin: SensitiveString::new("7391"),
+            distress_pin: SensitiveString::new("7391-8462"),
         })
         .unwrap();
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
@@ -10758,4 +10758,119 @@ fn test_50k_1pux_import_list_items_and_delta_sync_over_ipc() {
     }
 
     drop(server);
+}
+
+#[test]
+fn distress_pin_enforces_8_char_minimum_and_bidirectional_password_rotation_edit_distance() {
+    let dir = TempDir::new().unwrap();
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let mut server = DaemonServer::start_with_all_providers(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(dir.path());
+    initialize(&client, dir.path());
+
+    // 1. 4–7 Unicode scalar character Distress PINs are rejected.
+    for short_pin in ["7391", "73918", "739184", "7391846", "🔒🔑🛡️⚡"] {
+        assert!(
+            client
+                .request(&DaemonRequest::SetDistressPin {
+                    current: credentials(dir.path()),
+                    distress_pin: SensitiveString::new(short_pin),
+                })
+                .is_err(),
+            "expected < 8 scalar char Distress PIN {short_pin:?} to be rejected"
+        );
+    }
+
+    // 2. Enroll a valid 8+ character Distress PIN ("duress-alpha-9182").
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: credentials(dir.path()),
+            distress_pin: SensitiveString::new("duress-alpha-9182"),
+        })
+        .unwrap();
+
+    // 3. RotateMasterPassword rejects a new password 2 edits away from the Distress PIN
+    //    ("duress-alpha-9199", Levenshtein distance 2 < 4) AND a superstring password.
+    for too_close_password in [
+        "duress-alpha-9199",
+        "DURESS-ALPHA-9180",
+        "prefix-duress-alpha-9182-suffix",
+    ] {
+        let err = client
+            .request_detailed(&DaemonRequest::RotateMasterPassword {
+                current: credentials(dir.path()),
+                new_password: SensitiveString::new(too_close_password),
+            })
+            .err()
+            .expect("expected RotateMasterPassword to reject password too similar to Distress PIN");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("too similar"),
+            "expected similarity rejection for {too_close_password:?}, got: {err}"
+        );
+    }
+
+    // 4. ClearDistressPin propagates real `delete_pepper` failures instead of discarding them.
+    keychain.set_pepper_deletion_allowed(false);
+    assert!(
+        client
+            .request(&DaemonRequest::ClearDistressPin {
+                current: credentials(dir.path()),
+            })
+            .is_err(),
+        "expected ClearDistressPin to propagate delete_pepper failure"
+    );
+    keychain.set_pepper_deletion_allowed(true);
+    client
+        .request(&DaemonRequest::ClearDistressPin {
+            current: credentials(dir.path()),
+        })
+        .unwrap();
+    assert_eq!(keychain.stored_distress_pepper_count(), 0);
+    server.stop();
+}
+
+#[test]
+fn archive_worker_rejects_world_writable_parent_over_ipc() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let insecure_dir = dir.path().join("world-writable-worker");
+        fs::create_dir_all(&insecure_dir).unwrap();
+        let worker_bin = insecure_dir.join("coyoted");
+        fs::write(&worker_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&insecure_dir, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let mut cfg = config(dir.path());
+        cfg.archive_worker_path = Some(worker_bin);
+        let mut server =
+            DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+        let client = client(dir.path());
+        initialize(&client, dir.path());
+
+        let dummy_archive = dir.path().join("input.1pux");
+        fs::write(&dummy_archive, b"PK\x03\x04dummy").unwrap();
+        let err = client
+            .request_detailed(&DaemonRequest::Import1PuxFromPath {
+                input_path: dummy_archive,
+                include_archived: true,
+                include_trashed: false,
+                create_vault_folders: true,
+                dry_run: true,
+            })
+            .err()
+            .expect("expected world-writable archive worker parent to be rejected");
+        assert!(
+            err.to_string().contains("not trusted") || err.to_string().contains("rejected"),
+            "unexpected error: {err}"
+        );
+        server.stop();
+    }
 }

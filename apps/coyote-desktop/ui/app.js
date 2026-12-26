@@ -7485,6 +7485,10 @@ byId("clear-distress-pin-open").addEventListener("click", () => {
 byId("distress-pin-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const pin = byId("distress-pin-input").value;
+  if (Array.from(pin).length < 8) {
+    notify("Your Distress PIN must be at least 8 characters.", true);
+    return;
+  }
   if (pin !== byId("distress-pin-confirm").value) {
     notify("The Distress PIN entries do not match.", true);
     return;

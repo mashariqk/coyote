@@ -2250,22 +2250,13 @@ fn flush_cli_mutation_to_data_dir_inner(session: &mut Session) -> anyhow::Result
     let channel_hex = state.channel.blind_channel_id_hex()?;
     let object_bytes = state.channel.object_bytes;
     if let Some(pending) = session.vault.pending_sync_capsule()? {
-        let structured = session.vault.sync_structured_object_ids()?;
-        let local_chaff = session.vault.sync_local_chaff_ids(&channel_hex)?;
         let previous = pending.previous_object_id.or(Some(state.capsule_object_id));
-        let maintenance = transport.rotate_capsule_write_first(
+        let _ = transport.rotate_capsule_for_vault(
+            &mut session.vault,
             &channel_hex,
             previous,
             &pending,
-            &structured,
-            &local_chaff,
             object_bytes,
-        )?;
-        session.vault.commit_pending_sync_capsule(&pending)?;
-        session.vault.record_sync_pool_maintenance(
-            &channel_hex,
-            &maintenance.created,
-            &maintenance.removed,
         )?;
     }
     while let Some(export) = session.vault.export_sync_delta()? {
@@ -2295,8 +2286,20 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
         .shared_folder_sync_channel_id(&folder_id)?
         .to_hex();
     let discovery = session.vault.shared_folder_discovery_key(&folder_id)?;
-    let mut remaining_frames =
-        transport.shared_frames(&channel, &discovery, &folder_id, object_bytes)?;
+    let mut ignored = session.vault.sync_ignored_shared_object_ids(&channel)?;
+    let (mut remaining_frames, newly_ignored) = transport.shared_frames_filtered(
+        &channel,
+        &discovery,
+        &folder_id,
+        object_bytes,
+        &ignored,
+    )?;
+    if !newly_ignored.is_empty() {
+        session
+            .vault
+            .record_sync_ignored_shared_object_ids(&channel, &newly_ignored)?;
+        ignored.extend(newly_ignored);
+    }
     let mut inserted = 0usize;
     let mut merged = 0usize;
     let mut unchanged = 0usize;
@@ -2361,8 +2364,19 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
     {
         transport.write_object_for_bytes(&channel, &frame, object_bytes)?;
     }
-    let remaining_shared = transport
-        .shared_frames(&channel, &discovery, &folder_id, object_bytes)?
+    let (post_push_frames, post_push_ignored) = transport.shared_frames_filtered(
+        &channel,
+        &discovery,
+        &folder_id,
+        object_bytes,
+        &ignored,
+    )?;
+    if !post_push_ignored.is_empty() {
+        session
+            .vault
+            .record_sync_ignored_shared_object_ids(&channel, &post_push_ignored)?;
+    }
+    let remaining_shared = post_push_frames
         .into_iter()
         .map(|frame| frame.id)
         .collect::<BTreeSet<_>>();
@@ -2433,24 +2447,15 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     let channel = initial_state.channel.clone();
     let channel_id = channel.blind_channel_id_hex()?;
     if let Some(pending) = session.vault.pending_sync_capsule()? {
-        let structured = session.vault.sync_structured_object_ids()?;
-        let local_chaff = session.vault.sync_local_chaff_ids(&channel_id)?;
         let previous = pending
             .previous_object_id
             .or(Some(initial_state.capsule_object_id));
-        let maintenance = transport.rotate_capsule_write_first(
+        let _ = transport.rotate_capsule_for_vault(
+            &mut session.vault,
             &channel_id,
             previous,
             &pending,
-            &structured,
-            &local_chaff,
             channel.object_bytes,
-        )?;
-        session.vault.commit_pending_sync_capsule(&pending)?;
-        session.vault.record_sync_pool_maintenance(
-            &channel_id,
-            &maintenance.created,
-            &maintenance.removed,
         )?;
     }
     let state = session.vault.sync_state()?;
@@ -2866,12 +2871,17 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
                 .shared_folder_sync_channel_id(&folder.folder_id)?
                 .to_hex();
             let discovery = vault.shared_folder_discovery_key(&folder.folder_id)?;
-            let shared_frames = transport.shared_frames(
+            let ignored = vault.sync_ignored_shared_object_ids(&shared_channel)?;
+            let (shared_frames, newly_ignored) = transport.shared_frames_filtered(
                 &shared_channel,
                 &discovery,
                 &folder.folder_id,
                 folder_bytes,
+                &ignored,
             )?;
+            if !newly_ignored.is_empty() {
+                vault.record_sync_ignored_shared_object_ids(&shared_channel, &newly_ignored)?;
+            }
             let mut remaining_shared = shared_frames;
             while !remaining_shared.is_empty() {
                 let prev_len = remaining_shared.len();
@@ -3112,6 +3122,7 @@ fn rotate_recovery_standalone_with_password(
             );
         }
     }
+    let _ = session.vault.acknowledge_pending_recovery_rotation();
     if old_channel_id_hex != new_channel_id_hex {
         match transport.purge_channel(&old_channel_id_hex) {
             Ok(()) => {

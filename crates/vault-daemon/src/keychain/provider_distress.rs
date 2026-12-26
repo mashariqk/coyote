@@ -201,9 +201,9 @@ mod platform {
         find_cmd
             .args(["find-generic-password", "-s", DISTRESS_PEPPER_SERVICE, "-a"])
             .arg(locator_id);
-        let exists = run_command_with_timeout(&mut find_cmd, None, NON_INTERACTIVE_TIMEOUT)
-            .is_ok_and(|output| output.status.success());
-        if exists {
+        let find_out = run_command_with_timeout(&mut find_cmd, None, NON_INTERACTIVE_TIMEOUT)
+            .map_err(VaultError::Io)?;
+        if find_out.status.success() {
             let _ = super::super::command_output(
                 Command::new("/usr/bin/security")
                     .args([
@@ -215,8 +215,14 @@ mod platform {
                     .arg(locator_id),
                 None,
             )?;
+            Ok(())
+        } else if find_out.status.code() == Some(44) {
+            Ok(())
+        } else {
+            Err(VaultError::InvalidKeyfile(
+                "system keychain lookup failed".into(),
+            ))
         }
-        Ok(())
     }
 }
 
@@ -310,17 +316,40 @@ mod platform {
     }
 
     pub fn delete(_provider: &SystemKeychainProvider, locator_id: &str) -> Result<(), VaultError> {
-        let _ = super::super::command_output(
-            Command::new(super::super::linux_secret_tool_bin()?).args([
-                "clear",
-                "service",
-                DISTRESS_PEPPER_SERVICE,
-                "account",
-                locator_id,
-            ]),
+        let bin = super::super::linux_secret_tool_bin()?;
+        let mut find_cmd = Command::new(bin);
+        find_cmd.args([
+            "lookup",
+            "service",
+            DISTRESS_PEPPER_SERVICE,
+            "account",
+            locator_id,
+        ]);
+        let find_out = crate::subprocess::run_command_with_timeout(
+            &mut find_cmd,
             None,
-        )?;
-        Ok(())
+            crate::subprocess::NON_INTERACTIVE_TIMEOUT,
+        )
+        .map_err(VaultError::Io)?;
+        if find_out.status.success() || !find_out.stdout.trim_ascii().is_empty() {
+            let _ = super::super::command_output(
+                Command::new(bin).args([
+                    "clear",
+                    "service",
+                    DISTRESS_PEPPER_SERVICE,
+                    "account",
+                    locator_id,
+                ]),
+                None,
+            )?;
+            Ok(())
+        } else if find_out.status.code().is_some() && find_out.stderr.trim_ascii().is_empty() {
+            Ok(())
+        } else {
+            Err(VaultError::InvalidKeyfile(
+                "system keychain lookup failed".into(),
+            ))
+        }
     }
 }
 

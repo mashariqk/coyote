@@ -3278,6 +3278,7 @@ fn verify_human_credentials_for_security_op(
     let kdf_before = coyote_vault_core::failpoints::thread_argon2_evaluations();
     let active_profile = lock_session(inner)?.active_profile(now)?;
     let candidate_pw = current.master_password.as_str();
+    validate_master_password(&current.master_password)?;
     let registry = VaultProfileRegistry::load(&inner.state_dir)?;
     for path in &current.keyfile_paths {
         reject_key_path_inside_data_dirs(path, Some(&active_profile.data_dir), &registry)?;
@@ -5266,14 +5267,11 @@ fn finalize_recovery_kit_rotation(
 ) -> Result<DaemonResponse, VaultError> {
     let _sync_guard = lock_sync(inner)?;
     let active_profile = lock_session(inner)?.active_profile(now)?;
-    let (pending, actual_channel) = lock_session(inner)?.with_vault(now, |vault| {
-        Ok((
-            vault.pending_recovery_rotation()?,
-            vault.sync_channel_id_hex()?,
-        ))
-    })?;
+    let actual_channel = lock_session(inner)?.with_vault(now, Vault::sync_channel_id_hex)?;
     self_heal_profile_channel(inner, active_profile.profile_id, &actual_channel);
-    let Some((pending, _qr)) = pending else {
+    let pending = lock_session(inner)?
+        .with_vault_mut(now, |vault| vault.acknowledge_pending_recovery_rotation())?;
+    let Some(pending) = pending else {
         return Ok(DaemonResponse::Ack);
     };
     if pending.previous_channel_id != pending.new_channel_id {
@@ -5286,10 +5284,7 @@ fn finalize_recovery_kit_rotation(
         let transport = BlindSyncPool::new(data_dir)?;
         if let Err(error) = transport.purge_channel(&pending.previous_channel_id) {
             if let Ok(mut slot) = inner.last_sync_error.lock() {
-                *slot = Some(
-                    "Your new Recovery Kit is active, and cleanup of the superseded sync folder will retry when available."
-                        .to_owned(),
-                );
+                *slot = Some(SYNC_WARNING_PURGE_PENDING.to_owned());
             }
             return Err(error);
         }
@@ -5297,6 +5292,11 @@ fn finalize_recovery_kit_rotation(
     lock_session(inner)?.with_vault_mut(now, |vault| {
         vault.clear_pending_recovery_rotation(Some(&pending.previous_channel_id))
     })?;
+    if let Ok(mut slot) = inner.last_sync_error.lock()
+        && slot.as_deref() == Some(SYNC_WARNING_PURGE_PENDING)
+    {
+        *slot = None;
+    }
     Ok(DaemonResponse::Ack)
 }
 
@@ -5475,12 +5475,17 @@ fn connect_vault_data_folder(
                 .shared_folder_sync_channel_id(&folder.folder_id)?
                 .to_hex();
             let discovery = vault.shared_folder_discovery_key(&folder.folder_id)?;
-            let shared_frames = transport.shared_frames(
+            let ignored = vault.sync_ignored_shared_object_ids(&shared_channel)?;
+            let (shared_frames, newly_ignored) = transport.shared_frames_filtered(
                 &shared_channel,
                 &discovery,
                 &folder.folder_id,
                 folder_bytes,
+                &ignored,
             )?;
+            if !newly_ignored.is_empty() {
+                vault.record_sync_ignored_shared_object_ids(&shared_channel, &newly_ignored)?;
+            }
             let mut remaining_shared = shared_frames;
             while !remaining_shared.is_empty() {
                 let prev_len = remaining_shared.len();
@@ -5695,6 +5700,8 @@ fn sync_shared_pool(
             vault.record_sync_ignored_shared_object_ids(&channel, &newly_ignored)
         })?;
     }
+    let mut effective_ignored = ignored_shared;
+    effective_ignored.extend(newly_ignored.iter().copied());
     let paths = incoming
         .iter()
         .map(|(frame, path)| (frame.id, path.clone()))
@@ -5834,16 +5841,27 @@ fn sync_shared_pool(
         }
     }
     if !matches!(push_mode, SharedPushMode::None) {
+        let mut can_send_delta = false;
+        if let SharedPushMode::Delta(record_ids) = &push_mode
+            && !record_ids.is_empty()
+        {
+            let (has_cp, cp_ignored) = transport.has_shared_checkpoint(
+                &channel,
+                &discovery,
+                &folder_id,
+                object_bytes,
+                &effective_ignored,
+            )?;
+            if !cp_ignored.is_empty() {
+                sync_write(inner, now, background, |vault| {
+                    vault.record_sync_ignored_shared_object_ids(&channel, &cp_ignored)
+                })?;
+                effective_ignored.extend(cp_ignored);
+            }
+            can_send_delta = has_cp;
+        }
         let (bundle, is_checkpoint) = match &push_mode {
-            SharedPushMode::Delta(record_ids)
-                if !record_ids.is_empty()
-                    && transport.has_shared_checkpoint(
-                        &channel,
-                        &discovery,
-                        &folder_id,
-                        object_bytes,
-                    )? =>
-            {
+            SharedPushMode::Delta(record_ids) if can_send_delta => {
                 let delta_bundle = sync_read(inner, now, background, |vault| {
                     vault.export_shared_folder_delta(&folder_id, record_ids)
                 })?;
@@ -5875,8 +5893,19 @@ fn sync_shared_pool(
                 }
             }
         }
-        let remaining_shared = transport
-            .shared_frames(&channel, &discovery, &folder_id, object_bytes)?
+        let (remaining_frames, post_push_ignored) = transport.shared_frames_filtered(
+            &channel,
+            &discovery,
+            &folder_id,
+            object_bytes,
+            &effective_ignored,
+        )?;
+        if !post_push_ignored.is_empty() {
+            sync_write(inner, now, background, |vault| {
+                vault.record_sync_ignored_shared_object_ids(&channel, &post_push_ignored)
+            })?;
+        }
+        let remaining_shared = remaining_frames
             .into_iter()
             .map(|frame| frame.id)
             .collect::<BTreeSet<_>>();
@@ -5975,7 +6004,7 @@ fn flush_sync_capsule(
     let previous = capsule.previous_object_id.or(Some(old_capsule_id));
     let transport = BlindSyncPool::new(data_dir)?;
     let maintenance = transport
-        .rotate_capsule_write_first_with_hook(
+        .rotate_capsule_write_first_with_commit_hook(
             &channel_hex,
             previous,
             &capsule,
@@ -5987,11 +6016,15 @@ fn flush_sync_capsule(
                     vault.record_sync_pool_maintenance(&channel_hex, planned, &[])
                 })
             },
+            || {
+                sync_write(inner, now, background, |vault| {
+                    vault.commit_rotated_sync_capsule(&capsule, previous)
+                })
+            },
         )
         .map_err(|error| sync_io_stage(error, "rotate sync capsule"))?;
     sync_write(inner, now, background, |vault| {
-        vault.commit_pending_sync_capsule(&capsule)?;
-        vault.record_sync_pool_maintenance(&channel_hex, &maintenance.created, &maintenance.removed)
+        vault.record_sync_pool_maintenance(&channel_hex, &[], &maintenance.removed)
     })?;
     inner
         .last_synced_unix
@@ -6454,6 +6487,7 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
         &inner.runtime_dir,
         false,
     )?;
+    retry_acknowledged_recovery_purge(inner, &data_dir);
     let _report = sync_pool(inner, &data_dir, true, Some(observed))?;
 
     let applied_deltas = lock_session(inner)?
@@ -6593,6 +6627,35 @@ const SYNC_WARNING_INVALID: &str = "Some sync data in your Vault Data Folder fai
 /// A sync pass failed authentication while the vault was unlocked.
 const SYNC_WARNING_AUTH: &str =
     "Sync data in your Vault Data Folder failed verification. Your local vault was left unchanged.";
+/// The superseded sync folder from an acknowledged Recovery Kit rotation could not be deleted yet.
+const SYNC_WARNING_PURGE_PENDING: &str = "Your new Recovery Kit is active, and cleanup of the superseded sync folder will retry when available.";
+
+fn retry_acknowledged_recovery_purge(inner: &Arc<ServerInner>, data_dir: &Path) {
+    let now = Instant::now();
+    let Ok(Some((pending, _qr))) = sync_read(inner, now, true, Vault::pending_recovery_rotation)
+    else {
+        return;
+    };
+    if !pending.acknowledged {
+        return;
+    }
+    if pending.previous_channel_id != pending.new_channel_id {
+        let Ok(transport) = BlindSyncPool::new(data_dir.to_path_buf()) else {
+            record_sync_warning(inner, SYNC_WARNING_PURGE_PENDING);
+            return;
+        };
+        if transport
+            .purge_channel(&pending.previous_channel_id)
+            .is_err()
+        {
+            record_sync_warning(inner, SYNC_WARNING_PURGE_PENDING);
+            return;
+        }
+    }
+    let _ = sync_write(inner, now, true, |vault| {
+        vault.clear_pending_recovery_rotation(Some(&pending.previous_channel_id))
+    });
+}
 
 /// Records a non-fatal warning for the current sync pass (see `ServerInner::sync_warning`).
 fn record_sync_warning(inner: &ServerInner, warning: &'static str) {

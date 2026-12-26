@@ -603,6 +603,12 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     let core_sync_binary =
         fs::read_to_string(root.join("crates/vault-core/src/sync/binary.rs")).unwrap();
     assert!(core_sync_binary.contains("pub file_cas_blobs:"));
+    let sync_transport_source =
+        fs::read_to_string(root.join("crates/vault-daemon/src/sync_transport.rs")).unwrap();
+    assert!(
+        !sync_transport_source.contains("pub fn read_object_prefix"),
+        "read_object_prefix must not be pub in sync_transport.rs"
+    );
     let cli_source = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
     assert!(!cli_source.contains("fn resolve_with_existing_ancestor"));
     let bridge = fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
@@ -610,6 +616,10 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         (
             "vault-daemon",
             fs::read_to_string(root.join("crates/vault-daemon/src/lib.rs")).unwrap(),
+        ),
+        (
+            "vault-daemon-bin",
+            fs::read_to_string(root.join("crates/vault-daemon/src/main.rs")).unwrap(),
         ),
         ("vault-cli", cli_source.clone()),
         ("coyote-desktop", bridge.clone()),

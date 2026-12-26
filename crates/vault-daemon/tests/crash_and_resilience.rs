@@ -36,7 +36,10 @@ use coyote_vault_daemon::{
         SessionState,
     },
     session::{ScreenLockState, SystemIdleProvider},
-    sync_transport::{BlindSyncPool, ObservedPeers, read_sync_object},
+    sync_transport::{
+        BlindSyncPool, ObservedPeers, SyncPoolFailpoint, install_sync_pool_failpoint,
+        read_sync_object,
+    },
 };
 use coyote_vault_integrations::{
     IntegrationError, ProviderRegistry,
@@ -393,6 +396,41 @@ fn crash_child_entrypoint() {
                     }
                     std::process::abort();
                 },
+            );
+        }
+        "capsule_rotate_abort_1" | "capsule_rotate_abort_2" | "capsule_rotate_abort_3" => {
+            let write_limit = match scenario.as_str() {
+                "capsule_rotate_abort_1" => 1,
+                "capsule_rotate_abort_2" => 2,
+                _ => 3,
+            };
+            let data_dir = work_dir.join("data");
+            let mut vault = Vault::open_with_factors(
+                &vault_path,
+                UnlockFactors {
+                    master_password: &pw,
+                    keyfile_factor: &keyfile,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                },
+            )
+            .unwrap();
+            let old_capsule_id = vault.sync_state().unwrap().capsule_object_id;
+            let channel_hex = vault.sync_channel_id_hex().unwrap();
+            // Prepare outer capsule rotation (`pending_capsule` is NOT yet stored in SQLite,
+            // testing the hardest case where `capsule.object_id` is absent from `structured_ids`!).
+            let capsule = vault.prepare_sync_capsule_compaction().unwrap();
+            let pool = BlindSyncPool::new(data_dir.clone()).unwrap();
+            let _fp = install_sync_pool_failpoint(
+                &data_dir,
+                SyncPoolFailpoint::AbortAfterWrites(write_limit),
+            );
+            let _ = pool.rotate_capsule_for_vault(
+                &mut vault,
+                &channel_hex,
+                Some(old_capsule_id),
+                &capsule,
+                SYNC_OBJECT_BYTES_V1,
             );
         }
         other => panic!("unknown crash scenario: {other}"),
@@ -1339,10 +1377,10 @@ fn distress_pin_timing_parity_and_similarity_rejection() {
     let keyfile = dir.path().join("vault.key");
     let (profile_id, _, _) = create_test_vault(&client, &data_dir, &keyfile, TEST_PASS);
 
-    // 1. Similarity guard rejects PINs with Levenshtein distance < 4 or prefix/substring overlap with Master Password.
+    // 1. Similarity guard rejects >= 8-char PINs with Levenshtein distance < 4 or prefix/substring overlap with Master Password.
     for rejected_pin in [
         "resilience",                         // case-insensitive prefix/substring
-        "PASS",                               // case-insensitive substring of "passphrase"
+        "PASSPHRASE",                         // case-insensitive substring of "passphrase"
         "resilience-master-passphrase-2026?", // Levenshtein distance 1
         "Resilience-Master-Passphrase-20",    // prefix + small edit distance
     ] {
@@ -1358,7 +1396,19 @@ fn distress_pin_timing_parity_and_similarity_rejection() {
         );
     }
 
-    // Distinct 4-digit PINs ("7391") remain allowed!
+    // Failed human Step-Up (`AuditLookout` / `ReverifyMasterPassword`) while unenrolled ALSO evaluates `2 x Argon2id`!
+    let before_step_up_wrong = global_argon2_evaluations();
+    assert!(
+        client
+            .request(&DaemonRequest::AuditLookout {
+                auth: StepUpAuth::HumanCredentials {
+                    credentials: human_creds(&keyfile, "completely-wrong-step-up-password"),
+                },
+            })
+            .is_err()
+    );
+    assert_eq!(global_argon2_evaluations() - before_step_up_wrong, 2);
+
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
 
     // 2. Unenrolled healthy unlock evaluates Argon2id ONLY ONCE (zero dummy KDF latency on normal unlock!).
@@ -1386,7 +1436,7 @@ fn distress_pin_timing_parity_and_similarity_rejection() {
     );
     assert_eq!(global_argon2_evaluations() - before_unenrolled_wrong, 2);
 
-    // 4. Enroll Distress PIN `"7391"` and verify enrolled wrong password, Distress PIN match,
+    // 4. Enroll Distress PIN `"7391-8462"` and verify enrolled wrong password, Distress PIN match,
     //    AND post-shred `.vault` unlock attempt ALL evaluate Argon2id TWICE (`2`)!
     client
         .request(&DaemonRequest::UnlockWithFactors {
@@ -1398,7 +1448,7 @@ fn distress_pin_timing_parity_and_similarity_rejection() {
     client
         .request(&DaemonRequest::SetDistressPin {
             current: human_creds(&keyfile, TEST_PASS),
-            distress_pin: SensitiveString::new("7391"),
+            distress_pin: SensitiveString::new("7391-8462"),
         })
         .unwrap();
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
@@ -1420,7 +1470,7 @@ fn distress_pin_timing_parity_and_similarity_rejection() {
         client
             .request(&DaemonRequest::UnlockWithFactors {
                 profile_id: Some(profile_id),
-                credentials: human_creds(&keyfile, "7391"),
+                credentials: human_creds(&keyfile, "7391-8462"),
                 target_slot_id: None,
             })
             .is_err()
@@ -1842,4 +1892,212 @@ fn offline_dump_network_isolation_and_public_catalog_single_request_contract() {
     );
 
     server.stop();
+}
+
+#[test]
+fn finalize_recovery_rotation_retains_pending_state_on_purge_error_and_purges_conflict_artifacts() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = fast_server_config(dir.path());
+    cfg.auto_sync_interval = Duration::from_secs(3600);
+    let mut server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = daemon_client(dir.path());
+    let data_dir = dir.path().join("vault-data");
+    let keyfile = dir.path().join("vault.key");
+    let (profile_id, old_channel, _old_kit) =
+        create_test_vault(&client, &data_dir, &keyfile, TEST_PASS);
+    add_login_item(&client, "Purge Resilient Item", "ops@coyote", "Secret!1");
+
+    let rotated_kit = match client
+        .request(&DaemonRequest::RotateRecoveryKit {
+            current: human_creds(&keyfile, TEST_PASS),
+        })
+        .unwrap()
+    {
+        DaemonResponse::RecoveryKitRotated { ref qr, .. } => qr.grouped_code.as_str().to_owned(),
+        _ => panic!("expected RecoveryKitRotated"),
+    };
+
+    let old_channel_dir = data_dir.join(&old_channel);
+    assert!(old_channel_dir.is_dir());
+    // Drop cloud-provider conflict artifacts and a 100-byte partial `.bin` file into `<old_channel>/`.
+    fs::write(
+        old_channel_dir.join("foo (Conflicted copy).bin"),
+        b"dropbox-conflict-bytes",
+    )
+    .unwrap();
+    fs::write(
+        old_channel_dir.join("0123456789abcdef0123456789abcdef.bin"),
+        vec![0xAA; 100],
+    )
+    .unwrap();
+    fs::write(
+        old_channel_dir.join(".syncthing.partial.tmp"),
+        b"syncthing-temp",
+    )
+    .unwrap();
+
+    // 1. Inject `SyncPoolFailpoint::PurgeChannel` during `FinalizeRecoveryKitRotation`:
+    //    `FinalizeRecoveryKitRotation` MUST return `Err` and retain `pending_recovery_rotation`!
+    {
+        let _fp = install_sync_pool_failpoint(&data_dir, SyncPoolFailpoint::PurgeChannel);
+        assert!(
+            client
+                .request(&DaemonRequest::FinalizeRecoveryKitRotation)
+                .is_err(),
+            "expected FinalizeRecoveryKitRotation to fail when purge_channel fails"
+        );
+    }
+    assert!(old_channel_dir.is_dir());
+    let status_after_failed_purge = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => panic!("expected Status"),
+    };
+    assert!(
+        status_after_failed_purge.pending_recovery_kit_rotation,
+        "pending_recovery_rotation must remain persisted when purge_channel fails"
+    );
+
+    // Confirm SQLite `Vault::pending_recovery_rotation()` is still present and `acknowledged == true`.
+    let cache_path = VaultProfileRegistry::load(&dir.path().join("state"))
+        .unwrap()
+        .get(&profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    let key_bytes = fs::read(&keyfile).unwrap();
+    let kf_factor = derive_keyfile_slices_factor(&[key_bytes.as_slice()]).unwrap();
+    {
+        let direct = Vault::open_with_factors(
+            &cache_path,
+            UnlockFactors {
+                master_password: &SecretString::from(TEST_PASS),
+                keyfile_factor: &kf_factor,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let (pending, persisted_qr) = direct
+            .pending_recovery_rotation()
+            .unwrap()
+            .expect("expected persisted pending_recovery_rotation in Vault");
+        assert!(pending.acknowledged);
+        assert_eq!(pending.previous_channel_id, old_channel);
+        assert_eq!(persisted_qr.grouped_code.as_str(), rotated_kit);
+    }
+
+    // 2. With failpoint removed, re-running `FinalizeRecoveryKitRotation` purges `<old_channel>/`
+    //    (including the conflict copy and 100-byte partial `.bin`) and clears `pending_recovery_rotation`!
+    client
+        .request(&DaemonRequest::FinalizeRecoveryKitRotation)
+        .unwrap();
+    assert!(!old_channel_dir.exists());
+    let status_after_retry = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => panic!("expected Status"),
+    };
+    assert!(!status_after_retry.pending_recovery_kit_rotation);
+    server.stop();
+}
+
+#[test]
+fn capsule_rotation_abort_after_each_write_leaves_zero_untracked_orphans() {
+    for (scenario, write_idx) in [
+        ("capsule_rotate_abort_1", 1usize),
+        ("capsule_rotate_abort_2", 2usize),
+        ("capsule_rotate_abort_3", 3usize),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (vault_path, data_dir, channel_hex, recovery_kit) =
+            setup_standalone_crash_fixture(dir.path());
+        spawn_crash_child(scenario, dir.path());
+
+        let key_bytes = fs::read(dir.path().join("device.key")).unwrap();
+        let keyfile = derive_keyfile_slices_factor(&[key_bytes.as_slice()]).unwrap();
+        let pw = SecretString::from(TEST_PASS);
+        let pool = BlindSyncPool::new(data_dir.clone()).unwrap();
+
+        {
+            let mut vault = Vault::open_with_factors(
+                &vault_path,
+                UnlockFactors {
+                    master_password: &pw,
+                    keyfile_factor: &keyfile,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                },
+            )
+            .unwrap();
+            let structured_ids = vault.sync_structured_object_ids().unwrap();
+            let local_chaff_ids = vault.sync_local_chaff_ids(&channel_hex).unwrap();
+            let on_disk_ids = pool.object_ids(&channel_hex).unwrap();
+            let tracked: BTreeSet<[u8; 16]> =
+                structured_ids.union(&local_chaff_ids).copied().collect();
+            assert!(
+                on_disk_ids.is_subset(&tracked),
+                "abort after write #{write_idx} left untracked orphan(s): on_disk={} tracked={}",
+                on_disk_ids.len(),
+                tracked.len()
+            );
+
+            // Replay/quantize and verify convergence back to Quantum: 8 with zero untracked files.
+            if let Some(pending) = vault.pending_sync_capsule().unwrap() {
+                let prev = pending
+                    .previous_object_id
+                    .or_else(|| Some(vault.sync_state().unwrap().capsule_object_id));
+                let _ = pool
+                    .rotate_capsule_for_vault(
+                        &mut vault,
+                        &channel_hex,
+                        prev,
+                        &pending,
+                        SYNC_OBJECT_BYTES_V1,
+                    )
+                    .unwrap();
+            }
+            let post_structured = vault.sync_structured_object_ids().unwrap();
+            pool.quantize_pool_for_vault(
+                &mut vault,
+                &channel_hex,
+                &post_structured,
+                SYNC_OBJECT_BYTES_V1,
+            )
+            .unwrap();
+
+            let final_structured = vault.sync_structured_object_ids().unwrap();
+            let final_chaff = vault.sync_local_chaff_ids(&channel_hex).unwrap();
+            let final_on_disk = pool.object_ids(&channel_hex).unwrap();
+            let final_tracked: BTreeSet<[u8; 16]> =
+                final_structured.union(&final_chaff).copied().collect();
+            assert_eq!(final_on_disk.len() % 8, 0);
+            assert!(final_on_disk.is_subset(&final_tracked));
+        }
+
+        // Verify `CYQ1` recovery succeeds cleanly on a fresh peer after `AbortAfterWrites(write_idx)`!
+        let peer_root = dir.path().join("peer");
+        let mut peer_server = DaemonServer::start(
+            fast_server_config(&peer_root),
+            Arc::new(SimulatedBiometricProvider::new()),
+        )
+        .unwrap();
+        let peer_client = daemon_client(&peer_root);
+        match peer_client
+            .request(&DaemonRequest::ConnectVaultDataFolder {
+                display_name: Some("Post-Capsule-Abort Peer".into()),
+                data_dir,
+                recovery_qr_code: SensitiveString::new(&recovery_kit),
+                master_password: SensitiveString::new(TEST_PASS),
+                remember_in_keychain: false,
+                keyfile_path: Some(peer_root.join("peer.key")),
+                enroll_biometric: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultConnected { imported_items, .. } => {
+                assert_eq!(imported_items, 1);
+            }
+            _ => panic!("expected VaultConnected after AbortAfterWrites({write_idx})"),
+        }
+        peer_server.stop();
+    }
 }

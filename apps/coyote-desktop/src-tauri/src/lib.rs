@@ -984,7 +984,8 @@ fn locate_daemon() -> Result<PathBuf, String> {
 const CLIPBOARD_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const QR_DECODER_TIMEOUT: Duration = Duration::from_secs(15);
-const INTERACTIVE_DIALOG_TIMEOUT: Duration = Duration::from_secs(300);
+const INTERACTIVE_DIALOG_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_DESKTOP_HELPER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(target_os = "macos")]
 const MACOS_PASTEBOARD_WORKER_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -1010,10 +1011,11 @@ fn run_desktop_command_bounded(
 
     let mut child = command.spawn().map_err(command_error)?;
     let stdin_writer = if let Some(bytes) = input {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "helper input stream is unavailable".to_owned())?;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("helper input stream is unavailable".to_owned());
+        };
         let payload = Zeroizing::new(bytes.to_vec());
         Some(thread::spawn(move || {
             stdin.write_all(&payload).and_then(|()| stdin.flush())
@@ -1022,19 +1024,30 @@ fn run_desktop_command_bounded(
         None
     };
 
+    let overflow = Arc::new(AtomicBool::new(false));
     let stdout_reader = if capture_stdout {
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "helper output stream is unavailable".to_owned())?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("helper output stream is unavailable".to_owned());
+        };
+        let reader_overflow = Arc::clone(&overflow);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Zeroizing<Vec<u8>>, String>>(1);
         thread::spawn(move || {
             let mut buf = Zeroizing::new(Vec::new());
-            let res = stdout
-                .take(8 * 1024 * 1024)
-                .read_to_end(&mut buf)
-                .map(|_| buf)
-                .map_err(command_error);
+            let cap = (MAX_DESKTOP_HELPER_STDOUT_BYTES as u64).saturating_add(1);
+            let res = match stdout.take(cap).read_to_end(&mut buf) {
+                Ok(_) if buf.len() > MAX_DESKTOP_HELPER_STDOUT_BYTES => {
+                    drop(buf);
+                    reader_overflow.store(true, Ordering::SeqCst);
+                    Err("native helper output exceeded maximum byte budget".to_owned())
+                }
+                Ok(_) => Ok(buf),
+                Err(error) => {
+                    drop(buf);
+                    Err(command_error(error))
+                }
+            };
             let _ = tx.send(res);
         });
         Some(rx)
@@ -1044,6 +1057,11 @@ fn run_desktop_command_bounded(
 
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
+        if overflow.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("native helper output exceeded maximum byte budget".into());
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
@@ -1063,6 +1081,23 @@ fn run_desktop_command_bounded(
         }
     };
 
+    let stdout = if let Some(rx) = stdout_reader {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => return Err(error),
+            Err(_) if overflow.load(Ordering::SeqCst) => {
+                return Err("native helper output exceeded maximum byte budget".into());
+            }
+            Err(_) => Zeroizing::new(Vec::new()),
+        }
+    } else {
+        Zeroizing::new(Vec::new())
+    };
+
+    if overflow.load(Ordering::SeqCst) {
+        return Err("native helper output exceeded maximum byte budget".into());
+    }
+
     if let Some(writer) = stdin_writer
         && let Ok(Err(write_err)) = writer.join()
         && status.success()
@@ -1070,15 +1105,6 @@ fn run_desktop_command_bounded(
         return Err(command_error(write_err));
     }
 
-    let stdout = if let Some(rx) = stdout_reader {
-        match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => Zeroizing::new(Vec::new()),
-        }
-    } else {
-        Zeroizing::new(Vec::new())
-    };
     Ok((status, stdout))
 }
 
@@ -2264,7 +2290,8 @@ async fn reveal_in_folder(target_path: PathBuf) -> Result<(), String> {
             let _ = target_path;
             return Err("revealing files is unsupported on this platform".into());
         }
-        let status = command.status().map_err(command_error)?;
+        let (status, _) =
+            run_desktop_command_bounded(command, None, false, CLIPBOARD_HELPER_TIMEOUT)?;
         if status.success() || (cfg!(windows) && status.code() == Some(1)) {
             Ok(())
         } else {
@@ -5293,11 +5320,7 @@ fn open_validated_browser_url(url: &str) -> Result<(), String> {
         let _ = url;
         return Err("opening websites is unsupported on this platform".into());
     }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let status = command.status().map_err(command_error)?;
+    let (status, _) = run_desktop_command_bounded(command, None, false, CLIPBOARD_HELPER_TIMEOUT)?;
     if status.success() {
         Ok(())
     } else {

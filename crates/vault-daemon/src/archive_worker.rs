@@ -29,8 +29,11 @@ use crate::{
         KdbxImportOptions, KdbxImportReport, PreparedKdbxOutput, prepare_kdbx_from_path,
     },
     protocol::SensitiveString,
-    subprocess::{INTERACTIVE_TIMEOUT, run_command_with_timeout},
+    subprocess::{ARCHIVE_WORKER_TIMEOUT, run_command_with_timeout_bounded},
 };
+
+/// Maximum `stderr` byte budget captured from `--internal-parse-archive` (`64 KiB`).
+const MAX_ARCHIVE_WORKER_STDERR_BYTES: usize = 64 * 1024;
 
 /// Maximum serialized IPC frame exchanged with `--internal-parse-archive` (`384 MiB`, accommodating
 /// up to `256 MiB` of Base64-encoded attachments plus record metadata).
@@ -161,12 +164,27 @@ fn encode_entries(entries: Vec<PreparedImportEntry>) -> Vec<WirePreparedEntry> {
         .collect()
 }
 
-fn decode_entries(
+fn zeroize_prepared_entries(entries: &mut [PreparedImportEntry]) {
+    for (_, record, attachments) in entries {
+        record.zeroize();
+        attachments.zeroize();
+    }
+}
+
+struct ZeroizePreparedGuard(Vec<PreparedImportEntry>);
+
+impl Drop for ZeroizePreparedGuard {
+    fn drop(&mut self) {
+        zeroize_prepared_entries(&mut self.0);
+    }
+}
+
+fn decode_entries_into(
     mut entries: Vec<WirePreparedEntry>,
-) -> Result<Vec<PreparedImportEntry>, VaultError> {
-    let mut out = Vec::with_capacity(entries.len());
+    out: &mut Vec<PreparedImportEntry>,
+) -> Result<(), VaultError> {
     for entry in &mut entries {
-        let record = std::mem::replace(
+        let mut record = std::mem::replace(
             &mut entry.record,
             VaultRecord {
                 kind: coyote_vault_core::envelope::RecordKind::Tombstone,
@@ -195,19 +213,33 @@ fn decode_entries(
                 integration_settings: None,
             },
         );
-        record.validate_real_payload()?;
+        if let Err(error) = record.validate_real_payload() {
+            record.zeroize();
+            zeroize_prepared_entries(out);
+            return Err(error);
+        }
         let mut attachments = Vec::with_capacity(entry.attachments.len());
         for attachment in &entry.attachments {
-            let raw = Zeroizing::new(
-                STANDARD_NO_PAD
-                    .decode(attachment.bytes_base64.as_str())
-                    .map_err(|_| VaultError::Serialization)?,
-            );
+            let raw = match STANDARD_NO_PAD.decode(attachment.bytes_base64.as_str()) {
+                Ok(decoded) => Zeroizing::new(decoded),
+                Err(_) => {
+                    record.zeroize();
+                    attachments.zeroize();
+                    zeroize_prepared_entries(out);
+                    return Err(VaultError::Serialization);
+                }
+            };
             attachments.push((attachment.filename.clone(), raw));
         }
         out.push((entry.id, record, attachments));
     }
-    Ok(out)
+    Ok(())
+}
+
+fn decode_entries(entries: Vec<WirePreparedEntry>) -> Result<Vec<PreparedImportEntry>, VaultError> {
+    let mut guard = ZeroizePreparedGuard(Vec::with_capacity(entries.len()));
+    decode_entries_into(entries, &mut guard.0)?;
+    Ok(std::mem::take(&mut guard.0))
 }
 
 fn encode_worker_frame<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -399,6 +431,35 @@ pub fn run_archive_worker_stdio(kind: &str) -> Result<(), String> {
         .map_err(|_| "failed to write worker output".to_owned())
 }
 
+#[cfg(unix)]
+fn current_unix_euid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(proc_self) = fs::metadata("/proc/self") {
+        return Some(proc_self.uid());
+    }
+    static CACHED_EUID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CACHED_EUID.get_or_init(|| {
+        for id_bin in ["/usr/bin/id", "/bin/id"] {
+            if !Path::new(id_bin).is_file() {
+                continue;
+            }
+            let mut cmd = Command::new(id_bin);
+            cmd.arg("-u");
+            if let Ok(output) = crate::subprocess::run_command_with_timeout(
+                &mut cmd,
+                None,
+                crate::subprocess::PROBE_TIMEOUT,
+            ) && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+                && let Ok(uid) = text.trim_ascii().parse::<u32>()
+            {
+                return Some(uid);
+            }
+        }
+        None
+    })
+}
+
 fn is_trusted_worker_binary(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
@@ -406,8 +467,33 @@ fn is_trusted_worker_binary(path: &Path) -> bool {
     let regular_file = metadata.is_file() && !metadata.file_type().is_symlink();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        regular_file && metadata.permissions().mode() & 0o022 == 0
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !regular_file {
+            return false;
+        }
+        let Some(euid) = current_unix_euid() else {
+            return false;
+        };
+        let file_owned = metadata.uid() == euid || metadata.uid() == 0;
+        let file_mode_ok = metadata.permissions().mode() & 0o022 == 0;
+        if !file_owned || !file_mode_ok {
+            return false;
+        }
+        let Some(raw_parent) = path.parent() else {
+            return false;
+        };
+        let parent = if raw_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            raw_parent
+        };
+        let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+            return false;
+        };
+        parent_meta.is_dir()
+            && !parent_meta.file_type().is_symlink()
+            && (parent_meta.uid() == euid || parent_meta.uid() == 0)
+            && parent_meta.permissions().mode() & 0o022 == 0
     }
     #[cfg(not(unix))]
     {
@@ -426,6 +512,26 @@ fn is_cargo_profile_dir(dir: &Path) -> bool {
             .and_then(Path::parent)
             .and_then(Path::file_name)
             .is_some_and(|name| name == "target")
+}
+
+fn is_cargo_test_runner_path(exe: &Path) -> bool {
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    let Some(parent_name) = parent.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if parent_name == "deps" {
+        return parent.parent().is_some_and(is_cargo_profile_dir);
+    }
+    if parent_name == "out" {
+        return parent
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .is_some_and(|dir| dir.file_name().is_some_and(|name| name == "build"));
+    }
+    false
 }
 
 /// Resolves the `coyoted` executable (or an explicit test override) used for isolated archive parsing.
@@ -462,11 +568,13 @@ pub fn locate_archive_worker(override_path: Option<&Path>) -> Result<PathBuf, Va
         }
     }
 
-    for ancestor in current.ancestors().skip(1).take(7) {
-        if is_cargo_profile_dir(ancestor) {
-            let target_bin = ancestor.join(bin_name);
-            if is_trusted_worker_binary(&target_bin) {
-                return Ok(target_bin);
+    if cfg!(debug_assertions) || is_cargo_test_runner_path(&current) {
+        for ancestor in current.ancestors().skip(1).take(7) {
+            if is_cargo_profile_dir(ancestor) {
+                let target_bin = ancestor.join(bin_name);
+                if is_trusted_worker_binary(&target_bin) {
+                    return Ok(target_bin);
+                }
             }
         }
     }
@@ -490,15 +598,18 @@ fn invoke_archive_worker(
             command.env(var, val);
         }
     }
-    let output =
-        run_command_with_timeout(&mut command, Some(frame.as_slice()), INTERACTIVE_TIMEOUT)
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    VaultError::Crypto("archive parser worker timed out")
-                } else {
-                    VaultError::Io(error)
-                }
-            })?;
+    let output = run_command_with_timeout_bounded(
+        &mut command,
+        Some(frame.as_slice()),
+        ARCHIVE_WORKER_TIMEOUT,
+        MAX_ARCHIVE_WORKER_FRAME_BYTES.saturating_add(16),
+        MAX_ARCHIVE_WORKER_STDERR_BYTES,
+    )
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => VaultError::Crypto("archive parser worker timed out"),
+        io::ErrorKind::InvalidData => VaultError::Crypto("archive worker frame exceeds size limit"),
+        _ => VaultError::Io(error),
+    })?;
     if !output.status.success() {
         return Err(VaultError::Crypto(
             "archive parser worker terminated unexpectedly",
@@ -520,35 +631,22 @@ pub fn parse_1pux_in_worker(
         input_path,
         options,
     };
-    match invoke_archive_worker(worker_override, "1pux", &request)? {
+    let mut response = invoke_archive_worker(worker_override, "1pux", &request)?;
+    match response {
         ArchiveWorkerResponse::OnePuxOk {
-            ref created_folders,
-            entries: _,
-            ref report,
-        } if options.dry_run => Ok((created_folders.clone(), Vec::new(), report.clone())),
-        ArchiveWorkerResponse::OnePuxOk {
-            ref created_folders,
-            ref entries,
+            ref mut created_folders,
+            ref mut entries,
             ref report,
         } => {
-            let cloned_folders = created_folders.clone();
-            let cloned_report = report.clone();
-            let wire_copy = entries
-                .iter()
-                .map(|entry| WirePreparedEntry {
-                    id: entry.id,
-                    record: entry.record.clone(),
-                    attachments: entry
-                        .attachments
-                        .iter()
-                        .map(|att| WireAttachment {
-                            filename: att.filename.clone(),
-                            bytes_base64: SensitiveString::new(att.bytes_base64.as_str()),
-                        })
-                        .collect(),
-                })
-                .collect();
-            Ok((cloned_folders, decode_entries(wire_copy)?, cloned_report))
+            let folders = std::mem::take(created_folders);
+            let report_out = report.clone();
+            if options.dry_run {
+                Ok((folders, Vec::new(), report_out))
+            } else {
+                let raw_entries = std::mem::take(entries);
+                drop(response);
+                Ok((folders, decode_entries(raw_entries)?, report_out))
+            }
         }
         ArchiveWorkerResponse::Error { is_io, ref message } => {
             Err(restore_vault_error(is_io, message))
@@ -575,35 +673,22 @@ pub fn parse_kdbx_in_worker(
         keyfile_path,
         options,
     };
-    match invoke_archive_worker(worker_override, "kdbx", &request)? {
+    let mut response = invoke_archive_worker(worker_override, "kdbx", &request)?;
+    match response {
         ArchiveWorkerResponse::KdbxOk {
-            ref created_folders,
-            entries: _,
-            ref report,
-        } if options.dry_run => Ok((created_folders.clone(), Vec::new(), *report)),
-        ArchiveWorkerResponse::KdbxOk {
-            ref created_folders,
-            ref entries,
+            ref mut created_folders,
+            ref mut entries,
             ref report,
         } => {
-            let cloned_folders = created_folders.clone();
-            let cloned_report = *report;
-            let wire_copy = entries
-                .iter()
-                .map(|entry| WirePreparedEntry {
-                    id: entry.id,
-                    record: entry.record.clone(),
-                    attachments: entry
-                        .attachments
-                        .iter()
-                        .map(|att| WireAttachment {
-                            filename: att.filename.clone(),
-                            bytes_base64: SensitiveString::new(att.bytes_base64.as_str()),
-                        })
-                        .collect(),
-                })
-                .collect();
-            Ok((cloned_folders, decode_entries(wire_copy)?, cloned_report))
+            let folders = std::mem::take(created_folders);
+            let report_out = *report;
+            if options.dry_run {
+                Ok((folders, Vec::new(), report_out))
+            } else {
+                let raw_entries = std::mem::take(entries);
+                drop(response);
+                Ok((folders, decode_entries(raw_entries)?, report_out))
+            }
         }
         ArchiveWorkerResponse::Error { is_io, ref message } => {
             Err(restore_vault_error(is_io, message))
@@ -611,5 +696,104 @@ pub fn parse_kdbx_in_worker(
         ArchiveWorkerResponse::OnePuxOk { .. } => Err(VaultError::Crypto(
             "archive parser worker returned mismatched format",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coyote_vault_core::{
+        envelope::{ItemType, MAX_ITEM_PASSWORD_BYTES, RecordKind, VaultRecord},
+        sync::{FieldClocks, HlcTimestamp},
+    };
+    use uuid::Uuid;
+
+    use super::{WirePreparedEntry, decode_entries, decode_entries_into, locate_archive_worker};
+
+    fn sample_real_record(title: &str, secret: &str) -> VaultRecord {
+        VaultRecord {
+            kind: RecordKind::Real,
+            revision: 1,
+            title: title.to_owned(),
+            username: "alice@example.org".to_owned(),
+            password: secret.to_owned(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: Some("https://acme.example".to_owned()),
+            notes: Some("sensitive archive note".to_owned()),
+            updated_at_unix: 1_700_000_000,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            hlc: HlcTimestamp::default(),
+            clocks: Some(FieldClocks::default()),
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+        }
+    }
+
+    #[test]
+    fn archive_worker_rejects_world_writable_parent_and_zeroizes_on_partial_decode_error() {
+        assert!(locate_archive_worker(Some(std::env::temp_dir().as_path())).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::TempDir::new().unwrap();
+            let insecure_parent = dir.path().join("world-writable");
+            std::fs::create_dir_all(&insecure_parent).unwrap();
+            let worker_bin = insecure_parent.join("coyoted");
+            std::fs::write(&worker_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&worker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Trusted when parent is private `0700` and owned by current user.
+            std::fs::set_permissions(&insecure_parent, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            assert_eq!(
+                locate_archive_worker(Some(&worker_bin)).unwrap(),
+                worker_bin
+            );
+
+            // Rejected when parent directory is world-writable (`0777`), even if binary itself is `0755`.
+            std::fs::set_permissions(&insecure_parent, std::fs::Permissions::from_mode(0o777))
+                .unwrap();
+            assert!(locate_archive_worker(Some(&worker_bin)).is_err());
+        }
+
+        let valid_first = WirePreparedEntry {
+            id: Uuid::new_v4(),
+            record: sample_real_record("Entry One", "EntryOneTopSecretPassphrase!"),
+            attachments: Vec::new(),
+        };
+        let invalid_second = WirePreparedEntry {
+            id: Uuid::new_v4(),
+            record: sample_real_record("Entry Two", &"X".repeat(MAX_ITEM_PASSWORD_BYTES + 1)),
+            attachments: Vec::new(),
+        };
+        let mut staged = Vec::new();
+        assert!(decode_entries_into(vec![valid_first, invalid_second], &mut staged).is_err());
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].1.title.is_empty());
+        assert!(staged[0].1.username.is_empty());
+        assert!(staged[0].1.password.is_empty());
+        assert!(staged[0].1.url.is_none());
+        assert!(staged[0].1.notes.is_none());
+
+        let valid_again = WirePreparedEntry {
+            id: Uuid::new_v4(),
+            record: sample_real_record("Entry One", "EntryOneTopSecretPassphrase!"),
+            attachments: Vec::new(),
+        };
+        let bad_again = WirePreparedEntry {
+            id: Uuid::new_v4(),
+            record: sample_real_record("Entry Two", &"Y".repeat(MAX_ITEM_PASSWORD_BYTES + 1)),
+            attachments: Vec::new(),
+        };
+        assert!(decode_entries(vec![valid_again, bad_again]).is_err());
     }
 }

@@ -60,6 +60,9 @@ const ENROLLMENT_AAD: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-aad:";
 const VERIFIER_INFO: &[u8] = b"coyote:v1:cnsa2:distress-pin-verifier:";
 const LOCATOR_DOMAIN: &[u8] = b"coyote:v1:cnsa2:distress-locator";
 
+/// Minimum number of Unicode scalar characters required for an Emergency Distress PIN.
+pub const MIN_DISTRESS_PIN_CHARS: usize = 8;
+
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 struct DistressEnrollment {
@@ -71,6 +74,7 @@ struct DistressEnrollment {
     kdf_params: KdfParams,
     #[serde(with = "coyote_vault_core::files::sha384_base64")]
     verifier_hash: [u8; 48],
+    distress_pin: Zeroizing<String>,
     #[zeroize(skip)]
     known_slot_ids: Vec<Uuid>,
     #[zeroize(skip)]
@@ -112,7 +116,9 @@ fn enrollment_path(state_dir: &Path, locator_id: &str) -> Result<PathBuf, VaultE
 }
 
 pub(crate) fn validate_pin(pin: &str) -> Result<(), VaultError> {
-    if !(4..=MAX_MASTER_PASSWORD_BYTES).contains(&pin.len())
+    if pin.is_empty()
+        || pin.len() > MAX_MASTER_PASSWORD_BYTES
+        || pin.chars().count() < MIN_DISTRESS_PIN_CHARS
         || pin.chars().any(|character| {
             character.is_control() || coyote_vault_core::envelope::is_bidi_control(character)
         })
@@ -356,6 +362,7 @@ fn read_enrollment(
         .kdf_params
         .validate()
         .map_err(|_| VaultError::AuthenticationFailed)?;
+    validate_pin(&enrollment.distress_pin).map_err(|_| VaultError::AuthenticationFailed)?;
     if enrollment.version != 1
         || !bool::from(enrollment.identity_commitment.ct_eq(identity_commitment))
         || enrollment.known_slot_ids.is_empty()
@@ -550,6 +557,7 @@ pub fn set_distress_pin(
         identity_commitment,
         kdf_params,
         verifier_hash: *verifier,
+        distress_pin: Zeroizing::new(distress_pin.to_owned()),
         known_slot_ids,
         known_keyfile_paths,
     };
@@ -611,7 +619,7 @@ pub fn clear_distress_pin(
     if had_file {
         file_res?;
     }
-    let _ = pepper_res;
+    pepper_res?;
     Ok(())
 }
 
@@ -628,15 +636,16 @@ pub fn configuration_status(
         .is_some())
 }
 
-/// Verifies in constant time that `proposed_password` does not collide with an active Distress PIN
-/// during `RotateMasterPassword` or `AddUnlockSlot`.
+/// Verifies in constant time that `proposed_password` neither matches nor is too similar to an
+/// active Distress PIN (`edit_distance >= 4` and no shared prefix/substring) during
+/// `RotateMasterPassword` or `AddUnlockSlot`.
 pub fn reject_distress_password(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
     vault_path: &Path,
     proposed_password: &str,
 ) -> Result<(), VaultError> {
-    if !(4..=MAX_MASTER_PASSWORD_BYTES).contains(&proposed_password.len()) {
+    if proposed_password.is_empty() || proposed_password.len() > MAX_MASTER_PASSWORD_BYTES {
         return Ok(());
     }
     let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
@@ -656,6 +665,7 @@ pub fn reject_distress_password(
             "Master Password must differ from the distress PIN",
         ));
     }
+    ensure_pin_distinct_from_master_password(&enrollment.distress_pin, proposed_password)?;
     Ok(())
 }
 

@@ -652,18 +652,26 @@ impl BlindSyncPool {
         Ok((frames, newly_ignored))
     }
 
-    /// Returns `true` when `<data_dir>/<channel>/` already contains at least one authenticated
-    /// `0x06` shared-folder checkpoint shard (using uniform full-object reads).
+    /// Returns `(has_checkpoint, newly_ignored)` indicating whether `<data_dir>/<channel>/`
+    /// already contains at least one authenticated `0x06` shared-folder checkpoint shard, skipping
+    /// known `ignored` non-shard IDs and scanning all remaining unclassified candidates uniformly
+    /// without early-returning mid-directory.
     pub fn has_shared_checkpoint(
         &self,
         channel: &str,
         discovery_key: &[u8; 32],
         folder_id: &Uuid,
         object_bytes: u32,
-    ) -> Result<bool, VaultError> {
+        ignored: &BTreeSet<[u8; 16]>,
+    ) -> Result<(bool, Vec<[u8; 16]>), VaultError> {
         ensure_supported_object_bytes(object_bytes)?;
+        let mut found_checkpoint = false;
+        let mut newly_ignored = Vec::new();
         for path in self.object_paths_for_bytes(channel, object_bytes)? {
             let id = object_id_from_path(&path)?;
+            if ignored.contains(&id) {
+                continue;
+            }
             let frame = match read_sync_object_for_bytes(&path, id, object_bytes) {
                 Ok(frame) => frame,
                 Err(error) if is_vanished(&error) => continue,
@@ -673,13 +681,16 @@ impl BlindSyncPool {
                 .bytes
                 .get(..LOCATOR_PREFIX_BYTES)
                 .ok_or(VaultError::Serialization)?;
-            if shared_shard_locator(discovery_key, folder_id, object_bytes, &id, prefix)?
-                .is_some_and(|descriptor| descriptor.kind == 0x06)
-            {
-                return Ok(true);
+            match shared_shard_locator(discovery_key, folder_id, object_bytes, &id, prefix)? {
+                Some(descriptor) => {
+                    if descriptor.kind == 0x06 {
+                        found_checkpoint = true;
+                    }
+                }
+                None => newly_ignored.push(id),
             }
         }
-        Ok(false)
+        Ok((found_checkpoint, newly_ignored))
     }
 
     /// Scans a shared-folder channel directory immediately for `0x05`/`0x06` shards, skipping
@@ -1223,6 +1234,50 @@ impl BlindSyncPool {
         )
     }
 
+    /// Executes crash-safe 4-step Setup Capsule rotation against `vault`:
+    /// 1. Pre-records planned churn chaff IDs (plus `capsule.object_id` if not yet in
+    ///    `structured_ids`) in SQLite before writing any `.bin` file.
+    /// 2. Writes `capsule.object_id.bin` and `2` fresh `512 KiB` decoy chaff files to `data_dir`.
+    /// 3. Commits `vault.commit_pending_sync_capsule(capsule)` in SQLite (atomically promoting
+    ///    `capsule.object_id` and recording `previous_id` into `local_chaff_ids` before unlinking).
+    /// 4. Unlinks `previous_id` and excess `local_chaff_ids`, quantizes to `Quantum: 8`, and
+    ///    persists final `maintenance.removed` in SQLite.
+    pub fn rotate_capsule_for_vault(
+        &self,
+        vault: &mut coyote_vault_core::storage::Vault,
+        channel: &str,
+        previous_id: Option<[u8; 16]>,
+        capsule: &PendingSyncCapsule,
+        object_bytes: u32,
+    ) -> Result<PoolMaintenance, VaultError> {
+        let structured = vault.sync_structured_object_ids()?;
+        let local_chaff = vault.sync_local_chaff_ids(channel)?;
+        let mut before_vault = &mut *vault;
+        let maintenance = {
+            let vault_cell = std::cell::RefCell::new(&mut before_vault);
+            self.rotate_capsule_write_first_with_commit_hook(
+                channel,
+                previous_id,
+                capsule,
+                &structured,
+                &local_chaff,
+                object_bytes,
+                |planned| {
+                    vault_cell
+                        .borrow_mut()
+                        .record_sync_pool_maintenance(channel, planned, &[])
+                },
+                || {
+                    vault_cell
+                        .borrow_mut()
+                        .commit_rotated_sync_capsule(capsule, previous_id)
+                },
+            )?
+        };
+        vault.record_sync_pool_maintenance(channel, &[], &maintenance.removed)?;
+        Ok(maintenance)
+    }
+
     /// Variant of [`Self::rotate_capsule_write_first`] invoking `before_create` with candidate
     /// decoy IDs before writing decoy `.bin` files to disk.
     #[allow(clippy::too_many_arguments)]
@@ -1234,7 +1289,34 @@ impl BlindSyncPool {
         structured_ids: &BTreeSet<[u8; 16]>,
         local_chaff: &BTreeSet<[u8; 16]>,
         object_bytes: u32,
+        before_create: impl FnMut(&[[u8; 16]]) -> Result<(), VaultError>,
+    ) -> Result<PoolMaintenance, VaultError> {
+        self.rotate_capsule_write_first_with_commit_hook(
+            channel,
+            previous_id,
+            capsule,
+            structured_ids,
+            local_chaff,
+            object_bytes,
+            before_create,
+            || Ok(()),
+        )
+    }
+
+    /// Full 4-step crash-safe Setup Capsule rotation invoking `before_create` before any disk
+    /// write and `commit_capsule` after new files are written/fsynced and *before* unlinking
+    /// `previous_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate_capsule_write_first_with_commit_hook(
+        &self,
+        channel: &str,
+        previous_id: Option<[u8; 16]>,
+        capsule: &PendingSyncCapsule,
+        structured_ids: &BTreeSet<[u8; 16]>,
+        local_chaff: &BTreeSet<[u8; 16]>,
+        object_bytes: u32,
         mut before_create: impl FnMut(&[[u8; 16]]) -> Result<(), VaultError>,
+        commit_capsule: impl FnOnce() -> Result<(), VaultError>,
     ) -> Result<PoolMaintenance, VaultError> {
         ensure_supported_object_bytes(object_bytes)?;
         if capsule.bytes.len() != object_bytes as usize || capsule.sequence == 0 {
@@ -1259,18 +1341,25 @@ impl BlindSyncPool {
             .copied()
             .collect::<Vec<_>>();
 
-        // Step 1 (Write-First): write new capsule + pre-recorded 2 fresh decoy chaff objects BEFORE unlinking.
+        // Step 1: Pre-record planned churn chaff IDs (and `capsule.object_id` if not already in
+        // `structured_ids`) in SQLite BEFORE writing any `.bin` file to disk.
+        let mut planned_churn = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT);
+        for _ in 0..SYNC_CHURN_CHAFF_COUNT {
+            planned_churn.push(new_chaff_object_with_bytes(object_bytes)?);
+        }
+        let mut pre_record_ids = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT + 1);
+        if !structured_ids.contains(&capsule.object_id) {
+            pre_record_ids.push(capsule.object_id);
+        }
+        pre_record_ids.extend(planned_churn.iter().map(|chaff| chaff.id));
+        before_create(&pre_record_ids)?;
+
+        // Step 2: Write new `512 KiB` `capsule.object_id.bin` and the `2` fresh decoy chaff files.
         let frame = CloudSyncFrame {
             id: capsule.object_id,
             bytes: capsule.bytes.clone(),
         };
         self.write_object_for_bytes(channel, &frame, object_bytes)?;
-        let mut planned_churn = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT);
-        for _ in 0..SYNC_CHURN_CHAFF_COUNT {
-            planned_churn.push(new_chaff_object_with_bytes(object_bytes)?);
-        }
-        let planned_churn_ids = planned_churn.iter().map(|c| c.id).collect::<Vec<_>>();
-        before_create(&planned_churn_ids)?;
         let mut outcome = PoolMaintenance::default();
         for chaff in planned_churn {
             if self.write_object_for_bytes(channel, &chaff, object_bytes)? {
@@ -1278,21 +1367,28 @@ impl BlindSyncPool {
             }
         }
 
-        // Step 2 (Unlink Superseded): unlink previous capsule and 2 old own decoy chaff files.
+        // Step 3: Commit `capsule.object_id` as active in SQLite and record `previous_id` into
+        // `local_chaff_ids` BEFORE unlinking `previous_id.bin` from disk.
+        commit_capsule()?;
+
+        // Step 4: Unlink `previous_id` and excess `local_chaff_ids`, then re-quantize to Quantum: 8.
+        let mut own = local_chaff.clone();
+        own.remove(&capsule.object_id);
+        own.extend(outcome.created.iter().copied());
         if let Some(prev) = previous_id {
+            own.insert(prev);
             self.delete_objects(channel, &[prev])?;
+            own.remove(&prev);
+            outcome.removed.push(prev);
         }
         if !old_chaff_victims.is_empty() {
             self.delete_objects(channel, &old_chaff_victims)?;
+            for id in &old_chaff_victims {
+                own.remove(id);
+            }
             outcome.removed.extend(old_chaff_victims.iter().copied());
         }
 
-        // Step 3 (Re-Quantize): enforce Quantum: 8 with >= 3 decoys.
-        let mut own = local_chaff.clone();
-        own.extend(outcome.created.iter().copied());
-        for id in &outcome.removed {
-            own.remove(id);
-        }
         let requantized = self.ensure_pool_quantized_with_hook(
             channel,
             &next_structured,
@@ -1338,33 +1434,58 @@ impl BlindSyncPool {
         Ok(reclaimed)
     }
 
-    /// Removes `<data_dir>/<old_channel>/` after `RotateRecoveryKit` has been finalized.
+    /// Removes `<data_dir>/<old_channel>/` after `RotateRecoveryKit` has been finalized,
+    /// unlinking all regular files (including partial `.bin` downloads, cloud-provider conflict
+    /// copies, temporary `.part` files, and OS metadata) and unlinking symlink entries without
+    /// traversing them.
     pub fn purge_channel(&self, channel: &str) -> Result<(), VaultError> {
         let directory = self.channel_path(channel)?;
-        if !directory.exists() {
-            return Ok(());
+        let dir_meta = match retry_transient_io(|| fs::symlink_metadata(&directory)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(VaultError::Io(error)),
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(VaultError::Crypto("invalid sync channel contents"));
         }
         check_before_channel_purge(&directory)?;
-        for path in self.object_paths(channel)? {
-            let _ = unlink_ciphertext(&path)?;
-        }
-        for entry in fs::read_dir(&directory)? {
+        for entry in retry_transient_io(|| fs::read_dir(&directory))? {
             let path = entry?.path();
-            let name = path.file_name().and_then(|name| name.to_str());
-            let removable_metadata = name.is_some_and(|name| {
-                (name.starts_with(".tmp-") && name.ends_with(".part"))
-                    || name == ".DS_Store"
-                    || name.eq_ignore_ascii_case("thumbs.db")
-                    || name.eq_ignore_ascii_case("desktop.ini")
-            });
-            if removable_metadata {
+            let metadata = match retry_transient_io(|| fs::symlink_metadata(&path)) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(VaultError::Io(error)),
+            };
+            if metadata.file_type().is_symlink() {
+                match retry_transient_io(|| fs::remove_file(&path)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    #[cfg(windows)]
+                    Err(_) => match retry_transient_io(|| fs::remove_dir(&path)) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(VaultError::Io(err)),
+                    },
+                    #[cfg(not(windows))]
+                    Err(error) => return Err(VaultError::Io(error)),
+                }
+            } else if metadata.is_file() {
                 let _ = unlink_ciphertext(&path)?;
+            } else if metadata.is_dir() {
+                match retry_transient_io(|| fs::remove_dir(&path)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(VaultError::Crypto("invalid sync channel contents")),
+                }
             } else {
                 return Err(VaultError::Crypto("invalid sync channel contents"));
             }
         }
-        fs::remove_dir(directory)?;
-        Ok(())
+        match retry_transient_io(|| fs::remove_dir(&directory)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(VaultError::Io(error)),
+        }
     }
 }
 
@@ -1405,12 +1526,17 @@ fn open_regular_object(path: &Path, object_bytes: u32) -> Result<fs::File, Vault
     Ok(file)
 }
 
-/// Reads the 64-byte (`outer_salt || blind_locator`) prefix after verifying exact `512 KiB` length.
-pub fn read_object_prefix(path: &Path) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+/// Reads the 64-byte (`outer_salt || blind_locator`) prefix after verifying exact `512 KiB` length
+/// (restricted to unit tests so production scanners always perform uniform full-object first-touch reads).
+#[cfg(test)]
+#[allow(dead_code)]
+fn read_object_prefix(path: &Path) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     read_object_prefix_for_bytes(path, SYNC_OBJECT_BYTES_V1)
 }
 
-pub fn read_object_prefix_for_bytes(
+#[cfg(test)]
+#[allow(dead_code)]
+fn read_object_prefix_for_bytes(
     path: &Path,
     object_bytes: u32,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {

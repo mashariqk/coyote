@@ -12,19 +12,31 @@
 use std::{
     io::{self, Read, Write},
     process::{Command, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Default deadline for fast, non-interactive OS helper probes (`4` seconds).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Default deadline for non-interactive credential-store helpers (`10` seconds).
 pub const NON_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Default deadline for user-interactive prompts and bounded archive workers (`60` seconds).
+/// Default deadline when awaiting physical hardware security key touch (`30` seconds).
+pub const HARDWARE_TOUCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default deadline for user-interactive OS biometric / Polkit prompts (`60` seconds).
 pub const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Dedicated deadline for isolated `.1pux` / `.kdbx` archive workers (`180` seconds).
+pub const ARCHIVE_WORKER_TIMEOUT: Duration = Duration::from_secs(180);
+/// Default `stdout` byte budget for external OS helper commands (`1 MiB`).
+pub const DEFAULT_MAX_STDOUT_BYTES: usize = 1024 * 1024;
+/// Default `stderr` byte budget for external OS helper commands (`256 KiB`).
+pub const DEFAULT_MAX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Zeroized output captured from a completed external helper command.
 pub struct CommandResult {
@@ -33,15 +45,35 @@ pub struct CommandResult {
     pub stderr: Zeroizing<Vec<u8>>,
 }
 
-/// Spawns `command`, optionally pipes `stdin_bytes` on a dedicated writer thread, captures
-/// `stdout` and `stderr` into [`Zeroizing`] buffers, and enforces `timeout`.
-///
-/// When `timeout` elapses before the child exits, kills and reaps the child process before
-/// returning [`io::ErrorKind::TimedOut`].
+/// Spawns `command` with default `1 MiB` `stdout` and `256 KiB` `stderr` byte caps, optionally
+/// pipes `stdin_bytes` on a dedicated writer thread, captures output into [`Zeroizing`] buffers,
+/// and enforces `timeout`.
 pub fn run_command_with_timeout(
     command: &mut Command,
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
+) -> io::Result<CommandResult> {
+    run_command_with_timeout_bounded(
+        command,
+        stdin_bytes,
+        timeout,
+        DEFAULT_MAX_STDOUT_BYTES,
+        DEFAULT_MAX_STDERR_BYTES,
+    )
+}
+
+/// Spawns `command`, optionally pipes `stdin_bytes`, bounds `stdout` to `max_stdout_bytes` and
+/// `stderr` to `max_stderr_bytes` inside [`Zeroizing`] buffers, and enforces `timeout`.
+///
+/// If either output stream exceeds its byte budget or `timeout` elapses, zeroizes buffered bytes,
+/// immediately kills and reaps the child process, and returns [`io::ErrorKind::InvalidData`] or
+/// [`io::ErrorKind::TimedOut`].
+pub fn run_command_with_timeout_bounded(
+    command: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
 ) -> io::Result<CommandResult> {
     command
         .stdin(if stdin_bytes.is_some() {
@@ -83,7 +115,7 @@ pub fn run_command_with_timeout(
         None
     };
 
-    let Some(mut child_stdout) = child.stdout.take() else {
+    let Some(child_stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(io::Error::new(
@@ -91,7 +123,7 @@ pub fn run_command_with_timeout(
             "helper command stdout pipe unavailable",
         ));
     };
-    let Some(mut child_stderr) = child.stderr.take() else {
+    let Some(child_stderr) = child.stderr.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(io::Error::new(
@@ -100,12 +132,29 @@ pub fn run_command_with_timeout(
         ));
     };
 
+    let overflow = Arc::new(AtomicBool::new(false));
+    let out_overflow = Arc::clone(&overflow);
     let (out_tx, out_rx) = mpsc::sync_channel::<io::Result<Zeroizing<Vec<u8>>>>(1);
     if let Err(error) = thread::Builder::new()
         .name("coyote-cmd-out".into())
         .spawn(move || {
             let mut buf = Zeroizing::new(Vec::new());
-            let res = child_stdout.read_to_end(&mut buf).map(|_| buf);
+            let cap = (max_stdout_bytes as u64).saturating_add(1);
+            let res = match child_stdout.take(cap).read_to_end(&mut buf) {
+                Ok(_) if buf.len() > max_stdout_bytes => {
+                    buf.zeroize();
+                    out_overflow.store(true, Ordering::SeqCst);
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "helper output exceeded maximum byte budget",
+                    ))
+                }
+                Ok(_) => Ok(buf),
+                Err(read_err) => {
+                    buf.zeroize();
+                    Err(read_err)
+                }
+            };
             let _ = out_tx.send(res);
         })
     {
@@ -114,12 +163,28 @@ pub fn run_command_with_timeout(
         return Err(error);
     }
 
+    let err_overflow = Arc::clone(&overflow);
     let (err_tx, err_rx) = mpsc::sync_channel::<io::Result<Zeroizing<Vec<u8>>>>(1);
     if let Err(error) = thread::Builder::new()
         .name("coyote-cmd-err".into())
         .spawn(move || {
             let mut buf = Zeroizing::new(Vec::new());
-            let res = child_stderr.read_to_end(&mut buf).map(|_| buf);
+            let cap = (max_stderr_bytes as u64).saturating_add(1);
+            let res = match child_stderr.take(cap).read_to_end(&mut buf) {
+                Ok(_) if buf.len() > max_stderr_bytes => {
+                    buf.zeroize();
+                    err_overflow.store(true, Ordering::SeqCst);
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "helper output exceeded maximum byte budget",
+                    ))
+                }
+                Ok(_) => Ok(buf),
+                Err(read_err) => {
+                    buf.zeroize();
+                    Err(read_err)
+                }
+            };
             let _ = err_tx.send(res);
         })
     {
@@ -130,9 +195,25 @@ pub fn run_command_with_timeout(
 
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if overflow.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "helper output exceeded maximum byte budget",
+            ));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
+                if overflow.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "helper output exceeded maximum byte budget",
+                    ));
+                }
                 let now = Instant::now();
                 if now >= deadline {
                     let _ = child.kill();
@@ -153,6 +234,37 @@ pub fn run_command_with_timeout(
         }
     };
 
+    let drain_budget = Duration::from_secs(1);
+    let stdout = match out_rx.recv_timeout(drain_budget) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => return Err(error),
+        Err(_) if overflow.load(Ordering::SeqCst) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "helper output exceeded maximum byte budget",
+            ));
+        }
+        Err(_) => Zeroizing::new(Vec::new()),
+    };
+    let stderr = match err_rx.recv_timeout(drain_budget) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => return Err(error),
+        Err(_) if overflow.load(Ordering::SeqCst) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "helper output exceeded maximum byte budget",
+            ));
+        }
+        Err(_) => Zeroizing::new(Vec::new()),
+    };
+
+    if overflow.load(Ordering::SeqCst) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "helper output exceeded maximum byte budget",
+        ));
+    }
+
     if let Some(writer) = stdin_writer
         && let Ok(Err(write_err)) = writer.join()
         && status.success()
@@ -160,21 +272,51 @@ pub fn run_command_with_timeout(
         return Err(write_err);
     }
 
-    let drain_budget = Duration::from_secs(1);
-    let stdout = match out_rx.recv_timeout(drain_budget) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => return Err(error),
-        Err(_) => Zeroizing::new(Vec::new()),
-    };
-    let stderr = match err_rx.recv_timeout(drain_budget) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => return Err(error),
-        Err(_) => Zeroizing::new(Vec::new()),
-    };
-
     Ok(CommandResult {
         status,
         stdout,
         stderr,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, process::Command, time::Duration, time::Instant};
+
+    use super::run_command_with_timeout_bounded;
+
+    #[test]
+    fn subprocess_bounded_stdout_kills_runaway_helper_without_oom() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "yes coyote-runaway-output-line-0123456789abcdef"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd.exe");
+            c.args([
+                "/C",
+                "for /L %i in (1,0,2) do @echo coyote-runaway-output-line-0123456789abcdef",
+            ]);
+            c
+        };
+
+        let started = Instant::now();
+        let err = run_command_with_timeout_bounded(
+            &mut cmd,
+            None,
+            Duration::from_secs(30),
+            64 * 1024,
+            64 * 1024,
+        )
+        .err()
+        .expect("expected runaway stdout helper to fail with InvalidData");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "overflowing helper should be killed promptly without waiting for timeout"
+        );
+    }
 }

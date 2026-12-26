@@ -1732,12 +1732,12 @@ function createTauriHarness(doc) {
       case "set_distress_pin":
         assert.equal(args.shredVaultHeaders, undefined, "shredVaultHeaders flag must be removed (unconditional shredding)");
         state.distressConfigured = true;
-        state.distressPinValue = args.distressPin || "7391";
+        state.distressPinValue = args.distressPin || "7391-8462";
         return {};
       case "verify_distress_pin":
         assert.equal(args.currentPassword, undefined, "verify_distress_pin must be single-input without Master Password");
         return {
-          matches: args.candidatePin === (state.distressPinValue || "7391"),
+          matches: args.candidatePin === (state.distressPinValue || "7391-8462"),
         };
       case "clear_distress_pin":
         state.distressConfigured = false;
@@ -2207,7 +2207,7 @@ test("auth-screen modals, onboarding forms, and emergency recovery kit execute c
   const inspectsBeforeFail = harness.calls.filter((c) => c.cmd === "inspect_profile").length;
   const clearsBeforeFail = harness.calls.filter((c) => c.cmd === "clear_clipboard").length;
   harness.state.failNextUnlock = true;
-  byId("unlock-password").value = "7391";
+  byId("unlock-password").value = "7391-8462";
   byId("unlock-submit").click();
   await harness.flushAsync();
   assert.equal(harness.calls.filter((c) => c.cmd === "inspect_profile").length, inspectsBeforeFail);
@@ -2489,7 +2489,7 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   harness.state.distressLockNextSecurityOp = true;
   byId("rotate-new-password").value = "another-passphrase-1234";
   byId("rotate-confirm-password").value = "another-passphrase-1234";
-  byId("current-password").value = "7391";
+  byId("current-password").value = "7391-8462";
   byId("rotate-password-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
   assert.equal(byId("rotate-password-modal").hidden, true);
@@ -2875,12 +2875,12 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   byId("distress-pin-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
   assert.ok(byId("notice-text").textContent.includes("different from your Master Password"));
-  byId("distress-pin-input").value = "7391";
-  byId("distress-pin-confirm").value = "7391";
+  byId("distress-pin-input").value = "7391-8462";
+  byId("distress-pin-confirm").value = "7391-8462";
   byId("current-password").value = "new strong master passphrase";
   byId("distress-pin-form").querySelector("button[type=submit]").click();
   await harness.flushAsync();
-  assert.ok(harness.calls.some((call) => call.cmd === "set_distress_pin" && call.args.distressPin === "7391"));
+  assert.ok(harness.calls.some((call) => call.cmd === "set_distress_pin" && call.args.distressPin === "7391-8462"));
   assert.equal(byId("current-auth-fields").parentNode, byId("auth-fields-parking"));
   assert.equal(byId("clear-distress-pin-open").hidden, false);
   byId("clear-distress-pin-open").click();
@@ -3144,8 +3144,8 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   byId("set-distress-pin-open").click();
   assert.equal(byId("distress-pin-modal").hidden, false);
   assert.equal(byId("skip-distress-pin-onboarding").hidden, true);
-  byId("distress-pin-input").value = "9482";
-  byId("distress-pin-confirm").value = "9482";
+  byId("distress-pin-input").value = "9482-7163";
+  byId("distress-pin-confirm").value = "9482-7163";
   byId("current-password").value = "correct horse battery staple";
   byId("distress-pin-form").dispatchEvent(new DomEvent("submit"));
   await harness.flushAsync();
@@ -3159,13 +3159,13 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
     byId("auth-fields-parking"),
     "#verify-distress-pin-modal must never mount #current-auth-fields"
   );
-  byId("verify-distress-pin-input").value = "0000";
+  byId("verify-distress-pin-input").value = "0000-0000";
   byId("verify-distress-pin-form").dispatchEvent(new DomEvent("submit"));
   await harness.flushAsync();
   assert.equal(byId("verify-distress-pin-result").hidden, false);
   assert.ok(byId("verify-distress-pin-result").textContent.includes("Does not match"));
 
-  byId("verify-distress-pin-input").value = "9482";
+  byId("verify-distress-pin-input").value = "9482-7163";
   byId("verify-distress-pin-form").dispatchEvent(new DomEvent("submit"));
   await harness.flushAsync();
   assert.ok(byId("verify-distress-pin-result").textContent.includes("Verified:"));
