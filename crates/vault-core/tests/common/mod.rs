@@ -1,6 +1,12 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Shared hardware-token test fixtures for `coyote-vault-core` integration tests.
+//!
+//! Provides deterministic, RAM-pinned [`SimulatedYubiKey`] and fallback chain providers
+//! implementing [`coyote_vault_core::hardware::HardwareKeyProvider`] for offline YubiKey
+//! `HMAC-SHA1` and FIDO2 `hmac-secret` slot enrollment, unlock, and tamper tests.
+
 use coyote_vault_core::{
     VaultError,
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig},

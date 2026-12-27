@@ -1,8 +1,19 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cross-platform OS Keychain / DPAPI / Secret Service persistence for 32-byte Distress PIN peppers,
-//! falling back to a `0600` file inside `state_dir/keychain/` only when `is_available() == false`.
+//! Cross-platform OS credential persistence for 256-bit Emergency Distress PIN peppers.
+//!
+//! Platform backends and trust boundaries:
+//! - **macOS:** Keychain generic-password item under `DISTRESS_PEPPER_SERVICE` written and queried
+//!   via `/usr/bin/security -i` stdin so pepper material never appears in `argv` or environment.
+//! - **Windows:** Per-user DPAPI encrypted blob (`distress-<locator_id>.dpapi`) inside
+//!   `state_dir/keychain/` bound to `coyote:v1:cnsa2:distress-pepper-dpapi:<locator_id>` entropy.
+//! - **Linux:** `org.freedesktop.secrets` Secret Service item managed via `secret-tool` stdin.
+//! - **Encoding & Fallback Invariants:** Peppers are encoded as exact 43-character unpadded Base64
+//!   so arbitrary binary bytes (NUL, Ctrl-Z, CRLF) round-trip losslessly across OS CLI tools,
+//!   every write performs a constant-time read-back check, and a private `0600` file fallback
+//!   (`distress-<locator_id>.bin`) inside `state_dir/keychain/` is used strictly when no active OS
+//!   keychain backend is available (`is_available() == false`).
 
 use std::path::{Path, PathBuf};
 
@@ -15,12 +26,30 @@ use zeroize::Zeroizing;
 use super::DISTRESS_PEPPER_SERVICE;
 use super::{KeychainProvider, SystemKeychainProvider, keychain_directory};
 
+/// Exact ASCII byte length of a 32-byte Distress PIN pepper encoded with unpadded standard Base64.
 const ENCODED_DISTRESS_PEPPER_LEN: usize = 43;
 
+/// Encodes a 32-byte binary Distress PIN pepper into a zeroizing 43-character unpadded Base64
+/// ASCII string suitable for OS keychain CLIs and DPAPI text pipes.
+///
+/// # Arguments
+/// * `pepper` - Raw 256-bit (`[u8; 32]`) Distress PIN pepper bytes.
+///
+/// # Returns
+/// A `Zeroizing<String>` of length `ENCODED_DISTRESS_PEPPER_LEN` (`43`).
 pub(crate) fn encode_distress_pepper(pepper: &[u8; 32]) -> Zeroizing<String> {
     Zeroizing::new(STANDARD_NO_PAD.encode(pepper))
 }
 
+/// Decodes an unpadded 43-character Base64 ASCII slice (ignoring leading/trailing ASCII whitespace)
+/// back into a zeroizing 32-byte Distress PIN pepper.
+///
+/// # Arguments
+/// * `raw` - Raw byte slice read from an OS keychain command or DPAPI decryption output.
+///
+/// # Returns
+/// `Ok(Zeroizing<[u8; 32]>)` containing the decoded 256-bit pepper, or
+/// `VaultError::InvalidKeyfile` if the trimmed length is not `43` or Base64 decoding fails.
 pub(crate) fn decode_distress_pepper(raw: &[u8]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     let trimmed = raw.trim_ascii();
     if trimmed.len() != ENCODED_DISTRESS_PEPPER_LEN {
@@ -40,6 +69,15 @@ pub(crate) fn decode_distress_pepper(raw: &[u8]) -> Result<Zeroizing<[u8; 32]>, 
     Ok(Zeroizing::new(bytes))
 }
 
+/// Validates that `locator_id` is an exact 32-character lowercase hexadecimal string (16 bytes)
+/// preventing path traversal or malformed keychain account identifiers.
+///
+/// # Arguments
+/// * `locator_id` - Candidate HMAC-SHA384 Distress enrollment locator hex string.
+///
+/// # Returns
+/// `Ok(())` when `locator_id` is valid 32-character lowercase hex, or `VaultError::Crypto`
+/// otherwise.
 fn validate_locator(locator_id: &str) -> Result<(), VaultError> {
     if locator_id.len() != 32
         || locator_id
@@ -52,11 +90,33 @@ fn validate_locator(locator_id: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Resolves the validated private file fallback path `state_dir/keychain/distress-<locator_id>.bin`
+/// used only when no OS keychain service is available.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+///
+/// # Returns
+/// `Ok(PathBuf)` pointing to the fallback `.bin` file, or `VaultError::Crypto` if `locator_id` is
+/// invalid.
 fn fallback_path(state_dir: &Path, locator_id: &str) -> Result<PathBuf, VaultError> {
     validate_locator(locator_id)?;
     Ok(keychain_directory(state_dir).join(format!("distress-{locator_id}.bin")))
 }
 
+/// Atomically writes a raw 32-byte Distress PIN pepper to a `0600` private fallback file under
+/// `state_dir/keychain/` when no active OS keychain is available, zero-wiping the temporary staging
+/// file on error.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+/// * `pepper` - Raw 256-bit (`[u8; 32]`) Distress PIN pepper bytes to persist.
+///
+/// # Returns
+/// `Ok(())` once the fallback file is atomically replaced into place, or a `VaultError` if locator
+/// validation, symlink checks, directory creation, or atomic file replacement fails.
 pub(crate) fn fallback_store(
     state_dir: &Path,
     locator_id: &str,
@@ -85,6 +145,16 @@ pub(crate) fn fallback_store(
     outcome
 }
 
+/// Loads a 32-byte Distress PIN pepper from the private `0600` fallback file under
+/// `state_dir/keychain/`, rejecting symlinks, non-regular files, or unexpected byte lengths.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+///
+/// # Returns
+/// `Ok(Zeroizing<[u8; 32]>)` containing the 32-byte pepper, or `VaultError::Io` /
+/// `VaultError::AuthenticationFailed` if the file is missing, symlinked, or malformed.
 pub(crate) fn fallback_load(
     state_dir: &Path,
     locator_id: &str,
@@ -100,6 +170,16 @@ pub(crate) fn fallback_load(
     Ok(Zeroizing::new(pepper))
 }
 
+/// Zero-wipes and removes the private fallback pepper file for `locator_id` under
+/// `state_dir/keychain/`, treating an already-absent file as `Ok(())`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+///
+/// # Returns
+/// `Ok(())` when the fallback file is wiped and unlinked (or already absent), or a `VaultError` if
+/// locator validation or deletion fails.
 pub(crate) fn fallback_delete(state_dir: &Path, locator_id: &str) -> Result<(), VaultError> {
     match super::super::biometrics::zero_wipe_and_remove_file(&fallback_path(
         state_dir, locator_id,
@@ -109,6 +189,17 @@ pub(crate) fn fallback_delete(state_dir: &Path, locator_id: &str) -> Result<(), 
     }
 }
 
+/// Stores `pepper` in the active platform OS credential backend (or the private `0600` fallback
+/// when `provider.is_available()` is `false`) and verifies constant-time read-back equality.
+///
+/// # Arguments
+/// * `provider` - Concrete `SystemKeychainProvider` owning `state_dir` and availability state.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+/// * `pepper` - Raw 256-bit (`[u8; 32]`) Distress PIN pepper bytes.
+///
+/// # Returns
+/// `Ok(())` once `pepper` is persisted and read-back verified in constant time, or a `VaultError`
+/// if storage, load, or constant-time comparison fails.
 pub(super) fn store_system(
     provider: &SystemKeychainProvider,
     locator_id: &str,
@@ -131,6 +222,16 @@ pub(super) fn store_system(
     Ok(())
 }
 
+/// Loads the 32-byte Distress PIN pepper for `locator_id` from `SystemKeychainProvider`, probing
+/// the primary OS backend first when available and falling back cleanly across headless sessions.
+///
+/// # Arguments
+/// * `provider` - Concrete `SystemKeychainProvider` owning `state_dir` and availability state.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+///
+/// # Returns
+/// `Ok(Zeroizing<[u8; 32]>)` containing the loaded pepper, or a `VaultError` if neither the OS
+/// backend nor the fallback store contains a valid 32-byte entry.
 pub(super) fn load_system(
     provider: &SystemKeychainProvider,
     locator_id: &str,
@@ -145,6 +246,16 @@ pub(super) fn load_system(
     }
 }
 
+/// Deletes the Distress PIN pepper for `locator_id` from the active OS credential backend or the
+/// private file fallback when the OS keychain is unavailable.
+///
+/// # Arguments
+/// * `provider` - Concrete `SystemKeychainProvider` owning `state_dir` and availability state.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+///
+/// # Returns
+/// `Ok(())` when the pepper entry is removed or already absent, or a `VaultError` if deletion
+/// fails.
 pub(super) fn delete_system(
     provider: &SystemKeychainProvider,
     locator_id: &str,
@@ -157,6 +268,7 @@ pub(super) fn delete_system(
     }
 }
 
+/// macOS Keychain backend for Distress PIN peppers via `/usr/bin/security`.
 #[cfg(target_os = "macos")]
 mod platform {
     use std::process::Command;
@@ -165,6 +277,17 @@ mod platform {
 
     use super::*;
 
+    /// Stores an unpadded Base64 Distress PIN pepper in the macOS Keychain under
+    /// `DISTRESS_PEPPER_SERVICE` via `/usr/bin/security -i` interactive `stdin`.
+    ///
+    /// # Arguments
+    /// * `_provider` - `SystemKeychainProvider` handle (unused on macOS).
+    /// * `locator_id` - Validated 32-character hex account name for the Keychain item.
+    /// * `pepper` - Raw 32-byte Distress PIN pepper to encode and store.
+    ///
+    /// # Returns
+    /// `Ok(())` when `security add-generic-password -U` succeeds, or a `VaultError` on timeout or
+    /// Keychain refusal.
     pub fn store(
         _provider: &SystemKeychainProvider,
         locator_id: &str,
@@ -182,6 +305,15 @@ mod platform {
         Ok(())
     }
 
+    /// Loads and decodes the 32-byte Distress PIN pepper for `locator_id` from the macOS Keychain.
+    ///
+    /// # Arguments
+    /// * `_provider` - `SystemKeychainProvider` handle (unused on macOS).
+    /// * `locator_id` - Validated 32-character hex account name for the Keychain item.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the decoded pepper, or a `VaultError` if the item is
+    /// missing, inaccessible, or fails Base64 decoding.
     pub fn load(
         _provider: &SystemKeychainProvider,
         locator_id: &str,
@@ -196,6 +328,16 @@ mod platform {
         decode_distress_pepper(output.as_slice())
     }
 
+    /// Deletes the Distress PIN pepper item for `locator_id` from the macOS Keychain, treating
+    /// `errSecItemNotFound` (`44`) as idempotent success.
+    ///
+    /// # Arguments
+    /// * `_provider` - `SystemKeychainProvider` handle (unused on macOS).
+    /// * `locator_id` - Validated 32-character hex account name for the Keychain item.
+    ///
+    /// # Returns
+    /// `Ok(())` when the Keychain item is removed or already absent (`44`), or a `VaultError` if
+    /// lookup or deletion fails.
     pub fn delete(_provider: &SystemKeychainProvider, locator_id: &str) -> Result<(), VaultError> {
         let mut find_cmd = Command::new("/usr/bin/security");
         find_cmd
@@ -226,14 +368,34 @@ mod platform {
     }
 }
 
+/// Windows per-user DPAPI backend for Distress PIN peppers stored under `state_dir/keychain/`.
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
 
+    /// Builds the DPAPI blob file path `state_dir/keychain/distress-<locator_id>.dpapi`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `locator_id` - Validated 32-character hex Distress enrollment locator.
+    ///
+    /// # Returns
+    /// `PathBuf` pointing to the per-locator `.dpapi` blob file.
     fn path(provider: &SystemKeychainProvider, locator_id: &str) -> PathBuf {
         keychain_directory(&provider.state_dir).join(format!("distress-{locator_id}.dpapi"))
     }
 
+    /// Encrypts the Base64-encoded Distress PIN pepper under Windows `CurrentUser` DPAPI with
+    /// domain-separated locator entropy and atomically writes the `.dpapi` file.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `locator_id` - Validated 32-character hex Distress enrollment locator.
+    /// * `pepper` - Raw 32-byte Distress PIN pepper to protect and persist.
+    ///
+    /// # Returns
+    /// `Ok(())` once the DPAPI ciphertext is atomically moved into place, or a `VaultError` if
+    /// directory setup, DPAPI protection, or atomic replacement fails.
     pub fn store(
         provider: &SystemKeychainProvider,
         locator_id: &str,
@@ -254,6 +416,16 @@ mod platform {
         Ok(())
     }
 
+    /// Reads and unprotects the Windows `CurrentUser` DPAPI blob for `locator_id` back into a
+    /// zeroizing 32-byte Distress PIN pepper.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `locator_id` - Validated 32-character hex Distress enrollment locator.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the unprotected pepper, or a `VaultError` if the blob
+    /// is missing, DPAPI decryption fails, or the decoded payload is malformed.
     pub fn load(
         provider: &SystemKeychainProvider,
         locator_id: &str,
@@ -264,6 +436,16 @@ mod platform {
         decode_distress_pepper(plaintext.as_slice())
     }
 
+    /// Zero-wipes and deletes the Windows DPAPI Distress PIN pepper blob for `locator_id`, treating
+    /// `NotFound` as idempotent success.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `locator_id` - Validated 32-character hex Distress enrollment locator.
+    ///
+    /// # Returns
+    /// `Ok(())` when the `.dpapi` file is wiped and unlinked (or already absent), or a
+    /// `VaultError` if file removal fails.
     pub fn delete(provider: &SystemKeychainProvider, locator_id: &str) -> Result<(), VaultError> {
         match super::super::zero_wipe_and_remove_file(&path(provider, locator_id)) {
             Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -272,12 +454,24 @@ mod platform {
     }
 }
 
+/// Linux Secret Service (`secret-tool`) backend for Distress PIN peppers.
 #[cfg(target_os = "linux")]
 mod platform {
     use std::process::Command;
 
     use super::*;
 
+    /// Stores an unpadded Base64 Distress PIN pepper in the Linux Secret Service keyring under
+    /// `DISTRESS_PEPPER_SERVICE` via `secret-tool store` `stdin`.
+    ///
+    /// # Arguments
+    /// * `_provider` - `SystemKeychainProvider` handle (unused on Linux).
+    /// * `locator_id` - Validated 32-character hex `account` attribute for the keyring item.
+    /// * `pepper` - Raw 32-byte Distress PIN pepper to encode and store.
+    ///
+    /// # Returns
+    /// `Ok(())` when `secret-tool store` succeeds, or a `VaultError` if `secret-tool` is missing or
+    /// the D-Bus Secret Service operation fails.
     pub fn store(
         _provider: &SystemKeychainProvider,
         locator_id: &str,
@@ -298,6 +492,15 @@ mod platform {
         Ok(())
     }
 
+    /// Queries `secret-tool lookup` for `locator_id` and decodes the 32-byte Distress PIN pepper.
+    ///
+    /// # Arguments
+    /// * `_provider` - `SystemKeychainProvider` handle (unused on Linux).
+    /// * `locator_id` - Validated 32-character hex `account` attribute for the keyring item.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the decoded pepper, or a `VaultError` if the entry is
+    /// absent, `secret-tool` fails, or Base64 decoding rejects the payload.
     pub fn load(
         _provider: &SystemKeychainProvider,
         locator_id: &str,
@@ -315,6 +518,16 @@ mod platform {
         decode_distress_pepper(output.as_slice())
     }
 
+    /// Clears the Distress PIN pepper item for `locator_id` from the Linux Secret Service keyring,
+    /// treating a clean empty `lookup` miss as idempotent success.
+    ///
+    /// # Arguments
+    /// * `_provider` - `SystemKeychainProvider` handle (unused on Linux).
+    /// * `locator_id` - Validated 32-character hex `account` attribute for the keyring item.
+    ///
+    /// # Returns
+    /// `Ok(())` when the item is cleared or already absent, or a `VaultError` if `secret-tool`
+    /// lookup or deletion fails with a keyring error.
     pub fn delete(_provider: &SystemKeychainProvider, locator_id: &str) -> Result<(), VaultError> {
         let bin = super::super::linux_secret_tool_bin()?;
         let mut find_cmd = Command::new(bin);

@@ -3,16 +3,22 @@
 
 //! Daemon unlock session state machine, idle/hard-lifetime enforcement, and page-locked soft-lock capsules.
 //!
-//! Tracks the active Vault Profile (`profile_id`, `display_name`, `data_dir`, private SQLite
-//! `vault_path`) across `ColdLocked`, `SoftLocked`, and `Unlocked` states:
+//! Architectural responsibilities & security invariants:
+//! - Tracks the active Vault Profile (`profile_id`, `display_name`, `data_dir`, private SQLite
+//!   `vault_path`) across `ColdLocked`, `SoftLocked`, and `Unlocked` states while keeping
+//!   interactive Touch ID / Windows Hello / Polkit prompts, OS idle/screen-lock subprocess probes
+//!   ([`IdleProbeCache`]), and `WatchVaultActivity` long-polls ([`VaultActivityNotifier`]) strictly
+//!   outside `Session`'s mutex.
 //! - When `allow_soft_biometric` is enabled (and biometric unlock is available & enrolled), idle
 //!   timeout seals credentials inside a 512-byte-padded `AES-256-GCM` `SoftCapsule` protected by a
-//!   64 KiB page-pinned `LockedKey`, dropping the open `Vault` and its `DEK`.
+//!   64 KiB page-pinned `LockedKey`, dropping the open `Vault`, its `DEK`, and the unlocked
+//!   non-secret `VaultSummaryIndex`.
 //! - When `allow_soft_biometric` is `false` (e.g., `"Always require Master Password on lock"` or
 //!   biometric unlock is not enrolled), `soft_capsule` is cleared and idle timeout transitions
 //!   directly to `ColdLocked`.
-//! - Three failed biometric resumes (`MAX_BIOMETRIC_RESUME_FAILURES = 3`) or `hard_max_lifetime`
-//!   expiry immediately drop `SoftCapsule` and force `ColdLocked`.
+//! - Three failed biometric resumes (`MAX_BIOMETRIC_RESUME_FAILURES = 3`), `hard_max_lifetime`
+//!   expiry, periodic Master Password cadence expiry, or the `10`-in-`10s` pre-decryption
+//!   Anti-Harvesting Velocity Guard immediately drop `SoftCapsule` and force `ColdLocked`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -56,9 +62,13 @@ pub const MAX_BIOMETRIC_RESUME_FAILURES: u8 = 3;
 /// Default fail-closed grace period before a stale or `Unknown` screen-lock probe locks an
 /// unlocked session when `lock_on_screen_lock` is enabled (`15` seconds).
 pub const DEFAULT_SCREEN_LOCK_PROBE_GRACE: Duration = Duration::from_secs(15);
+/// Maximum UTF-8 byte length accepted for a Master Password (`1 MiB`).
 const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
+/// Upper bound on distinct secret-access events retained inside `HarvestMonitor` (`256`).
 const MAX_HARVEST_QUEUE_EVENTS: usize = 256;
+/// Domain-separated HKDF-SHA384 `info` label deriving single-use `SoftCapsule` AES-256-GCM subkeys.
 const SOFTLOCK_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-subkey";
+/// Domain-separated AES-256-GCM AAD prefix binding `SoftCapsule` ciphertexts to format version and slot UUID.
 const SOFTLOCK_AAD: &[u8] = b"coyote:v1:cnsa2:daemon-softlock-aad:";
 
 /// Three-valued workstation screen state distinguishing confirmed unlock, confirmed lock, and
@@ -93,10 +103,27 @@ pub struct IdleProbeCache {
 }
 
 impl IdleProbeCache {
+    /// Creates an empty [`IdleProbeCache`] with no recorded OS probe samples.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Fresh [`IdleProbeCache`] instance.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Stores a fresh OS idle and screen-lock sample captured at `sampled_at`, updating the last
+    /// confirmed `Unlocked` screen timestamp and last valid idle measurement.
+    ///
+    /// # Arguments
+    /// * `sampled_at` - Monotonic [`Instant`] when the probe completed.
+    /// * `idle_duration` - Optional OS-wide user-input idle duration.
+    /// * `screen_state` - Observed three-valued [`ScreenLockState`].
+    ///
+    /// # Returns
+    /// * `()` after updating the mutex-guarded snapshot cache.
     pub fn record_sample(
         &self,
         sampled_at: Instant,
@@ -120,6 +147,13 @@ impl IdleProbeCache {
         }
     }
 
+    /// Copies the latest [`IdleProbeCacheInner`] snapshot without performing any OS I/O.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Copy of [`IdleProbeCacheInner`] (recovering cleanly if the mutex was poisoned).
     fn read(&self) -> IdleProbeCacheInner {
         match self.inner.lock() {
             Ok(guard) => *guard,
@@ -132,12 +166,33 @@ impl IdleProbeCache {
 /// workstation screen-lock state so backgrounded sessions remain unlocked while the user is
 /// actively working on their machine and lock automatically on inactivity or screen lock.
 pub trait SystemIdleProvider: Send + Sync {
+    /// Queries elapsed time since the user last provided keyboard, mouse, or trackpad input across the OS session.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Some(Duration)` when the host idle counter is readable, or `None` if unavailable.
     fn system_idle_duration(&self) -> Option<Duration>;
 
+    /// Reports whether the workstation console screen is currently locked (`false` by default for simple stubs).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` if the screen is confirmed locked; `false` otherwise.
     fn is_screen_locked(&self) -> bool {
         false
     }
 
+    /// Queries the three-valued [`ScreenLockState`] so callers can distinguish confirmed unlock from probe failures.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * [`ScreenLockState`] (`Locked`, `Unlocked`, or `Unknown`).
     fn screen_lock_state(&self) -> ScreenLockState {
         if self.is_screen_locked() {
             ScreenLockState::Locked
@@ -155,16 +210,37 @@ pub struct SimulatedIdleProvider {
 }
 
 impl SimulatedIdleProvider {
+    /// Constructs a [`SimulatedIdleProvider`] initialized to `idle: None` and `ScreenLockState::Unlocked`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Fresh [`SimulatedIdleProvider`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Overrides the synthetic OS-wide idle duration returned by [`SystemIdleProvider::system_idle_duration`].
+    ///
+    /// # Arguments
+    /// * `duration` - Synthetic idle [`Duration`] (`None` simulates an unavailable idle probe).
+    ///
+    /// # Returns
+    /// * `()` after updating the simulated idle duration.
     pub fn set_idle_duration(&self, duration: Option<Duration>) {
         if let Ok(mut guard) = self.idle.lock() {
             *guard = duration;
         }
     }
 
+    /// Toggles simulated screen lock between [`ScreenLockState::Locked`] (`true`) and [`ScreenLockState::Unlocked`] (`false`).
+    ///
+    /// # Arguments
+    /// * `locked` - Whether the simulated workstation screen should report locked.
+    ///
+    /// # Returns
+    /// * `()` after updating atomic screen state.
     pub fn set_screen_locked(&self, locked: bool) {
         self.set_screen_lock_state(if locked {
             ScreenLockState::Locked
@@ -173,6 +249,13 @@ impl SimulatedIdleProvider {
         });
     }
 
+    /// Sets the exact three-valued [`ScreenLockState`] (`Unlocked`, `Locked`, or `Unknown`) for fail-closed probe tests.
+    ///
+    /// # Arguments
+    /// * `state` - Desired [`ScreenLockState`] to report on subsequent queries.
+    ///
+    /// # Returns
+    /// * `()` after storing the encoded state atomically.
     pub fn set_screen_lock_state(&self, state: ScreenLockState) {
         let code = match state {
             ScreenLockState::Unlocked => 0,
@@ -184,14 +267,35 @@ impl SimulatedIdleProvider {
 }
 
 impl SystemIdleProvider for SimulatedIdleProvider {
+    /// Returns the currently configured synthetic idle duration.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Option<Duration>` stored via [`Self::set_idle_duration`].
     fn system_idle_duration(&self) -> Option<Duration> {
         self.idle.lock().ok().and_then(|guard| *guard)
     }
 
+    /// Checks whether the simulated screen state equals [`ScreenLockState::Locked`].
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` when locked; `false` when unlocked or unknown.
     fn is_screen_locked(&self) -> bool {
         self.screen_lock_state() == ScreenLockState::Locked
     }
 
+    /// Reads the current atomic simulated [`ScreenLockState`].
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Configured [`ScreenLockState`].
     fn screen_lock_state(&self) -> ScreenLockState {
         match self.screen_state.load(AtomicOrdering::SeqCst) {
             1 => ScreenLockState::Locked,
@@ -207,12 +311,26 @@ impl SystemIdleProvider for SimulatedIdleProvider {
 pub struct OsSystemIdleProvider;
 
 impl OsSystemIdleProvider {
+    /// Constructs a stateless [`OsSystemIdleProvider`].
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * [`OsSystemIdleProvider`] instance.
     pub fn new() -> Self {
         Self
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
+/// Extracts the `"HIDIdleTime"` integer value (in nanoseconds) from `ioreg -c IOHIDSystem` text output.
+///
+/// # Arguments
+/// * `output` - Standard output captured from `/usr/sbin/ioreg -c IOHIDSystem -d 4`.
+///
+/// # Returns
+/// * `Some(u64)` idle time in nanoseconds if found and valid, or `None`.
 pub(crate) fn parse_ioreg_hid_idle_nanos(output: &str) -> Option<u64> {
     for line in output.lines() {
         let Some(pos) = line.find("\"HIDIdleTime\"") else {
@@ -235,6 +353,13 @@ pub(crate) fn parse_ioreg_hid_idle_nanos(output: &str) -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+/// Parses `(uint64 <milliseconds>,)` from `gdbus call ... org.gnome.Mutter.IdleMonitor.GetIdletime` output.
+///
+/// # Arguments
+/// * `output` - Standard output captured from `gdbus`.
+///
+/// # Returns
+/// * `Some(u64)` idle time in milliseconds when parsed cleanly, or `None`.
 pub(crate) fn parse_mutter_idle_millis(output: &str) -> Option<u64> {
     let marker = "uint64 ";
     let pos = output.find(marker)?;
@@ -249,6 +374,14 @@ pub(crate) fn parse_mutter_idle_millis(output: &str) -> Option<u64> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+/// Extracts the raw XML value slice immediately following `<key>...</key>` inside a flat macOS plist `<dict>` body.
+///
+/// # Arguments
+/// * `dict_body` - Inner XML substring of a `<dict>...</dict>` element.
+/// * `key_name` - Exact plist key name to locate.
+///
+/// # Returns
+/// * `Some(&str)` trimmed XML value fragment preceding the next `<key>` tag, or `None`.
 fn extract_plist_tag_value<'a>(dict_body: &'a str, key_name: &str) -> Option<&'a str> {
     let needle = format!("<key>{key_name}</key>");
     let start = dict_body.find(&needle)?;
@@ -258,6 +391,16 @@ fn extract_plist_tag_value<'a>(dict_body: &'a str, key_name: &str) -> Option<&'a
 }
 
 #[cfg(any(target_os = "macos", test))]
+/// Evaluates `IOConsoleUsers` XML from `ioreg -n Root -d 1 -a` for `target_uid` / `target_username`,
+/// treating fast-user-switched off-console sessions and `CGSSessionScreenIsLocked` as [`ScreenLockState::Locked`].
+///
+/// # Arguments
+/// * `xml` - XML plist output produced by `/usr/sbin/ioreg -n Root -d 1 -a`.
+/// * `target_uid` - Optional numeric macOS UID of the daemon's owning user.
+/// * `target_username` - Optional fallback username (`USER` / `LOGNAME`) when UID matching is unavailable.
+///
+/// # Returns
+/// * [`ScreenLockState::Locked`], [`ScreenLockState::Unlocked`], or [`ScreenLockState::Unknown`] if the plist or user session cannot be matched.
 pub(crate) fn parse_ioreg_screen_lock_state_for_uid(
     xml: &str,
     target_uid: Option<u32>,
@@ -361,6 +504,13 @@ pub(crate) fn parse_ioreg_screen_locked_for_uid(
 }
 
 #[cfg(target_os = "macos")]
+/// Resolves and caches the numeric macOS UID of the current `coyoted` process via `/usr/bin/id -u`.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// * `Some(u32)` numeric UID cached in a process-wide `OnceLock`, or `None` if `/usr/bin/id` fails.
 fn current_macos_uid() -> Option<u32> {
     static CACHED_UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *CACHED_UID.get_or_init(|| {
@@ -384,6 +534,13 @@ fn current_macos_uid() -> Option<u32> {
 }
 
 #[cfg(any(target_os = "windows", test))]
+/// Checks Windows `tasklist.exe /FI "IMAGENAME eq LogonUI.exe"` CSV output for an active lock-screen `LogonUI.exe` process.
+///
+/// # Arguments
+/// * `output` - Standard output captured from `tasklist.exe`.
+///
+/// # Returns
+/// * `true` when `logonui.exe` appears in `output`; `false` otherwise.
 pub(crate) fn parse_windows_tasklist_screen_locked(output: &str) -> bool {
     output.lines().any(|line| {
         line.trim_ascii()
@@ -393,6 +550,13 @@ pub(crate) fn parse_windows_tasklist_screen_locked(output: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+/// Checks `loginctl` or `gdbus` ScreenSaver output for an affirmative locked boolean (`yes`, `true`, `(true,`, `boolean true`).
+///
+/// # Arguments
+/// * `output` - Standard output captured from `loginctl` or `gdbus`.
+///
+/// # Returns
+/// * `true` if `output` positively reports a locked session; `false` otherwise.
 pub(crate) fn parse_linux_screen_locked_output(output: &str) -> bool {
     let trimmed = output.trim_ascii();
     trimmed.eq_ignore_ascii_case("yes")
@@ -402,6 +566,13 @@ pub(crate) fn parse_linux_screen_locked_output(output: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+/// Parses `loginctl` or `gdbus` ScreenSaver output into a three-valued [`ScreenLockState`].
+///
+/// # Arguments
+/// * `output` - Standard output captured from `loginctl` or `gdbus`.
+///
+/// # Returns
+/// * [`ScreenLockState::Locked`], [`ScreenLockState::Unlocked`], or [`ScreenLockState::Unknown`] on unrecognized output.
 pub(crate) fn parse_linux_screen_lock_state_output(output: &str) -> ScreenLockState {
     if parse_linux_screen_locked_output(output) {
         return ScreenLockState::Locked;
@@ -419,6 +590,13 @@ pub(crate) fn parse_linux_screen_lock_state_output(output: &str) -> ScreenLockSt
 }
 
 #[cfg(target_os = "linux")]
+/// Selects the first non-group/world-writable binary from `candidates` (supporting NixOS `/run/current-system/sw/bin/` symlinks into `/nix/store/`).
+///
+/// # Arguments
+/// * `candidates` - Ordered slice of trusted absolute binary paths to inspect.
+///
+/// # Returns
+/// * `Some(&'static str)` for the first verified system binary, or `None` if none qualify.
 fn resolve_trusted_linux_idle_bin(candidates: &[&'static str]) -> Option<&'static str> {
     use std::os::unix::fs::PermissionsExt;
     candidates.iter().copied().find(|path| {
@@ -443,6 +621,13 @@ fn resolve_trusted_linux_idle_bin(candidates: &[&'static str]) -> Option<&'stati
 
 impl SystemIdleProvider for OsSystemIdleProvider {
     #[cfg(target_os = "macos")]
+    /// Queries macOS `IOHIDSystem` via `/usr/sbin/ioreg` for desktop-wide user-input idle duration.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Some(Duration)` since last HID input event, or `None` if `ioreg` fails or times out.
     fn system_idle_duration(&self) -> Option<Duration> {
         let mut cmd = std::process::Command::new("/usr/sbin/ioreg");
         cmd.args(["-c", "IOHIDSystem", "-d", "4"]);
@@ -460,11 +645,25 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     }
 
     #[cfg(target_os = "macos")]
+    /// Reports whether the current macOS user's console screen is confirmed locked.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` when [`Self::screen_lock_state`] equals [`ScreenLockState::Locked`]; `false` otherwise.
     fn is_screen_locked(&self) -> bool {
         self.screen_lock_state() == ScreenLockState::Locked
     }
 
     #[cfg(target_os = "macos")]
+    /// Queries `/usr/sbin/ioreg -n Root -d 1 -a` for the current macOS UID's `IOConsoleUsers` lock and on-console state.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * [`ScreenLockState`] (`Unlocked`, `Locked`, or `Unknown` on `ioreg` failure).
     fn screen_lock_state(&self) -> ScreenLockState {
         let mut cmd = std::process::Command::new("/usr/sbin/ioreg");
         cmd.args(["-n", "Root", "-d", "1", "-a"]);
@@ -489,6 +688,13 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     }
 
     #[cfg(target_os = "windows")]
+    /// Queries Windows `user32.dll!GetLastInputInfo` via a windowless PowerShell probe for desktop idle duration.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Some(Duration)` since the last Windows user input event, or `None` on probe failure.
     fn system_idle_duration(&self) -> Option<Duration> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -524,11 +730,25 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     }
 
     #[cfg(target_os = "windows")]
+    /// Reports whether the Windows session screen is confirmed locked.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` when [`Self::screen_lock_state`] equals [`ScreenLockState::Locked`]; `false` otherwise.
     fn is_screen_locked(&self) -> bool {
         self.screen_lock_state() == ScreenLockState::Locked
     }
 
     #[cfg(target_os = "windows")]
+    /// Queries Windows `System32\tasklist.exe` for `LogonUI.exe` to determine workstation screen-lock state.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * [`ScreenLockState::Locked`] if `LogonUI.exe` is active, [`ScreenLockState::Unlocked`] if absent, or [`ScreenLockState::Unknown`] on probe failure.
     fn screen_lock_state(&self) -> ScreenLockState {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -565,6 +785,13 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     }
 
     #[cfg(target_os = "linux")]
+    /// Queries Linux X11 `xprintidle` or Wayland/GNOME `org.gnome.Mutter.IdleMonitor.GetIdletime` via trusted system binaries.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Some(Duration)` desktop idle duration if an X11 or Mutter D-Bus idle monitor responds, or `None`.
     fn system_idle_duration(&self) -> Option<Duration> {
         if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
             && let Some(xprintidle) = resolve_trusted_linux_idle_bin(&[
@@ -620,11 +847,25 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     }
 
     #[cfg(target_os = "linux")]
+    /// Reports whether the Linux graphical session screen is confirmed locked.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` when [`Self::screen_lock_state`] equals [`ScreenLockState::Locked`]; `false` otherwise.
     fn is_screen_locked(&self) -> bool {
         self.screen_lock_state() == ScreenLockState::Locked
     }
 
     #[cfg(target_os = "linux")]
+    /// Queries `loginctl show-session ... LockedHint` and `org.freedesktop.ScreenSaver` / `org.gnome.ScreenSaver` via trusted binaries.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * [`ScreenLockState`] (`Locked`, `Unlocked`, or `Unknown` when no session manager responds).
     fn screen_lock_state(&self) -> ScreenLockState {
         if let Some(session_id) = std::env::var("XDG_SESSION_ID")
             .ok()
@@ -699,11 +940,25 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    /// Fallback idle probe on unsupported target operating systems.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Always `None`.
     fn system_idle_duration(&self) -> Option<Duration> {
         None
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    /// Fallback screen-lock probe on unsupported target operating systems.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Always [`ScreenLockState::Unknown`].
     fn screen_lock_state(&self) -> ScreenLockState {
         ScreenLockState::Unknown
     }
@@ -726,8 +981,10 @@ struct SoftCapsule {
     active_keyfile_paths: Vec<PathBuf>,
 }
 
+/// Maximum tolerated backward wall-clock skew (`60` seconds) before treating a clock jump as a suspicious sleep/tamper event.
 const MAX_CLOCK_BACKWARD_SKEW: Duration = Duration::from_secs(60);
 
+/// Paired monotonic and wall-clock timestamps tracking unlock, activity, and sleep-jump polling boundaries.
 #[derive(Clone, Copy)]
 struct SessionStamp {
     mono: Instant,
@@ -737,6 +994,12 @@ struct SessionStamp {
 impl SessionStamp {
     /// Captures a fresh monotonic + wall-clock stamp after slow KDF or disk I/O completes, while
     /// preserving monotonic ordering if a caller passes a synthetic future `floor` in tests.
+    ///
+    /// # Arguments
+    /// * `floor` - Minimum monotonic [`Instant`] floor preserved for synthetic clock tests.
+    ///
+    /// # Returns
+    /// * [`SessionStamp`] pairing `Instant::now().max(floor)` with `SystemTime::now()`.
     fn capture_fresh(floor: Instant) -> Self {
         Self {
             mono: Instant::now().max(floor),
@@ -764,6 +1027,13 @@ struct ActivityState {
 }
 
 impl ActivityState {
+    /// Projects internal [`ActivityState`] into an IPC [`ActivitySnapshotView`], zeroing `recent_secret_targets_in_window` when locked.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Non-secret [`ActivitySnapshotView`].
     fn snapshot(self) -> ActivitySnapshotView {
         ActivitySnapshotView {
             unlocked: self.unlocked,
@@ -779,10 +1049,24 @@ impl ActivityState {
 }
 
 impl VaultActivityNotifier {
+    /// Creates an idle, locked [`VaultActivityNotifier`].
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Fresh [`VaultActivityNotifier`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Reads the current [`ActivitySnapshotView`] without blocking or waiting on `Session`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Current [`ActivitySnapshotView`] (or default if poisoned).
     pub fn snapshot(&self) -> ActivitySnapshotView {
         self.state
             .lock()
@@ -790,6 +1074,13 @@ impl VaultActivityNotifier {
             .unwrap_or_default()
     }
 
+    /// Transitions the notifier to `unlocked = true, seq = 0, locked_by_harvest_guard = false` and wakes all watchers.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after waking waiting `WatchVaultActivity` callers.
     pub fn on_unlock(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.unlocked = true;
@@ -800,6 +1091,13 @@ impl VaultActivityNotifier {
         }
     }
 
+    /// Increments `seq`, records `recent_targets` in the active burst window, and wakes all watchers while unlocked.
+    ///
+    /// # Arguments
+    /// * `recent_targets` - Current count (`0..=9`) of distinct secret-bearing targets in the sliding window.
+    ///
+    /// # Returns
+    /// * `()` after advancing `seq` and notifying listeners.
     pub fn on_secret_access(&self, recent_targets: u8) {
         if let Ok(mut guard) = self.state.lock()
             && guard.unlocked
@@ -810,6 +1108,13 @@ impl VaultActivityNotifier {
         }
     }
 
+    /// Refreshes `recent_secret_targets_in_window` after sliding-window pruning without incrementing `seq`.
+    ///
+    /// # Arguments
+    /// * `recent_targets` - Pruned count of distinct secret targets still active in the window.
+    ///
+    /// # Returns
+    /// * `()` after updating the cached counter in place.
     pub fn sync_recent_targets(&self, recent_targets: u8) {
         if let Ok(mut guard) = self.state.lock()
             && guard.unlocked
@@ -818,6 +1123,13 @@ impl VaultActivityNotifier {
         }
     }
 
+    /// Marks the vault locked (`seq = 0`), records whether the Anti-Harvesting Velocity Guard caused the lock, and wakes watchers on state change.
+    ///
+    /// # Arguments
+    /// * `by_harvest_guard` - `true` when cold-locked by the `10`-in-`10s` velocity guard.
+    ///
+    /// # Returns
+    /// * `()` after updating lock state and waking any parked watchers.
     pub fn on_lock(&self, by_harvest_guard: bool) {
         if let Ok(mut guard) = self.state.lock() {
             let changed = guard.unlocked
@@ -834,6 +1146,13 @@ impl VaultActivityNotifier {
         }
     }
 
+    /// Sets `shutdown = true`, resets unlocked counters, and wakes all blocked `WatchVaultActivity` threads immediately.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after broadcasting shutdown to all waiting threads.
     pub fn on_shutdown(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.shutdown = true;
@@ -846,6 +1165,14 @@ impl VaultActivityNotifier {
 
     /// Parks the calling thread (without holding `Session`'s mutex) until `unlocked != known_unlocked`,
     /// `seq != since_seq`, `locked_by_harvest_guard` triggers, shutdown begins, or `timeout` elapses.
+    ///
+    /// # Arguments
+    /// * `since_seq` - Last activity sequence number observed by the polling client.
+    /// * `known_unlocked` - Last `unlocked` boolean observed by the polling client.
+    /// * `timeout` - Maximum duration to block before returning the current snapshot.
+    ///
+    /// # Returns
+    /// * Latest [`ActivitySnapshotView`] upon wake-up or timeout expiry.
     pub fn wait_for_change(
         &self,
         since_seq: u64,
@@ -897,6 +1224,13 @@ pub struct AntiHarvestPolicy {
 }
 
 impl Default for AntiHarvestPolicy {
+    /// Returns the production default Anti-Harvesting Velocity Guard policy (`10` distinct secret targets within `10` seconds).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Default [`AntiHarvestPolicy`].
     fn default() -> Self {
         Self {
             secret_burst_window: Duration::from_secs(10),
@@ -912,6 +1246,13 @@ pub enum MonitoredAccessError {
 }
 
 impl From<VaultError> for MonitoredAccessError {
+    /// Wraps a [`VaultError`] inside [`MonitoredAccessError::Vault`].
+    ///
+    /// # Arguments
+    /// * `error` - Underlying [`VaultError`] from `Vault::get_item` or `Vault::get_file`.
+    ///
+    /// # Returns
+    /// * [`MonitoredAccessError::Vault`] variant.
     fn from(error: VaultError) -> Self {
         Self::Vault(error)
     }
@@ -940,6 +1281,13 @@ struct HarvestAccessEvent {
 }
 
 impl Drop for HarvestAccessEvent {
+    /// Zeroizes the recorded item or file title when the sliding-window event expires or the session locks.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after zeroizing `self.title`.
     fn drop(&mut self) {
         self.title.zeroize();
     }
@@ -951,11 +1299,27 @@ struct HarvestMonitor {
 }
 
 impl HarvestMonitor {
+    /// Evicts secret-access events older than `window` relative to monotonic instant `now`.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `window` - Sliding burst-detection window duration.
+    ///
+    /// # Returns
+    /// * `()` after dropping and zeroizing expired entries.
     fn prune_expired(&mut self, now: Instant, window: Duration) {
         self.secret_events
             .retain(|_, ev| now.saturating_duration_since(ev.at) <= window);
     }
 
+    /// Prunes expired entries and returns the count (`u8`) of distinct secret targets active in `window`.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `window` - Sliding burst-detection window duration.
+    ///
+    /// # Returns
+    /// * Saturating `u8` count of distinct secret targets accessed within `window`.
     fn active_count(&mut self, now: Instant, window: Duration) -> u8 {
         self.prune_expired(now, window);
         u8::try_from(self.secret_events.len()).unwrap_or(u8::MAX)
@@ -964,6 +1328,17 @@ impl HarvestMonitor {
     /// Evaluates whether accessing `target` would reach `policy.secret_burst_distinct_items`
     /// inside `policy.secret_burst_window`. Runs **before** decrypting target #10 so target #10's
     /// ciphertext is never opened when the threshold trips.
+    ///
+    /// # Arguments
+    /// * `policy` - Active [`AntiHarvestPolicy`] defining burst window and distinct-target ceiling.
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `now_unix` - Current Unix timestamp recorded on any generated [`HarvestIncident`].
+    /// * `target` - Logical [`HarvestKey`] (`Item` or standalone `File` UUID).
+    /// * `blocked_record_id` - Exact item or attachment UUID whose decryption is being gated.
+    /// * `blocked_title` - Optional pre-known filename when blocking a file read (`None` for un-decrypted items).
+    ///
+    /// # Returns
+    /// * `Ok(())` when the read is permitted, or `Err(HarvestIncident)` summarizing prior exposed targets when the threshold trips.
     fn check_before_decrypt(
         &mut self,
         policy: AntiHarvestPolicy,
@@ -991,6 +1366,22 @@ impl HarvestMonitor {
         Ok(())
     }
 
+    /// Records a completed secret-bearing decryption against `target` inside the sliding window,
+    /// evicting the oldest event if [`MAX_HARVEST_QUEUE_EVENTS`] is reached.
+    ///
+    /// # Arguments
+    /// * `policy` - Active [`AntiHarvestPolicy`] supplying `secret_burst_window`.
+    /// * `now` - Monotonic [`Instant`] of the access.
+    /// * `now_unix` - Wall-clock Unix timestamp of the access.
+    /// * `target` - Logical [`HarvestKey`] coalescing repeated reads and parent-linked attachments.
+    /// * `record_id` - Concrete item or file [`Uuid`] accessed.
+    /// * `title` - Item title or filename recorded for potential incident forensics.
+    /// * `item_type` - Optional [`ItemType`] (`None` for files).
+    /// * `is_file` - `true` when `record_id` refers to an encrypted file/attachment.
+    /// * `access_kind` - [`SecretAccessKind`] describing the IPC operation (`ItemReveal`, `SecretCopy`, `Totp`, etc.).
+    ///
+    /// # Returns
+    /// * `()` after updating `self.secret_events`.
     #[allow(clippy::too_many_arguments)]
     fn record_decrypted(
         &mut self,
@@ -1029,6 +1420,13 @@ impl HarvestMonitor {
         );
     }
 
+    /// Collects all distinct items/files currently in `secret_events` ordered chronologically for [`HarvestIncident`] forensics.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Chronologically ordered `Vec<CompromisedItemRef>` listing every exposed target prior to cold-lock.
     fn collect_exposed(&self) -> Vec<CompromisedItemRef> {
         let mut events: Vec<&HarvestAccessEvent> = self.secret_events.values().collect();
         events.sort_by_key(|ev| (ev.at, ev.record_id));
@@ -1051,6 +1449,18 @@ impl HarvestMonitor {
     }
 }
 
+/// Constructs a CSPRNG-UUID [`HarvestIncident`] capturing the prior exposed targets and the blocked target that tripped the guard.
+///
+/// # Arguments
+/// * `detected_at_unix` - Unix timestamp when the velocity threshold tripped.
+/// * `reason` - [`HarvestTriggerReason`] (`SecretBurst`).
+/// * `window` - Active burst window duration converted into `window_seconds`.
+/// * `exposed_items` - Items/files decrypted during the window prior to blocking target #10.
+/// * `blocked_id` - UUID of the target blocked pre-decryption.
+/// * `blocked_title` - Optional filename when `blocked_id` is a file (`None` for items).
+///
+/// # Returns
+/// * Unacknowledged [`HarvestIncident`] ready to persist into `SlotsManifest`.
 fn build_harvest_incident(
     detected_at_unix: i64,
     reason: HarvestTriggerReason,
@@ -1133,6 +1543,17 @@ pub struct Session {
 }
 
 impl Session {
+    /// Creates a `ColdLocked` [`Session`] using [`SystemHardwareProviderFactory`] and [`SimulatedKeychainProvider`].
+    ///
+    /// # Arguments
+    /// * `state_dir` - Private daemon state directory containing biometric split-secret files and fallback keys.
+    /// * `biometric` - OS biometric presence and split-secret provider.
+    /// * `idle_timeout` - Initial inactivity auto-lock timeout (`Duration::ZERO` disables idle lock).
+    /// * `hard_max_lifetime` - Optional fixed wall-clock session ceiling (`Duration::ZERO` disables fixed cutoff).
+    /// * `allow_soft_biometric` - Whether idle/soft lock may seal a `SoftCapsule` when biometric unlock is enrolled.
+    ///
+    /// # Returns
+    /// * Initialized `ColdLocked` [`Session`].
     pub fn new(
         state_dir: PathBuf,
         biometric: Arc<dyn BiometricProvider>,
@@ -1150,6 +1571,18 @@ impl Session {
         )
     }
 
+    /// Creates a `ColdLocked` [`Session`] with a custom [`HardwareProviderFactory`] and [`SimulatedKeychainProvider`].
+    ///
+    /// # Arguments
+    /// * `state_dir` - Private daemon state directory.
+    /// * `biometric` - OS biometric provider.
+    /// * `idle_timeout` - Inactivity auto-lock duration.
+    /// * `hard_max_lifetime` - Optional fixed wall-clock session ceiling.
+    /// * `allow_soft_biometric` - Whether page-locked `SoftCapsule` sealing is permitted.
+    /// * `hardware_factory` - Factory creating YubiKey OTP/FIDO2 hardware challenge providers.
+    ///
+    /// # Returns
+    /// * Initialized `ColdLocked` [`Session`].
     pub fn with_hardware_factory(
         state_dir: PathBuf,
         biometric: Arc<dyn BiometricProvider>,
@@ -1169,6 +1602,19 @@ impl Session {
         )
     }
 
+    /// Creates a `ColdLocked` [`Session`] wired with explicit biometric, hardware-key, and OS keychain providers.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Private daemon state directory.
+    /// * `biometric` - OS biometric provider.
+    /// * `idle_timeout` - Inactivity auto-lock duration.
+    /// * `hard_max_lifetime` - Optional fixed wall-clock session ceiling.
+    /// * `allow_soft_biometric` - Whether page-locked `SoftCapsule` sealing is permitted.
+    /// * `hardware_factory` - YubiKey hardware provider factory.
+    /// * `keychain` - OS Keychain / DPAPI / Secret Service provider.
+    ///
+    /// # Returns
+    /// * Initialized `ColdLocked` [`Session`].
     #[allow(clippy::too_many_arguments)]
     pub fn with_all_providers(
         state_dir: PathBuf,
@@ -1203,27 +1649,59 @@ impl Session {
 
     /// Installs a shared [`IdleProbeCache`] updated by a background worker thread outside
     /// `Session`'s mutex so `enforce_timeouts` never blocks on OS helpers.
+    ///
+    /// # Arguments
+    /// * `cache` - Shared [`IdleProbeCache`] populated by `coyoted-idle-probe`.
+    /// * `grace` - Fail-closed grace duration before an unhealthy or stale screen-lock probe locks the vault.
+    ///
+    /// # Returns
+    /// * `()` after storing `cache` and `grace`.
     pub fn set_idle_probe_cache(&mut self, cache: Arc<IdleProbeCache>, grace: Duration) {
         self.idle_probe_cache = Some(cache);
         self.screen_lock_probe_grace = grace;
     }
 
     /// Configures the fail-closed grace duration for `Unknown` or stale screen-lock probes.
+    ///
+    /// # Arguments
+    /// * `grace` - Maximum tolerated elapsed duration without a confirmed `Unlocked` screen sample.
+    ///
+    /// # Returns
+    /// * `()` after updating `self.screen_lock_probe_grace`.
     pub fn set_screen_lock_probe_grace(&mut self, grace: Duration) {
         self.screen_lock_probe_grace = grace;
     }
 
     /// Installs a shared [`VaultActivityNotifier`] held outside `Session`'s mutex for
     /// long-polling `WatchVaultActivity` listeners.
+    ///
+    /// # Arguments
+    /// * `notifier` - Shared [`VaultActivityNotifier`] handle.
+    ///
+    /// # Returns
+    /// * `()` after replacing `self.activity_notifier`.
     pub fn set_activity_notifier(&mut self, notifier: Arc<VaultActivityNotifier>) {
         self.activity_notifier = notifier;
     }
 
     /// Returns a clone of the session's shared [`VaultActivityNotifier`].
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Arc<VaultActivityNotifier>` shared with IPC activity watchers.
     pub fn activity_notifier(&self) -> Arc<VaultActivityNotifier> {
         Arc::clone(&self.activity_notifier)
     }
 
+    /// Synchronizes `self.activity_notifier` to locked state whenever `self.state` is no longer `Unlocked`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after notifying watchers if locked.
     fn sync_notifier_locked_if_needed(&self) {
         if !matches!(self.state, State::Unlocked { .. }) {
             let by_harvest = matches!(
@@ -1235,6 +1713,12 @@ impl Session {
     }
 
     /// Installs the OS-wide user-input idle detector (or a custom test provider).
+    ///
+    /// # Arguments
+    /// * `idle_provider` - [`SystemIdleProvider`] queried when `idle_probe_cache` is not installed.
+    ///
+    /// # Returns
+    /// * `()` after updating `self.idle_provider`.
     pub fn set_idle_provider(&mut self, idle_provider: Arc<dyn SystemIdleProvider>) {
         self.idle_provider = idle_provider;
     }
@@ -1242,6 +1726,14 @@ impl Session {
     /// Updates the inactivity auto-lock timeout (`Duration::ZERO` disables idle auto-lock) and
     /// optional fixed wall-clock session ceiling (`Duration::ZERO` disables fixed cutoff so the
     /// vault stays unlocked for as long as the user remains active on the machine).
+    ///
+    /// # Arguments
+    /// * `idle_timeout` - New inactivity auto-lock duration.
+    /// * `hard_max_lifetime` - New hard wall-clock session lifetime ceiling.
+    /// * `now` - Current monotonic [`Instant`] used to evaluate the new deadlines immediately.
+    ///
+    /// # Returns
+    /// * `()` after updating active timeouts and running [`Self::enforce_timeouts`].
     pub fn set_session_timeouts(
         &mut self,
         idle_timeout: Duration,
@@ -1271,21 +1763,47 @@ impl Session {
     }
 
     /// Configures the anti-harvesting velocity policy enforced on unlocked sessions.
+    ///
+    /// # Arguments
+    /// * `policy` - [`AntiHarvestPolicy`] defining the burst window and distinct-secret ceiling.
+    ///
+    /// # Returns
+    /// * `()` after updating `self.anti_harvest_policy`.
     pub fn set_anti_harvest_policy(&mut self, policy: AntiHarvestPolicy) {
         self.anti_harvest_policy = policy;
     }
 
     /// Configures whether OS screen lock or system sleep automatically locks an unlocked vault.
+    ///
+    /// # Arguments
+    /// * `enabled` - `true` to lock immediately on screen lock, sleep jump, or stale screen probe.
+    /// * `now` - Current monotonic [`Instant`] used to enforce the updated setting immediately.
+    ///
+    /// # Returns
+    /// * `()` after updating `self.lock_on_screen_lock` and running [`Self::enforce_timeouts`].
     pub fn set_lock_on_screen_lock(&mut self, enabled: bool, now: Instant) {
         self.lock_on_screen_lock = enabled;
         self.enforce_timeouts(now);
     }
 
+    /// Reports whether automatic vault locking on OS screen lock or system sleep is enabled.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` when screen-lock auto-locking is active; `false` otherwise.
     pub fn lock_on_screen_lock(&self) -> bool {
         self.lock_on_screen_lock
     }
 
     /// Updates the cached `master_password_due_at_unix` deadline on the active session.
+    ///
+    /// # Arguments
+    /// * `due_at_unix` - Next Unix timestamp (seconds) when Master Password re-verification becomes mandatory.
+    ///
+    /// # Returns
+    /// * `()` after refreshing the active `Unlocked` or `SoftLocked` profile state.
     pub fn update_active_master_password_due(&mut self, due_at_unix: i64) {
         match &mut self.state {
             State::Unlocked {
@@ -1308,6 +1826,12 @@ impl Session {
 
     /// Drains profile IDs that transitioned to mandatory-Master-Password mode during timeout checks
     /// so `coyoted` can persist `force_master_password_unlock = true` to `profiles.json`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Vec<Uuid>` of profile IDs awaiting `profiles.json` forced-Master-Password persistence.
     pub fn take_pending_forced_password_profiles(&mut self) -> Vec<Uuid> {
         std::mem::take(&mut self.pending_forced_password_profiles)
             .into_iter()
@@ -1316,6 +1840,13 @@ impl Session {
 
     /// Returns `true` when `profile` currently requires human Master Password unlock (blocking
     /// both soft-lock resume and biometric cold unlock).
+    ///
+    /// # Arguments
+    /// * `profile` - [`VaultProfileEntry`] whose pre-auth and in-memory lock flags are checked.
+    /// * `now_unix` - Optional current Unix timestamp compared against `master_password_due_at_unix`.
+    ///
+    /// # Returns
+    /// * `true` if biometric cold-unlock and soft-resume are currently prohibited for `profile`; `false` otherwise.
     pub fn is_profile_master_password_required(
         &self,
         profile: &VaultProfileEntry,
@@ -1338,10 +1869,25 @@ impl Session {
 
     /// Evaluates both monotonic and wall-clock idle/hard timeouts (catching system sleep jumps),
     /// OS screen-lock state, and periodic mandatory Master Password cadence deadlines.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `()` after transitioning to `SoftLocked` or `ColdLocked` if any deadline or screen-lock guard fired.
     pub fn enforce_timeouts(&mut self, now: Instant) {
         self.enforce_timeouts_with_wall(now, SystemTime::now());
     }
 
+    /// Evaluates periodic Master Password cadence, fixed session lifetime, system sleep wall-clock jumps,
+    /// workstation screen-lock state, and OS-idle inactivity timeouts using explicit `(now, now_wall)` clocks.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `now_wall` - Current wall-clock [`SystemTime`].
+    ///
+    /// # Returns
+    /// * `()` after updating activity stamps or locking the session as required.
     pub fn enforce_timeouts_with_wall(&mut self, now: Instant, now_wall: SystemTime) {
         let now_unix = wall_to_unix_seconds(now_wall);
         let cadence_expired_profile = match &self.state {
@@ -1524,6 +2070,12 @@ impl Session {
     }
 
     /// Builds a baseline [`DaemonStatus`] snapshot without scanning `vault_items` rows.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`] used for timeout enforcement and sliding-window pruning.
+    ///
+    /// # Returns
+    /// * Baseline [`DaemonStatus`] populated with session posture, backend availability, and velocity-window counts.
     pub(crate) fn status_without_item_scan(&mut self, now: Instant) -> DaemonStatus {
         self.enforce_timeouts(now);
         let mut status = DaemonStatus {
@@ -1593,6 +2145,12 @@ impl Session {
     }
 
     /// Drains any non-fatal post-commit SQLite checkpoint maintenance warning from the open vault.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Some(String)` warning message if an unlocked `Vault` recorded one, or `None`.
     pub(crate) fn take_vault_maintenance_warning(&mut self) -> Option<String> {
         match &mut self.state {
             State::Unlocked { vault, .. } => vault.take_maintenance_warning(),
@@ -1602,6 +2160,12 @@ impl Session {
 
     /// Enforces session timeouts and returns the unlocked profile without probing OS providers or
     /// scanning `vault_items` (used by `auto_sync_loop`).
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Some(VaultProfileEntry)` when the session remains `Unlocked`, or `None` when `SoftLocked` or `ColdLocked`.
     pub(crate) fn unlocked_profile_background(
         &mut self,
         now: Instant,
@@ -1613,7 +2177,13 @@ impl Session {
         }
     }
 
-    /// Builds a baseline [`DaemonStatus`] snapshot after enforcing timeouts.
+    /// Builds a baseline [`DaemonStatus`] snapshot (including `item_count` when unlocked) after enforcing timeouts.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok(DaemonStatus)` with active item count populated when unlocked, or `Err(VaultError)` if querying `item_count` fails.
     pub fn status(&mut self, now: Instant) -> Result<DaemonStatus, VaultError> {
         let mut status = self.status_without_item_scan(now);
         if let State::Unlocked { vault, .. } = &self.state {
@@ -1622,6 +2192,13 @@ impl Session {
         Ok(status)
     }
 
+    /// Returns the current wire [`SessionState`] (`ColdLocked`, `SoftLocked`, or `Unlocked`) without mutating timeouts.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Current [`SessionState`].
     pub fn state(&self) -> SessionState {
         match self.state {
             State::ColdLocked => SessionState::ColdLocked,
@@ -1630,7 +2207,22 @@ impl Session {
         }
     }
 
-    /// Unlocks a profile's private SQLite cache using `Master Password + 512-bit .key` (+ YubiKey).
+    /// Unlocks a profile's private SQLite cache using `Master Password + 512-bit .key` (+ YubiKey),
+    /// preferring explicit `.key` paths, then OS Keychain-enrolled slot keys, then `default_keyfile_path`.
+    ///
+    /// # Arguments
+    /// * `profile` - Target [`VaultProfileEntry`] to unlock.
+    /// * `master_password` - Human Master Password wrapped in [`SecretString`].
+    /// * `keyfile_paths` - Explicit `.key` Device Key paths supplied by the caller.
+    /// * `default_keyfile_path` - Optional fallback `<profile_id>.key` path in `state_dir/keys/`.
+    /// * `use_yubikey` - Whether to enable YubiKey challenge-response or FIDO2 hardware authentication.
+    /// * `yubikey_serial` - Optional target YubiKey serial number.
+    /// * `fido2_pin` - Optional FIDO2 PIN for `hmac-secret` slots.
+    /// * `target_slot_id` - Optional specific unlock slot UUID to target.
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok((unlocked_slot_id, item_count, used_keychain))`, or `Err(VaultError)` collapsed to `AuthenticationFailed` on credential mismatch.
     #[allow(clippy::too_many_arguments)]
     pub fn unlock_with_factors(
         &mut self,
@@ -1798,6 +2390,13 @@ impl Session {
 
     /// Pre-checks a cold biometric unlock under `Session` lock and returns the resolved `.vault`
     /// path so interactive Touch ID / Windows Hello prompts run outside `Session`'s mutex.
+    ///
+    /// # Arguments
+    /// * `profile` - Target [`VaultProfileEntry`] requesting cold biometric unlock.
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok(PathBuf)` canonicalized `.vault` cache path when biometric cold unlock is permitted, or `Err(VaultError::AuthenticationFailed)` if Master Password re-entry is required.
     pub(crate) fn prepare_cold_biometric_unlock(
         &mut self,
         profile: &VaultProfileEntry,
@@ -1811,7 +2410,18 @@ impl Session {
         resolve_with_existing_ancestor(&profile.cache_vault_path)
     }
 
-    /// Commits (or records failure of) an out-of-lock cold biometric unlock attempt.
+    /// Commits (or records failure of) an out-of-lock cold biometric unlock attempt, locking out
+    /// biometric unlock after [`MAX_BIOMETRIC_RESUME_FAILURES`] (`3`) consecutive failures or overdue Master Password cadence.
+    ///
+    /// # Arguments
+    /// * `profile` - Target [`VaultProfileEntry`] being unlocked.
+    /// * `opened` - Result of [`unlock_with_biometric_slot_for_session`] executed outside the session lock.
+    /// * `fido2_pin` - Optional FIDO2 PIN preserved in `SoftCapsule` if soft-lock is enabled.
+    /// * `yubikey_serial` - Optional YubiKey serial preserved in `SoftCapsule`.
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok((slot_id, item_count))` on successful session adoption, or `Err(VaultError)` on biometric/factor failure or overdue cadence.
     pub(crate) fn finish_cold_biometric_unlock(
         &mut self,
         profile: VaultProfileEntry,
@@ -1866,6 +2476,16 @@ impl Session {
     }
 
     /// Cold-unlocks a profile's SQLite cache using an enrolled split-secret biometric slot.
+    ///
+    /// # Arguments
+    /// * `profile` - Target [`VaultProfileEntry`] to unlock.
+    /// * `slot_id` - Optional specific biometric slot UUID (`None` tries enrolled biometric slots).
+    /// * `yubikey_serial` - Optional YubiKey serial number when the biometric slot also requires hardware touch.
+    /// * `fido2_pin` - Optional FIDO2 PIN for `hmac-secret` YubiKey challenges.
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok((slot_id, item_count))` once unlocked and adopted, or `Err(VaultError)`.
     pub fn unlock_with_biometric(
         &mut self,
         profile: VaultProfileEntry,
@@ -1889,6 +2509,21 @@ impl Session {
         self.finish_cold_biometric_unlock(profile, opened, fido2_pin, yubikey_serial, now)
     }
 
+    /// Installs an open [`Vault`] as the active `State::Unlocked` session, optionally sealing a
+    /// page-locked `SoftCapsule` when biometric unlock is both available and enrolled on the vault.
+    ///
+    /// # Arguments
+    /// * `vault` - Freshly opened [`Vault`] instance.
+    /// * `profile` - Active [`VaultProfileEntry`] owning `vault`.
+    /// * `password` - Verified unlock secret or split-secret password sealed into `SoftCapsule` if eligible.
+    /// * `keyfile_factor` - Optional 32-byte derived keyfile factor sealed into `SoftCapsule` if eligible.
+    /// * `active_keyfile_paths` - Resolved on-disk `.key` paths protected during this session.
+    /// * `fido2_pin` - Optional FIDO2 PIN sealed into `SoftCapsule` if eligible.
+    /// * `yubikey_serial` - Optional YubiKey serial number associated with the unlocked slot.
+    /// * `now` - Current monotonic [`Instant`] floor for session stamps.
+    ///
+    /// # Returns
+    /// * `Ok((unlocked_slot_id, item_count))` after transitioning to `State::Unlocked` and notifying activity watchers, or `Err(VaultError)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn adopt_vault(
         &mut self,
@@ -1964,6 +2599,14 @@ impl Session {
     /// interactive biometric prompts. Returns `Ok(Some(slot_id))` when soft-lock resume applies,
     /// or `Ok(None)` when the session is `ColdLocked` (or soft-locked for another profile, after
     /// transitioning cleanly to `ColdLocked`).
+    ///
+    /// # Arguments
+    /// * `requested_profile_id` - Profile UUID the caller wants to unlock or resume.
+    /// * `requested_slot` - Optional explicit slot UUID requested by the caller.
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok(Some(slot_id))` when `SoftLocked` for `requested_profile_id` with intact backing credentials, `Ok(None)` when cold unlock should proceed instead, or `Err(VaultError::AuthenticationFailed)` if blocked or revoked.
     pub(crate) fn prepare_soft_lock_resume(
         &mut self,
         requested_profile_id: &Uuid,
@@ -2061,6 +2704,17 @@ impl Session {
     }
 
     /// Completes a `SoftLocked` resume after `biometric.verify_presence` ran outside `Session`'s mutex.
+    ///
+    /// # Arguments
+    /// * `requested_profile_id` - Profile UUID expected to match the `SoftLocked` capsule.
+    /// * `expected_slot` - Slot UUID returned by [`Self::prepare_soft_lock_resume`].
+    /// * `presence_outcome` - Result of `biometric.verify_presence(...)` run outside the session mutex.
+    /// * `yubikey_serial_override` - Optional YubiKey serial override when hardware touch is required.
+    /// * `fido2_pin_override` - Optional FIDO2 PIN override when `hmac-secret` hardware touch is required.
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok((slot_id, item_count))` on successful unseal and `Vault` reopen, or `Err(VaultError)` (forcing `ColdLocked` after 3 biometric failures or any unseal/open failure).
     pub(crate) fn finish_soft_lock_resume(
         &mut self,
         requested_profile_id: &Uuid,
@@ -2240,6 +2894,16 @@ impl Session {
     }
 
     /// Resumes a `SoftLocked` session after verifying biometric presence.
+    ///
+    /// # Arguments
+    /// * `requested_profile_id` - Profile UUID to resume.
+    /// * `requested_slot` - Optional explicit slot UUID constraint.
+    /// * `yubikey_serial_override` - Optional YubiKey serial number override.
+    /// * `fido2_pin_override` - Optional FIDO2 PIN override.
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok((slot_id, item_count))` once resumed to `State::Unlocked`, or `Err(VaultError)`.
     pub fn biometric_resume(
         &mut self,
         requested_profile_id: &Uuid,
@@ -2265,6 +2929,12 @@ impl Session {
     }
 
     /// Updates idle/close soft-lock eligibility (`biometric_enrolled && !lock_requires_password`).
+    ///
+    /// # Arguments
+    /// * `allow_soft_lock` - `true` to permit soft-locking when biometrics are enrolled; `false` to clear any `SoftCapsule` and drop `SoftLocked` sessions to `ColdLocked`.
+    ///
+    /// # Returns
+    /// * `()` after updating policy and scrubbing any disallowed soft capsule.
     pub fn set_soft_lock_policy(&mut self, allow_soft_lock: bool) {
         self.allow_soft_biometric = allow_soft_lock;
         if !allow_soft_lock {
@@ -2277,12 +2947,32 @@ impl Session {
         }
     }
 
+    /// Drops and zeroizes any sealed `SoftCapsule` held on the currently `Unlocked` session.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after clearing `soft_capsule`.
     pub fn clear_soft_capsule(&mut self) {
         if let State::Unlocked { soft_capsule, .. } = &mut self.state {
             *soft_capsule = None;
         }
     }
 
+    /// Seals a fresh `SoftCapsule` on an already `Unlocked` session immediately after enrolling a
+    /// biometric slot when `allow_soft_biometric` and `biometric.is_available()` hold.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Active unlock slot UUID bound into the capsule AAD.
+    /// * `password` - Verified Master Password sealed into the capsule.
+    /// * `keyfile_factor` - Optional 32-byte derived `.key` factor sealed into the capsule.
+    /// * `fido2_pin` - Optional FIDO2 PIN sealed into the capsule.
+    /// * `yubikey_serial` - Optional YubiKey serial number required on resume.
+    /// * `requires_yubikey` - Whether resuming `slot_id` requires a YubiKey hardware challenge.
+    ///
+    /// # Returns
+    /// * `Ok(())` after populating `soft_capsule` (if eligible), or `Err(VaultError)` if sealing fails.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refresh_soft_capsule_after_enrollment(
         &mut self,
@@ -2327,6 +3017,13 @@ impl Session {
         Ok(())
     }
 
+    /// Clears `soft_capsule` on an `Unlocked` session if revoking a slot left zero enrolled biometric slots on the vault.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Ok(())` after checking remaining slots and clearing `soft_capsule` when needed, or `Err(VaultError)` if reading slots fails.
     pub(crate) fn clear_soft_capsule_if_no_enrolled_biometric(&mut self) -> Result<(), VaultError> {
         let enrolled_bio_ids = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
         if let State::Unlocked {
@@ -2347,6 +3044,12 @@ impl Session {
     }
 
     /// Refreshes the in-memory `VaultProfileEntry` (e.g., after `RotateRecoveryKit` updates `blind_channel_id`).
+    ///
+    /// # Arguments
+    /// * `blind_channel_id` - New 64-character lowercase hex blind channel directory name.
+    ///
+    /// # Returns
+    /// * `()` after updating the active `Unlocked` or `SoftLocked` profile entry.
     pub fn update_active_profile_channel(&mut self, blind_channel_id: String) {
         match &mut self.state {
             State::Unlocked { profile, .. } | State::SoftLocked { profile, .. } => {
@@ -2357,6 +3060,12 @@ impl Session {
     }
 
     /// Returns the active `VaultProfileEntry` only while `Unlocked` without touching user activity.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`] used to enforce timeouts first.
+    ///
+    /// # Returns
+    /// * `Some(VaultProfileEntry)` when `Unlocked`, or `None` when `SoftLocked` or `ColdLocked`.
     pub fn active_profile_background(&mut self, now: Instant) -> Option<VaultProfileEntry> {
         self.enforce_timeouts(now);
         match &self.state {
@@ -2366,6 +3075,12 @@ impl Session {
     }
 
     /// Records that the user completed Step-Up authorization for Lookout during this unlock session.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`] used to enforce timeouts before updating state.
+    ///
+    /// # Returns
+    /// * `()` after marking `lookout_step_up_verified = true` if still `Unlocked`.
     pub fn mark_lookout_step_up_verified(&mut self, now: Instant) {
         self.enforce_timeouts(now);
         if let State::Unlocked {
@@ -2378,6 +3093,12 @@ impl Session {
     }
 
     /// Checks whether Lookout Step-Up authorization was already completed during this unlock session.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`] used to enforce timeouts first.
+    ///
+    /// # Returns
+    /// * `true` when `Unlocked` with `lookout_step_up_verified == true`; `false` otherwise.
     pub fn is_lookout_step_up_verified(&mut self, now: Instant) -> bool {
         self.enforce_timeouts(now);
         matches!(
@@ -2390,6 +3111,12 @@ impl Session {
     }
 
     /// Returns the active or soft-locked `VaultProfileEntry`.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`] used to enforce timeouts first.
+    ///
+    /// # Returns
+    /// * `Ok(VaultProfileEntry)` when `Unlocked` or `SoftLocked`, or `Err(VaultError::AuthenticationFailed)` when `ColdLocked`.
     pub fn active_profile(&mut self, now: Instant) -> Result<VaultProfileEntry, VaultError> {
         self.enforce_timeouts(now);
         match &self.state {
@@ -2400,6 +3127,15 @@ impl Session {
         }
     }
 
+    /// Locks the session, transitioning to `SoftLocked` when `!hard` and a valid `SoftCapsule` is
+    /// permitted and available, or dropping everything into `ColdLocked` otherwise.
+    ///
+    /// # Arguments
+    /// * `hard` - `true` to force `ColdLocked` and destroy any `SoftCapsule`; `false` to allow soft-lock when eligible.
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * Resulting [`SessionState`] (`SoftLocked` or `ColdLocked`).
     pub fn lock(&mut self, hard: bool, now: Instant) -> SessionState {
         self.enforce_timeouts(now);
         if !hard && self.allow_soft_biometric && self.biometric.is_available() {
@@ -2423,6 +3159,13 @@ impl Session {
 
     /// Immediately drops the unlocked `Vault` and any `SoftCapsule` and marks the profile so
     /// biometric cold-unlock is disabled until human `Master Password + 512-bit .key` succeeds.
+    ///
+    /// # Arguments
+    /// * `fallback_profile_id` - Optional profile UUID to mark when already `ColdLocked`.
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `(SessionState::ColdLocked, affected_profile_id)`.
     pub fn lock_requiring_master_password(
         &mut self,
         fallback_profile_id: Option<Uuid>,
@@ -2448,6 +3191,16 @@ impl Session {
     /// persists encrypted incident forensics for the prior items into `SlotsManifest`, wakes
     /// `VaultActivityNotifier` (`unlocked: false, seq: 0, locked_by_harvest_guard: true`), and
     /// immediately transitions to `ColdLocked` (dropping both `Vault` and `SoftCapsule`).
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `now_unix` - Current wall-clock Unix timestamp in seconds.
+    /// * `item_id` - Target item [`Uuid`] about to be decrypted for a secret-bearing read.
+    /// * `access_kind` - [`SecretAccessKind`] classifying the secret access (`ItemReveal`, `SecretCopy`, `Totp`, `PasswordHistory`).
+    /// * `operation` - Closure receiving the open `&Vault` and decrypted [`VaultRecord`].
+    ///
+    /// # Returns
+    /// * `Ok(T)` produced by `operation`, `Err(MonitoredAccessError::HarvestLocked)` if the velocity guard cold-locked the session pre-decryption, or `Err(MonitoredAccessError::Vault(_))`.
     pub fn with_vault_monitored_item<T>(
         &mut self,
         now: Instant,
@@ -2505,6 +3258,16 @@ impl Session {
     /// Evaluates anti-harvesting velocity bounds **before** decrypting file chunk blocks; attached
     /// files share their parent item's logical subject ID so downloading attachments of a single
     /// item never triggers a false positive.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `now_unix` - Current wall-clock Unix timestamp in seconds.
+    /// * `file_id` - Target encrypted file or attachment [`Uuid`].
+    /// * `access_kind` - [`SecretAccessKind`] classifying the file download/read.
+    /// * `operation` - Closure consuming the reassembled [`DecryptedFile`].
+    ///
+    /// # Returns
+    /// * `Ok(T)` produced by `operation`, `Err(MonitoredAccessError::HarvestLocked)` if cold-locked pre-decryption, or `Err(MonitoredAccessError::Vault(_))`.
     pub fn with_vault_monitored_file<T>(
         &mut self,
         now: Instant,
@@ -2576,6 +3339,14 @@ impl Session {
         Ok(result)
     }
 
+    /// Enforces timeouts, runs `operation` against `&Vault` while `Unlocked`, and refreshes foreground user activity on success.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `operation` - Read-only closure executed against the open [`Vault`].
+    ///
+    /// # Returns
+    /// * `Ok(T)` returned by `operation`, or `Err(VaultError::AuthenticationFailed)` when locked (or any error from `operation`).
     pub fn with_vault<T>(
         &mut self,
         now: Instant,
@@ -2590,6 +3361,14 @@ impl Session {
         Ok(result)
     }
 
+    /// Enforces timeouts, runs `operation` against `&mut Vault` while `Unlocked`, and refreshes foreground user activity on success.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `operation` - Mutable closure executed against the open [`Vault`].
+    ///
+    /// # Returns
+    /// * `Ok(T)` returned by `operation`, or `Err(VaultError::AuthenticationFailed)` when locked (or any error from `operation`).
     pub fn with_vault_mut<T>(
         &mut self,
         now: Instant,
@@ -2604,6 +3383,14 @@ impl Session {
         Ok(result)
     }
 
+    /// Enforces timeouts and runs `operation` against `&Vault` without advancing `last_activity` (for background sync/maintenance).
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `operation` - Read-only background closure executed against the open [`Vault`].
+    ///
+    /// # Returns
+    /// * `Ok(T)` returned by `operation`, or `Err(VaultError::AuthenticationFailed)` when not `Unlocked`.
     pub fn with_vault_background<T>(
         &mut self,
         now: Instant,
@@ -2616,6 +3403,14 @@ impl Session {
         operation(vault)
     }
 
+    /// Enforces timeouts and runs `operation` against `&mut Vault` without advancing `last_activity` (so background merges never extend idle auto-lock).
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `operation` - Mutable background closure executed against the open [`Vault`].
+    ///
+    /// # Returns
+    /// * `Ok(T)` returned by `operation`, or `Err(VaultError::AuthenticationFailed)` when not `Unlocked`.
     pub fn with_vault_mut_background<T>(
         &mut self,
         now: Instant,
@@ -2630,6 +3425,13 @@ impl Session {
 
     /// Accesses the unlocked non-secret [`crate::summary_index::VaultSummaryIndex`], hydrating or
     /// refreshing it automatically whenever `(items_mutation_epoch, sqlite_data_version)` changes.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `operation` - Closure receiving `(&Vault, &mut VaultSummaryIndex)`.
+    ///
+    /// # Returns
+    /// * `Ok(T)` returned by `operation`, or `Err(VaultError)` when locked or hydration fails.
     pub(crate) fn with_summary_index<T>(
         &mut self,
         now: Instant,
@@ -2667,6 +3469,12 @@ impl Session {
 
     /// Incrementally updates `item_ids` in the unlocked summary index in `O(|item_ids|)` after a
     /// single-record mutation without rescanning `vault_items`.
+    ///
+    /// # Arguments
+    /// * `item_ids` - Slice of mutated item UUIDs (or empty when a standalone unattached file mutated).
+    ///
+    /// # Returns
+    /// * `()` after incrementally upserting/removing `item_ids` (or invalidating `summary_index` if multi-step).
     pub(crate) fn sync_summary_index_items(&mut self, item_ids: &[Uuid]) {
         let State::Unlocked {
             vault,
@@ -2706,6 +3514,12 @@ impl Session {
     }
 
     /// Incrementally removes `item_id` from the unlocked summary index in `O(1)`.
+    ///
+    /// # Arguments
+    /// * `item_id` - UUID of the permanently deleted item.
+    ///
+    /// # Returns
+    /// * `()` after removing `item_id` (or invalidating `summary_index` if epoch jumped).
     pub(crate) fn sync_summary_index_removed_item(&mut self, item_id: Uuid) {
         let State::Unlocked {
             vault,
@@ -2731,12 +3545,25 @@ impl Session {
     }
 
     /// Incrementally synchronizes personal and shared folder names in the unlocked summary index.
+    ///
+    /// # Arguments
+    /// * `deleted_personal_folder_id` - Optional deleted Personal Folder UUID to unfile immediately.
+    ///
+    /// # Returns
+    /// * `()` after refreshing folder maps on any hydrated summary index.
     pub(crate) fn sync_summary_index_folders(&mut self, deleted_personal_folder_id: Option<Uuid>) {
         self.sync_summary_index_folders_and_items(deleted_personal_folder_id, &[]);
     }
 
     /// Incrementally synchronizes personal/shared folder names and refreshes `updated_item_ids`
     /// (for example items unfiled during `DeletePersonalFolder`) in `O(|updated_item_ids|)`.
+    ///
+    /// # Arguments
+    /// * `deleted_personal_folder_id` - Optional deleted Personal Folder UUID.
+    /// * `updated_item_ids` - Slice of item UUIDs modified alongside the folder mutation.
+    ///
+    /// # Returns
+    /// * `()` after updating affected item summaries and folder maps (or clearing `summary_index` if stale).
     pub(crate) fn sync_summary_index_folders_and_items(
         &mut self,
         deleted_personal_folder_id: Option<Uuid>,
@@ -2781,6 +3608,14 @@ impl Session {
         index.sync_folders(&personal, &shared, deleted_personal_folder_id, epoch, dv);
     }
 
+    /// Returns the active or soft-locked SQLite `.vault` cache path and active on-disk `.key` paths
+    /// so import/export file handlers can reject overwriting live session files.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok((cache_vault_path, active_keyfile_paths))` when `Unlocked` or `SoftLocked`, or `Err(VaultError::AuthenticationFailed)` when `ColdLocked`.
     pub fn protected_paths(&mut self, now: Instant) -> Result<(PathBuf, Vec<PathBuf>), VaultError> {
         self.enforce_timeouts(now);
         match &self.state {
@@ -2801,16 +3636,38 @@ impl Session {
         }
     }
 
+    /// Returns the private SQLite `.vault` cache path of the `Unlocked` or `SoftLocked` session.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok(PathBuf)` pointing to `<state_dir>/vaults/<profile_id>.vault`, or `Err(VaultError::AuthenticationFailed)` when `ColdLocked`.
     pub fn current_vault_path(&mut self, now: Instant) -> Result<PathBuf, VaultError> {
         self.protected_paths(now).map(|(vault_path, _)| vault_path)
     }
 
+    /// Refreshes `last_activity` on an `Unlocked` session using `now` as the monotonic floor.
+    ///
+    /// # Arguments
+    /// * `now` - Monotonic [`Instant`] floor for the fresh activity stamp.
+    ///
+    /// # Returns
+    /// * `()` after updating `last_activity`.
     fn touch(&mut self, now: Instant) {
         if let State::Unlocked { last_activity, .. } = &mut self.state {
             *last_activity = SessionStamp::capture_fresh(now);
         }
     }
 
+    /// Drops the open `Vault`, its `DEK`, `HarvestMonitor`, and `VaultSummaryIndex`, promoting
+    /// any sealed `SoftCapsule` into `State::SoftLocked` (or falling back to `State::ColdLocked`).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after dropping unlocked vault state and installing `SoftLocked` (or `ColdLocked`).
     fn transition_to_soft_lock(&mut self) {
         let State::Unlocked {
             vault,
@@ -2838,6 +3695,16 @@ impl Session {
 }
 
 impl SoftCapsule {
+    /// Converts a sealed [`SoftCapsule`] into a `State::SoftLocked` variant with zero failed resume attempts.
+    ///
+    /// # Arguments
+    /// * `profile` - Active [`VaultProfileEntry`] preserved across soft lock.
+    /// * `unlocked_at` - Original [`SessionStamp`] when the session first unlocked (enforcing `hard_max_lifetime`).
+    /// * `hard_max_lifetime` - Fixed session lifetime ceiling (`Duration::ZERO` if disabled).
+    /// * `master_password_due_at_unix` - Periodic Master Password re-entry deadline in Unix seconds.
+    ///
+    /// # Returns
+    /// * `State::SoftLocked` holding the page-locked `seal_key` and `sealed_material`.
     fn into_soft_locked(
         self,
         profile: VaultProfileEntry,
@@ -2861,6 +3728,18 @@ impl SoftCapsule {
     }
 }
 
+/// Serializes `material`, pads it to a 512-byte block multiple, and seals it with a fresh 64 KiB
+/// page-pinned [`LockedKey`] under HKDF-SHA384 + AES-256-GCM bound to `slot_id`.
+///
+/// # Arguments
+/// * `material` - [`SoftMaterial`] credentials to encrypt in memory.
+/// * `slot_id` - Active unlock slot UUID bound into the AEAD AAD.
+/// * `yubikey_serial` - Optional YubiKey serial number preserved for resume.
+/// * `requires_yubikey` - Whether `slot_id` requires a YubiKey challenge on resume.
+/// * `active_keyfile_paths` - On-disk `.key` paths whose continued integrity is checked before resume.
+///
+/// # Returns
+/// * `Ok(SoftCapsule)` holding the page-locked seal key and padded ciphertext, or `Err(VaultError)`.
 fn seal_soft_material(
     material: &SoftMaterial,
     slot_id: Uuid,
@@ -2888,6 +3767,13 @@ fn seal_soft_material(
     })
 }
 
+/// Enforces non-empty Master Passwords bounded to [`MAX_MASTER_PASSWORD_BYTES`] (`1 MiB`) pre-KDF.
+///
+/// # Arguments
+/// * `password` - Candidate Master Password UTF-8 slice.
+///
+/// # Returns
+/// * `Ok(())` when `1..=MAX_MASTER_PASSWORD_BYTES` bytes long, or `Err(VaultError::Crypto)`.
 fn validate_master_password(password: &str) -> Result<(), VaultError> {
     if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_BYTES {
         return Err(VaultError::Crypto("invalid master password length"));
@@ -2895,6 +3781,13 @@ fn validate_master_password(password: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Builds the domain-separated AES-256-GCM AAD (`coyote:v1:cnsa2:daemon-softlock-aad: || FORMAT_VERSION_LE || slot_id`) for `SoftCapsule`.
+///
+/// # Arguments
+/// * `slot_id` - Unlock slot [`Uuid`] bound to the soft-lock capsule.
+///
+/// # Returns
+/// * `Vec<u8>` AAD byte vector.
 fn softlock_aad(slot_id: Uuid) -> Vec<u8> {
     let mut aad = Vec::with_capacity(SOFTLOCK_AAD.len() + 4 + 16);
     aad.extend_from_slice(SOFTLOCK_AAD);
@@ -2903,12 +3796,30 @@ fn softlock_aad(slot_id: Uuid) -> Vec<u8> {
     aad
 }
 
+/// Converts a [`SystemTime`] into signed Unix epoch seconds, returning `None` if before `UNIX_EPOCH` or overflowing `i64`.
+///
+/// # Arguments
+/// * `wall` - Wall-clock [`SystemTime`] to convert.
+///
+/// # Returns
+/// * `Some(i64)` Unix seconds, or `None`.
 fn wall_to_unix_seconds(wall: SystemTime) -> Option<i64> {
     wall.duration_since(SystemTime::UNIX_EPOCH)
         .ok()
         .and_then(|dur| i64::try_from(dur.as_secs()).ok())
 }
 
+/// Checks whether `limit` has elapsed since `earlier` across either monotonic time, forward wall-clock
+/// time (catching system sleep), or backward wall-clock skew exceeding [`MAX_CLOCK_BACKWARD_SKEW`].
+///
+/// # Arguments
+/// * `now_mono` - Current monotonic [`Instant`].
+/// * `now_wall` - Current wall-clock [`SystemTime`].
+/// * `earlier` - Reference [`SessionStamp`] (`unlocked_at` or `last_activity`).
+/// * `limit` - Maximum permitted elapsed [`Duration`].
+///
+/// # Returns
+/// * `true` if `limit` expired or excessive backward clock skew occurred; `false` otherwise.
 fn stamp_expired(
     now_mono: Instant,
     now_wall: SystemTime,

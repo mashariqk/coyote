@@ -3,7 +3,10 @@
 
 //! Hardened KeePassXC (`.kdbx` v3.1 / v4.x) importer for `coyoted` IPC and desktop workflows.
 //!
-//! Security & DoS-resistance invariants:
+//! Architectural boundary & DoS-resistance invariants:
+//! - Exposes [`prepare_kdbx_from_path`] so untrusted `.kdbx` decryption and XML parsing can execute
+//!   inside an isolated out-of-process worker without holding an open [`Vault`] or DEK, while
+//!   zeroizing source archive and optional keyfile buffers on drop.
 //! - Pre-validates outer `.kdbx` binary headers (`VariantDictionary` Argon2d/Argon2id memory,
 //!   iteration, parallelism, and AES-KDF round bounds) **before** invoking `keepass::Database::open`
 //!   so crafted `.kdbx` archives cannot trigger pre-authentication CPU or memory exhaustion.
@@ -114,6 +117,7 @@ mod imp {
         0x38,
     ];
 
+    /// Tracks existing and newly planned Personal Folders keyed by ASCII-lowercased folder name.
     struct FolderState {
         existing_by_lower: BTreeMap<String, Uuid>,
         planned_by_lower: BTreeMap<String, Uuid>,
@@ -121,6 +125,13 @@ mod imp {
     }
 
     impl FolderState {
+        /// Seeds a [`FolderState`] index from the vault's currently existing Personal Folders.
+        ///
+        /// # Arguments
+        /// * `existing_folders` - Slice of `(folder_id, name)` pairs already present in the target vault.
+        ///
+        /// # Returns
+        /// * Initialized [`FolderState`] with empty planned creation list.
         fn from_existing(existing_folders: &[(Uuid, String)]) -> Self {
             let mut existing_by_lower = BTreeMap::new();
             for (folder_id, name) in existing_folders {
@@ -133,6 +144,14 @@ mod imp {
             }
         }
 
+        /// Sanitizes and validates `raw_group_path`, reusing an existing or planned Personal Folder
+        /// UUID case-insensitively or scheduling a new folder UUID for atomic creation.
+        ///
+        /// # Arguments
+        /// * `raw_group_path` - Slash-joined KeePass group hierarchy name.
+        ///
+        /// # Returns
+        /// * `Ok(Some(Uuid))` for the resolved/planned Personal Folder, `Ok(None)` when blank, or `Err(VaultError)` if folder name validation fails.
         fn resolve_or_plan(&mut self, raw_group_path: &str) -> Result<Option<Uuid>, VaultError> {
             let cleaned = sanitize_single_line(raw_group_path);
             if cleaned.is_empty() {
@@ -162,6 +181,7 @@ mod imp {
         }
     }
 
+    /// Mutable traversal state accumulating converted items, planned folders, attachment byte totals, and report counters.
     struct ImportAccumulator {
         entries: Vec<PreparedImportEntry>,
         folders: FolderState,
@@ -171,6 +191,17 @@ mod imp {
         updated_at_unix: i64,
     }
 
+    /// Validates, opens, and converts a `.kdbx` v3.1 / v4.x database into prepared folders, entries, and summary metrics.
+    ///
+    /// # Arguments
+    /// * `existing_folders` - Existing `(folder_id, name)` Personal Folders in the target vault.
+    /// * `kdbx_path` - Filesystem path to the regular `.kdbx` archive (`<= 256 MiB`).
+    /// * `kdbx_password` - Optional KDBX master password (`None` or `Some("")` for keyfile-only/empty-password databases).
+    /// * `kdbx_keyfile` - Optional path to a regular KDBX keyfile (`<= 256 MiB`).
+    /// * `options` - [`KdbxImportOptions`] controlling recycle-bin inclusion, folder creation, and dry-run mode.
+    ///
+    /// # Returns
+    /// * `Ok(PreparedKdbxOutput)` containing planned folders, prepared records/attachments (empty on `dry_run`), and [`KdbxImportReport`], or `Err(VaultError)` on I/O, header KDF ceiling, or authentication failure.
     pub(super) fn prepare_import(
         existing_folders: &[(Uuid, String)],
         kdbx_path: &Path,
@@ -239,6 +270,18 @@ mod imp {
         }
     }
 
+    /// Reads existing Personal Folders from `vault`, prepares the `.kdbx` import, and commits all
+    /// folders and entries atomically when `options.dry_run` is `false`.
+    ///
+    /// # Arguments
+    /// * `vault` - Unlocked mutable [`Vault`] receiving the imported folders, items, and attachments.
+    /// * `kdbx_path` - Path to the `.kdbx` archive on disk.
+    /// * `kdbx_password` - Optional `.kdbx` archive password.
+    /// * `kdbx_keyfile` - Optional `.kdbx` keyfile path.
+    /// * `options` - [`KdbxImportOptions`] controlling recycle-bin handling, group folders, and dry-run mode.
+    ///
+    /// # Returns
+    /// * `Ok(KdbxImportReport)` summarizing imported or previewed counts, or `Err(VaultError)` on failure.
     pub(super) fn run_import(
         vault: &mut Vault,
         kdbx_path: &Path,
@@ -259,12 +302,28 @@ mod imp {
         Ok(report)
     }
 
+    /// Constructs a descriptive non-session [`VaultError::Crypto`] for `.kdbx` credential or format errors
+    /// so callers never misinterpret a wrong external archive password as a Coyote unlock failure.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * [`VaultError::Crypto`] describing `.kdbx` authentication or parsing failure.
     fn invalid_kdbx_credentials() -> VaultError {
         VaultError::Crypto(
             "KeePass (.kdbx) authentication or parsing failed — check the archive password and optional keyfile",
         )
     }
 
+    /// Opens and reads a regular non-symlink file up to [`MAX_KDBX_BYTES`] (`256 MiB`) into a
+    /// [`Zeroizing`] buffer while verifying Unix `(dev, ino)` consistency across `symlink_metadata` and `open`.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the `.kdbx` archive or keyfile.
+    ///
+    /// # Returns
+    /// * `Ok(Zeroizing<Vec<u8>>)` containing the bounded file contents, or `Err(VaultError)` if empty, oversized, a symlink, or swapped mid-open.
     fn read_bounded_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         let pre_metadata = std::fs::symlink_metadata(path)?;
         validate_file_metadata(&pre_metadata)?;
@@ -291,6 +350,13 @@ mod imp {
         Ok(bytes)
     }
 
+    /// Enforces that `metadata` describes a non-empty regular non-symlink file at most [`MAX_KDBX_BYTES`] long.
+    ///
+    /// # Arguments
+    /// * `metadata` - Filesystem metadata captured via `symlink_metadata` or an open file handle.
+    ///
+    /// # Returns
+    /// * `Ok(())` when valid, or `Err(VaultError::Crypto)` if a symlink, directory/special file, empty, or oversized.
     fn validate_file_metadata(metadata: &std::fs::Metadata) -> Result<(), VaultError> {
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(VaultError::Crypto(
@@ -305,21 +371,50 @@ mod imp {
         Ok(())
     }
 
+    /// Decodes an exact 2-byte slice as a little-endian `u16`.
+    ///
+    /// # Arguments
+    /// * `slice` - Candidate 2-byte slice.
+    ///
+    /// # Returns
+    /// * `Some(u16)` when `slice.len() == 2`, or `None`.
     fn read_le_u16(slice: &[u8]) -> Option<u16> {
         let pair: [u8; 2] = slice.try_into().ok()?;
         Some(u16::from_le_bytes(pair))
     }
 
+    /// Decodes an exact 4-byte slice as a little-endian `u32`.
+    ///
+    /// # Arguments
+    /// * `slice` - Candidate 4-byte slice.
+    ///
+    /// # Returns
+    /// * `Some(u32)` when `slice.len() == 4`, or `None`.
     fn read_le_u32(slice: &[u8]) -> Option<u32> {
         let quad: [u8; 4] = slice.try_into().ok()?;
         Some(u32::from_le_bytes(quad))
     }
 
+    /// Decodes an exact 8-byte slice as a little-endian `u64`.
+    ///
+    /// # Arguments
+    /// * `slice` - Candidate 8-byte slice.
+    ///
+    /// # Returns
+    /// * `Some(u64)` when `slice.len() == 8`, or `None`.
     fn read_le_u64(slice: &[u8]) -> Option<u64> {
         let oct: [u8; 8] = slice.try_into().ok()?;
         Some(u64::from_le_bytes(oct))
     }
 
+    /// Pre-parses and bounds-checks the unauthenticated outer `.kdbx` v3 or v4 binary header
+    /// before passing bytes to `keepass::Database::open`.
+    ///
+    /// # Arguments
+    /// * `bytes` - Raw `.kdbx` archive bytes read from disk.
+    ///
+    /// # Returns
+    /// * `Ok(())` when magic bytes, major version (`3` or `4`), header field bounds, and KDF cost ceilings pass, or `Err(VaultError::Crypto)`.
     fn validate_kdbx_outer_header(bytes: &[u8]) -> Result<(), VaultError> {
         if bytes.len() < 12
             || bytes.get(..4) != Some(KDBX_SIG_PRIMARY.as_slice())
@@ -428,6 +523,14 @@ mod imp {
         }
     }
 
+    /// Parses a KDBX v4 `VariantDictionary` KDF payload and enforces memory (`<= 1 GiB`),
+    /// iterations (`<= 64`), parallelism (`<= 64`), combined Argon2 work-factor, and AES-KDF round ceilings.
+    ///
+    /// # Arguments
+    /// * `dict` - Raw KDBX v4 outer-header field `11` (`VariantDictionary`) byte slice.
+    ///
+    /// # Returns
+    /// * `Ok(())` when the KDF algorithm UUID is recognized and all cost parameters sit within DoS ceilings, or `Err(VaultError::Crypto)`.
     fn validate_kdbx4_kdf_parameters(dict: &[u8]) -> Result<(), VaultError> {
         let version = dict
             .get(..2)
@@ -545,6 +648,13 @@ mod imp {
         ))
     }
 
+    /// Captures the current system wall-clock time as Unix seconds for imported item timestamps.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Ok(i64)` Unix timestamp in seconds, or `Err(VaultError::Crypto)` if the system clock precedes the Unix epoch or overflows `i64`.
     fn current_unix_time() -> Result<i64, VaultError> {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -553,6 +663,14 @@ mod imp {
         i64::try_from(seconds).map_err(|_| VaultError::Crypto("system timestamp overflow"))
     }
 
+    /// Recursively counts entries under a skipped KeePass recycle-bin subtree while enforcing [`MAX_KDBX_GROUP_DEPTH`].
+    ///
+    /// # Arguments
+    /// * `group` - KeePass group subtree being tallied.
+    /// * `depth` - Current 0-based group recursion depth.
+    ///
+    /// # Returns
+    /// * `Ok(usize)` total entry count inside `group` and its descendants, or `Err(VaultError::Crypto)` if `depth` exceeds 64.
     fn count_entries(group: &keepass::db::GroupRef<'_>, depth: usize) -> Result<usize, VaultError> {
         if depth > MAX_KDBX_GROUP_DEPTH {
             return Err(VaultError::Crypto(
@@ -566,6 +684,20 @@ mod imp {
         Ok(total)
     }
 
+    /// Walks a KeePass group hierarchy depth-first, planning Personal Folders, mapping entries into
+    /// validated [`VaultRecord`]s, and extracting bounded attachments into `acc`.
+    ///
+    /// # Arguments
+    /// * `group` - Current KeePass group node.
+    /// * `parent_path` - Slash-separated sanitized ancestor group path.
+    /// * `is_root` - `true` for the top-level database root group (whose name is omitted from folder paths).
+    /// * `in_recycle_bin` - `true` when an ancestor group matched the database recycle-bin UUID.
+    /// * `depth` - Current recursion depth checked against [`MAX_KDBX_GROUP_DEPTH`] (`64`).
+    /// * `recycle_bin` - Optional UUID of the database's configured recycle-bin group.
+    /// * `acc` - Mutable [`ImportAccumulator`] collecting folders, prepared entries, attachments, and report counts.
+    ///
+    /// # Returns
+    /// * `Ok(())` when the subtree is converted within all depth, item (`131,072`), and attachment (`256 MiB`) limits, or `Err(VaultError)`.
     fn visit_group(
         group: &keepass::db::GroupRef<'_>,
         parent_path: &str,
@@ -688,6 +820,14 @@ mod imp {
         Ok(())
     }
 
+    /// Extracts and validates an `otpauth://` or Base32 TOTP configuration from KeePassXC (`otp`,
+    /// `TOTP Seed` + `TOTP Settings`) or KeePass 2 (`TimeOtp-*`) entry attributes.
+    ///
+    /// # Arguments
+    /// * `entry` - KeePass entry whose custom string fields are inspected.
+    ///
+    /// # Returns
+    /// * `(Option<String>, Vec<&'static str>)` pairing any validated TOTP URI/secret with the list of consumed attribute keys.
     fn extract_totp(entry: &keepass::db::Entry) -> (Option<String>, Vec<&'static str>) {
         if let Some(value) = entry.get("otp") {
             let candidate = sanitize_single_line(value);
@@ -781,6 +921,13 @@ mod imp {
         }
     }
 
+    /// Replaces control and Unicode bidi-override characters with ASCII spaces and trims outer whitespace.
+    ///
+    /// # Arguments
+    /// * `raw` - Untrusted single-line string from a `.kdbx` field.
+    ///
+    /// # Returns
+    /// * Sanitized, trimmed single-line `String`.
     fn sanitize_single_line(raw: &str) -> String {
         raw.chars()
             .map(|character| {
@@ -795,6 +942,13 @@ mod imp {
             .to_owned()
     }
 
+    /// Replaces control and Unicode bidi-override characters in a username with spaces without trimming intentional edges.
+    ///
+    /// # Arguments
+    /// * `raw` - Raw KeePass `UserName` field string.
+    ///
+    /// # Returns
+    /// * Sanitized username `String`.
     fn sanitize_username(raw: &str) -> String {
         raw.chars()
             .map(|character| {
@@ -807,6 +961,15 @@ mod imp {
             .collect()
     }
 
+    /// Normalizes CRLF/CR line endings to `\n`, replaces other control/bidi characters (including tabs)
+    /// with spaces, caps output at `max_chars` scalar values, and trims outer whitespace.
+    ///
+    /// # Arguments
+    /// * `raw` - Multiline text (such as an OpenSSH key or API scope) to sanitize.
+    /// * `max_chars` - Maximum Unicode scalar count retained.
+    ///
+    /// # Returns
+    /// * Normalized multiline `String`.
     fn sanitize_multiline_no_tabs(raw: &str, max_chars: usize) -> String {
         let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
         let mut chars = raw.chars().peekable();
@@ -831,6 +994,15 @@ mod imp {
         out.trim().to_owned()
     }
 
+    /// Appends normalized multiline notes text into `out`, preserving `\n` and `\t` while scrubbing
+    /// CRLF and other control or bidi characters.
+    ///
+    /// # Arguments
+    /// * `raw` - Source multiline note string.
+    /// * `out` - Destination buffer (typically wrapped in [`Zeroizing`]) receiving sanitized characters.
+    ///
+    /// # Returns
+    /// * `()` after appending sanitized text to `out`.
     fn normalize_notes_multiline(raw: &str, out: &mut String) {
         let mut characters = raw.chars().peekable();
         while let Some(character) = characters.next() {
@@ -850,6 +1022,15 @@ mod imp {
         }
     }
 
+    /// Truncates `value` to at most `max_chars` Unicode scalar values, incrementing `truncated_fields` when clamped.
+    ///
+    /// # Arguments
+    /// * `value` - Sanitized string to bound.
+    /// * `max_chars` - Maximum allowed character count.
+    /// * `truncated_fields` - Report counter incremented if `value` exceeded `max_chars`.
+    ///
+    /// # Returns
+    /// * Original or truncated `String`.
     fn clamp_chars(value: String, max_chars: usize, truncated_fields: &mut usize) -> String {
         if value.chars().count() <= max_chars {
             value
@@ -859,6 +1040,14 @@ mod imp {
         }
     }
 
+    /// Clamps a password string on a valid UTF-8 boundary to `MAX_ITEM_PASSWORD_BYTES`, incrementing `truncated_fields` if truncated.
+    ///
+    /// # Arguments
+    /// * `raw` - Raw password string from a KeePass entry.
+    /// * `truncated_fields` - Report counter incremented if `raw.len()` exceeds `MAX_ITEM_PASSWORD_BYTES`.
+    ///
+    /// # Returns
+    /// * Bounded UTF-8 password `String`.
     fn clamp_password(raw: &str, truncated_fields: &mut usize) -> String {
         if raw.len() <= MAX_ITEM_PASSWORD_BYTES {
             return raw.to_owned();
@@ -871,6 +1060,16 @@ mod imp {
         raw.get(..end).unwrap_or_default().to_owned()
     }
 
+    /// Reads, sanitizes, and clamps an optional single-line custom string attribute from `entry`.
+    ///
+    /// # Arguments
+    /// * `entry` - KeePass entry to read `key` from.
+    /// * `key` - Attribute key name.
+    /// * `max_chars` - Maximum character length before truncation.
+    /// * `truncated_fields` - Counter incremented when truncation occurs.
+    ///
+    /// # Returns
+    /// * `Some(String)` when present and non-empty after sanitization, or `None`.
     fn optional_clamped(
         entry: &keepass::db::Entry,
         key: &str,
@@ -885,6 +1084,13 @@ mod imp {
         }
     }
 
+    /// Parses `"MM/YY"`, `"MM/YYYY"`, `"YYYY-MM"`, or `"YYYY/MM"` payment card expiry strings into `(month, year)`.
+    ///
+    /// # Arguments
+    /// * `raw` - Optional raw expiry attribute value.
+    ///
+    /// # Returns
+    /// * `(Some(month), Some(year))` when within `1..=12` and `2000..=2200`, or `(None, None)`.
     fn parse_card_expiry(raw: Option<&str>) -> (Option<u8>, Option<u16>) {
         let Some(raw) = raw else {
             return (None, None);
@@ -916,6 +1122,13 @@ mod imp {
         (None, None)
     }
 
+    /// Extracts deduplicated sanitized tags (up to `MAX_TAGS_PER_ITEM`) and detects `"favorite"` tag markers.
+    ///
+    /// # Arguments
+    /// * `entry` - KeePass entry whose `tags` list (semicolon or comma separated) is parsed.
+    ///
+    /// # Returns
+    /// * `(tags, is_favorite)` tuple.
     fn extract_tags_and_favorite(entry: &keepass::db::Entry) -> (Vec<String>, bool) {
         let mut tags = Vec::new();
         let mut favorite = false;
@@ -943,6 +1156,15 @@ mod imp {
         (tags, favorite)
     }
 
+    /// Extracts up to `MAX_PASSWORD_HISTORY` distinct non-empty historical passwords from `entry.history`.
+    ///
+    /// # Arguments
+    /// * `entry` - KeePass entry whose embedded history snapshots are inspected.
+    /// * `current_password` - Active entry password excluded from historical duplicates.
+    /// * `fallback_unix` - Unix timestamp assigned to imported history records.
+    ///
+    /// # Returns
+    /// * Normalized `Vec<PasswordHistoryEntry>`.
     fn extract_password_history(
         entry: &keepass::db::Entry,
         current_password: &str,
@@ -974,6 +1196,19 @@ mod imp {
         normalize_password_history(entries)
     }
 
+    /// Maps a single KeePass [`keepass::db::Entry`] (including Coyote round-trip `CoyoteType` metadata,
+    /// TOTP attributes, protected/unprotected custom fields, tags, and history) into a [`VaultRecord`].
+    ///
+    /// # Arguments
+    /// * `entry` - Source KeePass entry to convert.
+    /// * `group_prefix` - Optional group path prepended to `title` when `create_group_folders` is disabled.
+    /// * `personal_folder_id` - Optional target Personal Folder UUID.
+    /// * `in_recycle_bin` - Whether the entry resides inside the recycle bin (marking `trashed_at_unix`).
+    /// * `updated_at_unix` - Import timestamp assigned to `updated_at_unix` (and `trashed_at_unix` when trashed).
+    /// * `truncated_fields` - Mutable counter incremented whenever a field or custom-field list is clamped.
+    ///
+    /// # Returns
+    /// * Constructed `RecordKind::Real` [`VaultRecord`] ready for `validate_real_payload()`.
     fn map_entry(
         entry: &keepass::db::Entry,
         group_prefix: &str,
@@ -1269,6 +1504,16 @@ mod imp {
 }
 
 /// Validates and parses a KeePassXC `.kdbx` v3.1 / v4.x database without holding an open [`Vault`].
+///
+/// # Arguments
+/// * `existing_folders` - Existing `(folder_id, name)` Personal Folders in the destination vault.
+/// * `kdbx_path` - Path to the regular `.kdbx` archive file (`<= 256 MiB`).
+/// * `kdbx_password` - Optional KDBX archive password.
+/// * `kdbx_keyfile` - Optional KDBX keyfile path (`<= 256 MiB`).
+/// * `options` - [`KdbxImportOptions`] controlling recycle-bin inclusion, group folders, and dry-run mode.
+///
+/// # Returns
+/// * `Ok(PreparedKdbxOutput)` containing planned folders, prepared records/attachments, and [`KdbxImportReport`], or `Err(VaultError)` if disabled at compile time or if header/credential validation fails.
 pub fn prepare_kdbx_from_path(
     existing_folders: &[(Uuid, String)],
     kdbx_path: &Path,
@@ -1302,6 +1547,16 @@ pub fn prepare_kdbx_from_path(
 }
 
 /// Validates and imports (or dry-run previews) a KeePassXC `.kdbx` v3.1 / v4.x database into `vault`.
+///
+/// # Arguments
+/// * `vault` - Mutable unlocked [`Vault`] receiving imported folders, records, and attachments.
+/// * `kdbx_path` - Path to the regular `.kdbx` archive file (`<= 256 MiB`).
+/// * `kdbx_password` - Optional KDBX archive password.
+/// * `kdbx_keyfile` - Optional KDBX keyfile path (`<= 256 MiB`).
+/// * `options` - [`KdbxImportOptions`] controlling recycle-bin inclusion, group folders, and dry-run mode.
+///
+/// # Returns
+/// * `Ok(KdbxImportReport)` summarizing imported or previewed counts, or `Err(VaultError)` on feature unavailability, credential/header rejection, or SQLite failure.
 pub fn import_kdbx_from_path(
     vault: &mut Vault,
     kdbx_path: &Path,

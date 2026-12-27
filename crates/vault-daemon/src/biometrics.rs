@@ -11,6 +11,18 @@
 //!
 //! Compromising either half alone cannot unwrap the vault's `DEK`, and Emergency Distress PIN
 //! execution destroys both halves simultaneously.
+//!
+//! Platform verification and trust boundaries:
+//! - **macOS (`macos-touch-id`):** Extracts and SHA-384 digest-verifies the embedded ad-hoc signed
+//!   LocalAuthentication helper bundle inside `0700` `state_dir/macos-auth/` before prompting for
+//!   Touch ID, and stores the OS secret half in the macOS Keychain via `/usr/bin/security -i`.
+//! - **Windows (`windows-hello`):** Signs a random 32-byte challenge through WinRT
+//!   `KeyCredentialManager` (Windows Hello) and protects the OS secret half under `CurrentUser`
+//!   DPAPI (`state_dir/biometrics/<slot_id>.dpapi`) with slot-bound entropy.
+//! - **Linux (`linux-secret-service`):** Verifies presence via root-owned `fprintd-verify` or
+//!   `pkcheck` Polkit user interaction and stores the OS secret half in D-Bus Secret Service.
+//! - Biometric slots never store the human Master Password, and biometric Step-Up operations
+//!   cryptographically re-derive and verify the slot's `DEK` rather than trusting bare presence.
 
 use std::{
     collections::BTreeMap,
@@ -36,19 +48,81 @@ use secrecy::SecretString;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// Subdirectory inside `state_dir` holding private `0600` `.bio` split-key files and Windows `.dpapi` blobs.
 const BIOMETRIC_DIRECTORY: &str = "biometrics";
+/// File extension for device-local biometric split-key files (`<slot_id>.bio`).
 const BIOMETRIC_SUFFIX: &str = "bio";
+/// Maximum allowed Unicode scalar character length for a user-supplied biometric device label.
 const MAX_BIOMETRIC_DEVICE_LABEL_CHARS: usize = 54;
 
+/// Cross-platform abstraction over OS biometric user-presence prompts and OS-held 32-byte
+/// biometric slot secrets.
 pub trait BiometricProvider: Send + Sync {
+    /// Returns the static identifier of the active biometric backend (e.g. `"macos-touch-id"`,
+    /// `"windows-hello"`, `"linux-secret-service"`, `"simulated-biometric"`, or `"unavailable"`).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// A `'static` string naming the biometric provider backend.
     fn backend_name(&self) -> &'static str;
+
+    /// Reports whether biometric hardware/policy verification and OS secret storage are currently
+    /// available on this machine.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `true` if biometric enrollment and unlock are supported; `false` otherwise.
     fn is_available(&self) -> bool;
+
+    /// Prompts the user for live biometric or OS-policy presence verification using `reason`.
+    ///
+    /// # Arguments
+    /// * `reason` - Human-readable action phrase displayed in the OS biometric prompt.
+    ///
+    /// # Returns
+    /// `Ok(())` when the user completes biometric verification, or
+    /// `VaultError::AuthenticationFailed` if cancelled, denied, timed out, or unavailable.
     fn verify_presence(&self, reason: &str) -> Result<(), VaultError>;
+
+    /// Persists the 32-byte OS half of a biometric unlock slot's split secret under `slot_id` and
+    /// verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID identifying the enrolled biometric slot.
+    /// * `secret` - Raw 256-bit (`[u8; 32]`) OS split-secret half.
+    ///
+    /// # Returns
+    /// `Ok(())` once persisted and verified, or a `VaultError` on storage or read-back failure.
     fn store_biometric_secret(&self, slot_id: &Uuid, secret: &[u8; 32]) -> Result<(), VaultError>;
+
+    /// Verifies live biometric presence for `reason` and loads the 32-byte OS split-secret half
+    /// for `slot_id` into page-locked memory.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID whose OS split-secret half is requested.
+    /// * `reason` - Human-readable action phrase displayed in the OS biometric prompt.
+    ///
+    /// # Returns
+    /// `Ok(LockedKey)` containing the 32-byte OS split secret, or `VaultError::AuthenticationFailed`
+    /// (or `VaultError::MemoryLock`) if presence fails or the secret is missing/corrupt.
     fn load_biometric_secret(&self, slot_id: &Uuid, reason: &str) -> Result<LockedKey, VaultError>;
+
+    /// Deletes the OS-stored 32-byte biometric split-secret half associated with `slot_id`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID whose OS biometric secret must be destroyed.
+    ///
+    /// # Returns
+    /// `Ok(())` when deleted, or a `VaultError` if the OS credential store rejects deletion.
     fn delete_biometric_secret(&self, slot_id: &Uuid) -> Result<(), VaultError>;
 }
 
+/// Production `BiometricProvider` dispatching to macOS Touch ID, Windows Hello, or Linux
+/// `fprintd`/Polkit + Secret Service with a 60-second availability cache.
 pub struct SystemBiometricProvider {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     state_dir: PathBuf,
@@ -56,6 +130,14 @@ pub struct SystemBiometricProvider {
 }
 
 impl SystemBiometricProvider {
+    /// Creates a `SystemBiometricProvider` rooted at `state_dir` with an empty availability cache.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory for staging the macOS Touch ID helper
+    ///   and storing Windows Hello DPAPI blobs.
+    ///
+    /// # Returns
+    /// A new `SystemBiometricProvider` instance.
     pub fn new(state_dir: PathBuf) -> Self {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         drop(state_dir);
@@ -67,13 +149,30 @@ impl SystemBiometricProvider {
     }
 }
 
+/// Time-to-live (`60s`) for cached platform biometric availability probes so repeated status queries
+/// spawn zero background helper processes while still re-verifying macOS helper integrity.
 const BIOMETRIC_AVAILABILITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl BiometricProvider for SystemBiometricProvider {
+    /// Returns the compile-time platform biometric backend identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"macos-touch-id"`, `"windows-hello"`, `"linux-secret-service"`, or `"unavailable"`.
     fn backend_name(&self) -> &'static str {
         platform::backend_name()
     }
 
+    /// Checks whether the platform biometric subsystem is available, verifying/repairing the
+    /// embedded macOS Touch ID helper first on macOS and caching the hardware probe for 60 seconds.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `true` when the OS biometric backend is operational; `false` otherwise.
     fn is_available(&self) -> bool {
         #[cfg(target_os = "macos")]
         if platform::ensure_helper(&self.state_dir).is_err() {
@@ -96,6 +195,14 @@ impl BiometricProvider for SystemBiometricProvider {
         available
     }
 
+    /// Prompts for live biometric presence using the active platform provider.
+    ///
+    /// # Arguments
+    /// * `reason` - Human-readable prompt reason sanitized before display.
+    ///
+    /// # Returns
+    /// `Ok(())` when presence verification succeeds, or `VaultError::AuthenticationFailed` on
+    /// denial, cancellation, or error.
     fn verify_presence(&self, reason: &str) -> Result<(), VaultError> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         return platform::verify_presence(&self.state_dir, reason);
@@ -103,6 +210,15 @@ impl BiometricProvider for SystemBiometricProvider {
         platform::verify_presence(reason)
     }
 
+    /// Stores the 32-byte OS split-secret half for `slot_id` in the platform credential store and
+    /// verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Enrolled biometric unlock slot UUID.
+    /// * `secret` - Raw 32-byte OS split-secret bytes.
+    ///
+    /// # Returns
+    /// `Ok(())` once persisted and verified, or a `VaultError` on failure.
     fn store_biometric_secret(&self, slot_id: &Uuid, secret: &[u8; 32]) -> Result<(), VaultError> {
         #[cfg(target_os = "windows")]
         return platform::store_biometric_secret_at(&self.state_dir, slot_id, secret);
@@ -110,6 +226,16 @@ impl BiometricProvider for SystemBiometricProvider {
         platform::store_biometric_secret(slot_id, secret)
     }
 
+    /// Prompts for live biometric presence and loads the 32-byte OS split-secret half for
+    /// `slot_id` into a page-locked `LockedKey`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Enrolled biometric unlock slot UUID.
+    /// * `reason` - Human-readable prompt reason displayed during presence verification.
+    ///
+    /// # Returns
+    /// `Ok(LockedKey)` containing the 32-byte OS secret, or a `VaultError` if presence verification
+    /// or secret retrieval fails.
     fn load_biometric_secret(&self, slot_id: &Uuid, reason: &str) -> Result<LockedKey, VaultError> {
         self.verify_presence(reason)?;
         #[cfg(target_os = "windows")]
@@ -118,6 +244,13 @@ impl BiometricProvider for SystemBiometricProvider {
         platform::load_biometric_secret(slot_id)
     }
 
+    /// Deletes the OS-held biometric split-secret half for `slot_id` from the platform store.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Biometric unlock slot UUID to delete.
+    ///
+    /// # Returns
+    /// `Ok(())` when deleted, or a `VaultError` if removal fails.
     fn delete_biometric_secret(&self, slot_id: &Uuid) -> Result<(), VaultError> {
         #[cfg(target_os = "windows")]
         return platform::delete_biometric_secret(&self.state_dir, slot_id);
@@ -126,6 +259,8 @@ impl BiometricProvider for SystemBiometricProvider {
     }
 }
 
+/// Deterministic in-memory `BiometricProvider` recording presence prompts, stored page-locked
+/// secrets, and configurable denial/deletion faults for automated tests.
 pub struct SimulatedBiometricProvider {
     secrets: Mutex<BTreeMap<Uuid, LockedKey>>,
     available: AtomicBool,
@@ -136,6 +271,14 @@ pub struct SimulatedBiometricProvider {
 }
 
 impl SimulatedBiometricProvider {
+    /// Creates an initially available and authorized `SimulatedBiometricProvider` with zero stored
+    /// secrets.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// A new `SimulatedBiometricProvider`.
     pub fn new() -> Self {
         Self {
             secrets: Mutex::new(BTreeMap::new()),
@@ -147,30 +290,80 @@ impl SimulatedBiometricProvider {
         }
     }
 
+    /// Sets whether simulated biometric hardware is reported as available.
+    ///
+    /// # Arguments
+    /// * `available` - `true` to report biometric support; `false` to simulate unsupported hardware.
+    ///
+    /// # Returns
+    /// `()` after updating the atomic availability flag.
     pub fn set_available(&self, available: bool) {
         self.available.store(available, Ordering::SeqCst);
     }
 
+    /// Sets whether simulated biometric presence checks succeed (`true`) or fail closed (`false`).
+    ///
+    /// # Arguments
+    /// * `allowed` - `true` to approve presence prompts; `false` to simulate user cancellation or mismatch.
+    ///
+    /// # Returns
+    /// `()` after updating the atomic authorization flag.
     pub fn set_allowed(&self, allowed: bool) {
         self.allowed.store(allowed, Ordering::SeqCst);
     }
 
+    /// Sets whether `delete_biometric_secret` is permitted (`true`) or injects a failure (`false`).
+    ///
+    /// # Arguments
+    /// * `allowed` - `true` to allow secret deletion; `false` to simulate an OS deletion error.
+    ///
+    /// # Returns
+    /// `()` after updating the deletion fault-injection flag.
     pub fn set_deletion_allowed(&self, allowed: bool) {
         self.deletion_allowed.store(allowed, Ordering::SeqCst);
     }
 
+    /// Returns the cumulative count of `verify_presence` invocations observed on this provider.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// Total number of presence verification attempts recorded so far.
     pub fn presence_calls(&self) -> usize {
         self.presence_calls.load(Ordering::SeqCst)
     }
 
+    /// Returns the cumulative count of successful `store_biometric_secret` operations.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// Total number of completed biometric secret stores.
     pub fn successful_stores(&self) -> usize {
         self.successful_stores.load(Ordering::SeqCst)
     }
 
+    /// Returns the current number of active biometric slot secrets stored in memory.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// Number of currently enrolled biometric slot secrets (`0` if poisoned).
     pub fn stored_secret_count(&self) -> usize {
         self.secrets.lock().map_or(0, |secrets| secrets.len())
     }
 
+    /// Verifies the slot-separation security invariant that no stored biometric secret equals
+    /// `human_password`.
+    ///
+    /// # Arguments
+    /// * `human_password` - Human Master Password string checked against every stored secret.
+    ///
+    /// # Returns
+    /// `true` when every stored biometric secret differs from `human_password`; `false` otherwise.
     pub fn stores_only_device_secrets(&self, human_password: &str) -> bool {
         let human = human_password.as_bytes();
         self.secrets.lock().is_ok_and(|secrets| {
@@ -182,20 +375,48 @@ impl SimulatedBiometricProvider {
 }
 
 impl Default for SimulatedBiometricProvider {
+    /// Constructs a default `SimulatedBiometricProvider` via `Self::new()`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// A fresh `SimulatedBiometricProvider`.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl BiometricProvider for SimulatedBiometricProvider {
+    /// Returns `"simulated-biometric"` as the simulated backend identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"simulated-biometric"`.
     fn backend_name(&self) -> &'static str {
         "simulated-biometric"
     }
 
+    /// Reports the current simulated hardware availability toggle.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `true` when simulated availability is enabled; `false` otherwise.
     fn is_available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
     }
 
+    /// Increments `presence_calls` and succeeds only when both `available` and `allowed` are `true`.
+    ///
+    /// # Arguments
+    /// * `_reason` - Prompt reason string (recorded via call count).
+    ///
+    /// # Returns
+    /// `Ok(())` when available and allowed, or `VaultError::AuthenticationFailed` otherwise.
     fn verify_presence(&self, _reason: &str) -> Result<(), VaultError> {
         self.presence_calls.fetch_add(1, Ordering::SeqCst);
         if self.is_available() && self.allowed.load(Ordering::SeqCst) {
@@ -205,6 +426,15 @@ impl BiometricProvider for SimulatedBiometricProvider {
         }
     }
 
+    /// Verifies simulated presence and stores a page-locked copy of `secret` under `slot_id`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Biometric unlock slot UUID.
+    /// * `secret` - Raw 32-byte OS split-secret half.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored in `LockedKey` memory, or a `VaultError` if presence or memory locking
+    /// fails.
     fn store_biometric_secret(&self, slot_id: &Uuid, secret: &[u8; 32]) -> Result<(), VaultError> {
         self.verify_presence("Store Coyote biometric device secret")?;
         let mut copied = Zeroizing::new(*secret);
@@ -218,6 +448,15 @@ impl BiometricProvider for SimulatedBiometricProvider {
         Ok(())
     }
 
+    /// Verifies simulated presence and clones the stored `LockedKey` for `slot_id`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Biometric unlock slot UUID.
+    /// * `reason` - Human-readable prompt reason forwarded to `verify_presence`.
+    ///
+    /// # Returns
+    /// `Ok(LockedKey)` containing the 32-byte simulated OS secret, or
+    /// `VaultError::AuthenticationFailed` if presence fails or `slot_id` is absent.
     fn load_biometric_secret(&self, slot_id: &Uuid, reason: &str) -> Result<LockedKey, VaultError> {
         self.verify_presence(reason)?;
         let secrets = self
@@ -231,6 +470,14 @@ impl BiometricProvider for SimulatedBiometricProvider {
         LockedKey::from_mut_array(&mut copied)
     }
 
+    /// Removes `slot_id` from the simulated biometric secret map unless `deletion_allowed` is
+    /// `false` or `slot_id` is absent.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Biometric unlock slot UUID to remove.
+    ///
+    /// # Returns
+    /// `Ok(())` when removed, or `VaultError::AuthenticationFailed` if disallowed or missing.
     fn delete_biometric_secret(&self, slot_id: &Uuid) -> Result<(), VaultError> {
         if !self.deletion_allowed.load(Ordering::SeqCst) {
             return Err(VaultError::AuthenticationFailed);
@@ -246,10 +493,25 @@ impl BiometricProvider for SimulatedBiometricProvider {
     }
 }
 
+/// Returns the private biometric split-key directory (`state_dir/biometrics`).
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// `PathBuf` pointing to `state_dir/biometrics`.
 pub fn biometric_directory(state_dir: &Path) -> PathBuf {
     state_dir.join(BIOMETRIC_DIRECTORY)
 }
 
+/// Scans `state_dir/biometrics` and returns sorted, deduplicated UUIDs for all regular non-symlink
+/// `<slot_id>.bio` split-key files present on disk.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// Sorted `Vec<Uuid>` of locally present biometric split-key slot identifiers (empty if none).
 pub fn enrolled_biometric_slot_ids(state_dir: &Path) -> Vec<Uuid> {
     let Ok(entries) = fs::read_dir(biometric_directory(state_dir)) else {
         return Vec::new();
@@ -275,6 +537,14 @@ pub fn enrolled_biometric_slot_ids(state_dir: &Path) -> Vec<Uuid> {
     ids
 }
 
+/// Validates that `device_label` is non-empty, within `MAX_BIOMETRIC_DEVICE_LABEL_CHARS` (`54`
+/// Unicode scalars), and free of control or bidirectional override characters.
+///
+/// # Arguments
+/// * `device_label` - Human-readable device label for the `biometric:<label>` unlock slot.
+///
+/// # Returns
+/// `Ok(())` when `device_label` is valid, or `VaultError::Crypto` otherwise.
 pub fn validate_biometric_device_label(device_label: &str) -> Result<(), VaultError> {
     if device_label.is_empty()
         || device_label.chars().count() > MAX_BIOMETRIC_DEVICE_LABEL_CHARS
@@ -287,6 +557,14 @@ pub fn validate_biometric_device_label(device_label: &str) -> Result<(), VaultEr
     Ok(())
 }
 
+/// Returns the platform-appropriate biometric enrollment prompt action phrase
+/// (`"enable Touch ID unlock"` on macOS, `"enable biometric unlock"` elsewhere).
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// A `'static` localized action string for the enrollment presence prompt.
 pub fn enroll_biometric_presence_prompt() -> &'static str {
     if cfg!(target_os = "macos") {
         "enable Touch ID unlock"
@@ -295,6 +573,21 @@ pub fn enroll_biometric_presence_prompt() -> &'static str {
     }
 }
 
+/// Verifies live biometric presence and enrolls a new split-secret `biometric:<device_label>`
+/// unlock slot on `vault` without storing the human Master Password in the OS provider.
+///
+/// # Arguments
+/// * `vault` - Mutable unlocked `Vault` receiving the new secondary biometric slot.
+/// * `current_factors` - Verified human `UnlockFactors` authorizing slot enrollment.
+/// * `state_dir` - Daemon private state root directory for `<slot_id>.bio` storage.
+/// * `biometric` - Active `BiometricProvider` verifying presence and storing the OS secret half.
+/// * `device_label` - Validated human-readable device name (`<= 54` chars).
+/// * `yubikey` - Optional `(YubiKeyConfig, HardwareKeyProvider)` additionally binding a YubiKey.
+/// * `kdf_params` - Validated Argon2id cost parameters for the new biometric slot.
+///
+/// # Returns
+/// `Ok(Uuid)` identifying the newly enrolled biometric slot, or a `VaultError` (rolling back any
+/// partial SQLite slot or `.bio` file) on failure.
 pub fn enroll_biometric_slot(
     vault: &mut Vault,
     current_factors: UnlockFactors<'_>,
@@ -317,6 +610,20 @@ pub fn enroll_biometric_slot(
     )
 }
 
+/// Enrolls a split-secret biometric unlock slot after the caller has already completed the initial
+/// biometric presence verification, rolling back both the SQLite slot and `.bio` file on failure.
+///
+/// # Arguments
+/// * `vault` - Mutable unlocked `Vault` receiving the new biometric slot.
+/// * `current_factors` - Verified human `UnlockFactors` authorizing slot addition.
+/// * `state_dir` - Daemon private state root directory for `<slot_id>.bio`.
+/// * `biometric` - Active `BiometricProvider` storing the 32-byte OS split-secret half.
+/// * `device_label` - Validated human-readable device name (`<= 54` chars).
+/// * `yubikey` - Optional `(YubiKeyConfig, HardwareKeyProvider)` binding an additive YubiKey.
+/// * `kdf_params` - Validated Argon2id cost parameters for the new slot.
+///
+/// # Returns
+/// `Ok(Uuid)` of the committed biometric slot, or a `VaultError` after rolling back partial state.
 pub(crate) fn enroll_biometric_slot_preverified(
     vault: &mut Vault,
     current_factors: UnlockFactors<'_>,
@@ -369,6 +676,20 @@ pub(crate) fn enroll_biometric_slot_preverified(
     outcome
 }
 
+/// Opens `vault_path` using an enrolled split-secret biometric slot (combining the OS-gated
+/// 32-byte secret, the local `.bio` split-key file, and any required YubiKey response) and drops
+/// transient unlock factors before returning the opened `Vault`.
+///
+/// # Arguments
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+/// * `state_dir` - Daemon private state root directory containing `biometrics/<slot_id>.bio`.
+/// * `biometric` - Active `BiometricProvider` verifying presence and releasing the OS secret half.
+/// * `requested_slot` - Optional specific biometric slot UUID to try (`None` tries local `.bio` candidates).
+/// * `hardware_provider` - Optional `HardwareKeyProvider` when the biometric slot requires a YubiKey.
+///
+/// # Returns
+/// `Ok(Vault)` on successful split-secret biometric unlock, or a `VaultError` if presence fails,
+/// a required YubiKey is absent, or no enrolled biometric slot unwraps the `DEK`.
 pub fn unlock_with_biometric_slot(
     vault_path: &Path,
     state_dir: &Path,
@@ -391,6 +712,19 @@ pub fn unlock_with_biometric_slot(
     })
 }
 
+/// Opens `vault_path` via an enrolled split-secret biometric slot and returns the opened `Vault`
+/// alongside its reconstructed session unlock factors and `.bio` path for daemon session tracking.
+///
+/// # Arguments
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+/// * `state_dir` - Daemon private state root directory containing `biometrics/<slot_id>.bio`.
+/// * `biometric` - Active `BiometricProvider` verifying presence and releasing the OS secret half.
+/// * `requested_slot` - Optional specific biometric slot UUID to target.
+/// * `hardware_provider` - Optional `HardwareKeyProvider` for YubiKey-bound biometric slots.
+///
+/// # Returns
+/// `Ok((Vault, SecretString, LockedKey, PathBuf))` containing the unlocked vault, OS-derived
+/// secret string, `.bio` keyfile factor, and `.bio` file path, or a `VaultError` on failure.
 pub(crate) fn unlock_with_biometric_slot_for_session(
     vault_path: &Path,
     state_dir: &Path,
@@ -474,6 +808,20 @@ pub(crate) fn unlock_with_biometric_slot_for_session(
     Err(VaultError::AuthenticationFailed)
 }
 
+/// Revokes the secondary biometric unlock slot `slot_id` from `vault` using verified human
+/// `current_factors`, zero-wipes its local `.bio` split-key file, and deletes its OS biometric
+/// secret without touching any remaining human slot.
+///
+/// # Arguments
+/// * `vault` - Mutable unlocked `Vault` from which `slot_id` is revoked.
+/// * `current_factors` - Verified human `UnlockFactors` authorizing slot revocation.
+/// * `state_dir` - Daemon private state root directory containing `biometrics/<slot_id>.bio`.
+/// * `biometric` - Active `BiometricProvider` deleting the OS split-secret half.
+/// * `slot_id` - Target biometric slot UUID to revoke (rejected if it is not a biometric slot).
+///
+/// # Returns
+/// `Ok(())` once the slot is revoked from SQLite and its local `.bio` / OS secrets are deleted, or
+/// a `VaultError` if `slot_id` is missing, non-biometric, or credential cleanup fails.
 pub fn revoke_biometric_slot(
     vault: &mut Vault,
     current_factors: UnlockFactors<'_>,
@@ -506,17 +854,36 @@ pub fn revoke_biometric_slot(
     }
 }
 
+/// Computes the filesystem path `state_dir/biometrics/<slot_id>.bio` for a biometric slot's local
+/// split-key file.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `slot_id` - Biometric unlock slot UUID.
+///
+/// # Returns
+/// `PathBuf` pointing to `<slot_id>.bio`.
 pub fn biometric_file(state_dir: &Path, slot_id: &Uuid) -> PathBuf {
     biometric_directory(state_dir).join(format!("{slot_id}.{BIOMETRIC_SUFFIX}"))
 }
 
 /// Prompts for biometric presence and reconstructs both halves of an enrolled biometric slot's
-/// split secret: the OS-held 32-byte secret (released only after Touch ID / Windows Hello) and the
-/// device-local `.bio` keyfile factor.
+/// split secret: the OS-held 32-byte secret (released only after Touch ID / Windows Hello / Linux
+/// presence) and the device-local `.bio` keyfile factor.
 ///
 /// Used by step-up authentication so callers can **cryptographically** verify the slot with
 /// `Vault::verify_slot` instead of trusting a bare presence prompt; a stale `.bio` file whose OS
 /// secret is gone, or an orphaned file for a revoked slot, therefore fails closed.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory containing `biometrics/<slot_id>.bio`.
+/// * `biometric` - Active `BiometricProvider` verifying presence and loading the OS secret half.
+/// * `slot_id` - Enrolled biometric unlock slot UUID to reconstruct.
+/// * `reason` - Human-readable action phrase displayed in the OS biometric prompt.
+///
+/// # Returns
+/// `Ok((SecretString, LockedKey))` containing the Base64-encoded OS secret and derived `.bio`
+/// keyfile factor for `Vault::verify_slot`, or a `VaultError` if either half is missing or invalid.
 pub(crate) fn load_biometric_slot_factors(
     state_dir: &Path,
     biometric: &dyn BiometricProvider,
@@ -539,10 +906,28 @@ pub(crate) fn load_biometric_slot_factors(
     Ok((password, keyfile_factor))
 }
 
+/// Best-effort revokes a newly added `slot_id` from `vault` when a later filesystem or OS
+/// biometric enrollment step fails.
+///
+/// # Arguments
+/// * `vault` - Mutable unlocked `Vault` whose uncommitted biometric slot is rolled back.
+/// * `factors` - Borrowed human `UnlockFactors` authorizing slot revocation.
+/// * `slot_id` - Newly created biometric slot UUID to remove.
+///
+/// # Returns
+/// `()` after attempting `Vault::revoke_slot`.
 fn rollback_slot(vault: &mut Vault, factors: UnlockFactors<'_>, slot_id: &Uuid) {
     let _ = vault.revoke_slot(factors, slot_id);
 }
 
+/// Creates a shallow borrowed copy of `UnlockFactors` so enrollment rollback retains the caller's
+/// factor references after `Vault::add_slot` consumes the first struct value.
+///
+/// # Arguments
+/// * `factors` - Borrowed `UnlockFactors` to duplicate by reference.
+///
+/// # Returns
+/// A new `UnlockFactors` borrowing the same password, keyfile factor, hardware provider, and slot target.
 fn copy_factors<'a>(factors: &UnlockFactors<'a>) -> UnlockFactors<'a> {
     UnlockFactors {
         master_password: factors.master_password,
@@ -552,13 +937,29 @@ fn copy_factors<'a>(factors: &UnlockFactors<'a>) -> UnlockFactors<'a> {
     }
 }
 
+/// Generates a random v4 `Uuid` directly from the OS CSPRNG (`getrandom::fill`).
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(Uuid)` built from 16 fresh OS random bytes, or `VaultError::Rng` if CSPRNG access fails.
 fn random_uuid() -> Result<Uuid, VaultError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| VaultError::Rng)?;
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 
-/// Creates a `0700` private directory on disk while refusing symbolic links.
+/// Creates a `0700` private directory on disk while refusing symbolic links or non-directory
+/// filesystem entries.
+///
+/// # Arguments
+/// * `path` - Target directory path to create and harden with `0700` permissions on Unix.
+///
+/// # Returns
+/// `Ok(())` once `path` exists as a verified real directory with `0700` mode on Unix, or
+/// `VaultError::Crypto` / `VaultError::Io` if `path` is a symlink, non-directory, or permission
+/// hardening fails.
 pub fn create_private_directory(path: &Path) -> Result<(), VaultError> {
     if let Ok(metadata) = fs::symlink_metadata(path)
         && (metadata.file_type().is_symlink() || !metadata.is_dir())
@@ -585,6 +986,15 @@ pub fn create_private_directory(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Overwrites small regular non-symlink secret files (`<= 64 KiB`) with zeros, `fsync`s the zeroed
+/// blocks to storage, and removes `path`.
+///
+/// # Arguments
+/// * `path` - Filesystem path to zero-wipe (when a small regular file) and unlink.
+///
+/// # Returns
+/// `Ok(())` once overwritten and removed, or a `VaultError` if metadata, write/sync, or removal
+/// fails.
 pub(crate) fn zero_wipe_and_remove_file(path: &Path) -> Result<(), VaultError> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_symlink() && metadata.is_file() && metadata.len() <= 65_536 {
@@ -598,6 +1008,15 @@ pub(crate) fn zero_wipe_and_remove_file(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Exclusively creates a new private file (`create_new(true)` and `0600` mode on Unix), writes
+/// `bytes`, and flushes file data + metadata via `sync_all()`.
+///
+/// # Arguments
+/// * `path` - Destination file path that must not already exist.
+/// * `bytes` - Raw secret or DPAPI byte slice to persist.
+///
+/// # Returns
+/// `Ok(())` once written and `fsync`ed, or `VaultError::Io` if `path` already exists or I/O fails.
 fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -612,6 +1031,16 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Verifies in constant time that a read-back `LockedKey` loaded from the OS biometric secret store
+/// matches the 32-byte `expected` secret just written.
+///
+/// # Arguments
+/// * `loaded` - Result returned by the platform's biometric secret loader.
+/// * `expected` - Raw 32-byte secret expected to match in constant time.
+///
+/// # Returns
+/// `Ok(())` when `loaded` succeeds and equals `expected` in constant time, or
+/// `VaultError::AuthenticationFailed` (or loader error) otherwise.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 fn verify_stored_biometric_secret(
     loaded: Result<LockedKey, VaultError>,
@@ -626,6 +1055,15 @@ fn verify_stored_biometric_secret(
     }
 }
 
+/// Trims ASCII whitespace from `encoded`, decodes unpadded Base64 into a zeroizing 32-byte buffer,
+/// and pins the secret inside a page-locked `LockedKey`.
+///
+/// # Arguments
+/// * `encoded` - UTF-8 unpadded Base64 byte slice read from an OS keychain or DPAPI helper.
+///
+/// # Returns
+/// `Ok(LockedKey)` holding the decoded 32-byte secret, or `VaultError::AuthenticationFailed` /
+/// `VaultError::MemoryLock` if decoding, length checks, or page locking fail.
 fn decode_locked_key(encoded: &[u8]) -> Result<LockedKey, VaultError> {
     let text = Zeroizing::new(
         std::str::from_utf8(encoded)
@@ -644,6 +1082,18 @@ fn decode_locked_key(encoded: &[u8]) -> Result<LockedKey, VaultError> {
     LockedKey::from_mut_array(&mut bytes)
 }
 
+/// Classifies `fprintd-verify` exit status and output so absent or unenrolled fingerprint readers
+/// return `None` (allowing Polkit `pkcheck` fallback), whereas actual match failures, cancellations,
+/// or timeouts fail closed immediately with `Some(Err(VaultError::AuthenticationFailed))`.
+///
+/// # Arguments
+/// * `success` - Whether `fprintd-verify` exited with status code `0`.
+/// * `stdout` - Captured `stdout` bytes from `fprintd-verify`.
+/// * `stderr` - Captured `stderr` bytes from `fprintd-verify`.
+///
+/// # Returns
+/// `Some(Ok(()))` on verified fingerprint match, `None` when no reader or enrolled finger exists,
+/// or `Some(Err(VaultError::AuthenticationFailed))` on failed/cancelled verification.
 #[cfg(any(target_os = "linux", test))]
 fn classify_fprintd_result(
     success: bool,
@@ -672,6 +1122,14 @@ fn classify_fprintd_result(
     }
 }
 
+/// Maps a Polkit `pkcheck` exit status code to `Ok(())` strictly on exit code `0`, failing closed
+/// on user cancellation, missing agent, denial, or signal termination.
+///
+/// # Arguments
+/// * `code` - Optional exit code returned by `pkcheck`.
+///
+/// # Returns
+/// `Ok(())` when `code == Some(0)`, or `Err(VaultError::AuthenticationFailed)` otherwise.
 #[cfg(any(target_os = "linux", test))]
 fn classify_pkcheck_status(code: Option<i32>) -> Result<(), VaultError> {
     if code == Some(0) {
@@ -681,6 +1139,7 @@ fn classify_pkcheck_status(code: Option<i32>) -> Result<(), VaultError> {
     }
 }
 
+/// macOS Touch ID LocalAuthentication helper and Keychain secret backend.
 #[cfg(target_os = "macos")]
 mod platform {
     use std::{io::Write, process::Command};
@@ -696,14 +1155,19 @@ mod platform {
 
     use super::{LockedKey, decode_locked_key};
 
+    /// macOS Keychain `service` name storing OS-half biometric slot secrets.
     const SERVICE: &str = "coyote.vault.biometric.v1";
 
+    /// Compile-time embedded Mach-O executable for the signed macOS Touch ID helper bundle.
     pub(crate) const HELPER_MACHO: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/touchid_helper.macho"));
+    /// Compile-time embedded `Info.plist` for the signed macOS Touch ID helper bundle.
     pub(crate) const HELPER_PLIST: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/touchid_helper.plist"));
+    /// Compile-time embedded `AppIcon.icns` resource for the signed macOS Touch ID helper bundle.
     pub(crate) const HELPER_ICNS: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/touchid_helper.icns"));
+    /// Compile-time embedded `_CodeSignature/CodeResources` manifest for the Touch ID helper bundle.
     pub(crate) const HELPER_CODE_RESOURCES: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/touchid_helper.coderesources"));
     use sha2::{Digest, Sha384};
@@ -713,10 +1177,28 @@ mod platform {
     };
     use subtle::ConstantTimeEq;
 
+    /// Returns the private staging bundle path `state_dir/macos-auth/Coyote Vault.app` for the
+    /// embedded LocalAuthentication Touch ID helper.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory.
+    ///
+    /// # Returns
+    /// `PathBuf` pointing to `state_dir/macos-auth/Coyote Vault.app`.
     pub(crate) fn app_path(state_dir: &Path) -> PathBuf {
         state_dir.join("macos-auth").join("Coyote Vault.app")
     }
 
+    /// Checks in constant time whether `path` is a regular non-symlink file free of group/world
+    /// write bits (`0o022 == 0`) whose SHA-384 digest equals `Sha384::digest(expected)`.
+    ///
+    /// # Arguments
+    /// * `path` - On-disk helper bundle component path to verify.
+    /// * `expected` - Compile-time embedded byte slice for that component.
+    ///
+    /// # Returns
+    /// `Ok(true)` when permissions, file type, length, and SHA-384 digest all match, `Ok(false)` on
+    /// mismatch or missing file, or `VaultError::Io` if reading fails.
     fn file_matches(path: &Path, expected: &[u8]) -> Result<bool, VaultError> {
         use std::os::unix::fs::PermissionsExt;
         let Ok(metadata) = fs::symlink_metadata(path) else {
@@ -734,6 +1216,15 @@ mod platform {
         Ok(bool::from(actual.ct_eq(&Sha384::digest(expected))))
     }
 
+    /// Verifies that every file inside `state_dir/macos-auth/Coyote Vault.app` matches its
+    /// compile-time SHA-384 digest and private permissions before executing the Touch ID helper.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory.
+    ///
+    /// # Returns
+    /// `Ok(PathBuf)` to the verified helper Mach-O executable, or
+    /// `VaultError::AuthenticationFailed` if any bundle file was tampered with or has bad permissions.
     fn verified_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
         let contents = app_path(state_dir).join("Contents");
         let executable = contents.join("MacOS").join("Coyote Vault");
@@ -754,6 +1245,16 @@ mod platform {
         Ok(executable)
     }
 
+    /// Writes `bytes` to a new private temporary sibling file with Unix permissions `mode`,
+    /// `fsync`s it, and atomically renames it over `path`.
+    ///
+    /// # Arguments
+    /// * `path` - Destination file path inside the private `macos-auth` helper bundle.
+    /// * `bytes` - Compile-time embedded component payload bytes.
+    /// * `mode` - Unix octal permission bits (`0o600` for resources, `0o755` for Mach-O binary).
+    ///
+    /// # Returns
+    /// `Ok(())` once atomically written, or a `VaultError` after removing any temporary file.
     fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
         use std::os::unix::fs::OpenOptionsExt;
         let parent = path.parent().ok_or(VaultError::AuthenticationFailed)?;
@@ -774,6 +1275,16 @@ mod platform {
         result
     }
 
+    /// Atomically writes `bytes` to `path` only when `file_matches(path, bytes)` reports missing,
+    /// altered, or mis-permissioned contents.
+    ///
+    /// # Arguments
+    /// * `path` - Destination file path inside the private `macos-auth` helper bundle.
+    /// * `bytes` - Expected compile-time embedded component bytes.
+    /// * `mode` - Unix octal permission bits to apply when writing.
+    ///
+    /// # Returns
+    /// `Ok(())` when `path` already matches or is atomically repaired, or a `VaultError` on failure.
     fn write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
         if !file_matches(path, bytes)? {
             write_atomic(path, bytes, mode)?;
@@ -781,6 +1292,16 @@ mod platform {
         Ok(())
     }
 
+    /// Ensures the `0700` `state_dir/macos-auth/Coyote Vault.app` directory hierarchy exists,
+    /// repairs any missing or modified helper bundle component, and returns the SHA-384 verified
+    /// Mach-O executable path.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory.
+    ///
+    /// # Returns
+    /// `Ok(PathBuf)` pointing to the verified Touch ID helper executable, or a `VaultError` if
+    /// directory hardening, atomic repair, or SHA-384 verification fails.
     pub(super) fn ensure_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
         let app = app_path(state_dir);
         let contents = app.join("Contents");
@@ -809,10 +1330,25 @@ mod platform {
         verified_helper(state_dir)
     }
 
+    /// Returns `"macos-touch-id"` as the macOS biometric backend identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"macos-touch-id"`.
     pub fn backend_name() -> &'static str {
         "macos-touch-id"
     }
 
+    /// Invokes the digest-verified macOS Touch ID helper in `check` mode under `PROBE_TIMEOUT` to
+    /// determine whether LocalAuthentication biometric evaluation is currently available.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory housing `macos-auth/`.
+    ///
+    /// # Returns
+    /// `true` when the helper exits with status `0` and prints `"available"`; `false` otherwise.
     pub fn is_available(state_dir: &Path) -> bool {
         let Ok(executable) = ensure_helper(state_dir) else {
             return false;
@@ -824,6 +1360,16 @@ mod platform {
         })
     }
 
+    /// Sanitizes `reason` and runs the digest-verified macOS Touch ID helper in interactive
+    /// `verify` mode under `INTERACTIVE_TIMEOUT`.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory housing `macos-auth/`.
+    /// * `reason` - Human-readable action phrase passed via `COYOTE_BIO_REASON`.
+    ///
+    /// # Returns
+    /// `Ok(())` when Touch ID evaluation succeeds (`stdout == "ok"`), or
+    /// `VaultError::AuthenticationFailed` if denied, cancelled, timed out, or tampered.
     pub fn verify_presence(state_dir: &Path, reason: &str) -> Result<(), VaultError> {
         let cleaned = reason
             .chars()
@@ -848,6 +1394,16 @@ mod platform {
         }
     }
 
+    /// Stores the unpadded Base64 32-byte biometric OS secret for `slot_id` in the macOS Keychain
+    /// via `/usr/bin/security -i` `stdin` and verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Enrolled biometric unlock slot UUID.
+    /// * `secret` - Raw 32-byte OS split-secret half.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and verified in constant time, or a `VaultError` on Keychain or
+    /// read-back failure.
     pub fn store_biometric_secret(slot_id: &Uuid, secret: &[u8; 32]) -> Result<(), VaultError> {
         let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(secret));
         let command = Zeroizing::new(format!(
@@ -865,6 +1421,15 @@ mod platform {
         super::verify_stored_biometric_secret(load_biometric_secret(slot_id), secret)
     }
 
+    /// Loads and Base64-decodes the 32-byte biometric OS secret for `slot_id` from the macOS
+    /// Keychain into a page-locked `LockedKey`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Enrolled biometric unlock slot UUID.
+    ///
+    /// # Returns
+    /// `Ok(LockedKey)` containing the 32-byte OS secret, or `VaultError::AuthenticationFailed` /
+    /// `VaultError::MemoryLock` if missing or invalid.
     pub fn load_biometric_secret(slot_id: &Uuid) -> Result<LockedKey, VaultError> {
         let mut cmd = Command::new("/usr/bin/security");
         cmd.args(["find-generic-password", "-s", SERVICE, "-a"])
@@ -878,6 +1443,14 @@ mod platform {
         decode_locked_key(output.stdout.as_slice())
     }
 
+    /// Deletes the biometric OS secret for `slot_id` from the macOS Keychain.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Enrolled biometric unlock slot UUID to remove.
+    ///
+    /// # Returns
+    /// `Ok(())` when `security delete-generic-password` succeeds, or
+    /// `VaultError::AuthenticationFailed` otherwise.
     pub fn delete_biometric_secret(slot_id: &Uuid) -> Result<(), VaultError> {
         let mut cmd = Command::new("/usr/bin/security");
         cmd.args(["delete-generic-password", "-s", SERVICE, "-a"])
@@ -892,6 +1465,7 @@ mod platform {
     }
 }
 
+/// Windows Hello (`KeyCredentialManager`) presence and `CurrentUser` DPAPI biometric secret backend.
 #[cfg(target_os = "windows")]
 mod platform {
     use std::{
@@ -912,6 +1486,7 @@ mod platform {
 
     use super::{LockedKey, decode_locked_key};
 
+    /// PowerShell helper prelude bridging WinRT `IAsyncOperation<T>` calls onto `.NET` `Task` waits.
     const WINRT_PRELUDE: &str = r#"
 Add-Type -AssemblyName System.Runtime.WindowsRuntime;
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -925,10 +1500,26 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
 }
 "#;
 
+    /// Returns `"windows-hello"` as the Windows biometric backend identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"windows-hello"`.
     pub fn backend_name() -> &'static str {
         "windows-hello"
     }
 
+    /// Resolves the canonical `%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\powershell.exe` binary
+    /// path on Windows.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(PathBuf)` pointing to system `powershell.exe`, or `VaultError::AuthenticationFailed` if
+    /// unavailable.
     pub(crate) fn system_powershell_path() -> Result<PathBuf, VaultError> {
         let root = std::env::var_os("SYSTEMROOT")
             .or_else(|| std::env::var_os("WINDIR"))
@@ -946,6 +1537,16 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
         }
     }
 
+    /// Executes a non-interactive PowerShell `script` with optional `stdin` bytes under `timeout`.
+    ///
+    /// # Arguments
+    /// * `script` - PowerShell command body executed with `-NoProfile -NonInteractive`.
+    /// * `input` - Optional byte slice piped to PowerShell `stdin`.
+    /// * `timeout` - Maximum execution time before the child process is terminated.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<Vec<u8>>)` containing captured `stdout`, or `VaultError::AuthenticationFailed`
+    /// on timeout, spawn error, or non-zero exit status.
     fn powershell(
         script: &str,
         input: Option<&[u8]>,
@@ -962,6 +1563,19 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
         }
     }
 
+    /// Executes a non-interactive PowerShell `script` piping `input` over `stdin` and passing one
+    /// non-secret context variable (`environment_name = environment_value`) under `timeout`.
+    ///
+    /// # Arguments
+    /// * `script` - PowerShell command body executed with `-NoProfile -NonInteractive`.
+    /// * `input` - Secret or challenge bytes written exclusively to `stdin`.
+    /// * `environment_name` - Non-secret context environment variable name (e.g. DPAPI entropy label).
+    /// * `environment_value` - Non-secret context value assigned to `environment_name`.
+    /// * `timeout` - Maximum execution duration before child termination.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<Vec<u8>>)` containing captured `stdout`, or `VaultError::AuthenticationFailed`
+    /// on failure.
     fn powershell_secret(
         script: &str,
         input: &[u8],
@@ -980,6 +1594,14 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
         Ok(output.stdout)
     }
 
+    /// Queries WinRT `KeyCredentialManager::IsSupportedAsync()` to check whether Windows Hello is
+    /// configured and available for the current Windows user.
+    ///
+    /// # Arguments
+    /// * `_state_dir` - Daemon private state root directory (unused during probe).
+    ///
+    /// # Returns
+    /// `true` when Windows Hello reports `"available"`; `false` otherwise.
     pub fn is_available(_state_dir: &Path) -> bool {
         let script = format!(
             "{WINRT_PRELUDE}\n$op = [Windows.Security.Credentials.KeyCredentialManager,Windows.Security.Credentials,ContentType=WindowsRuntime]::IsSupportedAsync();\n$result = Await-WinRt $op ([bool]);\nif ($result) {{ [Console]::Out.Write('available') }} else {{ [Console]::Out.Write('unavailable') }}"
@@ -988,6 +1610,16 @@ function Await-WinRt($WinRtOp, [Type]$ResultType) {
             .is_ok_and(|output| output.trim_ascii() == b"available")
     }
 
+    /// Verifies live Windows Hello user presence by requesting a `KeyCredentialManager` signature
+    /// over a fresh 32-byte CSPRNG challenge.
+    ///
+    /// # Arguments
+    /// * `_state_dir` - Daemon private state root directory (unused during presence prompt).
+    /// * `reason` - Sanitized human-readable prompt reason passed via `COYOTE_BIO_REASON`.
+    ///
+    /// # Returns
+    /// `Ok(())` when Windows Hello signs the challenge with a non-empty signature, or
+    /// `VaultError::Rng` / `VaultError::AuthenticationFailed` on failure or cancellation.
     pub fn verify_presence(_state_dir: &Path, reason: &str) -> Result<(), VaultError> {
         let mut challenge = Zeroizing::new([0u8; 32]);
         getrandom::fill(challenge.as_mut_slice()).map_err(|_| VaultError::Rng)?;
@@ -1032,10 +1664,29 @@ if ([string]::IsNullOrWhiteSpace($signature)) {{ exit 1; }}
         }
     }
 
+    /// Computes the Windows DPAPI biometric secret blob path `state_dir/biometrics/<slot_id>.dpapi`.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory.
+    /// * `slot_id` - Enrolled biometric unlock slot UUID.
+    ///
+    /// # Returns
+    /// `PathBuf` pointing to `<slot_id>.dpapi`.
     fn blob_path(state_dir: &Path, slot_id: &Uuid) -> PathBuf {
         super::biometric_directory(state_dir).join(format!("{slot_id}.dpapi"))
     }
 
+    /// Protects the 32-byte biometric OS secret under Windows `CurrentUser` DPAPI with slot-bound
+    /// entropy (`coyote:v1:cnsa2:winhello-dpapi:<slot_id>`), writes `<slot_id>.dpapi`, and verifies
+    /// constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory.
+    /// * `slot_id` - Enrolled biometric unlock slot UUID.
+    /// * `secret` - Raw 32-byte OS split-secret half.
+    ///
+    /// # Returns
+    /// `Ok(())` once written and verified in constant time, or a `VaultError` on failure.
     pub fn store_biometric_secret_at(
         state_dir: &Path,
         slot_id: &Uuid,
@@ -1067,6 +1718,16 @@ $protectedBytes = [System.Security.Cryptography.ProtectedData]::Protect($secretB
         super::verify_stored_biometric_secret(load_biometric_secret_at(state_dir, slot_id), secret)
     }
 
+    /// Reads and DPAPI-unprotects `state_dir/biometrics/<slot_id>.dpapi` into a page-locked
+    /// `LockedKey`.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory.
+    /// * `slot_id` - Enrolled biometric unlock slot UUID.
+    ///
+    /// # Returns
+    /// `Ok(LockedKey)` containing the 32-byte OS split secret, or a `VaultError` if the blob is
+    /// missing, DPAPI decryption fails, or decoding fails.
     pub fn load_biometric_secret_at(
         state_dir: &Path,
         slot_id: &Uuid,
@@ -1091,11 +1752,20 @@ $secretBytes = [System.Security.Cryptography.ProtectedData]::Unprotect($protecte
         decode_locked_key(&output)
     }
 
+    /// Zero-wipes and deletes `state_dir/biometrics/<slot_id>.dpapi` on Windows.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory.
+    /// * `slot_id` - Enrolled biometric unlock slot UUID to remove.
+    ///
+    /// # Returns
+    /// `Ok(())` once overwritten and removed, or a `VaultError` if deletion fails.
     pub fn delete_biometric_secret(state_dir: &Path, slot_id: &Uuid) -> Result<(), VaultError> {
         super::zero_wipe_and_remove_file(&blob_path(state_dir, slot_id))
     }
 }
 
+/// Linux `fprintd-verify` / Polkit `pkcheck` presence and Secret Service (`secret-tool`) backend.
 #[cfg(target_os = "linux")]
 mod platform {
     use std::{fs, process::Command};
@@ -1111,24 +1781,37 @@ mod platform {
 
     use super::{LockedKey, decode_locked_key};
 
+    /// D-Bus Secret Service `service` identifier for OS-half biometric slot secrets on Linux.
     const SERVICE: &str = "coyote.vault.biometric.v1";
 
+    /// Fixed system and NixOS paths probed for a root-owned `secret-tool` binary.
     const SECRET_TOOL_CANDIDATES: &[&str] = &[
         "/usr/bin/secret-tool",
         "/bin/secret-tool",
         "/run/current-system/sw/bin/secret-tool",
     ];
+    /// Fixed system and NixOS paths probed for a root-owned Polkit `pkcheck` binary.
     const PKCHECK_CANDIDATES: &[&str] = &[
         "/usr/bin/pkcheck",
         "/bin/pkcheck",
         "/run/current-system/sw/bin/pkcheck",
     ];
+    /// Fixed system and NixOS paths probed for a root-owned `fprintd-verify` binary.
     const FPRINTD_VERIFY_CANDIDATES: &[&str] = &[
         "/usr/bin/fprintd-verify",
         "/bin/fprintd-verify",
         "/run/current-system/sw/bin/fprintd-verify",
     ];
 
+    /// Selects the first root-owned (`uid == 0`), non-group/world-writable (`0o022 == 0`) Linux
+    /// helper binary from `candidates`, permitting NixOS `/run/current-system/sw/bin/` symlinks
+    /// whose canonical target resides under `/nix/store/`.
+    ///
+    /// # Arguments
+    /// * `candidates` - Static allowlist of absolute binary paths to inspect.
+    ///
+    /// # Returns
+    /// `Some(&'static str)` for the first trusted binary, or `None` if none pass verification.
     fn trusted_linux_tool(candidates: &[&'static str]) -> Option<&'static str> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         candidates.iter().copied().find(|path| {
@@ -1153,14 +1836,37 @@ mod platform {
         })
     }
 
+    /// Resolves a trusted `secret-tool` executable on Linux or fails closed with
+    /// `VaultError::AuthenticationFailed`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(&'static str)` path to `secret-tool`, or `Err(VaultError::AuthenticationFailed)`.
     fn secret_tool_bin() -> Result<&'static str, VaultError> {
         trusted_linux_tool(SECRET_TOOL_CANDIDATES).ok_or(VaultError::AuthenticationFailed)
     }
 
+    /// Returns `"linux-secret-service"` as the Linux biometric backend identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"linux-secret-service"`.
     pub fn backend_name() -> &'static str {
         "linux-secret-service"
     }
 
+    /// Checks that an active D-Bus session bus, a trusted `secret-tool`, and at least one trusted
+    /// presence verifier (`pkcheck` or `fprintd-verify`) are available on Linux.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `true` when Secret Service and either Polkit or `fprintd` are available; `false` otherwise.
     pub fn is_available() -> bool {
         let Some(secret_tool) = trusted_linux_tool(SECRET_TOOL_CANDIDATES) else {
             return false;
@@ -1193,6 +1899,16 @@ mod platform {
         polkit || fingerprint
     }
 
+    /// Verifies live user presence on Linux via `fprintd-verify` first (falling through strictly
+    /// when no fingerprint reader or enrolled finger exists) and interactive Polkit `pkcheck`
+    /// (`pid,start_time,uid`) second.
+    ///
+    /// # Arguments
+    /// * `_reason` - Human-readable prompt reason (handled natively by `fprintd`/Polkit agent).
+    ///
+    /// # Returns
+    /// `Ok(())` on verified fingerprint or Polkit authorization, or
+    /// `VaultError::AuthenticationFailed` / `VaultError::Io` on denial, cancellation, or error.
     pub fn verify_presence(_reason: &str) -> Result<(), VaultError> {
         if let Some(fprintd) = trusted_linux_tool(FPRINTD_VERIFY_CANDIDATES) {
             let mut cmd = Command::new(fprintd);
@@ -1235,6 +1951,16 @@ mod platform {
         }
     }
 
+    /// Stores the unpadded Base64 32-byte biometric OS secret for `slot_id` in Linux Secret
+    /// Service via `secret-tool store` `stdin` and verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Enrolled biometric unlock slot UUID.
+    /// * `secret` - Raw 32-byte OS split-secret half.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and verified in constant time, or `VaultError::AuthenticationFailed`
+    /// on failure.
     pub fn store_biometric_secret(slot_id: &Uuid, secret: &[u8; 32]) -> Result<(), VaultError> {
         let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(secret));
         let mut cmd = Command::new(secret_tool_bin()?);
@@ -1255,6 +1981,15 @@ mod platform {
         super::verify_stored_biometric_secret(load_biometric_secret(slot_id), secret)
     }
 
+    /// Queries `secret-tool lookup` for `slot_id` and decodes the 32-byte biometric OS secret into
+    /// a page-locked `LockedKey`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Enrolled biometric unlock slot UUID.
+    ///
+    /// # Returns
+    /// `Ok(LockedKey)` containing the 32-byte OS secret, or `VaultError::AuthenticationFailed` /
+    /// `VaultError::MemoryLock` if missing or invalid.
     pub fn load_biometric_secret(slot_id: &Uuid) -> Result<LockedKey, VaultError> {
         let mut cmd = Command::new(secret_tool_bin()?);
         cmd.args(["lookup", "service", SERVICE, "slot_id"])
@@ -1267,6 +2002,14 @@ mod platform {
         decode_locked_key(output.stdout.as_slice())
     }
 
+    /// Clears the biometric OS secret for `slot_id` from Linux Secret Service via
+    /// `secret-tool clear`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Enrolled biometric unlock slot UUID to remove.
+    ///
+    /// # Returns
+    /// `Ok(())` when `secret-tool clear` succeeds, or `VaultError::AuthenticationFailed` on error.
     pub fn delete_biometric_secret(slot_id: &Uuid) -> Result<(), VaultError> {
         let mut cmd = Command::new(secret_tool_bin()?);
         cmd.args(["clear", "service", SERVICE, "slot_id"])
@@ -1281,6 +2024,7 @@ mod platform {
     }
 }
 
+/// Fail-closed fallback biometric backend compiled on targets other than macOS, Windows, and Linux.
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     use coyote_vault_core::VaultError;
@@ -1288,21 +2032,69 @@ mod platform {
 
     use super::LockedKey;
 
+    /// Returns `"unavailable"` on unsupported target operating systems.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"unavailable"`.
     pub fn backend_name() -> &'static str {
         "unavailable"
     }
+
+    /// Always reports `false` on unsupported target operating systems.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `false`.
     pub fn is_available() -> bool {
         false
     }
+
+    /// Fails closed with `VaultError::AuthenticationFailed` on unsupported platforms.
+    ///
+    /// # Arguments
+    /// * `_reason` - Unused prompt reason.
+    ///
+    /// # Returns
+    /// `Err(VaultError::AuthenticationFailed)`.
     pub fn verify_presence(_reason: &str) -> Result<(), VaultError> {
         Err(VaultError::AuthenticationFailed)
     }
+
+    /// Fails closed with `VaultError::AuthenticationFailed` on unsupported platforms.
+    ///
+    /// # Arguments
+    /// * `_slot_id` - Unused slot UUID.
+    /// * `_secret` - Unused 32-byte secret.
+    ///
+    /// # Returns
+    /// `Err(VaultError::AuthenticationFailed)`.
     pub fn store_biometric_secret(_slot_id: &Uuid, _secret: &[u8; 32]) -> Result<(), VaultError> {
         Err(VaultError::AuthenticationFailed)
     }
+
+    /// Fails closed with `VaultError::AuthenticationFailed` on unsupported platforms.
+    ///
+    /// # Arguments
+    /// * `_slot_id` - Unused slot UUID.
+    ///
+    /// # Returns
+    /// `Err(VaultError::AuthenticationFailed)`.
     pub fn load_biometric_secret(_slot_id: &Uuid) -> Result<LockedKey, VaultError> {
         Err(VaultError::AuthenticationFailed)
     }
+
+    /// Fails closed with `VaultError::AuthenticationFailed` on unsupported platforms.
+    ///
+    /// # Arguments
+    /// * `_slot_id` - Unused slot UUID.
+    ///
+    /// # Returns
+    /// `Err(VaultError::AuthenticationFailed)`.
     pub fn delete_biometric_secret(_slot_id: &Uuid) -> Result<(), VaultError> {
         Err(VaultError::AuthenticationFailed)
     }

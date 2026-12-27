@@ -4,11 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/coyote-vault-core"
 rust-version.workspace = true
 readme = "../../README.md"
 description = "Coyote zero-knowledge & hybrid post-quantum cryptographic vault engine"
 keywords = ["password-manager", "post-quantum", "ml-kem", "encryption", "zero-knowledge"]
 categories = ["cryptography", "authentication"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 argon2.workspace = true

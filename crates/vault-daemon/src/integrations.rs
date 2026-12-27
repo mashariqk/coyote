@@ -4,6 +4,18 @@
 //! Daemon integration orchestration: machine-local `0600` host preferences, transient
 //! [`IntegrationSettingsRecord`] projection, SimpleLogin alias commands, and cancellable
 //! background Lookout data-breach audits.
+//!
+//! Architectural & security invariants:
+//! - Host-specific paths (such as an offline HIBP raw dump file and desktop background-resident
+//!   preferences) live strictly in `state_dir/preferences.json` (`0600` atomic write + rename) and
+//!   never sync into the cross-platform encrypted SQLite vault.
+//! - Offline raw-dump targets are canonicalized and checked against `state_dir`, `runtime_dir`,
+//!   every registered `data_dir`, and every private `.vault` cache path before opening.
+//! - [`BreachAuditCoordinator`] extracts pre-hashed/HMAC-tagged candidate digests while the vault
+//!   is unlocked, releases the session mutex during network or raw-dump I/O, deduplicates SHA-1
+//!   digests in place inside a contiguous [`Zeroizing`] vector, keys per-job email correlation via
+//!   ephemeral HMAC-SHA384 tags so raw email strings never enter non-zeroizing tree keys, and
+//!   aborts immediately if cancelled or if the session locks.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,11 +60,20 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HostIntegrationPreferences {
+    /// Optional validated canonical path to a local offline HIBP SHA-1 password dump file.
     pub hibp_raw_dump_path: Option<PathBuf>,
+    /// Whether closing the desktop window keeps `coyoted` and tray services running in the background.
     pub keep_in_background: bool,
 }
 
 impl Default for HostIntegrationPreferences {
+    /// Returns default machine-local preferences (`hibp_raw_dump_path: None`, `keep_in_background: true`).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Default [`HostIntegrationPreferences`] value.
     fn default() -> Self {
         Self {
             hibp_raw_dump_path: None,
@@ -61,10 +82,25 @@ impl Default for HostIntegrationPreferences {
     }
 }
 
+/// Computes the machine-local host integration preferences path `<state_dir>/preferences.json`.
+///
+/// # Arguments
+/// * `state_dir` - Root private daemon state directory.
+///
+/// # Returns
+/// * [`PathBuf`] pointing to `<state_dir>/preferences.json`.
 pub fn host_preferences_path(state_dir: &Path) -> PathBuf {
     state_dir.join("preferences.json")
 }
 
+/// Loads `<state_dir>/preferences.json`, falling back to [`HostIntegrationPreferences::default`]
+/// if the file is absent, a symlink, non-regular, or unreadable/malformed.
+///
+/// # Arguments
+/// * `state_dir` - Root private daemon state directory.
+///
+/// # Returns
+/// * Loaded or default [`HostIntegrationPreferences`].
 pub fn load_host_preferences(state_dir: &Path) -> HostIntegrationPreferences {
     let path = host_preferences_path(state_dir);
     if path
@@ -79,6 +115,15 @@ pub fn load_host_preferences(state_dir: &Path) -> HostIntegrationPreferences {
         .unwrap_or_default()
 }
 
+/// Atomically writes `prefs` to `<state_dir>/preferences.json` with `0600` Unix permissions via
+/// a `create_new` temporary file, `sync_all`, and atomic replacement.
+///
+/// # Arguments
+/// * `state_dir` - Root private daemon state directory.
+/// * `prefs` - [`HostIntegrationPreferences`] snapshot to persist.
+///
+/// # Returns
+/// * `Ok(())` on durable atomic replacement, or `Err(VaultError)` if `preferences.json` is a symlink or serialization/I/O fails.
 pub fn save_host_preferences(
     state_dir: &Path,
     prefs: &HostIntegrationPreferences,
@@ -116,6 +161,13 @@ pub fn save_host_preferences(
 }
 
 /// Collects protected daemon and vault directories that an offline HIBP raw dump must never alias.
+///
+/// # Arguments
+/// * `state_dir` - Private daemon state directory (also scanned for registered profile paths).
+/// * `runtime_dir` - Private daemon runtime/socket directory.
+///
+/// # Returns
+/// * `Vec<PathBuf>` listing `state_dir`, `runtime_dir`, and every registered profile's `data_dir` and `cache_vault_path`.
 pub fn collect_forbidden_raw_dump_roots(state_dir: &Path, runtime_dir: &Path) -> Vec<PathBuf> {
     let mut roots = vec![state_dir.to_path_buf(), runtime_dir.to_path_buf()];
     if let Ok(registry) = VaultProfileRegistry::load(state_dir) {
@@ -127,6 +179,13 @@ pub fn collect_forbidden_raw_dump_roots(state_dir: &Path, runtime_dir: &Path) ->
     roots
 }
 
+/// Translates a `coyote_vault_integrations` [`IntegrationError`] into a safe, non-secret [`VaultError`].
+///
+/// # Arguments
+/// * `err` - Provider, SSRF/origin, transport, quota, rate-limit, raw-dump, or cancellation error.
+///
+/// # Returns
+/// * Sanitized [`VaultError::Crypto`] message suitable for IPC error reporting without leaking credentials or server bodies.
 pub fn map_integration_error(err: IntegrationError) -> VaultError {
     match err {
         IntegrationError::InvalidConfig(_) => {
@@ -163,6 +222,7 @@ pub struct BreachAuditCoordinator {
     state: Mutex<CoordinatorState>,
 }
 
+/// Internal mutex-protected state tracking the active background Lookout breach audit worker.
 struct CoordinatorState {
     profile_id: Option<Uuid>,
     running: bool,
@@ -175,6 +235,13 @@ struct CoordinatorState {
 }
 
 impl Default for CoordinatorState {
+    /// Initializes an idle [`CoordinatorState`] with zero active workers or cancellation flags.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Idle [`CoordinatorState`] instance.
     fn default() -> Self {
         Self {
             profile_id: None,
@@ -190,11 +257,24 @@ impl Default for CoordinatorState {
 }
 
 impl BreachAuditCoordinator {
+    /// Creates an idle [`BreachAuditCoordinator`] with no running worker thread.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Fresh [`BreachAuditCoordinator`] instance.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Signals any active breach audit worker to abort immediately without waiting on network I/O.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after setting the active cancellation flag and marking any running job `Cancelled`.
     pub fn request_cancel(&self) {
         if let Ok(mut guard) = self.state.lock() {
             if let Some(flag) = &guard.cancel_flag {
@@ -207,7 +287,13 @@ impl BreachAuditCoordinator {
         }
     }
 
-    /// Signals cancellation and joins the worker thread during daemon shutdown.
+    /// Signals cancellation and joins the background worker thread during daemon shutdown.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` once any spawned breach audit thread has terminated and been joined.
     pub fn stop_and_join(&self) {
         let handle = if let Ok(mut guard) = self.state.lock() {
             if let Some(flag) = &guard.cancel_flag {
@@ -223,6 +309,14 @@ impl BreachAuditCoordinator {
         }
     }
 
+    /// Captures a point-in-time progress tuple for `active_profile_id`, returning an `Idle` zeroed
+    /// snapshot if no audit has run for that profile or if the coordinator belongs to another profile.
+    ///
+    /// # Arguments
+    /// * `active_profile_id` - UUID of the currently unlocked vault profile querying status.
+    ///
+    /// # Returns
+    /// * `(running, phase, completed_steps, total_steps, error_message)` progress snapshot.
     pub(crate) fn snapshot_progress(
         &self,
         active_profile_id: Uuid,
@@ -242,6 +336,17 @@ impl BreachAuditCoordinator {
         )
     }
 
+    /// Updates the live phase and step counters for the job identified by `(profile_id, cancel_flag)`.
+    ///
+    /// # Arguments
+    /// * `profile_id` - Profile UUID owning the running job.
+    /// * `cancel_flag` - Pointer-matched job token ensuring superseded workers cannot overwrite newer state.
+    /// * `phase` - Current [`BreachAuditPhase`].
+    /// * `completed_steps` - Number of completed audit phases/emails so far.
+    /// * `total_steps` - Total planned audit steps for this job.
+    ///
+    /// # Returns
+    /// * `()` after updating matching job progress in place.
     pub(crate) fn update_progress(
         &self,
         profile_id: Uuid,
@@ -263,6 +368,18 @@ impl BreachAuditCoordinator {
         }
     }
 
+    /// Marks the job matching `(profile_id, cancel_flag)` finished with its terminal phase and optional error.
+    ///
+    /// # Arguments
+    /// * `profile_id` - Profile UUID owning the finishing job.
+    /// * `cancel_flag` - Pointer-matched job token preventing stale worker updates.
+    /// * `phase` - Terminal [`BreachAuditPhase`] (`Completed`, `Cancelled`, or `Failed`).
+    /// * `completed_steps` - Final completed step count.
+    /// * `total_steps` - Total step count for the job.
+    /// * `error_message` - Optional sanitized error string when `phase == BreachAuditPhase::Failed`.
+    ///
+    /// # Returns
+    /// * `()` after recording terminal job state.
     pub(crate) fn finish_job(
         &self,
         profile_id: Uuid,
@@ -287,6 +404,14 @@ impl BreachAuditCoordinator {
         }
     }
 
+    /// Cancels and joins any previous breach audit worker, then initializes a fresh cancellation
+    /// token and `CheckingPasswords` job state for `profile_id`.
+    ///
+    /// # Arguments
+    /// * `profile_id` - Unlocked vault profile UUID starting a new breach audit.
+    ///
+    /// # Returns
+    /// * `Ok(Arc<AtomicBool>)` cancellation flag for the new worker, or `Err(VaultError::Crypto)` if the mutex is poisoned.
     pub(crate) fn prepare_job(&self, profile_id: Uuid) -> Result<Arc<AtomicBool>, VaultError> {
         let prev_handle = {
             let mut guard = self
@@ -316,6 +441,14 @@ impl BreachAuditCoordinator {
         Ok(flag)
     }
 
+    /// Stores the spawned worker [`JoinHandle`] if `cancel_flag` is still the active job token.
+    ///
+    /// # Arguments
+    /// * `cancel_flag` - Cancellation token returned by [`Self::prepare_job`].
+    /// * `handle` - Spawned background thread handle to join on shutdown or job replacement.
+    ///
+    /// # Returns
+    /// * `()` after registering `handle` on the matching active job.
     pub(crate) fn attach_worker(&self, cancel_flag: &Arc<AtomicBool>, handle: JoinHandle<()>) {
         if let Ok(mut guard) = self.state.lock()
             && guard
@@ -330,6 +463,15 @@ impl BreachAuditCoordinator {
 
 /// Projects cached non-secret breach findings aligned against active (non-trashed) items whose
 /// `password_hmac_tag` still matches the item's current password.
+///
+/// # Arguments
+/// * `candidates` - Current active items and their keyed password/email HMAC tags.
+/// * `cache` - Persisted encrypted breach cache entries loaded from the vault.
+/// * `last_checked_at_unix` - Optional Unix timestamp of the most recent completed breach check.
+/// * `progress` - Live `(running, phase, completed_steps, total_steps, error_message)` tuple from [`BreachAuditCoordinator`].
+///
+/// # Returns
+/// * [`BreachAuditStatusView`] aggregating matched compromised-password, breached-site, and breached-account counts and per-item findings.
 pub fn project_breach_findings(
     candidates: &[BreachAuditCandidate],
     cache: &[PersistedBreachEntry],
@@ -401,6 +543,31 @@ pub fn project_breach_findings(
 }
 
 /// Validates and merges an [`IntegrationSettingsRecord`] update plus machine-local raw-dump path.
+///
+/// Enforces allowed [`ProviderMode`] combinations, normalizes custom HTTPS SimpleLogin base URLs,
+/// deduplicates up to 32 positive mailbox IDs, clamps HIBP requests-per-minute (`1..=6000`), and
+/// validates any configured raw-dump file against all forbidden daemon/vault directories.
+///
+/// # Arguments
+/// * `existing` - Currently stored [`IntegrationSettingsRecord`] supplying preserved keys/relay tokens.
+/// * `host_prefs` - Current machine-local [`HostIntegrationPreferences`] to update.
+/// * `state_dir` - Private daemon state directory used to enumerate forbidden raw-dump roots.
+/// * `runtime_dir` - Private daemon runtime directory excluded from raw-dump paths.
+/// * `simplelogin_mode` - Selected email-alias provider mode (`Disabled`, `Byok`, or `ManagedRelay`).
+/// * `simplelogin_api_key` - Optional new SimpleLogin API key (ignored when empty unless cleared).
+/// * `clear_simplelogin_key` - Whether to erase any stored SimpleLogin API key.
+/// * `simplelogin_base_url` - Optional custom HTTPS base URL for self-hosted SimpleLogin.
+/// * `simplelogin_default_mailbox_ids` - Default forwarding mailbox IDs (`> 0`, deduplicated up to 32).
+/// * `simplelogin_share_hostname` - Whether to send the target item's registrable domain for server prefix hints.
+/// * `hibp_account_mode` - Selected site/account breach mode (`Disabled`, `PublicDefault`, `Byok`, or `ManagedRelay`).
+/// * `hibp_api_key` - Optional new HIBP API key (ignored when empty unless cleared).
+/// * `clear_hibp_key` - Whether to erase any stored HIBP API key.
+/// * `hibp_rpm_limit` - Rate-limit ceiling in requests per minute (clamped to `1..=6000`).
+/// * `hibp_raw_dump_path` - Optional machine-local path to an offline sorted HIBP SHA-1 dump.
+/// * `clear_hibp_raw_dump_path` - Whether to clear the machine-local offline raw-dump path.
+///
+/// # Returns
+/// * `Ok((IntegrationSettingsRecord, HostIntegrationPreferences))` ready to persist, or `Err(VaultError)` on validation failure.
 #[allow(clippy::too_many_arguments)]
 pub fn build_updated_settings_and_prefs(
     existing: &IntegrationSettingsRecord,
@@ -505,7 +672,17 @@ pub fn build_updated_settings_and_prefs(
     Ok((updated, host_prefs))
 }
 
-/// Executes an alias options lookup using transiently decrypted `settings`.
+/// Executes an alias options lookup using transiently decrypted `settings`, computing a local
+/// prefix suggestion and stripping `url_or_host` unless `simplelogin_share_hostname` is enabled.
+///
+/// # Arguments
+/// * `registry` - [`ProviderRegistry`] constructing the configured alias provider.
+/// * `settings` - Transiently decrypted [`IntegrationSettingsRecord`] supplying mode, endpoint, and API key.
+/// * `url_or_host` - Optional login URL or hostname used for prefix suggestion (and optional registrable-domain sharing).
+/// * `title` - Optional item title fallback for local prefix suggestion.
+///
+/// # Returns
+/// * `Ok(AliasOptions)` with available suffixes, mailboxes, and prefix suggestion, or `Err(VaultError)` on provider failure.
 pub fn execute_fetch_alias_options(
     registry: &ProviderRegistry,
     settings: &IntegrationSettingsRecord,
@@ -531,6 +708,15 @@ pub fn execute_fetch_alias_options(
 }
 
 /// Executes a random (`word` or `uuid`) alias creation call using transiently decrypted `settings`.
+///
+/// # Arguments
+/// * `registry` - [`ProviderRegistry`] constructing the configured alias provider.
+/// * `settings` - Transiently decrypted [`IntegrationSettingsRecord`].
+/// * `kind` - [`RandomAliasKind`] (`Word` or `Uuid`) to request from the provider.
+/// * `note` - Optional note attached to the newly created alias.
+///
+/// # Returns
+/// * `Ok(CreatedAlias)` containing the newly allocated email alias, or `Err(VaultError)` on provider failure.
 pub fn execute_create_random_alias(
     registry: &ProviderRegistry,
     settings: &IntegrationSettingsRecord,
@@ -545,7 +731,20 @@ pub fn execute_create_random_alias(
         .map_err(map_integration_error)
 }
 
-/// Executes a custom prefix + signed-suffix alias creation call using transiently decrypted `settings`.
+/// Executes a custom prefix + signed-suffix alias creation call using transiently decrypted `settings`,
+/// falling back to `settings.simplelogin_default_mailbox_ids` when `mailbox_ids` is empty.
+///
+/// # Arguments
+/// * `registry` - [`ProviderRegistry`] constructing the configured alias provider.
+/// * `settings` - Transiently decrypted [`IntegrationSettingsRecord`].
+/// * `alias_prefix` - User-selected local-part prefix before the signed suffix.
+/// * `signed_suffix` - Provider-issued signed domain suffix token from [`AliasOptions`].
+/// * `mailbox_ids` - Explicit forwarding mailbox IDs (or empty to use configured defaults).
+/// * `note` - Optional descriptive note stored on the provider alias record.
+/// * `name` - Optional display sender name configured for the alias.
+///
+/// # Returns
+/// * `Ok(CreatedAlias)` containing the newly created custom alias, or `Err(VaultError)` on provider failure.
 pub fn execute_create_custom_alias(
     registry: &ProviderRegistry,
     settings: &IntegrationSettingsRecord,
@@ -585,6 +784,7 @@ pub(crate) struct PreparedBreachJob {
     pub existing_cache: BTreeMap<Uuid, PersistedBreachEntry>,
 }
 
+/// Per-item pre-extracted SHA-1 digest, HMAC correlation tags, and registrable domain for a breach audit job.
 pub(crate) struct PreparedItemDigest {
     pub item_id: Uuid,
     pub sha1_digest: Option<Zeroizing<[u8; 20]>>,
@@ -595,6 +795,14 @@ pub(crate) struct PreparedItemDigest {
     pub email_hmac_tag: Option<[u8; 32]>,
 }
 
+/// Converts unlocked vault [`BreachAuditCandidate`] entries into [`PreparedItemDigest`] records
+/// with pre-parsed registrable domains so network/disk checks need no open `Vault` borrow.
+///
+/// # Arguments
+/// * `candidates` - Active vault item candidates extracted while holding the session lock.
+///
+/// # Returns
+/// * `Vec<PreparedItemDigest>` ready for out-of-lock execution by [`run_breach_job_checks`].
 pub(crate) fn prepare_breach_items(
     candidates: Vec<BreachAuditCandidate>,
 ) -> Vec<PreparedItemDigest> {
@@ -617,6 +825,13 @@ pub(crate) fn prepare_breach_items(
     out
 }
 
+/// Returns the current wall-clock Unix timestamp in seconds, saturating to `0` if pre-epoch.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// * Current Unix timestamp in seconds (`i64`).
 fn current_unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -625,6 +840,16 @@ fn current_unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Sleeps for `total_ms` in bounded `<= 50 ms` slices, waking early if `cancel_flag` is set or
+/// `still_unlocked` returns `false`.
+///
+/// # Arguments
+/// * `total_ms` - Total pacing or rate-limit backoff duration in milliseconds.
+/// * `cancel_flag` - Atomic cancellation signal checked every `50 ms`.
+/// * `still_unlocked` - Closure verifying the target vault profile remains unlocked.
+///
+/// # Returns
+/// * `true` if the full sleep completed while uncancelled and unlocked; `false` if aborted early.
 fn cancellable_sleep(
     total_ms: u64,
     cancel_flag: &AtomicBool,
@@ -641,6 +866,15 @@ fn cancellable_sleep(
     !cancel_flag.load(Ordering::SeqCst) && still_unlocked()
 }
 
+/// Computes a 32-byte truncated HMAC-SHA384 correlation tag over `coyote.breach.email.v1\0 || email`
+/// under a per-job CSPRNG key so unique emails can be indexed without placing raw emails in tree keys.
+///
+/// # Arguments
+/// * `key` - Ephemeral 32-byte CSPRNG key generated for a single breach audit run.
+/// * `email` - Normalized UTF-8 email address bytes.
+///
+/// # Returns
+/// * 32-byte keyed correlation tag (`[u8; 32]`).
 fn ephemeral_email_correlation_tag(key: &[u8; 32], email: &[u8]) -> [u8; 32] {
     let mut tag = [0u8; 32];
     if let Ok(mut mac) = <Hmac<Sha384> as KeyInit>::new_from_slice(key) {
@@ -654,6 +888,14 @@ fn ephemeral_email_correlation_tag(key: &[u8; 32], email: &[u8]) -> [u8; 32] {
     tag
 }
 
+/// Sorts `digests` in place, compacts unique 20-byte SHA-1 entries to the front, and explicitly
+/// zeroizes duplicate tail slots before truncating.
+///
+/// # Arguments
+/// * `digests` - Mutable vector of 20-byte SHA-1 password digests wrapped by the caller in [`Zeroizing`].
+///
+/// # Returns
+/// * `()` with `digests` sorted in ascending order, deduplicated, and excess slots zeroized.
 fn sort_and_dedup_digests_zeroizing(digests: &mut Vec<[u8; 20]>) {
     digests.sort_unstable();
     if digests.len() <= 1 {
@@ -682,6 +924,16 @@ fn sort_and_dedup_digests_zeroizing(digests: &mut Vec<[u8; 20]>) {
 
 /// Runs the full password + site-catalog + paced account-email breach check and returns updated
 /// [`PersistedBreachEntry`] records to persist if the session remained unlocked and uncancelled.
+///
+/// # Arguments
+/// * `registry` - [`ProviderRegistry`] resolving password, site-catalog, and account breach providers.
+/// * `coordinator` - [`BreachAuditCoordinator`] receiving live step and phase progress updates.
+/// * `job` - [`PreparedBreachJob`] snapshot of item digests, cache entries, and settings.
+/// * `cancel_flag` - Atomic cancellation signal polled between network/disk operations and pacing sleeps.
+/// * `still_unlocked` - Predicate returning `true` only while the target vault profile remains unlocked.
+///
+/// # Returns
+/// * `Ok((Vec<PersistedBreachEntry>, checked_at_unix))` when all enabled checks finish cleanly, or `Err(IntegrationError)` on cancellation, lock transition, or provider failure.
 pub(crate) fn run_breach_job_checks(
     registry: &ProviderRegistry,
     coordinator: &BreachAuditCoordinator,

@@ -3,16 +3,112 @@
 
 //! Private local SQLite cache engine (`vault_header`, `vault_key_slots`, `vault_items`, `vault_blocks`).
 //!
-//! Enforces Coyote's on-disk zero-metadata and cryptographic isolation invariants:
-//! - Every local cache wraps its 256-bit `DEK` exclusively under device-bound slots in
-//!   `vault_key_slots` (`Master Password + 512-bit .key`, plus optional YubiKey or biometric
-//!   split-secret); zero password-only or `CYQ1` recovery slots exist inside SQLite.
-//! - `vault_items` maintains 64-row bucket quantization with at least 16 decoy chaff rows,
-//!   512-byte ISO/IEC 7816-4 block padding, and symmetric chaff churn on add/update/delete.
-//! - `vault_blocks` maintains 16-block (`64 KiB` each) bucket quantization authenticated by an
-//!   identity-bound `BlocksManifest`.
-//! - Every mutating transaction enforces `HARDENING_PRAGMAS` (`WAL`, `synchronous = FULL`,
-//!   `secure_delete = ON`) and flushes `PRAGMA wal_checkpoint(TRUNCATE)`.
+//! This module implements Coyote's headless local SQLite cache (`<state_dir>/vaults/<id>.vault`),
+//! pairing `O(1)` indexed session metadata with uniform padded ciphertext pools, full-fsync WAL
+//! durability, and zero-metadata on-disk hygiene.
+//!
+//! # 1. Four-Table Zero-Metadata SQLite Schema
+//!
+//! Every `.vault` file contains four fixed tables with zero plaintext item titles, URLs,
+//! timestamps, folder names, slot labels, public keys, password-only slots, or `CYQ1` recovery
+//! slots:
+//! - `vault_header`: Singleton row (`id = 1`, `version = 1`, `cipher_suite = 1` for
+//!   `XChaCha20-Poly1305`) holding the 32-byte `BLAKE3` `dek_commitment` and three single-use
+//!   `HKDF-SHA384` + `AES-256-GCM` envelopes derived from `DEK`: `wrapped_identity_seed`
+//!   (`X25519` + `ML-KEM-1024` hybrid identity seed), `wrapped_slots_manifest` (`SlotsManifest`),
+//!   and `wrapped_blocks_manifest` (`BlocksManifest`). Its 48-byte `SHA-384`
+//!   `identity_commitment` cryptographically binds all unlock slots and manifests to the vault
+//!   identity.
+//! - `vault_key_slots`: Up to [`MAX_UNLOCK_SLOTS`] (`16`) device-bound unlock slots (`slot_id`,
+//!   `factor_mask` in `1..=3`, canonical 28-byte `kdf_params`, optional 32-byte
+//!   `yubikey_challenge` + canonical `yubikey_config`, and `wrapped_dek`). Every slot requires
+//!   `FACTOR_KEYFILE` (`Master Password + 512-bit .key` Device Key), with optional additive
+//!   YubiKey challenge-response (`FACTOR_YUBIKEY`) or daemon-enrolled biometric split-secrets.
+//! - `vault_items`: Uniform `(id, nonce, ciphertext)` rows encrypted with `XChaCha20-Poly1305`
+//!   under the `coyote.record.v2\0` session subkey, fresh 24-byte `XNonce`, row-ID-bound AAD, and
+//!   512-byte ISO/IEC 7816-4 block padding across real items, file metadata records, personal
+//!   folders, shared-folder anchors, scrubbed tombstones, singleton integration settings, and
+//!   indistinguishable decoy chaff.
+//! - `vault_blocks`: Uniform `(block_id, nonce, ciphertext)` `64 KiB` (`65,552`-byte ciphertext)
+//!   attachment chunks and decoy blocks encrypted under the `coyote.file.v2\0` session subkey.
+//!
+//! # 2. 64-Row Item Chaff & 16-Block File-Pool Quantization
+//!
+//! - **Item pool (`vault_items`)**: Total row count is quantized to multiples of
+//!   [`CHAFF_BUCKET_QUANTUM`] (`64`) with at least [`MIN_CHAFF_RESERVE`] (`16`) encrypted
+//!   `RecordKind::Chaff` decoys. Bucket totals never shrink below the current high-water mark on
+//!   point deletions, concealing exact item counts. Every point mutation (`insert_covered`,
+//!   `update_covered`, `update_item`, `delete_item`, trash transitions) removes random chaff
+//!   rows, inserts fresh chaff UUIDs, and re-encrypts existing chaff rows in-place inside the
+//!   same `BEGIN IMMEDIATE` transaction so diffing SQLite pages does not isolate which logical
+//!   record changed.
+//! - **Block pool (`vault_blocks`)**: Total block count is quantized to multiples of `16`
+//!   (`BLOCK_BUCKET_QUANTUM`) with at least `4` (`MIN_BLOCK_CHAFF_RESERVE`) `64 KiB` decoy
+//!   blocks, authenticated as a complete sorted table by `SHA-384` row hashing inside
+//!   `BlocksManifest`.
+//!
+//! # 3. `DEK`-Encrypted `SlotsManifest` & `O(1)` `VaultRuntimeIndex`
+//!
+//! - `SlotsManifest` is encrypted under `DEK` and bound via AAD to `identity_commitment` and the
+//!   canonical `SHA-384` digest of all `vault_key_slots` rows, preventing slot-table insertion,
+//!   deletion, or factor-mask tampering.
+//! - Inside `SlotsManifest`, `VaultRuntimeIndex` (hydrated in RAM as `InMemoryRuntimeIndex` and
+//!   zeroized on drop) maintains exact structural counts, HLC monotonicity floors, chaff
+//!   `(Uuid, revision)` inventory, folder ID sets, `file_parents` mappings, and per-shared-folder
+//!   member sets.
+//! - Cached `PRAGMA data_version` watermarks allow [`Vault::status_posture`],
+//!   [`Vault::item_count`], [`Vault::file_count`], [`Vault::has_shared_folders`], and
+//!   [`Vault::get_item_summary`] to run in `O(1)` without scanning `vault_items`, while
+//!   automatically re-verifying manifests whenever an external connection mutates the database.
+//!
+//! # 4. Streamed Multi-Core `scan_metadata`
+//!
+//! - Full vault scans ([`Vault::list_summaries`] and [`Vault::compact_tombstones`]) stream
+//!   `vault_items` through a SQLite cursor in `4,096`-row batches.
+//! - Batches of `256` or more rows fan out across up to `8` scoped worker threads using
+//!   reusable `Zeroizing<Vec<u8>>` scratch buffers, projecting summaries and zeroizing decrypted
+//!   `VaultRecord` plaintexts immediately before folding HLC floors, attachment byte totals, and
+//!   cross-checking every structural invariant against `InMemoryRuntimeIndex` and
+//!   `BlocksManifest`.
+//!
+//! # 5. WAL Durability & Selective vs. Deferred Checkpointing
+//!
+//! - Writable connections enforce `HARDENING_PRAGMAS` (`journal_mode = WAL`,
+//!   `synchronous = FULL`, `fullfsync = ON`, `checkpoint_fullfsync = ON`, `secure_delete = ON`,
+//!   `foreign_keys = ON`, `temp_store = MEMORY`) and commit via `BEGIN IMMEDIATE`.
+//! - By default, every commit immediately runs `PRAGMA wal_checkpoint(TRUNCATE)`. Long-lived
+//!   daemon sessions may enable [`Vault::set_defer_wal_checkpoint`] to coalesce routine non-secret
+//!   WAL truncations onto idle ticks, while security-critical mutations—secret field rotations,
+//!   password-history clearing, permanent deletions, [`Vault::empty_trash`], tombstone
+//!   compaction, slot revocations, credential rotations, recovery-kit commits, Distress cache
+//!   shredding, and [`Drop`]—unconditionally flush `PRAGMA wal_checkpoint(TRUNCATE)`.
+//!
+//! # 6. Two-Phase `CYQ1` Recovery-Kit Rotation
+//!
+//! - [`Vault::prepare_recovery_kit_rotation`] re-verifies the active human unlock slot and stages
+//!   a new 256-bit `recovery_seed`, 37-byte `CYQ1` bundle, new blind-channel Setup Capsule, and
+//!   initial checkpoint purely in memory without modifying SQLite.
+//! - Once the caller writes and fsyncs `<data_dir>/<new_channel_id_hex>/` alongside quantized
+//!   decoy chaff while leaving `<old_channel_id_hex>/` intact,
+//!   [`Vault::commit_recovery_kit_rotation`] atomically commits the new seed and channel into
+//!   `SlotsManifest` with a durable `PendingRecoveryRotation` record until the user acknowledges
+//!   the new kit and the superseded directory is purged via
+//!   [`Vault::acknowledge_pending_recovery_rotation`] and
+//!   [`Vault::clear_pending_recovery_rotation`].
+//!
+//! # 7. Two-Stage Distress Cache Shredding
+//!
+//! - Prior to slot unlock, [`Vault::inspect_preauth_identity_commitment`] reads `vault_header`
+//!   over a `query_only = ON` connection so `coyoted` can locate and test any external peppered
+//!   Argon2id Distress PIN verifier.
+//! - On a Distress match, Stage 1 ([`Vault::shred_slot_keys_and_manifests_at_path`]) overwrites
+//!   all `vault_key_slots` `dek_salt`/`dek_nonce`/`wrapped_dek` columns plus `vault_header`
+//!   `slots_manifest_*` and `blocks_manifest_*` columns in-place with CSPRNG bytes and truncates
+//!   WAL—immediately bricking `DEK` recovery while preserving `identity_commitment` so retries can
+//!   still locate `<locator_id>.bin` if local credential deletion was interrupted.
+//! - Once local keychain, biometric, and `.key` files are verified destroyed, Stage 2
+//!   ([`Vault::shred_unlock_headers_at_path`]) overwrites `dek_commitment` and
+//!   `wrapped_identity_seed` as well and truncates WAL.
 
 use std::{
     cell::{Cell, RefCell},
@@ -83,11 +179,16 @@ use crate::{
     },
 };
 
+/// On-disk SQLite cache schema and cryptographic envelope format version (`1`).
 pub const FORMAT_VERSION: u32 = 1;
+/// Maximum number of device-bound unlock slots permitted in `vault_key_slots` (`16`).
 pub const MAX_UNLOCK_SLOTS: usize = 16;
+/// Row-count bucket quantum enforced across `vault_items` (`64` total rows per bucket).
 pub const CHAFF_BUCKET_QUANTUM: usize = 64;
+/// Minimum number of encrypted `RecordKind::Chaff` decoy rows maintained in `vault_items` (`16`).
 pub const MIN_CHAFF_RESERVE: usize = 16;
 
+/// SQLite connection hardening and durability pragmas applied to every writable cache handle.
 const HARDENING_PRAGMAS: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
@@ -98,6 +199,7 @@ PRAGMA foreign_keys = ON;
 PRAGMA temp_store = MEMORY;
 ";
 
+/// Zero-metadata four-table DDL initialized inside a newly created `.vault` SQLite cache.
 const SCHEMA: &str = "
 CREATE TABLE vault_header (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -139,46 +241,83 @@ CREATE TABLE vault_blocks (
 );
 ";
 
+/// Non-secret summary projection of a `RecordKind::Real` vault item for list panes, search, and
+/// `O(1)` status views, zeroized automatically when dropped.
 #[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct ItemSummary {
+    /// Stable UUID primary key of the vault item.
     #[zeroize(skip)]
     pub id: Uuid,
+    /// Monotonic local/CRDT revision counter of the underlying record.
     pub revision: u64,
+    /// User-facing item title.
     pub title: String,
+    /// Primary username or account identifier (empty when not applicable).
     pub username: String,
+    /// Logical category of the item (`Login`, `PaymentCard`, `Identity`, `SecureNote`, `SshKey`, or `ApiCredential`).
     pub item_type: ItemType,
+    /// Category-appropriate secondary display subtitle derived from `VaultRecord::subtitle`.
     pub subtitle: String,
+    /// Whether the item currently holds a configured TOTP secret URI/seed.
     pub has_totp: bool,
+    /// Whether the item holds a non-empty primary secret (password, card number, ID number, private key, or note body).
     pub has_password: bool,
+    /// Whether the item is pinned as a favorite.
     pub favorite: bool,
+    /// Effective personal folder assignment, cleared to `None` if the referenced folder no longer exists.
     #[zeroize(skip)]
     pub personal_folder_id: Option<Uuid>,
+    /// User-assigned organizational tags.
     pub tags: Vec<String>,
+    /// Primary associated service URL, if set.
     pub url: Option<String>,
+    /// Last modification timestamp in Unix epoch seconds.
     pub updated_at_unix: i64,
+    /// Shared folder membership UUID (`None` for personal vault items).
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
+    /// Count of active (non-trashed) file attachments linked to this item (`0` while the item itself is trashed).
     pub attachment_count: usize,
+    /// Aggregate logical byte size of linked file attachments.
     pub attachment_bytes: u64,
+    /// Combined logical payload size of the item record plus its counted attachment bytes.
     pub total_size_bytes: u64,
+    /// Optional Unix expiration timestamp derived from API credential or payment card expiry metadata.
     pub expires_at_unix: Option<i64>,
+    /// Display labels of non-link custom fields defined on this item.
     pub custom_field_labels: Vec<String>,
+    /// Unix timestamp when the item was moved to Trash (`None` for active items).
     pub trashed_at_unix: Option<i64>,
+    /// Target item UUIDs referenced by `CustomFieldKind::ItemLink` custom fields.
     #[zeroize(skip)]
     pub linked_item_ids: Vec<Uuid>,
+    /// Display labels corresponding 1:1 with `linked_item_ids`.
     pub linked_item_labels: Vec<String>,
 }
 
+/// Summary metadata for a user-created personal organizational folder (`RecordKind::PersonalFolder`).
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct PersonalFolderSummary {
+    /// Stable UUID of the personal folder record.
     #[zeroize(skip)]
     pub folder_id: Uuid,
+    /// Monotonic record revision counter.
     pub revision: u64,
+    /// Decrypted personal folder display name (redacted in `Debug` output).
     pub name: String,
+    /// Last modification timestamp in Unix epoch seconds.
     pub updated_at_unix: i64,
 }
 
 impl std::fmt::Debug for PersonalFolderSummary {
+    /// Formats `PersonalFolderSummary` for diagnostics while redacting the plaintext folder `name`.
+    ///
+    /// # Arguments
+    /// * `self` - Personal folder summary being formatted.
+    /// * `formatter` - Destination `std::fmt::Formatter` sink.
+    ///
+    /// # Returns
+    /// `std::fmt::Result` indicating whether formatting into `formatter` succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PersonalFolderSummary")
@@ -190,42 +329,74 @@ impl std::fmt::Debug for PersonalFolderSummary {
     }
 }
 
+/// Borrowed multi-factor authentication credentials presented to unlock or re-verify a key slot.
 #[derive(Clone, Copy)]
 pub struct UnlockFactors<'a> {
+    /// Master Password secret supplied for Argon2id slot key derivation (or biometric split-secret password half).
     pub master_password: &'a SecretString,
+    /// Mandatory non-zero 512-bit Device Key factor (`.key` or biometric split-secret key half) in locked memory.
     pub keyfile_factor: &'a LockedKey,
+    /// Optional YubiKey challenge-response provider required when unlocking `FACTOR_YUBIKEY` slots.
     pub hardware_provider: Option<&'a dyn HardwareKeyProvider>,
+    /// Optional explicit slot UUID to target; when `None`, all factor-compatible slots are tried.
     pub target_slot_id: Option<Uuid>,
 }
 
+/// Borrowed enrollment parameters for creating or rotating a device-bound unlock slot in `vault_key_slots`.
 pub struct NewSlotEnrollment<'a> {
+    /// Validated human-readable or `biometric:<id>` slot label stored encrypted inside `SlotsManifest`.
     pub label: String,
+    /// Master Password secret bound into the Argon2id slot KEK.
     pub master_password: &'a SecretString,
+    /// Mandatory non-zero 512-bit Device Key factor mixed into the RFC 9106 Argon2id secret pepper.
     pub keyfile_factor: &'a LockedKey,
+    /// Optional YubiKey hardware configuration and challenge-response provider for 3-factor slots.
     pub yubikey: Option<(&'a YubiKeyConfig, &'a dyn HardwareKeyProvider)>,
+    /// Validated Argon2id cost and salt parameters for this slot.
     pub kdf_params: KdfParams,
 }
 
+/// Owned enrollment bundle returned by deferred slot-builder closures in [`Vault::add_slot_with`].
 pub struct OwnedSlotEnrollment<'a> {
+    /// Validated slot label to persist inside `DEK`-encrypted `SlotsManifest`.
     pub label: String,
+    /// Owned Master Password verified in constant time against the active human unlock credentials.
     pub master_password: SecretString,
+    /// Owned 512-bit Device Key factor verified in constant time against the active Device Key.
     pub keyfile_factor: LockedKey,
+    /// Optional owned YubiKey configuration paired with a borrowed hardware challenge-response provider.
     pub yubikey: Option<(YubiKeyConfig, &'a dyn HardwareKeyProvider)>,
+    /// Validated Argon2id cost and salt parameters for the new slot.
     pub kdf_params: KdfParams,
 }
 
+/// Authenticated summary of an enrolled unlock slot combining `vault_key_slots` factor metadata
+/// with `DEK`-encrypted `SlotsManifest` label and creation timestamp.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct KeySlotSummary {
+    /// Unique UUID of the unlock slot.
     #[zeroize(skip)]
     pub slot_id: Uuid,
+    /// Decrypted slot label from `SlotsManifest` (redacted in `Debug` output).
     pub label: String,
+    /// Always `true` for valid v1 Coyote slots (`FACTOR_KEYFILE` is mandatory).
     pub requires_keyfile: bool,
+    /// Optional YubiKey hardware factor configuration bound to this slot.
     #[zeroize(skip)]
     pub yubikey_config: Option<YubiKeyConfig>,
+    /// Slot enrollment timestamp in Unix epoch seconds.
     pub created_at_unix: i64,
 }
 
 impl std::fmt::Debug for KeySlotSummary {
+    /// Formats `KeySlotSummary` for diagnostics while redacting the decrypted slot `label`.
+    ///
+    /// # Arguments
+    /// * `self` - Enrolled key slot summary being formatted.
+    /// * `formatter` - Destination `std::fmt::Formatter` sink.
+    ///
+    /// # Returns
+    /// `std::fmt::Result` indicating whether formatting into `formatter` succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("KeySlotSummary")
@@ -238,14 +409,21 @@ impl std::fmt::Debug for KeySlotSummary {
     }
 }
 
+/// Unauthenticated pre-unlock factor requirements inspected read-only from `vault_key_slots` so
+/// clients know whether to prompt for YubiKey presence or FIDO2 touch before running Argon2id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreAuthSlotInfo {
+    /// Slot UUID from `vault_key_slots.slot_id`.
     pub slot_id: Uuid,
+    /// Whether `FACTOR_KEYFILE` is set in `factor_mask` (mandatory on all valid slots).
     pub requires_keyfile: bool,
+    /// Whether `FACTOR_YUBIKEY` is set in `factor_mask`.
     pub requires_yubikey: bool,
+    /// Whether the slot's YubiKey configuration uses `Fido2HmacSecret` rather than `OtpHmacSha1`.
     pub is_fido2: bool,
 }
 
+/// Parsed in-memory representation of the singleton `vault_header` row (`id = 1`).
 struct Header {
     cipher_suite: u8,
     dek_commitment: [u8; 32],
@@ -255,6 +433,15 @@ struct Header {
 }
 
 impl Header {
+    /// Computes the 48-byte `SHA-384` identity commitment over `(FORMAT_VERSION, cipher_suite,
+    /// dek_commitment, wrapped_identity)` used as AAD across unlock slots, manifests, and Distress
+    /// PIN verifier locators.
+    ///
+    /// # Arguments
+    /// * `self` - Parsed `vault_header` row containing `dek_commitment` and `wrapped_identity`.
+    ///
+    /// # Returns
+    /// Deterministic 48-byte `[u8; 48]` `SHA-384` identity commitment digest.
     fn identity_commitment(&self) -> [u8; 48] {
         identity_envelope_commitment(
             FORMAT_VERSION,
@@ -265,6 +452,7 @@ impl Header {
     }
 }
 
+/// Parsed in-memory representation of a single `vault_key_slots` row and its canonical byte blobs.
 struct KeySlot {
     slot_id_text: String,
     slot_id: Uuid,
@@ -277,26 +465,38 @@ struct KeySlot {
     wrapped_dek: DerivedAeadEnvelope,
 }
 
+/// Import tuple pairing a real `VaultRecord` with its `(filename, raw_bytes)` file attachments.
 pub type EntryWithAttachments = (VaultRecord, Vec<(String, Zeroizing<Vec<u8>>)>);
+/// Pre-assigned `(item_id, record, attachments)` tuple for deterministic batch imports.
 pub type PreparedImportEntry = (Uuid, VaultRecord, Vec<(String, Zeroizing<Vec<u8>>)>);
+/// Batch import result tuple containing `(personal_folder_ids, item_ids, attachment_file_ids)`.
 pub type ImportedBatchIds = (Vec<Uuid>, Vec<Uuid>, Vec<Uuid>);
 
+/// Receipt returned after rotating the Master Password and KDF parameters across human unlock slots.
 pub struct CredentialRotation {
+    /// UUID of the primary human unlock slot verified to authorize the credential rotation.
     pub slot_id: Uuid,
 }
 
 /// Staged two-phase `CYQ1` Recovery Kit rotation prepared purely in memory without modifying SQLite.
 pub struct PreparedRecoveryKitRotation {
+    /// Newly generated 37-byte `CYQ1` recovery payload and ISO/IEC 18004 QR SVG/matrix bundle.
     pub recovery_qr: RecoveryQrBundle,
+    /// Hex-encoded blind channel directory name superseded once rotation completes.
     pub old_channel_id_hex: String,
+    /// Hex-encoded blind channel directory name where the staged capsule and checkpoint must be published.
     pub new_channel_id_hex: String,
+    /// Outer `512 KiB` blind-sync frame containing the two-layer Setup Capsule for the new channel.
     pub capsule: crate::sync::CloudSyncFrame,
+    /// Full initial blind-sync checkpoint and CAS attachment slices encrypted under the new channel keys.
     pub checkpoint: crate::sync::SyncCheckpointExport,
+    /// Derived symmetric keys and epoch metadata for the new blind-sync channel.
     pub channel_secrets: crate::sync::SyncChannelSecrets,
     recovery_seed: LockedKey,
     staged_sync_state: crate::sync::CloudSyncState,
 }
 
+/// Borrowed bundle pairing the vault `DEK` with unlock-time `BLAKE3` domain `SessionSubkeys`.
 #[derive(Clone, Copy)]
 pub(super) struct VaultKeyRing<'a> {
     pub(super) dek: &'a LockedKey,
@@ -304,14 +504,36 @@ pub(super) struct VaultKeyRing<'a> {
 }
 
 impl<'a> VaultKeyRing<'a> {
+    /// Constructs a borrowed `VaultKeyRing` view over the active `DEK` and `SessionSubkeys`.
+    ///
+    /// # Arguments
+    /// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+    /// * `subkeys` - Page-locked `BLAKE3` domain subkeys derived from `dek`.
+    ///
+    /// # Returns
+    /// Borrowed `VaultKeyRing` handle for record, attachment, and manifest operations.
     pub(super) fn new(dek: &'a LockedKey, subkeys: &'a SessionSubkeys) -> Self {
         Self { dek, subkeys }
     }
 
+    /// Returns the `coyote.record.v2\0` `XChaCha20-Poly1305` subkey used for `vault_items` rows.
+    ///
+    /// # Arguments
+    /// * `self` - Borrowed key ring containing the active session subkeys.
+    ///
+    /// # Returns
+    /// Reference to the page-locked `LockedKey` for `vault_items` record encryption and decryption.
     pub(super) fn record(self) -> &'a LockedKey {
         &self.subkeys.record_key
     }
 
+    /// Returns the `coyote.file.v2\0` `XChaCha20-Poly1305` subkey used for `vault_blocks` chunks.
+    ///
+    /// # Arguments
+    /// * `self` - Borrowed key ring containing the active session subkeys.
+    ///
+    /// # Returns
+    /// Reference to the page-locked `LockedKey` for `vault_blocks` chunk and chaff encryption.
     pub(super) fn attachment(self) -> &'a LockedKey {
         &self.subkeys.attachment_key
     }
@@ -321,21 +543,35 @@ impl<'a> VaultKeyRing<'a> {
 /// scanning `vault_items`.
 #[derive(Clone)]
 pub struct VaultStatusPosture {
+    /// Total `RecordKind::Real` items in the vault (active plus trashed).
     pub total_real_items: usize,
+    /// Active (non-trashed) `RecordKind::Real` items in the vault.
     pub active_real_items: usize,
+    /// Total `RecordKind::File` records in the vault (active plus trashed).
     pub total_files: usize,
+    /// Whether a rotated blind-sync Setup Capsule is staged awaiting publication to `<data_dir>`.
     pub sync_capsule_rekey_pending: bool,
+    /// Whether a committed `CYQ1` recovery-kit rotation is awaiting acknowledgment or old-channel purge.
     pub pending_recovery_rotation: bool,
+    /// Minimum `object_bytes` upgrade required if a peer advertised a newer supported sync frame size.
     pub required_upgrade_bytes: Option<u32>,
+    /// Decrypted Lookout, cadence, export, breach-cache, and Velocity Guard posture from `SlotsManifest`.
     pub security_state: crate::lookout::VaultSecurityState,
 }
 
+/// Upper bound (`8 MiB`) on decoded chaff `(Uuid, revision)` index bytes inside `VaultRuntimeIndex`.
 const MAX_INDEX_CHAFF_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of shared folders tracked in `InMemoryRuntimeIndex`.
 const MAX_INDEX_SHARED_FOLDERS: usize = 4_096;
+/// Maximum number of personal folders tracked in `InMemoryRuntimeIndex`.
 const MAX_INDEX_PERSONAL_FOLDERS: usize = 16_384;
+/// Maximum number of file records tracked in `InMemoryRuntimeIndex`.
 const MAX_INDEX_FILES: usize = 65_536;
+/// Maximum aggregate number of shared-folder member record references tracked across all shared folders.
 const MAX_INDEX_SHARED_MEMBERS: usize = 262_144;
 
+/// Hydrated in-memory structural index mirrored inside `DEK`-encrypted `SlotsManifest.runtime_index`
+/// for `O(1)` counts, point lookups, chaff selection, and HLC floor enforcement.
 #[derive(Clone, Default)]
 pub(super) struct InMemoryRuntimeIndex {
     pub(super) non_chaff_rows: u32,
@@ -352,6 +588,13 @@ pub(super) struct InMemoryRuntimeIndex {
 }
 
 impl Zeroize for InMemoryRuntimeIndex {
+    /// Scrubs all structural counters, HLC timestamps, chaff revisions, and folder/file maps in RAM.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable runtime index whose counters, clocks, and collections will be cleared.
+    ///
+    /// # Returns
+    /// `()` after zeroizing scalar counters/HLCs and clearing all in-memory index collections.
     fn zeroize(&mut self) {
         self.non_chaff_rows.zeroize();
         self.total_real_items.zeroize();
@@ -374,11 +617,26 @@ impl Zeroize for InMemoryRuntimeIndex {
 impl ZeroizeOnDrop for InMemoryRuntimeIndex {}
 
 impl Drop for InMemoryRuntimeIndex {
+    /// Automatically scrubs the in-memory runtime index via [`Zeroize::zeroize`] when dropped.
+    ///
+    /// # Arguments
+    /// * `self` - Runtime index instance leaving scope.
+    ///
+    /// # Returns
+    /// `()` after zeroizing all tracked vault structural metadata in memory.
     fn drop(&mut self) {
         self.zeroize();
     }
 }
 
+/// Packs a sorted `BTreeSet<Uuid>` into unpadded standard Base64 of raw 16-byte big-endian UUIDs
+/// using a transient `Zeroizing<Vec<u8>>` staging buffer.
+///
+/// # Arguments
+/// * `ids` - Sorted set of UUIDs to serialize for `VaultRuntimeIndex` persistence.
+///
+/// # Returns
+/// Unpadded standard Base64 string encoding `ids.len() * 16` raw UUID bytes.
 fn encode_uuid_set_base64(ids: &std::collections::BTreeSet<Uuid>) -> String {
     let mut raw = Zeroizing::new(Vec::with_capacity(ids.len().saturating_mul(16)));
     for id in ids {
@@ -387,6 +645,16 @@ fn encode_uuid_set_base64(ids: &std::collections::BTreeSet<Uuid>) -> String {
     STANDARD_NO_PAD.encode(raw.as_slice())
 }
 
+/// Decodes and validates an unpadded Base64-encoded set of unique 16-byte UUIDs from
+/// `VaultRuntimeIndex`, rejecting duplicates, trailing bytes, or the reserved singleton
+/// `INTEGRATION_SETTINGS_RECORD_ID`.
+///
+/// # Arguments
+/// * `encoded` - Unpadded Base64 string produced by `encode_uuid_set_base64`.
+/// * `max_entries` - Maximum number of 16-byte UUID entries allowed before pre-allocation rejection.
+///
+/// # Returns
+/// Validated `BTreeSet<Uuid>`, or `Err(VaultError::AuthenticationFailed)` if malformed or out of bounds.
 fn decode_uuid_set_base64(
     encoded: &str,
     max_entries: usize,
@@ -414,6 +682,14 @@ fn decode_uuid_set_base64(
 }
 
 impl InMemoryRuntimeIndex {
+    /// Computes the total expected `vault_items` row count (`non_chaff_rows + chaff_entries.len()`)
+    /// with checked `u32` arithmetic.
+    ///
+    /// # Arguments
+    /// * `self` - In-memory runtime index holding non-chaff and chaff counts.
+    ///
+    /// # Returns
+    /// Total `u32` row count in `vault_items`, or `Err(VaultError::AuthenticationFailed)` on overflow.
     fn total_rows(&self) -> Result<u32, VaultError> {
         let chaff_len = u32::try_from(self.chaff_entries.len())
             .map_err(|_| VaultError::AuthenticationFailed)?;
@@ -422,6 +698,15 @@ impl InMemoryRuntimeIndex {
             .ok_or(VaultError::AuthenticationFailed)
     }
 
+    /// Hydrates and validates an `InMemoryRuntimeIndex` from its `DEK`-decrypted
+    /// `VaultRuntimeIndex` representation inside `SlotsManifest`, enforcing 64-row quantization,
+    /// `MIN_CHAFF_RESERVE`, uniqueness, and disjointness between chaff and structural IDs.
+    ///
+    /// # Arguments
+    /// * `persisted` - Deserialized `VaultRuntimeIndex` stored inside `SlotsManifest`.
+    ///
+    /// # Returns
+    /// Validated `InMemoryRuntimeIndex`, or `Err(VaultError::AuthenticationFailed)` on any structural tampering.
     fn from_persisted(persisted: &VaultRuntimeIndex) -> Result<Self, VaultError> {
         let chaff_raw = crate::pqc::decode_base64_bounded(
             &persisted.chaff_entries_base64,
@@ -558,6 +843,15 @@ impl InMemoryRuntimeIndex {
         Ok(index)
     }
 
+    /// Serializes this `InMemoryRuntimeIndex` back into a `VaultRuntimeIndex` ready to be sealed
+    /// inside `SlotsManifest`, re-verifying 64-row quantization and `MIN_CHAFF_RESERVE` first.
+    ///
+    /// # Arguments
+    /// * `self` - Validated in-memory runtime index to serialize.
+    ///
+    /// # Returns
+    /// `VaultRuntimeIndex` with Base64-packed chaff, folder, file-parent, and member tables, or
+    /// `Err(VaultError::AuthenticationFailed)` if any structural count invariant is violated.
     fn to_persisted(&self) -> Result<VaultRuntimeIndex, VaultError> {
         let total = self.total_rows()? as usize;
         if total == 0
@@ -611,6 +905,18 @@ impl InMemoryRuntimeIndex {
         })
     }
 
+    /// Incrementally updates structural counters, HLC floors, folder/file lookup sets, and
+    /// `shared_folder_members` for a single non-chaff record insert, update, or tombstone deletion.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable runtime index being updated inside a write transaction.
+    /// * `id` - Primary-key UUID of the mutated `vault_items` row.
+    /// * `previous` - Prior decrypted non-chaff `VaultRecord` when updating or deleting (`None` on insert).
+    /// * `current` - New non-chaff `VaultRecord` when inserting or updating (`None` on physical row removal).
+    ///
+    /// # Returns
+    /// `Ok(())` on valid state transition, or `Err(VaultError::AuthenticationFailed)` /
+    /// `Err(VaultError::Crypto)` if a `RecordKind::Chaff` record is passed or a counter overflows.
     fn apply_record_transition(
         &mut self,
         id: Uuid,
@@ -716,6 +1022,9 @@ impl InMemoryRuntimeIndex {
     }
 }
 
+/// Authenticated handle to an unlocked local `.vault` SQLite cache holding page-locked `DEK`,
+/// `BLAKE3` `SessionSubkeys`, hybrid `X25519` + `ML-KEM-1024` identity keys, `O(1)` runtime index,
+/// and scoped HLC clocks.
 pub struct Vault {
     db_path: PathBuf,
     conn: Connection,
@@ -738,6 +1047,14 @@ pub struct Vault {
 }
 
 impl Drop for Vault {
+    /// Flushes any pending deferred `PRAGMA wal_checkpoint(TRUNCATE)` before SQLite closes and
+    /// page-locked `LockedKey` / `LockedHybridSeed` fields zeroize on drop.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` instance being dropped.
+    ///
+    /// # Returns
+    /// `()` after attempting to checkpoint and truncate the `-wal` file on disk.
     fn drop(&mut self) {
         self.flush_deferred_wal_checkpoint();
     }
@@ -745,16 +1062,34 @@ impl Drop for Vault {
 
 impl Vault {
     /// Returns the filesystem path of this open SQLite cache `.vault` file.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Borrowed `&Path` pointing to the open `.vault` SQLite database file.
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
 
     /// Returns the monotonic in-process counter incremented on every `vault_items` mutation.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Current `u64` in-process mutation epoch used by daemon caches to detect local writes.
     pub fn items_mutation_epoch(&self) -> u64 {
         self.items_mutation_epoch.get()
     }
 
     /// Returns SQLite's `PRAGMA data_version` counter for external change detection.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle querying its open SQLite connection.
+    ///
+    /// # Returns
+    /// Current `i64` SQLite `data_version`, or `Err(VaultError::Storage)` if the pragma query fails.
     pub fn current_sqlite_data_version(&self) -> Result<i64, VaultError> {
         sqlite_data_version(&self.conn)
     }
@@ -763,6 +1098,13 @@ impl Vault {
     /// long-lived daemon sessions. Every mutation still commits durably via `BEGIN IMMEDIATE` with
     /// `PRAGMA synchronous = FULL` and `PRAGMA fullfsync = ON`; deferred WAL truncation runs on
     /// background idle ticks, explicit flushes, and unconditionally on [`Drop`].
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `defer` - `true` to defer routine post-commit WAL truncations; `false` to disable deferral and flush immediately.
+    ///
+    /// # Returns
+    /// `()` after updating the deferral flag (and flushing any pending WAL checkpoint when `defer` is `false`).
     pub fn set_defer_wal_checkpoint(&self, defer: bool) {
         self.defer_wal_checkpoint.set(defer);
         if !defer {
@@ -770,7 +1112,14 @@ impl Vault {
         }
     }
 
-    /// Flushes any pending deferred `PRAGMA wal_checkpoint(TRUNCATE)` operation.
+    /// Flushes any pending deferred `PRAGMA wal_checkpoint(TRUNCATE)` operation, recording a
+    /// non-fatal maintenance warning if an external reader temporarily blocks WAL truncation.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `()` after running `PRAGMA wal_checkpoint(TRUNCATE)` if a deferred checkpoint was pending.
     pub fn flush_deferred_wal_checkpoint(&self) {
         if !self.wal_checkpoint_pending.get() {
             return;
@@ -785,10 +1134,25 @@ impl Vault {
     }
 
     /// Takes any non-fatal post-commit WAL checkpoint maintenance warning recorded since the last check.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Some(String)` containing the latest warning message if a WAL checkpoint was busy, or `None`.
     pub fn take_maintenance_warning(&self) -> Option<String> {
         self.last_maintenance_warning.borrow_mut().take()
     }
 
+    /// Executes post-commit WAL maintenance, either marking `wal_checkpoint_pending` when deferred
+    /// mode is active (and no `WalCheckpoint` failpoint is armed) or running
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` immediately.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle following a committed SQLite transaction.
+    ///
+    /// # Returns
+    /// `()` after scheduling or executing WAL truncation and recording any busy-reader warning.
     pub(super) fn checkpoint_post_commit(&self) {
         if self.defer_wal_checkpoint.get()
             && !crate::failpoints::is_armed(
@@ -808,12 +1172,31 @@ impl Vault {
         }
     }
 
+    /// Borrows the active `DEK` and `BLAKE3` domain `SessionSubkeys` as a `VaultKeyRing`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Copyable `VaultKeyRing` referencing this vault's page-locked `DEK` and `SessionSubkeys`.
     pub(super) fn key_ring(&self) -> VaultKeyRing<'_> {
         VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
         }
     }
+    /// Creates and initializes a brand-new `.vault` SQLite cache at `path` (mode `0600` on Unix,
+    /// rejecting symlinks and existing files) with fresh `DEK`, hybrid PQC identity seed, `CYQ1`
+    /// recovery seed, primary device-bound unlock slot, `64` decoy item rows, and `16` decoy file
+    /// blocks inside an atomic `BEGIN IMMEDIATE` transaction, removing partial files on failure.
+    ///
+    /// # Arguments
+    /// * `path` - Destination filesystem path for the new `.vault` SQLite database.
+    /// * `enrollment` - Primary human unlock slot credentials (`Master Password + 512-bit .key`, optional YubiKey, and Argon2id `KdfParams`).
+    ///
+    /// # Returns
+    /// Unlocked [`Vault`] handle ready for use and blind-pool Setup Capsule publication, or a
+    /// [`VaultError`] if validation, file creation, cryptography, or SQLite initialization fails.
     pub fn init_with_enrollment(
         path: &Path,
         enrollment: NewSlotEnrollment<'_>,
@@ -828,6 +1211,17 @@ impl Vault {
         result
     }
 
+    /// Unlocks an existing `.vault` SQLite cache at `path` using a Master Password and one or more
+    /// `.key` Device Key files hashed into a composite 512-bit `LockedKey` factor (without YubiKey).
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the existing `.vault` SQLite cache.
+    /// * `master_password` - Master Password secret for Argon2id slot KEK derivation.
+    /// * `keyfile_paths` - Non-empty slice of `.key` Device Key filesystem paths.
+    ///
+    /// # Returns
+    /// Unlocked [`Vault`] session after verifying `dek_commitment`, `SlotsManifest`, and
+    /// `BlocksManifest`, or `Err(VaultError::AuthenticationFailed)` on invalid credentials or tampering.
     pub fn open_with_keyfiles(
         path: &Path,
         master_password: &SecretString,
@@ -846,12 +1240,30 @@ impl Vault {
         )
     }
 
+    /// Unlocks an existing `.vault` SQLite cache at `path` using pre-loaded [`UnlockFactors`]
+    /// (`Master Password + 512-bit .key` or biometric split-secret, plus optional YubiKey provider).
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the existing `.vault` SQLite cache.
+    /// * `factors` - Multi-factor authentication credentials and optional target slot filter.
+    ///
+    /// # Returns
+    /// Unlocked [`Vault`] handle after full header, manifest, and block-pool authentication, or
+    /// [`VaultError::AuthenticationFailed`] / [`VaultError::HardwareKey`] on failure.
     pub fn open_with_factors(path: &Path, factors: UnlockFactors<'_>) -> Result<Self, VaultError> {
         Self::open_authenticated(path, factors)
     }
 
-    /// Reads `vault_header` read-only and computes its 48-byte `SHA-384` identity commitment
-    /// prior to slot authentication (used to locate per-vault Distress PIN verifiers).
+    /// Reads `vault_header` read-only (`PRAGMA query_only = ON`) and computes its 48-byte
+    /// `SHA-384` identity commitment prior to slot authentication (used to locate per-vault
+    /// Distress PIN verifiers).
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the local `.vault` SQLite cache (symlinks are rejected).
+    ///
+    /// # Returns
+    /// 48-byte `[u8; 48]` `SHA-384` identity commitment, or [`VaultError::AuthenticationFailed`] /
+    /// [`VaultError::Io`] if the file or header is invalid.
     pub fn inspect_preauth_identity_commitment(path: &Path) -> Result<[u8; 48], VaultError> {
         let conn = open_readonly_query_connection(path)?;
         Ok(read_header(&conn)?.identity_commitment())
@@ -865,6 +1277,13 @@ impl Vault {
     /// Immediately makes `DEK` unrecoverable from disk while preserving `identity_commitment` so
     /// subsequent Distress PIN retries can still locate `<locator_id>.bin` if an external daemon
     /// or surviving credential store has not yet been verified destroyed.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the target `.vault` SQLite cache to brick in Stage 1.
+    ///
+    /// # Returns
+    /// `Ok(())` once slot DEKs and manifests are overwritten and WAL is truncated, or a
+    /// [`VaultError`] if CSPRNG generation, SQLite execution, or WAL checkpointing fails.
     pub fn shred_slot_keys_and_manifests_at_path(path: &Path) -> Result<(), VaultError> {
         let mut conn = open_connection(path, false)?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -912,10 +1331,17 @@ impl Vault {
         checkpoint(&conn, path)
     }
 
-    /// Overwrites all wrapped key material, salts, and nonces in `vault_header` (including
-    /// `dek_commitment` and `wrapped_identity_seed`) and `vault_key_slots` in-place with
-    /// equal-length CSPRNG bytes under `BEGIN IMMEDIATE` and `PRAGMA secure_delete = ON`,
-    /// followed by `PRAGMA wal_checkpoint(TRUNCATE)`.
+    /// Stage 2 Distress PIN cache shredder: overwrites all wrapped key material, salts, and nonces
+    /// in `vault_header` (including `dek_commitment` and `wrapped_identity_seed`) and
+    /// `vault_key_slots` in-place with equal-length CSPRNG bytes under `BEGIN IMMEDIATE` and
+    /// `PRAGMA secure_delete = ON`, followed by `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the local `.vault` SQLite cache to finalize shredding on.
+    ///
+    /// # Returns
+    /// `Ok(())` once all header commitments, wrapped identity bytes, manifests, and slot DEKs are
+    /// overwritten and WAL is truncated, or a [`VaultError`] on I/O, RNG, or SQLite failure.
     pub fn shred_unlock_headers_at_path(path: &Path) -> Result<(), VaultError> {
         let mut conn = open_connection(path, false)?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -986,6 +1412,15 @@ impl Vault {
         checkpoint(&conn, path)
     }
 
+    /// Inspects unauthenticated slot factor flags (`requires_keyfile`, `requires_yubikey`,
+    /// `is_fido2`) across `vault_key_slots` over a read-only SQLite connection prior to unlock.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the `.vault` SQLite cache.
+    ///
+    /// # Returns
+    /// Ordered `Vec<PreAuthSlotInfo>` for all enrolled unlock slots, or
+    /// [`VaultError::AuthenticationFailed`] / [`VaultError::Io`] if the header or slot rows are malformed.
     pub fn inspect_preauth_slots(path: &Path) -> Result<Vec<PreAuthSlotInfo>, VaultError> {
         let conn = open_readonly_query_connection(path)?;
         let _header = read_header(&conn)?;
@@ -1004,6 +1439,16 @@ impl Vault {
             .collect())
     }
 
+    /// Checks read-only whether a specific unlock slot in `vault_key_slots` requires a YubiKey
+    /// hardware factor (`FACTOR_YUBIKEY`).
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the `.vault` SQLite cache.
+    /// * `slot_id` - Target slot UUID to inspect.
+    ///
+    /// # Returns
+    /// `Ok(Some(true))` if the slot exists and requires YubiKey, `Ok(Some(false))` if it exists
+    /// without YubiKey, `Ok(None)` if `slot_id` is absent, or [`VaultError`] if the database is invalid.
     pub fn slot_requires_yubikey(path: &Path, slot_id: &Uuid) -> Result<Option<bool>, VaultError> {
         let conn = open_readonly_query_connection(path)?;
         let _header = read_header(&conn)?;
@@ -1014,6 +1459,17 @@ impl Vault {
             .map(|slot| slot.factor_mask & FACTOR_YUBIKEY != 0))
     }
 
+    /// Core unlock routine that opens `path` with `HARDENING_PRAGMAS`, unwraps `DEK` from a
+    /// matching `vault_key_slots` row, verifies `dek_commitment`, `SlotsManifest`,
+    /// `VaultRuntimeIndex`, hybrid PQC identity seed, and `BlocksManifest`, and seeds HLC floors.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the `.vault` SQLite cache.
+    /// * `factors` - Multi-factor unlock credentials (`Master Password + 512-bit .key` + optional YubiKey).
+    ///
+    /// # Returns
+    /// Fully authenticated [`Vault`] session handle, or [`VaultError::AuthenticationFailed`] /
+    /// [`VaultError::HardwareKey`] if credentials fail or any integrity check detects tampering.
     fn open_authenticated(path: &Path, factors: UnlockFactors<'_>) -> Result<Self, VaultError> {
         let conn = open_connection(path, false)?;
         let header = read_header(&conn)?;
@@ -1069,6 +1525,15 @@ impl Vault {
         })
     }
 
+    /// Unwraps and returns the vault's 256-bit `recovery_seed` from `DEK`-authenticated
+    /// `SlotsManifest` inside a page-isolated [`LockedKey`], zeroizing transient stack copies.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Page-locked [`LockedKey`] holding the 32-byte `recovery_seed`, or [`VaultError`] if manifest
+    /// authentication or page locking fails.
     pub fn recovery_seed(&self) -> Result<LockedKey, VaultError> {
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
@@ -1077,6 +1542,16 @@ impl Vault {
         LockedKey::from_mut_array(&mut seed)
     }
 
+    /// Re-verifies an enrolled unlock slot against `current_slot_verification` and encodes the
+    /// vault's current 32-byte `recovery_seed` into an immutable 37-byte `CYQ1` [`RecoveryQrBundle`].
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `current_slot_verification` - Live step-up unlock factors verified against `vault_key_slots`.
+    ///
+    /// # Returns
+    /// Encoded [`RecoveryQrBundle`] containing the `CYQ1` recovery code and QR representation, or
+    /// [`VaultError::AuthenticationFailed`] if step-up verification fails.
     pub fn export_recovery_qr(
         &self,
         current_slot_verification: UnlockFactors<'_>,
@@ -1091,6 +1566,15 @@ impl Vault {
     /// Callers write and fsync the returned `capsule`, `checkpoint`, and quantized decoy chaff
     /// into `<data_dir>/<new_channel_id_hex>/` while leaving `<old_channel_id_hex>/` untouched,
     /// then call [`Self::commit_recovery_kit_rotation`].
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `current_slot_verification` - Human step-up unlock factors whose Master Password also binds the new Setup Capsule.
+    /// * `profile` - Argon2id bootstrap KDF cost profile for sealing the new blind-pool Setup Capsule.
+    ///
+    /// # Returns
+    /// Staged [`PreparedRecoveryKitRotation`] containing the new `CYQ1` kit, channel IDs, Setup
+    /// Capsule frame, and full initial checkpoint export, or [`VaultError`] on auth or crypto failure.
     pub fn prepare_recovery_kit_rotation(
         &mut self,
         current_slot_verification: UnlockFactors<'_>,
@@ -1194,8 +1678,18 @@ impl Vault {
         })
     }
 
-    /// Atomically commits a published [`PreparedRecoveryKitRotation`] into `SlotsManifest` once the
-    /// new blind-pool channel is complete and fsynced on disk.
+    /// Atomically commits a published [`PreparedRecoveryKitRotation`] into `SlotsManifest` under
+    /// `BEGIN IMMEDIATE` once the new blind-pool channel is complete and fsynced on disk, then
+    /// unconditionally flushes `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `prepared` - In-memory rotation bundle returned by [`Self::prepare_recovery_kit_rotation`].
+    /// * `published_new_chaff_ids` - Object IDs of decoy `.bin` chaff files written into `<data_dir>/<new_channel_id_hex>/`.
+    ///
+    /// # Returns
+    /// Committed [`RecoveryQrBundle`] for user display/acknowledgment, or [`VaultError`] if the
+    /// active blind channel changed concurrently or SQLite commit fails.
     pub fn commit_recovery_kit_rotation(
         &mut self,
         mut prepared: PreparedRecoveryKitRotation,
@@ -1244,6 +1738,13 @@ impl Vault {
 
     /// Returns any committed recovery-kit rotation awaiting acknowledgment and old-channel purge,
     /// allowing recovery of the new `CYQ1` kit after an interrupted IPC response or crash.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Ok(Some((PendingRecoveryRotation, RecoveryQrBundle)))` when a rotation is pending, or
+    /// `Ok(None)` when no recovery-kit rotation is in flight.
     pub fn pending_recovery_rotation(
         &self,
     ) -> Result<Option<(crate::sync::PendingRecoveryRotation, RecoveryQrBundle)>, VaultError> {
@@ -1262,6 +1763,13 @@ impl Vault {
     /// Marks a committed recovery-kit rotation as acknowledged by the client so background sync
     /// can retry purging `<previous_channel_id>/` if immediate directory removal failed, without
     /// clearing `pending_recovery_rotation` until `purge_channel` actually succeeds.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Ok(Some(PendingRecoveryRotation))` with `acknowledged = true` when a pending rotation
+    /// exists, `Ok(None)` otherwise, or [`VaultError`] on manifest verification or commit failure.
     pub fn acknowledge_pending_recovery_rotation(
         &mut self,
     ) -> Result<Option<crate::sync::PendingRecoveryRotation>, VaultError> {
@@ -1290,7 +1798,16 @@ impl Vault {
     }
 
     /// Finalizes a two-phase recovery-kit rotation after the user acknowledges the new `CYQ1` kit
-    /// and the superseded channel directory has been purged.
+    /// and the superseded channel directory has been purged, removing stale `local_chaff_ids`
+    /// entries inside `BEGIN IMMEDIATE`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `purged_old_channel_hex` - Optional hex blind-channel ID whose local chaff tracking set should also be pruned.
+    ///
+    /// # Returns
+    /// `Ok(())` once `pending_recovery_rotation` and old-channel chaff IDs are cleared from
+    /// `SlotsManifest`, or [`VaultError`] on SQLite/manifest failure.
     pub fn clear_pending_recovery_rotation(
         &mut self,
         purged_old_channel_hex: Option<&str>,
@@ -1336,6 +1853,17 @@ impl Vault {
         Ok(())
     }
 
+    /// Validates and inserts a new `RecordKind::Real` vault item at `revision = 1` with a fresh
+    /// random UUID, scoped HLC timestamp, symmetric chaff churn (expanding by `64` rows if
+    /// `MIN_CHAFF_RESERVE` would be breached), and `dirty_record_ids` tracking.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `record` - Candidate `RecordKind::Real` payload whose fields and folder references are validated before write.
+    ///
+    /// # Returns
+    /// Newly assigned item `Uuid`, or [`VaultError::Serialization`], [`VaultError::FolderNotFound`],
+    /// or [`VaultError::Crypto`] on validation or storage failure.
     pub fn add_item(&mut self, record: &VaultRecord) -> Result<Uuid, VaultError> {
         if record.kind != RecordKind::Real {
             return Err(VaultError::Serialization);
@@ -1352,6 +1880,19 @@ impl Vault {
         Ok(id)
     }
 
+    /// Updates an active (non-trashed) `RecordKind::Real` item in-place under `BEGIN IMMEDIATE`,
+    /// advancing changed per-field CRDT `FieldClocks`, appending replaced passwords to normalized
+    /// `password_history`, cascading folder moves to attached files, rotating chaff rows, marking
+    /// anti-harvesting exposure remediation, and immediately truncating WAL when secrets rotate.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - Primary-key UUID of the existing active `RecordKind::Real` item to update.
+    /// * `record` - Updated `RecordKind::Real` state (shared-folder items cannot be reassigned in-place).
+    ///
+    /// # Returns
+    /// Incremented `u64` item revision counter, or [`VaultError::ItemNotFound`],
+    /// [`VaultError::Serialization`], or [`VaultError::Crypto`] if the item is missing, trashed, or invalid.
     pub fn update_item(&mut self, id: &Uuid, record: &VaultRecord) -> Result<u64, VaultError> {
         if record.kind != RecordKind::Real {
             return Err(VaultError::Serialization);
@@ -1520,6 +2061,17 @@ impl Vault {
         Ok(next_revision)
     }
 
+    /// Scrubs all historical `password_history` entries on an active `RecordKind::Real` item,
+    /// advances `history_cleared_hlc` so CRDT merges never resurrect older cleared passwords,
+    /// commits with chaff cover, and immediately flushes `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - UUID of the active `RecordKind::Real` item whose password history will be cleared.
+    ///
+    /// # Returns
+    /// New `u64` revision counter of the updated item, or [`VaultError::ItemNotFound`] /
+    /// [`VaultError::Crypto`] if missing or currently in Trash.
     pub fn clear_password_history(&mut self, id: &Uuid) -> Result<u64, VaultError> {
         let mut updated = self.get_item(id)?;
         if updated.trashed_at_unix.is_some() {
@@ -1540,6 +2092,16 @@ impl Vault {
         Ok(updated.revision)
     }
 
+    /// Verifies pool integrity watermarks and decrypts a single `RecordKind::Real` item by primary
+    /// key in `O(1)`, normalizing dangling `personal_folder_id` references against `runtime_index`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `id` - Primary-key UUID of the `RecordKind::Real` item to decrypt.
+    ///
+    /// # Returns
+    /// Decrypted [`VaultRecord`] (which implements `ZeroizeOnDrop`), or
+    /// [`VaultError::ItemNotFound`] if the row is absent or is not `RecordKind::Real`.
     pub fn get_item(&self, id: &Uuid) -> Result<VaultRecord, VaultError> {
         self.ensure_pool_verified()?;
         let mut record = read_record_row(&self.conn, &self.subkeys.record_key, id)?;
@@ -1559,7 +2121,16 @@ impl Vault {
     }
 
     /// Projects a single item's non-secret [`ItemSummary`] in `O(1)` via a primary-key SQLite point
-    /// read plus `runtime_index` folder/attachment metadata without decrypting the rest of the vault.
+    /// read plus `runtime_index` folder/attachment metadata without decrypting the rest of the vault,
+    /// explicitly zeroizing transient `VaultRecord` plaintexts before returning.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `id` - Primary-key UUID of the `RecordKind::Real` item to summarize.
+    ///
+    /// # Returns
+    /// Projected [`ItemSummary`] matching [`Self::list_summaries`], or [`VaultError::ItemNotFound`]
+    /// if `id` does not resolve to a `RecordKind::Real` row.
     pub fn get_item_summary(&self, id: &Uuid) -> Result<ItemSummary, VaultError> {
         self.ensure_pool_verified()?;
         let mut record = read_record_row(&self.conn, &self.subkeys.record_key, id)?;
@@ -1613,6 +2184,16 @@ impl Vault {
         Ok(summary)
     }
 
+    /// Decrypts item `id` and computes its current RFC 6238 TOTP code snapshot against the system
+    /// UTC wall clock.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `id` - UUID of the `RecordKind::Real` item holding a `totp` URI or Base32 secret.
+    ///
+    /// # Returns
+    /// [`crate::totp::TotpSnapshot`] containing the current OTP code and remaining period window,
+    /// or [`VaultError::ItemNotFound`] / [`VaultError::Crypto`] if missing or unconfigured.
     pub fn generate_totp(&self, id: &Uuid) -> Result<crate::totp::TotpSnapshot, VaultError> {
         let record = self.get_item(id)?;
         let config = crate::totp::TotpConfig::parse(record.totp.as_deref().ok_or(
@@ -1621,6 +2202,17 @@ impl Vault {
         config.generate_now()
     }
 
+    /// Decrypts item `id` and computes its RFC 6238 TOTP code snapshot at an explicit Unix
+    /// timestamp `unix_seconds`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `id` - UUID of the `RecordKind::Real` item holding a `totp` configuration.
+    /// * `unix_seconds` - Evaluation timestamp in seconds since the Unix epoch.
+    ///
+    /// # Returns
+    /// [`crate::totp::TotpSnapshot`] evaluated at `unix_seconds`, or [`VaultError`] if the item is
+    /// missing or has no valid TOTP secret.
     pub fn generate_totp_at(
         &self,
         id: &Uuid,
@@ -1633,6 +2225,16 @@ impl Vault {
         config.generate_at(unix_seconds)
     }
 
+    /// Streams and decrypts `vault_items` via multi-core `scan_metadata`, cross-verifies every
+    /// structural count, chaff revision, folder/file link, and `BlocksManifest` partition against
+    /// `SlotsManifest.runtime_index`, and returns all `RecordKind::Real` [`ItemSummary`] projections.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Vec<ItemSummary>` ordered by canonical item UUID, or [`VaultError::AuthenticationFailed`]
+    /// if any record, chaff count, index entry, or block manifest fails verification.
     pub fn list_summaries(&self) -> Result<Vec<ItemSummary>, VaultError> {
         let current = sqlite_data_version(&self.conn)?;
         if self.index_data_version.get() != Some(current) {
@@ -1654,19 +2256,39 @@ impl Vault {
         Ok(scanned.real)
     }
 
-    /// Returns the total count of `RecordKind::Real` items (active + trashed) in `O(1)`.
+    /// Returns the total count of `RecordKind::Real` items (active + trashed) in `O(1)` from
+    /// `runtime_index` after verifying pool watermarks.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Total `usize` count of `RecordKind::Real` items, or [`VaultError::AuthenticationFailed`] on pool tampering.
     pub fn item_count(&self) -> Result<usize, VaultError> {
         self.ensure_pool_verified()?;
         Ok(self.runtime_index.borrow().total_real_items as usize)
     }
 
-    /// Returns the total count of `RecordKind::File` items (active + trashed) in `O(1)`.
+    /// Returns the total count of `RecordKind::File` items (active + trashed) in `O(1)` from
+    /// `runtime_index` after verifying pool watermarks.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Total `usize` count of `RecordKind::File` records, or [`VaultError::AuthenticationFailed`] on pool tampering.
     pub fn file_count(&self) -> Result<usize, VaultError> {
         self.ensure_pool_verified()?;
         Ok(self.runtime_index.borrow().file_parents.len())
     }
 
     /// Returns `true` in `O(1)` when at least one shared folder exists in this vault.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Ok(true)` if `shared_folder_ids` is non-empty, `Ok(false)` otherwise, or [`VaultError`] on pool tampering.
     pub fn has_shared_folders(&self) -> Result<bool, VaultError> {
         self.ensure_pool_verified()?;
         Ok(!self.runtime_index.borrow().shared_folder_ids.is_empty())
@@ -1674,6 +2296,13 @@ impl Vault {
 
     /// Projects `DaemonRequest::Status` item counts, sync posture, and security state in `O(1)`
     /// from `DEK`-encrypted [`SlotsManifest`] without decrypting `vault_items`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// [`VaultStatusPosture`] snapshot combining `O(1)` counts, pending rotation/rekey flags,
+    /// `object_bytes` upgrade notices, and `VaultSecurityState`, or [`VaultError`] on manifest tampering.
     pub fn status_posture(&self) -> Result<VaultStatusPosture, VaultError> {
         self.ensure_pool_verified()?;
         let header = read_header(&self.conn)?;
@@ -1702,6 +2331,18 @@ impl Vault {
         })
     }
 
+    /// Performs a read-only zero-knowledge Lookout hygiene audit across all active
+    /// `RecordKind::Real` items—detecting password reuse via keyed `BLAKE3` tags, weak passwords,
+    /// missing TOTP on URL-bearing logins, and expired/expiring payment cards or API credentials—
+    /// while zeroizing each decrypted record immediately and verifying 64-row chaff counts.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `now_unix` - Evaluation timestamp in Unix epoch seconds for card and API credential expiry checks.
+    ///
+    /// # Returns
+    /// Computed [`crate::lookout::LookoutReport`] with sorted affected items and `0..=100` health
+    /// score, or [`VaultError::AuthenticationFailed`] if any row or chaff count is tampered.
     pub fn audit_lookout(
         &self,
         now_unix: i64,
@@ -1889,6 +2530,14 @@ impl Vault {
     /// Runs a full zero-knowledge [`crate::lookout::LookoutReport`] scan and atomically persists
     /// the encrypted scan timestamp, health score, and issue count inside
     /// `SlotsManifest.security_state`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `now_unix` - Current Unix epoch timestamp in seconds recorded as `last_lookout_at_unix`.
+    ///
+    /// # Returns
+    /// Fresh [`crate::lookout::LookoutReport`] after committing updated posture into `SlotsManifest`,
+    /// or [`VaultError`] on audit or SQLite commit failure.
     pub fn run_full_lookout_scan(
         &mut self,
         now_unix: i64,
@@ -1909,6 +2558,13 @@ impl Vault {
     }
 
     /// Reads the `DEK`-encrypted [`crate::lookout::VaultSecurityState`] from `SlotsManifest`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Cloned [`crate::lookout::VaultSecurityState`], or [`VaultError::AuthenticationFailed`] if
+    /// `vault_header`, `vault_key_slots`, or `SlotsManifest` fails authentication.
     pub fn security_state(&self) -> Result<crate::lookout::VaultSecurityState, VaultError> {
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
@@ -1916,7 +2572,16 @@ impl Vault {
         Ok(manifest.security_state.clone())
     }
 
-    /// Snoozes the 6-month Lookout checkup nudge for `30` days (`LOOKOUT_SNOOZE_INTERVAL_SECS`).
+    /// Snoozes the 6-month Lookout checkup nudge for `30` days (`LOOKOUT_SNOOZE_INTERVAL_SECS`)
+    /// inside `DEK`-encrypted `SlotsManifest`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `now_unix` - Current Unix epoch timestamp in seconds from which the 30-day snooze is computed.
+    ///
+    /// # Returns
+    /// `i64` Unix timestamp (`lookout_nudge_snoozed_until_unix`) when the snooze expires, or
+    /// [`VaultError`] on manifest update failure.
     pub fn snooze_lookout_nudge(&mut self, now_unix: i64) -> Result<i64, VaultError> {
         let until = now_unix.saturating_add(crate::lookout::LOOKOUT_SNOOZE_INTERVAL_SECS);
         let transaction = self
@@ -1932,6 +2597,14 @@ impl Vault {
 
     /// Stamps `last_master_password_auth_unix` inside `DEK`-encrypted `SlotsManifest` after human
     /// `Master Password + 512-bit .key` verification succeeds, returning the next `due_at_unix`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `now_unix` - Current Unix epoch timestamp in seconds of the verified human authentication.
+    ///
+    /// # Returns
+    /// Next `i64` Unix epoch deadline at which periodic Master Password re-entry becomes due, or
+    /// [`VaultError`] on SQLite/manifest commit failure.
     pub fn record_master_password_verified(&mut self, now_unix: i64) -> Result<i64, VaultError> {
         let mut due_at = now_unix;
         let transaction = self
@@ -1948,6 +2621,14 @@ impl Vault {
 
     /// Updates the periodic Master Password cadence (`7` days or `30` days) inside `SlotsManifest`,
     /// returning the updated `due_at_unix`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `cadence_secs` - Requested re-verification interval in seconds (validated against allowed cadence tiers).
+    ///
+    /// # Returns
+    /// Recomputed `i64` Unix epoch `due_at_unix` timestamp, or [`VaultError::Crypto`] if
+    /// `cadence_secs` is not an allowed cadence duration.
     pub fn set_master_password_cadence(&mut self, cadence_secs: u64) -> Result<i64, VaultError> {
         let validated = crate::lookout::validate_master_password_cadence_secs(cadence_secs)?;
         let mut due_at = 0i64;
@@ -1965,6 +2646,13 @@ impl Vault {
 
     /// Decrypts the singleton [`IntegrationSettingsRecord`] transiently without retaining raw API
     /// keys in `Vault` memory. Returns [`IntegrationSettingsRecord::default()`] when unconfigured.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Validated [`IntegrationSettingsRecord`] (which zeroizes on drop), or
+    /// [`VaultError::AuthenticationFailed`] if the singleton row is corrupted or has the wrong kind.
     pub fn integration_settings(&self) -> Result<IntegrationSettingsRecord, VaultError> {
         self.ensure_pool_verified()?;
         let Some(record) = read_record_optional(
@@ -1988,6 +2676,14 @@ impl Vault {
 
     /// Validates, 512-byte-pads, encrypts under row-kind-bound AAD, and marks dirty the singleton
     /// [`IntegrationSettingsRecord`] for blind-pool synchronization across devices.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `settings` - Validated breach/alias provider configuration and API credentials to store.
+    ///
+    /// # Returns
+    /// Monotonic `u64` revision of the persisted singleton integration settings record, or
+    /// [`VaultError`] if validation or SQLite commit fails.
     pub fn set_integration_settings(
         &mut self,
         settings: IntegrationSettingsRecord,
@@ -2056,6 +2752,15 @@ impl Vault {
     /// Computes a non-reversible `coyote.v2.watchtower-hmac` 256-bit keyed `BLAKE3` tag over
     /// `(item_id, domain_byte, value)` for caching Lookout breach scan results without persisting
     /// plaintext or raw SHA-1 hashes.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle holding `watchtower_hmac_key`.
+    /// * `item_id` - Item UUID domain-separating the tag per vault record.
+    /// * `domain_byte` - Single-byte value discriminator (`b'P'` for password, `b'E'` for email).
+    /// * `value` - Secret password or normalized email string to authenticate.
+    ///
+    /// # Returns
+    /// 32-byte `[u8; 32]` keyed `BLAKE3` tag suitable for non-reversible breach-cache matching.
     pub fn breach_value_hmac_tag(
         &self,
         item_id: &Uuid,
@@ -2072,6 +2777,13 @@ impl Vault {
     /// Collects active (non-trashed) `RecordKind::Real` items for an opt-in Lookout breach audit,
     /// hashing passwords into `Zeroizing<[u8; 20]>` SHA-1 digests and immediately zeroizing raw
     /// password strings before returning.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Vec<BreachAuditCandidate>` containing item metadata, zeroizing SHA-1 password digests,
+    /// normalized emails, and keyed `BLAKE3` cache tags, or [`VaultError::AuthenticationFailed`] on pool tampering.
     pub fn collect_breach_audit_candidates(
         &self,
     ) -> Result<Vec<crate::lookout::BreachAuditCandidate>, VaultError> {
@@ -2185,7 +2897,16 @@ impl Vault {
         Ok(candidates)
     }
 
-    /// Atomically persists updated non-secret breach audit cache entries in `SlotsManifest`.
+    /// Atomically persists updated non-secret breach audit cache entries (bounded to
+    /// `MAX_CACHED_BREACH_ENTRIES`) inside `DEK`-encrypted `SlotsManifest.security_state`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `checked_at_unix` - Unix epoch timestamp in seconds when the breach check completed.
+    /// * `entries` - Keyed-HMAC-tagged breach cache entries to persist.
+    ///
+    /// # Returns
+    /// `Ok(())` once `SlotsManifest` is updated and committed, or [`VaultError`] on SQLite/manifest failure.
     pub fn persist_breach_audit_cache(
         &mut self,
         checked_at_unix: i64,
@@ -2207,6 +2928,13 @@ impl Vault {
     }
 
     /// Records the completion timestamp of an authorized full-vault export inside `SlotsManifest`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `now_unix` - Unix epoch timestamp in seconds recorded as `last_export_at_unix`.
+    ///
+    /// # Returns
+    /// `Ok(())` after committing the updated export timestamp, or [`VaultError`] on SQLite/manifest failure.
     pub fn record_vault_export(&mut self, now_unix: i64) -> Result<(), VaultError> {
         let transaction = self
             .conn
@@ -2221,6 +2949,14 @@ impl Vault {
 
     /// Persists an anti-harvesting incident (`DEK`-encrypted inside `SlotsManifest`, bounded to the
     /// most recent [`crate::lookout::MAX_RECORDED_HARVEST_INCIDENTS`] incidents) and checkpoints WAL.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `incident` - Anti-Harvesting Velocity Guard incident details and exposed target list.
+    ///
+    /// # Returns
+    /// `Ok(())` after appending the bounded incident to `SlotsManifest.security_state`, or
+    /// [`VaultError`] on validation or SQLite commit failure.
     pub fn record_harvest_incident(
         &mut self,
         mut incident: crate::lookout::HarvestIncident,
@@ -2248,6 +2984,15 @@ impl Vault {
     }
 
     /// Marks an anti-harvesting incident acknowledged so it no longer surfaces on the homepage.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `incident_id` - UUID of the recorded `HarvestIncident` to acknowledge.
+    /// * `now_unix` - Unix epoch timestamp in seconds stamped into `acknowledged_at_unix`.
+    ///
+    /// # Returns
+    /// `Ok(())` when the incident is found and updated, or `Err(VaultError::Crypto)` if
+    /// `incident_id` does not match any recorded incident.
     pub fn acknowledge_harvest_incident(
         &mut self,
         incident_id: &Uuid,
@@ -2273,22 +3018,73 @@ impl Vault {
         Ok(())
     }
 
+    /// Soft-deletes a `RecordKind::Real` item into encrypted Trash (stamping `trashed_at_unix`,
+    /// cascading Trash state to attached files, updating `active_real_items`, and rotating chaff).
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - UUID of the `RecordKind::Real` item to move to Trash.
+    ///
+    /// # Returns
+    /// Resulting `u64` revision counter of the item (unchanged if already trashed), or
+    /// [`VaultError::ItemNotFound`] if `id` is not a `RecordKind::Real` row.
     pub fn trash_item(&mut self, id: &Uuid) -> Result<u64, VaultError> {
         self.change_trash_state(id, RecordKind::Real, true, true)
     }
 
+    /// Restores a trashed `RecordKind::Real` item (and its attached files) back to active vault
+    /// state inside an atomic `BEGIN IMMEDIATE` transaction with chaff rotation.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - UUID of the `RecordKind::Real` item to restore from Trash.
+    ///
+    /// # Returns
+    /// Resulting `u64` revision counter of the item (unchanged if already active), or
+    /// [`VaultError::ItemNotFound`] if `id` is not a `RecordKind::Real` row.
     pub fn restore_item(&mut self, id: &Uuid) -> Result<u64, VaultError> {
         self.change_trash_state(id, RecordKind::Real, true, false)
     }
 
+    /// Soft-deletes a standalone or attached `RecordKind::File` record into encrypted Trash without
+    /// altering its parent item's Trash state.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `file_id` - UUID of the `RecordKind::File` record to move to Trash.
+    ///
+    /// # Returns
+    /// Resulting `u64` revision counter of the file record, or [`VaultError::FileNotFound`] if absent.
     pub fn trash_file(&mut self, file_id: &Uuid) -> Result<u64, VaultError> {
         self.change_trash_state(file_id, RecordKind::File, false, true)
     }
 
+    /// Restores a trashed `RecordKind::File` record back to active state inside `BEGIN IMMEDIATE`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `file_id` - UUID of the `RecordKind::File` record to restore from Trash.
+    ///
+    /// # Returns
+    /// Resulting `u64` revision counter of the file record, or [`VaultError::FileNotFound`] if absent.
     pub fn restore_file(&mut self, file_id: &Uuid) -> Result<u64, VaultError> {
         self.change_trash_state(file_id, RecordKind::File, false, false)
     }
 
+    /// Shared transactional implementation for `trash_item`, `restore_item`, `trash_file`, and
+    /// `restore_file`, updating `FieldClocks.trash`, optionally cascading to child file records via
+    /// `runtime_index.file_parents`, rotating chaff, and updating `SlotsManifest`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - Target item or file UUID.
+    /// * `expected_kind` - Required `RecordKind` (`RecordKind::Real` or `RecordKind::File`).
+    /// * `cascade` - When `true`, propagates the Trash state transition to files attached to `id`.
+    /// * `trashed` - `true` to stamp `trashed_at_unix = Some(now)`; `false` to clear `trashed_at_unix = None`.
+    ///
+    /// # Returns
+    /// Updated `u64` revision of the primary target record, or [`VaultError::ItemNotFound`] /
+    /// [`VaultError::FileNotFound`] if the target row is missing or of a different `RecordKind`.
     fn change_trash_state(
         &mut self,
         id: &Uuid,
@@ -2411,6 +3207,17 @@ impl Vault {
         Ok(target_revision)
     }
 
+    /// Permanently purges all trashed `RecordKind::Real` and `RecordKind::File` records by
+    /// replacing them in-place with scrubbed CRDT `RecordKind::Tombstone` rows, deleting freed
+    /// `vault_blocks` chunks, re-quantizing `BlocksManifest` decoy blocks, rotating item chaff, and
+    /// unconditionally flushing `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Count (`usize`) of trashed item and file records converted into scrubbed tombstones, or
+    /// [`VaultError`] on pool verification or SQLite commit failure.
     pub fn empty_trash(&mut self) -> Result<usize, VaultError> {
         self.ensure_blocks_verified_if_needed()?;
         self.invalidate_verified_versions();
@@ -2515,6 +3322,18 @@ impl Vault {
         Ok(purged)
     }
 
+    /// Permanently deletes a single `RecordKind::Real` item (and cascades deletion to all files
+    /// attached to `id`) by overwriting each row in-place with a scrubbed `RecordKind::Tombstone`,
+    /// freeing and re-quantizing `vault_blocks`, rotating item chaff, and immediately flushing
+    /// `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - Primary-key UUID of the `RecordKind::Real` item to permanently delete.
+    ///
+    /// # Returns
+    /// `Ok(())` once the item and its attachments are scrubbed and WAL is truncated, or
+    /// [`VaultError::ItemNotFound`] if `id` is missing or not a `RecordKind::Real` row.
     pub fn delete_item(&mut self, id: &Uuid) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
         self.invalidate_verified_versions();
@@ -2633,6 +3452,17 @@ impl Vault {
         Ok(())
     }
 
+    /// Batch-imports a slice of validated `RecordKind::Real` records inside a single
+    /// `BEGIN IMMEDIATE` transaction, assigning fresh random UUIDs and scoped HLC timestamps while
+    /// re-quantizing `vault_items` decoy chaff to a multiple of [`CHAFF_BUCKET_QUANTUM`] (`64`).
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `records` - Slice of `RecordKind::Real` records to validate and insert.
+    ///
+    /// # Returns
+    /// `Vec<Uuid>` containing the newly assigned item UUIDs in input order, or
+    /// [`VaultError::Serialization`], [`VaultError::FolderNotFound`], or [`VaultError::Crypto`] on failure.
     pub fn import_items(&mut self, records: &[VaultRecord]) -> Result<Vec<Uuid>, VaultError> {
         if records.iter().any(|record| record.kind != RecordKind::Real) {
             return Err(VaultError::Serialization);
@@ -2696,6 +3526,15 @@ impl Vault {
         Ok(ids)
     }
 
+    /// Authenticates `SlotsManifest` against `vault_key_slots` and returns decrypted
+    /// [`KeySlotSummary`] entries for all enrolled unlock slots.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Ordered `Vec<KeySlotSummary>` pairing slot factor masks/YubiKey configs with decrypted labels
+    /// and creation timestamps, or [`VaultError::AuthenticationFailed`] on manifest tampering.
     pub fn list_slots(&self) -> Result<Vec<KeySlotSummary>, VaultError> {
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
@@ -2718,6 +3557,18 @@ impl Vault {
             .collect())
     }
 
+    /// Re-verifies an active unlock slot and enrolls an additional device-bound unlock slot (up to
+    /// [`MAX_UNLOCK_SLOTS`]) wrapping `DEK` under `new_slot`, committing both `vault_key_slots` and
+    /// `SlotsManifest` atomically.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `current_slot_verification` - Live step-up unlock factors authorizing slot enrollment.
+    /// * `new_slot` - Credentials, mandatory 512-bit Device Key, optional YubiKey, and KDF parameters for the new slot.
+    ///
+    /// # Returns
+    /// Newly enrolled slot `Uuid`, or [`VaultError::AuthenticationFailed`] / [`VaultError::Crypto`]
+    /// if verification fails, the slot cap (`16`) is reached, or the Device Key is all-zero.
     pub fn add_slot(
         &mut self,
         current_slot_verification: UnlockFactors<'_>,
@@ -2739,6 +3590,18 @@ impl Vault {
         self.insert_prepared_slot(prepared, new_slot.label, created_at_unix)
     }
 
+    /// Re-verifies `current_slot_verification` first, invokes `build_enrollment` only after step-up
+    /// succeeds, enforces in constant time that the new slot shares the active Master Password and
+    /// 512-bit Device Key, and atomically enrolls the resulting slot.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `current_slot_verification` - Step-up unlock factors verified prior to running `build_enrollment`.
+    /// * `build_enrollment` - Fallible closure producing an [`OwnedSlotEnrollment`] (such as interactive YubiKey touch setup).
+    ///
+    /// # Returns
+    /// Newly enrolled slot `Uuid`, or `Err(E)` if step-up fails, `build_enrollment` errors, or the
+    /// password/Device Key differs from `current_slot_verification`.
     pub fn add_slot_with<'a, E, F>(
         &mut self,
         current_slot_verification: UnlockFactors<'_>,
@@ -2794,6 +3657,17 @@ impl Vault {
             .map_err(E::from)
     }
 
+    /// Inserts a pre-derived `KeySlot` row into `vault_key_slots` and appends its encrypted
+    /// `SlotMetadata` to `SlotsManifest` inside a single `BEGIN IMMEDIATE` transaction.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `prepared` - Cryptographically wrapped `KeySlot` prepared outside the write lock.
+    /// * `label` - Validated human-readable or `biometric:<id>` slot label.
+    /// * `created_at_unix` - Enrollment timestamp in Unix epoch seconds.
+    ///
+    /// # Returns
+    /// Inserted slot `Uuid`, or [`VaultError`] if `MAX_UNLOCK_SLOTS` is exceeded or SQLite commit fails.
     fn insert_prepared_slot(
         &mut self,
         prepared: KeySlot,
@@ -2827,6 +3701,18 @@ impl Vault {
         Ok(slot_id)
     }
 
+    /// Re-verifies `current_slot_verification`, deletes `slot_id_to_revoke` from `vault_key_slots`
+    /// and `SlotsManifest` inside `BEGIN IMMEDIATE` (refusing to remove the last remaining unlock
+    /// slot), and immediately flushes `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `current_slot_verification` - Live step-up unlock factors authorizing slot revocation.
+    /// * `slot_id_to_revoke` - UUID of the unlock slot to remove.
+    ///
+    /// # Returns
+    /// `Ok(())` once the slot is deleted and WAL is truncated, or [`VaultError::LastUnlockSlot`],
+    /// [`VaultError::SlotNotFound`], or [`VaultError::AuthenticationFailed`] on failure.
     pub fn revoke_slot(
         &mut self,
         current_slot_verification: UnlockFactors<'_>,
@@ -2867,6 +3753,19 @@ impl Vault {
         Ok(())
     }
 
+    /// Rotates the Master Password and Argon2id parameters across all non-biometric human unlock
+    /// slots while preserving the mandatory 512-bit Device Key and immutable `CYQ1` Recovery Kit,
+    /// staging a re-keyed blind-pool Setup Capsule in `SlotsManifest.sync_state.pending_capsule`
+    /// and unconditionally flushing `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `current_factors` - Explicit human unlock factors (`target_slot_id` must be `Some`) for current slot verification.
+    /// * `updated_enrollment` - New Master Password, label, and Argon2id `KdfParams` paired with the unchanged 512-bit Device Key.
+    ///
+    /// # Returns
+    /// [`CredentialRotation`] identifying the rotated primary human `slot_id`, or
+    /// [`VaultError::AuthenticationFailed`] / [`VaultError::Crypto`] if verification fails or `.key` differs.
     pub fn rotate_slot_credentials(
         &mut self,
         current_factors: UnlockFactors<'_>,
@@ -3001,6 +3900,17 @@ impl Vault {
         Ok(CredentialRotation { slot_id })
     }
 
+    /// Returns the validated blind-sync `object_bytes` frame size anchored to shared folder
+    /// `folder_id`, or surfaces `VaultError::UpdateRequired` if the folder is paused awaiting an
+    /// application upgrade.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the `RecordKind::SharedFolder` record to inspect.
+    ///
+    /// # Returns
+    /// Supported `u32` blind-sync `object_bytes` (currently `524_288`), or
+    /// [`VaultError::FolderNotFound`] / [`VaultError::UpdateRequired`] / [`VaultError::AuthenticationFailed`].
     pub fn shared_folder_object_bytes(&self, folder_id: &Uuid) -> Result<u32, VaultError> {
         let (_, folder) = self.folder_record(folder_id)?;
         let meta = folder
@@ -3016,6 +3926,16 @@ impl Vault {
         Ok(meta.epoch_anchor.object_bytes)
     }
 
+    /// Derives the epoch-invariant 256-bit outer blind-channel discovery key for shared folder
+    /// `folder_id` by hashing its `epoch_anchor.token` forward to epoch `1`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the `RecordKind::SharedFolder` record.
+    ///
+    /// # Returns
+    /// `Zeroizing<[u8; 32]>` shared-channel outer discovery key, or [`VaultError::FolderNotFound`] /
+    /// [`VaultError::AuthenticationFailed`] if missing or invalid.
     pub fn shared_folder_discovery_key(
         &self,
         folder_id: &Uuid,
@@ -3038,6 +3958,16 @@ impl Vault {
         )
     }
 
+    /// Derives the deterministic blind-pool [`SyncChannelId`] directory identifier for shared
+    /// folder `folder_id` from its epoch-1 hash-ratchet anchor and `object_bytes`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the `RecordKind::SharedFolder` record.
+    ///
+    /// # Returns
+    /// Derived [`SyncChannelId`] for locating shared-folder `.bin` objects under `<data_dir>`, or
+    /// [`VaultError`] if the folder is missing or invalid.
     pub fn shared_folder_sync_channel_id(
         &self,
         folder_id: &Uuid,
@@ -3060,18 +3990,52 @@ impl Vault {
         )
     }
 
+    /// Returns this vault's hybrid post-quantum (`X25519` + `ML-KEM-1024`) public key derived at
+    /// unlock time from `wrapped_identity_seed`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Borrowed reference to the vault's [`HybridPublicKey`].
     pub fn public_key(&self) -> &HybridPublicKey {
         &self.public_key
     }
 
+    /// Returns the UUID of the `vault_key_slots` slot that authenticated this `Vault` session.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Uuid` of the unlock slot used during [`Self::open_with_factors`] or [`Self::init_with_enrollment`].
     pub fn unlocked_via_slot_id(&self) -> Uuid {
         self.unlocked_via_slot_id
     }
 
+    /// Reports whether the slot that unlocked this `Vault` session carries `FACTOR_KEYFILE`
+    /// (`true` for all valid Coyote v1 device-bound slots).
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `true` when the active unlock slot requires the 512-bit Device Key factor.
     pub fn unlocked_slot_requires_keyfile(&self) -> bool {
         self.unlocked_slot_requires_keyfile
     }
 
+    /// Decapsulates and opens a hybrid `X25519` + `ML-KEM-1024` [`SealedShareEnvelope`] addressed
+    /// to this vault's identity key using `context_aad`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle holding `LockedHybridSeed`.
+    /// * `envelope` - Hybrid KEM + AEAD share envelope to decapsulate.
+    /// * `context_aad` - Domain-separated associated data bound to the share payload.
+    ///
+    /// # Returns
+    /// Decrypted `Zeroizing<Vec<u8>>` payload bytes, or [`VaultError::AuthenticationFailed`] if
+    /// decapsulation or AEAD tag verification fails.
     pub fn open_shared_payload(
         &self,
         envelope: &SealedShareEnvelope,
@@ -3080,6 +4044,15 @@ impl Vault {
         open_share_payload(&self.hybrid_seed, &self.public_key, envelope, context_aad)
     }
 
+    /// Advances the in-memory personal and per-shared-folder `HlcClock` instances to be at least as
+    /// recent as the HLC floors persisted in `index`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `index` - Hydrated `InMemoryRuntimeIndex` containing `max_personal_hlc` and `folder_hlc_floors`.
+    ///
+    /// # Returns
+    /// `()` after fast-forwarding in-memory HLC clocks to the observed floors.
     fn observe_index_hlc_floors(&self, index: &InMemoryRuntimeIndex) {
         observe_clocks_from_index(
             &mut self.clock.borrow_mut(),
@@ -3088,6 +4061,15 @@ impl Vault {
         );
     }
 
+    /// Increments `items_mutation_epoch` and clears cached `PRAGMA data_version` verification
+    /// watermarks prior to executing a mutating SQLite transaction so a rolled-back or failed write
+    /// forces full manifest re-verification on subsequent reads.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle about to begin a write transaction.
+    ///
+    /// # Returns
+    /// `()` after invalidating cached verification watermarks.
     fn invalidate_verified_versions(&self) {
         self.items_mutation_epoch
             .set(self.items_mutation_epoch.get().saturating_add(1));
@@ -3096,6 +4078,15 @@ impl Vault {
         self.index_data_version.set(None);
     }
 
+    /// Verifies `BlocksManifest` against the sorted `SHA-384` digest of `vault_blocks` whenever
+    /// SQLite's `PRAGMA data_version` has advanced past `blocks_verified_version`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Ok(())` when `vault_blocks` matches `BlocksManifest`, or
+    /// [`VaultError::AuthenticationFailed`] if block tampering is detected.
     fn ensure_blocks_verified_if_needed(&self) -> Result<(), VaultError> {
         let current = sqlite_data_version(&self.conn)?;
         if self.blocks_verified_version.get() != Some(current) {
@@ -3106,6 +4097,16 @@ impl Vault {
         Ok(())
     }
 
+    /// Ensures `SlotsManifest.runtime_index`, `vault_items` quantized row counts, and
+    /// `BlocksManifest` are all authenticated against the current SQLite `PRAGMA data_version`,
+    /// running in `O(1)` when no external process has modified the database since the last check.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Ok(())` once `runtime_index`, `vault_items` count, and `vault_blocks` are verified for the
+    /// current `data_version`, or [`VaultError::AuthenticationFailed`] on any mismatch.
     pub(super) fn ensure_pool_verified(&self) -> Result<(), VaultError> {
         let current = sqlite_data_version(&self.conn)?;
         if self.index_data_version.get() != Some(current) {
@@ -3129,6 +4130,16 @@ impl Vault {
         Ok(())
     }
 
+    /// Installs `next_index` into `self.runtime_index` after a committed local transaction, updates
+    /// HLC floors, triggers post-commit WAL checkpoint policy, and stamps `PRAGMA data_version`
+    /// verification watermarks.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle after `commit_tx` succeeds.
+    /// * `next_index` - Committed `InMemoryRuntimeIndex` matching `SlotsManifest.runtime_index`.
+    ///
+    /// # Returns
+    /// `Ok(())` after synchronizing in-memory index state and WAL checkpoint status.
     fn finish_local_mutation(&self, next_index: InMemoryRuntimeIndex) -> Result<(), VaultError> {
         self.observe_index_hlc_floors(&next_index);
         *self.runtime_index.borrow_mut() = next_index;
@@ -3141,10 +4152,30 @@ impl Vault {
         Ok(())
     }
 
+    /// Cryptographically re-verifies step-up `UnlockFactors` against `vault_key_slots` and confirms
+    /// the unwrapped `DEK` matches the active session `DEK` in constant time.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `factors` - Candidate `UnlockFactors` (`Master Password + 512-bit .key` + optional YubiKey or biometric split-secret).
+    ///
+    /// # Returns
+    /// `Uuid` of the verified unlock slot, or [`VaultError::AuthenticationFailed`] /
+    /// [`VaultError::HardwareKey`] if verification fails.
     pub fn verify_current_slot(&self, factors: UnlockFactors<'_>) -> Result<Uuid, VaultError> {
         self.reverify_current_slot(factors)
     }
 
+    /// Verifies `SlotsManifest` integrity and unwraps a matching `vault_key_slots` entry using
+    /// `factors`, confirming in constant time that it yields the active vault `DEK`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `factors` - Multi-factor unlock credentials (with optional `target_slot_id` pin).
+    ///
+    /// # Returns
+    /// `Uuid` of the slot that successfully unwrapped `DEK`, or [`VaultError::AuthenticationFailed`]
+    /// / [`VaultError::HardwareKey`] if no slot authenticates.
     pub fn verify_slot(&self, factors: UnlockFactors<'_>) -> Result<Uuid, VaultError> {
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
@@ -3157,10 +4188,27 @@ impl Vault {
         Ok(slot_id)
     }
 
+    /// Internal alias delegating step-up slot verification to [`Self::verify_slot`].
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `factors` - Multi-factor unlock credentials to verify against `vault_key_slots`.
+    ///
+    /// # Returns
+    /// `Uuid` of the verified unlock slot, or [`VaultError`] on authentication failure.
     fn reverify_current_slot(&self, factors: UnlockFactors<'_>) -> Result<Uuid, VaultError> {
         self.verify_slot(factors)
     }
 
+    /// Verifies pool watermarks and generates the next monotonic [`HlcTimestamp`] from either the
+    /// personal vault clock (`folder_id == None`) or the specified shared folder's scoped clock.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `folder_id` - Optional shared-folder UUID selecting a folder-scoped HLC clock.
+    ///
+    /// # Returns
+    /// Monotonically advancing [`HlcTimestamp`], or [`VaultError`] if pool verification or system clock fails.
     pub(super) fn next_hlc_tick_scoped(
         &mut self,
         folder_id: Option<Uuid>,
@@ -3173,6 +4221,18 @@ impl Vault {
         )
     }
 
+    /// Inserts a single non-chaff `VaultRecord` under symmetric chaff cover inside
+    /// `BEGIN IMMEDIATE`—removing `2` random chaff rows, expanding by `64` chaff rows when the
+    /// reserve hits `MIN_CHAFF_RESERVE`, inserting `1` fresh chaff row, churning `2` existing chaff
+    /// rows, and committing `SlotsManifest` with `id` marked dirty.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - Fresh primary-key UUID for the new `vault_items` row.
+    /// * `record` - Validated non-chaff `VaultRecord` to encrypt and store.
+    ///
+    /// # Returns
+    /// `Ok(())` once the covered insert and `SlotsManifest` update commit, or [`VaultError`] on failure.
     fn insert_covered(&mut self, id: Uuid, record: &VaultRecord) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
         self.invalidate_verified_versions();
@@ -3218,6 +4278,18 @@ impl Vault {
         self.finish_local_mutation(next_index)
     }
 
+    /// Updates an existing non-chaff `VaultRecord` in-place under symmetric chaff cover inside
+    /// `BEGIN IMMEDIATE`—removing `2` random chaff rows, inserting `2` fresh chaff rows, churning
+    /// `1` existing chaff row, updating `runtime_index`, and marking `id` dirty in `SlotsManifest`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - Primary-key UUID of the existing non-chaff row to overwrite.
+    /// * `record` - Updated `VaultRecord` to encrypt under a fresh 24-byte `XNonce`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the covered update and `SlotsManifest` commit succeed, or [`VaultError`] if
+    /// `id` is missing, points to a chaff row, or fails validation.
     fn update_covered(&mut self, id: &Uuid, record: &VaultRecord) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
         self.invalidate_verified_versions();
@@ -3258,6 +4330,17 @@ impl Vault {
         self.finish_local_mutation(next_index)
     }
 
+    /// Assembles a transport-ready [`SyncWirePayload`] from a zeroizing list of `(id, VaultRecord)`
+    /// entries, decrypting and Base64-encoding local `vault_blocks` content for any
+    /// `RecordKind::File` records and stripping local-only `local_storage` block pointers.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `records` - Zeroizing wrapper holding `(Uuid, VaultRecord)` pairs selected for export.
+    ///
+    /// # Returns
+    /// [`SyncWirePayload`] containing stripped records and verified `SyncedFilePayload` blobs, or
+    /// [`VaultError`] if any referenced local file block is missing or corrupted.
     fn wire_payload_from_records(
         &self,
         mut records: Zeroizing<ExportRecords>,
@@ -3289,6 +4372,22 @@ impl Vault {
         })
     }
 
+    /// Atomically CRDT-merges an incoming [`SyncWirePayload`] into `vault_items` and `vault_blocks`
+    /// under `BEGIN IMMEDIATE`—validating parent/folder relations, materializing synced file chunks,
+    /// reconciling post-merge attachment folder inheritance and tombstoned personal folders, and
+    /// re-quantizing both item chaff (`64`-row buckets) and file block chaff (`16`-block buckets).
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `incoming` - Authenticated wire payload of remote records and file contents to merge.
+    /// * `folder_scope` - `Some(folder_id)` when restricted to a single shared folder, or `None` for personal channel sync.
+    /// * `candidate_personal_clock` - Staged personal `HlcClock` pre-observed against remote timestamps.
+    /// * `candidate_folder_clocks` - Staged shared-folder `HlcClock` map pre-observed against remote timestamps.
+    /// * `allow_pending_files` - `true` when CAS file slices may arrive separately from record manifests.
+    ///
+    /// # Returns
+    /// [`SyncMergeReport`] summarizing `inserted`, `merged`, and `unchanged` record counts, or
+    /// [`VaultError::AuthenticationFailed`] if any wire invariant, hash, or scope check fails.
     fn merge_records_atomic(
         &mut self,
         incoming: SyncWirePayload,
@@ -3434,6 +4533,17 @@ impl Vault {
         Ok(report)
     }
 
+    /// Garbage-collects `RecordKind::Tombstone` rows older than `max_age_ms` inside an atomic
+    /// `BEGIN IMMEDIATE` transaction, replacing each deleted tombstone 1:1 with fresh encrypted
+    /// `RecordKind::Chaff` so `vault_items` bucket quantization remains invariant and flushing WAL.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `max_age_ms` - Minimum tombstone age in milliseconds before physical row removal.
+    ///
+    /// # Returns
+    /// Count (`usize`) of expired tombstone rows replaced with fresh decoy chaff, or [`VaultError`]
+    /// on pool scan or SQLite commit failure.
     pub fn compact_tombstones(&mut self, max_age_ms: u64) -> Result<usize, VaultError> {
         let now = current_wall_ms()?;
         let mut compacted = 0usize;
@@ -3499,6 +4609,17 @@ impl Vault {
         Ok(compacted)
     }
 
+    /// Validates, chunks into `64 KiB` `XChaCha20-Poly1305` blocks, and stores a new encrypted file
+    /// (`<= 12 MiB`) in `vault_blocks` alongside its `RecordKind::File` metadata row in
+    /// `vault_items`, re-quantizing both item chaff and block-pool decoys atomically.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `input` - Filename, MIME type, raw file bytes, optional notes, and optional folder/parent item IDs.
+    ///
+    /// # Returns
+    /// Newly assigned file `Uuid`, or [`VaultError::Serialization`], [`VaultError::ItemNotFound`],
+    /// [`VaultError::FolderNotFound`], or [`VaultError::Crypto`] if limits or relationships fail validation.
     pub fn add_file(&mut self, input: NewFileInput<'_>) -> Result<Uuid, VaultError> {
         validate_filename(&input.filename)?;
         validate_mime_type(&input.mime_type)?;
@@ -3616,6 +4737,16 @@ impl Vault {
         Ok(file_id)
     }
 
+    /// Reads all `RecordKind::File` metadata rows indexed in `runtime_index.file_parents` via
+    /// primary-key point lookups and verifies that their live block IDs plus `BlocksManifest` chaff
+    /// IDs form an exact disjoint partition of `vault_blocks`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Vec<FileSummary>` ordered by file UUID without decrypting `64 KiB` file content blocks, or
+    /// [`VaultError::AuthenticationFailed`] if any file record or block partition is inconsistent.
     pub fn list_files(&self) -> Result<Vec<FileSummary>, VaultError> {
         self.ensure_pool_verified()?;
         let file_ids = self
@@ -3645,13 +4776,32 @@ impl Vault {
         Ok(out)
     }
 
-    /// Reads a single file's non-content [`FileSummary`] in `O(1)` without scanning `vault_items`.
+    /// Reads a single file's non-content [`FileSummary`] in `O(1)` without scanning `vault_items`
+    /// or decrypting `vault_blocks`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `file_id` - Primary-key UUID of the `RecordKind::File` record.
+    ///
+    /// # Returns
+    /// [`FileSummary`] metadata for `file_id`, or [`VaultError::FileNotFound`] if missing or not a file record.
     pub fn get_file_summary(&self, file_id: &Uuid) -> Result<FileSummary, VaultError> {
         self.ensure_pool_verified()?;
         let record = self.file_record(file_id)?;
         file_summary(*file_id, &record).ok_or(VaultError::FileNotFound(*file_id))
     }
 
+    /// Decrypts and reassembles a file's `64 KiB` `vault_blocks` chunks, verifies the whole-file
+    /// `SHA-384` digest against `FileMeta.sha384` in constant time, and returns the zeroizing bytes
+    /// paired with its [`FileSummary`].
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `file_id` - Primary-key UUID of the `RecordKind::File` record to decrypt.
+    ///
+    /// # Returns
+    /// [`DecryptedFile`] holding [`FileSummary`] and `Zeroizing<Vec<u8>>` plaintext bytes, or
+    /// [`VaultError::FileNotFound`] / [`VaultError::AuthenticationFailed`] if missing or tampered.
     pub fn get_file(&self, file_id: &Uuid) -> Result<DecryptedFile, VaultError> {
         self.ensure_pool_verified()?;
         let record = self.file_record(file_id)?;
@@ -3668,6 +4818,18 @@ impl Vault {
         Ok(DecryptedFile { summary, bytes })
     }
 
+    /// Updates non-content metadata (`filename`, `mime_type`, `notes`, `folder_id`, `parent_id`)
+    /// on an existing `RecordKind::File` record without re-encrypting its `vault_blocks` chunks,
+    /// advancing changed per-field CRDT `FieldClocks` and rotating item chaff.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `file_id` - Primary-key UUID of the `RecordKind::File` record to patch.
+    /// * `patch` - Validated replacement filename, MIME type, notes, folder, parent item, and timestamp.
+    ///
+    /// # Returns
+    /// Incremented `u64` file record revision, or [`VaultError::FileNotFound`],
+    /// [`VaultError::ItemNotFound`], [`VaultError::FolderNotFound`], or [`VaultError::Crypto`] on failure.
     pub fn update_file_metadata(
         &mut self,
         file_id: &Uuid,
@@ -3735,6 +4897,22 @@ impl Vault {
         Ok(record.revision)
     }
 
+    /// Replaces the binary payload (and optional filename/MIME type) of an existing
+    /// `RecordKind::File` record inside `BEGIN IMMEDIATE`—sealing fresh `64 KiB` `vault_blocks`
+    /// chunks, updating CAS blob tracking and `content_hlc`, deleting superseded block rows,
+    /// re-quantizing `BlocksManifest` chaff, and immediately flushing `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `file_id` - Primary-key UUID of the `RecordKind::File` record whose bytes will be replaced.
+    /// * `bytes` - New raw file payload (`<= MAX_FILE_BYTES`).
+    /// * `filename` - Optional replacement filename validated via `validate_filename`.
+    /// * `mime_type` - Optional replacement MIME type validated via `validate_mime_type`.
+    /// * `updated_at_unix` - Modification timestamp in Unix epoch seconds.
+    ///
+    /// # Returns
+    /// Incremented `u64` revision counter of the updated file record, or [`VaultError::FileNotFound`],
+    /// [`VaultError::Serialization`], or [`VaultError::Crypto`] on validation or storage failure.
     pub fn replace_file(
         &mut self,
         file_id: &Uuid,
@@ -3851,6 +5029,18 @@ impl Vault {
         Ok(record.revision)
     }
 
+    /// Permanently deletes a `RecordKind::File` record by replacing its `vault_items` row in-place
+    /// with a scrubbed `RecordKind::Tombstone`, deleting its `vault_blocks` chunks and inserting an
+    /// equal number of fresh `64 KiB` decoy blocks plus chaff churn, updating `BlocksManifest` and
+    /// `SlotsManifest`, and immediately flushing `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `file_id` - Primary-key UUID of the `RecordKind::File` record to delete.
+    ///
+    /// # Returns
+    /// `Ok(())` once the file is tombstoned, its blocks are scrubbed, and WAL is truncated, or
+    /// [`VaultError::FileNotFound`] if `file_id` does not resolve to a file record.
     pub fn delete_file(&mut self, file_id: &Uuid) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
         let existing = self.file_record(file_id)?;
@@ -3927,6 +5117,16 @@ impl Vault {
         Ok(())
     }
 
+    /// Assigns fresh random UUIDs to a batch of `(VaultRecord, attachments)` entries and imports
+    /// all items and their attached files atomically in a single SQLite transaction.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `entries` - Slice of `(VaultRecord, Vec<(filename, bytes)>)` entries to import.
+    ///
+    /// # Returns
+    /// Tuple `(item_ids, file_ids)` listing every imported item and attachment UUID in order, or
+    /// [`VaultError`] if validation, UUID generation, or SQLite commit fails.
     pub fn import_entries_with_attachments(
         &mut self,
         entries: &[EntryWithAttachments],
@@ -3938,6 +5138,16 @@ impl Vault {
         self.import_prepared_entries(&prepared)
     }
 
+    /// Atomically imports pre-identified `(item_id, record, attachments)` entries without creating
+    /// new personal folders, delegating to [`Self::import_prepared_entries_with_folders`].
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `entries` - Slice of `(Uuid, VaultRecord, attachments)` entries with caller-supplied item UUIDs.
+    ///
+    /// # Returns
+    /// Tuple `(item_ids, file_ids)` of committed item and attachment UUIDs, or [`VaultError`] on
+    /// UUID collision, validation error, or SQLite failure.
     pub fn import_prepared_entries(
         &mut self,
         entries: &[PreparedImportEntry],
@@ -3946,6 +5156,19 @@ impl Vault {
         Ok((item_ids, file_ids))
     }
 
+    /// Atomically imports personal folders, `RecordKind::Real` items, and their file attachments
+    /// inside a single `BEGIN IMMEDIATE` transaction—pre-checking UUID collisions and case-folded
+    /// folder names, sealing `64 KiB` attachment chunks, and re-quantizing both `vault_items` and
+    /// `vault_blocks` chaff pools in one pass.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `folders` - Slice of `(folder_id, name)` personal folders to create prior to item insertion.
+    /// * `entries` - Slice of `(item_id, record, attachments)` items and raw file attachments to import.
+    ///
+    /// # Returns
+    /// [`ImportedBatchIds`] tuple `(folder_ids, item_ids, file_ids)` of all committed UUIDs, or
+    /// [`VaultError`] if any record, attachment, or collision check fails (rolling back the entire batch).
     pub fn import_prepared_entries_with_folders(
         &mut self,
         folders: &[(Uuid, String)],
@@ -4205,6 +5428,14 @@ impl Vault {
         Ok((folder_ids, item_ids, file_ids))
     }
 
+    /// Decrypts a single `vault_items` row by `file_id` and verifies its kind is `RecordKind::File`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `file_id` - Primary-key UUID of the expected file metadata row.
+    ///
+    /// # Returns
+    /// Decrypted `RecordKind::File` [`VaultRecord`], or [`VaultError::FileNotFound`] if absent or of another kind.
     fn file_record(&self, file_id: &Uuid) -> Result<VaultRecord, VaultError> {
         let record = read_record_optional(&self.conn, &self.subkeys.record_key, file_id)?
             .ok_or(VaultError::FileNotFound(*file_id))?;
@@ -4214,6 +5445,16 @@ impl Vault {
         Ok(record)
     }
 
+    /// Validates that an optional shared-folder UUID resolves to an existing, authentic
+    /// `RecordKind::SharedFolder` record.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - Optional shared-folder UUID to verify (`None` succeeds immediately).
+    ///
+    /// # Returns
+    /// `Ok(())` if `folder_id` is `None` or valid, or [`VaultError::FolderNotFound`] /
+    /// [`VaultError::AuthenticationFailed`] otherwise.
     fn validate_folder_id(&self, folder_id: Option<Uuid>) -> Result<(), VaultError> {
         if let Some(folder_id) = folder_id {
             self.folder_record(&folder_id)?;
@@ -4221,6 +5462,16 @@ impl Vault {
         Ok(())
     }
 
+    /// Counts files currently attached to `parent_id` in `O(|files|)` using
+    /// `runtime_index.file_parents`, optionally excluding `excluding_file_id` during updates.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `parent_id` - Parent `RecordKind::Real` item UUID.
+    /// * `excluding_file_id` - Optional file UUID to omit from the count when re-validating an existing file.
+    ///
+    /// # Returns
+    /// Number (`usize`) of file records referencing `parent_id`, or [`VaultError`] if pool verification fails.
     fn attachment_count_for(
         &self,
         parent_id: &Uuid,
@@ -4236,6 +5487,20 @@ impl Vault {
             .count())
     }
 
+    /// Validates that an optional `parent_id` attachment link targets an active (non-trashed)
+    /// `RecordKind::Real` item in the exact same `folder_id` scope without exceeding
+    /// `MAX_ATTACHMENTS_PER_ITEM`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `parent_id` - Optional parent item UUID (`None` for standalone files).
+    /// * `folder_id` - Shared-folder scope of the file (`None` for personal scope), which must match the parent's `folder_id`.
+    /// * `excluding_file_id` - Optional existing file UUID excluded from the per-item attachment cap check.
+    /// * `enforce_count_limit` - `true` when adding or re-parenting a file so `MAX_ATTACHMENTS_PER_ITEM` is enforced.
+    ///
+    /// # Returns
+    /// `Ok(())` when the attachment relationship is valid, or [`VaultError::ItemNotFound`] /
+    /// [`VaultError::Crypto`] if the parent is missing, trashed, at capacity, or in a different folder.
     fn validate_attachment(
         &self,
         parent_id: Option<Uuid>,
@@ -4267,6 +5532,16 @@ impl Vault {
         Ok(())
     }
 
+    /// Looks up `folder_id` in `runtime_index.personal_folder_ids`, decrypts its `vault_items` row,
+    /// and validates that it is a well-formed `RecordKind::PersonalFolder`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the personal folder to fetch.
+    ///
+    /// # Returns
+    /// Validated `RecordKind::PersonalFolder` [`VaultRecord`], or [`VaultError::FolderNotFound`] if
+    /// not indexed, or [`VaultError::AuthenticationFailed`] if the indexed row is missing or corrupted.
     fn personal_folder_record(&self, folder_id: &Uuid) -> Result<VaultRecord, VaultError> {
         self.ensure_pool_verified()?;
         if !self
@@ -4286,6 +5561,16 @@ impl Vault {
         Ok(record)
     }
 
+    /// Validates that an optional `personal_folder_id` resolves to an existing
+    /// `RecordKind::PersonalFolder`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - Optional personal folder UUID (`None` succeeds immediately).
+    ///
+    /// # Returns
+    /// `Ok(())` when `folder_id` is `None` or valid, or [`VaultError::FolderNotFound`] /
+    /// [`VaultError::AuthenticationFailed`] otherwise.
     fn validate_personal_folder_id(&self, folder_id: Option<Uuid>) -> Result<(), VaultError> {
         if let Some(folder_id) = folder_id {
             self.personal_folder_record(&folder_id)?;
@@ -4293,6 +5578,15 @@ impl Vault {
         Ok(())
     }
 
+    /// Creates a new encrypted `RecordKind::PersonalFolder` with a validated, ASCII-case-insensitive
+    /// unique `name` under symmetric chaff cover.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `name` - Display name for the personal folder (validated for length and control/bidi characters).
+    ///
+    /// # Returns
+    /// Newly assigned personal folder `Uuid`, or [`VaultError::Crypto`] if `name` is invalid or duplicates an existing folder.
     pub fn create_personal_folder(&mut self, name: &str) -> Result<Uuid, VaultError> {
         validate_personal_folder_name(name)?;
         if self
@@ -4333,6 +5627,15 @@ impl Vault {
         Ok(folder_id)
     }
 
+    /// Decrypts and returns all `RecordKind::PersonalFolder` summaries in `O(|personal_folders|)`
+    /// via primary-key point reads driven by `runtime_index.personal_folder_ids`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Vec<PersonalFolderSummary>` ordered by folder UUID, or [`VaultError::AuthenticationFailed`]
+    /// if any indexed folder row is missing or invalid.
     pub fn list_personal_folders(&self) -> Result<Vec<PersonalFolderSummary>, VaultError> {
         self.ensure_pool_verified()?;
         let folder_ids = self
@@ -4360,6 +5663,17 @@ impl Vault {
         Ok(folders)
     }
 
+    /// Renames an existing `RecordKind::PersonalFolder` to `new_name` (enforcing case-insensitive
+    /// uniqueness across personal folders), increments its revision and HLC, and updates with chaff cover.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the existing personal folder to rename.
+    /// * `new_name` - Validated replacement folder display name.
+    ///
+    /// # Returns
+    /// Incremented `u64` revision counter of the personal folder, or [`VaultError::FolderNotFound`]
+    /// / [`VaultError::Crypto`] if missing, invalid, or colliding with another folder name.
     pub fn rename_personal_folder(
         &mut self,
         folder_id: &Uuid,
@@ -4385,6 +5699,17 @@ impl Vault {
         Ok(updated.revision)
     }
 
+    /// Deletes a `RecordKind::PersonalFolder` inside `BEGIN IMMEDIATE` by replacing its row with a
+    /// scrubbed `RecordKind::Tombstone`, atomically unfiling (`personal_folder_id = None`) every
+    /// `RecordKind::Real` item assigned to it with updated `FieldClocks.organization`, and rotating chaff.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the personal folder to delete.
+    ///
+    /// # Returns
+    /// `Vec<Uuid>` listing all items that were unfiled from `folder_id`, or
+    /// [`VaultError::FolderNotFound`] if `folder_id` does not exist.
     pub fn delete_personal_folder(&mut self, folder_id: &Uuid) -> Result<Vec<Uuid>, VaultError> {
         self.ensure_blocks_verified_if_needed()?;
         let tick = self.next_hlc_tick_scoped(None)?;
@@ -4477,6 +5802,16 @@ impl Vault {
         Ok(unfiled_item_ids)
     }
 
+    /// Creates a new post-quantum `RecordKind::SharedFolder` at `key_epoch = 1` with a fresh
+    /// 256-bit `FEK`, reverse hash-ratchet `SharedEpochAnchor` (`SYNC_OBJECT_BYTES_V1`), and this
+    /// vault enrolled as `"owner"`, persisting under symmetric chaff cover.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle becoming the shared-folder owner.
+    /// * `name` - Validated shared-folder display name (`1..=256` characters, no control/bidi characters).
+    ///
+    /// # Returns
+    /// Newly assigned shared folder `Uuid`, or [`VaultError::Crypto`] / [`VaultError`] on validation or commit failure.
     pub fn create_shared_folder(&mut self, name: &str) -> Result<Uuid, VaultError> {
         validate_folder_name(name)?;
         let folder_id = generate_uuid()?;
@@ -4532,6 +5867,15 @@ impl Vault {
         Ok(folder_id)
     }
 
+    /// Decrypts and summarizes all `RecordKind::SharedFolder` records in `O(|shared_folders|)` via
+    /// primary-key point reads from `runtime_index.shared_folder_ids`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Vec<SharedFolderSummary>` ordered by folder UUID, or [`VaultError::AuthenticationFailed`]
+    /// if any indexed shared-folder row is missing or fails wire validation.
     pub fn list_shared_folders(&self) -> Result<Vec<SharedFolderSummary>, VaultError> {
         self.ensure_pool_verified()?;
         let folder_ids = self
@@ -4568,6 +5912,19 @@ impl Vault {
         Ok(folders)
     }
 
+    /// Enrolls `recipient` into owner-managed shared folder `folder_id` (up to
+    /// `MAX_FOLDER_MEMBERS`), seals a hybrid `X25519` + `ML-KEM-1024` [`FolderInviteEnvelope`]
+    /// authenticating the owner's grant, and persists the updated member roster with chaff cover.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle belonging to the folder owner.
+    /// * `folder_id` - UUID of the `RecordKind::SharedFolder` to share.
+    /// * `member_label` - Display label for the invited member (`1..=64` non-control characters).
+    /// * `recipient` - Recipient's hybrid post-quantum [`RecipientKeyBundle`].
+    ///
+    /// # Returns
+    /// Sealed [`FolderInviteEnvelope`] ready for out-of-band delivery to `recipient`, or
+    /// [`VaultError::FolderNotFound`], [`VaultError::UpdateRequired`], or [`VaultError::Crypto`] on failure.
     pub fn invite_folder_member(
         &mut self,
         folder_id: &Uuid,
@@ -4634,6 +5991,17 @@ impl Vault {
         })
     }
 
+    /// Decapsulates and authenticates an incoming [`FolderInviteEnvelope`], verifies owner
+    /// proof-of-origin, hash-ratchet epoch continuity (if upgrading an existing folder), and
+    /// `object_bytes` support, and persists the `RecordKind::SharedFolder` anchor with chaff cover.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle of the invited recipient.
+    /// * `invite` - Hybrid post-quantum [`FolderInviteEnvelope`] issued by the folder owner.
+    ///
+    /// # Returns
+    /// Accepted shared folder `Uuid`, or [`VaultError::AuthenticationFailed`] /
+    /// [`VaultError::UpdateRequired`] if tampered, replayed at a stale epoch, or requiring an app upgrade.
     pub fn accept_folder_invite(
         &mut self,
         invite: &FolderInviteEnvelope,
@@ -4761,6 +6129,19 @@ impl Vault {
         Ok(folder_id)
     }
 
+    /// Removes `member_fingerprint` from owner-managed shared folder `folder_id`, advances
+    /// `key_epoch` by `1` with a freshly generated 256-bit `FEK` and ratcheted reverse-hash epoch
+    /// token, commits the rotated folder metadata, and exports a re-encrypted
+    /// [`SharedFolderSyncBundle`] containing fresh hybrid grants for remaining members.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle belonging to the folder owner.
+    /// * `folder_id` - UUID of the `RecordKind::SharedFolder` to rekey.
+    /// * `member_fingerprint` - Short public-key fingerprint of the non-owner member to revoke.
+    ///
+    /// # Returns
+    /// Re-keyed [`SharedFolderSyncBundle`] ready for publication to the shared blind channel, or
+    /// [`VaultError::FolderNotFound`], [`VaultError::UpdateRequired`], or [`VaultError::Crypto`] on failure.
     pub fn revoke_folder_member(
         &mut self,
         folder_id: &Uuid,
@@ -4810,6 +6191,17 @@ impl Vault {
         self.export_shared_folder_bundle(folder_id)
     }
 
+    /// Exports a full checkpoint [`SharedFolderSyncBundle`] containing every item, tombstone, and
+    /// file in shared folder `folder_id` (plus sealed owner `recipient_grants` when exported by the
+    /// folder owner) using `O(|folder_members|)` indexed primary-key lookups.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the `RecordKind::SharedFolder` to export.
+    ///
+    /// # Returns
+    /// `FEK`-encrypted, `4096`-byte-padded [`SharedFolderSyncBundle`], or
+    /// [`VaultError::FolderNotFound`] / [`VaultError::UpdateRequired`] / [`VaultError`] on failure.
     pub fn export_shared_folder_bundle(
         &self,
         folder_id: &Uuid,
@@ -4817,8 +6209,18 @@ impl Vault {
         self.export_shared_folder_records_inner(folder_id, None, true)
     }
 
-    /// Exports a grantless `0x05` shared-folder delta bundle containing only `record_ids` in
-    /// `O(|record_ids|)` primary-key point reads without scanning personal vault items.
+    /// Exports a grantless `0x05` shared-folder delta bundle containing only `record_ids` (and any
+    /// attached child files) in `O(|record_ids|)` primary-key point reads without scanning personal
+    /// vault items.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the `RecordKind::SharedFolder` owning the delta records.
+    /// * `record_ids` - Set of dirty record UUIDs within `folder_id` to include in the delta bundle.
+    ///
+    /// # Returns
+    /// Grantless `FEK`-encrypted [`SharedFolderSyncBundle`], or [`VaultError`] if the folder is
+    /// missing, requires an `object_bytes` upgrade, or fails integrity checks.
     pub fn export_shared_folder_delta(
         &self,
         folder_id: &Uuid,
@@ -4827,6 +6229,19 @@ impl Vault {
         self.export_shared_folder_records_inner(folder_id, Some(record_ids), false)
     }
 
+    /// Shared exporter backing [`Self::export_shared_folder_bundle`] and
+    /// [`Self::export_shared_folder_delta`], sealing selected `folder_id` records and file payloads
+    /// under `coyote.record.v2\0`-derived `FEK` subkey with `BLAKE3` `fek_commitment` and
+    /// `SHA-384` grant-list binding in AAD.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - Target shared-folder UUID.
+    /// * `selected_ids` - `Some(set)` for delta exports, or `None` to export all indexed members of `folder_id`.
+    /// * `include_owner_grants` - When `true` and `self` is the folder owner, attaches hybrid-sealed `FolderKeyGrant` envelopes.
+    ///
+    /// # Returns
+    /// Authenticated [`SharedFolderSyncBundle`], or [`VaultError`] on pool, grant, or AEAD failure.
     fn export_shared_folder_records_inner(
         &self,
         folder_id: &Uuid,
@@ -4933,6 +6348,18 @@ impl Vault {
         })
     }
 
+    /// Authenticates and atomically CRDT-merges an incoming [`SharedFolderSyncBundle`] into
+    /// `vault_items` and `vault_blocks`—verifying monotonic `key_epoch`, reverse hash-ratchet
+    /// continuity, `fek_commitment`, `grants_sha384` AAD binding, strict `folder_id` record
+    /// confinement, and re-quantized item/block chaff pools inside `BEGIN IMMEDIATE`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle of a current shared-folder member.
+    /// * `bundle` - Incoming full or grantless delta [`SharedFolderSyncBundle`] to verify and merge.
+    ///
+    /// # Returns
+    /// [`SyncMergeReport`] counting inserted, merged, and unchanged folder records, or
+    /// [`VaultError::AuthenticationFailed`] / [`VaultError::UpdateRequired`] on tampering, revocation, or required upgrade.
     pub fn merge_shared_folder_bundle(
         &mut self,
         bundle: &SharedFolderSyncBundle,
@@ -5266,10 +6693,30 @@ impl Vault {
         Ok(report)
     }
 
+    /// Decrypts and returns the validated `RecordKind::SharedFolder` metadata record for
+    /// `folder_id`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the `RecordKind::SharedFolder` to load.
+    ///
+    /// # Returns
+    /// Decrypted `RecordKind::SharedFolder` [`VaultRecord`], or [`VaultError::FolderNotFound`] /
+    /// [`VaultError::AuthenticationFailed`] if absent or invalid.
     pub fn shared_folder_record(&self, folder_id: &Uuid) -> Result<VaultRecord, VaultError> {
         self.folder_record(folder_id).map(|(_, record)| record)
     }
 
+    /// Verifies pool watermarks, checks `runtime_index.shared_folder_ids`, and loads the validated
+    /// `(folder_id, VaultRecord)` pair for a shared folder in `O(1)`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `folder_id` - UUID of the shared folder to look up.
+    ///
+    /// # Returns
+    /// Tuple `(Uuid, VaultRecord)` for the shared folder, or [`VaultError::FolderNotFound`] if not
+    /// indexed, or [`VaultError::AuthenticationFailed`] if the SQLite row is missing or malformed.
     fn folder_record(&self, folder_id: &Uuid) -> Result<(Uuid, VaultRecord), VaultError> {
         self.ensure_pool_verified()?;
         if !self
@@ -5289,6 +6736,15 @@ impl Vault {
         Ok((*folder_id, record))
     }
 
+    /// Verifies that this vault's hybrid public-key fingerprint matches `meta.owner_fingerprint`
+    /// before permitting member invitation or revocation.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `meta` - Shared-folder metadata containing `owner_fingerprint`.
+    ///
+    /// # Returns
+    /// `Ok(())` when `self` is the folder owner, or `Err(VaultError::Crypto)` otherwise.
     fn require_folder_owner(&self, meta: &SharedFolderMeta) -> Result<(), VaultError> {
         if meta.owner_fingerprint != self.public_key.short_fingerprint() {
             return Err(VaultError::Crypto("folder owner credentials required"));
@@ -5297,6 +6753,15 @@ impl Vault {
     }
 }
 
+/// Determines whether a `RecordKind::Real` record carries a non-empty primary secret (`password`,
+/// payment `card_number`, identity `id_number`, SSH `private_key`, or note body) for
+/// [`ItemSummary::has_password`].
+///
+/// # Arguments
+/// * `record` - Decrypted `VaultRecord` being summarized.
+///
+/// # Returns
+/// `true` if the item's category-appropriate primary secret field is non-empty, or `false` otherwise.
 fn record_has_primary_secret(record: &VaultRecord) -> bool {
     if !record.password.is_empty() {
         return true;
@@ -5313,6 +6778,15 @@ fn record_has_primary_secret(record: &VaultRecord) -> bool {
     }
 }
 
+/// Projects a [`FileSummary`] from a decrypted `RecordKind::File` `VaultRecord` without reading
+/// `vault_blocks`.
+///
+/// # Arguments
+/// * `id` - Primary-key UUID of the file record.
+/// * `record` - Decrypted `VaultRecord` expected to have `kind == RecordKind::File`.
+///
+/// # Returns
+/// `Some(FileSummary)` when `record` is a valid file metadata record, or `None` otherwise.
 fn file_summary(id: Uuid, record: &VaultRecord) -> Option<FileSummary> {
     if record.kind != RecordKind::File {
         return None;
@@ -5332,6 +6806,7 @@ fn file_summary(id: Uuid, record: &VaultRecord) -> Option<FileSummary> {
     })
 }
 
+/// Aggregated structural projections and chaff inventory produced by a full `scan_metadata` pass.
 struct MetadataScan {
     real: Vec<ItemSummary>,
     files: Vec<FileSummary>,
@@ -5342,6 +6817,16 @@ struct MetadataScan {
     chaff: Vec<(Uuid, u64)>,
 }
 
+/// Converts a proleptic Gregorian UTC civil date `(year, month, day)` into days since
+/// `1970-01-01` using Howard Hinnant's civil-calendar algorithm.
+///
+/// # Arguments
+/// * `year` - Gregorian year (e.g. `2026`).
+/// * `month` - Calendar month in `1..=12`.
+/// * `day` - Day of month in `1..=31`.
+///
+/// # Returns
+/// Signed `i64` day offset relative to the Unix epoch (`1970-01-01`).
 fn days_from_civil_utc(year: i64, month: u8, day: u8) -> i64 {
     let adjusted_year = if month <= 2 {
         year.saturating_sub(1)
@@ -5375,6 +6860,14 @@ fn days_from_civil_utc(year: i64, month: u8, day: u8) -> i64 {
         .saturating_sub(719_468)
 }
 
+/// Computes the effective Unix expiration timestamp for an API credential or payment card item
+/// (evaluating payment cards at `23:59:59 UTC` on the last day of their expiry month).
+///
+/// # Arguments
+/// * `record` - Decrypted `VaultRecord` whose structured `details` are inspected.
+///
+/// # Returns
+/// `Some(i64)` Unix epoch second of expiration when configured and within bounds, or `None`.
 fn record_expires_at_unix(record: &VaultRecord) -> Option<i64> {
     match record.details.as_ref() {
         Some(crate::envelope::ItemDetails::ApiCredential(api)) => api.expires_at_unix,
@@ -5399,10 +6892,25 @@ fn record_expires_at_unix(record: &VaultRecord) -> Option<i64> {
     }
 }
 
+/// Returns the UTF-8 byte length of an optional `String` as `u64` (`0` when `None`).
+///
+/// # Arguments
+/// * `value` - Optional string reference to measure.
+///
+/// # Returns
+/// `u64` UTF-8 byte length of the string, or `0` if `None`.
 fn opt_str_bytes(value: Option<&String>) -> u64 {
     value.map_or(0, |text| text.len() as u64)
 }
 
+/// Sums the logical UTF-8 byte footprint across all user-facing fields, tags, custom fields,
+/// password history entries, and category-specific `ItemDetails` of `record`.
+///
+/// # Arguments
+/// * `record` - Decrypted `VaultRecord` to measure for [`ItemSummary::total_size_bytes`].
+///
+/// # Returns
+/// Saturating `u64` aggregate logical payload byte count (excluding AEAD padding and attachments).
 fn record_logical_size_bytes(record: &VaultRecord) -> u64 {
     let mut total = (record.title.len() as u64)
         .saturating_add(record.username.len() as u64)
@@ -5465,6 +6973,16 @@ fn record_logical_size_bytes(record: &VaultRecord) -> u64 {
     total
 }
 
+/// Fast-forwards `personal_clock` and per-folder `folder_clocks` to at least the persisted HLC
+/// floors stored in `index` so newly minted local ticks never regress below merged history.
+///
+/// # Arguments
+/// * `personal_clock` - Mutable personal-scope `HlcClock` to advance past `index.max_personal_hlc`.
+/// * `folder_clocks` - Mutable map of shared-folder `HlcClock` instances keyed by folder UUID.
+/// * `index` - Hydrated `InMemoryRuntimeIndex` carrying persisted HLC floors.
+///
+/// # Returns
+/// `()` after observing all personal and shared-folder HLC floor timestamps.
 fn observe_clocks_from_index(
     personal_clock: &mut HlcClock,
     folder_clocks: &mut std::collections::BTreeMap<Uuid, HlcClock>,
@@ -5480,6 +6998,17 @@ fn observe_clocks_from_index(
     }
 }
 
+/// Verifies in `O(1)` via `SELECT COUNT(*) FROM vault_items` that the physical SQLite item table
+/// matches `index.total_rows()`, maintains at least [`MIN_CHAFF_RESERVE`] decoys, and is quantized
+/// to [`CHAFF_BUCKET_QUANTUM`].
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `index` - Authenticated `InMemoryRuntimeIndex` loaded from `SlotsManifest`.
+///
+/// # Returns
+/// `Ok(())` when physical row counts match `index` and quantization invariants hold, or
+/// [`VaultError::AuthenticationFailed`] if rows were added or deleted outside `SlotsManifest`.
 fn verify_item_pool_counts(
     conn: &Connection,
     index: &InMemoryRuntimeIndex,
@@ -5503,6 +7032,16 @@ fn verify_item_pool_counts(
     Ok(())
 }
 
+/// Cross-checks a full decrypted `MetadataScan` against every structural count, chaff
+/// `(Uuid, revision)` pair, folder set, `file_parents` entry, and `shared_folder_members` map in
+/// `index` to detect any substitution, replay, or partial-rollback tampering.
+///
+/// # Arguments
+/// * `scanned` - Full `vault_items` scan result returned by `scan_metadata`.
+/// * `index` - Authenticated `InMemoryRuntimeIndex` from `SlotsManifest`.
+///
+/// # Returns
+/// `Ok(())` if `scanned` and `index` match identically, or `Err(VaultError::AuthenticationFailed)` otherwise.
 fn verify_scan_matches_index(
     scanned: &MetadataScan,
     index: &InMemoryRuntimeIndex,
@@ -5559,6 +7098,17 @@ fn verify_scan_matches_index(
     Ok(())
 }
 
+/// Loads and authenticates `(Header, Vec<KeySlot>, SlotsManifest, InMemoryRuntimeIndex)` inside an
+/// active `BEGIN IMMEDIATE` transaction and verifies `vault_items` row-count quantization before
+/// applying mutations.
+///
+/// # Arguments
+/// * `transaction` - Active `BEGIN IMMEDIATE` SQLite transaction.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+///
+/// # Returns
+/// Authenticated tuple `(Header, Vec<KeySlot>, SlotsManifest, InMemoryRuntimeIndex)`, or
+/// [`VaultError::AuthenticationFailed`] if any header, slot, manifest, or row-count check fails.
 fn load_transaction_state(
     transaction: &Transaction<'_>,
     dek: &LockedKey,
@@ -5571,6 +7121,22 @@ fn load_transaction_state(
     Ok((header, slots, manifest, index))
 }
 
+/// Serializes `index` into `manifest.runtime_index`, records `dirty_ids` (enforcing
+/// `MAX_DIRTY_RECORD_IDS`), marks rotated anti-harvesting exposure targets remediated, validates
+/// `sync_state` and `security_state`, re-wraps `SlotsManifest` under `dek`, and updates
+/// `vault_header` inside `transaction`.
+///
+/// # Arguments
+/// * `transaction` - Active `BEGIN IMMEDIATE` SQLite transaction.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `header_slots` - Tuple `(&Header, &[KeySlot])` supplying `identity_commitment` and `slots_sha384` AAD.
+/// * `manifest` - Mutable `SlotsManifest` to update and re-encrypt.
+/// * `index` - Updated `InMemoryRuntimeIndex` reflecting all row transitions in `transaction`.
+/// * `dirty_and_rotated` - Tuple `(dirty_ids, rotated_targets)` tracking blind-sync dirty records and remediated secrets.
+///
+/// # Returns
+/// `Ok(())` once `vault_header`'s `slots_manifest_*` columns are updated, or [`VaultError`] on
+/// dirty-set overflow, validation error, or SQLite failure.
 fn commit_transaction_manifest(
     transaction: &Transaction<'_>,
     dek: &LockedKey,
@@ -5625,6 +7191,17 @@ fn commit_transaction_manifest(
     Ok(())
 }
 
+/// Advances and returns a monotonic [`HlcTimestamp`] from either `personal_clock` (`folder_id == None`)
+/// or the corresponding `folder_clocks` entry (seeded with the personal HLC floor and node ID).
+///
+/// # Arguments
+/// * `personal_clock` - Mutable personal-scope `HlcClock`.
+/// * `folder_clocks` - Mutable map of per-shared-folder `HlcClock` instances.
+/// * `folder_id` - Optional shared-folder UUID selecting folder-scoped causality.
+///
+/// # Returns
+/// Next monotonic [`HlcTimestamp`] stamped with the current UTC millisecond wall clock, or
+/// [`VaultError`] if system time precedes the Unix epoch or logical counter overflows.
 fn next_hlc_tick_from_clocks(
     personal_clock: &mut HlcClock,
     folder_clocks: &mut std::collections::BTreeMap<Uuid, HlcClock>,
@@ -5642,11 +7219,20 @@ fn next_hlc_tick_from_clocks(
     }
 }
 
+/// Borrowed pair of mutable personal and per-shared-folder HLC clocks passed into `scan_metadata`.
 type ScopedClockRefs<'a> = (
     &'a mut HlcClock,
     &'a mut std::collections::BTreeMap<Uuid, HlcClock>,
 );
 
+/// Parses a strictly lowercase hyphenated 36-character UUID string from SQLite primary-key text,
+/// rejecting uppercase, non-hyphenated, or non-canonical representations as tampering.
+///
+/// # Arguments
+/// * `raw` - Raw SQLite primary-key string (`slot_id` or `block_id`).
+///
+/// # Returns
+/// Parsed canonical `Uuid`, or `Err(VaultError::AuthenticationFailed)` if `raw` is not lowercase hyphenated.
 fn parse_canonical_uuid(raw: &str) -> Result<Uuid, VaultError> {
     let parsed = Uuid::parse_str(raw).map_err(|_| VaultError::AuthenticationFailed)?;
     let mut uuid_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
@@ -5656,6 +7242,14 @@ fn parse_canonical_uuid(raw: &str) -> Result<Uuid, VaultError> {
     Ok(parsed)
 }
 
+/// Parses a `vault_items.id` primary-key string, mapping `INTEGRATION_SETTINGS_ROW_KEY` to
+/// `INTEGRATION_SETTINGS_RECORD_ID` while rejecting raw UUID strings equal to that reserved ID.
+///
+/// # Arguments
+/// * `raw` - Raw `vault_items.id` column text.
+///
+/// # Returns
+/// Canonical `Uuid` for the row, or `Err(VaultError::AuthenticationFailed)` if malformed or colliding.
 fn parse_record_row_id(raw: &str) -> Result<Uuid, VaultError> {
     if raw == INTEGRATION_SETTINGS_ROW_KEY {
         return Ok(INTEGRATION_SETTINGS_RECORD_ID);
@@ -5667,6 +7261,16 @@ fn parse_record_row_id(raw: &str) -> Result<Uuid, VaultError> {
     Ok(parsed)
 }
 
+/// Decodes `FileMeta.local_storage.block_ids_base64`, verifies the chunk count matches
+/// `ceil(max(byte_len, 1) / 65536)`, and inserts each unique block UUID into `live_file_blocks`.
+///
+/// # Arguments
+/// * `record` - Decrypted `RecordKind::File` record to inspect.
+/// * `live_file_blocks` - Accumulator set enforcing global block-ID uniqueness across all live files.
+///
+/// # Returns
+/// `Ok(())` if the file's local block list is well-formed and disjoint from other files, or
+/// `Err(VaultError::AuthenticationFailed)` on count mismatch or duplicate block reuse.
 fn collect_and_verify_live_file_blocks(
     record: &VaultRecord,
     live_file_blocks: &mut std::collections::BTreeSet<Uuid>,
@@ -5693,6 +7297,18 @@ fn collect_and_verify_live_file_blocks(
     Ok(())
 }
 
+/// Verifies `BlocksManifest` against the sorted `SHA-384` digest of `vault_blocks` and confirms
+/// that `live_file_blocks` and `BlocksManifest` chaff block IDs form an exact disjoint partition
+/// of all rows in `vault_blocks`.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `live_file_blocks` - Set of all `block_id` UUIDs referenced by live `RecordKind::File` rows.
+///
+/// # Returns
+/// `Ok(())` when every `vault_blocks` row is accounted for as either live file data or manifest chaff,
+/// or `Err(VaultError::AuthenticationFailed)` on orphan, missing, or overlapping blocks.
 fn verify_block_pool_partition(
     conn: &Connection,
     dek: &LockedKey,
@@ -5722,6 +7338,18 @@ fn verify_block_pool_partition(
     Ok(())
 }
 
+/// Projects a decrypted `RecordKind::Real` `VaultRecord` into a secret-free [`ItemSummary`],
+/// extracting `ItemLink` targets, custom field labels, expiration metadata, and total byte size.
+///
+/// # Arguments
+/// * `id` - Primary-key UUID of the item.
+/// * `record` - Decrypted `RecordKind::Real` record.
+/// * `effective_personal_folder_id` - Validated personal folder UUID (`None` if unfiled or dangling).
+/// * `attachment_count` - Active attachment count computed for this item (`0` if the item is trashed).
+/// * `attachment_bytes` - Aggregate byte size of attachments counted toward this item.
+///
+/// # Returns
+/// Constructed [`ItemSummary`] ready for list rendering without retaining secret values.
 fn build_item_summary(
     id: Uuid,
     record: &VaultRecord,
@@ -5776,12 +7404,18 @@ fn build_item_summary(
     }
 }
 
+/// Number of encrypted `vault_items` rows streamed per SQLite batch into `project_scan_batch`.
 const PARALLEL_SCAN_BATCH_ROWS: usize = 4096;
+/// Minimum batch size (`256` rows) required before spawning scoped parallel worker threads.
 const PARALLEL_SCAN_MIN_ROWS: usize = 256;
+/// Upper cap (`8`) on scoped worker threads used by `project_scan_batch`.
 const PARALLEL_SCAN_MAX_WORKERS: usize = 8;
 
+/// Raw `(row_id, nonce, ciphertext)` tuple streamed from `vault_items` prior to AEAD decryption.
 type RawScanRow = (Uuid, [u8; XCHACHA_NONCE_BYTES], Vec<u8>);
 
+/// Per-row summary projection produced by worker threads during `scan_metadata` after zeroizing
+/// the transient `VaultRecord`.
 struct ProjectedScanRow {
     id: Uuid,
     kind: RecordKind,
@@ -5800,6 +7434,14 @@ struct ProjectedScanRow {
 }
 
 impl Drop for ProjectedScanRow {
+    /// Zeroizes any unconsumed summary, folder, HLC, or tombstone metadata remaining inside a
+    /// `ProjectedScanRow` (including on early-error unwinds).
+    ///
+    /// # Arguments
+    /// * `self` - Projected scan row leaving scope.
+    ///
+    /// # Returns
+    /// `()` after scrubbing all remaining scalar and summary fields.
     fn drop(&mut self) {
         self.max_hlc.zeroize();
         self.chaff_revision.zeroize();
@@ -5827,6 +7469,15 @@ impl Drop for ProjectedScanRow {
     }
 }
 
+/// Decodes and validates the vector of local `vault_blocks` UUIDs for a `RecordKind::File` record
+/// inside a parallel scan worker before cross-row deduplication.
+///
+/// # Arguments
+/// * `record` - Decrypted `RecordKind::File` record.
+///
+/// # Returns
+/// `Vec<Uuid>` of local chunk block IDs (empty if `local_storage` is `None`), or
+/// `Err(VaultError::AuthenticationFailed)` if the chunk count disagrees with `byte_len`.
 fn collect_live_file_blocks_vec(record: &VaultRecord) -> Result<Vec<Uuid>, VaultError> {
     let meta = record
         .file
@@ -5845,6 +7496,19 @@ fn collect_live_file_blocks_vec(record: &VaultRecord) -> Result<Vec<Uuid>, Vault
     Ok(block_ids)
 }
 
+/// Decrypts a single `RawScanRow` using reusable `scratch` memory, validates its wire schema,
+/// projects its non-secret summary/index metadata into a `ProjectedScanRow`, and immediately
+/// zeroizes the full `VaultRecord`.
+///
+/// # Arguments
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `owner_fingerprint` - Optional short public-key fingerprint used to compute `SharedFolderSummary::is_owner`.
+/// * `row` - Borrowed `(id, nonce, ciphertext)` tuple read from `vault_items`.
+/// * `scratch` - Reusable `Zeroizing<Vec<u8>>` decryption buffer avoiding per-row heap churn.
+///
+/// # Returns
+/// `ProjectedScanRow` containing only non-secret summary and index fields, or
+/// [`VaultError::AuthenticationFailed`] if AEAD authentication or wire validation fails.
 fn project_scan_row(
     record_key: &LockedKey,
     owner_fingerprint: Option<&str>,
@@ -5942,6 +7606,19 @@ fn project_scan_row(
     })
 }
 
+/// Decrypts and projects a batch of `RawScanRow` items either single-threaded (`< 256` rows) or
+/// in parallel across up to `8` scoped worker threads (`std::thread::scope`), giving each worker
+/// its own `Zeroizing<Vec<u8>>` scratch buffer and preserving deterministic row order.
+///
+/// # Arguments
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey shared read-only across workers.
+/// * `owner_fingerprint` - Optional short public-key fingerprint for shared-folder ownership flags.
+/// * `batch` - Slice of up to `4,096` raw `(id, nonce, ciphertext)` rows read from SQLite.
+/// * `scratch` - Caller's reusable `Zeroizing<Vec<u8>>` decryption buffer used on the single-threaded path.
+///
+/// # Returns
+/// Ordered `Vec<ProjectedScanRow>` matching `batch`, or [`VaultError::AuthenticationFailed`] if any
+/// row fails AEAD authentication, wire validation, or worker execution.
 fn project_scan_batch(
     record_key: &LockedKey,
     owner_fingerprint: Option<&str>,
@@ -5999,6 +7676,20 @@ fn project_scan_batch(
     })
 }
 
+/// Folds a batch of `ProjectedScanRow` items sequentially into `MetadataScan`, advancing optional
+/// HLC clocks, enforcing global `live_file_blocks` uniqueness, and accumulating active vs. trashed
+/// attachment counts and byte totals per parent item.
+///
+/// # Arguments
+/// * `projected` - Ordered batch of decrypted row projections from `project_scan_batch`.
+/// * `output` - Mutable `MetadataScan` accumulator receiving summaries, index entries, tombstones, and chaff.
+/// * `clocks` - Optional mutable personal and per-shared-folder `HlcClock` references to observe row HLCs.
+/// * `live_file_blocks` - Global set of live `vault_blocks` UUIDs checked for duplicate block reuse.
+/// * `personal_folder_ids` - Set of discovered `RecordKind::PersonalFolder` UUIDs for post-scan link filtering.
+/// * `attachment_totals` - Map from `parent_id` to `(active_count, active_bytes, trashed_bytes)`.
+///
+/// # Returns
+/// `Ok(())` when all batch rows fold cleanly, or `Err(VaultError::AuthenticationFailed)` on duplicate file block IDs.
 fn fold_projected_scan_rows(
     projected: Vec<ProjectedScanRow>,
     output: &mut MetadataScan,
@@ -6063,6 +7754,21 @@ fn fold_projected_scan_rows(
     Ok(())
 }
 
+/// Streams all rows from `vault_items ORDER BY id` in `4,096`-row cursor batches, decrypts and
+/// projects summaries across multi-core worker threads, reconciles personal-folder links and
+/// attachment byte totals, enforces `64`-row chaff quantization, and optionally verifies the
+/// complete `vault_blocks` partition against `BlocksManifest`.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `keys` - Borrowed `VaultKeyRing` providing `DEK` and `record_key`.
+/// * `clocks` - Optional mutable personal and per-shared-folder `HlcClock` references to observe scanned HLCs.
+/// * `owner_fingerprint` - Optional short public-key fingerprint for shared-folder ownership resolution.
+/// * `verify_blocks` - When `true`, also runs `verify_block_pool_partition` over discovered file block IDs.
+///
+/// # Returns
+/// Validated `MetadataScan` projection across the entire `vault_items` pool, or
+/// [`VaultError::AuthenticationFailed`] if any row, duplicate ID, chaff invariant, or block manifest fails.
 fn scan_metadata(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -6164,9 +7870,17 @@ fn scan_metadata(
     Ok(output)
 }
 
+/// Zeroize-capable wrapper around a vector of `(Uuid, VaultRecord)` pairs staged for sync export.
 struct ExportRecords(Vec<(Uuid, VaultRecord)>);
 
 impl Zeroize for ExportRecords {
+    /// Zeroizes every `VaultRecord` stored in the export staging vector.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable `ExportRecords` buffer to scrub.
+    ///
+    /// # Returns
+    /// `()` after scrubbing each contained `VaultRecord` in place.
     fn zeroize(&mut self) {
         for (_, record) in &mut self.0 {
             record.zeroize();
@@ -6174,10 +7888,23 @@ impl Zeroize for ExportRecords {
     }
 }
 
+/// Decrypted non-chaff `(Uuid, VaultRecord)` list returned by `scan_items_filtered_inner`.
 struct ScannedItems {
     records: Vec<(Uuid, VaultRecord)>,
 }
 
+/// Decrypts all rows in `vault_items ORDER BY id`, filters out `RecordKind::Chaff` decoys while
+/// verifying `64`-row bucket quantization and `MIN_CHAFF_RESERVE`, validates non-chaff wire
+/// records, and optionally verifies the `vault_blocks` partition against `BlocksManifest`.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `keys` - Borrowed `VaultKeyRing` providing `DEK` and `record_key`.
+/// * `verify_blocks` - When `true`, verifies `BlocksManifest` against all discovered file block IDs.
+///
+/// # Returns
+/// `ScannedItems` containing all authenticated non-chaff `(Uuid, VaultRecord)` pairs, or
+/// [`VaultError::AuthenticationFailed`] on AEAD, schema, chaff-count, or block-pool tampering.
 fn scan_items_filtered_inner(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -6230,6 +7957,17 @@ fn scan_items_filtered_inner(
     Ok(ScannedItems { records })
 }
 
+/// Performs a primary-key SQLite point lookup in `vault_items` for `id` and decrypts its
+/// `XChaCha20-Poly1305` envelope under row-bound AAD if present.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `id` - Logical record UUID (mapped via `canonical_record_row_id`).
+///
+/// # Returns
+/// `Ok(Some(VaultRecord))` when present and authentic, `Ok(None)` when absent, or
+/// [`VaultError::AuthenticationFailed`] if AEAD tag verification or unpadding fails.
 fn read_record_optional(
     conn: &Connection,
     record_key: &LockedKey,
@@ -6253,6 +7991,17 @@ fn read_record_optional(
     Ok(Some(decrypt_record(record_key, id, &envelope)?))
 }
 
+/// Reads and decrypts a required `vault_items` row by primary-key `id`, returning
+/// [`VaultError::ItemNotFound`] when no row exists for `id`.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `id` - Primary-key UUID of the required `vault_items` row.
+///
+/// # Returns
+/// Decrypted [`VaultRecord`], or [`VaultError::ItemNotFound`] if absent, or
+/// [`VaultError::AuthenticationFailed`] on AEAD failure.
 fn read_record_row(
     conn: &Connection,
     record_key: &LockedKey,
@@ -6261,6 +8010,20 @@ fn read_record_row(
     read_record_optional(conn, record_key, id)?.ok_or(VaultError::ItemNotFound(*id))
 }
 
+/// Validates a remote/merged non-chaff `VaultRecord` against strict wire invariants (collapsing
+/// validation errors to [`VaultError::AuthenticationFailed`]) before encrypting and writing it to
+/// `vault_items`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key`.
+/// * `id` - Target primary-key UUID.
+/// * `record` - Merged or remote `VaultRecord` to validate and encrypt.
+/// * `update` - `true` to execute `UPDATE ... WHERE id = ?1`; `false` to execute `INSERT`.
+///
+/// # Returns
+/// `Ok(())` once the row is encrypted and written, or [`VaultError::AuthenticationFailed`] /
+/// [`VaultError::ItemNotFound`] on validation or SQLite row-count failure.
 fn insert_or_update_remote_record_row(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -6274,6 +8037,19 @@ fn insert_or_update_remote_record_row(
     write_record_row(conn, keys, id, record, update)
 }
 
+/// Validates (for non-chaff records), 512-byte-pads, encrypts under a fresh 24-byte `XNonce` and
+/// row-ID-bound AAD, and inserts or updates a single `vault_items` row using cached prepared statements.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key`.
+/// * `id` - Primary-key UUID of the `vault_items` row.
+/// * `record` - `VaultRecord` (real, folder, file, tombstone, settings, or chaff) to seal.
+/// * `update` - `true` to `UPDATE` an existing row; `false` to `INSERT` a new row.
+///
+/// # Returns
+/// `Ok(())` when exactly `1` row is written, or [`VaultError::Crypto`] /
+/// [`VaultError::ItemNotFound`] / [`VaultError::Storage`] on failure.
 fn write_record_row(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -6311,6 +8087,15 @@ fn write_record_row(
     Ok(())
 }
 
+/// Physically deletes a single row from `vault_items` by primary-key `id` (under
+/// `PRAGMA secure_delete = ON`), requiring exactly `1` row to be removed.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `id` - Primary-key UUID of the `vault_items` row to remove (chaff or compacted tombstone).
+///
+/// # Returns
+/// `Ok(())` when the row is deleted, or [`VaultError::ItemNotFound`] if `id` was absent.
 fn delete_row(conn: &Connection, id: &Uuid) -> Result<(), VaultError> {
     let row_key = canonical_record_row_id(id);
     let deleted = conn.execute(
@@ -6323,6 +8108,15 @@ fn delete_row(conn: &Connection, id: &Uuid) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Samples a uniform unbiased random index in `0..len` from the OS CSPRNG using rejection sampling
+/// to eliminate modulo bias.
+///
+/// # Arguments
+/// * `len` - Exclusive upper bound of the index range (must be `>= 1`).
+///
+/// # Returns
+/// Uniformly distributed `usize` index `< len`, or [`VaultError::AuthenticationFailed`] if
+/// `len == 0`, or [`VaultError::Rng`] on OS CSPRNG failure.
 fn pick_random_index(len: usize) -> Result<usize, VaultError> {
     if len == 0 {
         return Err(VaultError::AuthenticationFailed);
@@ -6340,6 +8134,17 @@ fn pick_random_index(len: usize) -> Result<usize, VaultError> {
     }
 }
 
+/// Selects `count` uniform random decoy entries from `entries`, removes them from the in-memory
+/// chaff vector, and deletes their rows from `vault_items`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `entries` - Mutable `(Uuid, revision)` chaff tracking list from `InMemoryRuntimeIndex`.
+/// * `count` - Number of random chaff rows to delete.
+///
+/// # Returns
+/// `Ok(())` after removing `count` chaff rows, or [`VaultError::AuthenticationFailed`] if fewer
+/// than `count` chaff entries exist or an indexed chaff row is missing in SQLite.
 fn remove_random_chaff(
     conn: &Connection,
     entries: &mut Vec<(Uuid, u64)>,
@@ -6359,6 +8164,17 @@ fn remove_random_chaff(
     Ok(())
 }
 
+/// Generates and inserts `count` fresh `RecordKind::Chaff` decoy rows with random UUIDs and random
+/// multi-block padded payloads at `revision = 1`, appending them to `entries`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key`.
+/// * `entries` - Mutable `(Uuid, revision)` chaff tracking list to append new decoys to.
+/// * `count` - Number of fresh decoy rows to insert into `vault_items`.
+///
+/// # Returns
+/// `Ok(())` once all `count` decoy rows are inserted and tracked, or [`VaultError`] on RNG or SQLite error.
 fn insert_fresh_chaff(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -6374,6 +8190,20 @@ fn insert_fresh_chaff(
     Ok(())
 }
 
+/// Re-encrypts `count` distinct randomly chosen existing chaff rows (within `0..eligible_len`) with
+/// fresh random padded chaff payloads, incremented revisions, and fresh 24-byte `XNonce` values to
+/// mask in-place item updates.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key`.
+/// * `entries` - Mutable slice of `(Uuid, revision)` chaff entries.
+/// * `eligible_len` - Prefix length of pre-existing chaff entries eligible for in-place churn.
+/// * `count` - Number of distinct existing chaff rows to re-encrypt.
+///
+/// # Returns
+/// `Ok(())` once `count` chaff rows are re-encrypted and their tracked revisions incremented, or
+/// [`VaultError::AuthenticationFailed`] if `eligible_len < count` or a chaff row is missing.
 fn churn_existing_chaff(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -6411,6 +8241,17 @@ fn churn_existing_chaff(
     Ok(())
 }
 
+/// Computes the non-decreasing 64-row-quantized total `vault_items` bucket size required to hold
+/// `non_chaff` real/structural rows plus at least [`MIN_CHAFF_RESERVE`] (`16`) decoys without
+/// shrinking below `current_total`.
+///
+/// # Arguments
+/// * `non_chaff` - Target count of non-chaff rows after a batch import or CRDT merge.
+/// * `current_total` - Current total `vault_items` row high-water mark.
+///
+/// # Returns
+/// Quantized total row count (a multiple of [`CHAFF_BUCKET_QUANTUM`] `>= current_total`), or
+/// `Err(VaultError::Crypto)` on arithmetic overflow.
 fn quantized_total(non_chaff: usize, current_total: usize) -> Result<usize, VaultError> {
     let computed = non_chaff
         .checked_add(MIN_CHAFF_RESERVE)
@@ -6421,6 +8262,18 @@ fn quantized_total(non_chaff: usize, current_total: usize) -> Result<usize, Vaul
     Ok(computed.max(current_total))
 }
 
+/// Rebalances `vault_items` decoy rows so `entries.len() == target` (removing excess random chaff
+/// or inserting fresh decoys) and churns `2` pre-existing chaff rows in place.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key`.
+/// * `entries` - Mutable `(Uuid, revision)` chaff inventory from `InMemoryRuntimeIndex`.
+/// * `target` - Required post-transaction chaff row count (`>= MIN_CHAFF_RESERVE`).
+///
+/// # Returns
+/// `Ok(())` once `entries.len() == target` and `2` existing chaff rows are churned, or
+/// [`VaultError`] on failure.
 fn adjust_chaff_count(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -6439,21 +8292,52 @@ fn adjust_chaff_count(
     Ok(())
 }
 
+/// Checks whether `slot.factor_mask` carries the mandatory `FACTOR_KEYFILE` bit required for all
+/// valid Coyote unlock slots.
+///
+/// # Arguments
+/// * `slot` - Candidate `KeySlot` row from `vault_key_slots`.
+/// * `_factors` - Presented `UnlockFactors` (all valid `UnlockFactors` carry a 512-bit `LockedKey`).
+///
+/// # Returns
+/// `true` if `slot.factor_mask` includes `FACTOR_KEYFILE`, or `false` otherwise.
 fn slot_keyfile_matches(slot: &KeySlot, _factors: &UnlockFactors<'_>) -> bool {
     slot.factor_mask & FACTOR_KEYFILE != 0
 }
 
+/// Internal error classification distinguishing pre-KDF hardware-key mismatches from Argon2id/AEAD
+/// failures while iterating across candidate `vault_key_slots`.
 enum SlotUnlockError {
     PreChallengeAuthenticationFailed,
     Other(VaultError),
 }
 
 impl From<VaultError> for SlotUnlockError {
+    /// Wraps a general [`VaultError`] into `SlotUnlockError::Other`.
+    ///
+    /// # Arguments
+    /// * `error` - Underlying `VaultError` encountered during slot key derivation or AEAD unwrapping.
+    ///
+    /// # Returns
+    /// `SlotUnlockError::Other(error)` preserving the original `VaultError` variant.
     fn from(error: VaultError) -> Self {
         Self::Other(error)
     }
 }
 
+/// Filters `slots` by `target_slot_id` and factor compatibility (`FACTOR_KEYFILE` + presence or
+/// absence of `FACTOR_YUBIKEY`) and attempts `attempt_slot_unlock` sequentially until a slot
+/// unwraps `DEK`, collapsing credential mismatches to [`VaultError::AuthenticationFailed`].
+///
+/// # Arguments
+/// * `slots` - Parsed `vault_key_slots` rows from the target database.
+/// * `identity_commitment` - 48-byte `SHA-384` `vault_header` identity commitment bound into slot AAD.
+/// * `factors` - Multi-factor unlock credentials (`Master Password + 512-bit .key` + optional YubiKey).
+///
+/// # Returns
+/// Tuple `(slot_id, LockedKey)` holding the authenticated slot UUID and unwrapped 256-bit `DEK`,
+/// or [`VaultError::HardwareKey`], [`VaultError::MemoryLock`], [`VaultError::Rng`], or
+/// [`VaultError::AuthenticationFailed`].
 fn try_unlock_slots(
     slots: &[KeySlot],
     identity_commitment: &[u8; 48],
@@ -6520,6 +8404,17 @@ fn try_unlock_slots(
     Err(VaultError::AuthenticationFailed)
 }
 
+/// Attempts to unwrap `DEK` from a single `KeySlot`—rejecting all-zero Device Keys, executing any
+/// YubiKey challenge-response, deriving the composite RFC 9106 Argon2id secret pepper, running
+/// Argon2id for `KEK`, and opening `wrapped_dek` with full `SlotBinding` AAD.
+///
+/// # Arguments
+/// * `slot` - Candidate `KeySlot` row to evaluate.
+/// * `identity_commitment` - 48-byte `SHA-384` `vault_header` identity commitment bound into `SlotBinding`.
+/// * `factors` - Presented `Master Password`, non-zero 512-bit `keyfile_factor`, and optional YubiKey provider.
+///
+/// # Returns
+/// Unwrapped page-locked 256-bit `DEK` [`LockedKey`], or `Err(SlotUnlockError)` if any factor or AEAD tag fails.
 fn attempt_slot_unlock(
     slot: &KeySlot,
     identity_commitment: &[u8; 48],
@@ -6582,6 +8477,19 @@ fn attempt_slot_unlock(
     Ok(dek)
 }
 
+/// Validates `enrollment`, rejects all-zero Device Keys, generates any 32-byte YubiKey challenge
+/// (forcing non-zero byte 31 for `OtpHmacSha1` padding safety), derives the composite pepper +
+/// Argon2id `KEK`, and wraps `dek` under `SlotBinding` AAD into a ready-to-insert `KeySlot`.
+///
+/// # Arguments
+/// * `slot_id` - UUID assigned to the unlock slot.
+/// * `enrollment` - Slot label, Master Password, mandatory 512-bit Device Key, optional YubiKey, and `KdfParams`.
+/// * `dek` - Page-locked 256-bit vault `DEK` to wrap.
+/// * `identity_commitment` - 48-byte `SHA-384` `vault_header` identity commitment bound into slot AAD.
+///
+/// # Returns
+/// Constructed `KeySlot` ready for `insert_slot` or `update_slot`, or [`VaultError`] on validation,
+/// hardware challenge, RNG, or KDF failure.
 fn prepare_slot(
     slot_id: &Uuid,
     enrollment: &NewSlotEnrollment<'_>,
@@ -6648,6 +8556,18 @@ fn prepare_slot(
     })
 }
 
+/// Unwraps `header.slots_manifest` under `dek` with `identity_commitment` and `slots_sha384(slots)`
+/// bound into AAD, then verifies exact 1:1 slot membership, valid slot labels, `security_state`,
+/// `sync_state`, and `runtime_index` structural invariants.
+///
+/// # Arguments
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `header` - Parsed `vault_header` row containing `slots_manifest` and identity commitment inputs.
+/// * `slots` - All `KeySlot` rows currently read from `vault_key_slots`.
+///
+/// # Returns
+/// Authenticated [`SlotsManifest`], or `Err(VaultError::AuthenticationFailed)` if any slot, label,
+/// sync state, security state, or runtime index invariant is tampered.
 fn verify_slots_manifest(
     dek: &LockedKey,
     header: &Header,
@@ -6683,6 +8603,18 @@ fn verify_slots_manifest(
     Ok(manifest)
 }
 
+/// Loads and authenticates `SlotsManifest` inside `conn`, applies `mutate` to
+/// `manifest.security_state`, validates the updated security posture, and re-wraps `SlotsManifest`
+/// into `vault_header`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `mutate` - Closure mutating `VaultSecurityState` in place.
+///
+/// # Returns
+/// `Ok(())` once `SlotsManifest` is re-encrypted and persisted in `vault_header`, or
+/// [`VaultError`] on authentication, validation, or SQLite failure.
 fn update_security_state(
     conn: &Connection,
     dek: &LockedKey,
@@ -6696,6 +8628,19 @@ fn update_security_state(
     refresh_slots_manifest(conn, dek, &header.identity_commitment(), &manifest)
 }
 
+/// Re-reads `vault_key_slots` from `conn`, computes their canonical `SHA-384` digest, seals
+/// `manifest` under a fresh single-use `HKDF-SHA384` + `AES-256-GCM` subkey derived from `dek`, and
+/// updates `vault_header`'s `slots_manifest_*` columns.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `identity_commitment` - 48-byte `SHA-384` `vault_header` identity commitment bound into AAD.
+/// * `manifest` - Updated `SlotsManifest` to encrypt and store.
+///
+/// # Returns
+/// `Ok(())` when `vault_header` (`id = 1`) is updated, or [`VaultError::AuthenticationFailed`] /
+/// [`VaultError`] on failure.
 fn refresh_slots_manifest(
     conn: &Connection,
     dek: &LockedKey,
@@ -6721,6 +8666,14 @@ fn refresh_slots_manifest(
     Ok(())
 }
 
+/// Computes a deterministic, length-prefixed 48-byte `SHA-384` digest across all `KeySlot` rows
+/// sorted lexicographically by `slot_id_text`, binding every slot column into `SlotsManifest` AAD.
+///
+/// # Arguments
+/// * `slots` - Slice of `KeySlot` rows from `vault_key_slots`.
+///
+/// # Returns
+/// 48-byte `[u8; 48]` `SHA-384` digest over the canonical ordered slot table.
 fn slots_sha384(slots: &[KeySlot]) -> [u8; 48] {
     let mut ordered: Vec<&KeySlot> = slots.iter().collect();
     ordered.sort_by(|left, right| left.slot_id_text.cmp(&right.slot_id_text));
@@ -6752,11 +8705,28 @@ fn slots_sha384(slots: &[KeySlot]) -> [u8; 48] {
     output
 }
 
+/// Feeds a 64-bit little-endian byte length prefix followed by `bytes` into `hasher` to prevent
+/// boundary-shifting collisions across variable-length fields.
+///
+/// # Arguments
+/// * `hasher` - Mutable `Sha384` digest state.
+/// * `bytes` - Raw field slice to length-prefix and absorb.
+///
+/// # Returns
+/// `()` after updating `hasher`.
 fn hash_field(hasher: &mut Sha384, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
 
+/// Rejects `path` with `ErrorKind::InvalidInput` if `std::fs::symlink_metadata` reports a symbolic
+/// link, preventing symlink redirection attacks against `.vault` SQLite caches.
+///
+/// # Arguments
+/// * `path` - Candidate `.vault` filesystem path to inspect without following symlinks.
+///
+/// # Returns
+/// `Ok(())` when `path` is not a symbolic link, or `Err(VaultError::Io)` if it is a symlink.
 fn reject_symlink_path(path: &Path) -> Result<(), VaultError> {
     if let Ok(metadata) = std::fs::symlink_metadata(path)
         && metadata.file_type().is_symlink()
@@ -6769,6 +8739,14 @@ fn reject_symlink_path(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Best-effort cleanup removing a partially initialized `.vault` database file alongside any
+/// companion `-wal` and `-shm` SQLite files when vault initialization fails.
+///
+/// # Arguments
+/// * `path` - Base `.vault` filesystem path whose main, `-wal`, and `-shm` files should be unlinked.
+///
+/// # Returns
+/// `()` after attempting removal of all three paths.
 fn cleanup_vault_files(path: &Path) {
     let _ = std::fs::remove_file(path);
     let mut wal = path.as_os_str().to_os_string();
@@ -6779,11 +8757,27 @@ fn cleanup_vault_files(path: &Path) {
     let _ = std::fs::remove_file(std::path::PathBuf::from(shm));
 }
 
+/// Queries SQLite's per-connection `PRAGMA data_version` integer used to detect commits performed
+/// by external SQLite connections.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection.
+///
+/// # Returns
+/// Current `i64` `PRAGMA data_version` counter, or `Err(VaultError::Storage)` on query failure.
 fn sqlite_data_version(conn: &Connection) -> Result<i64, VaultError> {
     conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
         .map_err(VaultError::from)
 }
 
+/// Overwrites `dek_salt`, `dek_nonce`, and `wrapped_dek` across every row in `vault_key_slots`
+/// in-place with equal-length CSPRNG bytes inside `transaction`, zeroizing transient buffers.
+///
+/// # Arguments
+/// * `transaction` - Active `BEGIN IMMEDIATE` SQLite transaction on a vault undergoing Distress shredding.
+///
+/// # Returns
+/// `Ok(())` once all slot `DEK` envelopes are overwritten, or [`VaultError`] on RNG or SQLite failure.
 fn shred_key_slot_deks(transaction: &Transaction<'_>) -> Result<(), VaultError> {
     let mut statement =
         transaction.prepare("SELECT slot_id, length(wrapped_dek) FROM vault_key_slots")?;
@@ -6819,6 +8813,15 @@ fn shred_key_slot_deks(transaction: &Transaction<'_>) -> Result<(), VaultError> 
     Ok(())
 }
 
+/// Allocates a bounded (`1..=MAX_RECORD_CIPHERTEXT_BYTES`) `Zeroizing<Vec<u8>>` buffer filled with
+/// OS CSPRNG bytes for in-place Distress header and slot overwriting.
+///
+/// # Arguments
+/// * `length` - Exact byte length matching the existing SQLite column blob to overwrite in place.
+///
+/// # Returns
+/// CSPRNG-filled `Zeroizing<Vec<u8>>` of `length` bytes, or [`VaultError::AuthenticationFailed`] /
+/// [`VaultError::Rng`] if `length` is out of bounds or RNG fails.
 fn random_header_bytes(length: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     if length == 0 || length > MAX_RECORD_CIPHERTEXT_BYTES {
         return Err(VaultError::AuthenticationFailed);
@@ -6828,6 +8831,14 @@ fn random_header_bytes(length: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> 
     Ok(bytes)
 }
 
+/// Atomically creates an empty `.vault` file at `path` using `create_new(true)` (and Unix mode
+/// `0600`) after rejecting symbolic links, failing if the file already exists.
+///
+/// # Arguments
+/// * `path` - Target filesystem path for the new `.vault` SQLite cache.
+///
+/// # Returns
+/// `Ok(())` once the exclusive regular file is created, or `Err(VaultError::Io)` if it exists or is a symlink.
 fn create_vault_file(path: &Path) -> Result<(), VaultError> {
     reject_symlink_path(path)?;
     let mut options = OpenOptions::new();
@@ -6841,6 +8852,15 @@ fn create_vault_file(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Generates a fresh hybrid `X25519` + `ML-KEM-1024` identity seed, 256-bit `recovery_seed`, and
+/// initial blind-sync Setup Capsule state, then delegates to `initialize_with_identity`.
+///
+/// # Arguments
+/// * `path` - Pre-created `.vault` filesystem path.
+/// * `enrollment` - Primary human unlock slot credentials and Argon2id `KdfParams`.
+///
+/// # Returns
+/// Initialized and unlocked [`Vault`] handle, or [`VaultError`] on cryptographic or SQLite failure.
 fn initialize_with_enrollment(
     path: &Path,
     enrollment: &NewSlotEnrollment<'_>,
@@ -6857,6 +8877,20 @@ fn initialize_with_enrollment(
     initialize_with_identity(path, enrollment, hybrid_seed, sync_state, recovery_seed)
 }
 
+/// Populates a pre-created `.vault` SQLite database with the 4-table zero-metadata schema, fresh
+/// `DEK`, wrapped `hybrid_seed`, primary `KeySlot`, `SlotsManifest`, `BlocksManifest`, `64` decoy
+/// `vault_items` rows, and `16` decoy `vault_blocks` rows inside `BEGIN IMMEDIATE`, followed by
+/// `PRAGMA wal_checkpoint(TRUNCATE)`.
+///
+/// # Arguments
+/// * `path` - Pre-created `.vault` SQLite filesystem path.
+/// * `enrollment` - Primary device-bound unlock slot enrollment parameters.
+/// * `hybrid_seed` - Vault's hybrid `X25519` + `ML-KEM-1024` identity seed in locked memory.
+/// * `sync_state` - Initial or bootstrapped `CloudSyncState` persisted inside `SlotsManifest`.
+/// * `recovery_seed` - 256-bit `CYQ1` recovery seed persisted inside `SlotsManifest`.
+///
+/// # Returns
+/// Initialized and unlocked [`Vault`] session handle, or [`VaultError`] if KDF, AEAD, or SQLite fails.
 fn initialize_with_identity(
     path: &Path,
     enrollment: &NewSlotEnrollment<'_>,
@@ -6994,6 +9028,16 @@ fn initialize_with_identity(
     })
 }
 
+/// Opens a read-write SQLite connection to regular file `path` (rejecting symlinks), configures a
+/// 5-second busy timeout, and applies `HARDENING_PRAGMAS` (`WAL`, `synchronous = FULL`,
+/// `fullfsync = ON`, `checkpoint_fullfsync = ON`, `secure_delete = ON`, `temp_store = MEMORY`).
+///
+/// # Arguments
+/// * `path` - Filesystem path to the `.vault` SQLite cache.
+/// * `allow_create` - Whether `SQLITE_OPEN_CREATE` is included in the open flags.
+///
+/// # Returns
+/// Hardened `rusqlite::Connection`, or [`VaultError::Io`] / [`VaultError::Storage`] if `path` is not a regular file or pragma setup fails.
 fn open_connection(path: &Path, allow_create: bool) -> Result<Connection, VaultError> {
     reject_symlink_path(path)?;
     if !allow_create && !std::fs::metadata(path)?.is_file() {
@@ -7012,6 +9056,15 @@ fn open_connection(path: &Path, allow_create: bool) -> Result<Connection, VaultE
     Ok(conn)
 }
 
+/// Opens a strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`) SQLite
+/// connection to regular file `path` (rejecting symlinks) for pre-authentication header and slot
+/// inspection without touching disk state.
+///
+/// # Arguments
+/// * `path` - Filesystem path to an existing regular `.vault` SQLite file.
+///
+/// # Returns
+/// Read-only `rusqlite::Connection`, or [`VaultError::Io`] / [`VaultError::Storage`] on invalid path or open failure.
 fn open_readonly_query_connection(path: &Path) -> Result<Connection, VaultError> {
     reject_symlink_path(path)?;
     if !std::fs::metadata(path)?.is_file() {
@@ -7029,6 +9082,15 @@ fn open_readonly_query_connection(path: &Path) -> Result<Connection, VaultError>
     Ok(conn)
 }
 
+/// Commits an active SQLite `Transaction`, evaluating deterministic crash-durability failpoints
+/// (`BeforeSqliteCommit` and `AfterSqliteCommit`) scoped to `db_path`.
+///
+/// # Arguments
+/// * `transaction` - Active SQLite write transaction to commit.
+/// * `db_path` - Path of the `.vault` database used for failpoint matching in tests.
+///
+/// # Returns
+/// `Ok(())` once `transaction.commit()` and failpoint checks succeed, or [`VaultError`] on failure.
 pub(super) fn commit_tx(transaction: Transaction<'_>, db_path: &Path) -> Result<(), VaultError> {
     crate::failpoints::check(
         db_path,
@@ -7039,6 +9101,16 @@ pub(super) fn commit_tx(transaction: Transaction<'_>, db_path: &Path) -> Result<
     Ok(())
 }
 
+/// Executes `PRAGMA wal_checkpoint(TRUNCATE)` with up to `5` retries (`10 ms` backoff) so committed
+/// WAL frames are fsynced into the main `.vault` file and `-wal` is truncated to zero bytes.
+///
+/// # Arguments
+/// * `conn` - Open read-write SQLite connection.
+/// * `db_path` - Path of the `.vault` database used for `CoreFailpoint::WalCheckpoint` checks.
+///
+/// # Returns
+/// `Ok(())` when `busy == 0` and all WAL frames are checkpointed and truncated, or
+/// `Err(VaultError::Crypto)` if an active reader blocks truncation across all attempts.
 fn checkpoint(conn: &Connection, db_path: &Path) -> Result<(), VaultError> {
     crate::failpoints::check(db_path, crate::failpoints::CoreFailpoint::WalCheckpoint)?;
     const MAX_CHECKPOINT_ATTEMPTS: usize = 5;
@@ -7063,6 +9135,14 @@ fn checkpoint(conn: &Connection, db_path: &Path) -> Result<(), VaultError> {
     ))
 }
 
+/// Estimates character-pool password entropy in bits (`char_count * log2(pool_size)`) for Lookout
+/// weak-password detection without retaining any copy of `password`.
+///
+/// # Arguments
+/// * `password` - Candidate password slice to evaluate.
+///
+/// # Returns
+/// Estimated `f64` Shannon character-class entropy in bits (`0.0` for an empty password).
 fn password_entropy_bits(password: &str) -> f64 {
     let mut pool = 0u32;
     if password.bytes().any(|byte| byte.is_ascii_lowercase()) {
@@ -7093,6 +9173,14 @@ fn password_entropy_bits(password: &str) -> f64 {
     }
 }
 
+/// Converts a Unix epoch timestamp in seconds into its UTC proleptic Gregorian `(year, month)` pair
+/// for payment-card expiration comparisons.
+///
+/// # Arguments
+/// * `now_unix` - Unix timestamp in seconds since `1970-01-01T00:00:00Z`.
+///
+/// # Returns
+/// Tuple `(year, month)` with `month` in `1..=12`, or `Err(VaultError::Crypto)` on integer overflow.
 fn unix_year_month(now_unix: i64) -> Result<(i32, u32), VaultError> {
     let days = now_unix.div_euclid(86_400);
     let shifted = days
@@ -7113,6 +9201,17 @@ fn unix_year_month(now_unix: i64) -> Result<(i32, u32), VaultError> {
     ))
 }
 
+/// Increments the aggregate category counter on `report` and attaches `issue` to the corresponding
+/// `LookoutItem` entry for `(item_id, record)`.
+///
+/// # Arguments
+/// * `report` - Mutable `LookoutReport` accumulator.
+/// * `item_id` - UUID of the affected `RecordKind::Real` item.
+/// * `record` - Decrypted `VaultRecord` supplying `title` and `item_type` when creating a new entry.
+/// * `issue` - Detected `LookoutIssue` classification.
+///
+/// # Returns
+/// `()` after recording `issue` on `report`.
 fn record_lookout_issue(
     report: &mut crate::lookout::LookoutReport,
     item_id: Uuid,
@@ -7146,6 +9245,14 @@ fn record_lookout_issue(
     }
 }
 
+/// Reads the current system wall clock in whole seconds since the Unix epoch.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// Current `i64` Unix epoch timestamp in seconds, or `Err(VaultError::Crypto)` if the system clock
+/// precedes `UNIX_EPOCH` or overflows `i64`.
 fn current_unix_time() -> Result<i64, VaultError> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -7154,6 +9261,14 @@ fn current_unix_time() -> Result<i64, VaultError> {
     i64::try_from(seconds).map_err(|_| VaultError::Crypto("system timestamp overflow"))
 }
 
+/// Reads the current system wall clock in milliseconds since the Unix epoch for HLC ticking.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// Current `u64` Unix epoch timestamp in milliseconds, or `Err(VaultError::Crypto)` if the system
+/// clock precedes `UNIX_EPOCH` or overflows `u64`.
 fn current_wall_ms() -> Result<u64, VaultError> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -7162,6 +9277,14 @@ fn current_wall_ms() -> Result<u64, VaultError> {
     u64::try_from(millis).map_err(|_| VaultError::Crypto("system timestamp overflow"))
 }
 
+/// Generates a random RFC 4122 v4 `Uuid` from OS CSPRNG bytes, resampling on the negligible chance
+/// it collides with `INTEGRATION_SETTINGS_RECORD_ID`.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// Fresh random `Uuid`, or `Err(VaultError::Rng)` if the OS CSPRNG fails.
 fn generate_uuid() -> Result<Uuid, VaultError> {
     loop {
         let mut random_bytes = [0u8; 16];
@@ -7173,6 +9296,15 @@ fn generate_uuid() -> Result<Uuid, VaultError> {
     }
 }
 
+/// Performs a bounded syntactic check determining whether `raw` looks like an email address
+/// candidate (`local@domain.tld`, `3..=320` bytes, free of whitespace, control, and Unicode bidi
+/// characters) for opt-in account-breach auditing.
+///
+/// # Arguments
+/// * `raw` - Candidate username or identity email string.
+///
+/// # Returns
+/// `true` if `raw.trim()` satisfies basic email syntax without disallowed characters, or `false` otherwise.
 fn looks_like_email_addr(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.len() < 3
@@ -7194,6 +9326,14 @@ fn looks_like_email_addr(raw: &str) -> bool {
         && !domain.ends_with('.')
 }
 
+/// Validates an unlock-slot or shared-folder member label (`1..=64` Unicode scalar values, free of
+/// control and Unicode bidirectional override characters).
+///
+/// # Arguments
+/// * `label` - Candidate slot or member display label.
+///
+/// # Returns
+/// `Ok(())` when `label` is valid, or `Err(VaultError::Crypto("invalid unlock slot label"))` otherwise.
 pub fn validate_slot_label(label: &str) -> Result<(), VaultError> {
     let length = label.chars().count();
     if !(1..=64).contains(&length)
@@ -7206,6 +9346,14 @@ pub fn validate_slot_label(label: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Validates a personal folder display name (`1..=MAX_PERSONAL_FOLDER_NAME_CHARS` characters, free
+/// of control and Unicode bidirectional override characters).
+///
+/// # Arguments
+/// * `name` - Candidate personal folder name.
+///
+/// # Returns
+/// `Ok(())` when `name` is valid, or `Err(VaultError::Crypto("invalid personal folder name"))` otherwise.
 pub fn validate_personal_folder_name(name: &str) -> Result<(), VaultError> {
     if name.is_empty()
         || name.chars().count() > crate::envelope::MAX_PERSONAL_FOLDER_NAME_CHARS
@@ -7218,6 +9366,14 @@ pub fn validate_personal_folder_name(name: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Validates a shared folder display name (`1..=256` Unicode scalar values, free of control and
+/// Unicode bidirectional override characters).
+///
+/// # Arguments
+/// * `name` - Candidate shared folder name.
+///
+/// # Returns
+/// `Ok(())` when `name` is valid, or `Err(VaultError::Crypto("invalid shared folder name"))` otherwise.
 pub fn validate_folder_name(name: &str) -> Result<(), VaultError> {
     if name.is_empty()
         || name.chars().count() > 256
@@ -7230,6 +9386,20 @@ pub fn validate_folder_name(name: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Inserts the singleton `vault_header` row (`id = 1`, `version = 1`) containing `cipher_suite`,
+/// `dek_commitment`, `wrapped_identity`, `slots_manifest`, and `blocks_manifest` during initial
+/// vault creation.
+///
+/// # Arguments
+/// * `transaction` - Active `BEGIN IMMEDIATE` initialization transaction.
+/// * `cipher_suite` - Record/file AEAD suite identifier (`CIPHER_SUITE_XCHACHA20_POLY1305 = 1`).
+/// * `dek_commitment` - 32-byte `BLAKE3` commitment over `DEK`.
+/// * `wrapped_identity` - `DEK`-wrapped hybrid `X25519` + `ML-KEM-1024` identity seed envelope.
+/// * `slots_manifest` - `DEK`-wrapped initial `SlotsManifest` envelope.
+/// * `blocks_manifest` - `DEK`-wrapped initial `BlocksManifest` envelope.
+///
+/// # Returns
+/// `Ok(())` once the singleton header row is inserted, or `Err(VaultError::Storage)` on failure.
 fn insert_header(
     transaction: &Transaction<'_>,
     cipher_suite: u8,
@@ -7262,6 +9432,14 @@ fn insert_header(
     Ok(())
 }
 
+/// Inserts a prepared device-bound `KeySlot` row into `vault_key_slots`.
+///
+/// # Arguments
+/// * `transaction` - Active `BEGIN IMMEDIATE` SQLite transaction.
+/// * `slot` - Prepared `KeySlot` containing canonical `kdf_params_blob`, optional YubiKey fields, and `wrapped_dek`.
+///
+/// # Returns
+/// `Ok(())` once the slot row is inserted, or `Err(VaultError::Storage)` on failure.
 fn insert_slot(transaction: &Transaction<'_>, slot: &KeySlot) -> Result<(), VaultError> {
     let challenge = slot
         .yubikey_challenge
@@ -7287,6 +9465,15 @@ fn insert_slot(transaction: &Transaction<'_>, slot: &KeySlot) -> Result<(), Vaul
     Ok(())
 }
 
+/// Updates an existing `vault_key_slots` row in place by `slot.slot_id_text` during Master Password
+/// and KDF credential rotation.
+///
+/// # Arguments
+/// * `transaction` - Active `BEGIN IMMEDIATE` SQLite transaction.
+/// * `slot` - Re-keyed `KeySlot` preserving `slot_id` and mandatory Device Key binding.
+///
+/// # Returns
+/// `Ok(())` when `1` row is updated, or [`VaultError::SlotNotFound`] if `slot_id` was missing.
 fn update_slot(transaction: &Transaction<'_>, slot: &KeySlot) -> Result<(), VaultError> {
     let challenge = slot
         .yubikey_challenge
@@ -7315,12 +9502,29 @@ fn update_slot(transaction: &Transaction<'_>, slot: &KeySlot) -> Result<(), Vaul
     Ok(())
 }
 
+/// Checks pre-AEAD ciphertext framing for `BlocksManifest`: non-empty 512-byte padded payload plus
+/// 16-byte AES-256-GCM tag, bounded by `MAX_RECORD_CIPHERTEXT_BYTES`.
+///
+/// # Arguments
+/// * `ciphertext` - Raw `wrapped_blocks_manifest` blob read from `vault_header`.
+///
+/// # Returns
+/// `true` if `ciphertext` has valid 512-byte block padding + 16-byte tag within bounds, or `false` otherwise.
 fn valid_manifest_ciphertext(ciphertext: &[u8]) -> bool {
     ciphertext.len().checked_sub(16).is_some_and(|len| {
         len >= 512 && len.is_multiple_of(512) && ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES
     })
 }
 
+/// Checks pre-AEAD ciphertext framing for `SlotsManifest`: non-empty 512-byte padded payload plus
+/// 16-byte AES-256-GCM tag, bounded by `MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES` (`16 MiB + 16` B) to
+/// accommodate 50,000+-item `VaultRuntimeIndex` tables.
+///
+/// # Arguments
+/// * `ciphertext` - Raw `wrapped_slots_manifest` blob read from `vault_header`.
+///
+/// # Returns
+/// `true` if `ciphertext` has valid 512-byte block padding + 16-byte tag within bounds, or `false` otherwise.
 fn valid_slots_manifest_ciphertext(ciphertext: &[u8]) -> bool {
     ciphertext.len().checked_sub(16).is_some_and(|len| {
         len >= 512
@@ -7329,6 +9533,16 @@ fn valid_slots_manifest_ciphertext(ciphertext: &[u8]) -> bool {
     })
 }
 
+/// Queries the singleton `vault_header` row (`id = 1`) and validates `FORMAT_VERSION`,
+/// `CIPHER_SUITE_XCHACHA20_POLY1305`, 32-byte `dek_commitment`, 112-byte `wrapped_identity_seed`,
+/// and pre-AEAD 512-byte padded ciphertext bounds on `wrapped_slots_manifest` and
+/// `wrapped_blocks_manifest`.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+///
+/// # Returns
+/// Parsed `Header` struct, or `Err(VaultError::AuthenticationFailed)` if missing or out of bounds.
 fn read_header(conn: &Connection) -> Result<Header, VaultError> {
     let row = conn
         .query_row(
@@ -7402,6 +9616,16 @@ fn read_header(conn: &Connection) -> Result<Header, VaultError> {
     })
 }
 
+/// Reads all rows from `vault_key_slots ORDER BY slot_id ASC` (`1..=MAX_UNLOCK_SLOTS`), validating
+/// canonical lowercase UUIDs, mandatory `FACTOR_KEYFILE`, canonical 28-byte `KdfParams`, consistent
+/// optional YubiKey challenge/config pairs, and 48-byte `wrapped_dek` lengths prior to KDF execution.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+///
+/// # Returns
+/// Ordered `Vec<KeySlot>` containing `1..=16` validated unlock slots, or
+/// `Err(VaultError::AuthenticationFailed)` if empty, over capacity, or malformed.
 fn read_slots(conn: &Connection) -> Result<Vec<KeySlot>, VaultError> {
     let mut statement = conn.prepare(
         "SELECT slot_id, factor_mask, kdf_params,
@@ -7484,6 +9708,16 @@ fn read_slots(conn: &Connection) -> Result<Vec<KeySlot>, VaultError> {
     Ok(slots)
 }
 
+/// Pairs `vault_blocks` UUIDs with their sealed `64 KiB` `XChaChaEnvelope` values and sorts them
+/// lexicographically by canonical UUID text for `hash_block_rows` digest computation during vault
+/// initialization.
+///
+/// # Arguments
+/// * `ids` - Slice of block primary-key UUIDs.
+/// * `envelopes` - 1:1 slice of sealed `64 KiB` `XChaChaEnvelope` ciphertexts.
+///
+/// # Returns
+/// Sorted `Vec<BlockRow>` ready for `hash_block_rows`, or `Err(VaultError::AuthenticationFailed)` if slice lengths differ.
 fn block_rows_from_envelopes(
     ids: &[Uuid],
     envelopes: &[XChaChaEnvelope],
@@ -7506,6 +9740,16 @@ fn block_rows_from_envelopes(
     Ok(rows)
 }
 
+/// Inserts a single `64 KiB` encrypted file chunk or decoy chaff block (`24`-byte nonce +
+/// `65,552`-byte ciphertext) into `vault_blocks`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `id` - Primary-key `block_id` UUID.
+/// * `envelope` - Sealed `64 KiB` `XChaChaEnvelope` bound to `id`.
+///
+/// # Returns
+/// `Ok(())` when `1` row is inserted, or [`VaultError::AuthenticationFailed`] / [`VaultError::Storage`] otherwise.
 fn insert_block_row(
     conn: &Connection,
     id: &Uuid,
@@ -7525,6 +9769,16 @@ fn insert_block_row(
     Ok(())
 }
 
+/// Overwrites an existing `vault_blocks` decoy row in place with a fresh 24-byte `XNonce` and
+/// re-encrypted `64 KiB` chaff ciphertext during block-pool churn.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `id` - Existing `block_id` UUID in `vault_blocks`.
+/// * `envelope` - Freshly sealed `64 KiB` chaff `XChaChaEnvelope`.
+///
+/// # Returns
+/// `Ok(())` when `1` row is updated, or `Err(VaultError::AuthenticationFailed)` if `id` is missing.
 fn update_block_row(
     conn: &Connection,
     id: &Uuid,
@@ -7544,6 +9798,15 @@ fn update_block_row(
     Ok(())
 }
 
+/// Deletes a single `vault_blocks` row by `block_id` under `PRAGMA secure_delete = ON`, requiring
+/// exactly `1` row to be removed.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `id` - Primary-key `block_id` UUID to delete.
+///
+/// # Returns
+/// `Ok(())` when `1` block row is deleted, or `Err(VaultError::AuthenticationFailed)` if `id` was absent.
 fn delete_block_row(conn: &Connection, id: &Uuid) -> Result<(), VaultError> {
     let deleted = conn.execute(
         "DELETE FROM vault_blocks WHERE block_id = ?1",
@@ -7555,6 +9818,17 @@ fn delete_block_row(conn: &Connection, id: &Uuid) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Streams `vault_blocks ORDER BY block_id ASC`, validates exact `24`-byte nonces and
+/// `65,552`-byte ciphertexts, enforces `16`-block bucket quantization within
+/// `BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS`, and computes the canonical length-prefixed `SHA-384`
+/// table digest without buffering all `64 KiB` ciphertexts in memory.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+///
+/// # Returns
+/// Tuple `([u8; 48], BTreeSet<Uuid>, usize)` holding the `SHA-384` table digest, discovered
+/// `block_id` set, and total block count, or [`VaultError::AuthenticationFailed`] on tampering.
 fn stream_blocks_digest_and_ids(
     conn: &Connection,
 ) -> Result<([u8; 48], std::collections::BTreeSet<Uuid>, usize), VaultError> {
@@ -7596,6 +9870,17 @@ fn stream_blocks_digest_and_ids(
     Ok((output, ids, count))
 }
 
+/// Streams `vault_blocks`, unwraps `header.blocks_manifest` under `dek` bound to both
+/// `identity_commitment` and the whole-table `SHA-384` block digest, and verifies `total_blocks`,
+/// `MIN_BLOCK_CHAFF_RESERVE` (`>= 4`), and chaff ID membership.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `header` - Parsed `vault_header` row containing `blocks_manifest`.
+///
+/// # Returns
+/// Authenticated [`BlocksManifest`], or `Err(VaultError::AuthenticationFailed)` if any block row or manifest field was tampered.
 fn verify_blocks_manifest(
     conn: &Connection,
     dek: &LockedKey,
@@ -7621,6 +9906,18 @@ fn verify_blocks_manifest(
     Ok(manifest)
 }
 
+/// Re-streams the canonical `SHA-384` digest of `vault_blocks`, seals an updated `BlocksManifest`
+/// recording `total_blocks` and `chaff_ids` under `dek`, and updates `vault_header`'s
+/// `blocks_manifest_*` columns.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection after `vault_blocks` mutations complete.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `header` - Parsed `vault_header` providing `identity_commitment`.
+/// * `chaff_ids` - Complete slice of decoy `block_id` UUIDs currently residing in `vault_blocks`.
+///
+/// # Returns
+/// `Ok(())` once `vault_header` is updated, or [`VaultError`] on block-count or SQLite failure.
 fn refresh_blocks_manifest(
     conn: &Connection,
     dek: &LockedKey,
@@ -7653,6 +9950,17 @@ fn refresh_blocks_manifest(
     Ok(())
 }
 
+/// Generates and inserts `count` fresh `64 KiB` decoy blocks encrypted under `attachment_key` into
+/// `vault_blocks`, appending their random UUIDs to `chaff_ids`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `attachment_key` - Page-locked `coyote.file.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `chaff_ids` - Mutable list of decoy `block_id` UUIDs tracked for `BlocksManifest`.
+/// * `count` - Number of fresh `64 KiB` decoy blocks to insert.
+///
+/// # Returns
+/// `Ok(())` once all `count` decoy blocks are written, or [`VaultError`] on RNG, AEAD, or SQLite failure.
 fn insert_fresh_chaff_blocks(
     conn: &Connection,
     attachment_key: &LockedKey,
@@ -7668,6 +9976,16 @@ fn insert_fresh_chaff_blocks(
     Ok(())
 }
 
+/// Authenticates `BlocksManifest` prior to mutating `vault_blocks` inside a transaction and returns
+/// `(Header, chaff_ids, total_blocks)` as the pre-mutation block-pool snapshot.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+///
+/// # Returns
+/// Tuple `(Header, Vec<Uuid>, usize)` capturing the header, current decoy block IDs, and high-water
+/// block count, or `Err(VaultError::AuthenticationFailed)` on manifest tampering.
 fn current_block_chaff(
     conn: &Connection,
     dek: &LockedKey,
@@ -7678,6 +9996,22 @@ fn current_block_chaff(
     Ok((header, ids, manifest.total_blocks as usize))
 }
 
+/// Re-quantizes `vault_blocks` after file chunk insertions or deletions so total blocks equal a
+/// non-decreasing multiple of `BLOCK_BUCKET_QUANTUM` (`16`) with at least `MIN_BLOCK_CHAFF_RESERVE`
+/// (`4`) decoys (`<= MAX_VAULT_BLOCKS`), churns one random decoy block in place, and refreshes
+/// `BlocksManifest`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `DEK` and `attachment_key`.
+/// * `header` - Pre-mutation `Header` snapshot from `current_block_chaff`.
+/// * `chaff_ids` - Pre-mutation decoy `block_id` vector to rebalance.
+/// * `previous_block_total` - High-water block total below which the pool will not shrink.
+/// * `blocks_mutated` - When `false`, returns `Ok(())` without modifying `vault_blocks`.
+///
+/// # Returns
+/// `Ok(())` once `vault_blocks` and `BlocksManifest` are re-quantized and sealed, or [`VaultError`]
+/// if `MAX_VAULT_BLOCKS` is exceeded or block verification fails.
 fn adjust_block_pool(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -7734,6 +10068,18 @@ fn adjust_block_pool(
     refresh_blocks_manifest(conn, keys.dek, header, &chaff_ids)
 }
 
+/// Fetches a file's ordered `64 KiB` `vault_blocks` rows by primary key, decrypts and unpads each
+/// chunk with chunk-index-bound AAD, and verifies the whole-file `SHA-384` digest against `meta.sha384`.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `attachment_key` - Page-locked `coyote.file.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `file_id` - Parent file UUID bound into per-chunk AAD.
+/// * `meta` - `FileMeta` supplying `byte_len`, `sha384`, and `local_storage.block_ids_base64`.
+///
+/// # Returns
+/// Reassembled `Zeroizing<Vec<u8>>` plaintext file bytes, or [`VaultError::FileNotFound`] if
+/// `local_storage` is absent, or [`VaultError::AuthenticationFailed`] if any chunk or hash fails.
 fn local_file_blocks(
     conn: &Connection,
     attachment_key: &LockedKey,
@@ -7772,6 +10118,14 @@ fn local_file_blocks(
     open_file_chunks(meta, attachment_key, file_id, &blocks)
 }
 
+/// Validates pre-AEAD framing on an incoming `SharedFolderSyncBundle` ciphertext (`4,096`-byte
+/// padded payload + `16`-byte Poly1305 tag, non-empty, `<= MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES`).
+///
+/// # Arguments
+/// * `ciphertext` - Raw `encrypted_items.ciphertext` slice from a `SharedFolderSyncBundle`.
+///
+/// # Returns
+/// `Ok(())` when framing bounds hold, or `Err(VaultError::AuthenticationFailed)` otherwise.
 fn validate_sync_ciphertext(ciphertext: &[u8]) -> Result<(), VaultError> {
     if ciphertext.len() > MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES
         || ciphertext
@@ -7784,6 +10138,16 @@ fn validate_sync_ciphertext(ciphertext: &[u8]) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Builds the `coyote:v1:cnsa2:folder-grant-aad:` associated-data buffer binding a hybrid-sealed
+/// `FolderKeyGrant` inside a `SharedFolderSyncBundle` to `(FORMAT_VERSION, object_bytes, folder_id, key_epoch)`.
+///
+/// # Arguments
+/// * `folder_id` - Shared-folder UUID.
+/// * `key_epoch` - Monotonic shared-folder key epoch (`1..=MAX_FOLDER_EPOCHS`).
+/// * `object_bytes` - Blind-sync object byte size (`524_288` in v1).
+///
+/// # Returns
+/// Domain-separated `Vec<u8>` AAD byte vector.
 fn folder_grant_aad(folder_id: Uuid, key_epoch: u64, object_bytes: u32) -> Vec<u8> {
     let mut aad = Vec::new();
     aad.extend_from_slice(b"coyote:v1:cnsa2:folder-grant-aad:");
@@ -7794,6 +10158,16 @@ fn folder_grant_aad(folder_id: Uuid, key_epoch: u64, object_bytes: u32) -> Vec<u
     aad
 }
 
+/// Enforces strict per-`RecordKind` structural, field-emptiness, revision, member-key, filename,
+/// and singleton-ID invariants on decrypted or incoming non-chaff `VaultRecord` instances.
+///
+/// # Arguments
+/// * `id` - Primary-key UUID associated with `record`.
+/// * `record` - Decrypted or deserialized `VaultRecord` (must not be `RecordKind::Chaff`).
+///
+/// # Returns
+/// `Ok(())` if `record` satisfies all wire-format invariants for its `RecordKind`, or
+/// `Err(VaultError::AuthenticationFailed)` on any structural anomaly.
 fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultError> {
     if record.revision == 0
         || record.kind == RecordKind::Chaff
@@ -7931,6 +10305,17 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
     Ok(())
 }
 
+/// Validates every record in `wire`, decodes Base64 `SyncedFilePayload` entries (bounded by
+/// `MAX_FILE_BYTES`), verifies constant-time `SHA-384` digests and `byte_len` parity against
+/// matching `RecordKind::File` manifests, and rejects pre-populated `local_storage` pointers.
+///
+/// # Arguments
+/// * `wire` - Deserialized `SyncWirePayload` from a blind-sync frame or shared-folder bundle.
+/// * `allow_pending_files` - When `false`, requires every `RecordKind::File` in `wire.records` to include its payload in `wire.files`.
+///
+/// # Returns
+/// Map `BTreeMap<Uuid, Zeroizing<Vec<u8>>>` of verified raw file contents keyed by `file_id`, or
+/// `Err(VaultError::AuthenticationFailed)` on duplicate IDs, hash mismatch, or missing payloads.
 fn decode_wire_files(
     wire: &SyncWirePayload,
     allow_pending_files: bool,
@@ -7993,6 +10378,20 @@ fn decode_wire_files(
     Ok(decoded)
 }
 
+/// Seals a verified synced file's raw `bytes` into `64 KiB` `XChaCha20-Poly1305` chunks under
+/// `attachment_key`, confirms constant-time `SHA-384` equality with `meta.sha384`, writes the rows
+/// into `vault_blocks`, and returns the resulting `LocalFileStorage` block pointer list.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `attachment_key` - Page-locked `coyote.file.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `file_id` - UUID of the synced file record.
+/// * `meta` - Validated `FileMeta` describing expected `byte_len` and `sha384`.
+/// * `bytes` - Verified plaintext file content from `decode_wire_files` or CAS slice assembly.
+///
+/// # Returns
+/// `LocalFileStorage` containing Base64-encoded `vault_blocks` UUIDs, or
+/// `Err(VaultError::AuthenticationFailed)` / [`VaultError`] on length/digest mismatch or SQLite error.
 fn materialize_synced_file(
     conn: &Connection,
     attachment_key: &LockedKey,
@@ -8015,12 +10414,14 @@ fn materialize_synced_file(
     })
 }
 
+/// Per-record CRDT merge classification reported into [`SyncMergeReport`].
 enum MergeOutcome {
     Inserted,
     Merged,
     Unchanged,
 }
 
+/// Result of merging a single incoming record via `merge_record_row_indexed`.
 struct MergeStepOutput {
     outcome: MergeOutcome,
     blocks_mutated: bool,
@@ -8028,6 +10429,21 @@ struct MergeStepOutput {
     final_record: VaultRecord,
 }
 
+/// Merges a single incoming `(id, remote)` record against any existing `vault_items` row using
+/// `merge_crdt_records`, enforcing shared-folder scope confinement, materializing or garbage-
+/// collecting `vault_blocks` file chunks and `file_cas_blobs`, and updating `InMemoryRuntimeIndex`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key` and `attachment_key`.
+/// * `state` - Mutable pair `(&mut InMemoryRuntimeIndex, &mut CloudSyncState)` updated in lockstep.
+/// * `target` - Incoming `(&Uuid, &VaultRecord)` pair to insert or CRDT-merge.
+/// * `decoded_files` - Map of verified raw file payloads keyed by `file_id`.
+/// * `folder_scope` - Optional shared-folder UUID confining all merged records to that folder.
+///
+/// # Returns
+/// `MergeStepOutput` recording the `MergeOutcome`, whether `vault_blocks` changed, `previous_kind`,
+/// and `final_record`, or `Err(VaultError::AuthenticationFailed)` on chaff collision or scope violation.
 fn merge_record_row_indexed(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -8169,6 +10585,14 @@ fn merge_record_row_indexed(
     })
 }
 
+/// Rejects `SharedFolderSyncBundle` recipient grant lists containing duplicate `(ephemeral_x25519_pk,
+/// payload.nonce)` envelopes so grant-count parity cannot be padded with replayed ciphertexts.
+///
+/// # Arguments
+/// * `grants` - Slice of hybrid-sealed `SealedShareEnvelope` grants attached to a shared-folder bundle.
+///
+/// # Returns
+/// `Ok(())` when all grant envelopes are pairwise distinct, or `Err(VaultError::AuthenticationFailed)` on duplicates.
 fn ensure_unique_recipient_grants(grants: &[SealedShareEnvelope]) -> Result<(), VaultError> {
     for (idx, left) in grants.iter().enumerate() {
         for right in grants.get(idx.saturating_add(1)..).unwrap_or(&[]) {
@@ -8182,6 +10606,20 @@ fn ensure_unique_recipient_grants(grants: &[SealedShareEnvelope]) -> Result<(), 
     Ok(())
 }
 
+/// Validates parent-child and personal-folder references across `incoming_records` using targeted
+/// cached primary-key point lookups instead of a full `vault_items` scan—ensuring shared items
+/// never carry `personal_folder_id`, self-parenting is rejected, and referenced parents have
+/// compatible `RecordKind` and `folder_scope`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `incoming_records` - Slice of `(Uuid, VaultRecord)` entries about to be merged.
+/// * `folder_scope` - `Some(folder_id)` when merging a shared-folder bundle, or `None` for personal sync.
+///
+/// # Returns
+/// `Ok(())` if every incoming parent/personal-folder link is structurally valid, or
+/// `Err(VaultError::AuthenticationFailed)` on cross-kind, self-referential, or cross-folder links.
 fn validate_incoming_parent_relations_targeted(
     conn: &Connection,
     record_key: &LockedKey,
@@ -8274,6 +10712,16 @@ fn validate_incoming_parent_relations_targeted(
     Ok(())
 }
 
+/// Computes a strictly greater deterministic [`HlcTimestamp`] successor to `base` without sampling
+/// local wall time so replicas reconciling against the same folder tombstone converge deterministically.
+///
+/// # Arguments
+/// * `base` - Baseline `HlcTimestamp` to step past.
+/// * `fallback_node_id` - Node identifier used when `base.node_id == 0` (clamped to `>= 1`).
+///
+/// # Returns
+/// Next deterministic [`HlcTimestamp`] (`logical + 1`, or `wall_ms + 1` with `logical = 0` at
+/// `MAX_REMOTE_HLC_LOGICAL`), or `Err(VaultError::Crypto)` on `u64` wall-clock overflow.
 fn deterministic_hlc_step(
     base: HlcTimestamp,
     fallback_node_id: u64,
@@ -8302,6 +10750,21 @@ fn deterministic_hlc_step(
     }
 }
 
+/// Clears `personal_folder_id = None` on `item_id` when its referenced personal folder has been
+/// tombstoned, advancing `FieldClocks.organization` via `deterministic_hlc_step`, writing the
+/// updated row to `vault_items`, and updating `index`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key`.
+/// * `index` - Mutable `InMemoryRuntimeIndex` tracking record transitions and HLC floors.
+/// * `item_id` - UUID of the `RecordKind::Real` item being unfiled.
+/// * `before` - Pre-unfile decrypted `VaultRecord` for `item_id`.
+/// * `tomb` - Tuple `(tombstone_hlc, tombstone_updated_at_unix)` of the deleted personal folder.
+/// * `personal_clock` - Mutable personal `HlcClock` observing the resulting item HLC.
+///
+/// # Returns
+/// `Ok(())` once the unfiled item is persisted and indexed, or [`VaultError`] on overflow or SQLite error.
 fn unfile_item_against_tombstone(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -8330,6 +10793,21 @@ fn unfile_item_against_tombstone(
     index.apply_record_transition(item_id, Some(before), Some(&record))
 }
 
+/// Reconciles `personal_folder_id` assignments after a personal-channel CRDT merge—checking newly
+/// merged filed items against existing folder tombstones via point reads, and scanning existing
+/// items only when `potential_folder_tombstones` arrived in the merge batch.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key`.
+/// * `index` - Mutable `InMemoryRuntimeIndex` updated for every unfiled item.
+/// * `incoming_filed_items` - Slice of `(item_id, personal_folder_id)` pairs merged in this batch.
+/// * `potential_folder_tombstones` - Map of tombstoned personal-folder UUIDs to `(max_hlc, updated_at_unix)`.
+/// * `personal_clock` - Mutable personal `HlcClock` observing deterministic unfile HLC steps.
+///
+/// # Returns
+/// `Vec<Uuid>` of item IDs unfiled during post-merge reconciliation (to mark dirty for sync), or
+/// [`VaultError`] on decryption or SQLite failure.
 fn reconcile_post_merge_personal_folders_targeted(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -8422,6 +10900,21 @@ fn reconcile_post_merge_personal_folders_targeted(
     Ok(unfiled_ids.into_iter().collect())
 }
 
+/// Reconciles attachment `folder_id` / `parent_id` invariants in `O(|affected_files|)` via
+/// `index.file_parents` after a personal-channel CRDT merge—moving an attachment into its parent's
+/// shared folder when the parent moved into a shared folder, or detaching `parent_id = None` if a
+/// shared-folder file's parent is in personal scope.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key`.
+/// * `index` - Mutable `InMemoryRuntimeIndex` providing `file_parents` and receiving transitions.
+/// * `incoming_ids` - Set of record UUIDs touched by the incoming merge batch.
+/// * `personal_clock` - Mutable personal `HlcClock`.
+/// * `folder_clocks` - Mutable per-shared-folder `HlcClock` map for minting folder-scoped ticks.
+///
+/// # Returns
+/// `Vec<Uuid>` of file record IDs mutated during attachment folder reconciliation, or [`VaultError`] on failure.
 fn reconcile_post_merge_attachments_targeted(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -8511,6 +11004,20 @@ fn reconcile_post_merge_attachments_targeted(
     Ok(mutated_file_ids)
 }
 
+/// Enforces strict shared-folder blast-radius confinement when merging a single `incoming` record
+/// for `folder_id`—preventing a compromised shared-folder peer from overwriting personal items,
+/// other shared folders, `RecordKind::SharedFolder` anchors, or cross-folder file attachments.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `existing` - Existing local `VaultRecord` at the same UUID, if any.
+/// * `incoming` - Incoming `VaultRecord` from the shared-folder sync bundle.
+/// * `folder_id` - Authoritative shared-folder UUID bounding the merge.
+///
+/// # Returns
+/// `Ok(())` when both `incoming` and any `existing` / parent rows belong strictly to `folder_id`,
+/// or `Err(VaultError::AuthenticationFailed)` on any cross-scope overwrite attempt.
 fn validate_folder_record_scope_single(
     conn: &Connection,
     record_key: &LockedKey,

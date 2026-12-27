@@ -1,10 +1,34 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Compile-time macOS LocalAuthentication Touch ID helper builder and bundle flattener.
+//!
+//! Architectural purpose and platform behavior:
+//! - On macOS targets (`aarch64` and `x86_64`), compiles `macos/coyote_touchid_helper.m` with
+//!   `/usr/bin/clang` against `Foundation` and `LocalAuthentication`, wraps `assets/app-icon.png`
+//!   into an `.icns` container, stages and ad-hoc signs a temporary `Coyote Vault.app` bundle,
+//!   copies the signed components to flat `touchid_helper.*` artifacts in Cargo's `OUT_DIR`, and
+//!   removes the staging `.app` bundle so macOS LaunchServices never indexes build directories.
+//! - On Windows and Linux targets, registers asset change tracking with Cargo and returns as a
+//!   zero-dependency no-op.
+//! - Runs purely in safe Rust across build-time asset preparation.
+
 #![forbid(unsafe_code)]
 
 use std::{fs, path::Path, process::Command};
 
+/// Stages, ad-hoc signs, and flattens the temporary macOS `Coyote Vault.app` Touch ID helper
+/// bundle inside `root`, removing the `.app` directory afterwards to prevent LaunchServices
+/// indexing of Cargo `target/` directories.
+///
+/// # Arguments
+/// * `root` - Cargo `OUT_DIR` directory holding the compiled `CoyoteVaultTouchId` Mach-O binary
+///   and receiving the flat `touchid_helper.*` bundle payload files.
+///
+/// # Returns
+/// `()` after writing `touchid_helper.macho`, `touchid_helper.plist`, `touchid_helper.icns`, and
+/// `touchid_helper.coderesources` into `root`; panics at build time if icon encoding, filesystem
+/// staging, or ad-hoc code signing fails.
 fn stage_bundle(root: &Path) {
     // Clean up any legacy bundle left behind by older incremental builds.
     let legacy_app = root.join("Coyote Vault.app");
@@ -84,6 +108,15 @@ fn stage_bundle(root: &Path) {
     let _ = fs::remove_dir_all(&staging_root);
 }
 
+/// Entry point for the `coyote-vault-daemon` Cargo build script that registers rerun triggers and
+/// builds the macOS LocalAuthentication Touch ID helper artifacts when targeting `macos`.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `()` immediately on non-macOS targets, or after compiling `macos/coyote_touchid_helper.m` and
+/// flattening its signed bundle resources into `OUT_DIR` on macOS targets.
 fn main() {
     println!("cargo:rerun-if-changed=macos/coyote_touchid_helper.m");
     println!("cargo:rerun-if-changed=macos/Info.plist");

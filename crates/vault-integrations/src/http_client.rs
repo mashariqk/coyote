@@ -2,6 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! SSRF-hardened `rustls` (TLS 1.2/1.3) HTTP client with disabled redirects and bounded reads.
+//!
+//! # Security & Transport Invariants
+//!
+//! - **Defense-in-Depth SSRF Filtering:** Validates both configured base URLs
+//!   ([`normalize_custom_https_base_url`]) and every DNS-resolved socket address at connection time
+//!   (`SsrfGuardedResolver`) against [`is_public_routable_ip`], blocking loopback, RFC 1918,
+//!   RFC 4193 ULA, link-local / cloud IMDS (`169.254.169.254`), CGNAT (`100.64.0.0/10`), NAT64,
+//!   non-public 6to4, IPv4-mapped/translated IPv6, numeric/hex IPv4 aliases, and DNS rebinding.
+//! - **Bounded DNS Concurrency & Deadlines:** Caps concurrent OS `getaddrinfo` lookups at
+//!   [`MAX_CONCURRENT_DNS_LOOKUPS`] (`8`) and enforces a `<= 5s` resolution deadline so stalled
+//!   resolvers cannot exhaust daemon threads.
+//! - **Zero Redirects & Bounded Zeroizing Reads:** Enforces `https://`, native OS certificate
+//!   verification (`rustls-platform-verifier` + `ring`), `max_redirects = 0` (rejecting all `3xx`
+//!   responses so API keys never follow cross-origin redirects), and `2 MiB` (`MAX_HTTP_BODY_BYTES`)
+//!   response caps read directly into `Zeroizing<Vec<u8>>`.
 
 use std::{
     io::Read,
@@ -29,13 +44,26 @@ use zeroize::Zeroizing;
 
 use crate::IntegrationError;
 
+/// Maximum TCP + TLS connection establishment timeout (`5` seconds).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum HTTP response header and body read timeout (`15` seconds).
 pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hard ceiling (`2 MiB`) on decompressed HTTP response body bytes buffered into memory.
 pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum simultaneous background OS DNS resolution threads permitted across a resolver instance.
 pub const MAX_CONCURRENT_DNS_LOOKUPS: usize = 8;
+/// Fixed `User-Agent` header sent on outbound Coyote integration requests.
 pub const COYOTE_USER_AGENT: &str = "CoyoteVault/1.0";
 
-/// Returns `true` only for globally routable unicast public IPv4 addresses.
+/// Returns `true` only for globally routable unicast public IPv4 addresses, rejecting unspecified,
+/// RFC 1918 private, RFC 6598 CGNAT, loopback, link-local/IMDS (`169.254.0.0/16`), IETF protocol
+/// assignments, 6to4 relay anycast, benchmarking, documentation (`TEST-NET`), multicast, and broadcast ranges.
+///
+/// # Arguments
+/// * `ip` - IPv4 address to classify.
+///
+/// # Returns
+/// `true` if `ip` belongs to globally routable public unicast IPv4 space; `false` otherwise.
 pub fn is_public_routable_ipv4(ip: Ipv4Addr) -> bool {
     let [o0, o1, o2, _] = ip.octets();
     // 0.0.0.0/8 (unspecified / "this" network)
@@ -93,6 +121,12 @@ pub fn is_public_routable_ipv4(ip: Ipv4Addr) -> bool {
 /// rejecting NAT64, 6to4 non-public embeddings, IPv4-mapped/compatible private targets,
 /// Teredo/benchmarking/ORCHIDv2 (`2001::/23`), documentation, discard, site-local, ULA,
 /// link-local, and multicast ranges.
+///
+/// # Arguments
+/// * `ip` - IPv6 address to classify (including recursive validation of IPv4-mapped and `2002::/16` 6to4 addresses).
+///
+/// # Returns
+/// `true` if `ip` belongs to globally routable public unicast IPv6 space; `false` otherwise.
 pub fn is_public_routable_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
         return false;
@@ -149,6 +183,12 @@ pub fn is_public_routable_ipv6(ip: Ipv6Addr) -> bool {
 
 /// Checks whether `ip` is globally routable (blocking loopback, RFC 1918, RFC 4193, link-local,
 /// cloud IMDS `169.254.169.254`, CGNAT, NAT64, non-public 6to4, and multicast/reserved space).
+///
+/// # Arguments
+/// * `ip` - IPv4 or IPv6 address to validate against Coyote's SSRF blocklist.
+///
+/// # Returns
+/// `true` when `ip` is a public globally routable unicast address; `false` if internal, reserved, or special-use.
 pub fn is_public_routable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_routable_ipv4(v4),
@@ -157,16 +197,29 @@ pub fn is_public_routable_ip(ip: IpAddr) -> bool {
 }
 
 /// Alias of [`is_public_routable_ip`] verifying global public routability across IPv4 and IPv6.
+///
+/// # Arguments
+/// * `ip` - IPv4 or IPv6 address to check for global public routability.
+///
+/// # Returns
+/// `true` when `ip` passes [`is_public_routable_ip`]; `false` otherwise.
 pub fn is_publicly_routable_ip(ip: IpAddr) -> bool {
     is_public_routable_ip(ip)
 }
 
 /// Validates and normalizes an HTTPS base URL (`https://host[:port][/base]`), stripping trailing
 /// slashes, rejecting `http://`, embedded credentials (`user:pass@`), query strings, fragments,
-/// `localhost`, and private/loopback/link-local literal IPs.
+/// `localhost`, single-label/numeric/hex intranet aliases, and private/loopback/link-local literal IPs.
 ///
 /// Bare hostnames without a scheme (such as `"app.simplelogin.io"` entered from scheme-free UI
 /// inputs) are normalized to `"https://<host>"`.
+///
+/// # Arguments
+/// * `raw` - User-configured base URL or bare HTTPS host/path string (`1..=2048` bytes).
+///
+/// # Returns
+/// Canonicalized `https://` base URL without trailing slashes, or [`IntegrationError::InvalidConfig`]
+/// / [`IntegrationError::BlockedOrigin`] when syntax or SSRF origin rules are violated.
 pub fn normalize_custom_https_base_url(raw: &str) -> Result<String, IntegrationError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -345,15 +398,31 @@ pub fn normalize_custom_https_base_url(raw: &str) -> Result<String, IntegrationE
 
 type HostLookupFn = Arc<dyn Fn(&str, u16) -> Result<Vec<SocketAddr>, std::io::Error> + Send + Sync>;
 
+/// Resolves `(host, port)` into concrete socket addresses via the OS standard library resolver.
+///
+/// # Arguments
+/// * `host` - DNS hostname string to resolve.
+/// * `port` - Destination TCP port number.
+///
+/// # Returns
+/// Vector of resolved [`SocketAddr`] entries, or [`std::io::Error`] if OS resolution fails.
 fn system_dns_lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, std::io::Error> {
     (host, port).to_socket_addrs().map(Iterator::collect)
 }
 
+/// RAII concurrency guard decrementing the active DNS lookup counter when dropped.
 struct DnsLookupPermit {
     active_lookups: Arc<AtomicUsize>,
 }
 
 impl DnsLookupPermit {
+    /// Atomically acquires one DNS lookup slot if fewer than [`MAX_CONCURRENT_DNS_LOOKUPS`] are active.
+    ///
+    /// # Arguments
+    /// * `active_lookups` - Shared atomic counter tracking in-flight OS DNS worker threads.
+    ///
+    /// # Returns
+    /// `Some(DnsLookupPermit)` when a slot was acquired, or `None` when the concurrency cap is saturated.
     fn try_acquire(active_lookups: &Arc<AtomicUsize>) -> Option<Self> {
         let mut current = active_lookups.load(Ordering::SeqCst);
         while current < MAX_CONCURRENT_DNS_LOOKUPS {
@@ -376,6 +445,13 @@ impl DnsLookupPermit {
 }
 
 impl Drop for DnsLookupPermit {
+    /// Releases the DNS lookup concurrency slot back to `active_lookups`.
+    ///
+    /// # Arguments
+    /// * `self` - Permit leaving scope after DNS lookup completion or thread unwind.
+    ///
+    /// # Returns
+    /// `()` after atomically decrementing `active_lookups`.
     fn drop(&mut self) {
         self.active_lookups.fetch_sub(1, Ordering::SeqCst);
     }
@@ -391,6 +467,13 @@ struct SsrfGuardedResolver {
 }
 
 impl std::fmt::Debug for SsrfGuardedResolver {
+    /// Formats `SsrfGuardedResolver` timeout and live lookup count without requiring `Debug` on the lookup closure.
+    ///
+    /// # Arguments
+    /// * `formatter` - Destination [`std::fmt::Formatter`] receiving the debug struct representation.
+    ///
+    /// # Returns
+    /// [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SsrfGuardedResolver")
@@ -404,12 +487,27 @@ impl std::fmt::Debug for SsrfGuardedResolver {
 }
 
 impl Default for SsrfGuardedResolver {
+    /// Creates an `SsrfGuardedResolver` backed by [`system_dns_lookup`] and [`CONNECT_TIMEOUT`].
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// Default production `SsrfGuardedResolver`.
     fn default() -> Self {
         Self::with_lookup(Arc::new(system_dns_lookup), CONNECT_TIMEOUT)
     }
 }
 
 impl SsrfGuardedResolver {
+    /// Constructs an `SsrfGuardedResolver` with an explicit host-lookup function and deadline ceiling.
+    ///
+    /// # Arguments
+    /// * `lookup` - Thread-safe `(host, port)` lookup closure.
+    /// * `max_resolve_timeout` - Maximum wall-clock duration to wait for a lookup response.
+    ///
+    /// # Returns
+    /// Configured `SsrfGuardedResolver` starting with zero active lookups.
     fn with_lookup(lookup: HostLookupFn, max_resolve_timeout: Duration) -> Self {
         Self {
             lookup,
@@ -418,6 +516,17 @@ impl SsrfGuardedResolver {
         }
     }
 
+    /// Resolves `(host, port)` directly for IP literals or on a permit-bounded helper thread subject
+    /// to `deadline` so blocking OS `getaddrinfo` calls cannot stall requests indefinitely.
+    ///
+    /// # Arguments
+    /// * `host` - Hostname or bracketed/unbracketed IP literal extracted from the request URI.
+    /// * `port` - Destination TCP port (`443` by default for `https`).
+    /// * `deadline` - Maximum duration to wait for the helper thread's lookup result.
+    ///
+    /// # Returns
+    /// Vector of candidate [`SocketAddr`] targets (prior to SSRF IP filtering), or [`ureq::Error`]
+    /// on concurrency saturation (`WouldBlock`), timeout (`TimedOut`), thread failure, or missing host.
     fn resolve_with_deadline(
         &self,
         host: &str,
@@ -462,6 +571,17 @@ impl SsrfGuardedResolver {
 }
 
 impl Resolver for SsrfGuardedResolver {
+    /// Resolves `uri` within the bounded connection timeout and fails closed if *any* returned DNS
+    /// answer maps to a non-public IPv4 or IPv6 address.
+    ///
+    /// # Arguments
+    /// * `uri` - Target HTTP/HTTPS [`Uri`] being connected by `ureq`.
+    /// * `_config` - Unused `ureq` agent configuration reference.
+    /// * `timeout` - Remaining `ureq` phase timeout capped against `self.max_resolve_timeout`.
+    ///
+    /// # Returns
+    /// Non-empty [`ResolvedSocketAddrs`] containing strictly public routable IPs, or [`ureq::Error`]
+    /// (`PermissionDenied` with `coyote-ssrf-blocked-ip` sentinel when any non-public IP is resolved).
     fn resolve(
         &self,
         uri: &Uri,
@@ -519,16 +639,39 @@ pub struct HardenedHttpClient {
 }
 
 impl Default for HardenedHttpClient {
+    /// Constructs a production [`HardenedHttpClient`] via [`Self::new`].
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// Default SSRF-guarded [`HardenedHttpClient`].
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl HardenedHttpClient {
+    /// Constructs a new [`HardenedHttpClient`] configured with `rustls` + OS platform certificate
+    /// verification, `SsrfGuardedResolver`, zero redirects, and bounded timeouts.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// Ready-to-use [`HardenedHttpClient`] with request counter initialized to `0`.
     pub fn new() -> Self {
         Self::build_with_resolver(SsrfGuardedResolver::default())
     }
 
+    /// Initializes the underlying `ureq::Agent` with `rustls` (`ring` crypto provider + OS trust
+    /// store), `max_redirects(0)`, connect/read timeouts, and the supplied DNS [`Resolver`].
+    ///
+    /// # Arguments
+    /// * `resolver` - Custom [`Resolver`] enforcing SSRF IP filtering (or a fixed test socket in unit tests).
+    ///
+    /// # Returns
+    /// Configured [`HardenedHttpClient`] without an active transport interceptor hook.
     fn build_with_resolver(resolver: impl Resolver) -> Self {
         // `rustls-platform-verifier` reads the process-level default `CryptoProvider` when
         // initializing native OS trust-store verification (`ClientConfig`), even when `ureq`'s
@@ -560,6 +703,12 @@ impl HardenedHttpClient {
 
     /// Constructs a [`HardenedHttpClient`] backed by an in-memory transport hook while counting
     /// every attempted outbound HTTP call.
+    ///
+    /// # Arguments
+    /// * `hook` - Thread-safe `(method, url)` interceptor returning synthetic [`BoundedHttpResponse`] results.
+    ///
+    /// # Returns
+    /// [`HardenedHttpClient`] routing `get` and `post_json` calls through `hook` after scheme checks.
     pub fn with_transport_hook(hook: HttpTransportHook) -> Self {
         let mut client = Self::new();
         client.transport_hook = Some(hook);
@@ -567,6 +716,12 @@ impl HardenedHttpClient {
     }
 
     /// Returns the total number of outbound HTTP requests attempted through this client.
+    ///
+    /// # Arguments
+    /// * `self` - HTTP client instance whose atomic request counter is read.
+    ///
+    /// # Returns
+    /// Total count of `get` and `post_json` calls attempted since client construction.
     pub fn outbound_request_count(&self) -> usize {
         self.request_count.load(Ordering::SeqCst)
     }
@@ -592,6 +747,16 @@ impl HardenedHttpClient {
         Self::build_with_resolver(FixedTestResolver(target))
     }
 
+    /// Executes an SSRF-guarded HTTPS `GET` request with zero redirects and a `2 MiB` zeroizing body cap.
+    ///
+    /// # Arguments
+    /// * `url` - Full `https://` target URL.
+    /// * `headers` - Slice of `(header_name, header_value)` pairs attached to the request.
+    ///
+    /// # Returns
+    /// [`BoundedHttpResponse`] containing the HTTP status, `Content-Type`, clamped `Retry-After`,
+    /// and zeroizing body bytes, or [`IntegrationError`] on non-HTTPS scheme, SSRF block, redirect,
+    /// timeout, or oversized response.
     pub fn get(
         &self,
         url: &str,
@@ -614,6 +779,17 @@ impl HardenedHttpClient {
         read_bounded_response(response)
     }
 
+    /// Executes an SSRF-guarded HTTPS `POST` request with `Content-Type: application/json`, zero
+    /// redirects, and a `2 MiB` zeroizing response body cap.
+    ///
+    /// # Arguments
+    /// * `url` - Full `https://` target URL.
+    /// * `headers` - Additional `(header_name, header_value)` pairs (such as authentication headers).
+    /// * `json_body` - Optional UTF-8 JSON request payload bytes (`None` sends an empty body).
+    ///
+    /// # Returns
+    /// [`BoundedHttpResponse`] containing the HTTP status, headers, and zeroizing response body, or
+    /// [`IntegrationError`] on non-HTTPS scheme, SSRF block, redirect, transport failure, or `> 2 MiB` body.
     pub fn post_json(
         &self,
         url: &str,
@@ -644,6 +820,15 @@ impl HardenedHttpClient {
     }
 }
 
+/// Translates `ureq::Error` transport failures into [`IntegrationError`], preserving SSRF IP block
+/// and redirect rejections as [`IntegrationError::BlockedOrigin`] while scrubbing raw URLs/tokens.
+///
+/// # Arguments
+/// * `err` - Underlying `ureq::Error` produced during DNS resolution, TLS handshake, or socket I/O.
+///
+/// # Returns
+/// [`IntegrationError::BlockedOrigin`] for SSRF-blocked IPs or redirects, and opaque
+/// [`IntegrationError::Transport`] for all other network/TLS failures.
 fn map_ureq_error(err: ureq::Error) -> IntegrationError {
     match err {
         ureq::Error::Io(io_err)
@@ -661,6 +846,16 @@ fn map_ureq_error(err: ureq::Error) -> IntegrationError {
     }
 }
 
+/// Rejects HTTP `3xx` redirects, extracts `Content-Type` and clamped `Retry-After` (`1..=300s`),
+/// and reads at most [`MAX_HTTP_BODY_BYTES`] (`2 MiB`) into a `Zeroizing<Vec<u8>>` buffer.
+///
+/// # Arguments
+/// * `response` - Streaming `ureq` HTTP response returned after headers are received.
+///
+/// # Returns
+/// [`BoundedHttpResponse`] when body length is `<= 2 MiB`, [`IntegrationError::BlockedOrigin`] on
+/// `3xx` status codes, [`IntegrationError::MalformedResponse`] if the body exceeds `2 MiB`, or
+/// [`IntegrationError::Transport`] on socket read failure.
 fn read_bounded_response(
     response: ureq::http::Response<ureq::Body>,
 ) -> Result<BoundedHttpResponse, IntegrationError> {

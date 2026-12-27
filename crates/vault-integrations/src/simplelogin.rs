@@ -1,9 +1,21 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! SimpleLogin BYOK (and Managed-Relay-compatible) email alias provider with default hostname
-//! redaction, SSRF-hardened `https://` custom base URL validation, and `signed-suffix` /
-//! `signed_suffix` dual-key normalization.
+//! SimpleLogin BYOK (and Managed-Relay-compatible) email alias provider.
+//!
+//! Implements [`EmailAliasProvider`] over SimpleLogin's REST endpoints (`/api/v5/alias/options`,
+//! `/api/v2/mailboxes`, `/api/alias/random/new`, and `/api/v3/alias/custom/new`).
+//!
+//! # Privacy & Security Invariants
+//!
+//! - **Default Hostname Redaction:** When `share_hostname` is `false` (the default), `?hostname=`
+//!   is omitted on the wire while `prefix_suggestion` is still derived locally from the login
+//!   item's registrable domain; when opted in, only the registrable eTLD+1 domain is sent.
+//! - **SSRF-Hardened Self-Hosted Origins:** Custom SimpleLogin base URLs pass through
+//!   [`normalize_custom_https_base_url`] and [`HardenedHttpClient`]'s DNS-level public-IP guard.
+//! - **Verified Mailbox & Input Sanitization:** Retains only `verified == true` destination
+//!   mailboxes, normalizes both `signed-suffix` and `signed_suffix` wire keys, rejects control or
+//!   bidirectional-override characters in notes/display names, and zeroizes auth headers and JSON bodies.
 
 use std::sync::Arc;
 
@@ -17,6 +29,7 @@ use crate::{
     http_client::{HardenedHttpClient, normalize_custom_https_base_url},
 };
 
+/// Default public SimpleLogin HTTPS API origin when no custom self-hosted base URL is configured.
 pub const DEFAULT_SIMPLELOGIN_BASE_URL: &str = "https://app.simplelogin.io";
 
 /// Authentication header wire convention used by SimpleLogin-compatible REST endpoints.
@@ -29,6 +42,13 @@ pub enum AliasAuthHeader {
 }
 
 impl AliasAuthHeader {
+    /// Formats the authentication credential as an HTTP `(header_name, zeroizing_header_value)` pair.
+    ///
+    /// # Arguments
+    /// * `self` - Authentication variant (`SimpleLoginApiKey` or `BearerToken`).
+    ///
+    /// # Returns
+    /// Tuple of static header name (`"Authentication"` or `"Authorization"`) and zeroizing header value.
     fn to_header_pair(&self) -> (&'static str, Zeroizing<String>) {
         match self {
             Self::SimpleLoginApiKey(key) => ("Authentication", key.clone()),
@@ -50,6 +70,18 @@ pub struct SimpleLoginAliasProvider {
 }
 
 impl SimpleLoginAliasProvider {
+    /// Constructs a BYOK SimpleLogin provider authenticating via `Authentication: <api_key>` and
+    /// validating any custom self-hosted `https://` base URL against SSRF rules.
+    ///
+    /// # Arguments
+    /// * `client` - Shared SSRF-guarded [`HardenedHttpClient`].
+    /// * `api_key` - Zeroizing SimpleLogin API key string.
+    /// * `custom_base_url` - Optional self-hosted SimpleLogin HTTPS origin (`None` defaults to [`DEFAULT_SIMPLELOGIN_BASE_URL`]).
+    /// * `share_hostname` - Whether to send the registrable eTLD+1 domain as `?hostname=` during `fetch_options`.
+    /// * `default_mailbox_ids` - Preferred verified mailbox IDs used when a custom alias request omits `mailbox_ids`.
+    ///
+    /// # Returns
+    /// Configured [`SimpleLoginAliasProvider`], or [`IntegrationError`] if `custom_base_url` fails HTTPS/SSRF validation.
     pub fn new_byok(
         client: Arc<HardenedHttpClient>,
         api_key: Zeroizing<String>,
@@ -66,6 +98,18 @@ impl SimpleLoginAliasProvider {
         )
     }
 
+    /// Constructs a SimpleLogin-compatible provider using an explicit [`AliasAuthHeader`] scheme
+    /// (supporting both BYOK API keys and Managed Relay bearer tokens).
+    ///
+    /// # Arguments
+    /// * `client` - Shared SSRF-guarded [`HardenedHttpClient`].
+    /// * `auth` - Authentication header credential ([`AliasAuthHeader`]).
+    /// * `custom_base_url` - Optional custom HTTPS base URL (`None` or blank uses [`DEFAULT_SIMPLELOGIN_BASE_URL`]).
+    /// * `share_hostname` - Whether to include `?hostname=<registrable_domain>` on `/api/v5/alias/options`.
+    /// * `default_mailbox_ids` - Default destination mailbox IDs for custom alias creation.
+    ///
+    /// # Returns
+    /// Configured [`SimpleLoginAliasProvider`], or [`IntegrationError`] if `custom_base_url` is invalid or SSRF-blocked.
     pub fn new_with_auth(
         client: Arc<HardenedHttpClient>,
         auth: AliasAuthHeader,
@@ -103,6 +147,15 @@ impl SimpleLoginAliasProvider {
         }
     }
 
+    /// Queries `GET /api/v2/mailboxes` when `/api/v5/alias/options` omits destination mailboxes
+    /// (as seen on some self-hosted SimpleLogin versions), filtering out unverified mailboxes.
+    ///
+    /// # Arguments
+    /// * `self` - Provider instance supplying the base URL, auth header, and HTTP client.
+    ///
+    /// # Returns
+    /// Vector of verified [`AliasMailboxOption`] entries (empty on non-`200` non-auth responses), or
+    /// [`IntegrationError::Unauthorized`] / [`IntegrationError::Transport`] on auth or network failure.
     fn fetch_mailboxes_fallback(&self) -> Result<Vec<AliasMailboxOption>, IntegrationError> {
         #[derive(Deserialize)]
         struct MailboxesEnvelope {
@@ -118,6 +171,13 @@ impl SimpleLoginAliasProvider {
             #[serde(default = "super_true")]
             verified: bool,
         }
+        /// Serde default helper treating omitted `verified` fields on `/api/v2/mailboxes` rows as `true`.
+        ///
+        /// # Arguments
+        /// * None.
+        ///
+        /// # Returns
+        /// Always returns `true`.
         fn super_true() -> bool {
             true
         }
@@ -196,6 +256,16 @@ struct RawErrorMessage {
 }
 
 impl EmailAliasProvider for SimpleLoginAliasProvider {
+    /// Fetches `/api/v5/alias/options` (redacting `hostname_hint` on the wire unless
+    /// `self.share_hostname` is `true`), retains only verified mailboxes with `/api/v2/mailboxes`
+    /// fallback, and fills any missing `prefix_suggestion` locally.
+    ///
+    /// # Arguments
+    /// * `hostname_hint` - Optional login item URL or hostname from which a registrable domain is extracted locally.
+    ///
+    /// # Returns
+    /// [`AliasOptions`] containing quota state, signed suffixes, verified mailboxes, and prefix suggestion,
+    /// or [`IntegrationError`] on `401`/`403` auth rejection, `429` rate limiting, or malformed JSON.
     fn fetch_options(&self, hostname_hint: Option<&str>) -> Result<AliasOptions, IntegrationError> {
         let local_domain = hostname_hint.and_then(extract_registrable_domain);
         let url = if self.share_hostname
@@ -262,6 +332,16 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
         })
     }
 
+    /// Creates a random SimpleLogin alias via `POST /api/alias/random/new?mode=word|uuid` with an
+    /// optional sanitized note serialized in a `Zeroizing` JSON body.
+    ///
+    /// # Arguments
+    /// * `kind` - Random alias mode ([`RandomAliasKind::Word`] or [`RandomAliasKind::Uuid`]).
+    /// * `note` - Optional note (`<= 512` chars, free of control/bidi characters) stored with the alias.
+    ///
+    /// # Returns
+    /// [`CreatedAlias`] parsed from HTTP `200`/`201`, or [`IntegrationError`] on invalid note,
+    /// quota exhaustion, unauthorized credentials, rate limiting, or transport error.
     fn create_random(
         &self,
         kind: RandomAliasKind,
@@ -295,6 +375,15 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
         )
     }
 
+    /// Creates a custom SimpleLogin alias via `POST /api/v3/alias/custom/new` using a sanitized
+    /// lowercase `alias_prefix`, a `signed_suffix`, and deduplicated verified destination `mailbox_ids`.
+    ///
+    /// # Arguments
+    /// * `req` - [`CustomAliasRequest`] specifying prefix, signed suffix, explicit or default mailbox IDs, note, and display name.
+    ///
+    /// # Returns
+    /// [`CreatedAlias`] parsed from HTTP `200`/`201`, or [`IntegrationError`] if prefix/suffix/mailbox
+    /// validation fails or SimpleLogin rejects the request.
     fn create_custom(&self, req: &CustomAliasRequest) -> Result<CreatedAlias, IntegrationError> {
         let clean_prefix = sanitize_single_line_prefix(&req.alias_prefix)?;
         if req.signed_suffix.trim().is_empty() || req.signed_suffix.len() > 4096 {
@@ -358,6 +447,15 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
     }
 }
 
+/// Strips ASCII tabs/CR/LF, trims whitespace, validates `1..=64` characters in `[A-Za-z0-9._-]`,
+/// and normalizes a custom SimpleLogin `alias_prefix` to lowercase ASCII.
+///
+/// # Arguments
+/// * `raw` - User-entered custom alias prefix string.
+///
+/// # Returns
+/// Sanitized lowercase prefix string (`1..=64` bytes), or [`IntegrationError::InvalidConfig`] when
+/// empty, longer than 64 bytes, or containing disallowed characters.
 fn sanitize_single_line_prefix(raw: &str) -> Result<String, IntegrationError> {
     let stripped: String = raw
         .chars()
@@ -380,6 +478,15 @@ fn sanitize_single_line_prefix(raw: &str) -> Result<String, IntegrationError> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
+/// Validates and trims an optional alias note (`<= 512` Unicode scalar values, permitting `\n`
+/// while rejecting other control and bidirectional-override characters).
+///
+/// # Arguments
+/// * `note` - Optional note text attached to a random or custom alias request.
+///
+/// # Returns
+/// `Ok(None)` when absent or blank, `Ok(Some(trimmed))` when valid, or
+/// [`IntegrationError::InvalidConfig`] when exceeding 512 characters or containing forbidden control characters.
 fn sanitize_optional_note(note: Option<&str>) -> Result<Option<String>, IntegrationError> {
     let Some(raw) = note.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -396,6 +503,15 @@ fn sanitize_optional_note(note: Option<&str>) -> Result<Option<String>, Integrat
     Ok(Some(raw.to_owned()))
 }
 
+/// Validates and trims an optional single-line alias sender display name (`<= 128` characters,
+/// rejecting all control and bidirectional-override characters).
+///
+/// # Arguments
+/// * `name` - Optional sender display name associated with a custom alias.
+///
+/// # Returns
+/// `Ok(None)` when absent or blank, `Ok(Some(trimmed))` when valid, or
+/// [`IntegrationError::InvalidConfig`] when exceeding 128 characters or containing control/bidi characters.
 fn sanitize_optional_sender_name(name: Option<&str>) -> Result<Option<String>, IntegrationError> {
     let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -412,6 +528,18 @@ fn sanitize_optional_sender_name(name: Option<&str>) -> Result<Option<String>, I
     Ok(Some(raw.to_owned()))
 }
 
+/// Parses a SimpleLogin alias creation HTTP response (`200`/`201`, `400`, `401`/`403`, `429`),
+/// distinguishing plan/quota exhaustion errors from invalid credentials and malformed JSON.
+///
+/// # Arguments
+/// * `content_type` - Optional HTTP `Content-Type` response header.
+/// * `status` - HTTP status code returned by SimpleLogin.
+/// * `retry_after_secs` - Optional clamped `Retry-After` seconds header value.
+/// * `body` - Raw HTTP response body bytes.
+///
+/// # Returns
+/// Validated [`CreatedAlias`] containing an `@`-bearing email address on `200`/`201`, or
+/// [`IntegrationError`] (`QuotaExceeded`, `Unauthorized`, `InvalidConfig`, `RateLimited`, `MalformedResponse`, or `Transport`).
 fn parse_created_alias_response(
     content_type: &Option<String>,
     status: u16,

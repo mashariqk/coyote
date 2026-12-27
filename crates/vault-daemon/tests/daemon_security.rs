@@ -1,6 +1,13 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! End-to-end security, coercion, sync, IPC authentication, and import/export test suite for
+//! `coyote-vault-daemon`.
+//!
+//! Covers per-session IPC AEAD framing, multi-vault `profiles.json` isolation, keychain and
+//! biometric split-secret unlock, 10-in-10s Velocity Guard cold-locking, Distress PIN stealth
+//! destruction, `512 KiB` blind-pool peer sync, and `.kdbx`/`.1pux`/`.csv` workflows.
+
 use std::{
     fs,
     path::Path,

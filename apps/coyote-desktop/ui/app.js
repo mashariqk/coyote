@@ -1,16 +1,40 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Coyote Desktop WebView Controller.
-//
-// Security & UX invariants enforced by this module:
-// 1. Strict DOM construction via `document.createElement` and `textContent` only (zero HTML-string
-//    parsing APIs, zero remote scripts, zero native modal dialogs).
-// 2. Secret fields stay masked (`••••••••••••`) until explicit eye-icon reveal; single-click field
-//    copy routes directly from `coyoted` into the native OS clipboard via `copy_item_secret`.
-// 3. `#vault-switcher` is hidden and inert whenever `sessionState !== "unlocked"`.
-// 4. Unlock failures scrub active clipboards and never re-inspect profile slot badges so Emergency
-//    Distress PIN execution leaves zero visual side-channel on the lock screen.
+/**
+ * Coyote Desktop Zero-Knowledge WebView Controller (`ui/app.js`).
+ *
+ * Purpose:
+ * Orchestrates Coyote Desktop's vanilla ES-module frontend across the spatial 3-pane main
+ * workspace (collapsible navigation sidebar, virtualized item list, read-only Inspector / lazy
+ * item composer) as well as standalone floating `quick-access` and `mini-item` auxiliary windows,
+ * delegating all vault cryptography, secret storage, and SQLite access to `coyoted` over the
+ * isolated Tauri IPC bridge.
+ *
+ * Architectural & Security Invariants:
+ * 1. DOM Hygiene: Builds dynamic UI strictly via `document.createElement` and `textContent`
+ *    (zero HTML-string parsing APIs, zero remote script or favicon loads, zero native browser
+ *    modal dialogs).
+ * 2. Secret Concealment & Zero-JS-Exposure Copy: Keeps secret fields masked (`••••••••••••`)
+ *    until explicit eye-icon reveal (`reveal_item_secret`), pipes unrevealed secrets directly
+ *    from `coyoted` into the concealed native OS clipboard (`copy_item_secret`), fetches TOTP
+ *    codes lazily on explicit reveal/copy gestures, and scrubs revealed DOM fields, QR canvases,
+ *    Large Type tiles, modals, and active clipboards on lock or background hide.
+ * 3. Race-Guarded Async Lifecycle & 50,000+-Item Scalability: Guards asynchronous workspace
+ *    queries with `workspaceEpoch`, `lockTransitionEpoch`, and monotonic sequence counters so
+ *    post-lock or post-switch responses never repopulate stale data; activates `pagedVaultMode`
+ *    above `PAGED_VAULT_THRESHOLD` (2,000 items) to stream 200-item `query_items` slices into a
+ *    constant-DOM 60 px-pitch virtualized viewport (`renderVirtualItemWindow`).
+ * 4. Lock Isolation & Coercion Stealth: Keeps `#vault-switcher` and `[data-vault-only]`
+ *    Preferences sections hidden and inert whenever `sessionState !== "unlocked"`, and never
+ *    re-inspects profile slot badges on failed unlock attempts so Emergency Distress PIN
+ *    execution leaves zero visual side-channel on the lock screen.
+ * 5. Auxiliary Window Readiness, Lookout & Draft Resilience: Hydrates `quick-access` and
+ *    `mini-item` surfaces before revealing hidden native windows (`reveal_auxiliary_window`),
+ *    gates full-vault Lookout audits and exports behind explicit Step-Up authentication with
+ *    cancellable breach-audit polling, and protects dirty `#item-form` drafts with in-app
+ *    discard confirmation (`#unsaved-changes-modal`) and degraded-daemon outage concealment.
+ */
 
 import { PASSPHRASE_WORDS } from "./wordlist.js";
 import { COYOTE_ICON_DATA } from "./coyote-icon.js";
@@ -180,6 +204,12 @@ let sidebarMetrics = {
   sortedTags: []
 };
 
+/**
+ * Marks a non-main (`quick-access` or `mini-item`) WebView document as hydrated and asks the
+ * Tauri bridge to reveal the hidden native auxiliary window without flashing `#auth-view`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once `dataset.auxReady` is set and `reveal_auxiliary_window` completes.
+ */
 async function markAuxiliaryWindowReady() {
   if (windowRole === "main") return;
   if (document.documentElement) {
@@ -190,6 +220,12 @@ async function markAuxiliaryWindowReady() {
 
 // --- Notifications & Input Helpers ---
 
+/**
+ * Cancels any pending toast auto-dismiss timer, hides the global `#notice` banner, and clears
+ * all visible `.inline-error` form validation messages.
+ * Inputs: None.
+ * @returns {void} Mutates `#notice` and `.inline-error` DOM nodes in place.
+ */
 function clearNotices() {
   if (noticeTimer) clearTimeout(noticeTimer);
   noticeTimer = null;
@@ -201,6 +237,13 @@ function clearNotices() {
   });
 }
 
+/**
+ * Displays a transient toast message in `#notice` with optional error styling and schedules
+ * automatic dismissal after 6 seconds.
+ * @param {string} message - Human-readable notification text to render via `textContent`.
+ * @param {boolean} [isError=false] - Whether to apply the error visual state to `#notice`.
+ * @returns {void} Updates `#notice` visibility and resets `noticeTimer`.
+ */
 function notify(message, isError = false) {
   clearNotices();
   byId("notice-text").textContent = message;
@@ -209,17 +252,35 @@ function notify(message, isError = false) {
   noticeTimer = setTimeout(clearNotices, 6000);
 }
 
+/**
+ * Populates and un-hides a specific inline form validation error element by DOM ID.
+ * @param {string} id - Target `.inline-error` element ID.
+ * @param {string} message - Validation failure message to display.
+ * @returns {void} Sets `textContent` and `hidden = false` on the target element.
+ */
 function formError(id, message) {
   const element = byId(id);
   element.textContent = message;
   element.hidden = false;
 }
 
+/**
+ * Trims a string form value and normalizes whitespace-only or empty input to `null` for optional
+ * Tauri IPC payload fields.
+ * @param {string} value - Raw input string from a form control.
+ * @returns {string|null} Trimmed non-empty string, or `null` when empty.
+ */
 function optional(value) {
   const trimmed = value.trim();
   return trimmed.length ? trimmed : null;
 }
 
+/**
+ * Collapses accidentally duplicated leading web URL scheme prefixes (`HTTP_PREFIX` /
+ * `HTTPS_PREFIX`) when a user pastes a full URL over the prefilled login scheme prefix.
+ * @param {string} raw - Raw URL field text entered or pasted by the user.
+ * @returns {string} Deduplicated URL string preserving the user's chosen scheme.
+ */
 function sanitizeWebsiteInputWhileTyping(raw) {
   let value = String(raw || "");
   const lower = value.toLocaleLowerCase();
@@ -237,11 +298,24 @@ function sanitizeWebsiteInputWhileTyping(raw) {
   return value;
 }
 
+/**
+ * Checks whether a URL string is empty or consists solely of a bare scheme prefix without a
+ * hostname or authority segment.
+ * @param {string} raw - Candidate URL string to inspect.
+ * @returns {boolean} `true` if the value is empty or only a bare scheme token; otherwise `false`.
+ */
 function isBareUrlSchemeOnly(raw) {
   const lower = String(raw || "").trim().toLocaleLowerCase();
   return !lower || lower === HTTPS_PREFIX || lower === HTTP_PREFIX || lower === "https:" || lower === "http:" || lower === "://";
 }
 
+/**
+ * Sanitizes a website or endpoint input prior to saving an item, discarding bare scheme
+ * placeholders and prepending `HTTPS_PREFIX` to schemeless `login` URLs.
+ * @param {string} raw - Raw `#item-url` control value.
+ * @param {string} itemType - Vault item category identifier (such as `"login"` or `"api_credential"`).
+ * @returns {string|null} Normalized URL string ready for persistence, or `null` if empty.
+ */
 function normalizeWebsiteUrlForSave(raw, itemType) {
   const deduped = sanitizeWebsiteInputWhileTyping(String(raw || "").trim()).trim();
   if (isBareUrlSchemeOnly(deduped)) return null;
@@ -251,10 +325,22 @@ function normalizeWebsiteUrlForSave(raw, itemType) {
   return deduped;
 }
 
+/**
+ * Reports whether the workspace is currently unlocked with `#item-form` visible and marked dirty
+ * by unsaved user edits.
+ * Inputs: None.
+ * @returns {boolean} `true` when an open item draft has unsaved changes; otherwise `false`.
+ */
 function hasDirtyOpenItemForm() {
   return Boolean(sessionState === "unlocked" && byId("item-form") && !byId("item-form").hidden && itemFormDirty);
 }
 
+/**
+ * Protects unsaved `#item-form` edits by either executing `action` immediately when clean or
+ * deferring `action` behind the in-app `#unsaved-changes-modal` confirmation dialog.
+ * @param {Function} action - Continuation callback to run immediately or upon confirmed discard.
+ * @returns {*} Return value of `action()` when invoked immediately, or `undefined` when modal-gated.
+ */
 function guardUnsavedItemDraft(action) {
   if (!hasDirtyOpenItemForm()) {
     return action();
@@ -264,6 +350,12 @@ function guardUnsavedItemDraft(action) {
   return undefined;
 }
 
+/**
+ * Clears the dirty-draft flag, closes `#unsaved-changes-modal`, and invokes the deferred
+ * navigation continuation stored by `guardUnsavedItemDraft`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after the pending discard continuation finishes.
+ */
 async function confirmDiscardUnsavedItemDraft() {
   const continuation = pendingUnsavedDiscardAction;
   pendingUnsavedDiscardAction = null;
@@ -274,6 +366,12 @@ async function confirmDiscardUnsavedItemDraft() {
   }
 }
 
+/**
+ * Parses and validates an optional YubiKey decimal serial number string within the 32-bit
+ * unsigned integer range `1..=4294967295`.
+ * @param {string} value - Raw serial number input text.
+ * @returns {number|null} Validated integer serial number, or `null` if blank.
+ */
 function parseSerial(value) {
   const trimmed = value.trim();
   if (!trimmed) return null;
@@ -283,10 +381,24 @@ function parseSerial(value) {
   return parsed;
 }
 
+/**
+ * Reads a YubiKey serial input element by ID and validates its numeric value via `parseSerial`.
+ * @param {string} id - DOM ID of the serial number `<input>` element.
+ * @returns {number|null} Validated integer YubiKey serial, or `null` if blank.
+ */
 function serialArgument(id) {
   return parseSerial(byId(id).value);
 }
 
+/**
+ * Parses an optional whole-number `<input>` field by ID and enforces inclusive `[min, max]`
+ * bounds with a descriptive `Error` message on invalid input.
+ * @param {string} id - DOM ID of the numeric `<input>` control.
+ * @param {string} label - Human-readable field name used in validation errors.
+ * @param {number} min - Minimum allowed integer value (inclusive).
+ * @param {number} max - Maximum allowed integer value (inclusive).
+ * @returns {number|null} Parsed safe integer within bounds, or `null` when empty.
+ */
 function parseOptionalInt(id, label, min, max) {
   const raw = byId(id).value.trim();
   if (!raw) return null;
@@ -296,6 +408,12 @@ function parseOptionalInt(id, label, min, max) {
   return value;
 }
 
+/**
+ * Replaces a leading user home directory prefix with `~` for compact filesystem path display in
+ * inputs, tooltips, and vault switcher labels.
+ * @param {string} value - Absolute filesystem path string.
+ * @returns {string} Home-abbreviated display path, or `""` when empty.
+ */
 function formatFriendlyPath(value) {
   if (!value) return "";
   const home = bootstrap.home_dir || "";
@@ -303,6 +421,13 @@ function formatFriendlyPath(value) {
   return value;
 }
 
+/**
+ * Stores an exact filesystem path in an input's `dataset.path` and `title` attributes while
+ * displaying its `~`-shortened form in `input.value`.
+ * @param {string} id - DOM ID of the readonly path `<input>` element.
+ * @param {string} value - Raw absolute path selected via native dialog, or `""` to clear.
+ * @returns {void} Updates `dataset.path`, `value`, and `title` on the target input.
+ */
 function setPathInput(id, value) {
   const input = byId(id);
   if (!input) return;
@@ -311,25 +436,54 @@ function setPathInput(id, value) {
   input.title = value || "";
 }
 
+/**
+ * Retrieves the canonical filesystem path stored on a path `<input>` (`dataset.path` with
+ * fallback to `input.value`).
+ * @param {string} id - DOM ID of the path `<input>` element.
+ * @returns {string} Underlying filesystem path string, or `""` if missing.
+ */
 function pathValue(id) {
   const input = byId(id);
   if (!input) return "";
   return input.dataset.path || input.value;
 }
 
+/**
+ * Extracts the trailing leaf filename segment from a POSIX or Windows filesystem path.
+ * @param {string} value - Filesystem path string.
+ * @returns {string} Final path component after `/` or `\`, or the original string.
+ */
 function filename(value) {
   return value.split(/[\\/]/).pop() || value;
 }
 
+/**
+ * Resolves the target vault profile ID from `#unlock-profile-id`, falling back to the daemon's
+ * active profile or the first registered profile.
+ * Inputs: None.
+ * @returns {string|null} Active or selected `profile_id`, or `null` when no profiles exist.
+ */
 function selectedProfileId() {
   return byId("unlock-profile-id").value || currentStatus?.active_profile_id || registeredProfiles[0]?.profile_id || null;
 }
 
+/**
+ * Looks up a registered vault profile entry in `registeredProfiles` by `profile_id`.
+ * @param {string|null} profileId - Vault profile identifier to search for.
+ * @returns {Object|null} Matching profile summary object, or `null` if not found.
+ */
 function findProfile(profileId) {
   if (!profileId) return null;
   return registeredProfiles.find((entry) => entry.profile_id === profileId) || null;
 }
 
+/**
+ * Determines the human-friendly vault display name for headers, switchers, and recovery sheets,
+ * falling back through daemon status, registered profile metadata, inspection state, and
+ * `"Personal Vault"`.
+ * Inputs: None.
+ * @returns {string} Display title for the currently active or selected vault profile.
+ */
 function activeProfileTitle() {
   if (currentStatus?.active_profile_name) return currentStatus.active_profile_name;
   const selected = findProfile(selectedProfileId());
@@ -338,6 +492,12 @@ function activeProfileTitle() {
   return "Personal Vault";
 }
 
+/**
+ * Returns the platform-appropriate OS credential store name for the active host platform
+ * (`macOS Keychain`, `Windows Credential Store (DPAPI)`, or `Linux Secret Service`).
+ * Inputs: None.
+ * @returns {string} Localized platform credential store label.
+ */
 function keychainName() {
   if (bootstrap.platform === "macos") return "macOS Keychain";
   if (bootstrap.platform === "windows") return "Windows Credential Store (DPAPI)";
@@ -345,6 +505,12 @@ function keychainName() {
   return "your system credential store";
 }
 
+/**
+ * Returns the uppercase onboarding status badge confirming that the 512-bit Device Key is sealed
+ * in the host platform's system credential store.
+ * Inputs: None.
+ * @returns {string} Platform-specific uppercase badge caption for `#emergency-badge`.
+ */
 function emergencyKeychainBadge() {
   if (bootstrap.platform === "macos") return "VAULT READY · DEVICE KEY SEALED IN MACOS KEYCHAIN";
   if (bootstrap.platform === "windows") return "VAULT READY · DEVICE KEY SEALED IN WINDOWS CREDENTIAL STORE";
@@ -352,44 +518,98 @@ function emergencyKeychainBadge() {
   return "VAULT READY · DEVICE KEY SEALED IN SYSTEM CREDENTIAL STORE";
 }
 
+/**
+ * Formats the platform keyboard shortcut hint for opening Preferences (`⌘,` on macOS or
+ * `Ctrl+,` elsewhere).
+ * Inputs: None.
+ * @returns {string} Display label for the Preferences shortcut.
+ */
 function preferencesShortcutLabel() {
   return bootstrap.platform === "macos" ? "⌘," : "Ctrl+,";
 }
 
+/**
+ * Formats the platform keyboard shortcut hint for creating a new vault item (`⌘N` on macOS or
+ * `Ctrl+N` elsewhere).
+ * Inputs: None.
+ * @returns {string} Display label for the New Item shortcut.
+ */
 function newItemShortcutLabel() {
   return bootstrap.platform === "macos" ? "⌘N" : "Ctrl+N";
 }
 
+/**
+ * Returns the platform-native biometric unlock brand name (`Touch ID` on macOS, `Windows Hello`
+ * on Windows, or `Biometrics` elsewhere).
+ * Inputs: None.
+ * @returns {string} Platform biometric authentication label.
+ */
 function biometricName() {
   if (bootstrap.platform === "macos") return "Touch ID";
   if (bootstrap.platform === "windows") return "Windows Hello";
   return "Biometrics";
 }
 
+/**
+ * Returns a friendly default device enrollment label (`This Mac`, `This PC`, or `This Computer`)
+ * for biometric slot enrollment and onboarding copy.
+ * Inputs: None.
+ * @returns {string} Default human-readable label for the current machine.
+ */
 function defaultDeviceLabel() {
   if (bootstrap.platform === "macos") return "This Mac";
   if (bootstrap.platform === "windows") return "This PC";
   return "This Computer";
 }
 
+/**
+ * Returns the platform-conventional file manager reveal button caption (`Show in Finder`,
+ * `Show in File Explorer`, or `Show in Folder`).
+ * Inputs: None.
+ * @returns {string} Action label for revealing a file in the OS file manager.
+ */
 function revealLabel() {
   if (bootstrap.platform === "macos") return "Show in Finder";
   if (bootstrap.platform === "windows") return "Show in File Explorer";
   return "Show in Folder";
 }
 
+/**
+ * Extracts the daemon session state string (`"unlocked"`, `"soft_locked"`, or `"cold_locked"`)
+ * from a daemon status payload.
+ * @param {Object} status - Daemon status object returned by `daemon_status`.
+ * @returns {string} Normalized daemon session state identifier.
+ */
 function stateName(status) { return status.state; }
 
+/**
+ * Removes all child nodes from a DOM element safely using `replaceChildren()`.
+ * @param {Element} element - Parent DOM element whose children should be cleared.
+ * @returns {void} Empties `element` in place.
+ */
 function clearChildren(element) {
   element.replaceChildren();
 }
 
+/**
+ * Creates a `<td>` table cell populated exclusively via `textContent`.
+ * @param {string} text - Plaintext cell content.
+ * @returns {HTMLTableCellElement} Newly constructed `<td>` element.
+ */
 function makeCell(text) {
   const cell = document.createElement("td");
   cell.textContent = text;
   return cell;
 }
 
+/**
+ * Constructs a `<button type="button">` element with safe `textContent` labeling and attaches a
+ * click event listener.
+ * @param {string} label - Button caption assigned via `textContent`.
+ * @param {Function} handler - Click event callback attached to the button.
+ * @param {string} [className="secondary"] - CSS class string applied to the button.
+ * @returns {HTMLButtonElement} Configured button element.
+ */
 function makeButton(label, handler, className = "secondary") {
   const button = document.createElement("button");
   button.type = "button";
@@ -401,6 +621,12 @@ function makeButton(label, handler, className = "secondary") {
 
 const deleteTimers = new WeakMap();
 
+/**
+ * Cancels any pending two-step delete confirmation timeout on `button` and restores its original
+ * label and non-confirming visual state.
+ * @param {HTMLButtonElement|null} button - Destructive action button to reset.
+ * @returns {void} Clears `deleteTimers` state and `dataset.deleteConfirming` on `button`.
+ */
 function resetDeleteButton(button) {
   if (!button) return;
   const timer = deleteTimers.get(button);
@@ -411,6 +637,14 @@ function resetDeleteButton(button) {
   button.classList.remove("delete-confirm");
 }
 
+/**
+ * Implements a two-click inline destructive confirmation pattern (replacing native browser
+ * confirmation dialogs): arms `"Confirm delete"` for 4 seconds on first click and runs `action`
+ * on the second click.
+ * @param {HTMLButtonElement} button - Delete button tracking confirmation state.
+ * @param {Function} action - Destructive callback executed once the second click confirms.
+ * @returns {void} Either arms confirmation state or resets the button and invokes `action()`.
+ */
 function requestDelete(button, action) {
   if (button.dataset.deleteConfirming !== "true") {
     button.dataset.deleteLabel = button.textContent;
@@ -424,6 +658,12 @@ function requestDelete(button, action) {
   action();
 }
 
+/**
+ * Creates a `<span>` pill badge element with optional `"current"` highlight styling.
+ * @param {string} text - Badge caption assigned via `textContent`.
+ * @param {boolean} [current=false] - Whether to include the `"current"` modifier class.
+ * @returns {HTMLSpanElement} Newly created `.badge` span element.
+ */
 function makeBadge(text, current = false) {
   const badge = document.createElement("span");
   badge.className = current ? "badge current" : "badge";
@@ -435,10 +675,22 @@ function makeBadge(text, current = false) {
 
 let secretInputSequence = 0;
 
+/**
+ * Maps a snake_case vault item category code to its compact badge label (`Login`, `Note`,
+ * `Card`, `Identity`, `SSH`, or `API`).
+ * @param {string} itemType - Internal item type identifier.
+ * @returns {string} Short human-readable item type badge label.
+ */
 function itemTypeLabel(itemType) {
   return ({ login: "Login", secure_note: "Note", payment_card: "Card", identity: "Identity", ssh_key: "SSH", api_credential: "API" })[itemType] || "Item";
 }
 
+/**
+ * Maps a snake_case vault item category code to its full singular noun phrase (`Login`,
+ * `Secure Note`, `Payment Card`, `Identity`, `SSH Key`, or `API Credential`).
+ * @param {string} itemType - Internal item type identifier.
+ * @returns {string} Full human-readable item category title.
+ */
 function itemTypeFullLabel(itemType) {
   return ({
     login: "Login",
@@ -450,6 +702,12 @@ function itemTypeFullLabel(itemType) {
   })[itemType] || "Item";
 }
 
+/**
+ * Clones `#eye-toggle-template`, assigns a unique ID to `input` if needed, wires the toggle's
+ * `data-toggle-password` target, and binds secret reveal/hide behavior via `bindEyeToggle`.
+ * @param {HTMLInputElement|HTMLTextAreaElement} input - Secret form control to pair with an eye toggle.
+ * @returns {HTMLButtonElement} Configured `.eye-toggle` button element.
+ */
 function makeEyeToggle(input) {
   if (!input.id) {
     secretInputSequence += 1;
@@ -461,6 +719,15 @@ function makeEyeToggle(input) {
   return button;
 }
 
+/**
+ * Initializes a secret `<input>` or `<textarea>` in `#item-form`, recording whether an encrypted
+ * value is already stored (`dataset.present`), clearing `dataset.dirty`, and setting a masked
+ * placeholder when unrevealed secret data exists on the item.
+ * @param {string} id - DOM ID of the secret form control.
+ * @param {string|null|undefined} value - Plaintext secret value if loaded/new, or empty/null when unrevealed.
+ * @param {boolean} present - Whether an encrypted secret value currently exists in the vault item.
+ * @returns {void} Mutates the target input's value, `dataset.present`, `dataset.dirty`, and placeholder.
+ */
 function setSecretField(id, value, present) {
   const input = byId(id);
   input.value = value || "";
@@ -469,12 +736,24 @@ function setSecretField(id, value, present) {
   input.placeholder = present ? "•••••••••••• (stored — use the eye icon or type to replace)" : "";
 }
 
+/**
+ * Formats an internal OpenSSH key generation algorithm identifier (`ed25519`, `ecdsa_p256`, or
+ * `ecdsa_p384`) as a display label.
+ * @param {string} algorithm - SSH algorithm code selected in `#ssh-algorithm`.
+ * @returns {string} Human-readable OpenSSH algorithm name.
+ */
 function sshAlgorithmLabel(algorithm) {
   if (algorithm === "ecdsa_p256") return "ECDSA P-256";
   if (algorithm === "ecdsa_p384") return "ECDSA P-384";
   return "Ed25519";
 }
 
+/**
+ * Infers the `#ssh-algorithm` selector value (`ed25519`, `ecdsa_p256`, or `ecdsa_p384`) from an
+ * OpenSSH public-key type prefix such as `ssh-ed25519` or `ecdsa-sha2-nistp256`.
+ * @param {string|null|undefined} keyType - OpenSSH key type header string.
+ * @returns {string} Matching internal algorithm identifier.
+ */
 function sshAlgorithmFromKeyType(keyType) {
   const normalized = String(keyType || "").trim().toLocaleLowerCase();
   if (normalized.startsWith("ecdsa-sha2-nistp256")) return "ecdsa_p256";
@@ -482,6 +761,12 @@ function sshAlgorithmFromKeyType(keyType) {
   return "ed25519";
 }
 
+/**
+ * Synchronizes the SSH keypair generator button caption and `#ssh-key-type` / `#ssh-public-key`
+ * placeholders with the currently selected `#ssh-algorithm` option.
+ * Inputs: None.
+ * @returns {void} Updates SSH composer labels and placeholders in `#item-form`.
+ */
 function syncSshAlgorithmLabel() {
   const select = byId("ssh-algorithm");
   const algorithm = select?.value || "ed25519";
@@ -497,6 +782,12 @@ function syncSshAlgorithmLabel() {
   if (byId("ssh-public-key")) byId("ssh-public-key").placeholder = `${keyPrefix} AAAA…`;
 }
 
+/**
+ * Refreshes the offline brand or monogram avatar preview (`#item-type-avatar`) in the item
+ * composer header based on the active `#item-type`, `#item-url`, and `#item-title` inputs.
+ * Inputs: None.
+ * @returns {void} Updates `#item-type-avatar` via `applyAvatarToElement`.
+ */
 function updateComposerAvatar() {
   const avatarTarget = byId("item-type-avatar");
   if (!avatarTarget) return;
@@ -512,6 +803,13 @@ function updateComposerAvatar() {
   });
 }
 
+/**
+ * Reconfigures `#item-form` for the selected `#item-type`, toggling category-specific field
+ * groups, disabling hidden controls, adjusting password/URL/TOTP/Secure Note visibility and
+ * placeholders, updating the submit label, and syncing folder organization locks.
+ * Inputs: None.
+ * @returns {void} Mutates `#item-form` field groups, labels, and control states in place.
+ */
 function renderTypeFields() {
   const type = byId("item-type").value;
   if (type !== "login") closeAliasPopover(false);
@@ -577,12 +875,26 @@ function renderTypeFields() {
   renderOrganizationControls();
 }
 
+/**
+ * Resolves the outbound IPC value for a secret form field: returns `null` when editing an
+ * existing item whose secret input was never dirtied and remains unrevealed, preserving the
+ * stored ciphertext in `coyoted` without round-tripping plaintext through JS.
+ * @param {string} id - DOM ID of the secret `<input>` or `<textarea>`.
+ * @returns {string|null} New/updated secret string, or `null` to keep the existing stored secret.
+ */
 function secretArgument(id) {
   const input = byId(id);
   if (currentItem && input.dataset.dirty !== "true" && input.value.length === 0) return null;
   return input.value;
 }
 
+/**
+ * Serializes all `.custom-field-row` entries in `#custom-field-list` into the daemon's custom
+ * field payload format, preserving unrevealed clean hidden secrets via `value: null` and
+ * `existing_index`.
+ * Inputs: None.
+ * @returns {Array<{label: string, kind: string, value: string|null, existing_index: number|null}>} Ordered custom field descriptors for `add_item` / `update_item`.
+ */
 function customFieldsInput() {
   return Array.from(byId("custom-field-list").children).map((row) => {
     const value = row.querySelector("[data-custom-value]");
@@ -595,6 +907,12 @@ function customFieldsInput() {
   });
 }
 
+/**
+ * Disables browser autocomplete, autocorrect, autocapitalize, and spellcheck on a technical or
+ * secret `<input>` / `<select>` element to prevent OS text-prediction leakage.
+ * @param {HTMLElement} input - Form control element to harden.
+ * @returns {void} Sets technical input attributes directly on `input`.
+ */
 function setTechnicalFieldAttributes(input) {
   input.autocomplete = "off";
   input.autocorrect = false;
@@ -605,6 +923,14 @@ function setTechnicalFieldAttributes(input) {
   input.setAttribute("spellcheck", "false");
 }
 
+/**
+ * Appends a two-tier `.custom-field-row` (`text`, `hidden`, `url`, or filterable `item_link`) to
+ * `#custom-field-list` (capped at 32 custom fields), wiring eye-toggle secret reveal, secret
+ * generator launch, type switching guards, field copy, and row removal.
+ * @param {Object|null} [field=null] - Existing custom field record (`label`, `kind`, `value`, `has_secret`) when hydrating an item, or `null` for a blank row.
+ * @param {number|null} [existingIndex=null] - Original 0-based custom field index on `currentItem` for preserving unrevealed hidden values.
+ * @returns {HTMLDivElement|null} Newly appended `.custom-field-row` element, or `null` if the 32-field cap was reached.
+ */
 function addCustomField(field = null, existingIndex = null) {
   const list = byId("custom-field-list");
   if (list.children.length >= 32) {
@@ -749,6 +1075,12 @@ function addCustomField(field = null, existingIndex = null) {
   return row;
 }
 
+/**
+ * Collects category-specific structured details (`payment_card`, `identity`, `ssh_key`, or
+ * `api_credential`) from `#item-form` controls for `add_item` / `update_item` IPC submission.
+ * Inputs: None.
+ * @returns {Object|null} Tagged details payload matching `#item-type`, or `null` for `login` / `secure_note`.
+ */
 function detailsInput() {
   switch (byId("item-type").value) {
     case "payment_card": return { kind: "payment_card", cardholder_name: byId("card-holder").value, brand: optional(byId("card-brand").value), card_number: secretArgument("card-number"), expiry_month: parseOptionalInt("card-exp-month", "Expiry month", 1, 12), expiry_year: parseOptionalInt("card-exp-year", "Expiry year", 2000, 2200), cvv: secretArgument("card-cvv"), pin: secretArgument("card-pin"), billing_zip: optional(byId("card-billing-zip").value) };
@@ -761,6 +1093,12 @@ function detailsInput() {
 
 // --- Memory & DOM Scrubbing ---
 
+/**
+ * Zeroes the `.value` of every `<input>` and `<textarea>` inside a dynamic container prior to
+ * detaching its DOM subtree so transient plaintext does not linger in detached form controls.
+ * @param {Element|null} container - Parent container holding dynamic secret or history inputs.
+ * @returns {void} Clears `.value` on all descendant inputs and textareas.
+ */
 function scrubDynamicFieldInputs(container) {
   if (!container) return;
   container.querySelectorAll("input, textarea").forEach((element) => {
@@ -768,6 +1106,13 @@ function scrubDynamicFieldInputs(container) {
   });
 }
 
+/**
+ * Advances `detailGeneration`, stops live TOTP timers, clears `currentItem`, wipes all hydrated
+ * `#item-form` inputs, custom fields, password history entries, and revealed Inspector secrets,
+ * and restores the right-hand pane to `#empty-detail`.
+ * Inputs: None.
+ * @returns {void} Scrubs composer and Inspector DOM state and resets `itemFormDirty`.
+ */
 function scrubDetail() {
   detailGeneration += 1;
   stopTotp();
@@ -834,12 +1179,24 @@ function scrubDetail() {
   byId("empty-detail").hidden = false;
 }
 
+/**
+ * Invalidates active clipboard countdown generations, invokes `clear_clipboard` on the Tauri
+ * bridge to scrub any copied secret from the OS clipboard, and hides `#clipboard-timer-pill`.
+ * Inputs: None.
+ * @returns {void} Triggers native clipboard clear and resets countdown UI state.
+ */
 function scrubActiveClipboardState() {
   copyGeneration += 1;
   invoke("clear_clipboard").catch(() => {});
   hideClipboardCountdown();
 }
 
+/**
+ * Stops breach-audit polling, discards cached Lookout and breach-audit reports, clears metric
+ * cards and result rows, and resets the Lookout health score ring to its pre-scan state.
+ * Inputs: None.
+ * @returns {void} Resets Lookout state variables and clears `#lookout-metrics` / `#lookout-results`.
+ */
 function scrubLookoutDom() {
   stopBreachAuditPolling();
   breachAuditStatus = null;
@@ -857,6 +1214,12 @@ function scrubLookoutDom() {
   if (byId("run-lookout-label")) byId("run-lookout-label").textContent = "Run Full Scan…";
 }
 
+/**
+ * Clears the active Anti-Harvesting Velocity Guard incident ID and wipes all incident switcher
+ * tabs, summaries, blocked-target callouts, and exposed-item rows from `#harvest-incident-modal`.
+ * Inputs: None.
+ * @returns {void} Resets `#harvest-incident-modal` DOM nodes and `activeIncidentId`.
+ */
 function scrubHarvestIncidentModal() {
   activeIncidentId = null;
   clearChildren(byId("harvest-incident-switcher"));
@@ -867,6 +1230,12 @@ function scrubHarvestIncidentModal() {
   clearChildren(byId("harvest-incident-list"));
 }
 
+/**
+ * Exits compact mini-launcher mode on the main window if active, removing `.compact-quick-access`
+ * styling and restoring standard window dimensions via `set_quick_access_window`.
+ * Inputs: None.
+ * @returns {void} Resets `compactWindow` and notifies the Tauri window controller.
+ */
 function exitCompactWindowIfNeeded() {
   if (!compactWindow) return;
   compactWindow = false;
@@ -874,6 +1243,12 @@ function exitCompactWindowIfNeeded() {
   invoke("set_quick_access_window", { compact: false, alwaysOnTop: false }).catch(() => {});
 }
 
+/**
+ * Cancels any scheduled exponential-backoff `daemon_status` reconnection timer during transient
+ * daemon unavailability.
+ * Inputs: None.
+ * @returns {void} Clears `degradedRetryTimer` if active.
+ */
 function clearDegradedRetryTimer() {
   if (degradedRetryTimer) {
     clearTimeout(degradedRetryTimer);
@@ -881,6 +1256,12 @@ function clearDegradedRetryTimer() {
   }
 }
 
+/**
+ * Clears transient daemon-outage retry timers, resets `consecutiveStatusFailures` and
+ * `daemonDegraded`, and hides `#workspace-degraded-banner`.
+ * Inputs: None.
+ * @returns {void} Restores normal connected workspace banner state.
+ */
 function resetDegradedWorkspaceState() {
   clearDegradedRetryTimer();
   consecutiveStatusFailures = 0;
@@ -889,11 +1270,24 @@ function resetDegradedWorkspaceState() {
   if (byId("degraded-discard-draft")) byId("degraded-discard-draft").hidden = true;
 }
 
+/**
+ * Checks whether `#item-form` is currently open (visible) in the workspace pane regardless of
+ * whether edits have dirtied it yet.
+ * Inputs: None.
+ * @returns {boolean} `true` if `#item-form` exists and is not hidden; otherwise `false`.
+ */
 function hasOpenItemDraft() {
   const form = byId("item-form");
   return Boolean(form && !form.hidden);
 }
 
+/**
+ * Conceals revealed read-only secrets (live TOTP, clipboard timer pill, Large Type modal, and
+ * revealed Inspector secret rows) after repeated daemon status failures while leaving any open
+ * `#item-form` draft intact.
+ * Inputs: None.
+ * @returns {void} Hides transient read-only secrets and re-renders a masked Inspector if open.
+ */
 function hideRevealedReadOnlySecretsForOutage() {
   stopTotp();
   hideClipboardCountdown();
@@ -909,6 +1303,12 @@ function hideRevealedReadOnlySecretsForOutage() {
   }
 }
 
+/**
+ * Schedules an exponential-backoff `refreshStatus()` retry (1 s up to 8 s) guarded by
+ * `workspaceEpoch` and `lockTransitionEpoch` while the unlocked workspace awaits daemon recovery.
+ * Inputs: None.
+ * @returns {void} Arms `degradedRetryTimer` when `sessionState === "unlocked"`.
+ */
 function scheduleDegradedStatusRetry() {
   clearDegradedRetryTimer();
   if (sessionState !== "unlocked") return;
@@ -922,6 +1322,13 @@ function scheduleDegradedStatusRetry() {
   }, delayMs);
 }
 
+/**
+ * Handles an IPC failure while unlocked: immediately transitions to the Velocity Guard lock
+ * screen if rapid bulk secret access was detected, or enters degraded reconnection mode that
+ * preserves any open `#item-form` draft while hiding revealed read-only secrets after 3 failures.
+ * @param {*} error - Error object or message rejected by a Tauri IPC command.
+ * @returns {void} Updates `#workspace-degraded-banner` and schedules status retry or harvest-locks.
+ */
 function handleTransientWorkspaceFailure(error) {
   const text = String(error || "");
   if (
@@ -962,6 +1369,12 @@ function handleTransientWorkspaceFailure(error) {
   scheduleDegradedStatusRetry();
 }
 
+/**
+ * Explicitly discards any preserved `#item-form` draft during a prolonged daemon outage, scrubs
+ * all in-memory and DOM secrets, closes modals, and switches to `#auth-view` with `#daemon-error`.
+ * Inputs: None.
+ * @returns {void} Scrubs workspace state and displays the service-unavailable screen.
+ */
 function discardDraftAndExitDegradedWorkspace() {
   resetDegradedWorkspaceState();
   exitCompactWindowIfNeeded();
@@ -986,6 +1399,13 @@ function discardDraftAndExitDegradedWorkspace() {
   byId("daemon-error-detail").textContent = "Make sure Coyote can start its local background service, then try again.";
 }
 
+/**
+ * Updates `#velocity-warning-banner` when `recent_secret_targets_in_window` reaches 7..9 distinct
+ * secret targets within 10 seconds, warning the user to pause before target #10 triggers an
+ * automatic Anti-Harvesting Velocity Guard lock.
+ * @param {Object|null} status - Latest daemon status snapshot containing velocity window counts.
+ * @returns {void} Toggles `#velocity-warning-banner` and emits a toast when the count climbs.
+ */
 function updateVelocitySlowdownBanner(status) {
   const banner = byId("velocity-warning-banner");
   const textEl = byId("velocity-warning-text");
@@ -1004,12 +1424,26 @@ function updateVelocitySlowdownBanner(status) {
   }
 }
 
+/**
+ * Triggers an immediate `refreshStatus()` poll after a secret reveal, copy, TOTP fetch, or
+ * password-history read so velocity warnings and Velocity Guard lock transitions surface promptly.
+ * Inputs: None.
+ * @returns {void} Initiates an asynchronous daemon status refresh when unlocked.
+ */
 function checkVelocityAfterSecretAccess() {
   if (sessionState === "unlocked") {
     refreshStatus();
   }
 }
 
+/**
+ * Generates an accurate privacy and network-posture disclosure explaining what data (if any)
+ * leaves the device for the selected password breach source (`raw_dump` vs online k-anonymity)
+ * and site/account breach mode (`Disabled`, `PublicDefault`, or `Byok`).
+ * @param {string} passwordSource - Selected password check source (`"raw_dump"` or `"online"`).
+ * @param {string} accountMode - Selected site/account breach mode (`"Disabled"`, `"PublicDefault"`, or `"Byok"`).
+ * @returns {string} Human-readable privacy disclosure paragraph.
+ */
 function breachPrivacyDisclosureText(passwordSource, accountMode) {
   if (passwordSource === "raw_dump") {
     if (accountMode === "Disabled") {
@@ -1029,6 +1463,12 @@ function breachPrivacyDisclosureText(passwordSource, accountMode) {
   return "Passwords are never sent: Online k-Anonymity sends only 5-hex SHA-1 prefixes (padded request count and timing are visible to HIBP; no email addresses are sent). Choose Offline Local Raw Dump + Off for zero network requests.";
 }
 
+/**
+ * Refreshes `#lookout-breach-privacy-note` in `#lookout-view` to reflect the active local
+ * Lookout zero-network guarantee alongside the configured data-breach integration posture.
+ * Inputs: None.
+ * @returns {void} Updates `#lookout-breach-privacy-note` text content.
+ */
 function updateLookoutPrivacyDisclosure() {
   const note = byId("lookout-breach-privacy-note");
   if (!note) return;
@@ -1037,6 +1477,12 @@ function updateLookoutPrivacyDisclosure() {
   note.textContent = `Local Lookout scans make zero network requests. ${breachPrivacyDisclosureText(passwordSource, accountMode)}`;
 }
 
+/**
+ * Commits a pending CYQ1 Recovery Kit rotation via `finalize_recovery_kit_rotation` once the user
+ * finishes viewing/saving the newly rotated kit, cleaning up the superseded blind-sync folder.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after finalization and a follow-up `refreshStatus()` call.
+ */
 async function finalizeRotatedRecoveryKitIfNeeded() {
   if (!pendingRotatedKitNeedsFinalize) return;
   pendingRotatedKitNeedsFinalize = false;
@@ -1049,12 +1495,26 @@ async function finalizeRotatedRecoveryKitIfNeeded() {
   }
 }
 
+/**
+ * Opens `#recovery-view-modal` in pending-rotation confirmation mode so the user can verify
+ * their Master Password, inspect the newly rotated CYQ1 kit, and finalize sync-channel cleanup.
+ * Inputs: None.
+ * @returns {void} Configures `retrievingPendingRotatedKit` and opens `#recovery-view-modal`.
+ */
 function openPendingRotatedRecoveryKitModal() {
   retrievingPendingRotatedKit = true;
   byId("recovery-view-title").textContent = "Confirm Rotated CYQ1 Recovery Kit";
   openModal("recovery-view-modal", "recovery-view-form");
 }
 
+/**
+ * Performs a comprehensive workspace security scrub on lock, profile switch, or fatal daemon
+ * disconnect: increments `lockTransitionEpoch` and `workspaceEpoch`, clears all `[data-secret]`
+ * inputs, QR canvases, cameras, clipboards, generators, Large Type tiles, Lookout reports,
+ * harvest modals, paged/indexed item caches, and rendered lists.
+ * Inputs: None.
+ * @returns {void} Zeroes all sensitive DOM controls, timers, and in-memory item collections.
+ */
 function scrubAllSecrets() {
   lockTransitionEpoch += 1;
   workspaceEpoch += 1;
@@ -1152,6 +1612,12 @@ function scrubAllSecrets() {
 
 // --- Navigation, Profiles & Session State ---
 
+/**
+ * Synchronizes `aria-pressed`, accessible labels, and open/slashed eye icons on the Quick Access
+ * `#quick-reveal-totp` toggle button.
+ * @param {boolean} revealed - Whether the Quick Access 2FA code is currently visible.
+ * @returns {void} Updates `#quick-reveal-totp` attributes and child icon visibility.
+ */
 function syncQuickTotpEyeIcon(revealed) {
   const button = byId("quick-reveal-totp");
   if (!button) return;
@@ -1164,6 +1630,12 @@ function syncQuickTotpEyeIcon(revealed) {
   if (offIcon) offIcon.hidden = !revealed;
 }
 
+/**
+ * Advances `quickDetailGeneration`, stops the Quick Access TOTP interval timer, clears revealed
+ * Quick Access secret fields, and returns `#quick-access-modal` from detail card view to search.
+ * Inputs: None.
+ * @returns {void} Scrubs `#quick-access-detail` DOM nodes and resets Quick Access TOTP state.
+ */
 function scrubQuickAccessDetail() {
   quickDetailGeneration += 1;
   if (quickDetailTotpTimer) {
@@ -1186,6 +1658,13 @@ function scrubQuickAccessDetail() {
   if (byId("quick-access-browse")) byId("quick-access-browse").hidden = false;
 }
 
+/**
+ * Enforces lock-aware visibility in `#security-view` (Preferences): hides `#preferences-tabs` and
+ * all `[data-vault-only]` cards when locked so only app-level General preferences are exposed,
+ * and filters preference cards by `activePreferencesTab` when unlocked.
+ * Inputs: None.
+ * @returns {void} Updates tab active states, locked/draft banners, and preference card visibility.
+ */
 function syncPreferencesView() {
   const unlocked = sessionState === "unlocked";
   byId("preferences-locked-bar").hidden = unlocked;
@@ -1207,11 +1686,25 @@ function syncPreferencesView() {
   });
 }
 
+/**
+ * Switches the active Preferences category filter tab (`all`, `general`, `security`, `sync`,
+ * `integrations`, etc.) and re-evaluates card visibility.
+ * @param {string} tab - Target `data-pref-tab` identifier (defaults to `"all"` if empty).
+ * @returns {void} Updates `activePreferencesTab` and calls `syncPreferencesView()`.
+ */
 function selectPreferencesTab(tab) {
   activePreferencesTab = tab || "all";
   syncPreferencesView();
 }
 
+/**
+ * Navigates to `#security-view` (Preferences), guarding any dirty `#item-form` draft unless
+ * `preserveItemDraft` is set (used when jumping to Integrations from Alias Studio) and defaulting
+ * to `"general"` while locked.
+ * @param {string|null} [tab=null] - Optional initial Preferences tab to activate.
+ * @param {boolean} [preserveItemDraft=false] - Whether to keep an open `#item-form` draft intact for quick return.
+ * @returns {void} Transitions to `#security-view` and optionally triggers silent mailbox verification.
+ */
 function openPreferences(tab = null, preserveItemDraft = false) {
   if (!byId("emergency-keyfile-modal").hidden || recoveryReturnEmergency) return;
   const proceed = () => {
@@ -1232,6 +1725,15 @@ function openPreferences(tab = null, preserveItemDraft = false) {
   proceed();
 }
 
+/**
+ * Switches the primary workspace pane among `auth`, `vault`, `lookout`, `files`, `folders`, and
+ * `security`, enforcing that vault-backed views cannot be entered unless `sessionState === "unlocked"`
+ * and closing transient popovers/menus and unpreserved item drafts on view change.
+ * @param {string} name - Target view name from `views`.
+ * @param {boolean} [preserveNotices=false] - Whether to keep existing `#notice` banners visible across the switch.
+ * @param {boolean} [preserveItemDraft=false] - Whether to skip `scrubDetail()` so an open `#item-form` draft survives.
+ * @returns {void} Toggles `#{view}-view` visibility, updates `#view-title`, and refreshes sidebar/view UI.
+ */
 function showView(name, preserveNotices = false, preserveItemDraft = false) {
   if (!views.includes(name)) return;
   if (sessionState !== "unlocked" && !["auth", "security"].includes(name)) return;
@@ -1262,6 +1764,12 @@ function showView(name, preserveNotices = false, preserveItemDraft = false) {
   }
 }
 
+/**
+ * Toggles `#auth-view` between `"unlock"` (`#unlock-panel`) and `"init"` (`#init-panel`), forcing
+ * `"init"` mode automatically when no registered vault profiles or inspectable vault exist yet.
+ * @param {string} mode - Requested authentication tab (`"unlock"` or `"init"`).
+ * @returns {void} Updates auth panel visibility, tab `aria-selected` states, and `#view-title`.
+ */
 function selectAuthMode(mode) {
   clearNotices();
   authMode = mode;
@@ -1278,6 +1786,12 @@ function selectAuthMode(mode) {
   byId("view-title").textContent = unlock ? "Unlock your vault" : "Create your vault";
 }
 
+/**
+ * Fetches the multi-vault profile registry via `list_profiles`, initializes `#unlock-profile-id`
+ * if unset, and refreshes the lock-screen quick-switch pills.
+ * Inputs: None.
+ * @returns {Promise<Array<Object>>} Resolves to the updated `registeredProfiles` array.
+ */
 async function refreshProfiles() {
   const response = await invoke("list_profiles");
   registeredProfiles = Array.isArray(response?.profiles) ? response.profiles : [];
@@ -1289,6 +1803,13 @@ async function refreshProfiles() {
   return registeredProfiles;
 }
 
+/**
+ * Inspects the currently selected vault profile via `inspect_profile` to discover OS keychain
+ * Device Key enrollment, detected `.key` paths, YubiKey requirements, and biometric availability,
+ * then updates `#auth-view` via `renderAuth()`.
+ * Inputs: None.
+ * @returns {Promise<Object>} Resolves to the latest profile `inspection` metadata object.
+ */
 async function inspectSelectedProfile() {
   const response = await invoke("inspect_profile", { profileId: selectedProfileId() });
   inspection = response.inspection;
@@ -1307,6 +1828,12 @@ async function inspectSelectedProfile() {
   return inspection;
 }
 
+/**
+ * Updates `title` and `aria-label` tooltips on Quick Lock (`#lock-button`) and Deep Lock
+ * (`#require-password-lock-button`) with platform shortcuts and biometric availability context.
+ * Inputs: None.
+ * @returns {void} Mutates lock button accessibility labels and tooltips.
+ */
 function syncLockControlTooltips() {
   const lockBtn = byId("lock-button");
   const deepBtn = byId("require-password-lock-button");
@@ -1331,6 +1858,13 @@ function syncLockControlTooltips() {
   }
 }
 
+/**
+ * Renders `#auth-view` from `inspection`, `currentStatus`, and `bootstrap`, controlling Velocity
+ * Guard and periodic Master Password banners, biometric hero vs Master Password form visibility,
+ * OS credential store vs `.key` file readiness pills, and two-factor vault creation copy.
+ * Inputs: None.
+ * @returns {void} Synchronizes all lock-screen and vault-initialization DOM controls.
+ */
 function renderAuth() {
   if (!inspection) return;
   const activeProfileId = inspection.profile_id || selectedProfileId();
@@ -1405,6 +1939,12 @@ function renderAuth() {
   renderVaultQuickSwitch();
 }
 
+/**
+ * Updates the Vault Data Folder sync posture card (`#data-folder-path`, `#data-folder-status-pill`,
+ * `#data-folder-sync-status`, and `#sync-update-required`) from `currentStatus`.
+ * Inputs: None.
+ * @returns {void} Renders blind-pool watcher status, last sync timestamp, and format-upgrade warnings.
+ */
 function renderDataFolderStatus() {
   const updateRequired = Boolean(currentStatus?.update_required_bytes);
   byId("sync-update-required").hidden = !updateRequired;
@@ -1424,6 +1964,14 @@ function renderDataFolderStatus() {
   byId("data-folder-sync-status").textContent = summary;
 }
 
+/**
+ * Executes a single `daemon_status` poll guarded by `lockTransitionEpoch`, reconciling lock/unlock
+ * state transitions, Velocity Guard banners, `#vault-switcher` lock isolation, background
+ * `vault_generation` workspace refreshes, auxiliary window hydration, Distress PIN status copy,
+ * and transient degraded-daemon fallback handling.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once UI state matches the latest daemon session posture.
+ */
 async function refreshStatusOnce() {
   const capturedLockEpoch = lockTransitionEpoch;
   try {
@@ -1551,6 +2099,12 @@ async function refreshStatusOnce() {
   }
 }
 
+/**
+ * Coalesces concurrent `refreshStatusOnce()` requests so overlapping callers share a single
+ * in-flight status loop with at most one queued follow-up pass.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves when the active (and any queued) status refresh completes.
+ */
 function refreshStatus() {
   if (activeRefresh) {
     refreshQueued = true;
@@ -1567,12 +2121,26 @@ function refreshStatus() {
 
 // --- Items, Files, Folders & Unlock Slots ---
 
+/**
+ * Resolves a shared folder UUID to its decrypted display name from `sharedFolderNameById` or
+ * `allFolders`, defaulting to `"Personal"` when unshared.
+ * @param {string|null|undefined} id - Shared folder UUID.
+ * @returns {string} Shared folder name or `"Personal"`.
+ */
 function folderName(id) {
   return sharedFolderNameById.get(id)
     || allFolders.find((folder) => folder.folder_id === id)?.name
     || "Personal";
 }
 
+/**
+ * Replaces all `<option>` children of a `<select>` element with `{ value, label }` entries while
+ * preserving the previously selected value when still present.
+ * @param {string} id - DOM ID of the target `<select>` element.
+ * @param {Array<{value: string, label: string}>} entries - Ordered option descriptors to render.
+ * @param {string|null} [selected=null] - Explicit option value to select instead of the prior DOM value.
+ * @returns {void} Rebuilds `<option>` nodes on the target `<select>`.
+ */
 function fillSelect(id, entries, selected = null) {
   const select = byId(id);
   const previous = selected ?? select.value;
@@ -1586,6 +2154,12 @@ function fillSelect(id, entries, selected = null) {
   if (entries.some((entry) => entry.value === previous)) select.value = previous;
 }
 
+/**
+ * Locks `#file-folder` to the parent item's shared folder whenever an encrypted file upload is
+ * attached to a specific parent item in `#file-parent`.
+ * Inputs: None.
+ * @returns {void} Synchronizes `#file-folder` value and `disabled` state.
+ */
 function syncFileFolderLock() {
   const parentId = byId("file-parent").value;
   const parent = parentId ? itemsById.get(parentId) : null;
@@ -1593,6 +2167,14 @@ function syncFileFolderLock() {
   byId("file-folder").disabled = parentId !== "";
 }
 
+/**
+ * Streams up to `MAX_SELECT_ITEM_OPTIONS` (200) matching active item summaries from `coyoted` via
+ * `query_items` to populate `#file-parent` in `pagedVaultMode` without loading full 50k+ snapshots,
+ * preserving any currently selected parent item via `get_item_summary` if outside the top slice.
+ * @param {string} query - Lowercased filter string from `#file-parent-filter`.
+ * @param {string} currentSelected - Currently selected parent item UUID, or `""`.
+ * @returns {Promise<void>} Resolves after updating `#file-parent` options and folder lock state.
+ */
 async function populateFileParentSelectPaged(query, currentSelected) {
   const select = byId("file-parent");
   if (!select || sessionState !== "unlocked") return;
@@ -1658,6 +2240,13 @@ async function populateFileParentSelectPaged(query, currentSelected) {
   }
 }
 
+/**
+ * Populates the `#file-parent` attachment target `<select>` (capped at 200 filterable items),
+ * delegating to `populateFileParentSelectPaged` in `pagedVaultMode` or scanning `cachedSortOrder`
+ * in local-index mode.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#file-parent` options and toggles `#file-parent-filter` visibility.
+ */
 function populateFileParentSelect() {
   const select = byId("file-parent");
   if (!select) return;
@@ -1713,6 +2302,12 @@ function populateFileParentSelect() {
   syncFileFolderLock();
 }
 
+/**
+ * Refreshes shared-folder and personal-folder `<select>` menus across the item composer, file
+ * uploader, and shared-folder invite/sync/revoke forms, plus `#file-parent` when appropriate.
+ * Inputs: None.
+ * @returns {void} Repopulates folder and parent-item `<select>` controls.
+ */
 function populateLocationSelects() {
   const folders = allFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }));
   for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal · Not shared" }, ...folders]);
@@ -1723,6 +2318,13 @@ function populateLocationSelects() {
   }
 }
 
+/**
+ * Polls `daemon_status` after a local item, file, folder, or import mutation to advance
+ * `lastVaultGeneration` in lockstep so the next periodic poll does not trigger a redundant
+ * `refreshWorkspaceFromBackground()` pass.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after updating `currentStatus`, velocity banners, and advisories.
+ */
 async function syncGenerationAfterLocalMutation() {
   const epoch = workspaceEpoch;
   try {
@@ -1740,6 +2342,12 @@ async function syncGenerationAfterLocalMutation() {
   }
 }
 
+/**
+ * Translates the frontend `activeScope` descriptor (`all`, `favorites`, `trash`, `category`,
+ * `personal`, `shared`, or `tag`) into the tagged `ItemQueryScope` enum expected by `query_items`.
+ * Inputs: None.
+ * @returns {Object} Tagged scope filter payload for `coyoted` paged queries.
+ */
 function buildDaemonItemScope() {
   switch (activeScope.kind) {
     case "favorites":
@@ -1759,6 +2367,12 @@ function buildDaemonItemScope() {
   }
 }
 
+/**
+ * Hydrates `sidebarMetrics` (active, favorite, trash, per-category, per-personal-folder, and
+ * sorted tag counts) from pre-aggregated metrics returned by `query_items` in `pagedVaultMode`.
+ * @param {Object|null} metrics - Daemon-computed `sidebar_metrics` payload.
+ * @returns {void} Replaces `sidebarMetrics` maps and counters in place.
+ */
 function applyDaemonSidebarMetrics(metrics) {
   if (!metrics) return;
   const byCategory = new Map();
@@ -1787,6 +2401,13 @@ function applyDaemonSidebarMetrics(metrics) {
   };
 }
 
+/**
+ * Merges a 200-item `query_items` viewport slice into `pagedWindowItems` and bounded `itemsById`
+ * caches, updating total match counts, selection index, and prev/next keyboard neighbor IDs.
+ * @param {Object|null} page - Paged query result returned by `query_items`.
+ * @param {boolean} [replaceWindow=true] - Whether to clear `pagedWindowItems` before inserting the slice.
+ * @returns {void} Updates paged viewport caches, neighbor pointers, and optional `sidebarMetrics`.
+ */
 function applyPagedQueryPage(page, replaceWindow = true) {
   if (!page) return;
   if (page.sidebar_metrics) {
@@ -1819,6 +2440,12 @@ function applyPagedQueryPage(page, replaceWindow = true) {
   pagedFirstActiveItemId = page.first_active_item_id || null;
 }
 
+/**
+ * Updates `pagedSelectedIndex`, `pagedPrevItemId`, and `pagedNextItemId` from already-cached
+ * `pagedWindowItems` entries when the user selects an item within the loaded virtual window.
+ * @param {string|null} selectedId - UUID of the newly selected vault item.
+ * @returns {void} Refreshes cached neighbor pointers if `selectedId` resides in `pagedWindowItems`.
+ */
 function updatePagedSelectionNeighborsFromCache(selectedId) {
   if (!pagedVaultMode || !selectedId) return;
   for (const [idx, summary] of pagedWindowItems.entries()) {
@@ -1831,6 +2458,12 @@ function updatePagedSelectionNeighborsFromCache(selectedId) {
   }
 }
 
+/**
+ * Synchronizes `#vault-view` chrome, empty states, item count captions, filter reset controls,
+ * and the virtualized `#item-list` viewport when operating in `pagedVaultMode` (> 2,000 items).
+ * @param {boolean} [forceVirtual=false] - Whether to reset virtual window indices and force row rebuild.
+ * @returns {void} Updates `#item-list` virtualized rows and vault toolbar indicators.
+ */
 function renderPagedVaultDom(forceVirtual = false) {
   const searchValue = byId("item-search").value;
   byId("clear-search").hidden = searchValue.length === 0;
@@ -1866,6 +2499,12 @@ function renderPagedVaultDom(forceVirtual = false) {
   });
 }
 
+/**
+ * Requests a 200-item slice (`query_items`) from `coyoted` for the active scope, search query,
+ * quick filters, sort order, and scroll offset, guarded by `workspaceEpoch` and `pagedQuerySeq`.
+ * @param {Object} [options={}] - Viewport query options (`offset`, `resetScroll`, `replaceWindow`, `includeSidebarMetrics`, `deferDom`).
+ * @returns {Promise<boolean>} Resolves to `true` if the response was current and applied, or `false` if stale/locked.
+ */
 async function queryPagedVaultViewport(options = {}) {
   if (sessionState !== "unlocked") return false;
   const epoch = workspaceEpoch;
@@ -1908,6 +2547,12 @@ async function queryPagedVaultViewport(options = {}) {
   return true;
 }
 
+/**
+ * Streams an adjacent 200-item window from `coyoted` during virtualized `#item-list` scrolling,
+ * coalescing concurrent scroll requests via `pagedScrollInFlightCount` and `pagedScrollPendingCheck`.
+ * @param {number} targetOffset - Starting 0-based item index to prefetch into `pagedWindowItems`.
+ * @returns {void} Initiates non-blocking `queryPagedVaultViewport` prefetch and re-renders on completion.
+ */
 function fetchPagedScrollWindow(targetOffset) {
   if (!pagedVaultMode || sessionState !== "unlocked") return;
   if (pagedScrollInFlightCount > 0) {
@@ -1930,6 +2575,13 @@ function fetchPagedScrollWindow(targetOffset) {
     });
 }
 
+/**
+ * Batch-fetches missing `ItemSummary` records in 512-ID chunks via `get_item_summaries` in
+ * `pagedVaultMode` (used by Lookout and harvest-incident views) and records absent IDs in
+ * `missingSummaryIds` to prevent repeated lookups.
+ * @param {Array<string>} ids - Candidate item UUIDs needed in `itemsById`.
+ * @returns {Promise<void>} Resolves once all available summaries are cached or the epoch changes.
+ */
 async function ensureSummariesCachedForIds(ids) {
   if (!pagedVaultMode || sessionState !== "unlocked" || !Array.isArray(ids) || ids.length === 0) return;
   const missing = [];
@@ -1964,6 +2616,13 @@ async function ensureSummariesCachedForIds(ids) {
   }
 }
 
+/**
+ * Performs an `O(1)` point refresh of a single mutated item via `get_item_summary` (updating the
+ * local search index or re-querying the current 200-item paged viewport) without reloading a full
+ * 50,000-item vault list.
+ * @param {string} id - UUID of the created or modified vault item.
+ * @returns {Promise<void>} Resolves after updating summary caches, sidebar counts, and `#item-list`.
+ */
 async function refreshSingleItemSummary(id) {
   if (!id || sessionState !== "unlocked") return;
   const epoch = workspaceEpoch;
@@ -1998,6 +2657,13 @@ async function refreshSingleItemSummary(id) {
   await refreshItems();
 }
 
+/**
+ * Refreshes the vault item listing, automatically switching into `pagedVaultMode` (`query_items`)
+ * when `currentStatus.item_count > PAGED_VAULT_THRESHOLD` (2,000) or fetching `list_items` and
+ * rebuilding the local conjunctive search index for standard-sized vaults.
+ * @param {Object} [options={}] - Refresh options (`deferRender` to coalesce parallel `refreshAll` renders).
+ * @returns {Promise<void>} Resolves once item state is synchronized for the active `workspaceEpoch`.
+ */
 async function refreshItems(options = {}) {
   const epoch = workspaceEpoch;
   const seq = ++itemsRefreshSeq;
@@ -2039,6 +2705,12 @@ async function refreshItems(options = {}) {
   }
 }
 
+/**
+ * Updates `.selected` and `aria-selected` attributes across currently mounted `.item-row` DOM
+ * nodes in `#item-list` without rebuilding the list.
+ * @param {string|null} selectedId - UUID of the selected item, or `null` when cleared.
+ * @returns {void} Toggles selection state on rendered `#item-list` children.
+ */
 function syncSelectedItemRowHighlight(selectedId) {
   const list = byId("item-list");
   if (!list) return;
@@ -2050,6 +2722,15 @@ function syncSelectedItemRowHighlight(selectedId) {
   }
 }
 
+/**
+ * Constructs a single `.item-row` option element (offline brand/monogram avatar, title, favorite
+ * star, subtitle, and expiry/2FA/attachment/size/folder badges) free of inline copy buttons or
+ * row overflow menus.
+ * @param {Object} item - Decrypted `ItemSummary` object to render.
+ * @param {number} nowUnix - Current UNIX timestamp in seconds for live expiration badging.
+ * @param {boolean} sortBySize - Whether size sorting is active (to show byte-size badges on fileless items).
+ * @returns {HTMLDivElement} Accessible `.item-row` element wired for click and Enter/Space selection.
+ */
 function buildItemRowElement(item, nowUnix, sortBySize) {
   const row = document.createElement("div");
   row.className = "item-row";
@@ -2109,6 +2790,13 @@ function buildItemRowElement(item, nowUnix, sortBySize) {
   return row;
 }
 
+/**
+ * Renders a constant-DOM virtualized slice of `.item-row` elements inside `#item-list` using a
+ * 60 px row pitch (`VIRTUAL_ROW_PITCH_PX`) and 24-row overscan (`VIRTUAL_OVERSCAN_ROWS`) for
+ * both `pagedVaultMode` and >1,000-item local lists.
+ * @param {boolean} [force=false] - Whether to bypass the 8-row scroll hysteresis check and re-render immediately.
+ * @returns {void} Updates `#item-list` top/bottom spacer padding and visible row children.
+ */
 function renderVirtualItemWindow(force = false) {
   const list = byId("item-list");
   if (!list) return;
@@ -2188,6 +2876,12 @@ function renderVirtualItemWindow(force = false) {
   list.replaceChildren(...nodes);
 }
 
+/**
+ * Appends the next 200-item batch (`ITEM_RENDER_BATCH_SIZE`) of `.item-row` elements to
+ * `#item-list` when `filteredItems.length <= VIRTUAL_LIST_THRESHOLD` (1,000 items).
+ * @param {number|null} [minTargetCount=null] - Optional minimum total row count to ensure is rendered (e.g. around a selected item).
+ * @returns {void} Appends `.item-row` nodes and advances `renderedItemCount`.
+ */
 function appendNextItemBatch(minTargetCount = null) {
   const list = byId("item-list");
   if (!list || filteredItems.length > VIRTUAL_LIST_THRESHOLD || renderedItemCount >= filteredItems.length) return;
@@ -2205,6 +2899,13 @@ function appendNextItemBatch(minTargetCount = null) {
   renderedItemCount = target;
 }
 
+/**
+ * Filters, sorts, and renders `#item-list` along with empty states, scope captions, item counts,
+ * Trash purge controls, and quick-filter pill states, using paged viewport queries in
+ * `pagedVaultMode`, 60 px virtualization above 1,000 items, or 200-item incremental batches below.
+ * Inputs: None.
+ * @returns {void} Synchronizes `#vault-view` list DOM with active filters and search input.
+ */
 function renderItems() {
   const searchValue = byId("item-search").value;
   byId("clear-search").hidden = searchValue.length === 0;
@@ -2255,6 +2956,13 @@ function renderItems() {
   else byId("vault-content").hidden = false;
 }
 
+/**
+ * Lazily hydrates `#item-form` controls from `currentItem` (title, type, credentials, masked
+ * secret placeholders, custom fields, category details, tags, folder locks, and password history
+ * count) while keeping unrevealed secrets masked on the daemon side.
+ * @param {Object} [options={}] - Hydration options (`preserveRevealed` to retain an active revealed TOTP display).
+ * @returns {void} Populates `#item-form` fields and resets password visibility toggles.
+ */
 function fillCurrentItemForm(options = {}) {
   if (!currentItem) return;
   itemFormHydrated = true;
@@ -2337,6 +3045,14 @@ function fillCurrentItemForm(options = {}) {
   }
 }
 
+/**
+ * Fetches unrevealed metadata for vault item `id` (`get_item` with `reveal: false`), guarding any
+ * unsaved `#item-form` draft and verifying `detailGeneration` and active/Trash scope alignment
+ * before rendering the read-only Inspector.
+ * @param {string} id - Vault item UUID to inspect.
+ * @param {boolean} [skipUnsavedGuard=false] - Whether unsaved-draft confirmation was already satisfied.
+ * @returns {Promise<void>} Resolves once `#inspector-content` and selection highlights are updated.
+ */
 async function selectItem(id, skipUnsavedGuard = false) {
   if (!skipUnsavedGuard && hasDirtyOpenItemForm()) {
     guardUnsavedItemDraft(() => selectItem(id, true));
@@ -2360,6 +3076,13 @@ async function selectItem(id, skipUnsavedGuard = false) {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+/**
+ * Populates an unmodified empty secret `<input>` / `<textarea>` with a newly revealed secret
+ * string and marks `dataset.present = "true"`.
+ * @param {string} id - DOM ID of the target secret control.
+ * @param {string|null|undefined} value - Plaintext secret fetched from `coyoted`.
+ * @returns {void} Writes `value` into the clean input without marking it user-dirtied.
+ */
 function revealCleanInput(id, value) {
   const input = byId(id);
   if (input.dataset.dirty !== "true" && input.value === "" && value !== null && value !== undefined) {
@@ -2368,6 +3091,13 @@ function revealCleanInput(id, value) {
   }
 }
 
+/**
+ * Fetches a single stored secret field from `coyoted` via `reveal_item_secret` when the user
+ * clicks an eye toggle inside `#item-form`, checks Velocity Guard posture, and populates the
+ * input only if `detailGeneration` and `currentItem` still match.
+ * @param {string} inputId - DOM ID of the secret input being revealed in `#item-form`.
+ * @returns {Promise<boolean>} Resolves to `true` if the secret was revealed into the input; otherwise `false`.
+ */
 async function revealSelected(inputId) {
   if (!currentItem) return false;
   const input = byId(inputId);
@@ -2389,6 +3119,12 @@ async function revealSelected(inputId) {
 
 // --- Live TOTP & Password History ---
 
+/**
+ * Synchronizes `aria-pressed`, accessible tooltip/label text, and open/slashed eye SVG icons on
+ * the Inspector `#reveal-totp` button.
+ * @param {boolean} revealed - Whether live 2FA digits are currently revealed.
+ * @returns {void} Updates `#reveal-totp` attributes and icon visibility.
+ */
 function syncTotpEyeIcon(revealed) {
   const button = byId("reveal-totp");
   if (!button) return;
@@ -2401,6 +3137,12 @@ function syncTotpEyeIcon(revealed) {
   if (offIcon) offIcon.hidden = !revealed;
 }
 
+/**
+ * Clears the Inspector TOTP countdown interval, discards `totpSnapshot`, resets `#totp-code` to
+ * masked bullets (`••• •••`), and hides `#live-totp`.
+ * Inputs: None.
+ * @returns {void} Stops live 2FA timers and scrubs TOTP digits from the Inspector DOM.
+ */
 function stopTotp() {
   if (totpTimer) clearInterval(totpTimer);
   totpTimer = null;
@@ -2416,6 +3158,12 @@ function stopTotp() {
   if (byId("totp-progress-bar")) byId("totp-progress-bar").style.width = "0%";
 }
 
+/**
+ * Formats and renders the active 6- or 8-digit live TOTP code, issuer caption, remaining seconds,
+ * and progress bar width inside `#live-totp` while `totpRevealed` is true.
+ * Inputs: None.
+ * @returns {void} Updates `#totp-code`, `#totp-issuer`, `#totp-countdown`, and `#totp-progress-bar`.
+ */
 function renderTotpSnapshot() {
   if (!totpSnapshot || !totpRevealed) return;
   const code = totpSnapshot.code || "";
@@ -2425,6 +3173,12 @@ function renderTotpSnapshot() {
   byId("totp-progress-bar").style.width = `${Math.max(0, Math.min(100, totpSnapshot.seconds_remaining / totpSnapshot.period * 100))}%`;
 }
 
+/**
+ * Requests a fresh TOTP code snapshot from `coyoted` via `generate_totp` for `currentItem`,
+ * triggers a Velocity Guard status check, and updates `#live-totp` if revealed.
+ * Inputs: None.
+ * @returns {Promise<boolean>} Resolves to `true` when a valid snapshot is stored for `currentItem`; otherwise `false`.
+ */
 async function refreshTotpCode() {
   if (!currentItem?.has_totp || sessionState !== "unlocked" || totpRefreshing) return false;
   totpRefreshing = true;
@@ -2449,6 +3203,12 @@ async function refreshTotpCode() {
   }
 }
 
+/**
+ * Prepares the `#live-totp` banner in its masked state (`••• •••`) when `currentItem.has_totp` is
+ * true without fetching live TOTP digits until an explicit user reveal or copy gesture.
+ * Inputs: None.
+ * @returns {void} Resets prior TOTP timers and un-hides `#live-totp` in masked mode when applicable.
+ */
 function startTotp() {
   stopTotp();
   if (!currentItem?.has_totp || sessionState !== "unlocked") return;
@@ -2456,6 +3216,12 @@ function startTotp() {
   byId("totp-issuer").textContent = `${currentItem.title || "Authenticator"} · Click eye to show or copy`;
 }
 
+/**
+ * Toggles live 2FA visibility in the Inspector: scrubs digits and stops the 1-second timer when
+ * hiding, or fetches `refreshTotpCode()` and starts automatic period rollover updates when revealing.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once TOTP reveal state and countdown timers are updated.
+ */
 async function toggleTotpReveal() {
   if (!currentItem?.has_totp || sessionState !== "unlocked") return;
   if (totpRevealed) {
@@ -2502,6 +3268,13 @@ byId("copy-totp").addEventListener("click", async (event) => {
   else notify("No 2FA code is available.", true);
 });
 
+/**
+ * Fetches previous passwords for `currentItem` via `get_password_history` when
+ * `#password-history-panel` is expanded, rendering masked readonly inputs with eye toggles,
+ * concealed clipboard copy buttons, and one-click form restore actions.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after rendering `#password-history-list` and checking Velocity Guard state.
+ */
 async function loadPasswordHistory() {
   if (!currentItem || historyLoaded || !byId("password-history-panel").open) return;
   const targetId = currentItem.id;
@@ -2574,12 +3347,24 @@ byId("clear-password-history").addEventListener("click", () => {
   });
 });
 
+/**
+ * Formats a byte count into a human-readable `B`, `KB`, or `MB` string for file tables, item
+ * attachment badges, and size-sorted rows.
+ * @param {number} value - Raw size in bytes.
+ * @returns {string} Formatted byte-size label.
+ */
 function formatBytes(value) {
   if (value < 1024) return `${value} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(value < 10240 ? 1 : 0)} KB`;
   return `${(value / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/**
+ * Returns a shallow-copied array of non-trashed encrypted files sorted according to `#sort-files`
+ * (`name_asc`, `size_desc`, `size_asc`, or `updated_desc`).
+ * Inputs: None.
+ * @returns {Array<Object>} Sorted active encrypted file metadata records.
+ */
 function sortedActiveFiles() {
   const mode = byId("sort-files")?.value || "name_asc";
   return [...allFiles].sort((a, b) => {
@@ -2592,6 +3377,13 @@ function sortedActiveFiles() {
   });
 }
 
+/**
+ * Renders the `#file-list` table and `#files-summary-count` in `#files-view`, wiring verified
+ * export (`save_file`), inline filename rename (`update_file`), and two-step delete (`delete_file`)
+ * actions for each encrypted file.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#file-list` rows and resets any armed delete confirmation buttons.
+ */
 function renderFilesTable() {
   document.querySelectorAll("[data-delete-confirming]").forEach(resetDeleteButton);
   const totalBytes = allFiles.reduce((sum, file) => sum + Number(file.byte_len || 0), 0);
@@ -2650,6 +3442,13 @@ function renderFilesTable() {
   }
 }
 
+/**
+ * Queries encrypted file metadata via `list_files` guarded by `workspaceEpoch` and
+ * `filesRefreshSeq`, separating active files (`allFiles`) from trashed files and re-rendering
+ * `#file-list`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once file collections and `#file-list` are updated.
+ */
 async function refreshFiles() {
   const epoch = workspaceEpoch;
   const seq = ++filesRefreshSeq;
@@ -2660,6 +3459,13 @@ async function refreshFiles() {
   renderFilesTable();
 }
 
+/**
+ * Fetches shared folders via `list_folders` guarded by `workspaceEpoch` and `foldersRefreshSeq`,
+ * updates folder name caches, renders shared-folder cards with quick-invite buttons in
+ * `#folder-list`, and updates location selects unless deferred.
+ * @param {Object} [options={}] - Refresh options (`deferRender` to skip intermediate index/select rebuilds).
+ * @returns {Promise<void>} Resolves once `allFolders` and `#folder-list` are synchronized.
+ */
 async function refreshFolders(options = {}) {
   const epoch = workspaceEpoch;
   const seq = ++foldersRefreshSeq;
@@ -2693,12 +3499,24 @@ async function refreshFolders(options = {}) {
   }
 }
 
+/**
+ * Formats an unlock slot's internal label (`primary` or `biometric:<device>`) into a consumer-facing
+ * display title using the platform biometric name.
+ * @param {Object} slot - Unlock slot summary returned by `list_slots`.
+ * @returns {string} Human-readable unlock method title.
+ */
 function slotDisplayName(slot) {
   if (slot.label === "primary" || slot.label === "Primary") return "Primary Master Password";
   if (slot.label.startsWith("biometric:")) return `${biometricName()} — ${slot.label.slice("biometric:".length)}`;
   return slot.label;
 }
 
+/**
+ * Computes factor summary badge descriptors (`Current Session`, `Touch ID / Windows Hello + Device Key`,
+ * or `Master Password + Keychain/Disk .key + YubiKey`) for an unlock slot card.
+ * @param {Object} slot - Unlock slot summary returned by `list_slots`.
+ * @returns {Array<{text: string, current: boolean}>} Badge descriptors to render on the slot card.
+ */
 function slotBadges(slot) {
   const badges = [];
   if (slot.active) badges.push({ text: "Current Session", current: true });
@@ -2712,6 +3530,13 @@ function slotBadges(slot) {
   return badges;
 }
 
+/**
+ * Fetches enrolled unlock slots via `list_slots` guarded by `workspaceEpoch` and `slotsRefreshSeq`,
+ * rendering `#slot-list` cards while disabling removal on the last human slot, active human slot,
+ * or sole local keychain-backed human Device Key slot.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once `currentSlots` and `#slot-list` are rendered.
+ */
 async function refreshSlots() {
   const epoch = workspaceEpoch;
   const seq = ++slotsRefreshSeq;
@@ -2756,6 +3581,14 @@ async function refreshSlots() {
   }
 }
 
+/**
+ * Runs a parallel workspace hydration (`refreshProfiles`, `refreshItems`, `refreshFiles`,
+ * `refreshFolders`, `refreshPersonalFolders`, `refreshSlots`, `refreshIntegrationCapabilities`,
+ * and `pollBreachAuditOnce`) and coalesces index, sidebar, item-list, advisory, and Lookout
+ * rendering into a single pass guarded by `workspaceEpoch`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once all unlocked workspace views and caches are synchronized.
+ */
 async function refreshAll() {
   const epoch = workspaceEpoch;
   missingSummaryIds.clear();
@@ -2790,6 +3623,13 @@ async function refreshAll() {
   renderLookout();
 }
 
+/**
+ * Immediately transitions the UI into a `cold_locked` Velocity Guard state upon rapid bulk secret
+ * access detection: records `harvestLockedProfileId`, scrubs all secrets and clipboards, closes
+ * modals, reveals `#unlock-harvest-banner`, forces Master Password entry, and polls `refreshStatus()`.
+ * Inputs: None.
+ * @returns {void} Scrubs the workspace and focuses `#unlock-password` on `#auth-view`.
+ */
 function handleHarvestLockTransition() {
   harvestLockedProfileId = currentStatus?.active_profile_id || selectedProfileId();
   exitCompactWindowIfNeeded();
@@ -2817,6 +3657,13 @@ function handleHarvestLockTransition() {
   refreshStatus();
 }
 
+/**
+ * Translates raw Tauri/daemon error strings into clear user-facing guidance, intercepting
+ * Anti-Harvesting Velocity Guard lock errors (`handleHarvestLockTransition`) and suppressing
+ * lock-screen re-inspection on unexpected auth-failure locks.
+ * @param {*} error - Caught IPC or validation error value.
+ * @returns {string} Sanitized, actionable error message string.
+ */
 function friendlyError(error) {
   const text = String(error);
   if (
@@ -2843,6 +3690,12 @@ function friendlyError(error) {
   return text;
 }
 
+/**
+ * Records a verified disk `.key` Device Key path in both `#unlock-keyfile` and `#current-keyfile`
+ * so subsequent in-session Step-Up prompts can reuse the selected path automatically.
+ * @param {string|null|undefined} path - Filesystem path to the `.key` file.
+ * @returns {void} Updates `#unlock-keyfile` and `#current-keyfile` path inputs when non-empty.
+ */
 function rememberKeyfile(path) {
   if (path) {
     setPathInput("unlock-keyfile", path);
@@ -2850,6 +3703,13 @@ function rememberKeyfile(path) {
   }
 }
 
+/**
+ * Selects the best non-biometric human unlock slot from `currentSlots` to guide Step-Up
+ * authentication prompts, prioritizing the active human slot and keychain-backed slots without
+ * hardware YubiKey requirements.
+ * Inputs: None.
+ * @returns {Object|null} Preferred human slot summary, or `null` if none are loaded.
+ */
 function preferredHumanSlot() {
   const humanSlots = currentSlots.filter((slot) => !slot.label.startsWith("biometric:"));
   return (
@@ -2862,6 +3722,13 @@ function preferredHumanSlot() {
   );
 }
 
+/**
+ * Configures the shared `#current-auth-fields` Step-Up form fragment based on
+ * `preferredHumanSlot()`, toggling OS credential store Device Key notes, manual `.key` file
+ * picker prompts, and YubiKey serial/FIDO2 PIN fields.
+ * Inputs: None.
+ * @returns {void} Updates `#current-auth-fields` visibility and helper text.
+ */
 function configureCurrentAuth() {
   const slot = preferredHumanSlot();
   const keychainBacked = Boolean(slot?.keychain_backed && !manualCurrentKeyfileOverride);
@@ -2875,6 +3742,13 @@ function configureCurrentAuth() {
   byId("current-yubikey-fields").hidden = !slot?.has_yubikey;
 }
 
+/**
+ * Collects and validates non-biometric human Step-Up credentials (`currentPassword`,
+ * `keyfilePaths`, `useYubikey`, `yubikeySerial`, and `fido2Pin`) from `#current-auth-fields` for
+ * privileged daemon mutations.
+ * Inputs: None.
+ * @returns {{currentPassword: string, keyfilePaths: Array<string>, useYubikey: boolean, yubikeySerial: number|null, fido2Pin: string|null}} Step-Up authentication payload.
+ */
 function currentAuthArgs() {
   const slot = preferredHumanSlot();
   const keychainBacked = Boolean(slot?.keychain_backed && !manualCurrentKeyfileOverride);
@@ -2893,6 +3767,12 @@ function currentAuthArgs() {
 
 // --- Modal Controller ---
 
+/**
+ * Detaches `#current-auth-fields` from a closing modal form back into `#auth-fields-parking`,
+ * wiping entered Master Password, FIDO2 PIN, YubiKey serial, and manual `.key` override state.
+ * Inputs: None.
+ * @returns {void} Scrubs and parks `#current-auth-fields` in hidden storage.
+ */
 function parkCurrentAuthFields() {
   const fields = byId("current-auth-fields");
   fields.hidden = true;
@@ -2904,6 +3784,13 @@ function parkCurrentAuthFields() {
   manualCurrentKeyfileOverride = false;
 }
 
+/**
+ * Moves the shared `#current-auth-fields` Step-Up credential block into the target modal form
+ * (at `[data-auth-mount-first]` or immediately before its submit button) and runs
+ * `configureCurrentAuth()`.
+ * @param {string} formId - DOM ID of the `<form>` requiring human Step-Up authentication.
+ * @returns {void} Mounts and configures `#current-auth-fields` inside `formId`.
+ */
 function mountCurrentAuthFields(formId) {
   const form = byId(formId);
   const firstMount = form.querySelector("[data-auth-mount-first]");
@@ -2916,6 +3803,12 @@ function mountCurrentAuthFields(formId) {
   configureCurrentAuth();
 }
 
+/**
+ * Moves keyboard focus to the first enabled, visible interactive control (`input`, `select`, or
+ * primary action `button`) inside an opened modal dialog.
+ * @param {Element} modal - Modal container element to search for a focusable control.
+ * @returns {void} Focuses the first eligible descendant control if found.
+ */
 function focusFirstModalControl(modal) {
   const candidates = modal.querySelectorAll("input:not([readonly]):not([type=checkbox]):not([type=radio]):not([type=hidden]), select, button.primary, button:not(.modal-close)");
   for (const el of candidates) {
@@ -2926,6 +3819,14 @@ function focusFirstModalControl(modal) {
   }
 }
 
+/**
+ * Opens modal dialog `id` inside `#modal-backdrop` (closing any previously active modal and
+ * transient menus), optionally mounts `#current-auth-fields` into `formId`, and focuses the
+ * modal's primary control.
+ * @param {string} id - DOM ID of the `.modal` element to display.
+ * @param {string} [formId] - Optional `<form>` ID inside the modal that needs `#current-auth-fields`.
+ * @returns {void} Updates `activeModal`, reveals `#modal-backdrop`, and manages Step-Up field mounting.
+ */
 function openModal(id, formId) {
   closeNewItemMenu();
   closeFolderContextMenu();
@@ -2941,6 +3842,15 @@ function openModal(id, formId) {
   focusFirstModalControl(byId(id));
 }
 
+/**
+ * Closes `activeModal`, scrubbing modal-specific secrets (generator preview, Quick Access detail,
+ * Large Type tiles, harvest incident state, recovery camera/QR canvas, and `[data-secret]` inputs),
+ * parking `#current-auth-fields`, finalizing pending rotated CYQ1 kits, and returning to
+ * `#emergency-keyfile-modal` during onboarding when applicable.
+ * @param {boolean} [transitioningToAnotherModal=false] - Whether `#modal-backdrop` should stay visible for an immediate replacement modal.
+ * @param {boolean} [preserveNotices=false] - Whether to leave active `#notice` banners visible.
+ * @returns {void} Scrubs and hides the active modal and resets modal-scoped state flags.
+ */
 function closeModal(transitioningToAnotherModal = false, preserveNotices = false) {
   if (activeModal === "generator-modal") clearGenerator();
   if (activeModal === "quick-access-modal") {
@@ -3012,6 +3922,12 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
   }
 }
 
+/**
+ * Force-closes any active modal as well as `#emergency-keyfile-modal` and `#modal-backdrop`,
+ * clearing onboarding CYQ1 and Distress PIN follow-up flags during lock or fatal error transitions.
+ * @param {boolean} [preserveNotices=false] - Whether to retain any visible `#notice` toast.
+ * @returns {void} Hides all modal surfaces and resets onboarding modal state.
+ */
 function closeAllModals(preserveNotices = false) {
   recoveryReturnEmergency = false;
   onboardingRecoveryQr = null;
@@ -3021,6 +3937,12 @@ function closeAllModals(preserveNotices = false) {
   byId("modal-backdrop").hidden = true;
 }
 
+/**
+ * Configures and opens `#distress-pin-modal` for either post-onboarding optional setup or
+ * Preferences configuration/update of the Emergency Distress PIN.
+ * @param {boolean} [isOnboarding=false] - Whether to show onboarding skip controls and introductory copy.
+ * @returns {void} Clears PIN inputs, sets platform credential-wipe warnings, and opens `#distress-pin-modal`.
+ */
 function openDistressPinModal(isOnboarding = false) {
   byId("distress-pin-input").value = "";
   byId("distress-pin-confirm").value = "";
@@ -3034,6 +3956,13 @@ function openDistressPinModal(isOnboarding = false) {
   openModal("distress-pin-modal", "distress-pin-form");
 }
 
+/**
+ * Displays `#emergency-keyfile-modal` immediately after vault creation (`create_vault`),
+ * presenting either OS credential store Device Key confirmation + CYQ1 Recovery Kit setup or
+ * manual `.key` backup actions before entering the workspace.
+ * @param {Object} created - Response payload from `create_vault` (`stored_in_keychain`, `keyfile_path`, `recovery_qr`).
+ * @returns {void} Populates and reveals `#emergency-keyfile-modal` and stages Distress PIN onboarding.
+ */
 function showEmergency(created) {
   clearNotices();
   const keychain = Boolean(created.stored_in_keychain);
@@ -3057,6 +3986,12 @@ function showEmergency(created) {
   byId(keychain ? "emergency-qr-open" : "emergency-backup").focus();
 }
 
+/**
+ * Dismisses `#emergency-keyfile-modal` once `#emergency-ack` is checked, navigates into
+ * `#vault-view`, and prompts optional Emergency Distress PIN enrollment if not yet configured.
+ * Inputs: None.
+ * @returns {void} Closes onboarding recovery modal and transitions to `#vault-view`.
+ */
 function closeEmergency() {
   if (!byId("emergency-ack").checked) return;
   const shouldPromptDistress = promptDistressAfterOnboarding && !currentStatus?.distress_pin_configured;
@@ -3070,6 +4005,17 @@ function closeEmergency() {
   }
 }
 
+/**
+ * Opens `#shared-step-up-modal` to collect human Master Password + Device Key Step-Up
+ * confirmation before crossing a Shared Vault cryptographic boundary (moving an item into a
+ * shared folder, inviting a member, or revoking/rotating a shared folder key).
+ * @param {string} title - Modal heading text.
+ * @param {string} copy - Explanatory security copy describing the shared-folder operation.
+ * @param {string} submitLabel - Primary submit button label.
+ * @param {string} busyLabel - Submit button label shown while the async operation runs.
+ * @param {Function} operation - Async callback receiving `currentAuthArgs()` upon submission.
+ * @returns {void} Stores `pendingSharedStepUp` and opens `#shared-step-up-modal`.
+ */
 function openSharedStepUpModal(title, copy, submitLabel, busyLabel, operation) {
   if (sessionState !== "unlocked") return;
   byId("shared-step-up-title").textContent = title;
@@ -3079,6 +4025,13 @@ function openSharedStepUpModal(title, copy, submitLabel, busyLabel, operation) {
   openModal("shared-step-up-modal", "shared-step-up-form");
 }
 
+/**
+ * Processes errors thrown by authenticated security forms: formats the message via `friendlyError`,
+ * refreshes daemon status if the vault was unlocked, scrubs the UI back to `#auth-view` if the
+ * daemon locked the session (e.g. Velocity Guard or Distress/tamper lock), and shows an error toast.
+ * @param {*} error - Error thrown by an authenticated Tauri IPC invocation.
+ * @returns {Promise<void>} Resolves after status reconciliation and user notification.
+ */
 async function handleSecurityActionError(error) {
   const wasUnlocked = sessionState === "unlocked";
   const message = friendlyError(error);
@@ -3100,6 +4053,15 @@ async function handleSecurityActionError(error) {
   notify(message, true);
 }
 
+/**
+ * Executes an async `<form>` submission handler while disabling the submit button, showing
+ * `busyLabel`, routing errors through `handleSecurityActionError`, and resetting password field
+ * visibility and button state on completion.
+ * @param {HTMLFormElement} form - Submitted `<form>` element.
+ * @param {string} busyLabel - Temporary progress caption applied to the submit control.
+ * @param {Function} action - Async callback performing the form's IPC mutation.
+ * @returns {Promise<void>} Resolves when `action` completes or its error is handled.
+ */
 async function runForm(form, busyLabel, action) {
   const submit = form.querySelector("button[type=submit]");
   const labelNode = (submit?.id === "save-item-submit" && byId("save-item-label"))
@@ -3204,6 +4166,12 @@ byId("biometric-unlock").addEventListener("click", async () => {
   }
 });
 
+/**
+ * Updates `#password-match-hint` on `#init-form` in real time as the user types into
+ * `#init-password` and `#init-confirm`, indicating match status and length guidance.
+ * Inputs: None.
+ * @returns {void} Sets `#password-match-hint` text content.
+ */
 function updatePasswordHint() {
   const first = byId("init-password").value;
   const second = byId("init-confirm").value;
@@ -3290,6 +4258,13 @@ byId("init-form").addEventListener("submit", async (event) => {
   }
 });
 
+/**
+ * Locks the vault via `lock_vault` in either Quick Lock mode (`soft_locked` when biometric quick
+ * unlock is enrolled and permitted) or Deep Lock mode (`requireMasterPassword = true` /
+ * `cold_locked`), immediately scrubbing all DOM secrets, clipboards, and modals before showing `#auth-view`.
+ * @param {boolean} [requireMasterPassword=false] - Whether to force Master Password entry on the next unlock (Deep Lock).
+ * @returns {Promise<void>} Resolves once the daemon is locked and `#auth-view` is re-rendered.
+ */
 async function lockWorkspace(requireMasterPassword = false) {
   closeVaultSwitcherMenu();
   exitCompactWindowIfNeeded();
@@ -3332,6 +4307,14 @@ document.querySelectorAll("[data-view]").forEach((button) => button.addEventList
   else guardUnsavedItemDraft(() => showView(button.dataset.view));
 }));
 
+/**
+ * Toggles a secret `<input>` (`type="text"` vs `"password"`) or Secure Note `<textarea>`
+ * (`.concealed` class) and synchronizes its paired `[data-toggle-password]` eye button icon and
+ * ARIA state.
+ * @param {HTMLInputElement|HTMLTextAreaElement} input - Target secret control.
+ * @param {boolean} visible - `true` to reveal plaintext; `false` to mask it.
+ * @returns {void} Mutates `input` masking state and its associated eye-toggle button.
+ */
 function setPasswordVisibility(input, visible) {
   if (input instanceof HTMLTextAreaElement) input.classList.toggle("concealed", !visible);
   else input.type = visible ? "text" : "password";
@@ -3347,6 +4330,12 @@ function setPasswordVisibility(input, visible) {
   if (off) off.hidden = !visible;
 }
 
+/**
+ * Re-masks every `[data-secret]` control in the document (keeping `#item-notes` unmasked only
+ * when `#item-type` is not `"secure_note"`).
+ * Inputs: None.
+ * @returns {void} Calls `setPasswordVisibility` across all `[data-secret]` elements.
+ */
 function resetAllPasswordVisibility() {
   document.querySelectorAll("[data-secret]").forEach((input) => {
     if (input.id === "item-notes" && byId("item-type").value !== "secure_note") {
@@ -3357,6 +4346,13 @@ function resetAllPasswordVisibility() {
   });
 }
 
+/**
+ * Attaches focus-preserving `mousedown` and secret reveal/hide `click` handlers to an
+ * `.eye-toggle` button, lazily calling `revealSelected()` for unrevealed clean `#item-form`
+ * fields and re-clearing clean fetched values on hide.
+ * @param {HTMLButtonElement} button - `.eye-toggle` button with `data-toggle-password` set.
+ * @returns {void} Registers `mousedown` and `click` listeners on `button`.
+ */
 function bindEyeToggle(button) {
   button.addEventListener("mousedown", (event) => event.preventDefault());
   button.addEventListener("click", async () => {
@@ -3434,6 +4430,12 @@ byId("emergency-copy").addEventListener("click", async () => {
 
 // --- Item CRUD & Clipboard Actions ---
 
+/**
+ * Determines whether the active vault scope is a single item category (excluding `"files"`),
+ * allowing `#new-item` to open that category's composer directly instead of `#item-type-picker`.
+ * Inputs: None.
+ * @returns {string|null} Scoped item type identifier (e.g. `"login"` or `"ssh_key"`), or `null` in multi-type views.
+ */
 function contextualNewItemType() {
   if (currentView === "vault" && activeScope.kind === "category" && activeScope.id && activeScope.id !== "files") {
     return activeScope.id;
@@ -3441,6 +4443,12 @@ function contextualNewItemType() {
   return null;
 }
 
+/**
+ * Updates `#new-item-label` and `#new-item` tooltip text to reflect context-aware creation
+ * (`New Login`, `New SSH Key`, etc. in category views, or `New Item` otherwise).
+ * Inputs: None.
+ * @returns {void} Updates `#new-item-label` text and `#new-item` title attribute.
+ */
 function updateNewItemSplitButton() {
   const labelEl = byId("new-item-label");
   const buttonEl = byId("new-item");
@@ -3451,6 +4459,12 @@ function updateNewItemSplitButton() {
   buttonEl.title = `${label} (${newItemShortcutLabel()})`;
 }
 
+/**
+ * Hides the `#new-item-menu` split-button dropdown and resets `aria-expanded="false"` on
+ * `#new-item-menu-toggle`.
+ * Inputs: None.
+ * @returns {void} Closes `#new-item-menu`.
+ */
 function closeNewItemMenu() {
   const menu = byId("new-item-menu");
   const toggle = byId("new-item-menu-toggle");
@@ -3458,6 +4472,12 @@ function closeNewItemMenu() {
   if (toggle) toggle.setAttribute("aria-expanded", "false");
 }
 
+/**
+ * Toggles the `#new-item-menu` category dropdown on `#new-item-split` while unlocked, closing any
+ * competing popovers and focusing the first menu option when opened.
+ * Inputs: None.
+ * @returns {void} Opens or closes `#new-item-menu` and updates `aria-expanded`.
+ */
 function toggleNewItemMenu() {
   if (sessionState !== "unlocked") return;
   const menu = byId("new-item-menu");
@@ -3474,6 +4494,12 @@ function toggleNewItemMenu() {
   }
 }
 
+/**
+ * Starts new-item creation when unlocked: guards any dirty `#item-form` draft, then opens
+ * `openItemComposer` directly in single-category views or opens `#item-type-picker` otherwise.
+ * Inputs: None.
+ * @returns {void} Launches the item composer or `#item-type-picker` modal.
+ */
 function newItem() {
   if (sessionState !== "unlocked") return;
   closeNewItemMenu();
@@ -3529,6 +4555,14 @@ byId("copy-item-id").addEventListener("click", async () => {
   if (id) await copyPublicText(id, "Credential UUID copied.");
 });
 
+/**
+ * Copies an already-loaded secret string (such as a revealed field, generated secret, TOTP code,
+ * or CYQ1 recovery code) into the concealed native OS clipboard via `copy_secret` and starts the
+ * auto-clear countdown pill.
+ * @param {string} value - Secret string to place on the native concealed clipboard.
+ * @param {string} label - Toast confirmation message to display on success.
+ * @returns {Promise<boolean>} Resolves to `true` when copied, or `false` if empty or rejected.
+ */
 async function copy_secret(value, label) {
   if (!value) { notify("There is no secret to copy."); return false; }
   try {
@@ -3539,6 +4573,14 @@ async function copy_secret(value, label) {
   } catch (error) { notify(friendlyError(error), true); return false; }
 }
 
+/**
+ * Copies a secret field from `#item-form`, routing unrevealed unmodified item fields directly
+ * from `coyoted` to the OS clipboard via `copyItemSecret` (`copy_item_secret`) so plaintext never
+ * enters JS memory, or falling back to `copy_secret` for unsaved user-typed edits.
+ * @param {string} inputId - DOM ID of the secret form control to copy.
+ * @param {string} label - Confirmation toast message.
+ * @returns {Promise<void>} Resolves once the clipboard operation and toast notification complete.
+ */
 async function copyFieldSecret(inputId, label) {
   try {
     const input = byId(inputId);
@@ -3588,6 +4630,12 @@ byId("clear-totp").addEventListener("click", () => {
   notify("Authenticator will be removed when you save.");
 });
 
+/**
+ * Fallback WebView QR decoder that scans an image `data:` URL using `BarcodeDetector` to extract
+ * an `otpauth://totp` URI when native Rust image decoding did not match.
+ * @param {string} dataUrl - Base64 `data:` URL of the selected QR image file.
+ * @returns {Promise<string>} Resolves to the decoded `otpauth://totp...` URI string.
+ */
 async function detectTotpDataUrl(dataUrl) {
   if (!window.BarcodeDetector) throw new Error("QR detection is unavailable in this WebView.");
   const detector = new BarcodeDetector({ formats: ["qr_code"] });
@@ -3651,6 +4699,14 @@ byId("import-private-key").addEventListener("click", async () => {
   } catch (error) { notify(friendlyError(error), true); }
 });
 
+/**
+ * Copies non-secret public text (usernames, URLs, public SSH keys, UUIDs, fingerprints) to the
+ * clipboard via `copy_public_text` (with `navigator.clipboard.writeText` fallback + Rust timer
+ * disarm), hiding any prior secret-clear countdown pill.
+ * @param {string} value - Non-secret plaintext string to copy.
+ * @param {string} label - Toast confirmation message shown on copy.
+ * @returns {Promise<boolean>} Resolves to `true` when copied, or `false` if empty or failed.
+ */
 async function copyPublicText(value, label) {
   if (!value) {
     notify("Nothing to copy.");
@@ -3676,6 +4732,12 @@ async function copyPublicText(value, label) {
   } catch (error) { notify(friendlyError(error), true); return false; }
 }
 
+/**
+ * Draws an unbiased uniform random integer in `[0, size)` using rejection sampling over
+ * `window.crypto.getRandomValues` (`Uint32Array`) for password, passphrase, and PIN generation.
+ * @param {number} size - Positive safe integer upper bound (alphabet or wordlist length).
+ * @returns {number} Cryptographically random integer index in `0..size - 1`.
+ */
 function randomIndex(size) {
   if (!Number.isSafeInteger(size) || size < 1) throw new Error("Random selection needs a non-empty alphabet.");
   const limit = Math.floor(4294967296 / size) * size;
@@ -4016,6 +5078,12 @@ byId("change-current-keyfile").addEventListener("click", () => {
   configureCurrentAuth();
 });
 
+/**
+ * Prompts the user to pick a shared cloud/NAS sync directory and invokes `sync_data_directory`
+ * for `folderId`, refreshing workspace state and reporting inserted/merged/skipped shard counts.
+ * @param {string} folderId - Shared folder UUID to synchronize.
+ * @returns {Promise<void>} Resolves after syncing the shared folder and refreshing the workspace.
+ */
 async function syncSharedFolder(folderId) {
   const sharedDir = await invoke("choose_folder", { prompt: "Choose the shared sync folder on iCloud, Dropbox, OneDrive, Syncthing, or a NAS" });
   if (!sharedDir) return;
@@ -4092,6 +5160,12 @@ let recoveryScanBusy = false;
 let recoveryScanTimer = null;
 let recoveryReturnEmergency = false;
 
+/**
+ * Cancels the CYQ1 live camera scan loop, stops all active `MediaStream` video tracks, and
+ * detaches and hides `#recovery-camera-preview`.
+ * Inputs: None.
+ * @returns {void} Releases camera hardware tracks and resets camera scanning state.
+ */
 function stopRecoveryCamera() {
   if (recoveryScanTimer) clearTimeout(recoveryScanTimer);
   recoveryScanTimer = null;
@@ -4103,6 +5177,12 @@ function stopRecoveryCamera() {
   video.hidden = true;
 }
 
+/**
+ * Zeroes `currentRecoveryQr`, clears the 2D pixel buffer of `#recovery-qr-canvas`, and wipes the
+ * grouped CYQ1 recovery code and metadata captions from `#recovery-qr-preview-modal`.
+ * Inputs: None.
+ * @returns {void} Scrubs rendered CYQ1 recovery material from canvas and text DOM nodes.
+ */
 function scrubRecoveryQr() {
   currentRecoveryQr = null;
   const canvas = byId("recovery-qr-canvas");
@@ -4114,6 +5194,12 @@ function scrubRecoveryQr() {
   byId("recovery-mode-badge").textContent = "";
 }
 
+/**
+ * Renders an immutable 37-byte `CYQ1` Recovery Kit payload (`grouped_code` and `qr_modules`
+ * matrix) onto `#recovery-qr-canvas` and populates `#recovery-qr-preview-modal` metadata labels.
+ * @param {Object} qr - Generated CYQ1 QR payload (`grouped_code`, `qr_size`, `qr_modules`).
+ * @returns {void} Draws the QR matrix onto `#recovery-qr-canvas` and stores `currentRecoveryQr`.
+ */
 function renderRecoveryQr(qr) {
   currentRecoveryQr = qr;
   byId("recovery-vault-name").textContent = activeProfileTitle();
@@ -4133,6 +5219,13 @@ function renderRecoveryQr(qr) {
   }
 }
 
+/**
+ * Opens the CYQ1 Recovery Kit flow: renders `onboardingRecoveryQr` directly in
+ * `#recovery-qr-preview-modal` when launched from post-creation `#emergency-keyfile-modal`, or
+ * opens the Step-Up `#recovery-qr-generate-modal` otherwise.
+ * @param {boolean} fromEmergency - Whether launched from `#emergency-keyfile-modal` during onboarding.
+ * @returns {void} Opens the appropriate CYQ1 preview or Step-Up generation modal.
+ */
 function openRecoveryGenerator(fromEmergency) {
   recoveryReturnEmergency = fromEmergency;
   if (fromEmergency) {
@@ -4227,6 +5320,12 @@ byId("finish-recovery-preview").addEventListener("click", async () => {
   }
 });
 
+/**
+ * Normalizes a user-typed or scanned CYQ1 recovery string by uppercasing, stripping an optional
+ * leading `CYQ1` header on 64+-char inputs, and removing whitespace, hyphens, and colons.
+ * @param {string} value - Raw CYQ1 recovery code text.
+ * @returns {string} Compact uppercase alphanumeric payload string (60 chars when complete).
+ */
 function normalizedRecoveryCode(value) {
   let upper = value.trim().toUpperCase();
   if (upper.length > 60 && upper.startsWith("CYQ1")) upper = upper.slice(4);
@@ -4242,6 +5341,12 @@ byId("clear-unlock-keyfile").addEventListener("click", () => {
   renderAuth();
 });
 
+/**
+ * Decodes a CYQ1 QR image `data:` URL in the WebView via `window.BarcodeDetector` when native
+ * Rust QR decoding fails, preferring payloads that normalize to a 60-character CYQ1 code.
+ * @param {string} dataUrl - Image `data:` URL loaded via `read_qr_image_data_url`.
+ * @returns {Promise<string>} Resolves to the raw QR payload string detected in the image.
+ */
 async function decodeWithBarcodeDetector(dataUrl) {
   if (!window.BarcodeDetector) throw new Error("BarcodeDetector is unavailable; enter the printed 12-group code instead.");
   const image = new Image();
@@ -4259,6 +5364,12 @@ async function decodeWithBarcodeDetector(dataUrl) {
   }
 }
 
+/**
+ * Populates `#connect-recovery-key` with a scanned QR string, runs CRC-32 validation via
+ * `validateConnectRecoveryKey()`, and stops the camera on valid CYQ1 detection or clears invalid input.
+ * @param {string} code - Raw QR code string decoded from camera or image file.
+ * @returns {Promise<void>} Resolves after validating the scanned CYQ1 code and notifying the user.
+ */
 async function acceptScannedConnectCode(code) {
   byId("connect-recovery-key").value = code;
   const valid = await validateConnectRecoveryKey();
@@ -4271,6 +5382,13 @@ async function acceptScannedConnectCode(code) {
   }
 }
 
+/**
+ * Captures and decodes video frames from `#recovery-camera-preview` every 400 ms (via WebView
+ * `BarcodeDetector` or macOS canvas-to-`decode_qr_png_base64` fallback) until a valid CYQ1
+ * Recovery QR is accepted or the camera stream stops.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves the current frame attempt and schedules the next scan tick if still active.
+ */
 async function scanRecoveryFrame() {
   if (!recoveryStream || recoveryScanBusy) return;
   recoveryScanBusy = true;
@@ -4346,6 +5464,12 @@ let desktopPreferences = {
 };
 let availableSystemChimes = [{ id: "system_beep", label: "System Beep" }];
 
+/**
+ * Enables or disables `#pref-activity-chime` and `#preview-activity-chime` in Preferences based
+ * on whether `#pref-sound-activity-cue` is checked.
+ * Inputs: None.
+ * @returns {void} Updates `disabled` state on secret-access chime controls.
+ */
 function syncActivityCueControls() {
   const soundToggle = byId("pref-sound-activity-cue");
   const chimeSelect = byId("pref-activity-chime");
@@ -4355,6 +5479,12 @@ function syncActivityCueControls() {
   if (previewBtn) previewBtn.disabled = !soundEnabled;
 }
 
+/**
+ * Populates `#pref-activity-chime` with canonical host OS system chimes discovered at bootstrap
+ * (defaulting to `system_beep`) and reconciles `desktopPreferences.secret_access_chime`.
+ * @param {Array<{id: string, label: string}>} chimes - Trusted system sound descriptors from `desktop_bootstrap`.
+ * @returns {void} Rebuilds `#pref-activity-chime` options and syncs chime control enablement.
+ */
 function populateSystemChimeSelect(chimes) {
   const select = byId("pref-activity-chime");
   if (!select) return;
@@ -4379,11 +5509,23 @@ function populateSystemChimeSelect(chimes) {
   syncActivityCueControls();
 }
 
+/**
+ * Resolves `"system"` theme mode against the OS `(prefers-color-scheme: light)` media query into
+ * an effective `"light"` or `"dark"` palette name.
+ * @param {string} mode - Configured theme preference (`"system"`, `"dark"`, or `"light"`).
+ * @returns {string} Effective `"light"` or `"dark"` theme identifier.
+ */
 function resolvedTheme(mode) {
   if (mode === "light" || mode === "dark") return mode;
   return window.matchMedia?.("(prefers-color-scheme: light)")?.matches ? "light" : "dark";
 }
 
+/**
+ * Applies `"system"`, `"dark"`, or `"light"` theme styling to `document.documentElement`
+ * (`data-theme` and `data-theme-mode`) and synchronizes `#theme-switcher` buttons and `#pref-theme`.
+ * @param {string} mode - Requested theme mode (`"system"`, `"dark"`, or `"light"`).
+ * @returns {void} Updates root theme dataset attributes and theme selector controls.
+ */
 function applyThemeMode(mode) {
   const normalized = ["system", "dark", "light"].includes(mode) ? mode : "system";
   const effective = resolvedTheme(normalized);
@@ -4399,6 +5541,12 @@ function applyThemeMode(mode) {
   if (byId("pref-theme")) byId("pref-theme").value = normalized;
 }
 
+/**
+ * Returns the logical byte size of a vault item for size sorting and Inspector metadata, using
+ * daemon-computed `total_size_bytes` when present or summing attached active file bytes and text fields.
+ * @param {Object|null} item - Vault item summary or full item record.
+ * @returns {number} Total logical byte footprint of the item and its active attachments.
+ */
 function itemTotalBytes(item) {
   if (!item) return 0;
   if (typeof item.total_size_bytes === "number" && Number.isFinite(item.total_size_bytes)) {
@@ -4411,6 +5559,12 @@ function itemTotalBytes(item) {
   return attached + logical;
 }
 
+/**
+ * Computes the UNIX expiration timestamp (in seconds) for an item from `item.expires_at_unix`,
+ * `api_credential` `details.expires_at_unix`, or the last UTC second of a `payment_card` expiry month.
+ * @param {Object|null} item - Vault item summary or full item record.
+ * @returns {number|null} Expiration UNIX timestamp in seconds, or `null` if non-expiring.
+ */
 function itemExpiresAtUnix(item) {
   if (!item) return null;
   if (typeof item.expires_at_unix === "number" && Number.isFinite(item.expires_at_unix)) {
@@ -4430,11 +5584,23 @@ function itemExpiresAtUnix(item) {
   return null;
 }
 
+/**
+ * Determines whether a payment card or API credential has passed its expiration timestamp as of `nowUnix`.
+ * @param {Object|null} item - Vault item summary or full item record.
+ * @param {number} [nowUnix=Math.floor(Date.now() / 1000)] - Reference UNIX timestamp in seconds.
+ * @returns {boolean} `true` if the item has a finite expiration timestamp `<= nowUnix`; otherwise `false`.
+ */
 function isItemExpired(item, nowUnix = Math.floor(Date.now() / 1000)) {
   const expiresAt = itemExpiresAtUnix(item);
   return expiresAt !== null && expiresAt <= nowUnix;
 }
 
+/**
+ * Extracts a lowercased hostname (or bracket-stripped IPv6 literal) without scheme, credentials,
+ * port, or path from a raw URL string for offline brand matching and search indexing.
+ * @param {string|null|undefined} rawUrl - Raw item URL or endpoint string.
+ * @returns {string} Normalized lowercase host token, or `""` if none is present.
+ */
 function extractUrlHost(rawUrl) {
   if (!rawUrl) return "";
   const trimmed = String(rawUrl).trim().toLocaleLowerCase();
@@ -4450,6 +5616,12 @@ function extractUrlHost(rawUrl) {
   return hostPort.replace(/:\d+$/, "");
 }
 
+/**
+ * Returns space-delimited search keyword synonyms for a vault item category so natural queries
+ * like `"card"`, `"token"`, or `"ed25519"` match relevant item types.
+ * @param {string} itemType - Internal vault item category code.
+ * @returns {string} Lowercase space-separated alias keywords for `itemType`.
+ */
 function itemTypeSearchAliases(itemType) {
   return ({
     login: "login password account website site",
@@ -4461,6 +5633,12 @@ function itemTypeSearchAliases(itemType) {
   })[itemType] || "item";
 }
 
+/**
+ * Splits text into lowercase Unicode alphanumeric/dot/underscore/hyphen word tokens for prefix
+ * scoring and brand keyword matching.
+ * @param {string|null|undefined} text - Input string to tokenize.
+ * @returns {Array<string>} Non-empty lowercase word tokens.
+ */
 function tokenizeWords(text) {
   if (!text) return [];
   return String(text)
@@ -4472,6 +5650,12 @@ function tokenizeWords(text) {
 const personalFolderNameById = new Map();
 const sharedFolderNameById = new Map();
 
+/**
+ * Rebuilds the `personalFolderNameById` and `sharedFolderNameById` lookup `Map`s from
+ * `allPersonalFolders` and `allFolders` for `O(1)` folder name resolution during rendering and indexing.
+ * Inputs: None.
+ * @returns {void} Repopulates `personalFolderNameById` and `sharedFolderNameById`.
+ */
 function syncFolderNameCaches() {
   personalFolderNameById.clear();
   for (const folder of allPersonalFolders) {
@@ -4483,6 +5667,12 @@ function syncFolderNameCaches() {
   }
 }
 
+/**
+ * Pre-computes normalized lowercase title words, URL host segments, username, tags, personal and
+ * shared folder names, custom-field labels, and category aliases for fast conjunctive local search.
+ * @param {Object} item - Vault `ItemSummary` or item object to index.
+ * @returns {Object} Pre-indexed search entry stored in `indexedEntries`.
+ */
 function buildIndexedEntryForItem(item) {
   const titleLower = (item.title || "").toLocaleLowerCase();
   const titleWords = tokenizeWords(titleLower);
@@ -4523,6 +5713,13 @@ function buildIndexedEntryForItem(item) {
   };
 }
 
+/**
+ * Incrementally adjusts `sidebarMetrics` counters (active, favorite, trash, category, personal
+ * folder, and tag counts) by `delta` (`+1` or `-1`) during index builds and `O(1)` point updates.
+ * @param {Object|null} item - Item summary being added to or removed from metrics.
+ * @param {number} delta - Signed count delta (`+1` when adding, `-1` when removing).
+ * @returns {void} Mutates `sidebarMetrics` counts in place.
+ */
 function adjustSidebarMetricsForItem(item, delta) {
   if (!item) return;
   if (item.trashed_at_unix != null) {
@@ -4546,11 +5743,23 @@ function adjustSidebarMetricsForItem(item, delta) {
   }
 }
 
+/**
+ * Sorts active `[tag, count]` pairs in `sidebarMetrics.tagCounts` using `TITLE_COLLATOR` and
+ * stores the ordered array in `sidebarMetrics.sortedTags`.
+ * Inputs: None.
+ * @returns {void} Updates `sidebarMetrics.sortedTags`.
+ */
 function finalizeSortedSidebarTags() {
   sidebarMetrics.sortedTags = [...sidebarMetrics.tagCounts.entries()]
     .sort(([left], [right]) => TITLE_COLLATOR.compare(left, right));
 }
 
+/**
+ * Records reverse item-link edges (`targetId -> [sourceItemId, ...]`) in `incomingLinksById` from
+ * `item.linked_item_ids` so the Inspector can display `"Linked from"` relationships in `O(1)`.
+ * @param {Object} item - Item summary whose outbound `linked_item_ids` should be registered.
+ * @returns {void} Inserts `item.id` into `incomingLinksById` adjacency lists.
+ */
 function registerIncomingLinksForItem(item) {
   for (const targetId of item.linked_item_ids || []) {
     let sources = incomingLinksById.get(targetId);
@@ -4562,6 +5771,12 @@ function registerIncomingLinksForItem(item) {
   }
 }
 
+/**
+ * Removes reverse item-link edges originating from `item.id` out of `incomingLinksById` prior to
+ * replacing or deleting an item summary in local-index mode.
+ * @param {Object|null} item - Previous item summary whose outbound links are being retired.
+ * @returns {void} Prunes `item.id` from `incomingLinksById`.
+ */
 function unregisterIncomingLinksForItem(item) {
   for (const targetId of item?.linked_item_ids || []) {
     const sources = incomingLinksById.get(targetId);
@@ -4572,6 +5787,12 @@ function unregisterIncomingLinksForItem(item) {
   }
 }
 
+/**
+ * Rebuilds `itemsById`, `itemArrayIndexById`, `incomingLinksById`, `indexedEntries`, and
+ * `sidebarMetrics` across `allItems` in a single linear pass and invalidates `cachedSortOrder`.
+ * Inputs: None.
+ * @returns {void} Recomputes all client-side search indices and sidebar aggregates.
+ */
 function rebuildSearchIndex() {
   syncFolderNameCaches();
   itemsById.clear();
@@ -4599,6 +5820,13 @@ function rebuildSearchIndex() {
   cachedSortOrder = { sortBy: "", indices: [] };
 }
 
+/**
+ * Performs an `O(1)` incremental insert or replacement of a single `ItemSummary` inside
+ * `allItems`, `indexedEntries`, `itemsById`, `incomingLinksById`, and `sidebarMetrics`, avoiding
+ * full-array re-indexing after single-item edits or favorite toggles.
+ * @param {Object} summary - Fresh `ItemSummary` returned by `get_item_summary` or local mutation.
+ * @returns {void} Updates local item caches, sidebar metrics, and invalidates `cachedSortOrder`.
+ */
 function upsertLocalItemSummary(summary) {
   if (!summary?.id) return;
   if (itemsById.size !== allItems.length || indexedEntries.length !== allItems.length) {
@@ -4625,6 +5853,13 @@ function upsertLocalItemSummary(summary) {
   cachedSortOrder = { sortBy: "", indices: [] };
 }
 
+/**
+ * Removes a deleted item's `ItemSummary` from `allItems`, `indexedEntries`, `itemsById`,
+ * `itemArrayIndexById`, `incomingLinksById`, and `sidebarMetrics`, re-indexing subsequent array
+ * positions and invalidating `cachedSortOrder`.
+ * @param {string} id - UUID of the permanently deleted item.
+ * @returns {void} Purges `id` from client-side item and sidebar caches.
+ */
 function removeLocalItemSummary(id) {
   if (!id) return;
   if (itemsById.size !== allItems.length || indexedEntries.length !== allItems.length) {
@@ -4646,6 +5881,13 @@ function removeLocalItemSummary(id) {
   cachedSortOrder = { sortBy: "", indices: [] };
 }
 
+/**
+ * Parses a raw search box query into conjunctive free-text terms and structured operator tokens
+ * (`has:2fa`/`has:totp`, `has:file`, `is:fav`, `is:expired`/`is:active`, `tag:`/`#`, `type:`, and
+ * `in:`/`folder:`).
+ * @param {string} rawQuery - User-entered search string from `#item-search` or `#quick-access-search`.
+ * @returns {Object} Structured query predicate and normalized free-text terms.
+ */
 function parseSearchQuery(rawQuery) {
   const tokens = String(rawQuery || "").trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const terms = [];
@@ -4686,6 +5928,17 @@ function parseSearchQuery(rawQuery) {
   };
 }
 
+/**
+ * Evaluates a pre-indexed item entry against a parsed conjunctive query, enforcing operator
+ * filters and expired-item exclusion rules and computing a relevance score across title, URL host,
+ * username, tags, folder names, custom-field labels, and type aliases.
+ * @param {Object} item - Candidate vault `ItemSummary`.
+ * @param {Object} entry - Corresponding `indexedEntries` record for `item`.
+ * @param {Object} parsed - Structured query object produced by `parseSearchQuery`.
+ * @param {number} nowUnix - Current UNIX timestamp in seconds for expiration checks.
+ * @param {boolean} [excludeExpiredByDefault=false] - Whether to exclude expired credentials unless `is:expired` was queried.
+ * @returns {number} Non-negative relevance score when matched, or `-1` when filtered out.
+ */
 function scoreIndexedEntry(item, entry, parsed, nowUnix, excludeExpiredByDefault = false) {
   if (!entry) return -1;
   const expired = isItemExpired(item, nowUnix);
@@ -4752,6 +6005,12 @@ let generatorTargetId = null;
 let quickAccessIndex = 0;
 let quickAccessResults = [];
 
+/**
+ * Clones an inline `<svg aria-hidden="true"><use href="#..."/></svg>` sprite reference node
+ * without using HTML-string parsing or inline namespace URLs.
+ * @param {string} symbol - Sprite `<symbol>` ID inside `index.html` (without leading `#`).
+ * @returns {SVGElement} Cloned `<svg>` icon element referencing `#${symbol}`.
+ */
 function svgIcon(symbol) {
   const template = byId("collapse-sidebar").querySelector("svg");
   const svg = template.cloneNode(false);
@@ -4762,6 +6021,12 @@ function svgIcon(symbol) {
   return svg;
 }
 
+/**
+ * Resolves a personal folder UUID to its decrypted display name from `personalFolderNameById` or
+ * `allPersonalFolders`, returning `"Unfiled"` when unassigned or missing.
+ * @param {string|null|undefined} id - Personal folder UUID.
+ * @returns {string} Personal folder display name or `"Unfiled"`.
+ */
 function personalFolderName(id) {
   return personalFolderNameById.get(id)
     || allPersonalFolders.find((folder) => folder.folder_id === id)?.name
@@ -4838,6 +6103,12 @@ const GENERIC_SUBDOMAINS = new Set([
   "app", "my", "portal", "mail", "webmail", "api", "console", "dashboard", "admin"
 ]);
 
+/**
+ * Computes deterministic 32-bit FNV-1a unsigned hash over `text` for stable offline domain-monogram
+ * palette assignment and icon-seed variation.
+ * @param {string} text - Input string to hash.
+ * @returns {number} Unsigned 32-bit FNV-1a hash integer.
+ */
 function fnv1aHash(text) {
   let hash = 2166136261;
   const str = String(text || "");
@@ -4848,6 +6119,12 @@ function fnv1aHash(text) {
   return hash >>> 0;
 }
 
+/**
+ * Extracts a 1- or 2-character uppercase Unicode monogram from a title or brand token (first
+ * letters of the first two words, or leading characters of a single word).
+ * @param {string} rawLabel - Item title or registrable domain token.
+ * @returns {string} Uppercase 1–2 character monogram, or `""` when no alphanumeric characters exist.
+ */
 function deriveMonogramFromLabel(rawLabel) {
   const words = String(rawLabel || "")
     .trim()
@@ -4867,6 +6144,12 @@ function deriveMonogramFromLabel(rawLabel) {
   return "";
 }
 
+/**
+ * Extracts the primary brand label from a hostname by stripping common generic subdomains (`www`,
+ * `login`, `auth`, `app`, `api`, etc.) and handling two-part country-code suffixes (such as `.co.uk`).
+ * @param {string} host - Lowercased URL hostname.
+ * @returns {string} Core registrable brand label, or `""` if empty.
+ */
 function registrableBrandToken(host) {
   const labels = String(host || "")
     .split(".")
@@ -4882,12 +6165,28 @@ function registrableBrandToken(host) {
   return labels.length >= 2 ? labels[labels.length - 2] : labels[0];
 }
 
+/**
+ * Reads the persisted user-regenerated avatar style seed (`1..16`, or `0` for default) for
+ * `itemId` from `desktopPreferences.item_icon_seeds`.
+ * @param {string|null|undefined} itemId - Vault item UUID.
+ * @returns {number} Non-negative integer icon variant seed.
+ */
 function itemIconVariantSeed(itemId) {
   if (!itemId) return 0;
   const raw = desktopPreferences?.item_icon_seeds?.[itemId];
   return Number.isInteger(raw) && raw > 0 ? raw : 0;
 }
 
+/**
+ * Transforms a base brand or monogram avatar descriptor using a positive user-selected `seed`,
+ * cycling deterministically across `DOMAIN_MONOGRAM_PALETTES` and 4 visual phases (SVG symbol,
+ * two-letter monogram, single initial, or title-case/fallback symbol).
+ * @param {Object} base - Base avatar descriptor (`host`, `symbol`/`monogram`, `bg`, `fg`, `border`).
+ * @param {number} seed - Variant seed integer (`0` keeps `base` unchanged).
+ * @param {string} [fallbackTitle=""] - Item title used to derive fallback initials.
+ * @param {string} [fallbackSymbol="globe-symbol"] - Sprite symbol used in phase-0 fallback for monogram-only items.
+ * @returns {Object} Styled brand/monogram descriptor with palette colors applied.
+ */
 function applySeedVariantToDescriptor(base, seed, fallbackTitle = "", fallbackSymbol = "globe-symbol") {
   if (!seed || seed <= 0) return base;
   const paletteIdx = (fnv1aHash(base.host || fallbackTitle || base.monogram || "coyote") + seed * 5) % DOMAIN_MONOGRAM_PALETTES.length;
@@ -4916,6 +6215,16 @@ function applySeedVariantToDescriptor(base, seed, fallbackTitle = "", fallbackSy
   };
 }
 
+/**
+ * Resolves an offline brand SVG or deterministic domain/IP/title monogram descriptor for a URL
+ * and item title (zero remote favicon requests), matching `KNOWN_WEBSITE_BRANDS` by domain or
+ * title keyword before falling back to IPv4/IPv6/`localhost`/domain/title monograms.
+ * @param {string} rawUrl - Item URL or host string.
+ * @param {boolean} [allowGenericDomainMonogram=true] - Whether to synthesize a monogram when no curated brand matches.
+ * @param {string} [itemTitle=""] - Item title for keyword matching and monogram fallback.
+ * @param {number} [variantSeed=0] - Optional user-cycled icon style seed (`item_icon_seeds`).
+ * @returns {Object|null} Brand/monogram avatar descriptor, or `null` when default category icon should be used.
+ */
 function resolveWebsiteBrand(rawUrl, allowGenericDomainMonogram = true, itemTitle = "", variantSeed = 0) {
   const host = extractUrlHost(rawUrl);
   const titleLower = String(itemTitle || "").trim().toLocaleLowerCase();
@@ -4965,6 +6274,12 @@ function resolveWebsiteBrand(rawUrl, allowGenericDomainMonogram = true, itemTitl
   );
 }
 
+/**
+ * Maps a vault item category (`login`, `payment_card`, `secure_note`, `identity`, `ssh_key`,
+ * `api_credential`) to its default SVG sprite symbol ID.
+ * @param {string} type - Vault item category identifier.
+ * @returns {string} Sprite `<symbol>` ID for the item category.
+ */
 function defaultTypeSymbol(type) {
   return ({
     login: "login-symbol",
@@ -4976,6 +6291,16 @@ function defaultTypeSymbol(type) {
   })[type] || "file-symbol";
 }
 
+/**
+ * Populates an `.item-avatar` DOM element with either an offline brand SVG / domain monogram
+ * (applying `--brand-bg`, `--brand-fg`, `--brand-border` CSS custom properties) or the default
+ * item-category SVG icon.
+ * @param {HTMLElement} avatar - Target `.item-avatar` container element.
+ * @param {string} type - Vault item category identifier.
+ * @param {boolean} [large=false] - Whether to attach an `aria-label` describing the item type.
+ * @param {Object|string|null} [itemOrUrl=null] - Item summary/detail object (`{id, title, url}`) or raw URL string.
+ * @returns {HTMLElement} The mutated `avatar` element for chaining.
+ */
 function applyAvatarToElement(avatar, type, large = false, itemOrUrl = null) {
   const rawUrl = typeof itemOrUrl === "string" ? itemOrUrl : (itemOrUrl?.url || "");
   const itemTitle = typeof itemOrUrl === "object" && itemOrUrl ? (itemOrUrl.title || "") : "";
@@ -5036,6 +6361,13 @@ function applyAvatarToElement(avatar, type, large = false, itemOrUrl = null) {
   return avatar;
 }
 
+/**
+ * Advances `currentItem`'s offline avatar style seed (`1..16`) in `desktopPreferences.item_icon_seeds`,
+ * persists preferences via `savePreferences`, and immediately updates both `#inspector-icon` and
+ * the active `#item-list` row avatar.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the new icon seed is saved and rendered.
+ */
 async function regenerateCurrentItemIcon() {
   if (!currentItem || currentItem.trashed_at_unix != null || sessionState !== "unlocked") return;
   closeInspectorMenu();
@@ -5056,15 +6388,34 @@ async function regenerateCurrentItemIcon() {
   }
 }
 
+/**
+ * Creates a fresh `<div class="item-avatar">` element populated via `applyAvatarToElement`.
+ * @param {string} type - Vault item category identifier.
+ * @param {boolean} [large=false] - Whether to label the avatar for assistive technologies.
+ * @param {Object|string|null} [itemOrUrl=null] - Item object (`{id, title, url}`) or raw URL string.
+ * @returns {HTMLDivElement} Constructed `.item-avatar` element.
+ */
 function itemAvatar(type, large = false, itemOrUrl = null) {
   const avatar = document.createElement("div");
   return applyAvatarToElement(avatar, type, large, itemOrUrl);
 }
 
+/**
+ * Formats a tag string with a single leading `#` prefix for display in sidebar pills, Inspector
+ * badges, and composer tag chips.
+ * @param {string} tag - Raw tag name.
+ * @returns {string} `#`-prefixed tag label.
+ */
 function formatTag(tag) {
   return `#${String(tag).replace(/^#+/, "")}`;
 }
 
+/**
+ * Computes the human-readable heading caption for `activeScope` (`All Items`, `Favorites`,
+ * `Trash`, category plural label, `Folder: ...`, `Shared: ...`, or `Tag: #...`).
+ * Inputs: None.
+ * @returns {string} Display label for `#active-scope-label`.
+ */
 function scopeLabel() {
   if (activeScope.kind === "trash") return "Trash";
   if (activeScope.kind === "favorites") return "Favorites";
@@ -5075,6 +6426,12 @@ function scopeLabel() {
   return "All Items";
 }
 
+/**
+ * Closes `#folder-context-menu`, empties its dynamic menu items, and clears `aria-expanded` and
+ * `.menu-open` highlights on the originating personal-folder sidebar row.
+ * Inputs: None.
+ * @returns {void} Hides `#folder-context-menu` and resets folder menu tracking state.
+ */
 function closeFolderContextMenu() {
   const menu = byId("folder-context-menu");
   if (menu) {
@@ -5092,6 +6449,12 @@ function closeFolderContextMenu() {
   activeFolderMenuTarget = null;
 }
 
+/**
+ * Populates and opens `#delete-personal-folder-modal` for `folder`, reassuring the user that
+ * deleting a Personal Folder leaves its encrypted items safely in `All Items`.
+ * @param {Object|null} folder - Personal folder object (`{folder_id, name}`) to confirm deleting.
+ * @returns {void} Configures and opens `#delete-personal-folder-modal` when unlocked.
+ */
 function openDeletePersonalFolderModal(folder) {
   if (!folder || sessionState !== "unlocked") return;
   byId("delete-personal-folder-id").value = folder.folder_id;
@@ -5100,6 +6463,15 @@ function openDeletePersonalFolderModal(folder) {
   openModal("delete-personal-folder-modal");
 }
 
+/**
+ * Builds and positions the `#folder-context-menu` (`Rename Folder…` and `Delete Folder…`) anchored
+ * to a Personal Folder row's `⋯` button or right-click pointer coordinates within viewport bounds.
+ * @param {Object} folder - Target personal folder record (`{folder_id, name}`).
+ * @param {{x: number, y: number}|null} [anchorPoint=null] - Optional contextmenu cursor coordinates.
+ * @param {HTMLButtonElement|null} [triggerBtn=null] - Originating `.folder-more-btn` element.
+ * @param {HTMLElement|null} [rowEl=null] - Originating `.nav-folder-row` container element.
+ * @returns {void} Renders, positions, and focuses `#folder-context-menu` (or toggles closed).
+ */
 function openFolderContextMenu(folder, anchorPoint = null, triggerBtn = null, rowEl = null) {
   if (sessionState !== "unlocked" || !folder) return;
   const menu = byId("folder-context-menu");
@@ -5153,6 +6525,13 @@ function openFolderContextMenu(folder, anchorPoint = null, triggerBtn = null, ro
   menu.querySelector('button[role="menuitem"]')?.focus();
 }
 
+/**
+ * Renders all `#navigation` sidebar counters and dynamic lists (`All Items`, `Favorites`, `Trash`,
+ * category rows, Personal Folders with context-menu triggers, Shared Folders with member counts,
+ * and sorted `#tag` buttons) and synchronizes active navigation button highlights.
+ * Inputs: None.
+ * @returns {void} Rebuilds sidebar navigation sections from `sidebarMetrics` and folder lists.
+ */
 function renderSidebar() {
   if (!pagedVaultMode && itemsById.size !== allItems.length) {
     rebuildSearchIndex();
@@ -5261,6 +6640,15 @@ function renderSidebar() {
   document.querySelectorAll("[data-view=security]").forEach((button) => button.classList.toggle("active", currentView === "security"));
 }
 
+/**
+ * Transitions the vault item browser to scope `(kind, id)`, guarding unsaved `#item-form` drafts,
+ * scrubbing the read-only Inspector when crossing the active/Trash boundary, resetting search and
+ * quick filters, updating `#new-item-split`, and re-rendering the sidebar and item list.
+ * @param {string} kind - Scope type (`"all"`, `"favorites"`, `"trash"`, `"category"`, `"personal"`, `"shared"`, or `"tag"`).
+ * @param {string|null} [id=null] - Category code, folder UUID, or tag name for parameterized scopes.
+ * @param {boolean} [skipUnsavedGuard=false] - Whether unsaved-draft confirmation has already been approved.
+ * @returns {void} Updates `activeScope` and refreshes `#vault-view`.
+ */
 function setActiveScope(kind, id = null, skipUnsavedGuard = false) {
   if (!skipUnsavedGuard && hasDirtyOpenItemForm()) {
     guardUnsavedItemDraft(() => setActiveScope(kind, id, true));
@@ -5286,10 +6674,24 @@ function setActiveScope(kind, id = null, skipUnsavedGuard = false) {
   renderItems();
 }
 
+/**
+ * Performs deterministic ASCII tie-breaker comparison between two item UUID strings.
+ * @param {string} leftId - Left item UUID.
+ * @param {string} rightId - Right item UUID.
+ * @returns {number} `-1`, `0`, or `1` ordering result.
+ */
 function compareIdsAscii(leftId, rightId) {
   return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
 }
 
+/**
+ * Compares two `ItemSummary` records according to `desktopPreferences.sort_by` (`title_asc`,
+ * `title_desc`, `updated_desc`, `updated_asc`, `type_asc`, `size_desc`, or `size_asc`), or by
+ * `trashed_at_unix` descending when viewing Trash.
+ * @param {Object} a - First item summary to compare.
+ * @param {Object} b - Second item summary to compare.
+ * @returns {number} Negative, zero, or positive sort comparator result.
+ */
 function compareItemsBySortOrder(a, b) {
   const titleOrder = () => TITLE_COLLATOR.compare(a.title || "", b.title || "") || compareIdsAscii(a.id, b.id);
   if (activeScope.kind === "trash") {
@@ -5313,6 +6715,13 @@ function compareItemsBySortOrder(a, b) {
   }
 }
 
+/**
+ * Lazily computes and caches the sorted array indices of `allItems` for the active sort mode
+ * (`TITLE_COLLATOR` + `compareItemsBySortOrder`), reusing `cachedSortOrder.indices` across
+ * keystrokes until items or sort preferences change.
+ * Inputs: None.
+ * @returns {Array<number>} Ordered indices into `allItems` for the current sort key.
+ */
 function ensureCachedSortOrder() {
   if (indexedEntries.length !== allItems.length || itemsById.size !== allItems.length) {
     rebuildSearchIndex();
@@ -5329,6 +6738,13 @@ function ensureCachedSortOrder() {
   return indices;
 }
 
+/**
+ * Filters `allItems` in `ensureCachedSortOrder()` order by `activeScope`, active/Trash boundary,
+ * quick-filter pills (`favorites`, `totp`, `files`, `active_only`), and `parseSearchQuery`
+ * conjunctive relevance scoring.
+ * Inputs: None.
+ * @returns {Array<Object>} Matching `ItemSummary` array ordered by relevance (with query) or sort preference.
+ */
 function filteredVaultItems() {
   const orderedIndices = ensureCachedSortOrder();
   const parsed = parseSearchQuery(byId("item-search").value);
@@ -5383,6 +6799,12 @@ function filteredVaultItems() {
   return scored.map((entry) => entry.item);
 }
 
+/**
+ * Fetches item `id` without secret reveal (`get_item`, `reveal: false`) and copies its OpenSSH
+ * public key to the public clipboard via `copyPublicText`.
+ * @param {string} id - Vault item UUID of the `ssh_key` item.
+ * @returns {Promise<void>} Resolves once the public key is copied or an error toast is shown.
+ */
 async function copySshPublicKey(id) {
   try {
     const response = await invoke("get_item", { id, reveal: false });
@@ -5391,6 +6813,12 @@ async function copySshPublicKey(id) {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+/**
+ * Clears `#item-search`, empties `quickFilters`, resets `activeScope` to `All Items`, updates the
+ * context-aware `#new-item-split` button, and re-renders the sidebar and item list.
+ * Inputs: None.
+ * @returns {void} Restores unfiltered `All Items` browsing state.
+ */
 function resetSearchAndFilters() {
   byId("item-search").value = "";
   quickFilters.clear();
@@ -5401,6 +6829,13 @@ function resetSearchAndFilters() {
   renderItems();
 }
 
+/**
+ * Fetches encrypted Personal Folders via `list_personal_folders` guarded by `workspaceEpoch` and
+ * `personalFoldersRefreshSeq`, refreshes folder name caches, and rebuilds the search index and
+ * sidebar unless `options.deferRender` is set.
+ * @param {Object} [options={}] - Refresh options (`deferRender` to coalesce with `refreshAll`).
+ * @returns {Promise<void>} Resolves once `allPersonalFolders` is updated.
+ */
 async function refreshPersonalFolders(options = {}) {
   const epoch = workspaceEpoch;
   const seq = ++personalFoldersRefreshSeq;
@@ -5416,6 +6851,12 @@ async function refreshPersonalFolders(options = {}) {
   }
 }
 
+/**
+ * Parses the `#api-expires-date` (`YYYY-MM-DD`) input as end-of-day UTC (`23:59:59Z`) and returns
+ * its UNIX timestamp in seconds for `api_credential` details.
+ * Inputs: None.
+ * @returns {number|null} UTC expiration UNIX timestamp in seconds, or `null` when unset.
+ */
 function apiExpiryInput() {
   const value = byId("api-expires-date").value;
   if (!value) return null;
@@ -5424,16 +6865,35 @@ function apiExpiryInput() {
   return Math.floor(timestamp / 1000);
 }
 
+/**
+ * Formats a UNIX expiration timestamp (in seconds) as a UTC `YYYY-MM-DD` date string inside
+ * `#api-expires-date`.
+ * @param {number|null|undefined} timestamp - Expiration UNIX timestamp in seconds.
+ * @returns {void} Updates `#api-expires-date` input value.
+ */
 function setApiExpiry(timestamp) {
   const date = Number.isFinite(timestamp) ? new Date(timestamp * 1000) : null;
   byId("api-expires-date").value = date ? `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}` : "";
 }
 
+/**
+ * Commits any pending text inside `#item-tag-entry` via `commitTagInput()` and returns a shallow
+ * copy of `currentTags` for item save payloads.
+ * Inputs: None.
+ * @returns {Array<string>} Array of deduplicated tag strings attached to the draft item.
+ */
 function tagsInput() {
   commitTagInput();
   return currentTags.slice();
 }
 
+/**
+ * Maps a secret `#item-form` control (`#item-password`, `#card-number`, `#card-cvv`, `#card-pin`,
+ * `#identity-id`, `#ssh-private-key`, `#item-notes`, or an existing `.custom-field-row`) to the
+ * daemon `SecretFieldSelector` variant used by `reveal_item_secret` and `copy_item_secret`.
+ * @param {HTMLElement} input - Secret `<input>` or `<textarea>` inside `#item-form`.
+ * @returns {string|Object|null} Daemon field selector (`"primary_secret"`, `"card_cvv"`, `"card_pin"`, `{custom_field: {index}}`), or `null` for unsaved custom fields.
+ */
 function copyFieldNameForInput(input) {
   const direct = ({ "item-password": "primary_secret", "card-number": "primary_secret", "identity-id": "primary_secret", "ssh-private-key": "primary_secret", "card-cvv": "card_cvv", "card-pin": "card_pin", "item-notes": "primary_secret" })[input.id];
   if (direct) return direct;
@@ -5441,6 +6901,15 @@ function copyFieldNameForInput(input) {
   return row?.dataset.existingIndex === undefined ? null : { custom_field: { index: Number(row.dataset.existingIndex) } };
 }
 
+/**
+ * Pipes a stored item secret directly from `coyoted` into the concealed native OS clipboard via
+ * `copy_item_secret` without exposing plaintext to JavaScript, starts `#clipboard-timer-pill`,
+ * and triggers a Velocity Guard status check.
+ * @param {string} id - Vault item UUID.
+ * @param {string|Object} field - Daemon `SecretFieldSelector` identifying which secret field to copy.
+ * @param {string} label - Human-readable prefix for the copy confirmation toast.
+ * @returns {Promise<boolean>} Resolves to `true` on successful native copy, or `false` on error.
+ */
 async function copyItemSecret(id, field, label) {
   try {
     const countdown = await invoke("copy_item_secret", { id, field });
@@ -5451,6 +6920,12 @@ async function copyItemSecret(id, field, label) {
   } catch (error) { notify(friendlyError(error), true); return false; }
 }
 
+/**
+ * Starts the 1-second `#clipboard-timer-pill` countdown badge and circular SVG progress ring
+ * tracking when the Rust bridge will automatically scrub the copied secret from the OS clipboard.
+ * @param {{generation: number, clear_after_secs: number}} view - Clipboard countdown metadata returned by `copy_secret` / `copy_item_secret`.
+ * @returns {void} Reveals `#clipboard-timer-pill` and updates `activeRustClipboardGeneration`.
+ */
 function startClipboardCountdown(view) {
   if (clipboardUiTimer) clearInterval(clipboardUiTimer);
   copyGeneration += 1;
@@ -5471,6 +6946,12 @@ function startClipboardCountdown(view) {
   clipboardUiTimer = setInterval(update, 1000);
 }
 
+/**
+ * Stops `clipboardUiTimer`, zeroes `activeRustClipboardGeneration`, increments
+ * `clipboardGeneration`, and hides `#clipboard-timer-pill`.
+ * Inputs: None.
+ * @returns {void} Clears and hides the clipboard auto-clear countdown UI.
+ */
 function hideClipboardCountdown() {
   if (clipboardUiTimer) clearInterval(clipboardUiTimer);
   clipboardUiTimer = null;
@@ -5480,6 +6961,12 @@ function hideClipboardCountdown() {
   byId("clipboard-timer-label").textContent = "";
 }
 
+/**
+ * Generates a fresh TOTP snapshot for item `id` via `generate_totp`, copies the code into the
+ * concealed OS clipboard via `copy_secret`, and runs `checkVelocityAfterSecretAccess()`.
+ * @param {string} id - Vault item UUID with TOTP configured.
+ * @returns {Promise<void>} Resolves once the live 2FA code is copied or an error toast is displayed.
+ */
 async function copyTotpFor(id) {
   try {
     const snapshot = await invoke("generate_totp", { id });
@@ -5488,6 +6975,12 @@ async function copyTotpFor(id) {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+/**
+ * Enforces mutual exclusion between Shared Folders and Personal Folders in `#item-form` and locks
+ * `#item-folder` when editing an item already residing inside a Shared Folder.
+ * Inputs: None.
+ * @returns {void} Updates `disabled` and `title` attributes on `#item-folder` and `#item-personal-folder`.
+ */
 function renderOrganizationControls() {
   const lockedToShared = Boolean(currentItem?.folder_id);
   const shared = lockedToShared || Boolean(byId("item-folder").value);
@@ -5497,6 +6990,13 @@ function renderOrganizationControls() {
   byId("item-folder").title = lockedToShared ? "Shared-folder items stay in their folder; delete and re-add to move out." : "";
 }
 
+/**
+ * Scrubs prior detail state and opens `#item-form` initialized for creating a new item of
+ * category `type`, pre-selecting any active Personal or Shared Folder scope and focusing
+ * `#item-title`.
+ * @param {string} [type="login"] - Initial vault item category (`login`, `payment_card`, `secure_note`, `identity`, `ssh_key`, `api_credential`).
+ * @returns {void} Reveals `#item-form` in clean new-item mode (`itemFormDirty = false`).
+ */
 function openItemComposer(type = "login") {
   const personalFolderId = activeScope.kind === "personal" ? activeScope.id : "";
   const sharedFolderId = activeScope.kind === "shared" ? activeScope.id : "";
@@ -5519,12 +7019,25 @@ function openItemComposer(type = "login") {
   byId("item-title").focus();
 }
 
+/**
+ * Updates `.keyboard-active` styling and DOM focus on the `#item-type-grid` card at
+ * `typePickerIndex` during arrow-key navigation in `#item-type-picker`.
+ * Inputs: None.
+ * @returns {void} Highlights and focuses the active item-type picker button.
+ */
 function highlightTypePicker() {
   const buttons = [...document.querySelectorAll("#item-type-grid [data-new-type]")];
   buttons.forEach((button, index) => button.classList.toggle("keyboard-active", index === typePickerIndex));
   buttons[typePickerIndex]?.focus();
 }
 
+/**
+ * Lazily hydrates `#item-form` from `currentItem` via `fillCurrentItemForm()` when the user clicks
+ * `Edit` (or presses `Cmd+E` / `Ctrl+E`), switching the right pane from read-only Inspector to
+ * the composer for non-trashed unlocked items.
+ * Inputs: None.
+ * @returns {void} Reveals `#item-form` populated with `currentItem` and focuses `#item-title`.
+ */
 function editCurrentItem() {
   if (!currentItem || currentItem.trashed_at_unix != null || sessionState !== "unlocked") return;
   fillCurrentItemForm();
@@ -5538,6 +7051,14 @@ function editCurrentItem() {
   byId("item-title").focus();
 }
 
+/**
+ * Builds an interactive single-click copyable `.inspector-field` row in the read-only Inspector
+ * with masked secret bullets (`••••••••••••`), zero-JS-exposure native copy when unrevealed,
+ * inline `"✓ Copied"` feedback, Large Type (`Aa`) launch, and eye-icon secret reveal/re-masking.
+ * @param {string} label - Field label displayed above or beside the value.
+ * @param {Object} [options={}] - Field configuration (`value`, `display`, `secret`, `field`, `fieldKey`, `code`, `status`).
+ * @returns {HTMLDivElement} Accessible `.inspector-field` row element.
+ */
 function inspectorField(label, options = {}) {
   const row = document.createElement("div");
   row.className = "inspector-field";
@@ -5612,6 +7133,12 @@ function inspectorField(label, options = {}) {
   return row;
 }
 
+/**
+ * Formats a UNIX expiration timestamp into a human-readable status caption (`Expired · <date>`,
+ * `Expiring in N days · <date>`, or `Valid until <date>`) with `expired` and `soon` flags.
+ * @param {number|null|undefined} timestamp - Expiration UNIX timestamp in seconds.
+ * @returns {{text: string, expired: boolean, soon?: boolean}} Formatted expiration summary and status flags.
+ */
 function expiryDescription(timestamp) {
   if (!Number.isFinite(timestamp)) return { text: "No expiration", expired: false };
   const remaining = timestamp * 1000 - Date.now();
@@ -5621,6 +7148,13 @@ function expiryDescription(timestamp) {
   return { text: `Valid until ${date}`, expired: false, soon: false };
 }
 
+/**
+ * Evaluates a payment card's `(month, year)` expiration against the current UTC month, returning
+ * formatted `MM / YYYY` text and an `"Expired"` or `"Expiring soon"` badge label when applicable.
+ * @param {number|string|null|undefined} month - Card expiration month (`1..12`).
+ * @param {number|string|null|undefined} year - Four-digit card expiration year.
+ * @returns {{value: string, status: string|null}} Display text and optional warning badge label.
+ */
 function cardExpiryStatus(month, year) {
   const current = new Date();
   const currentMonth = current.getUTCFullYear() * 12 + current.getUTCMonth();
@@ -5632,6 +7166,13 @@ function cardExpiryStatus(month, year) {
   };
 }
 
+/**
+ * Populates `#inspector-fields` with single-click copyable `.inspector-field` rows tailored to
+ * `currentItem.item_type` (`login`, `payment_card`, `identity`, `ssh_key`, `api_credential`, or
+ * `secure_note`), website/endpoint URL, notes, and non-link custom fields.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#inspector-fields` children for `currentItem`.
+ */
 function renderInspectorFields() {
   const fields = byId("inspector-fields");
   clearChildren(fields);
@@ -5673,6 +7214,13 @@ function renderInspectorFields() {
   }
 }
 
+/**
+ * Renders active encrypted file attachments belonging to `currentItem` inside
+ * `#item-attachment-list` (with `Save Copy…` and two-step `Remove` actions), hiding the section
+ * when `currentItem` is in Trash.
+ * Inputs: None.
+ * @returns {void} Updates `#item-attachments` visibility and `#item-attachment-list` rows.
+ */
 function renderInspectorAttachments() {
   if (!currentItem) return;
   const itemId = currentItem.id;
@@ -5718,6 +7266,14 @@ function renderInspectorAttachments() {
   }
 }
 
+/**
+ * Renders the complete read-only right-hand Inspector pane (`#inspector-content`) for
+ * `currentItem`: offline brand/monogram avatar, badges, clickable tag pills, favorite star, Trash
+ * banner, `#inspector-more-menu` contextual copy/action items, revision/size metadata, fields,
+ * attachments, and bidirectional linked items.
+ * Inputs: None.
+ * @returns {void} Synchronizes `#inspector-content` with `currentItem`.
+ */
 function renderInspector() {
   if (!currentItem) return;
   byId("inspector-content").hidden = false;
@@ -5784,6 +7340,12 @@ function renderInspector() {
   renderLinkedItems();
 }
 
+/**
+ * Configures and opens `#personal-folder-modal` for either creating a new encrypted Personal
+ * Folder (`folder === null`) or renaming an existing Personal Folder.
+ * @param {Object|null} [folder=null] - Existing personal folder (`{folder_id, name}`) to rename, or `null` to create.
+ * @returns {void} Populates form controls and opens `#personal-folder-modal`.
+ */
 function openPersonalFolder(folder = null) {
   byId("personal-folder-id").value = folder?.folder_id || "";
   byId("personal-folder-name").value = folder?.name || "";
@@ -5793,6 +7355,13 @@ function openPersonalFolder(folder = null) {
   openModal("personal-folder-modal");
 }
 
+/**
+ * Merges `changes` into `desktopPreferences`, applies theme changes immediately, persists the
+ * updated preferences via `save_desktop_preferences`, synchronizes all Preferences and workspace
+ * controls, and rolls back on IPC failure.
+ * @param {Object} changes - Partial `DesktopPreferences` fields to update.
+ * @returns {Promise<void>} Resolves once preferences are persisted and UI controls are updated.
+ */
 async function savePreferences(changes) {
   const previous = desktopPreferences;
   const candidate = {
@@ -5850,6 +7419,12 @@ async function savePreferences(changes) {
   }
 }
 
+/**
+ * Formats the remaining time until `dueAtUnix` (periodic Master Password check deadline) as a
+ * human-readable `"N days, M hours"` or `"N hours"` countdown string.
+ * @param {number} dueAtUnix - Deadline UNIX timestamp in seconds.
+ * @returns {string} Human-readable remaining duration string.
+ */
 function formatMasterPasswordCountdown(dueAtUnix) {
   const remainingSecs = Math.max(0, Number(dueAtUnix) - Math.floor(Date.now() / 1000));
   const hoursTotal = Math.max(1, Math.ceil(remainingSecs / 3600));
@@ -5863,6 +7438,13 @@ function formatMasterPasswordCountdown(dueAtUnix) {
   return `${hoursTotal} hour${hoursTotal === 1 ? "" : "s"}`;
 }
 
+/**
+ * Opens `#reverify-password-modal` with `#current-auth-fields` mounted so the user can re-verify
+ * their Master Password in place—either to reset an approaching periodic cadence deadline or to
+ * authorize a `7`-day / `30`-day cadence schedule change.
+ * @param {number|null} [pendingCadenceSecs=null] - New cadence in seconds (`604800` or `2592000`) awaiting Step-Up confirmation, or `null` for timer reset.
+ * @returns {void} Sets `pendingCadenceAfterReverify` and opens `#reverify-password-modal`.
+ */
 function openReverifyMasterPasswordModal(pendingCadenceSecs = null) {
   if (sessionState !== "unlocked") return;
   pendingCadenceAfterReverify = pendingCadenceSecs;
@@ -5875,6 +7457,13 @@ function openReverifyMasterPasswordModal(pendingCadenceSecs = null) {
   openModal("reverify-password-modal", "reverify-password-form");
 }
 
+/**
+ * Applies a `7`-day (`604800` s) or `30`-day (`2592000` s) periodic Master Password requirement
+ * schedule: saves locally when locked, or invokes `set_master_password_cadence` when unlocked and
+ * prompts `#reverify-password-modal` if `coyoted` requires Step-Up verification.
+ * @param {number|string} cadenceSecs - Selected cadence interval in seconds.
+ * @returns {Promise<void>} Resolves once the cadence change is applied or deferred to Step-Up modal.
+ */
 async function applyMasterPasswordCadenceSelection(cadenceSecs) {
   const normalized = Number(cadenceSecs) === 604800 ? 604800 : 2592000;
   if (sessionState !== "unlocked") {
@@ -5912,6 +7501,13 @@ async function applyMasterPasswordCadenceSelection(cadenceSecs) {
 
 // --- Lookout, Password Generator & Quick Access ---
 
+/**
+ * Maps a Lookout or breach-audit issue code (`reused_password`, `weak_password`,
+ * `missing_two_factor`, `expired`, `expiring_soon`, `compromised_password`, `site_breach`,
+ * `account_breach`) to its display badge label.
+ * @param {string} issue - Internal Lookout finding identifier.
+ * @returns {string} Human-readable finding label.
+ */
 function issueLabel(issue) {
   return ({
     reused_password: "Reused password",
@@ -5925,10 +7521,22 @@ function issueLabel(issue) {
   })[issue] || "Review";
 }
 
+/**
+ * Tests whether a merged Lookout report entry matches the currently selected `lookoutFilter`
+ * metric card (`"all"`, `"expiring_or_expired"`, or a specific issue key).
+ * @param {{issues: Array<string>}} item - Merged Lookout item finding row.
+ * @returns {boolean} `true` if `item` belongs in the active Lookout filter view.
+ */
 function lookoutMatches(item) {
   return lookoutFilter === "all" || (lookoutFilter === "expiring_or_expired" ? ["expired", "expiring_soon"].some((issue) => item.issues.includes(issue)) : item.issues.includes(lookoutFilter));
 }
 
+/**
+ * Translates a background `BreachAuditPhase` identifier into a live progress caption for
+ * `#breach-audit-pill`.
+ * @param {string} phase - Daemon breach-audit phase string.
+ * @returns {string} Human-readable progress status caption.
+ */
 function breachPhaseLabel(phase) {
   return ({
     checking_passwords: "Checking passwords via k-anonymity / local dump…",
@@ -5940,6 +7548,12 @@ function breachPhaseLabel(phase) {
   })[phase] || "Checking data breaches…";
 }
 
+/**
+ * Updates `#breach-audit-pill` in `#lookout-view` with the active breach-check phase, step
+ * progress (`Step X of Y · Trashed items excluded`), cancel button visibility, or terminal error.
+ * Inputs: None.
+ * @returns {void} Synchronizes `#breach-audit-pill` DOM state with `breachAuditStatus`.
+ */
 function renderBreachProgressPill() {
   const pill = byId("breach-audit-pill");
   if (!pill) return;
@@ -5960,6 +7574,14 @@ function renderBreachProgressPill() {
   }
 }
 
+/**
+ * Renders `#lookout-view`: displays persisted last-scan health score and the Step-Up scan gate
+ * card before an active session scan, or merges `lookoutReport` with `breachAuditStatus` findings
+ * (excluding trashed items and hydrating missing summaries in `pagedVaultMode`) into interactive
+ * metric filter cards and reviewable item rows.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#lookout-metrics`, `#lookout-results`, and health ring indicators.
+ */
 function renderLookout() {
   renderBreachProgressPill();
   const cards = byId("lookout-metrics");
@@ -6128,10 +7750,24 @@ function renderLookout() {
   }
 }
 
+/**
+ * Checks whether biometric Step-Up confirmation (`Touch ID` / `Windows Hello`) is both available
+ * on the host hardware and enrolled on the active vault profile.
+ * Inputs: None.
+ * @returns {boolean} `true` when cryptographic biometric Step-Up can be offered; otherwise `false`.
+ */
 function canUseBiometricStepUp() {
   return Boolean(inspection?.biometric_available && inspection?.biometric_enrolled);
 }
 
+/**
+ * Switches either the Lookout (`kind === "lookout"`) or Vault Export (`kind === "export"`)
+ * Step-Up modal between `"biometric"` confirmation and human Master Password (`#current-auth-fields`)
+ * entry, clearing unused secret inputs on toggle.
+ * @param {string} kind - Step-Up workflow kind (`"lookout"` or `"export"`).
+ * @param {string} mode - Requested authentication mode (`"biometric"` or `"password"`).
+ * @returns {void} Updates Step-Up modal button/field visibility and `stepUpAuthMode`.
+ */
 function setStepUpAuthMode(kind, mode) {
   const bioAvailable = canUseBiometricStepUp();
   const useBio = bioAvailable && mode === "biometric";
@@ -6168,6 +7804,12 @@ function setStepUpAuthMode(kind, mode) {
   }
 }
 
+/**
+ * Opens `#step-up-lookout-modal` when unlocked, defaulting to biometric Step-Up if enrolled or
+ * Master Password + Device Key confirmation otherwise.
+ * Inputs: None.
+ * @returns {void} Opens and focuses `#step-up-lookout-modal`.
+ */
 function openLookoutStepUpModal() {
   if (sessionState !== "unlocked") return;
   openModal("step-up-lookout-modal", "step-up-lookout-form");
@@ -6175,6 +7817,16 @@ function openLookoutStepUpModal() {
   focusFirstModalControl(byId("step-up-lookout-modal"));
 }
 
+/**
+ * Coordinates a Step-Up gated Lookout scan or Vault Export (`operation`), guarding against
+ * concurrent submissions (`stepUpInFlight`), falling back gracefully from cancelled/failed
+ * biometric prompts to Master Password entry, and routing hard auth errors to `handleSecurityActionError`.
+ * @param {string} kind - Step-Up modal workflow (`"lookout"` or `"export"`).
+ * @param {boolean} useBiometric - Whether to execute `operation` via biometric split-secret re-derivation.
+ * @param {string} busyLabel - Progress label shown on the active submit button.
+ * @param {Function} operation - Async Step-Up callback to execute.
+ * @returns {Promise<void>} Resolves when `operation` finishes or falls back to password entry.
+ */
 async function runStepUpModalAction(kind, useBiometric, busyLabel, operation) {
   if (stepUpInFlight || sessionState !== "unlocked") return;
   stepUpInFlight = true;
@@ -6216,6 +7868,13 @@ async function runStepUpModalAction(kind, useBiometric, busyLabel, operation) {
   }
 }
 
+/**
+ * Invokes `audit_lookout` with either biometric or human Step-Up credentials, stores the returned
+ * zero-knowledge `lookoutReport`, switches to `#lookout-view`, refreshes daemon status, and chains
+ * `triggerLookoutBreachCheck()` if a breach check was waiting on Step-Up.
+ * @param {boolean} useBiometric - Whether to authenticate the scan with enrolled biometrics.
+ * @returns {Promise<void>} Resolves once `lookoutReport` is rendered and follow-up actions complete.
+ */
 async function executeLookoutScan(useBiometric) {
   if (sessionState !== "unlocked") return;
   const authPayload = useBiometric
@@ -6245,6 +7904,12 @@ async function executeLookoutScan(useBiometric) {
   }
 }
 
+/**
+ * Formats an Anti-Harvesting Velocity Guard `HarvestAccessKind` enum value into plain consumer
+ * wording for incident review rows.
+ * @param {string} kind - Daemon access kind code (`secret_copy`, `secret_field_reveal`, `totp_code`, etc.).
+ * @returns {string} Human-readable description of what was accessed.
+ */
 function accessKindLabel(kind) {
   return ({
     item_reveal: "Full item secrets",
@@ -6257,10 +7922,22 @@ function accessKindLabel(kind) {
   })[kind] || "Accessed";
 }
 
+/**
+ * Reports whether a harvest-incident access kind returned secret material (as opposed to
+ * `"metadata_scrape"`, where no password or secret was disclosed).
+ * @param {string} kind - Daemon `HarvestAccessKind` identifier.
+ * @returns {boolean} `true` if secret material was returned; `false` for metadata-only reads.
+ */
 function isSecretExposureKind(kind) {
   return kind !== "metadata_scrape";
 }
 
+/**
+ * Translates a Velocity Guard lock reason code (`secret_burst`, `secret_sustained`, or
+ * `metadata_burst`) into plain language for home advisories and incident modals.
+ * @param {string} reason - Daemon harvest trigger reason code.
+ * @returns {string} Human-readable trigger summary phrase.
+ */
 function harvestReasonLabel(reason) {
   return ({
     secret_burst: "unusual rapid secret access",
@@ -6269,6 +7946,14 @@ function harvestReasonLabel(reason) {
   })[reason] || "unusual automated access";
 }
 
+/**
+ * Renders priority security advisory banners inside `#home-advisories` when unlocked:
+ * unacknowledged Velocity Guard security incidents, pending rotated CYQ1 Recovery Kit
+ * confirmations, `< 2 days` Master Password cadence warnings, blind-pool format update notices,
+ * and 6-month Lookout checkup nudges (with 30-day snooze).
+ * Inputs: None.
+ * @returns {void} Rebuilds `#home-advisories` cards and toggles container visibility.
+ */
 function renderHomeAdvisories() {
   const container = byId("home-advisories");
   if (!container) return;
@@ -6422,6 +8107,14 @@ function renderHomeAdvisories() {
   container.hidden = false;
 }
 
+/**
+ * Renders a specific Anti-Harvesting Velocity Guard incident inside `#harvest-incident-modal`,
+ * including multi-incident switcher buttons, detection timestamp and blocked target summary,
+ * secret rotation status badges (`Rotated ✓` vs `Rotate secret`), and direct `Open Item` /
+ * `Open Files` navigation buttons.
+ * @param {Object} incident - Unacknowledged harvest incident object from `currentStatus`.
+ * @returns {void} Populates `#harvest-incident-modal` detail DOM and sets `activeIncidentId`.
+ */
 function renderHarvestIncidentDetail(incident) {
   if (!incident) return;
   activeIncidentId = incident.incident_id;
@@ -6529,6 +8222,12 @@ function renderHarvestIncidentDetail(incident) {
   }
 }
 
+/**
+ * Opens `#harvest-incident-modal` with human Master Password acknowledgment fields mounted and
+ * renders `incident` (prefetching missing item summaries in `pagedVaultMode`).
+ * @param {Object} incident - Harvest incident record to inspect and acknowledge.
+ * @returns {void} Opens `#harvest-incident-modal` and hydrates exposed-item summaries.
+ */
 function openHarvestIncidentModal(incident) {
   if (!incident) return;
   openModal("harvest-incident-modal", "harvest-incident-form");
@@ -6551,19 +8250,43 @@ function openHarvestIncidentModal(incident) {
   renderHarvestIncidentDetail(incident);
 }
 
+/**
+ * Returns the canonical file extension (`"kdbx"`, `"1pux"`, or `"csv"`) for the selected vault
+ * export UI format option.
+ * @param {string} format - Selected `#export-format` value.
+ * @returns {string} File extension without leading dot.
+ */
 function exportExtensionForFormat(format) {
   return format === "1pux" ? "1pux" : format === "csv" ? "csv" : "kdbx";
 }
 
+/**
+ * Maps the UI export format value (`"kdbx"`, `"1pux"`, `"csv"`) to the daemon `ExportFormat`
+ * enum variant (`"kdbx"`, `"one_pux"`, `"csv"`).
+ * @param {string} format - Selected `#export-format` value.
+ * @returns {string} Daemon IPC `format` identifier.
+ */
 function exportApiFormat(format) {
   return format === "1pux" ? "one_pux" : format === "csv" ? "csv" : "kdbx";
 }
 
+/**
+ * Counts encrypted vault files that will be omitted when exporting to a flat `.csv` credential
+ * table (respecting whether trashed records are included).
+ * @param {boolean} includeTrashed - Whether `#export-include-trashed` is checked.
+ * @returns {{files: number}} Count of encrypted files omitted by CSV export.
+ */
 function csvUnsupportedCounts(includeTrashed) {
   const files = allVaultFiles.filter((file) => includeTrashed || file.trashed_at_unix == null).length;
   return { files };
 }
 
+/**
+ * Updates `#export-csv-omission-box` and its mandatory acknowledgment checkbox label when `.csv`
+ * export is selected, disclosing omitted encrypted file counts and spreadsheet formula-prefix safety.
+ * Inputs: None.
+ * @returns {void} Toggles and populates CSV omission warnings in `#export-vault-modal`.
+ */
 function syncExportCsvOmissionNotice() {
   const isCsv = byId("export-format").value === "csv";
   const box = byId("export-csv-omission-box");
@@ -6585,6 +8308,13 @@ function syncExportCsvOmissionNotice() {
     : "I understand CSV is a limited credential table (omitting files and password history) and is not a full backup.";
 }
 
+/**
+ * Reconfigures `#export-vault-modal` when `#export-format` changes between encrypted `.kdbx`
+ * (archive password + confirmation) and unencrypted `.1pux` / `.csv` (plaintext and CSV omission
+ * acknowledgments), updating any chosen output path's file extension.
+ * Inputs: None.
+ * @returns {void} Synchronizes export modal fields, checkboxes, and `#export-out-path` extension.
+ */
 function syncExportModalFormat() {
   const format = byId("export-format").value;
   const isKdbx = format === "kdbx";
@@ -6609,6 +8339,12 @@ function syncExportModalFormat() {
   }
 }
 
+/**
+ * Resets export options to encrypted KeePass `.kdbx` defaults, opens `#export-vault-modal` when
+ * unlocked, and initializes biometric or Master Password Step-Up controls.
+ * Inputs: None.
+ * @returns {void} Resets and opens `#export-vault-modal`.
+ */
 function openExportVaultModal() {
   if (sessionState !== "unlocked") return;
   byId("export-format").value = "kdbx";
@@ -6624,6 +8360,13 @@ function openExportVaultModal() {
   focusFirstModalControl(byId("export-vault-modal"));
 }
 
+/**
+ * Validates archive password or plaintext/CSV acknowledgments and output path, invokes
+ * `export_vault` with Step-Up authentication (`useBiometric` or `currentAuthArgs()`), closes the
+ * modal, refreshes status, and notifies the user with exported/omitted record counts.
+ * @param {boolean} useBiometric - Whether to authorize the export using enrolled biometric Step-Up.
+ * @returns {Promise<void>} Resolves once the export completes and user guidance is displayed.
+ */
 async function executeVaultExport(useBiometric) {
   if (sessionState !== "unlocked") return;
   const uiFormat = byId("export-format").value;
@@ -6688,6 +8431,13 @@ async function executeVaultExport(useBiometric) {
   }
 }
 
+/**
+ * Generates a cryptographically random password (with per-group character guarantees, ambiguous
+ * and custom character exclusions, and Fisher-Yates shuffle), EFF wordlist passphrase, or numeric
+ * PIN using `randomIndex()`, rendering color-coded character tokens and bit-entropy guidance.
+ * Inputs: None.
+ * @returns {void} Updates `generatorValue`, `#generator-preview` tokens, and `#generator-entropy`.
+ */
 function generateSecret() {
   generatorValue = "";
   byId("copy-generated-secret").disabled = true;
@@ -6753,12 +8503,24 @@ function generateSecret() {
   byId("fill-generated-secret").disabled = !generatorValue;
 }
 
+/**
+ * Scrubs `generatorValue`, clears `generatorTargetId`, and empties `#generator-preview` DOM tokens
+ * when closing `#generator-modal` or locking the vault.
+ * Inputs: None.
+ * @returns {void} Zeroes in-memory and DOM secret generator state.
+ */
 function clearGenerator() {
   generatorValue = "";
   generatorTargetId = null;
   clearChildren(byId("generator-preview"));
 }
 
+/**
+ * Opens `#generator-modal` optionally bound to a target secret input `targetId` (enabling the
+ * `Fill & Copy` button when launched from `#item-form`) and generates a fresh secret immediately.
+ * @param {string|null} [targetId=null] - Optional DOM ID of the secret field to populate on `Fill & Copy`.
+ * @returns {void} Opens `#generator-modal` and runs `generateSecret()`.
+ */
 function openGenerator(targetId = null) {
   generatorTargetId = targetId;
   byId("fill-generated-secret").hidden = !targetId;
@@ -6766,6 +8528,13 @@ function openGenerator(targetId = null) {
   generateSecret();
 }
 
+/**
+ * Writes `generatorValue` into the bound `#item-form` secret input (`generatorTargetId`), marks
+ * the input and item draft dirty, closes `#generator-modal`, and copies the generated secret into
+ * the concealed native clipboard via `copy_secret`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after filling the target input and copying to the OS clipboard.
+ */
 async function applyGeneratedSecret() {
   const secret = generatorValue;
   const targetId = generatorTargetId;
@@ -6779,6 +8548,12 @@ async function applyGeneratedSecret() {
   await copy_secret(secret, `Generated secret filled and copied. Save the item to protect it. Clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
 }
 
+/**
+ * Validates a pasted OpenSSH public key via `inspect_ssh_key` and normalizes `#ssh-key-type`,
+ * `#ssh-public-key`, `#ssh-fingerprint`, and `#ssh-algorithm` inside `#item-form`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once key metadata is populated or a validation error is shown.
+ */
 async function inspectSshPublicKey() {
   const generation = detailGeneration;
   const publicKey = byId("ssh-public-key").value;
@@ -6797,6 +8572,13 @@ async function inspectSshPublicKey() {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+/**
+ * Generates a new local OpenSSH keypair (`ed25519`, `ecdsa_p256`, or `ecdsa_p384`) in `coyoted`
+ * via `generate_ssh_key`, populating `#ssh-key-type`, `#ssh-public-key`, `#ssh-fingerprint`, and
+ * `#ssh-private-key` and marking `#item-form` dirty.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the generated keypair fields are populated in `#item-form`.
+ */
 async function generateSshKey() {
   const generation = detailGeneration;
   const algorithm = byId("ssh-algorithm")?.value || "ed25519";
@@ -6822,6 +8604,13 @@ async function generateSshKey() {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+/**
+ * Filters built-in `>` command-palette actions (`New Login`, `Generate Password`,
+ * `Generate SSH Key`, `Import from 1Password`, `Run Lookout`, `Toggle Mini Window`, `Lock Vault`,
+ * `Lock & Require Master Password`) against `query`.
+ * @param {string} query - Lowercased command query string without the leading `>`.
+ * @returns {Array<{command: string, title: string, subtitle: string, symbol: string}>} Matching Quick Access command entries.
+ */
 function quickAccessCommands(query) {
   return [
     ["new", "New Login", "Create an encrypted login", "login-symbol"],
@@ -6835,6 +8624,13 @@ function quickAccessCommands(query) {
   ].filter((entry) => entry[1].toLocaleLowerCase().includes(query)).map(([command, title, subtitle, symbol]) => ({ command, title, subtitle, symbol }));
 }
 
+/**
+ * Renders `quickAccessResults` rows inside `#quick-access-results` with offline brand avatars,
+ * command icons, expired/folder badges, and quick `Open ↗` / `Copy` buttons, highlighting
+ * `quickAccessIndex`.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#quick-access-results` option elements.
+ */
 function renderQuickAccessResultsList() {
   quickAccessIndex = Math.min(quickAccessIndex, Math.max(0, quickAccessResults.length - 1));
   const list = byId("quick-access-results");
@@ -6882,6 +8678,14 @@ function renderQuickAccessResultsList() {
   });
 }
 
+/**
+ * Streams up to 30 matching active items from `coyoted` via `query_items` for `#quick-access-modal`
+ * in `pagedVaultMode` (excluding expired credentials unless `is:expired` is queried), appending
+ * matching folders and tags in the main window.
+ * @param {string} query - Trimmed lowercase Quick Access search query.
+ * @param {number} nowUnix - Current UNIX timestamp in seconds.
+ * @returns {Promise<void>} Resolves once `quickAccessResults` and `#quick-access-results` are updated.
+ */
 async function renderQuickAccessPaged(query, nowUnix) {
   const epoch = workspaceEpoch;
   const seq = ++pagedQuickAccessSeq;
@@ -6925,6 +8729,13 @@ async function renderQuickAccessPaged(query, nowUnix) {
   }
 }
 
+/**
+ * Populates `#quick-access-results` from `#quick-access-search`: renders `>` palette commands when
+ * prefixed with `>`, queries `renderQuickAccessPaged` in `pagedVaultMode`, or scores active
+ * local items (excluding trashed and default-expired entries) plus folders and tags.
+ * Inputs: None.
+ * @returns {void} Updates `quickAccessResults` and renders `#quick-access-results` (or starts paged query).
+ */
 function renderQuickAccess() {
   const raw = byId("quick-access-search").value;
   const query = (raw.startsWith(">") ? raw.slice(1) : raw).trim().toLocaleLowerCase();
@@ -6970,6 +8781,12 @@ function renderQuickAccess() {
   renderQuickAccessResultsList();
 }
 
+/**
+ * Scrubs any previous Quick Access detail state, resets `#quick-access-search`, opens
+ * `#quick-access-modal`, renders initial active/favorite results, and focuses the search box.
+ * Inputs: None.
+ * @returns {void} Opens `#quick-access-modal` in browse/search mode when unlocked.
+ */
 function openQuickAccess() {
   if (sessionState !== "unlocked") return;
   scrubQuickAccessDetail();
@@ -6980,6 +8797,15 @@ function openQuickAccess() {
   byId("quick-access-search").focus();
 }
 
+/**
+ * Constructs a single-click copyable `.inspector-field` row inside the Quick Access / `mini-item`
+ * detail card (`#quick-detail-fields`), supporting concealed `copyItemSecret` copies and
+ * eye-button secret reveal via `reveal_item_secret`.
+ * @param {string} itemId - UUID of the inspected Quick Access item.
+ * @param {string} label - Field label caption.
+ * @param {Object} [options={}] - Row options (`value`, `display`, `secret`, `field`, `fieldKey`, `code`).
+ * @returns {HTMLDivElement} Interactive `.inspector-field` row for Quick Access detail view.
+ */
 function quickDetailFieldRow(itemId, label, options = {}) {
   const row = document.createElement("div");
   row.className = "inspector-field";
@@ -7044,6 +8870,13 @@ function quickDetailFieldRow(itemId, label, options = {}) {
   return row;
 }
 
+/**
+ * Switches `#quick-access-modal` from search results to `#quick-access-detail` for `item`,
+ * rendering its offline brand avatar, badges, contextual primary/secondary copy buttons, browser
+ * and pop-out mini-window actions, masked live 2FA bar, and copyable field rows.
+ * @param {Object} item - Unrevealed item record returned by `get_item`.
+ * @returns {void} Populates `#quick-access-detail` and sets `quickDetailItem`.
+ */
 function renderQuickAccessDetailCard(item) {
   quickDetailItem = item;
   byId("quick-access-browse").hidden = true;
@@ -7127,6 +8960,12 @@ function renderQuickAccessDetailCard(item) {
   }
 }
 
+/**
+ * Fetches active item `id` via `get_item` (`reveal: false`) guarded by `quickDetailGeneration`,
+ * rejects trashed items, renders `renderQuickAccessDetailCard`, and focuses its primary action.
+ * @param {string} id - Vault item UUID to display in `#quick-access-detail` or `mini-item` window.
+ * @returns {Promise<void>} Resolves once the Quick Access detail card is hydrated.
+ */
 async function openQuickAccessItemDetail(id) {
   if (sessionState !== "unlocked" || !id) return;
   scrubQuickAccessDetail();
@@ -7148,6 +8987,12 @@ async function openQuickAccessItemDetail(id) {
   }
 }
 
+/**
+ * Navigates back from `#quick-access-detail` to `#quick-access-browse` search results (or hides
+ * the standalone `mini-item` window where no search list exists).
+ * Inputs: None.
+ * @returns {void} Scrubs Quick Access detail state and restores search focus (or dismisses `mini-item`).
+ */
 function returnToQuickAccessSearch() {
   if (windowRole === "mini-item") {
     dismissQuickAccessSurface();
@@ -7158,6 +9003,12 @@ function returnToQuickAccessSearch() {
   byId("quick-access-search").focus();
 }
 
+/**
+ * Scrubs Quick Access detail secrets and either hides the standalone `quick-access` / `mini-item`
+ * auxiliary native window (`hide_auxiliary_window`) or closes `#quick-access-modal` in `main`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the Quick Access surface is scrubbed and dismissed.
+ */
 async function dismissQuickAccessSurface() {
   scrubQuickAccessDetail();
   if (windowRole !== "main") {
@@ -7167,6 +9018,13 @@ async function dismissQuickAccessSurface() {
   }
 }
 
+/**
+ * Hydrates the standalone `quick-access` or `mini-item` auxiliary window after unlock or
+ * background vault-generation refresh, loading `miniItemTargetId` (or the Quick Access search/card)
+ * before calling `markAuxiliaryWindowReady()` so hidden auxiliary windows reveal cleanly.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the auxiliary surface is hydrated and revealed.
+ */
 async function syncAuxiliaryWindowSurface() {
   if (windowRole === "main" || sessionState !== "unlocked") return;
   if (windowRole === "mini-item") {
@@ -7182,6 +9040,13 @@ async function syncAuxiliaryWindowSurface() {
   await markAuxiliaryWindowReady();
 }
 
+/**
+ * Launches the item's validated web URL in the OS default browser via `open_item_url` on the Rust
+ * bridge, optionally dismissing the floating `quick-access` window afterward.
+ * @param {string} id - Vault item UUID whose URL should be opened.
+ * @param {boolean} [hideAuxAfter=false] - Whether to dismiss a standalone `quick-access` window after launch.
+ * @returns {Promise<void>} Resolves once the browser launch command completes.
+ */
 async function openItemWebsite(id, hideAuxAfter = false) {
   try {
     await invoke("open_item_url", { id });
@@ -7195,6 +9060,12 @@ async function openItemWebsite(id, hideAuxAfter = false) {
   }
 }
 
+/**
+ * Spawns or retargets the standalone always-on-top `mini-item` floating window for item `id` via
+ * `open_mini_item_window`, closing `#quick-access-modal` in the main window if open.
+ * @param {string} id - Active vault item UUID to display in `mini-item`.
+ * @returns {Promise<void>} Resolves after requesting the `mini-item` auxiliary window.
+ */
 async function popOutMiniItem(id) {
   if (!id || sessionState !== "unlocked") return;
   try {
@@ -7205,11 +9076,23 @@ async function popOutMiniItem(id) {
   }
 }
 
+/**
+ * Copies `quickDetailItem`'s primary secret directly from `coyoted` to the concealed OS clipboard
+ * via `copyItemSecret`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the primary secret copy completes.
+ */
 async function copyQuickDetailSecret() {
   if (!quickDetailItem) return;
   await copyItemSecret(quickDetailItem.id, "primary_secret", "Secret copied");
 }
 
+/**
+ * Copies `quickDetailItem`'s secondary public identifier (OpenSSH public key, API access key ID,
+ * or login username) to the clipboard via `copyPublicText`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the public identifier is copied.
+ */
 async function copyQuickDetailUsername() {
   if (!quickDetailItem) return;
   if (quickDetailItem.item_type === "ssh_key" && quickDetailItem.details?.public_key) {
@@ -7220,16 +9103,34 @@ async function copyQuickDetailUsername() {
   }
 }
 
+/**
+ * Opens `quickDetailItem.url` in the system browser via `openItemWebsite`, auto-dismissing the
+ * floating `quick-access` window when invoked from tray Quick Access.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after launching the item website.
+ */
 async function openQuickDetailWebsite() {
   if (!quickDetailItem?.url) return;
   await openItemWebsite(quickDetailItem.id, windowRole === "quick-access");
 }
 
+/**
+ * Pops `quickDetailItem` out into the standalone `mini-item` floating window via `popOutMiniItem`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after opening the `mini-item` window.
+ */
 async function openQuickDetailMiniWindow() {
   if (!quickDetailItem) return;
   await popOutMiniItem(quickDetailItem.id);
 }
 
+/**
+ * Reveals and selects `quickDetailItem` inside the 3-pane `main` Coyote window (invoking
+ * `open_item_in_main_window` from auxiliary windows, or closing the modal and calling `selectItem`
+ * directly in `main`).
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the item is focused in the main window.
+ */
 async function openQuickDetailInMainApp() {
   const id = quickDetailItem?.id || null;
   if (windowRole !== "main") {
@@ -7245,6 +9146,12 @@ async function openQuickDetailInMainApp() {
   }
 }
 
+/**
+ * Formats and renders the revealed 6- or 8-digit TOTP code and remaining-seconds caption inside
+ * `#quick-detail-totp` on the Quick Access / `mini-item` detail card.
+ * Inputs: None.
+ * @returns {void} Updates `#quick-totp-code` and `#quick-totp-issuer`.
+ */
 function renderQuickDetailTotpSnapshot() {
   if (!quickDetailTotpSnapshot || !quickDetailTotpRevealed) return;
   const code = quickDetailTotpSnapshot.code || "";
@@ -7252,6 +9159,12 @@ function renderQuickDetailTotpSnapshot() {
   byId("quick-totp-issuer").textContent = `${quickDetailTotpSnapshot.issuer || quickDetailItem?.title || "Authenticator"} · ${quickDetailTotpSnapshot.seconds_remaining}s`;
 }
 
+/**
+ * Fetches a fresh TOTP snapshot via `generate_totp` for `quickDetailItem` guarded by
+ * `quickDetailGeneration`, checks Velocity Guard posture, and updates `#quick-detail-totp`.
+ * Inputs: None.
+ * @returns {Promise<boolean>} Resolves to `true` when a current TOTP snapshot was stored; otherwise `false`.
+ */
 async function refreshQuickDetailTotpCode() {
   if (!quickDetailItem?.has_totp || sessionState !== "unlocked") return false;
   const generation = quickDetailGeneration;
@@ -7270,6 +9183,12 @@ async function refreshQuickDetailTotpCode() {
   }
 }
 
+/**
+ * Toggles live 2FA visibility on `#quick-detail-totp`: masks digits and stops `quickDetailTotpTimer`
+ * when hiding, or fetches `refreshQuickDetailTotpCode()` and starts 1-second rollover updates when showing.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once Quick Access TOTP reveal state is updated.
+ */
 async function toggleQuickDetailTotpReveal() {
   if (!quickDetailItem?.has_totp || sessionState !== "unlocked") return;
   if (quickDetailTotpRevealed) {
@@ -7301,11 +9220,23 @@ async function toggleQuickDetailTotpReveal() {
   }, 1000);
 }
 
+/**
+ * Generates and copies a live 2FA code for `quickDetailItem` into the concealed clipboard via
+ * `copyTotpFor`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the 2FA code is copied.
+ */
 async function copyQuickDetailTotp() {
   if (!quickDetailItem?.has_totp) return;
   await copyTotpFor(quickDetailItem.id);
 }
 
+/**
+ * Toggles always-on-top window pinning (`miniAlwaysOnTop`) on the `mini-item` window via
+ * `set_quick_access_window` and updates `#quick-detail-pin` button text.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after updating native window always-on-top state.
+ */
 async function toggleMiniItemAlwaysOnTop() {
   miniAlwaysOnTop = !miniAlwaysOnTop;
   try {
@@ -7317,12 +9248,25 @@ async function toggleMiniItemAlwaysOnTop() {
   }
 }
 
+/**
+ * Copies the secondary public field of a Quick Access item (`copySshPublicKey` for SSH keys or
+ * `item.username` via `copyPublicText`).
+ * @param {Object} item - Vault item summary selected in Quick Access.
+ * @returns {Promise<void>} Resolves once the public field is copied or a notice is shown.
+ */
 async function quickSecondaryCopy(item) {
   if (item.item_type === "ssh_key") await copySshPublicKey(item.id);
   else if (item.username) await copyPublicText(item.username, "Username / Key ID copied.");
   else notify("This item has no public username or key to copy.");
 }
 
+/**
+ * Executes the chosen keyboard or pointer action (`inspect`, `view`, `browser`, `secondary`,
+ * `totp`, or `copy_secret`) on the highlighted `quickAccessResults[quickAccessIndex]` entry
+ * (navigating to folders/tags, running `>` commands, or acting on active vault items).
+ * @param {string} action - Action verb to perform on the selected Quick Access result.
+ * @returns {Promise<void>} Resolves once the Quick Access command, navigation, or copy completes.
+ */
 async function executeQuickAccess(action) {
   const result = quickAccessResults[quickAccessIndex];
   if (!result) return;
@@ -7367,6 +9311,12 @@ async function executeQuickAccess(action) {
   else await quickSecondaryCopy(item);
 }
 
+/**
+ * Toggles compact always-on-top mini-launcher mode on the main window via
+ * `set_quick_access_window`, resetting scope to `All Items` and focusing `#item-search`.
+ * @param {boolean} [force] - Optional explicit boolean state (`true` for compact, `false` for full 3-pane).
+ * @returns {Promise<void>} Resolves after resizing/reconfiguring the window and updating `.compact-quick-access`.
+ */
 async function toggleCompactWindow(force) {
   compactWindow = typeof force === "boolean" ? force : !compactWindow;
   try {
@@ -7385,11 +9335,22 @@ async function toggleCompactWindow(force) {
 
 // --- Lock-Isolated `#vault-switcher` & Profile Popover ---
 
+/**
+ * Hides `#vault-switcher-menu` and resets `aria-expanded="false"` on `#vault-switcher`.
+ * Inputs: None.
+ * @returns {void} Closes the vault profile switcher popover.
+ */
 function closeVaultSwitcherMenu() {
   byId("vault-switcher-menu").hidden = true;
   byId("vault-switcher").setAttribute("aria-expanded", "false");
 }
 
+/**
+ * Hard-locks any currently unlocked or soft-locked daemon session (`lock_vault`, `hard: true`),
+ * scrubs all in-memory and DOM secrets, and hides `#vault-switcher` before changing vault profiles.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the previous vault session is locked and scrubbed.
+ */
 async function lockForProfileSwitch() {
   closeVaultSwitcherMenu();
   exitCompactWindowIfNeeded();
@@ -7402,6 +9363,14 @@ async function lockForProfileSwitch() {
   closeVaultSwitcherMenu();
 }
 
+/**
+ * Guards unsaved `#item-form` drafts, hard-locks and scrubs the active workspace via
+ * `lockForProfileSwitch()`, selects `profileId` on `#auth-view`, inspects the target profile, and
+ * refreshes daemon status.
+ * @param {string} profileId - Target registered vault `profile_id` to switch to.
+ * @param {boolean} [skipUnsavedGuard=false] - Whether unsaved-draft discard was already confirmed.
+ * @returns {Promise<void>} Resolves once `#auth-view` is ready to unlock `profileId`.
+ */
 async function switchToProfile(profileId, skipUnsavedGuard = false) {
   if (!skipUnsavedGuard && hasDirtyOpenItemForm()) {
     closeVaultSwitcherMenu();
@@ -7420,6 +9389,12 @@ async function switchToProfile(profileId, skipUnsavedGuard = false) {
   await refreshStatus();
 }
 
+/**
+ * Guards unsaved `#item-form` drafts, hard-locks and scrubs the active session, transitions to
+ * `#auth-view`, and opens `#connect-vault-modal` to pair an existing Vault Data Folder with CYQ1.
+ * @param {boolean} [skipUnsavedGuard=false] - Whether unsaved-draft discard was already confirmed.
+ * @returns {Promise<void>} Resolves once the session is locked and `#connect-vault-modal` is open.
+ */
 async function openConnectFromSwitcher(skipUnsavedGuard = false) {
   if (skipUnsavedGuard !== true && hasDirtyOpenItemForm()) {
     closeVaultSwitcherMenu();
@@ -7433,6 +9408,12 @@ async function openConnectFromSwitcher(skipUnsavedGuard = false) {
   openConnectVault();
 }
 
+/**
+ * Guards unsaved `#item-form` drafts, hard-locks and scrubs the active session, switches
+ * `#auth-view` into `"init"` mode, and focuses `#init-display-name` to create an additional vault.
+ * @param {boolean} [skipUnsavedGuard=false] - Whether unsaved-draft discard was already confirmed.
+ * @returns {Promise<void>} Resolves once `#init-panel` is focused in `#auth-view`.
+ */
 async function createNewVaultProfile(skipUnsavedGuard = false) {
   if (skipUnsavedGuard !== true && hasDirtyOpenItemForm()) {
     closeVaultSwitcherMenu();
@@ -7446,6 +9427,12 @@ async function createNewVaultProfile(skipUnsavedGuard = false) {
   byId("init-display-name").focus();
 }
 
+/**
+ * Renders profile quick-switch pill buttons (`#unlock-vault-quick-switch`) on `#auth-view` when
+ * two or more vault profiles are registered in `profiles.json`.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#unlock-vault-quick-switch` pills.
+ */
 function renderVaultQuickSwitch() {
   const container = byId("unlock-vault-quick-switch");
   clearChildren(container);
@@ -7462,6 +9449,12 @@ function renderVaultQuickSwitch() {
   }
 }
 
+/**
+ * Populates the unlocked `#vault-switcher-menu` popover with registered vault profiles (badging
+ * the active profile) plus `Connect Existing Vault Folder…` and `Create New Vault…` actions.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#vault-switcher-menu` menuitem buttons.
+ */
 function renderVaultSwitcherMenu() {
   const menu = byId("vault-switcher-menu");
   clearChildren(menu);
@@ -7489,11 +9482,24 @@ function renderVaultSwitcherMenu() {
 
 // --- Integrations, Email Alias Popover & Cancellable Breach Checks ---
 
+/**
+ * Removes a leading URL scheme prefix and trailing slashes from an endpoint URL for clean host
+ * display inside `#pref-sl-base-url`.
+ * @param {string|null|undefined} url - Raw SimpleLogin base URL string.
+ * @returns {string} Scheme-stripped host/path string, or `""` when empty.
+ */
 function stripUrlSchemeForDisplay(url) {
   if (!url) return "";
   return String(url).replace(/^[a-z]+:\/\//i, "").replace(/\/+$/, "");
 }
 
+/**
+ * Closes the `#alias-popover` Alias Studio card, invalidates in-flight alias option requests
+ * (`aliasRequestGeneration`), resets quota/recommendation/preview/advanced controls, and optionally
+ * restores focus to `#open-alias-popover`.
+ * @param {boolean} [restoreFocus=false] - Whether to return focus to `#open-alias-popover` in `#item-form`.
+ * @returns {void} Hides and resets `#alias-popover`.
+ */
 function closeAliasPopover(restoreFocus = false) {
   const popover = byId("alias-popover");
   if (!popover || popover.hidden) return;
@@ -7545,6 +9551,12 @@ function closeAliasPopover(restoreFocus = false) {
   }
 }
 
+/**
+ * Synthesizes a clean lowercase custom-alias prefix (up to 32 characters) from the current item's
+ * registrable website brand token or `#item-title` when the alias provider returns no suggestion.
+ * Inputs: None.
+ * @returns {string} Sanitized lowercase alias prefix suggestion.
+ */
 function deriveFallbackAliasPrefix() {
   const host = extractUrlHost(byId("item-url")?.value || "");
   const hostBrand = host ? registrableBrandToken(host) : "";
@@ -7556,6 +9568,12 @@ function deriveFallbackAliasPrefix() {
     .slice(0, 32);
 }
 
+/**
+ * Updates `#alias-custom-preview` (e.g. `prefix@domain.tld`) and `#alias-prefix-error` live as
+ * the user edits `#alias-custom-prefix` or changes `#alias-custom-suffix` in Alias Studio.
+ * Inputs: None.
+ * @returns {void} Synchronizes `#alias-custom-preview` text and visibility.
+ */
 function updateCustomAliasPreview() {
   const preview = byId("alias-custom-preview");
   const suffixSelect = byId("alias-custom-suffix");
@@ -7577,6 +9595,13 @@ function updateCustomAliasPreview() {
   preview.hidden = false;
 }
 
+/**
+ * Writes a newly created or recommended email alias into `#item-username`, marks `#item-form`
+ * dirty, closes `#alias-popover`, focuses `#item-username`, and shows a confirmation toast.
+ * @param {string} aliasText - Generated or selected email alias address.
+ * @param {string} [toastLabel] - Optional custom notification toast text.
+ * @returns {void} Populates `#item-username` and dismisses Alias Studio.
+ */
 function applyAliasToUsername(aliasText, toastLabel) {
   const cleaned = String(aliasText || "").replace(/[\t\r\n]/g, "").trim();
   if (!cleaned) return;
@@ -7588,6 +9613,13 @@ function applyAliasToUsername(aliasText, toastLabel) {
   notify(toastLabel || `Filled alias ${cleaned}.`);
 }
 
+/**
+ * Navigates from an open `#item-form` login draft into Preferences (`tab`) while preserving the
+ * unsaved draft in memory/DOM (`pendingDraftReturnToVault = true`), pre-selecting SimpleLogin BYOK
+ * and focusing `#pref-sl-api-key` when opening `"integrations"`.
+ * @param {string} tab - Target Preferences tab identifier (such as `"integrations"`).
+ * @returns {void} Opens `#security-view` with `#preferences-draft-return-bar` active.
+ */
 function openPreferencesFromDraft(tab) {
   pendingDraftReturnToVault = !byId("item-form").hidden;
   openPreferences(tab, pendingDraftReturnToVault);
@@ -7602,6 +9634,12 @@ function openPreferencesFromDraft(tab) {
   }
 }
 
+/**
+ * Returns from Preferences (`#security-view`) back to the preserved `#item-form` draft in
+ * `#vault-view` without scrubbing unsaved fields and focuses `#item-username`.
+ * Inputs: None.
+ * @returns {void} Hides `#preferences-draft-return-bar` and restores `#vault-view`.
+ */
 function returnToPreservedDraft() {
   if (!pendingDraftReturnToVault || sessionState !== "unlocked") return;
   pendingDraftReturnToVault = false;
@@ -7612,6 +9650,12 @@ function returnToPreservedDraft() {
   }
 }
 
+/**
+ * Updates the `#alias-advanced-meta` `<details>` summary subtitle in Alias Studio to reflect
+ * active multi-mailbox count, domain filter (`custom` / `public`), and custom `From:` sender name.
+ * Inputs: None.
+ * @returns {void} Updates `#alias-advanced-meta` text content.
+ */
 function syncAliasAdvancedSummaryMeta() {
   const metaEl = byId("alias-advanced-meta");
   if (!metaEl) return;
@@ -7623,6 +9667,13 @@ function syncAliasAdvancedSummaryMeta() {
   metaEl.textContent = parts.length > 0 ? parts.join(" · ") : "Sender name, multi-mailbox & note";
 }
 
+/**
+ * Filters `currentAliasOptions.suffixes` by `aliasDomainFilter` (`all`, `custom`, or `public`),
+ * repopulates `#alias-custom-suffix`, updates domain-filter toggle buttons, and refreshes the
+ * live custom alias preview.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#alias-custom-suffix` `<option>` elements and updates preview metadata.
+ */
 function syncAliasSuffixChoices() {
   const suffixSelect = byId("alias-custom-suffix");
   if (!suffixSelect) return;
@@ -7661,6 +9712,12 @@ function syncAliasSuffixChoices() {
   syncAliasAdvancedSummaryMeta();
 }
 
+/**
+ * Collects the selected SimpleLogin forwarding mailbox IDs from `#alias-mailbox-checklist` (when
+ * multiple mailboxes exist) or falls back to `#alias-custom-mailbox`.
+ * Inputs: None.
+ * @returns {Array<number>} Non-empty array of positive integer mailbox IDs when configured, or `[]`.
+ */
 function selectedAliasMailboxIds() {
   const checklist = byId("alias-mailbox-checklist");
   if (checklist && !byId("alias-multi-mailbox-section")?.hidden) {
@@ -7673,6 +9730,12 @@ function selectedAliasMailboxIds() {
   return Number.isInteger(primary) && primary > 0 ? [primary] : [];
 }
 
+/**
+ * Determines the descriptive note to attach to a new SimpleLogin alias, honoring explicit user
+ * edits in `#alias-custom-note` (including clearing to empty) or defaulting to `#item-title`.
+ * Inputs: None.
+ * @returns {string|null} Optional note string for `create_random_alias` / `create_custom_alias`.
+ */
 function resolvedAliasNote() {
   const noteInput = byId("alias-custom-note");
   if (noteInput && noteInput.dataset.userEdited === "true") {
@@ -7682,6 +9745,13 @@ function resolvedAliasNote() {
   return customVal ?? optional(byId("item-title").value);
 }
 
+/**
+ * Hydrates `#alias-popover` from `fetch_alias_options` results: quota banner, domain-matched
+ * existing alias recommendation, suggested prefix, filtered domain suffixes, default mailbox
+ * `<select>`, and multi-mailbox forwarding checkboxes.
+ * @param {Object} options - `AliasOptions` payload returned by `fetch_alias_options`.
+ * @returns {void} Populates Alias Studio controls and stores `currentAliasOptions`.
+ */
 function populateAliasPopoverOptions(options) {
   currentAliasOptions = options;
   aliasDomainFilter = "all";
@@ -7776,6 +9846,13 @@ function populateAliasPopoverOptions(options) {
   syncAliasAdvancedSummaryMeta();
 }
 
+/**
+ * Toggles the `#alias-popover` Alias Studio inside `#item-form`: redirects to Integrations
+ * Preferences (preserving the open draft) if no alias provider is configured, or fetches live
+ * suffixes, recommendations, and mailboxes via `fetch_alias_options`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once Alias Studio is closed, redirected, or hydrated.
+ */
 async function toggleAliasPopover() {
   if (sessionState !== "unlocked" || byId("item-form").hidden) return;
   const popover = byId("alias-popover");
@@ -7823,6 +9900,12 @@ async function toggleAliasPopover() {
   }
 }
 
+/**
+ * Creates a random word-based or UUID-based email alias via `create_random_alias` guarded by
+ * `aliasRequestGeneration` and fills the resulting address into `#item-username`.
+ * @param {string} kind - Random alias mode (`"word"` or `"uuid"`).
+ * @returns {Promise<void>} Resolves after creating and applying the alias or displaying an error.
+ */
 async function createAndFillRandomAlias(kind) {
   if (sessionState !== "unlocked" || byId("alias-popover").hidden) return;
   const statusEl = byId("alias-popover-status");
@@ -7843,6 +9926,12 @@ async function createAndFillRandomAlias(kind) {
   }
 }
 
+/**
+ * Validates `#alias-custom-prefix` and `#alias-custom-suffix`, invokes `create_custom_alias` with
+ * selected mailbox IDs, note, and optional sender display name, and fills `#item-username`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the custom alias is created and applied.
+ */
 async function createAndFillCustomAlias() {
   if (sessionState !== "unlocked" || byId("alias-popover").hidden) return;
   const aliasPrefix = byId("alias-custom-prefix").value.replace(/[\t\r\n]/g, "").trim();
@@ -7879,6 +9968,12 @@ async function createAndFillCustomAlias() {
   }
 }
 
+/**
+ * Maps an `EmailAliasMode` enum variant (`Disabled`, `Byok`, `ManagedRelay`) to its consumer
+ * `<option>` label in Integrations Preferences.
+ * @param {string} mode - Daemon email alias provider mode string.
+ * @returns {string} Human-readable option label.
+ */
 function aliasModeOptionLabel(mode) {
   return ({
     Disabled: "Off",
@@ -7887,6 +9982,12 @@ function aliasModeOptionLabel(mode) {
   })[mode] || mode;
 }
 
+/**
+ * Maps an `AccountBreachMode` enum variant (`PublicDefault`, `Byok`, `ManagedRelay`, `Disabled`)
+ * to its consumer `<option>` label in Integrations Preferences.
+ * @param {string} mode - Daemon site/account breach mode string.
+ * @returns {string} Human-readable option label.
+ */
 function accountModeOptionLabel(mode) {
   return ({
     PublicDefault: "Public Site Breach Catalog (Free)",
@@ -7896,6 +9997,12 @@ function accountModeOptionLabel(mode) {
   })[mode] || mode;
 }
 
+/**
+ * Updates `#pref-hibp-raw-dump-display` (`dataset.rawPath` and `~`-formatted display value) and
+ * toggles `#clear-hibp-dump-path` for offline local HIBP password-dump searches.
+ * @param {string|null|undefined} rawPath - Selected local HIBP dump file or split-range folder path.
+ * @returns {void} Updates raw-dump path display and clear button visibility.
+ */
 function setRawDumpSelection(rawPath) {
   const input = byId("pref-hibp-raw-dump-display");
   if (!input) return;
@@ -7905,6 +10012,13 @@ function setRawDumpSelection(rawPath) {
   if (byId("clear-hibp-dump-path")) byId("clear-hibp-dump-path").hidden = !clean;
 }
 
+/**
+ * Synchronizes the SimpleLogin mailbox verification button (`#refresh-sl-mailboxes`) and default
+ * mailbox selector (`#pref-sl-mailbox-row` / `#pref-sl-default-mailbox`) with `verifiedSimpleLoginMailboxes`
+ * and saved integration capabilities.
+ * Inputs: None.
+ * @returns {void} Updates SimpleLogin mailbox `<select>` options and row visibility.
+ */
 function syncSimpleLoginMailboxControls() {
   const slMode = byId("pref-sl-mode").value;
   const typedKey = byId("pref-sl-api-key").value.trim();
@@ -7950,6 +10064,12 @@ function syncSimpleLoginMailboxControls() {
   mailboxRow.hidden = false;
 }
 
+/**
+ * Toggles BYOK API-key fieldsets and local raw-dump path rows in `#integrations-preferences-card`
+ * according to the selected SimpleLogin and HIBP modes, and refreshes privacy disclosures.
+ * Inputs: None.
+ * @returns {void} Synchronizes Integrations form conditional sections and privacy notes.
+ */
 function syncIntegrationsFormVisibility() {
   const slMode = byId("pref-sl-mode").value;
   const supportedAlias = Array.isArray(integrationCapabilities?.supported_alias_modes)
@@ -7972,6 +10092,12 @@ function syncIntegrationsFormVisibility() {
   updateLookoutPrivacyDisclosure();
 }
 
+/**
+ * Hydrates `#integrations-preferences-card` controls, status badges, masked saved-key placeholders,
+ * rate-limit inputs, and local raw-dump paths from `coyoted`'s `IntegrationCapabilities` snapshot.
+ * @param {Object|null} caps - `IntegrationCapabilities` payload returned by the daemon.
+ * @returns {void} Updates `integrationCapabilities` and populates Integrations Preferences DOM.
+ */
 function renderIntegrationCapabilities(caps) {
   integrationCapabilities = caps;
   if (!caps) return;
@@ -8055,6 +10181,12 @@ function renderIntegrationCapabilities(caps) {
   }
 }
 
+/**
+ * Queries `get_integration_capabilities` from `coyoted` guarded by `workspaceEpoch` and
+ * `integrationsRefreshSeq` and renders the returned capabilities into Preferences.
+ * Inputs: None.
+ * @returns {Promise<Object|null>} Resolves to the updated `integrationCapabilities`, or `null` if locked/stale.
+ */
 async function refreshIntegrationCapabilities() {
   if (sessionState !== "unlocked") return null;
   const epoch = workspaceEpoch;
@@ -8069,6 +10201,12 @@ async function refreshIntegrationCapabilities() {
   }
 }
 
+/**
+ * Builds an `update_integration_settings` argument fragment that preserves the currently saved
+ * HIBP breach-check settings unchanged while SimpleLogin fields auto-save on `blur` or `change`.
+ * Inputs: None.
+ * @returns {Object} Preserved HIBP arguments for `update_integration_settings`.
+ */
 function preservedHibpArgsForSimpleLoginAutoSave() {
   const preservedAccMode = integrationCapabilities?.account_breach_mode || "PublicDefault";
   const preservedRpm = Number(integrationCapabilities?.hibp_rpm_limit) || 10;
@@ -8083,6 +10221,13 @@ function preservedHibpArgsForSimpleLoginAutoSave() {
   };
 }
 
+/**
+ * Automatically persists and verifies SimpleLogin BYOK configuration changes on `blur`/`change`
+ * (mode toggle, API key entry/removal, self-hosted base URL, default mailbox, or hostname sharing)
+ * without requiring a separate manual form submit, deduplicating via `lastAutoSavedSimpleLoginSignature`.
+ * @param {string} [trigger="blur"] - Event source identifier (`"blur"`, `"change"`, `"mode"`, `"base_url"`, `"mailbox"`, `"share"`, `"clear"`).
+ * @returns {Promise<void>} Resolves once SimpleLogin settings are saved and mailboxes verified if needed.
+ */
 async function autoSaveSimpleLoginSettings(trigger = "blur") {
   if (sessionState !== "unlocked") return;
   const typedSlKey = byId("pref-sl-api-key").value.trim();
@@ -8187,6 +10332,13 @@ async function autoSaveSimpleLoginSettings(trigger = "blur") {
   }
 }
 
+/**
+ * Saves any pending SimpleLogin BYOK key/URL edits (when non-silent), verifies SimpleLogin API
+ * connectivity via `fetch_alias_options`, populates `verifiedSimpleLoginMailboxes` and the default
+ * mailbox selector, and persists an initial default mailbox ID when none was stored yet.
+ * @param {boolean} [silent=false] - Whether to suppress spinner toasts and validation errors during background hydration.
+ * @returns {Promise<void>} Resolves once mailbox verification finishes and UI badges are updated.
+ */
 async function loadSimpleLoginMailboxes(silent = false) {
   if (sessionState !== "unlocked") return;
   const verifySeq = ++simpleLoginVerifySeq;
@@ -8315,6 +10467,13 @@ async function loadSimpleLoginMailboxes(silent = false) {
   }
 }
 
+/**
+ * Validates and submits the full `#integrations-settings-form` (SimpleLogin alias mode/key/URL/mailbox
+ * and HIBP password source/raw-dump path/account mode/BYOK key/RPM limit) via
+ * `update_integration_settings`, returning to any preserved login draft afterward.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once encrypted integration settings are saved in the vault.
+ */
 async function saveIntegrationSettingsForm() {
   const slMode = byId("pref-sl-mode").value || "Disabled";
   const slKeyRaw = byId("pref-sl-api-key").value.trim();
@@ -8369,6 +10528,11 @@ async function saveIntegrationSettingsForm() {
   }
 }
 
+/**
+ * Cancels any pending 400 ms `breachPollTimer` timeout polling background data-breach audit progress.
+ * Inputs: None.
+ * @returns {void} Clears `breachPollTimer`.
+ */
 function stopBreachAuditPolling() {
   if (breachPollTimer) {
     clearTimeout(breachPollTimer);
@@ -8376,6 +10540,13 @@ function stopBreachAuditPolling() {
   }
 }
 
+/**
+ * Polls `get_breach_audit_status` guarded by `workspaceEpoch`, updates `breachAuditStatus`,
+ * re-renders `#lookout-view` when active, and either schedules the next 400 ms poll while running
+ * or announces completion once finished.
+ * Inputs: None.
+ * @returns {Promise<Object|null>} Resolves to the latest `breachAuditStatus`, or `null` when locked/stale.
+ */
 async function pollBreachAuditOnce() {
   if (sessionState !== "unlocked") {
     stopBreachAuditPolling();
@@ -8405,6 +10576,12 @@ async function pollBreachAuditOnce() {
   }
 }
 
+/**
+ * Schedules a 400 ms timer tick to invoke `pollBreachAuditOnce()` while a background data-breach
+ * check is running in `coyoted`.
+ * Inputs: None.
+ * @returns {void} Arms `breachPollTimer`.
+ */
 function startBreachAuditPolling() {
   stopBreachAuditPolling();
   breachPollTimer = setTimeout(() => {
@@ -8412,6 +10589,13 @@ function startBreachAuditPolling() {
   }, 400);
 }
 
+/**
+ * Starts an on-demand data-breach check (`start_breach_audit` with `forceRefresh: true`),
+ * automatically chaining through `#step-up-lookout-modal` (`pendingBreachCheckAfterLookout = true`)
+ * if `coyoted` requires fresh Step-Up authentication first.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once breach auditing starts (and begins polling) or opens Step-Up.
+ */
 async function triggerLookoutBreachCheck() {
   if (sessionState !== "unlocked") return;
   try {
@@ -8445,6 +10629,12 @@ async function triggerLookoutBreachCheck() {
   }
 }
 
+/**
+ * Stops local breach-audit polling and requests cancellation of an in-flight background breach
+ * audit in `coyoted` via `cancel_breach_audit`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once cancellation status is reflected in `#lookout-view`.
+ */
 async function cancelLookoutBreachCheck() {
   if (sessionState !== "unlocked") return;
   stopBreachAuditPolling();
@@ -8460,6 +10650,14 @@ async function cancelLookoutBreachCheck() {
   }
 }
 
+/**
+ * Handles `Escape` in strict layered priority: closes open dropdowns/context menus/Alias Studio
+ * first, backs out of Quick Access detail or dismisses modals/auxiliary windows, closes onboarding
+ * emergency dialogs, returns from draft-preserved or locked Preferences, guards closing `#item-form`,
+ * and finally resets active vault search/filters.
+ * Inputs: None.
+ * @returns {void} Dismisses the topmost transient UI layer.
+ */
 function handleEscape() {
   if (!byId("vault-switcher-menu").hidden) { closeVaultSwitcherMenu(); return; }
   if (byId("folder-context-menu") && !byId("folder-context-menu").hidden) {
@@ -9088,6 +11286,12 @@ document.addEventListener("keydown", async (event) => {
 
 // --- Tags, Linked Items, Trash & Large Type ---
 
+/**
+ * Renders removable `#tag` chip pills inside `#tag-chip-list` for `currentTags`, optionally marks
+ * `#item-form` dirty, and refreshes the `#known-tags-list` autocomplete `<datalist>`.
+ * @param {boolean} [markDirty=false] - Whether to set `itemFormDirty = true` after tag mutation.
+ * @returns {void} Rebuilds `#tag-chip-list` and `#known-tags-list`.
+ */
 function renderTagChips(markDirty = false) {
   if (markDirty) itemFormDirty = true;
   const list = byId("tag-chip-list");
@@ -9114,11 +11318,24 @@ function renderTagChips(markDirty = false) {
   }
 }
 
+/**
+ * Deduplicates `tags`, assigns them to `currentTags`, and renders composer tag chips without
+ * marking the form dirty.
+ * @param {Array<string>} tags - Initial tag strings for the item composer.
+ * @returns {void} Replaces `currentTags` and updates `#tag-chip-list`.
+ */
 function setTagChips(tags) {
   currentTags = [...new Set(tags)];
   renderTagChips(false);
 }
 
+/**
+ * Tokenizes whitespace- or comma-delimited tags in `#item-tag-entry`, enforcing the 64-character
+ * length limit, rejecting control/directional formatting characters, deduplicating case-insensitively
+ * up to 16 tags per item, clearing `#item-tag-entry`, and re-rendering tag chips.
+ * Inputs: None.
+ * @returns {void} Appends valid tags to `currentTags` and updates `#tag-chip-list`.
+ */
 function commitTagInput() {
   const input = byId("item-tag-entry");
   const raw = input.value;
@@ -9147,6 +11364,15 @@ function commitTagInput() {
   renderTagChips(added);
 }
 
+/**
+ * Queries `coyoted` via `query_items` (capped at `MAX_SELECT_ITEM_OPTIONS = 200` options) to
+ * populate a custom-field `item_link` `<select>` in `pagedVaultMode`, excluding `currentItem.id`
+ * and preserving any previously linked target item via `get_item_summary`.
+ * @param {HTMLSelectElement} select - Target linked-item `<select>` element.
+ * @param {string} selected - Currently linked target item UUID, or `""`.
+ * @param {string} filterQuery - Optional search filter entered in `.item-link-filter-input`.
+ * @returns {Promise<void>} Resolves once `select` options are populated for the active epoch.
+ */
 async function populateItemLinkSelectPaged(select, selected, filterQuery) {
   if (!select || sessionState !== "unlocked") return;
   const epoch = workspaceEpoch;
@@ -9222,6 +11448,15 @@ async function populateItemLinkSelectPaged(select, selected, filterQuery) {
   }
 }
 
+/**
+ * Populates a custom-field `item_link` `<select>` with up to 200 filterable active items
+ * (excluding `currentItem.id`), delegating to `populateItemLinkSelectPaged` in `pagedVaultMode`
+ * or scanning `ensureCachedSortOrder()` locally.
+ * @param {HTMLSelectElement} select - Target `<select>` control in `.custom-field-row`.
+ * @param {string} [selected=""] - Currently selected target item UUID.
+ * @param {string} [filterQuery=""] - Substring filter from `.item-link-filter-input`.
+ * @returns {void} Rebuilds `<option>` nodes on `select` (and starts paged query if applicable).
+ */
 function populateItemLinkSelect(select, selected = "", filterQuery = "") {
   clearChildren(select);
   const placeholder = document.createElement("option");
@@ -9282,6 +11517,13 @@ function populateItemLinkSelect(select, selected = "", filterQuery = "") {
   select.value = selected;
 }
 
+/**
+ * Navigates to a linked vault item `targetId` (resolving its summary via `get_item_summary` in
+ * `pagedVaultMode` if uncached), switching scope to `trash` or `all` to match the target item's
+ * state before calling `selectItem(targetId)`.
+ * @param {string} targetId - Destination linked item UUID.
+ * @returns {Promise<void>} Resolves once the linked item is selected in the Inspector.
+ */
 async function openLinkedItem(targetId) {
   const epoch = workspaceEpoch;
   let target = itemsById.get(targetId) || allItems.find((item) => item.id === targetId) || null;
@@ -9299,6 +11541,14 @@ async function openLinkedItem(targetId) {
   await selectItem(targetId);
 }
 
+/**
+ * Appends a clickable `.linked-item-row` button (offline brand avatar, title, subtitle, and
+ * relationship label) to `#linked-items-list`.
+ * @param {HTMLElement} list - `#linked-items-list` container element.
+ * @param {Object} target - Linked target `ItemSummary` object.
+ * @param {string} linkLabel - Outbound custom-field label or `"Linked from"`.
+ * @returns {void} Appends the constructed linked-item button to `list`.
+ */
 function appendLinkedItemRow(list, target, linkLabel) {
   const row = makeButton("", () => openLinkedItem(target.id), "linked-item-row");
   row.append(itemAvatar(target.item_type, false, target));
@@ -9315,6 +11565,13 @@ function appendLinkedItemRow(list, target, linkLabel) {
   list.append(row);
 }
 
+/**
+ * Fetches outbound and inbound linked item summaries for `itemId` from `coyoted` via
+ * `get_linked_items` in `pagedVaultMode` and renders them inside `#linked-items-section`.
+ * @param {string} itemId - Inspected item UUID.
+ * @param {number} generation - `detailGeneration` token captured when rendering the Inspector.
+ * @returns {Promise<void>} Resolves once `#linked-items-list` and section visibility are updated.
+ */
 async function renderLinkedItemsPaged(itemId, generation) {
   const epoch = workspaceEpoch;
   try {
@@ -9335,6 +11592,13 @@ async function renderLinkedItemsPaged(itemId, generation) {
   }
 }
 
+/**
+ * Renders bidirectional item relationships (outbound `item_link` custom fields and inbound
+ * `incomingLinksById` references) in `#linked-items-section` for `currentItem`, using
+ * `renderLinkedItemsPaged` in `pagedVaultMode`.
+ * Inputs: None.
+ * @returns {void} Populates `#linked-items-list` and toggles `#linked-items-section`.
+ */
 function renderLinkedItems() {
   const section = byId("linked-items-section");
   const list = byId("linked-items-list");
@@ -9360,11 +11624,22 @@ function renderLinkedItems() {
   section.hidden = list.children.length === 0;
 }
 
+/**
+ * Hides `#inspector-more-menu` and resets `aria-expanded="false"` on `#inspector-more-button`.
+ * Inputs: None.
+ * @returns {void} Closes the Inspector `⋯` overflow menu.
+ */
 function closeInspectorMenu() {
   byId("inspector-more-menu").hidden = true;
   byId("inspector-more-button").setAttribute("aria-expanded", "false");
 }
 
+/**
+ * Toggles the `#inspector-more-menu` overflow menu in the Inspector header, closing competing
+ * folder/new-item menus and focusing the first visible menu action when opened.
+ * Inputs: None.
+ * @returns {void} Toggles `#inspector-more-menu` visibility and `aria-expanded`.
+ */
 function toggleInspectorMenu() {
   closeFolderContextMenu();
   closeNewItemMenu();
@@ -9374,6 +11649,13 @@ function toggleInspectorMenu() {
   if (!menu.hidden) menu.querySelector("button:not([hidden])")?.focus();
 }
 
+/**
+ * Prompts for a local file via `choose_file`, encrypts and attaches it to `currentItem` via
+ * `add_file` (inheriting `currentItem.folder_id`), refreshes file/item state, and re-renders
+ * `#item-attachment-list`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the file is encrypted, attached, and displayed.
+ */
 async function attachToCurrentItem() {
   if (!currentItem || currentItem.trashed_at_unix != null) return;
   const itemId = currentItem.id;
@@ -9396,6 +11678,13 @@ async function attachToCurrentItem() {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+/**
+ * Soft-deletes `currentItem` (and its attached files) into encrypted Trash via `trash_item`,
+ * switches `activeScope` to `"trash"`, refreshes point summaries and files, and re-selects the
+ * trashed item in the Inspector.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the item is moved to Trash and inspected there.
+ */
 async function trashCurrentItem() {
   const id = currentItem?.id;
   if (!id) return;
@@ -9409,6 +11698,12 @@ async function trashCurrentItem() {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+/**
+ * Restores a trashed `currentItem` (and its attachments) back to active items via `restore_item`,
+ * switches `activeScope` to `"all"`, refreshes point summaries and files, and re-selects the item.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the item is restored to active vault scope.
+ */
 async function restoreCurrentItem() {
   const id = currentItem?.id;
   if (!id) return;
@@ -9421,6 +11716,12 @@ async function restoreCurrentItem() {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+/**
+ * Uses two-click inline confirmation (`requestDelete` on `#empty-trash`) to permanently purge all
+ * trashed items and files via `empty_trash`, scrubbing the Inspector and refreshing the workspace.
+ * Inputs: None.
+ * @returns {void} Arms two-step confirmation or executes permanent Trash purge.
+ */
 function emptyCurrentTrash() {
   requestDelete(byId("empty-trash"), async () => {
     try {
@@ -9432,11 +11733,23 @@ function emptyCurrentTrash() {
   });
 }
 
+/**
+ * Checks whether `currentItem` has at least one secret or primary text field eligible for
+ * character-indexed Large Type display.
+ * Inputs: None.
+ * @returns {boolean} `true` if Large Type can display a value for `currentItem`; otherwise `false`.
+ */
 function itemHasLargeTypeValue() {
   const details = currentItem?.details;
   return Boolean(currentItem && (currentItem.has_password || currentItem.username || currentItem.notes || details?.has_private_key || details?.has_card_number || details?.has_id_number));
 }
 
+/**
+ * Zeroes `largeTypeState.value`, clears `largeTypeState`, and removes all `.large-type-tile` DOM
+ * nodes and headings from `#large-type-modal`.
+ * Inputs: None.
+ * @returns {void} Scrubs Large Type secret characters from memory and DOM.
+ */
 function clearLargeType() {
   if (largeTypeState) largeTypeState.value = "";
   largeTypeState = null;
@@ -9445,6 +11758,13 @@ function clearLargeType() {
   byId("large-type-subtitle").textContent = "";
 }
 
+/**
+ * Renders `largeTypeState.value` as 1-indexed, character-classified (`.digit`, `.letter`,
+ * `.symbol`) `.large-type-tile` elements inside `#large-type-grid`, grouped into 4-character blocks
+ * when `#large-type-grouped` is checked.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#large-type-grid` character tiles.
+ */
 function renderLargeType() {
   const grid = byId("large-type-grid");
   clearChildren(grid);
@@ -9470,6 +11790,14 @@ function renderLargeType() {
   }
 }
 
+/**
+ * Opens `#large-type-modal` for an Inspector field (`label`), lazily revealing secret fields via
+ * `reveal_item_secret` (and checking Velocity Guard state) when not already revealed in
+ * `revealedInspectorFields`.
+ * @param {string} label - Field title shown in `#large-type-title`.
+ * @param {Object} [options={}] - Field descriptor (`value`, `secret`, `field`, `fieldKey`).
+ * @returns {Promise<void>} Resolves once `largeTypeState` is populated and `#large-type-modal` is rendered.
+ */
 async function showLargeType(label, options = {}) {
   if (!currentItem) return;
   const itemId = currentItem.id;
@@ -9496,6 +11824,12 @@ async function showLargeType(label, options = {}) {
 
 // --- 1Password (.1pux) Migration, Unified CYQ1 Connect, Sync & Distress PIN ---
 
+/**
+ * Resets `.1pux` migration controls and preview metrics, opens `#import-1pux-modal` when unlocked,
+ * and focuses `#choose-1pux-file`.
+ * Inputs: None.
+ * @returns {void} Resets and opens `#import-1pux-modal`.
+ */
 function open1PuxImport() {
   if (sessionState !== "unlocked") return;
   setPathInput("import-1pux-path", "");
@@ -9506,6 +11840,13 @@ function open1PuxImport() {
   byId("choose-1pux-file").focus();
 }
 
+/**
+ * Renders dry-run `.1pux` import counts (items, folders, resolved/unresolved item links,
+ * encrypted attachments, passkey reminders, and skipped oversized/excess files) into
+ * `#import-preview` and enables `#import-1pux-submit` when `imported_items > 0`.
+ * @param {Object} report - Dry-run migration report returned by `import_1pux`.
+ * @returns {void} Populates `#import-preview` metric tiles.
+ */
 function renderImportPreview(report) {
   const preview = byId("import-preview");
   clearChildren(preview);
@@ -9532,6 +11873,13 @@ function renderImportPreview(report) {
   byId("import-1pux-submit").disabled = report.imported_items === 0;
 }
 
+/**
+ * Executes `import_1pux` against `#import-1pux-path` in either `dryRun: true` preview mode or
+ * live import mode (`dryRun: false`), guarded by `importPreviewGeneration`, and refreshes the
+ * workspace and advises secure plaintext cleanup after live import.
+ * @param {boolean} dryRun - `true` to preview without writing to the vault; `false` to commit the import.
+ * @returns {Promise<void>} Resolves once preview rendering or full vault refresh completes.
+ */
 async function run1PuxImport(dryRun) {
   const inputPath = pathValue("import-1pux-path");
   if (!inputPath) { notify("Choose a .1pux export first.", true); return; }
@@ -9563,6 +11911,12 @@ async function run1PuxImport(dryRun) {
   }
 }
 
+/**
+ * Resets KeePassXC `.kdbx` path, optional keyfile, archive password, options, and preview tiles,
+ * opens `#import-kdbx-modal` when unlocked, and focuses `#choose-kdbx-file`.
+ * Inputs: None.
+ * @returns {void} Resets and opens `#import-kdbx-modal`.
+ */
 function openKdbxImport() {
   if (sessionState !== "unlocked") return;
   setPathInput("import-kdbx-path", "");
@@ -9581,6 +11935,13 @@ function openKdbxImport() {
   byId("choose-kdbx-file").focus();
 }
 
+/**
+ * Renders dry-run KeePassXC `.kdbx` import metrics (items, Personal Folders, encrypted attachments,
+ * Recycle Bin items routed to Trash or skipped, skipped attachments, and clamped fields) into
+ * `#import-kdbx-preview`.
+ * @param {Object} report - Dry-run report returned by `import_kdbx`.
+ * @returns {void} Populates `#import-kdbx-preview` and updates `#import-kdbx-submit` enablement.
+ */
 function renderKdbxImportPreview(report) {
   const preview = byId("import-kdbx-preview");
   clearChildren(preview);
@@ -9607,6 +11968,13 @@ function renderKdbxImportPreview(report) {
   byId("import-kdbx-submit").disabled = report.imported_items === 0;
 }
 
+/**
+ * Invokes `import_kdbx` with the selected `.kdbx` database path, password, optional keyfile, and
+ * folder/Recycle Bin flags in either dry-run preview mode or live import mode, guarded by
+ * `kdbxPreviewGeneration`.
+ * @param {boolean} dryRun - `true` to preview counts without writing; `false` to import into the vault.
+ * @returns {Promise<void>} Resolves once the `.kdbx` preview or post-import `refreshAll()` finishes.
+ */
 async function runKdbxImport(dryRun) {
   const inputPath = pathValue("import-kdbx-path");
   if (!inputPath) {
@@ -9653,6 +12021,13 @@ async function runKdbxImport(dryRun) {
   }
 }
 
+/**
+ * Resets and opens `#connect-vault-modal` for connecting an existing Vault Data Folder on a new or
+ * recovered device using an immutable 37-byte `CYQ1` Recovery Kit + current Master Password,
+ * configuring OS credential store sealing vs manual `.key` file output and optional biometrics.
+ * Inputs: None.
+ * @returns {void} Initializes `#connect-vault-modal` controls and opens the dialog.
+ */
 function openConnectVault() {
   clearNotices();
   stopRecoveryCamera();
@@ -9676,6 +12051,13 @@ function openConnectVault() {
   openModal("connect-vault-modal");
 }
 
+/**
+ * Normalizes `#connect-recovery-key` input to uppercase, verifies 60-character compact CYQ1 length,
+ * validates the embedded CRC-32 checksum via `inspect_recovery_qr` guarded by
+ * `recoveryValidationGeneration`, and formats valid codes into `CYQ1-XXXXX-...` groups.
+ * Inputs: None.
+ * @returns {Promise<boolean>} Resolves to `true` when the CYQ1 code passes format and CRC-32 verification; otherwise `false`.
+ */
 async function validateConnectRecoveryKey() {
   const input = byId("connect-recovery-key");
   const cleaned = input.value.toUpperCase().replace(/[\t\r\n ]/g, "");
@@ -9710,11 +12092,24 @@ async function validateConnectRecoveryKey() {
   }
 }
 
+/**
+ * Draws `qr` onto `#recovery-qr-canvas` via `renderRecoveryQr` and opens `#recovery-qr-preview-modal`
+ * for printing, PNG export, or concealed recovery-code copy.
+ * @param {Object} qr - CYQ1 QR payload (`grouped_code`, `qr_size`, `qr_modules`).
+ * @returns {void} Renders `qr` and opens `#recovery-qr-preview-modal`.
+ */
 function showRecoveryKit(qr) {
   renderRecoveryQr(qr);
   openModal("recovery-qr-preview-modal");
 }
 
+/**
+ * Triggers an immediate bidirectional blind-pool sync of the active Vault Data Folder via
+ * `sync_data_directory`, refreshes all workspace views and daemon status, and reports inserted and
+ * merged item counts.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once Vault Data Folder sync and UI refresh complete.
+ */
 async function syncNowDataFolder() {
   try {
     const response = await invoke("sync_data_directory", { folderId: null, sharedDir: null });
@@ -9724,6 +12119,12 @@ async function syncNowDataFolder() {
   } catch (error) { notify(friendlyError(error), true); }
 }
 
+/**
+ * Invokes `compact_data_directory` to merge delta shards and reclaim unreferenced CAS blobs in the
+ * Vault Data Folder blind pool while maintaining the uniform 512 KiB quantum-of-8 invariant.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after compaction finishes and `refreshStatus()` updates sync metrics.
+ */
 async function compactNowDataFolder() {
   const button = byId("compact-data-folder");
   button.disabled = true;
@@ -9735,6 +12136,15 @@ async function compactNowDataFolder() {
   finally { button.disabled = false; }
 }
 
+/**
+ * Silently reconciles items, files, folders, personal folders, and integration capabilities when
+ * `daemon_status` detects an external `vault_generation` bump (e.g. background Vault Data Folder
+ * watcher sync or CLI mutation): never touches an open `#item-form` editor, scrubs the read-only
+ * Inspector if the selected item vanished or crossed the active/Trash boundary, and preserves any
+ * user-revealed live TOTP display across the refresh.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once background vault changes are merged into the active UI.
+ */
 async function refreshWorkspaceFromBackground() {
   if (sessionState !== "unlocked") return;
   const epoch = workspaceEpoch;
@@ -9807,6 +12217,13 @@ async function refreshWorkspaceFromBackground() {
   if (currentView === "lookout") renderLookout();
 }
 
+/**
+ * Identifies the primary secret field key (`"password"`, `"card_number"`, `"identity_id"`,
+ * `"private_key"`, or `"note"`) present on `item`, or `null` if the item currently holds no
+ * primary secret.
+ * @param {Object|null} item - Vault item summary or detail object.
+ * @returns {string|null} Logical secret field key, or `null` when absent.
+ */
 function primarySecretFieldKeyForItem(item) {
   if (!item) return null;
   if (item.item_type === "payment_card") {
@@ -9825,6 +12242,13 @@ function primarySecretFieldKeyForItem(item) {
   return null;
 }
 
+/**
+ * Returns the category-specific action caption (`Copy Password`, `Copy Card Number`,
+ * `Copy Secure Note`, `Copy Private Key`, `Copy API Secret`, or `Copy Government ID`) for
+ * `#menu-copy-primary` in `#inspector-more-menu`.
+ * @param {Object|null} item - Currently inspected vault item.
+ * @returns {string} Menu button label for copying `item`'s primary secret.
+ */
 function primarySecretMenuLabel(item) {
   switch (item?.item_type) {
     case "login": return "Copy Password";
@@ -9837,6 +12261,13 @@ function primarySecretMenuLabel(item) {
   }
 }
 
+/**
+ * Determines the secondary copy action descriptor (`{ kind, label }`) for `#menu-copy-secondary`
+ * in `#inspector-more-menu` (`Copy Username`, `Copy Public Key`, `Copy Key ID`, `Copy CVV`, or
+ * `Copy Email`), or `null` when unavailable.
+ * @param {Object|null} item - Currently inspected vault item.
+ * @returns {{kind: string, label: string}|null} Secondary menu copy descriptor, or `null`.
+ */
 function secondaryPublicMenuInfo(item) {
   if (!item) return null;
   if (item.item_type === "login" && item.username) {
@@ -9857,6 +12288,13 @@ function secondaryPublicMenuInfo(item) {
   return null;
 }
 
+/**
+ * Copies `item`'s secondary field as described by `secondaryPublicMenuInfo(item)`, using
+ * `copyItemSecret` for payment-card CVVs and `copyPublicText` (fetching unrevealed item details if
+ * needed) for usernames, SSH public keys, API key IDs, and identity emails.
+ * @param {Object} item - Vault item whose secondary field should be copied.
+ * @returns {Promise<void>} Resolves once the secondary field copy completes.
+ */
 async function copyItemSecondaryField(item) {
   const info = secondaryPublicMenuInfo(item);
   if (!info) return;
@@ -10236,6 +12674,14 @@ byId("generator-exclude").addEventListener("input", generateSecret);
 
 // --- Startup & Foreground Synchronization ---
 
+/**
+ * Bootstraps the Coyote Desktop WebView controller: applies initial theme, loads platform metadata,
+ * profiles, chimes, and saved preferences via `desktop_bootstrap`, reconciles daemon session
+ * status and profile inspection, reveals non-main auxiliary windows once hydrated, and starts the
+ * 5-second foreground-only status poll (`0%` idle CPU when hidden/backgrounded).
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once startup hydration completes and `startupComplete` is set.
+ */
 async function start() {
   applyThemeMode(desktopPreferences.theme_mode);
   try {
@@ -10289,6 +12735,13 @@ async function start() {
   }
 }
 
+/**
+ * Marks the window foregrounded (`windowBackgrounded = false`) on window `focus` or visible
+ * `visibilitychange`, immediately polling `refreshStatus()` and refreshing any expired revealed
+ * TOTP code.
+ * Inputs: None.
+ * @returns {void} Resumes foreground status synchronization after startup.
+ */
 function syncForegroundState() {
   windowBackgrounded = false;
   if (!startupComplete) return;
@@ -10296,6 +12749,14 @@ function syncForegroundState() {
   if (sessionState === "unlocked" && totpRevealed && currentItem?.has_totp && Date.now() >= totpExpiresAtMs - 1000) refreshTotpCode();
 }
 
+/**
+ * Handles `coyote-window-backgrounded` when hiding into the Menu Bar / System Tray with
+ * `keep_in_background` enabled (without locking `coyoted`): scrubs revealed Inspector fields, live
+ * TOTP digits, Quick Access details, modals, recovery cameras/QR canvases, generators, and Large
+ * Type tiles while preserving any open `#item-form` draft.
+ * Inputs: None.
+ * @returns {void} Scrubs transient revealed DOM secrets while keeping the background session intact.
+ */
 function scrubTransientSecretsForBackground() {
   windowBackgrounded = true;
   if (windowRole !== "main" && document.documentElement) {
@@ -10319,6 +12780,14 @@ function scrubTransientSecretsForBackground() {
   }
 }
 
+/**
+ * Transitions the WebView immediately to `cold_locked` `#auth-view` upon receiving
+ * `coyote-window-hidden` or `coyote-tray-locked` events from the Tauri bridge, scrubbing all
+ * secrets, clipboards, and modals, hiding `#vault-switcher` and `#navigation`, and polling
+ * `refreshStatus()`.
+ * @param {boolean} [markBackgrounded=false] - Whether to mark `windowBackgrounded = true` to pause 5-second polling while hidden.
+ * @returns {void} Scrubs the workspace and switches the UI to the locked authentication screen.
+ */
 function transitionUiToLocked(markBackgrounded = false) {
   windowBackgrounded = Boolean(markBackgrounded || document.hidden);
   if (windowRole !== "main" && document.documentElement) {

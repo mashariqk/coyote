@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Word list: Electronic Frontier Foundation, EFF Short Wordlist #2, CC BY 3.0.
 
+/**
+ * File Purpose: Frozen 1,296-word EFF Short Wordlist #2 (`PASSPHRASE_WORDS`) for local passphrase generation.
+ *
+ * Consumed by Coyote Desktop's WebCrypto CSPRNG passphrase generator (`Mod+G`) to sample uniform
+ * multi-word passphrases (~10.34 bits of entropy per word) entirely offline inside the WebView.
+ */
+
 export const PASSPHRASE_WORDS = Object.freeze([
   "aardvark",
   "abandoned",

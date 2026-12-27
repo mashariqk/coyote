@@ -1,26 +1,42 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Authenticated local AEAD IPC server/client, Vault Profile orchestration, and background
-//! `BlindSyncPool` watcher/compactor for `coyoted`.
+//! Authenticated local AEAD IPC transport, multi-vault profile orchestration, step-up and coercion
+//! enforcement, and background worker loops for `coyoted`.
 //!
-//! Architecture & security boundaries:
-//! 1. **Per-Connection Single-Use AEAD Framing:** `coyoted` writes a `0600` bootstrap capability
-//!    file (`coyoted.auth`) inside `0700` `runtime_dir` holding a page-pinned 256-bit `ipc_key`.
-//!    Each accepted Unix domain socket (or loopback TCP stream with `TCP_NODELAY` on Windows)
-//!    receives a fresh 128-bit `connection_id`, and every request/response frame derives a
-//!    single-use `AES-256-GCM` subkey via `HKDF-SHA384` binding `connection_id` and monotonic
-//!    `sequence` into Associated Data.
-//! 2. **Mandatory Vault Data Folder & Private SQLite Cache:** `CreateVault` and
-//!    `ConnectVaultDataFolder` manage local SQLite `.vault` caches inside `state_dir/vaults/`
-//!    (`VaultProfileRegistry` in `state_dir/profiles.json`) while maintaining a uniform `512 KiB`
-//!    (`Quantum: 8`, `>= 3` decoy chaff) blind object pool in `<data_dir>/<blind_channel_id>/`.
-//! 3. **Non-Removable 512-Bit `.key` & Path Isolation:** Every human and YubiKey slot permanently
-//!    requires the 64-byte Device Key, and `.key` paths resolving inside any `data_dir` are
-//!    rejected on creation, connection, unlock, slot addition, and backup export.
-//! 4. **Pre-Auth Emergency Distress PIN:** `UnlockWithFactors` evaluates any enrolled Distress PIN
-//!    verifier **before** slot authentication, wiping local Device Keys, biometric secrets, and
-//!    optional SQLite unlock headers while leaving `<data_dir>` untouched.
+//! Architecture, AEAD IPC transport, and background worker invariants:
+//! 1. **Capability-Bootstrapped Single-Use AEAD Framing:** `DaemonServer` creates a private `0700`
+//!    `runtime_dir`, binds a `0600` Unix domain socket (or loopback TCP listener with `TCP_NODELAY`
+//!    on Windows), and writes a `0600` `coyoted.auth` bootstrap file containing a page-locked
+//!    256-bit `ipc_key`. Every accepted connection (`<= 16` concurrent clients) receives a fresh
+//!    128-bit `connection_id`, coalesces length-prefixed frames (`<= 4 MiB` requests, `<= 128 MiB`
+//!    responses) into single `Zeroizing<Vec<u8>>` writes, and seals/opens JSON payloads under
+//!    `HKDF-SHA384` + single-use `AES-256-GCM` subkeys binding `FORMAT_VERSION`, `connection_id`,
+//!    and monotonic per-connection `sequence` numbers into Associated Data.
+//! 2. **Zero-Idle-CPU Background Worker Loops:** Four daemon threads plus on-demand breach jobs
+//!    coordinate around condition variables without busy-polling:
+//!    - `coyoted-ipc`: Accepts local clients and dispatches connection handlers (`serve_connection`).
+//!    - `coyoted-idle-probe`: Samples OS user-idle time and screen-lock state outside the `Session`
+//!      mutex so IPC requests never stall on platform idle queries.
+//!    - `coyoted-autolock`: Enforces inactivity, maximum-lifetime, and screen-lock session locks,
+//!      persists overdue Master Password re-verification flags, and self-locks + exits cleanly if
+//!      unseated by a newer daemon's `coyoted.auth` capability.
+//!    - `coyoted-autosync`: Acquires `sync_lock` before `session`, debounces outbound local deltas
+//!      (`1.5s` quiet / `5s` max coalesce), watches settled `512 KiB` peer objects via
+//!      `ObservedPeers`, runs 4-step write-first compaction and decoy chaff churn above randomized
+//!      delta thresholds, retries acknowledged `CYQ1` channel purges, and flushes deferred SQLite
+//!      WAL checkpoints using non-activity-touching helpers that never extend idle auto-lock.
+//!    - `coyoted-breach-audit`: Runs cancellable HIBP / offline raw-dump checks tied to the active
+//!      unlocked profile.
+//! 3. **Disjoint Vault Data Folders, Permanent 512-Bit `.key`, Velocity Guard & Distress Stealth:**
+//!    `data_dir`, `state_dir`, and `runtime_dir` remain strictly disjoint; private `.vault` caches
+//!    reside only under `state_dir/vaults/` while `<data_dir>/<blind_channel_id>/` holds a uniform
+//!    `512 KiB` (`Quantum: 8`, `>= 3` decoys) blind pool. Every human and YubiKey slot permanently
+//!    requires a 64-byte `.key` Device Key outside `data_dir`. Pre-authentication Emergency Distress
+//!    PIN checks destroy local keychain, biometric, and `.key` credentials and unconditionally shred
+//!    local SQLite cache unlock headers without touching `<data_dir>`, equalizing Argon2id work on
+//!    failed human password attempts, while Velocity Guard and non-soft-capsule `StepUpAuth` protect
+//!    unlocked sessions.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -121,8 +137,11 @@ use crate::{
     },
 };
 
+/// Maximum serialized AEAD response frame size (`128 MiB`) accepted over local IPC.
 pub const MAX_IPC_FRAME_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum serialized AEAD request frame size (`4 MiB`) accepted by `coyoted` before allocation.
 pub const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of simultaneous local IPC client connections served concurrently by `coyoted`.
 pub const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
 const MAX_INPUT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
@@ -131,27 +150,55 @@ const RESPONSE_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-ipc-resp-subkey";
 const REQUEST_AAD: &[u8] = b"coyote:v1:cnsa2:daemon-ipc-aad:req:";
 const RESPONSE_AAD: &[u8] = b"coyote:v1:cnsa2:daemon-ipc-aad:resp:";
 const FIDO2_RP_ID: &str = "coyote.local";
+/// Optional enrolled YubiKey configuration paired with its hardware provider instance.
 type HardwareEnrollment = Option<(YubiKeyConfig, Arc<dyn HardwareKeyProvider>)>;
 
+/// Runtime configuration, directory roots, timeout policies, KDF parameters, helper binary
+/// overrides, and integration providers used to launch a `DaemonServer`.
 pub struct ServerConfig {
+    /// Private `0700` directory holding `coyoted.auth` and the Unix IPC socket.
     pub runtime_dir: PathBuf,
+    /// Private `0700` state directory holding `profiles.json`, `vaults/`, `keys/`, `biometrics/`, and `distress/`.
     pub state_dir: PathBuf,
+    /// Inactivity duration after which an unlocked session automatically locks.
     pub idle_timeout: Duration,
+    /// Maximum unlocked wall-clock duration before forcing re-authentication.
     pub max_lifetime: Duration,
+    /// Whether idle/soft locks may retain an in-memory `SoftCapsule` when biometrics are enrolled.
     pub allow_soft_biometric: bool,
+    /// Sliding-window Velocity Guard thresholds for rapid secret-target access cold-locking.
     pub anti_harvest_policy: AntiHarvestPolicy,
+    /// Default Argon2id cost parameters used when enrolling or rotating local slots and exports.
     pub kdf_params: KdfParams,
+    /// Optional explicit path override for the verified relay helper executable.
     pub relay_helper_path: Option<PathBuf>,
+    /// Optional explicit path override for the isolated `.1pux` / `.kdbx` archive parser worker.
     pub archive_worker_path: Option<PathBuf>,
+    /// Minimum filesystem age before unreferenced CAS sync blobs become eligible for compaction GC.
     pub sync_blob_gc_grace: Duration,
+    /// Polling/wakeup cadence for the background `coyoted-autosync` blind-pool worker.
     pub auto_sync_interval: Duration,
+    /// Sampling cadence for the background `coyoted-idle-probe` OS idle and screen-lock cache.
     pub idle_probe_interval: Duration,
+    /// Check cadence for the background `coyoted-autolock` timeout and unseat monitor.
     pub autolock_check_interval: Duration,
+    /// Grace window for tolerating transient screen-lock probe staleness before locking.
     pub screen_lock_probe_grace: Duration,
+    /// Composition root supplying breach-check and email-alias integration providers.
     pub provider_registry: ProviderRegistry,
 }
 
 impl ServerConfig {
+    /// Constructs a `ServerConfig` with production Argon2id costs, default session timeouts,
+    /// standard background worker intervals, and open-source integration providers.
+    ///
+    /// # Arguments
+    /// * `runtime_dir` - Private directory path where `coyoted.auth` and the IPC endpoint will live.
+    /// * `state_dir` - Private directory path where local `.vault` caches, keys, and profile state live.
+    ///
+    /// # Returns
+    /// `Ok(ServerConfig)` initialized with validated default `KdfParams`, or a `VaultError` if
+    /// default KDF parameter generation fails.
     pub fn new(runtime_dir: PathBuf, state_dir: PathBuf) -> Result<Self, VaultError> {
         Ok(Self {
             runtime_dir,
@@ -172,6 +219,17 @@ impl ServerConfig {
         })
     }
 
+    /// Overrides the Argon2id memory, iteration, and parallelism costs on this `ServerConfig`
+    /// after validating them against Coyote's cryptographic floors.
+    ///
+    /// # Arguments
+    /// * `m_cost_kib` - Argon2id memory cost in KiB.
+    /// * `t_cost` - Argon2id time/iteration count.
+    /// * `p_cost` - Argon2id lane parallelism degree.
+    ///
+    /// # Returns
+    /// `Ok(())` when the custom costs satisfy `KdfParams::with_costs`, or a `VaultError` if any
+    /// parameter falls below minimum bounds.
     pub fn set_kdf_costs(
         &mut self,
         m_cost_kib: u32,
@@ -183,6 +241,7 @@ impl ServerConfig {
     }
 }
 
+/// Shared internal daemon state synchronized across IPC client handlers and background workers.
 struct ServerInner {
     /// Serializes foreground and background sync/compaction operations (`sync_lock` -> `session`).
     sync_lock: Mutex<()>,
@@ -228,6 +287,14 @@ struct ServerInner {
 }
 
 impl ServerInner {
+    /// Marks the daemon as shutting down, wakes all condition-variable waiters (`shutdown_signal`
+    /// and `WatchVaultActivity` long-pollers), and cancels any in-flight breach audit job.
+    ///
+    /// # Arguments
+    /// * `&self` - Shared daemon state receiving the shutdown signal.
+    ///
+    /// # Returns
+    /// `()` after broadcasting shutdown to all background loops and active watchers.
     fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Ok(mut stopped) = self.shutdown_signal.0.lock() {
@@ -238,6 +305,15 @@ impl ServerInner {
         self.breach_coordinator.request_cancel();
     }
 
+    /// Blocks the calling background worker thread on `shutdown_signal` for up to `timeout`,
+    /// waking immediately if a shutdown is requested.
+    ///
+    /// # Arguments
+    /// * `timeout` - Maximum duration to sleep while waiting for a shutdown notification.
+    ///
+    /// # Returns
+    /// `true` if `coyoted` is shutting down (or the mutex poisoned), or `false` if `timeout`
+    /// elapsed normally without a shutdown signal.
     fn wait_shutdown_timeout(&self, timeout: Duration) -> bool {
         if self.shutdown.load(Ordering::SeqCst) {
             return true;
@@ -255,6 +331,8 @@ impl ServerInner {
     }
 }
 
+/// Running `coyoted` AEAD IPC server owning the listener, page-locked `ipc_key`, and background
+/// accept, auto-lock, idle-probe, and blind-pool auto-sync worker threads.
 pub struct DaemonServer {
     inner: Arc<ServerInner>,
     runtime_dir: PathBuf,
@@ -267,6 +345,16 @@ pub struct DaemonServer {
 }
 
 impl DaemonServer {
+    /// Starts a `DaemonServer` with a custom `BiometricProvider`, a `SimulatedKeychainProvider`,
+    /// the real `SystemHardwareProviderFactory`, and a `SimulatedIdleProvider`.
+    ///
+    /// # Arguments
+    /// * `config` - Validated `ServerConfig` specifying directories, timeouts, and KDF parameters.
+    /// * `biometric` - Platform or simulated `BiometricProvider` implementation.
+    ///
+    /// # Returns
+    /// `Ok(DaemonServer)` with `coyoted.auth` published and worker threads running, or a
+    /// `VaultError` if directory permissions, stale-endpoint checks, binding, or thread spawn fail.
     pub fn start(
         config: ServerConfig,
         biometric: Arc<dyn BiometricProvider>,
@@ -279,6 +367,16 @@ impl DaemonServer {
         )
     }
 
+    /// Starts a `DaemonServer` with explicit biometric and hardware-key providers paired with
+    /// simulated keychain and idle providers.
+    ///
+    /// # Arguments
+    /// * `config` - Validated `ServerConfig` for the daemon instance.
+    /// * `biometric` - `BiometricProvider` used for split-secret enrollment, unlock, and step-up.
+    /// * `hardware_factory` - `HardwareProviderFactory` used to talk to YubiKey OTP / FIDO2 tokens.
+    ///
+    /// # Returns
+    /// `Ok(DaemonServer)` once the IPC endpoint and worker loops are live, or a `VaultError` on startup failure.
     pub fn start_with_providers(
         config: ServerConfig,
         biometric: Arc<dyn BiometricProvider>,
@@ -292,6 +390,17 @@ impl DaemonServer {
         )
     }
 
+    /// Starts a `DaemonServer` with explicit biometric, keychain, and hardware-key providers and
+    /// a `SimulatedIdleProvider`.
+    ///
+    /// # Arguments
+    /// * `config` - Validated `ServerConfig` for the daemon instance.
+    /// * `biometric` - `BiometricProvider` implementation.
+    /// * `keychain` - `KeychainProvider` implementation for Device Keys, Distress peppers, and relay tokens.
+    /// * `hardware_factory` - `HardwareProviderFactory` implementation.
+    ///
+    /// # Returns
+    /// `Ok(DaemonServer)` ready to accept authenticated IPC clients, or a `VaultError` on failure.
     pub fn start_with_all_providers(
         config: ServerConfig,
         biometric: Arc<dyn BiometricProvider>,
@@ -307,6 +416,21 @@ impl DaemonServer {
         )
     }
 
+    /// Starts a `DaemonServer` with explicit biometric, keychain, hardware, and OS idle providers:
+    /// prepares `0700` `runtime_dir` and `state_dir`, clears stale endpoints, binds the listener,
+    /// mints a page-locked 256-bit `ipc_key` in `coyoted.auth`, and spawns `coyoted-idle-probe`,
+    /// `coyoted-ipc`, `coyoted-autolock`, and `coyoted-autosync`.
+    ///
+    /// # Arguments
+    /// * `config` - Validated `ServerConfig` controlling paths, timeouts, KDF costs, and sync intervals.
+    /// * `biometric` - `BiometricProvider` implementation.
+    /// * `keychain` - `KeychainProvider` implementation.
+    /// * `hardware_factory` - `HardwareProviderFactory` implementation.
+    /// * `idle_provider` - `SystemIdleProvider` sampled asynchronously by `coyoted-idle-probe`.
+    ///
+    /// # Returns
+    /// `Ok(DaemonServer)` with all background worker loops active, or a `VaultError` if another
+    /// live `coyoted` already owns `runtime_dir` or resource initialization fails.
     pub fn start_with_idle_provider(
         config: ServerConfig,
         biometric: Arc<dyn BiometricProvider>,
@@ -460,6 +584,15 @@ impl DaemonServer {
         })
     }
 
+    /// Starts a production `DaemonServer` wired to the host operating system's biometric,
+    /// keychain/DPAPI/Secret Service, YubiKey hardware, and idle/screen-lock providers.
+    ///
+    /// # Arguments
+    /// * `config` - Validated `ServerConfig` for the production daemon.
+    /// * `state_dir` - Private state directory shared with `SystemBiometricProvider` and `SystemKeychainProvider`.
+    ///
+    /// # Returns
+    /// `Ok(DaemonServer)` running with native OS providers, or a `VaultError` if startup fails.
     pub fn start_system(config: ServerConfig, state_dir: PathBuf) -> Result<Self, VaultError> {
         Self::start_with_idle_provider(
             config,
@@ -470,16 +603,37 @@ impl DaemonServer {
         )
     }
 
+    /// Reports whether this `DaemonServer` has received a shutdown signal.
+    ///
+    /// # Arguments
+    /// * `&self` - Running or stopped `DaemonServer` handle.
+    ///
+    /// # Returns
+    /// `true` once shutdown has been signaled, or `false` while still serving requests.
     pub fn is_shutdown(&self) -> bool {
         self.inner.shutdown.load(Ordering::SeqCst)
     }
 
-    /// Cumulative Argon2id KDF evaluations executed across all requests served by this daemon.
+    /// Returns the cumulative count of Argon2id KDF evaluations executed across all IPC requests
+    /// processed by this daemon instance.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonServer` handle to inspect.
+    ///
+    /// # Returns
+    /// Total number of Argon2id derivations recorded so far as a `usize`.
     pub fn argon2_evaluations(&self) -> usize {
         self.inner.argon2_evaluations.load(Ordering::SeqCst)
     }
 
-    /// Blocks on a condition variable (`0%` idle CPU) until `coyoted` receives a shutdown signal.
+    /// Blocks the caller on an internal condition variable (`0%` idle CPU) until `coyoted`
+    /// receives a shutdown signal via IPC `Shutdown`, OS signal handler, or unseating detection.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonServer` handle to wait on.
+    ///
+    /// # Returns
+    /// `()` once the shutdown flag transitions to `true` (or immediately if already shut down).
     pub fn wait_for_shutdown(&self) {
         if self.is_shutdown() {
             return;
@@ -495,10 +649,27 @@ impl DaemonServer {
         }
     }
 
+    /// Asynchronously signals all daemon worker loops and long-polling watchers to begin shutting
+    /// down without waiting for worker threads to join.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonServer` handle to signal.
+    ///
+    /// # Returns
+    /// `()` after broadcasting the shutdown flag and condition-variable notification.
     pub fn request_shutdown(&self) {
         self.inner.signal_shutdown();
     }
 
+    /// Cold-locks the in-memory `Session` (zeroizing all vault keys and soft capsules), cancels
+    /// breach workers, joins background threads, and zero-wipes `coyoted.auth` (plus Unix socket)
+    /// if still owned by this server's `ipc_key`.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Mutable `DaemonServer` instance to stop and clean up idempotently.
+    ///
+    /// # Returns
+    /// `()` after cold-locking session memory, joining workers, and removing owned runtime files.
     pub fn stop(&mut self) {
         match self.inner.session.lock() {
             Ok(mut session) => {
@@ -552,17 +723,41 @@ impl DaemonServer {
 }
 
 impl Drop for DaemonServer {
+    /// Ensures `DaemonServer::stop` runs automatically on drop so keys are cold-locked and owned
+    /// runtime capability files are wiped.
+    ///
+    /// # Arguments
+    /// * `&mut self` - `DaemonServer` being dropped.
+    ///
+    /// # Returns
+    /// `()` after completing idempotent server shutdown.
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+/// Platform-abstracted bidirectional byte stream (`UnixStream` on Unix, loopback `TcpStream` on
+/// Windows) supporting configurable read and write deadlines.
 trait IoStream: Read + Write + Send {
+    /// Configures both read and write socket timeouts on the underlying IPC transport stream.
+    ///
+    /// # Arguments
+    /// * `timeout` - Maximum blocking duration permitted for individual read or write syscalls.
+    ///
+    /// # Returns
+    /// `Ok(())` when both timeouts are applied, or a `VaultError` if the OS socket call fails.
     fn set_timeouts(&self, timeout: Duration) -> Result<(), VaultError>;
 }
 
 #[cfg(unix)]
 impl IoStream for UnixStream {
+    /// Sets both read and write timeouts on a Unix domain stream socket.
+    ///
+    /// # Arguments
+    /// * `timeout` - Read and write timeout `Duration`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or a `VaultError::Io` if `UnixStream` timeout configuration fails.
     fn set_timeouts(&self, timeout: Duration) -> Result<(), VaultError> {
         self.set_read_timeout(Some(timeout))?;
         self.set_write_timeout(Some(timeout))?;
@@ -572,6 +767,13 @@ impl IoStream for UnixStream {
 
 #[cfg(windows)]
 impl IoStream for TcpStream {
+    /// Sets both read and write timeouts on a Windows loopback `TcpStream`.
+    ///
+    /// # Arguments
+    /// * `timeout` - Read and write timeout `Duration`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or a `VaultError::Io` if `TcpStream` timeout configuration fails.
     fn set_timeouts(&self, timeout: Duration) -> Result<(), VaultError> {
         self.set_read_timeout(Some(timeout))?;
         self.set_write_timeout(Some(timeout))?;
@@ -579,6 +781,7 @@ impl IoStream for TcpStream {
     }
 }
 
+/// Cross-platform non-blocking local IPC listener (`UnixListener` on Unix, loopback `TcpListener` on Windows).
 enum Listener {
     #[cfg(unix)]
     Unix(UnixListener),
@@ -587,6 +790,15 @@ enum Listener {
 }
 
 impl Listener {
+    /// Binds a non-blocking local IPC listener (`0600` `coyoted.sock` inside verified `0700`
+    /// `runtime_dir` on Unix, or `127.0.0.1:0` ephemeral loopback TCP port on Windows).
+    ///
+    /// # Arguments
+    /// * `runtime_dir` - Private runtime directory where the Unix domain socket is created.
+    ///
+    /// # Returns
+    /// `Ok(Listener)` configured in non-blocking mode, or a `VaultError` if directory permissions
+    /// are insecure or socket binding fails.
     fn bind(runtime_dir: &Path) -> Result<Self, VaultError> {
         #[cfg(unix)]
         {
@@ -614,6 +826,14 @@ impl Listener {
         }
     }
 
+    /// Returns the bound endpoint address string recorded in `coyoted.auth` (socket filesystem
+    /// path on Unix or `127.0.0.1:<port>` on Windows).
+    ///
+    /// # Arguments
+    /// * `&self` - Bound `Listener` instance.
+    ///
+    /// # Returns
+    /// A `String` identifying the local IPC endpoint for `DaemonClient` connections.
     fn endpoint(&self) -> String {
         match self {
             #[cfg(unix)]
@@ -630,6 +850,15 @@ impl Listener {
         }
     }
 
+    /// Accepts a pending incoming client stream, switches it to blocking mode with a `5s` initial
+    /// handshake timeout, and on Windows enforces loopback peer IP plus `set_nodelay(true)`.
+    ///
+    /// # Arguments
+    /// * `&self` - Non-blocking `Listener` to poll for an incoming connection.
+    ///
+    /// # Returns
+    /// `Ok(Box<dyn IoStream>)` for an accepted local peer, `Err(VaultError::AuthenticationFailed)`
+    /// for a non-loopback peer, or `Err(VaultError::Io)` (including `WouldBlock` when idle).
     fn accept(&self) -> Result<Box<dyn IoStream>, VaultError> {
         match self {
             #[cfg(unix)]
@@ -654,6 +883,16 @@ impl Listener {
     }
 }
 
+/// Polls `listener` until shutdown, enforcing `MAX_CONCURRENT_IPC_CLIENTS` (`16`) and spawning a
+/// dedicated `coyoted-client` thread running `serve_connection` for each accepted stream.
+///
+/// # Arguments
+/// * `listener` - Bound non-blocking local IPC `Listener`.
+/// * `inner` - Shared `ServerInner` state and active-client counter.
+/// * `ipc_key` - Page-locked 256-bit master IPC key shared with `coyoted.auth`.
+///
+/// # Returns
+/// `()` once `inner.shutdown` becomes `true`.
 fn accept_loop(listener: Listener, inner: Arc<ServerInner>, ipc_key: Arc<LockedKey>) {
     while !inner.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -681,14 +920,33 @@ fn accept_loop(listener: Listener, inner: Arc<ServerInner>, ipc_key: Arc<LockedK
     }
 }
 
+/// RAII guard that decrements `ServerInner::active_clients` when a client connection thread exits.
 struct ClientSlotGuard<'a>(&'a AtomicUsize);
 
 impl Drop for ClientSlotGuard<'_> {
+    /// Atomically releases one active-client slot when a connection terminates.
+    ///
+    /// # Arguments
+    /// * `&mut self` - `ClientSlotGuard` being dropped at connection exit.
+    ///
+    /// # Returns
+    /// `()` after decrementing the active-client counter.
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
+/// Serves a single IPC client stream: writes a fresh 128-bit `connection_id`, reads bounded
+/// request envelopes (`<= 4 MiB`), authenticates strictly monotonic `sequence` numbers under
+/// derived `AES-256-GCM` subkeys, dispatches `process_request`, and writes sealed responses.
+///
+/// # Arguments
+/// * `stream` - Accepted bidirectional IPC client stream.
+/// * `inner` - Shared `ServerInner` state.
+/// * `ipc_key` - Page-locked 256-bit IPC root key used for per-frame `HKDF-SHA384` derivation.
+///
+/// # Returns
+/// `()` when the client disconnects cleanly, times out, fails AEAD verification, or requests `Shutdown`.
 fn serve_connection(
     mut stream: Box<dyn IoStream>,
     inner: Arc<ServerInner>,
@@ -770,6 +1028,19 @@ fn serve_connection(
     }
 }
 
+/// Decrypts and authenticates a `DerivedAeadEnvelope` using a single-use `REQUEST_SUBKEY` and
+/// Associated Data binding `FORMAT_VERSION`, `connection_id`, and `sequence`, then deserializes
+/// the `DaemonRequest` JSON payload.
+///
+/// # Arguments
+/// * `key` - Page-locked 256-bit IPC root key.
+/// * `connection_id` - Per-connection 128-bit UUID established during handshake.
+/// * `sequence` - Expected zero-based monotonic request sequence number on this connection.
+/// * `envelope` - Received AEAD salt, nonce, and ciphertext envelope.
+///
+/// # Returns
+/// `Ok(DaemonRequest)` when AEAD authentication and JSON deserialization succeed, or
+/// `Err(VaultError::AuthenticationFailed)` on any tamper, sequence mismatch, or malformed payload.
 fn receive_request(
     key: &LockedKey,
     connection_id: &Uuid,
@@ -785,6 +1056,20 @@ fn receive_request(
     serde_json::from_slice(&plaintext).map_err(|_| VaultError::AuthenticationFailed)
 }
 
+/// Serializes `response` into a `Zeroizing<Vec<u8>>` buffer, seals it with a single-use
+/// `RESPONSE_SUBKEY` binding `connection_id` and `sequence` in Associated Data, and writes the
+/// coalesced length-prefixed frame to `stream`.
+///
+/// # Arguments
+/// * `stream` - Client IPC stream receiving the encrypted response frame.
+/// * `key` - Page-locked 256-bit IPC root key.
+/// * `connection_id` - Per-connection 128-bit UUID.
+/// * `sequence` - Monotonic sequence number matching the corresponding request.
+/// * `response` - `DaemonResponse` payload to serialize and encrypt.
+///
+/// # Returns
+/// `Ok(())` once the encrypted frame is written and flushed, or a `VaultError` on serialization,
+/// size-cap, crypto, or socket I/O failure.
 fn send_response(
     stream: &mut Box<dyn IoStream>,
     key: &LockedKey,
@@ -803,18 +1088,32 @@ fn send_response(
     write_frame(stream, &envelope)
 }
 
+/// Error returned by `DaemonClient::request_detailed` and `IpcChannel::read_response_detailed`,
+/// distinguishing local transport/crypto errors from structured `DaemonResponse::Error` replies.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonClientError {
+    /// Local filesystem, capability, transport, or AEAD framing failure.
     #[error(transparent)]
     Vault(#[from] VaultError),
+    /// Authenticated error response returned explicitly by `coyoted`.
     #[error("{message}")]
     Remote {
+        /// Categorized daemon error code (`Authentication`, `HarvestLocked`, `StepUpRequired`, etc.).
         kind: DaemonErrorKind,
+        /// Sanitized non-secret diagnostic message from `coyoted`.
         message: String,
     },
 }
 
 impl DaemonClientError {
+    /// Extracts the structured `DaemonErrorKind` when this error originated from a remote
+    /// `DaemonResponse::Error` reply.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonClientError` to inspect.
+    ///
+    /// # Returns
+    /// `Some(DaemonErrorKind)` for `DaemonClientError::Remote`, or `None` for local `Vault` errors.
     pub fn kind(&self) -> Option<DaemonErrorKind> {
         match self {
             Self::Vault(_) => None,
@@ -823,6 +1122,8 @@ impl DaemonClientError {
     }
 }
 
+/// Authenticated local IPC client that loads `coyoted.auth` into a page-locked `LockedKey` and
+/// opens sequence-authenticated `IpcChannel` streams to `coyoted`.
 pub struct DaemonClient {
     runtime_dir: PathBuf,
     endpoint: String,
@@ -830,6 +1131,15 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
+    /// Reads and validates `coyoted.auth` from `runtime_dir`, decoding its 256-bit `ipc_key` into
+    /// a zeroizing buffer and pinning it in a page-isolated `LockedKey`.
+    ///
+    /// # Arguments
+    /// * `runtime_dir` - Private runtime directory containing `coyoted.auth` and the IPC endpoint.
+    ///
+    /// # Returns
+    /// `Ok(DaemonClient)` ready to open authenticated IPC channels, or a `VaultError` if
+    /// `coyoted.auth` is missing, a symlink, world/group-accessible on Unix, or malformed.
     pub fn connect(runtime_dir: &Path) -> Result<Self, VaultError> {
         let auth = read_auth(runtime_dir)?;
         let decoded = Zeroizing::new(
@@ -848,6 +1158,16 @@ impl DaemonClient {
         })
     }
 
+    /// Creates a `DaemonClient` using the endpoint advertised in `coyoted.auth` paired with an
+    /// explicitly supplied `LockedKey` (used in key-mismatch and capability rotation tests).
+    ///
+    /// # Arguments
+    /// * `runtime_dir` - Private runtime directory containing `coyoted.auth`.
+    /// * `key` - Explicit 256-bit `LockedKey` to copy into the client instance.
+    ///
+    /// # Returns
+    /// `Ok(DaemonClient)` configured with `key`, or a `VaultError` if `coyoted.auth` cannot be read
+    /// or `LockedKey` allocation fails.
     pub fn connect_with_key(runtime_dir: &Path, key: &LockedKey) -> Result<Self, VaultError> {
         let auth = read_auth(runtime_dir)?;
         let mut copied = Zeroizing::new(*key.expose());
@@ -858,6 +1178,15 @@ impl DaemonClient {
         })
     }
 
+    /// Checks in constant time whether this client's endpoint and `ipc_key` still match the
+    /// current `coyoted.auth` capability file on disk.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonClient` whose cached capability is compared against `runtime_dir`.
+    ///
+    /// # Returns
+    /// `true` if `coyoted.auth` exists, passes validation, and matches both `endpoint` and
+    /// `ipc_key`, or `false` if `coyoted` restarted or stopped.
     pub fn has_current_capability(&self) -> bool {
         let Ok(auth) = read_auth(&self.runtime_dir) else {
             return false;
@@ -869,11 +1198,29 @@ impl DaemonClient {
         bool::from(auth.ipc_key_base64.as_bytes().ct_eq(expected.as_bytes()))
     }
 
+    /// Opens a fresh `IpcChannel`, sends a single `DaemonRequest` at sequence `0`, and collapses
+    /// any remote `DaemonClientError` into a `VaultError`.
+    ///
+    /// # Arguments
+    /// * `request` - `DaemonRequest` command to send to `coyoted`.
+    ///
+    /// # Returns
+    /// `Ok(DaemonResponse)` for non-error replies, or a mapped `VaultError` on transport, AEAD, or
+    /// remote daemon error.
     pub fn request(&self, request: &DaemonRequest) -> Result<DaemonResponse, VaultError> {
         self.request_detailed(request)
             .map_err(client_error_to_vault)
     }
 
+    /// Opens a fresh `IpcChannel`, sends `request` at sequence `0`, and returns the authenticated
+    /// `DaemonResponse` while preserving structured `DaemonClientError::Remote` kinds.
+    ///
+    /// # Arguments
+    /// * `request` - `DaemonRequest` command to execute over IPC.
+    ///
+    /// # Returns
+    /// `Ok(DaemonResponse)` on success, or `Err(DaemonClientError)` on local transport/crypto
+    /// failure or remote `DaemonResponse::Error`.
     pub fn request_detailed(
         &self,
         request: &DaemonRequest,
@@ -883,10 +1230,29 @@ impl DaemonClient {
         channel.read_response_detailed(0)
     }
 
+    /// Connects a new `IpcChannel` to `coyoted` using the default `5s` handshake timeout and
+    /// `300s` per-operation I/O timeout.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonClient` holding the endpoint and `ipc_key`.
+    ///
+    /// # Returns
+    /// `Ok(IpcChannel)` after reading the server's 16-byte `connection_id`, or a `VaultError` if
+    /// connection or handshake fails.
     pub fn open_channel(&self) -> Result<IpcChannel, VaultError> {
         self.open_channel_with_timeout(Duration::from_secs(5), Duration::from_secs(300))
     }
 
+    /// Connects a new `IpcChannel` to `coyoted`, reads the 16-byte `connection_id` within
+    /// `handshake_timeout`, and configures subsequent socket operations with `io_timeout`.
+    ///
+    /// # Arguments
+    /// * `handshake_timeout` - Deadline for connecting and reading the 16-byte `connection_id`.
+    /// * `io_timeout` - Read/write socket timeout applied after the handshake succeeds.
+    ///
+    /// # Returns
+    /// `Ok(IpcChannel)` bound to the server-assigned `connection_id`, or a `VaultError` on timeout,
+    /// EOF, or socket failure.
     pub fn open_channel_with_timeout(
         &self,
         handshake_timeout: Duration,
@@ -911,6 +1277,16 @@ impl DaemonClient {
         })
     }
 
+    /// Connects to `runtime_dir` and performs a bounded AEAD `DaemonRequest::Ping` round-trip to
+    /// verify that `coyoted` is alive and holds the matching `ipc_key`.
+    ///
+    /// # Arguments
+    /// * `runtime_dir` - Runtime directory containing `coyoted.auth` and the IPC endpoint.
+    /// * `timeout` - Maximum duration allowed for connection, handshake, and `Pong` reply.
+    ///
+    /// # Returns
+    /// `Ok((DaemonClient, String, u32))` containing the connected client, daemon package version,
+    /// and `protocol_revision`, or a `VaultError` if unreachable, timed out, or unauthenticated.
     pub fn probe_liveness(
         runtime_dir: &Path,
         timeout: Duration,
@@ -939,6 +1315,16 @@ impl DaemonClient {
         }
     }
 
+    /// Connects to `runtime_dir` and executes a bounded AEAD `DaemonRequest::Status` query to
+    /// inspect `coyoted` liveness and current `DaemonStatus` in one round-trip.
+    ///
+    /// # Arguments
+    /// * `runtime_dir` - Runtime directory containing `coyoted.auth` and the IPC endpoint.
+    /// * `timeout` - Maximum duration allowed for handshake and status response.
+    ///
+    /// # Returns
+    /// `Ok((DaemonClient, DaemonStatus))` on a valid authenticated `Status` reply, or a
+    /// `VaultError` if `coyoted` is offline, timed out, or fails AEAD verification.
     pub fn probe_status(
         runtime_dir: &Path,
         timeout: Duration,
@@ -964,6 +1350,8 @@ impl DaemonClient {
     }
 }
 
+/// Established per-connection IPC channel pairing a live `IoStream` with its server-assigned
+/// 128-bit `connection_id` and shared 256-bit `LockedKey`.
 pub struct IpcChannel {
     stream: Box<dyn IoStream>,
     connection_id: Uuid,
@@ -971,6 +1359,16 @@ pub struct IpcChannel {
 }
 
 impl IpcChannel {
+    /// Serializes `request` and seals it into a `DerivedAeadEnvelope` under a single-use
+    /// `REQUEST_SUBKEY` with Associated Data binding `connection_id` and `sequence`.
+    ///
+    /// # Arguments
+    /// * `sequence` - Zero-based monotonic sequence number for this request frame.
+    /// * `request` - `DaemonRequest` payload to encrypt.
+    ///
+    /// # Returns
+    /// `Ok(DerivedAeadEnvelope)` ready for transmission, or a `VaultError` on JSON serialization
+    /// or CSPRNG/AEAD failure.
     pub fn request_envelope(
         &self,
         sequence: u64,
@@ -986,6 +1384,15 @@ impl IpcChannel {
         )
     }
 
+    /// Encrypts `request` at `sequence` and writes the coalesced length-prefixed AEAD frame to
+    /// the underlying IPC stream.
+    ///
+    /// # Arguments
+    /// * `sequence` - Monotonic request sequence number on this channel.
+    /// * `request` - `DaemonRequest` to transmit.
+    ///
+    /// # Returns
+    /// `Ok(())` once the frame is written and flushed, or a `VaultError` on framing or I/O failure.
     pub fn send_request(
         &mut self,
         sequence: u64,
@@ -995,11 +1402,29 @@ impl IpcChannel {
         self.send_envelope(&envelope)
     }
 
+    /// Reads and authenticates the response frame for `sequence`, converting any structured remote
+    /// daemon error into a `VaultError`.
+    ///
+    /// # Arguments
+    /// * `sequence` - Expected sequence number matching the previously sent request.
+    ///
+    /// # Returns
+    /// `Ok(DaemonResponse)` when the reply succeeds, or a `VaultError` on transport, AEAD, or
+    /// remote daemon error.
     pub fn read_response(&mut self, sequence: u64) -> Result<DaemonResponse, VaultError> {
         self.read_response_detailed(sequence)
             .map_err(client_error_to_vault)
     }
 
+    /// Reads, decrypts, and authenticates the response frame for `sequence`, returning
+    /// `Err(DaemonClientError::Remote { .. })` when `coyoted` replied with `DaemonResponse::Error`.
+    ///
+    /// # Arguments
+    /// * `sequence` - Expected monotonic sequence number bound into response Associated Data.
+    ///
+    /// # Returns
+    /// `Ok(DaemonResponse)` for non-error variants, or `Err(DaemonClientError)` on local framing /
+    /// AEAD failure or remote daemon error.
     pub fn read_response_detailed(
         &mut self,
         sequence: u64,
@@ -1022,15 +1447,41 @@ impl IpcChannel {
         Ok(response)
     }
 
+    /// Writes a pre-sealed `DerivedAeadEnvelope` as a length-prefixed frame to the channel stream.
+    ///
+    /// # Arguments
+    /// * `envelope` - Sealed AEAD envelope to transmit.
+    ///
+    /// # Returns
+    /// `Ok(())` after writing and flushing the frame, or a `VaultError` if size bounds or I/O fail.
     pub fn send_envelope(&mut self, envelope: &DerivedAeadEnvelope) -> Result<(), VaultError> {
         write_frame(&mut self.stream, envelope)
     }
 
+    /// Reads the next length-prefixed `DerivedAeadEnvelope` (up to `MAX_IPC_FRAME_BYTES`) from the
+    /// channel stream, treating clean EOF as `VaultError::AuthenticationFailed`.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Mutable `IpcChannel` to read from.
+    ///
+    /// # Returns
+    /// `Ok(DerivedAeadEnvelope)` when a complete frame is received, or a `VaultError` on EOF,
+    /// oversized length prefix, malformed JSON, or I/O timeout.
     pub fn read_envelope(&mut self) -> Result<DerivedAeadEnvelope, VaultError> {
         read_frame(&mut self.stream)?.ok_or(VaultError::AuthenticationFailed)
     }
 }
 
+/// Builds the domain-separated AEAD Associated Data buffer
+/// `prefix || FORMAT_VERSION_LE32 || connection_id_16 || sequence_le64` for an IPC frame.
+///
+/// # Arguments
+/// * `prefix` - Direction-specific `coyote:v1:cnsa2:daemon-ipc-aad:*` domain tag.
+/// * `connection_id` - Per-connection 128-bit UUID preventing cross-connection replay.
+/// * `sequence` - Zero-based 64-bit monotonic frame counter preventing intra-connection replay or reordering.
+///
+/// # Returns
+/// A `Vec<u8>` Associated Data slice bound into `AES-256-GCM` sealing and opening.
 fn frame_aad(prefix: &[u8], connection_id: &Uuid, sequence: u64) -> Vec<u8> {
     let mut aad = Vec::with_capacity(prefix.len() + 4 + 16 + 8);
     aad.extend_from_slice(prefix);
@@ -1040,6 +1491,17 @@ fn frame_aad(prefix: &[u8], connection_id: &Uuid, sequence: u64) -> Vec<u8> {
     aad
 }
 
+/// Serializes `envelope`, enforces `MAX_IPC_FRAME_BYTES` (`128 MiB`), coalesces the 4-byte
+/// little-endian length prefix and JSON payload into a single `Zeroizing<Vec<u8>>` buffer, and
+/// writes and flushes it to `stream`.
+///
+/// # Arguments
+/// * `stream` - Destination IPC stream (`UnixStream` or loopback `TcpStream`).
+/// * `envelope` - Encrypted `DerivedAeadEnvelope` to frame and send.
+///
+/// # Returns
+/// `Ok(())` when the frame is written and flushed, or a `VaultError` if serialization fails, the
+/// payload exceeds `128 MiB`, or socket writing fails.
 fn write_frame(
     stream: &mut Box<dyn IoStream>,
     envelope: &DerivedAeadEnvelope,
@@ -1058,10 +1520,31 @@ fn write_frame(
     Ok(())
 }
 
+/// Reads a single length-prefixed `DerivedAeadEnvelope` up to `MAX_IPC_FRAME_BYTES` (`128 MiB`)
+/// using `stream`'s currently configured socket timeouts.
+///
+/// # Arguments
+/// * `stream` - Source IPC stream to read from.
+///
+/// # Returns
+/// `Ok(Some(DerivedAeadEnvelope))` when a frame arrives, `Ok(None)` on clean EOF before the first
+/// prefix byte, or a `VaultError` on oversized/zero length, truncated payload, or malformed JSON.
 fn read_frame(stream: &mut Box<dyn IoStream>) -> Result<Option<DerivedAeadEnvelope>, VaultError> {
     read_frame_bounded(stream, MAX_IPC_FRAME_BYTES, None)
 }
 
+/// Fills `buffer` completely from `stream` while enforcing an optional wall-clock `deadline`,
+/// distinguishing clean idle disconnect before the first length-prefix byte from mid-frame truncation.
+///
+/// # Arguments
+/// * `stream` - Source IPC stream whose read timeout is tightened dynamically toward `deadline`.
+/// * `buffer` - Destination byte slice that must be filled completely.
+/// * `deadline` - Optional wall-clock `Instant` after which `TimedOut` is returned.
+/// * `initial_prefix` - When `true`, clean EOF or connection reset at offset `0` returns `Ok(false)`.
+///
+/// # Returns
+/// `Ok(true)` when `buffer` is filled, `Ok(false)` on clean disconnect before any prefix byte when
+/// `initial_prefix` is `true`, or a `VaultError` on mid-frame EOF, deadline expiry, or I/O error.
 fn read_exact_with_deadline(
     stream: &mut Box<dyn IoStream>,
     buffer: &mut [u8],
@@ -1113,6 +1596,17 @@ fn read_exact_with_deadline(
     Ok(true)
 }
 
+/// Reads a 4-byte little-endian length prefix, validates `1..=max_bytes` **before** allocating a
+/// `Zeroizing<Vec<u8>>` payload buffer, and deserializes a `DerivedAeadEnvelope` within `total_timeout`.
+///
+/// # Arguments
+/// * `stream` - Source IPC stream.
+/// * `max_bytes` - Maximum allowed frame byte length (`4 MiB` for requests, `128 MiB` for responses).
+/// * `total_timeout` - Optional wall-clock timeout covering both length prefix and JSON body.
+///
+/// # Returns
+/// `Ok(Some(DerivedAeadEnvelope))` on a valid frame, `Ok(None)` on clean idle EOF, or a
+/// `VaultError` if the length cap is violated, the stream truncates, or JSON parsing fails.
 fn read_frame_bounded(
     stream: &mut Box<dyn IoStream>,
     max_bytes: usize,
@@ -1136,6 +1630,18 @@ fn read_frame_bounded(
         .map_err(|_| VaultError::AuthenticationFailed)
 }
 
+/// Waits up to `idle_timeout` for the first byte of a subsequent request on a persistent
+/// `IpcChannel`, then enforces `frame_timeout` and `max_bytes` for the remainder of the frame.
+///
+/// # Arguments
+/// * `stream` - Persistent client IPC stream awaiting its next request (`sequence >= 1`).
+/// * `max_bytes` - Maximum permitted serialized envelope size (`MAX_REQUEST_FRAME_BYTES`).
+/// * `idle_timeout` - Maximum idle wait between consecutive requests on an open connection.
+/// * `frame_timeout` - Tight deadline applied once the first prefix byte arrives to prevent slow-loris stalls.
+///
+/// # Returns
+/// `Ok(Some(DerivedAeadEnvelope))` when a complete frame is read, `Ok(None)` on clean client close,
+/// or a `VaultError` on timeout, length-cap violation, truncation, or invalid JSON.
 fn read_frame_after_idle(
     stream: &mut Box<dyn IoStream>,
     max_bytes: usize,
@@ -1170,24 +1676,63 @@ fn read_frame_after_idle(
         .map_err(|_| VaultError::AuthenticationFailed)
 }
 
+/// Returns the filesystem path to the `coyoted.auth` bootstrap capability file inside `runtime_dir`.
+///
+/// # Arguments
+/// * `runtime_dir` - Daemon runtime directory path.
+///
+/// # Returns
+/// `PathBuf` pointing to `<runtime_dir>/coyoted.auth`.
 pub fn auth_file_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("coyoted.auth")
 }
 
+/// Returns the filesystem path to the `coyoted.sock` Unix domain socket inside `runtime_dir`.
+///
+/// # Arguments
+/// * `runtime_dir` - Daemon runtime directory path.
+///
+/// # Returns
+/// `PathBuf` pointing to `<runtime_dir>/coyoted.sock`.
 pub fn socket_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("coyoted.sock")
 }
 
+/// Returns the expected canonical Unix socket endpoint string (`<runtime_dir>/coyoted.sock`) for
+/// validating `AuthBootstrapFile` on Unix targets.
+///
+/// # Arguments
+/// * `runtime_dir` - Daemon runtime directory path.
+///
+/// # Returns
+/// Display `String` of `socket_path(runtime_dir)`.
 #[cfg(unix)]
 pub fn endpoint_string(runtime_dir: &Path) -> String {
     socket_path(runtime_dir).display().to_string()
 }
 
+/// Returns the runtime directory display string used for `AuthBootstrapFile` identification on
+/// Windows targets (where the actual loopback TCP `127.0.0.1:<port>` lives in `auth.endpoint`).
+///
+/// # Arguments
+/// * `runtime_dir` - Daemon runtime directory path.
+///
+/// # Returns
+/// Display `String` of `runtime_dir`.
 #[cfg(windows)]
 pub fn endpoint_string(runtime_dir: &Path) -> String {
     runtime_dir.display().to_string()
 }
 
+/// Reads and validates `coyoted.auth` from `runtime_dir`, rejecting symlinks, oversized/empty
+/// files, and permissive Unix file modes (`mode & 0o077 != 0`) before deserializing into zeroized memory.
+///
+/// # Arguments
+/// * `runtime_dir` - Private runtime directory expected to hold `coyoted.auth`.
+///
+/// # Returns
+/// `Ok(AuthBootstrapFile)` after passing structural and endpoint validation, or
+/// `Err(VaultError::AuthenticationFailed)` if missing, insecure, or malformed.
 fn read_auth(runtime_dir: &Path) -> Result<AuthBootstrapFile, VaultError> {
     let path = auth_file_path(runtime_dir);
     let metadata = fs::symlink_metadata(&path).map_err(|_| VaultError::AuthenticationFailed)?;
@@ -1212,6 +1757,17 @@ fn read_auth(runtime_dir: &Path) -> Result<AuthBootstrapFile, VaultError> {
     Ok(auth)
 }
 
+/// Connects a client `IoStream` to `endpoint` (`UnixStream` matching `socket_path(runtime_dir)` on
+/// Unix, or loopback-verified `TcpStream` with `set_nodelay(true)` on Windows) and applies `handshake_timeout`.
+///
+/// # Arguments
+/// * `runtime_dir` - Runtime directory verified against `endpoint` on Unix.
+/// * `endpoint` - Endpoint string read from `AuthBootstrapFile`.
+/// * `handshake_timeout` - Initial read/write timeout applied to the newly connected stream.
+///
+/// # Returns
+/// `Ok(Box<dyn IoStream>)` connected to `coyoted`, or a `VaultError` if `endpoint` is invalid,
+/// non-loopback, or unreachable.
 fn connect_endpoint(
     runtime_dir: &Path,
     endpoint: &str,
@@ -1244,6 +1800,15 @@ fn connect_endpoint(
     }
 }
 
+/// Verifies before binding that no live `coyoted` already serves `runtime_dir`, then removes any
+/// stale `coyoted.sock` and zero-wipes any leftover `coyoted.auth` file from a crashed predecessor.
+///
+/// # Arguments
+/// * `runtime_dir` - Private runtime directory being prepared for a new `DaemonServer`.
+///
+/// # Returns
+/// `Ok(())` when `runtime_dir` is clear of stale endpoints, or a `VaultError` if another live
+/// `coyoted` instance responds or stale-file cleanup fails.
 fn prepare_stale_endpoint(runtime_dir: &Path) -> Result<(), VaultError> {
     #[cfg(unix)]
     if socket_path(runtime_dir).symlink_metadata().is_ok() {
@@ -1264,6 +1829,15 @@ fn prepare_stale_endpoint(runtime_dir: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Checks in constant time whether `coyoted.auth` in `runtime_dir` now contains a different
+/// `ipc_key` than `ipc_key`, indicating that a newer daemon instance has taken ownership.
+///
+/// # Arguments
+/// * `runtime_dir` - Runtime directory holding `coyoted.auth`.
+/// * `ipc_key` - This `DaemonServer` instance's own page-locked 256-bit IPC key.
+///
+/// # Returns
+/// `true` if a valid `coyoted.auth` exists with a different `ipc_key`, or `false` otherwise.
 fn is_unseated_by_newer_daemon(runtime_dir: &Path, ipc_key: &LockedKey) -> bool {
     let Ok(auth) = read_auth(runtime_dir) else {
         return false;
@@ -1272,6 +1846,15 @@ fn is_unseated_by_newer_daemon(runtime_dir: &Path, ipc_key: &LockedKey) -> bool 
     !bool::from(auth.ipc_key_base64.as_bytes().ct_eq(expected.as_bytes()))
 }
 
+/// Zero-wipes and removes `coyoted.auth` (and unlinks `coyoted.sock` on Unix) during server
+/// shutdown **only** if `coyoted.auth` still matches this server's `ipc_key` in constant time.
+///
+/// # Arguments
+/// * `runtime_dir` - Runtime directory containing the endpoint artifacts.
+/// * `ipc_key` - This `DaemonServer` instance's own `LockedKey`.
+///
+/// # Returns
+/// `()` after conditionally scrubbing owned endpoint artifacts.
 fn cleanup_endpoint_if_owned(runtime_dir: &Path, ipc_key: &LockedKey) {
     let Ok(auth) = read_auth(runtime_dir) else {
         return;
@@ -1285,6 +1868,15 @@ fn cleanup_endpoint_if_owned(runtime_dir: &Path, ipc_key: &LockedKey) {
     let _ = fs::remove_file(socket_path(runtime_dir));
 }
 
+/// Resolves the platform-default private Coyote state directory (`%LOCALAPPDATA%\Coyote` on
+/// Windows or `$HOME/.coyote` on Unix/macOS).
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(PathBuf)` pointing to the default `state_dir`, or a `VaultError` if the required OS base
+/// directory environment variable is unset.
 pub fn default_state_dir() -> Result<PathBuf, VaultError> {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("LOCALAPPDATA")
@@ -1302,6 +1894,14 @@ pub fn default_state_dir() -> Result<PathBuf, VaultError> {
     Ok(base.join(".coyote"))
 }
 
+/// Resolves the platform-default private `coyoted` runtime directory (`$XDG_RUNTIME_DIR/coyote`
+/// when non-empty on Unix, or `<default_state_dir>/runtime` otherwise).
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(PathBuf)` pointing to the default `runtime_dir`, or a `VaultError` if `default_state_dir` fails.
 pub fn default_runtime_dir() -> Result<PathBuf, VaultError> {
     #[cfg(target_os = "windows")]
     {
@@ -1318,6 +1918,8 @@ pub fn default_runtime_dir() -> Result<PathBuf, VaultError> {
     }
 }
 
+/// Internal request-execution error distinguishing ordinary `VaultError` failures from
+/// Anti-Harvesting Velocity Guard cold-locks and missing/insufficient `StepUpAuth`.
 enum RequestError {
     Vault(VaultError),
     HarvestLocked,
@@ -1325,12 +1927,27 @@ enum RequestError {
 }
 
 impl From<VaultError> for RequestError {
+    /// Wraps a `VaultError` into `RequestError::Vault`.
+    ///
+    /// # Arguments
+    /// * `error` - Underlying `VaultError` raised during request processing.
+    ///
+    /// # Returns
+    /// `RequestError::Vault(error)`.
     fn from(error: VaultError) -> Self {
         Self::Vault(error)
     }
 }
 
 impl From<MonitoredAccessError> for RequestError {
+    /// Converts a Velocity-Guard `MonitoredAccessError` into either `RequestError::HarvestLocked`
+    /// or `RequestError::Vault`.
+    ///
+    /// # Arguments
+    /// * `error` - `MonitoredAccessError` returned by monitored secret-bearing item or file access.
+    ///
+    /// # Returns
+    /// `RequestError::HarvestLocked` when the Velocity Guard tripped, or `RequestError::Vault` otherwise.
     fn from(error: MonitoredAccessError) -> Self {
         match error {
             MonitoredAccessError::Vault(error) => Self::Vault(error),
@@ -1339,6 +1956,16 @@ impl From<MonitoredAccessError> for RequestError {
     }
 }
 
+/// Top-level IPC request dispatcher: short-circuits lock-free `Ping` health checks and records
+/// per-thread Argon2id KDF evaluation deltas around `process_request_inner`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `request` - Authenticated `DaemonRequest` received from a client connection.
+///
+/// # Returns
+/// `Ok(DaemonResponse)` on success, or `Err(RequestError)` when authentication, step-up, Velocity
+/// Guard, path validation, or vault execution fails.
 fn process_request(
     inner: &Arc<ServerInner>,
     request: DaemonRequest,
@@ -1359,6 +1986,17 @@ fn process_request(
     result
 }
 
+/// Executes every non-`Ping` `DaemonRequest` against `inner`, enforcing session lock state,
+/// Velocity Guard secret-access accounting, `StepUpAuth` gates, archive-worker delegation,
+/// summary-index synchronization, and outbound blind-pool dirty tracking.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` daemon context.
+/// * `request` - Deserialized `DaemonRequest` variant to execute.
+///
+/// # Returns
+/// `Ok(DaemonResponse)` matching the request variant (updating `vault_generation` and dirty flags
+/// on committed mutations), or `Err(RequestError)` on failure.
 fn process_request_inner(
     inner: &Arc<ServerInner>,
     request: DaemonRequest,
@@ -2813,6 +3451,16 @@ fn process_request_inner(
     response
 }
 
+/// Synchronizes the active profile's `blind_channel_id` in both in-memory `Session` metadata and
+/// `profiles.json` whenever the unlocked `.vault` cache reports a newer committed channel hex ID.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state holding `session` and `state_dir`.
+/// * `profile_id` - UUID of the active vault profile to reconcile.
+/// * `actual_channel` - Authoritative lowercase hex `blind_channel_id` read from the unlocked `Vault`.
+///
+/// # Returns
+/// `()` after best-effort in-memory and `profiles.json` channel metadata reconciliation.
 fn self_heal_profile_channel(inner: &ServerInner, profile_id: Uuid, actual_channel: &str) {
     if let Ok(mut session) = inner.session.lock() {
         session.update_active_profile_channel(actual_channel.to_owned());
@@ -2827,6 +3475,14 @@ fn self_heal_profile_channel(inner: &ServerInner, profile_id: Uuid, actual_chann
     }
 }
 
+/// Converts a core `ItemSummary` into the IPC wire-protocol `ItemSummaryView` without cloning
+/// heap-allocated strings or vectors.
+///
+/// # Arguments
+/// * `summary` - Owned `coyote_vault_core::storage::ItemSummary` read from the vault.
+///
+/// # Returns
+/// An `ItemSummaryView` containing non-secret item listing metadata.
 fn item_summary_to_view(mut summary: coyote_vault_core::storage::ItemSummary) -> ItemSummaryView {
     ItemSummaryView {
         id: summary.id,
@@ -2853,6 +3509,15 @@ fn item_summary_to_view(mut summary: coyote_vault_core::storage::ItemSummary) ->
     }
 }
 
+/// Projects a `VaultProfileEntry` into a `VaultProfileView`, marking `active` when `entry.profile_id`
+/// matches `active_id`.
+///
+/// # Arguments
+/// * `entry` - Registered `VaultProfileEntry` from `profiles.json`.
+/// * `active_id` - Optional UUID of the profile currently active in `Session`.
+///
+/// # Returns
+/// A `VaultProfileView` ready for IPC serialization.
 fn profile_to_view(entry: &VaultProfileEntry, active_id: Option<Uuid>) -> VaultProfileView {
     VaultProfileView {
         profile_id: entry.profile_id,
@@ -2864,6 +3529,16 @@ fn profile_to_view(entry: &VaultProfileEntry, active_id: Option<Uuid>) -> VaultP
     }
 }
 
+/// Loads `profiles.json` in recency order and returns `DaemonResponse::Profiles` annotated with
+/// the currently active session profile.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `now` - Monotonic timestamp used when reading session status.
+///
+/// # Returns
+/// `Ok(DaemonResponse::Profiles)` listing all registered profiles, or a `VaultError` if the
+/// registry or session cannot be queried.
 fn list_profiles(inner: &Arc<ServerInner>, now: Instant) -> Result<DaemonResponse, VaultError> {
     let registry = VaultProfileRegistry::load(&inner.state_dir)?;
     let active_id = lock_session(inner)?.status(now)?.active_profile_id;
@@ -2875,6 +3550,16 @@ fn list_profiles(inner: &Arc<ServerInner>, now: Instant) -> Result<DaemonRespons
     Ok(DaemonResponse::Profiles { profiles })
 }
 
+/// Resolves an explicit `profile_id` (or the most recently opened profile when `None`) from
+/// `profiles.json` in `state_dir`.
+///
+/// # Arguments
+/// * `state_dir` - Private daemon state directory containing `profiles.json`.
+/// * `profile_id` - Optional requested profile UUID; unknown explicit IDs fail closed with `AuthenticationFailed`.
+///
+/// # Returns
+/// `Ok(Some(VaultProfileEntry))` when found, `Ok(None)` when `profile_id` is `None` and no
+/// profiles exist yet, or `Err(VaultError)` on registry error or unknown explicit UUID.
 fn resolve_requested_profile(
     state_dir: &Path,
     profile_id: Option<Uuid>,
@@ -2891,6 +3576,18 @@ fn resolve_requested_profile(
     }
 }
 
+/// Inspects pre-authentication metadata for `profile_id` (or the most recent profile): checks
+/// `data_dir` and `.vault` accessibility, pre-auth SQLite slot masks, OS keychain Device Key
+/// enrollment, disk `.key` auto-detection, biometric split-secret enrollment, YubiKey/FIDO2 flags,
+/// and periodic Master Password due state.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state providing keychain, biometric, and session handles.
+/// * `profile_id` - Optional profile UUID to inspect (`None` inspects the most recent profile).
+///
+/// # Returns
+/// `Ok(DaemonResponse::VaultInspection)` summarizing unlock capabilities without exposing secrets,
+/// or a `VaultError` if `profiles.json` or path resolution fails.
 fn inspect_profile(
     inner: &Arc<ServerInner>,
     profile_id: Option<Uuid>,
@@ -3020,6 +3717,17 @@ fn inspect_profile(
     Ok(DaemonResponse::VaultInspection { inspection })
 }
 
+/// Synchronizes the currently unlocked profile's pending deltas to its Vault Data Folder under
+/// `sync_lock` before switching to a different profile (`target_profile_id != Some(previous_id)`).
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `target_profile_id` - Optional UUID of the incoming profile (`None` always flushes any active unlocked profile).
+/// * `now` - Monotonic timestamp for session status inspection.
+///
+/// # Returns
+/// `Ok(())` after best-effort pre-switch blind-pool flush (or no-op if locked or unchanged), or a
+/// `VaultError` if `sync_lock` or `session` is unavailable during shutdown.
 fn flush_profile_before_switch(
     inner: &Arc<ServerInner>,
     target_profile_id: Option<Uuid>,
@@ -3044,6 +3752,16 @@ fn flush_profile_before_switch(
 
 const FAILED_PASSWORD_TARGET_KDFS: usize = 2;
 
+/// Pads failed human Master Password authentication attempts up to `FAILED_PASSWORD_TARGET_KDFS`
+/// (`2`) Argon2id derivations so timing does not reveal whether a Distress PIN verifier was enrolled.
+///
+/// # Arguments
+/// * `params` - Daemon Argon2id `KdfParams` used for dummy equalizer derivations.
+/// * `candidate` - Candidate Master Password slice (`1..=MAX_MASTER_PASSWORD_BYTES`).
+/// * `kdf_before` - Thread-local Argon2id evaluation count captured before the failed attempt began.
+///
+/// # Returns
+/// `()` after executing any needed dummy Argon2id evaluations.
 fn equalize_failed_password_kdfs(params: &KdfParams, candidate: &str, kdf_before: usize) {
     if candidate.is_empty() || candidate.len() > MAX_MASTER_PASSWORD_BYTES {
         return;
@@ -3057,6 +3775,21 @@ fn equalize_failed_password_kdfs(params: &KdfParams, candidate: &str, kdf_before
     }
 }
 
+/// Unlocks a vault profile with human + Device Key (+ optional YubiKey) factors: validates `.key`
+/// path isolation, evaluates any enrolled Emergency Distress PIN **before** slot KDFs, flushes any
+/// previously open profile, opens the `.vault` session, self-heals `profiles.json` channel/schedule
+/// metadata, and equalizes Argon2id KDF counts on failure.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `profile_id` - Optional profile UUID (`None` selects the most recently opened profile).
+/// * `credentials` - Master Password, `.key` paths, and optional YubiKey/FIDO2 credentials.
+/// * `target_slot_id` - Optional explicit unlock slot UUID to target.
+/// * `now` - Monotonic timestamp for session lifecycle tracking.
+///
+/// # Returns
+/// `Ok(DaemonResponse::Unlocked)` on valid credentials, or `Err(VaultError)` (always opaque
+/// `AuthenticationFailed` on Distress PIN execution or bad credentials).
 fn unlock_with_factors(
     inner: &Arc<ServerInner>,
     profile_id: Option<Uuid>,
@@ -3162,6 +3895,21 @@ fn unlock_with_factors(
     attempt
 }
 
+/// Unlocks or resumes a vault profile via biometrics—running interactive Touch ID / Windows Hello /
+/// Secret Service and YubiKey prompts **outside** the `Session` mutex—either resuming an active
+/// `SoftCapsule` or performing cold cryptographic split-secret unlock on an enrolled biometric slot.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `profile_id` - Optional profile UUID (`None` selects the most recent profile).
+/// * `slot_id` - Optional explicit biometric slot UUID.
+/// * `yubikey_serial` - Optional YubiKey serial number override for hardware-bound biometric slots.
+/// * `fido2_pin` - Optional FIDO2 PIN for FIDO2 `hmac-secret`-bound biometric slots.
+/// * `now` - Monotonic timestamp for timeout enforcement and session transition.
+///
+/// # Returns
+/// `Ok(DaemonResponse::Unlocked)` once the session is unlocked and profile metadata is updated, or
+/// a `VaultError` if Master Password unlock is required, biometric verification fails, or slot unwrap fails.
 fn unlock_with_biometric(
     inner: &Arc<ServerInner>,
     profile_id: Option<Uuid>,
@@ -3274,6 +4022,16 @@ fn unlock_with_biometric(
     })
 }
 
+/// Enforces non-biometric human Master Password + Device Key (+ YubiKey) step-up verification
+/// before acknowledging and dismissing an Anti-Harvesting Velocity Guard incident.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `step_up_auth` - Supplied `StepUpAuth` payload (`Biometric` is rejected with `StepUpRequired`).
+/// * `now` - Monotonic timestamp for active-session verification.
+///
+/// # Returns
+/// `Ok(())` when human slot credentials verify cleanly, or `Err(RequestError)` otherwise.
 fn require_human_step_up_for_harvest_dismissal(
     inner: &Arc<ServerInner>,
     step_up_auth: &StepUpAuth,
@@ -3290,6 +4048,16 @@ fn require_human_step_up_for_harvest_dismissal(
     }
 }
 
+/// Enforces non-biometric human Master Password + Device Key (+ YubiKey) step-up verification
+/// before inviting/revoking shared-folder members or promoting personal items/files into a shared folder.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `step_up_auth` - Optional `StepUpAuth` supplied on the IPC request (`None` or `Biometric` returns `StepUpRequired`).
+/// * `now` - Monotonic timestamp for active-session verification.
+///
+/// # Returns
+/// `Ok(())` when a human unlock slot is cryptographically re-verified, or `Err(RequestError)` otherwise.
 fn require_human_step_up_for_shared_boundary(
     inner: &Arc<ServerInner>,
     step_up_auth: Option<&StepUpAuth>,
@@ -3309,8 +4077,20 @@ fn require_human_step_up_for_shared_boundary(
     }
 }
 
-/// Verifies explicit step-up authentication (`Biometric` presence on an enrolled biometric vault,
-/// or `HumanCredentials` with Distress PIN pre-screening) before running full-vault scans or exports.
+/// Verifies explicit `StepUpAuth` before full-vault `Lookout` scans, breach audits, or `.1pux` /
+/// `.kdbx` / `.csv` exports—either verifying a non-biometric human slot (with Distress PIN
+/// pre-screening) or unwrapping an enrolled biometric split-secret slot outside the `Session`
+/// mutex and comparing its re-derived DEK via `Vault::verify_slot`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `auth` - `StepUpAuth` (`HumanCredentials` or `Biometric`) supplied by the caller.
+/// * `purpose` - User-facing prompt reason passed to the OS biometric provider.
+/// * `now` - Monotonic timestamp confirming the session is currently unlocked.
+///
+/// # Returns
+/// `Ok(())` when cryptographic slot re-derivation matches the open vault's DEK, or a `VaultError`
+/// on locked session, unavailable biometrics, Distress execution, or factor mismatch.
 fn verify_step_up_auth(
     inner: &Arc<ServerInner>,
     auth: &StepUpAuth,
@@ -3383,18 +4163,34 @@ fn verify_step_up_auth(
     }
 }
 
+/// Origin of the 512-bit Device Key material verified during a human security operation.
 enum VerifiedKeyfileSource {
     Disk,
     Keychain(Zeroizing<String>),
     None,
 }
 
+/// Verified non-biometric human unlock slot, prepared factor bundle, and Device Key source
+/// returned by `verify_human_credentials_for_security_op`.
 struct VerifiedHumanCredentials {
     slot: KeySlotSummary,
     prepared: PreparedCredentials,
     keyfile_source: VerifiedKeyfileSource,
 }
 
+/// Re-verifies non-biometric human slot credentials (`Master Password` + `.key` Device Key + any
+/// enrolled YubiKey) against the open vault via `Vault::verify_slot`, running pre-authentication
+/// Distress PIN evaluation first, never substituting soft-lock material, and equalizing Argon2id
+/// KDF counts on failure.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `current` - Human and hardware `FactorCredentials` supplied for the security operation.
+/// * `now` - Monotonic timestamp for active-session access.
+///
+/// # Returns
+/// `Ok(VerifiedHumanCredentials)` identifying the verified human slot and Device Key source, or a
+/// `VaultError` if `.key` isolation fails, Distress triggers, or no human slot authenticates.
 fn verify_human_credentials_for_security_op(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
@@ -3578,6 +4374,17 @@ fn verify_human_credentials_for_security_op(
     attempt
 }
 
+/// Re-verifies human unlock credentials and exports the open vault's immutable `CYQ1` Recovery
+/// Kit QR modules and grouped recovery code.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `current` - Human `FactorCredentials` verified before unsealing the recovery seed.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::RecoveryQrGenerated)` containing the `CYQ1` export view, or a `VaultError`
+/// if human credential verification or recovery seed export fails.
 fn generate_recovery_qr(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
@@ -3594,6 +4401,14 @@ fn generate_recovery_qr(
     })
 }
 
+/// Projects a core `RecoveryQrBundle` into an IPC `RecoveryQrExportView` with both compact and
+/// grouped `CYQ1` codes wrapped in zeroizing `SensitiveString` fields.
+///
+/// # Arguments
+/// * `bundle` - Core `RecoveryQrBundle` containing `CYQ1` text encodings and QR matrix modules.
+///
+/// # Returns
+/// A `RecoveryQrExportView` ready for AEAD IPC transmission.
 fn recovery_qr_view(
     bundle: &coyote_vault_core::recovery_qr::RecoveryQrBundle,
 ) -> RecoveryQrExportView {
@@ -3605,6 +4420,7 @@ fn recovery_qr_view(
     }
 }
 
+/// Borrowed parameters for `DaemonRequest::CreateVault` handled by `create_vault`.
 struct CreateVaultOptions<'a> {
     display_name: &'a str,
     data_dir: &'a Path,
@@ -3615,6 +4431,19 @@ struct CreateVaultOptions<'a> {
     enroll_biometric_requested: bool,
 }
 
+/// Validates and resolves an explicit `.key` Device Key output or input path, rejecting symlinks,
+/// non-`.key` extensions, any overlap with `active_data_dir` or registered Vault Data Folders, and
+/// any overlap with `vault_path` or protected daemon runtime/biometric/keychain/Distress/vaults directories.
+///
+/// # Arguments
+/// * `inner` - `ServerInner` holding `state_dir` and `runtime_dir`.
+/// * `raw_path` - User-supplied `.key` path to validate.
+/// * `active_data_dir` - Canonical Vault Data Folder for the profile being created, connected, or backed up.
+/// * `registry` - Loaded `VaultProfileRegistry` checked for cross-profile `data_dir` overlaps.
+/// * `vault_path` - Resolved `.vault` SQLite cache path that must remain distinct from the `.key` file.
+///
+/// # Returns
+/// `Ok(PathBuf)` with the ancestor-resolved `.key` path, or `Err(VaultError::InvalidKeyfile)` on violation.
 fn validate_isolated_key_destination(
     inner: &ServerInner,
     raw_path: &Path,
@@ -3659,6 +4488,14 @@ fn validate_isolated_key_destination(
     Ok(resolved)
 }
 
+/// Zero-wipes and removes a `.vault` SQLite cache file and its `-wal`, `-shm`, and `-journal`
+/// sidecars when rolling back failed vault initialization/connection or retiring a superseded cache.
+///
+/// # Arguments
+/// * `vault_path` - Filesystem path to the `.vault` SQLite database file.
+///
+/// # Returns
+/// `()` after best-effort zero-wiping and unlinking of the SQLite file family.
 fn cleanup_vault_cache_and_sidecars(vault_path: &Path) {
     let _ = zero_wipe_and_remove_file(vault_path);
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -3668,9 +4505,21 @@ fn cleanup_vault_cache_and_sidecars(vault_path: &Path) {
     }
 }
 
-/// Creates a brand-new Vault Profile backed by a mandatory Vault Data Folder (`data_dir`) and a
-/// private local SQLite cache (`state_dir/vaults/<profile_id>.vault`), immediately populating
-/// `<data_dir>/<blind_channel_id>/` with an 8-file (`4 MiB`) `512 KiB` quantized pool.
+/// Creates a brand-new Vault Profile backed by a mandatory isolated Vault Data Folder (`data_dir`)
+/// and a private local SQLite cache (`state_dir/vaults/<profile_id>.vault`), mints or loads the
+/// permanent 512-bit `.key` Device Key (in OS keychain or isolated `.key` file), publishes the
+/// quantized 8-object (`4 MiB`) `512 KiB` Setup Capsule pool, adopts the unlocked session, and
+/// optionally enrolls biometrics (keeping the vault unlocked if the OS prompt is canceled).
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `options` - `CreateVaultOptions` specifying profile name, `data_dir`, password, slot label, Device Key mode, and biometric opt-in.
+/// * `now` - Monotonic timestamp for session adoption.
+///
+/// # Returns
+/// `Ok(DaemonResponse::VaultCreated)` with profile metadata, `CYQ1` Recovery Kit, and hybrid public
+/// key (rolling back keychain entries, generated `.key` files, `.vault` sidecars, and blind channel
+/// on error), or `Err(VaultError)` otherwise.
 fn create_vault(
     inner: &Arc<ServerInner>,
     options: CreateVaultOptions<'_>,
@@ -3871,6 +4720,19 @@ fn create_vault(
     outcome
 }
 
+/// Re-verifies human unlock credentials, cryptographically confirms the raw 512-bit Device Key
+/// bytes match the verified slot's `LockedKey`, and writes a new `0600` `.key` backup file outside
+/// all Vault Data Folders and protected daemon directories.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `current` - Human `FactorCredentials` used for step-up verification and Device Key resolution.
+/// * `out_path` - New `.key` destination path supplied by the caller.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::PathWritten)` with the resolved backup `.key` path, or a `VaultError` if
+/// destination isolation fails, the file exists, or credential/key verification fails.
 fn export_device_key_backup(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
@@ -3918,6 +4780,8 @@ fn export_device_key_backup(
     Ok(DaemonResponse::PathWritten { path: resolved_out })
 }
 
+/// Derived in-memory Master Password, Device Key `LockedKey` factors, and hardware-key provider
+/// prepared from IPC `FactorCredentials`.
 struct PreparedCredentials {
     password: SecretString,
     keyfile: Option<LockedKey>,
@@ -3927,6 +4791,16 @@ struct PreparedCredentials {
 }
 
 impl PreparedCredentials {
+    /// Validates `credentials.master_password`, derives explicit or default `.key` `LockedKey`
+    /// factors, and instantiates a `HardwareKeyProvider` with any supplied YubiKey serial and FIDO2 PIN.
+    ///
+    /// # Arguments
+    /// * `credentials` - IPC `FactorCredentials` submitted by the client.
+    /// * `factory` - `HardwareProviderFactory` used to construct the hardware token provider.
+    ///
+    /// # Returns
+    /// `Ok(PreparedCredentials)` ready to build `UnlockFactors`, or a `VaultError` if password
+    /// bounds or explicit `.key` derivation fail.
     fn new(
         credentials: &FactorCredentials,
         factory: &dyn HardwareProviderFactory,
@@ -3960,6 +4834,15 @@ impl PreparedCredentials {
         })
     }
 
+    /// Assembles borrowed `UnlockFactors` targeting `target_slot_id`, requiring a non-empty
+    /// explicit or default 512-bit Device Key `LockedKey` factor.
+    ///
+    /// # Arguments
+    /// * `target_slot_id` - Optional specific unlock slot UUID to verify against.
+    ///
+    /// # Returns
+    /// `Ok(UnlockFactors)` referencing `self`, or `Err(VaultError::AuthenticationFailed)` if no
+    /// Device Key factor is available.
     fn factors(&self, target_slot_id: Option<Uuid>) -> Result<UnlockFactors<'_>, VaultError> {
         let keyfile_factor = self
             .keyfile
@@ -3979,6 +4862,19 @@ impl PreparedCredentials {
     }
 }
 
+/// Loads the raw 512-bit Device Key bytes from `keychain_material` or disk (`current` /
+/// `fallback_paths`) into a `Zeroizing<Vec<u8>>` buffer and verifies in constant time that their
+/// derived factor equals `expected_factor`.
+///
+/// # Arguments
+/// * `current` - Caller-supplied `FactorCredentials` providing explicit or default keyfile paths.
+/// * `keychain_material` - Optional raw Device Key string retrieved from the OS keychain.
+/// * `fallback_paths` - Active session/default `.key` paths tried when `current` omits keyfile paths.
+/// * `expected_factor` - Verified `LockedKey` factor that the loaded bytes must reproduce.
+///
+/// # Returns
+/// `Ok(Zeroizing<Vec<u8>>)` containing the verified raw `.key` bytes, or
+/// `Err(VaultError::AuthenticationFailed)` on missing/symlink/oversized files or factor mismatch.
 fn verified_device_key_bytes(
     current: &FactorCredentials,
     keychain_material: Option<&str>,
@@ -4020,6 +4916,26 @@ fn verified_device_key_bytes(
     Ok(bytes)
 }
 
+/// Enrolls an additional non-biometric human or YubiKey-protected unlock slot after validating
+/// label rules, `.key` isolation, Distress PIN non-collision, and existing human credentials,
+/// storing reused keychain material or newly generated `.key` backups and registering Distress tracking.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `label` - Human-readable label for the new slot (cannot start with `biometric:`).
+/// * `current` - Verified `FactorCredentials` for an existing human slot.
+/// * `new_keyfile_path` - Optional isolated `.key` path to load or newly generate.
+/// * `generate_keyfile` - When `true`, writes verified backup Device Key bytes to `new_keyfile_path`.
+/// * `reuse_current_keyfiles` - When `true`, reuses the verified Device Key factor (and OS keychain entry if keychain-backed).
+/// * `yubikey_slot` - Optional YubiKey OTP HMAC-SHA1 slot (`1` or `2`) for the new slot.
+/// * `yubikey_fido2` - When `true`, enrolls a YubiKey FIDO2 `hmac-secret` credential for the new slot.
+/// * `new_yubikey_serial` - Optional YubiKey serial number binding for the new slot.
+/// * `new_fido2_pin` - Optional FIDO2 PIN used when enrolling a FIDO2 credential.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::SlotAdded)` with the new `slot_id` and optional `.key` path (wiping any
+/// newly written `.key` file on failure), or a `VaultError` otherwise.
 #[allow(clippy::too_many_arguments)]
 fn add_unlock_slot(
     inner: &Arc<ServerInner>,
@@ -4210,6 +5126,20 @@ fn add_unlock_slot(
     })
 }
 
+/// Rotates the Master Password on the verified human unlock slot, rejects collisions with an
+/// enrolled Distress PIN, clears any in-memory `SoftCapsule`, updates the periodic Master Password
+/// verification schedule, and flushes the re-wrapped Setup Capsule to the Vault Data Folder
+/// without invalidating the printed `CYQ1` Recovery Kit.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `current` - Existing human `FactorCredentials` verified via `verify_human_credentials_for_security_op`.
+/// * `new_password` - Replacement Master Password wrapped in `SensitiveString`.
+/// * `now` - Monotonic timestamp for session mutation.
+///
+/// # Returns
+/// `Ok(DaemonResponse::PasswordRotated)` with the rotated `slot_id`, or a `VaultError` on invalid
+/// password length, Distress PIN collision, or credential verification failure.
 fn rotate_master_password(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
@@ -4285,6 +5215,15 @@ fn rotate_master_password(
     Ok(DaemonResponse::PasswordRotated { slot_id })
 }
 
+/// Marks each profile in `profile_ids` as `force_master_password_unlock = true` inside
+/// `profiles.json` when periodic Master Password re-verification expires or `LockRequireMasterPassword` runs.
+///
+/// # Arguments
+/// * `state_dir` - Private daemon state directory containing `profiles.json`.
+/// * `profile_ids` - Slice of profile UUIDs requiring a human Master Password on their next unlock.
+///
+/// # Returns
+/// `()` after best-effort persistence to `profiles.json`.
 fn persist_forced_password_profiles(state_dir: &Path, profile_ids: &[Uuid]) {
     if profile_ids.is_empty() {
         return;
@@ -4306,6 +5245,18 @@ fn persist_forced_password_profiles(state_dir: &Path, profile_ids: &[Uuid]) {
     }
 }
 
+/// Re-verifies the active profile's human Master Password + Device Key (+ YubiKey) without
+/// rotating keys and advances the periodic Master Password verification due timestamp in SQLite,
+/// `Session`, and `profiles.json`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `current` - Human `FactorCredentials` to verify against a non-biometric slot.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::Ack)` once the verification timestamp is recorded, or a `VaultError` if
+/// human credential verification fails.
 fn reverify_master_password(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
@@ -4326,6 +5277,19 @@ fn reverify_master_password(
     Ok(DaemonResponse::Ack)
 }
 
+/// Updates the periodic Master Password re-verification cadence (`cadence_secs`), requiring fresh
+/// human `FactorCredentials` whenever lengthening the interval or when the new cadence would
+/// immediately expire relative to the current baseline.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `cadence_secs` - Requested Master Password verification cadence in seconds.
+/// * `current` - Optional human `FactorCredentials` for step-up confirmation.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::Ack)` after persisting the updated schedule in SQLite, `Session`, and
+/// `profiles.json`, or `Err(RequestError)` (`StepUpRequired` or `VaultError`) on failure.
 fn set_master_password_cadence(
     inner: &Arc<ServerInner>,
     cadence_secs: u64,
@@ -4375,6 +5339,21 @@ fn set_master_password_cadence(
     Ok(DaemonResponse::Ack)
 }
 
+/// Revokes a human or biometric unlock slot after verifying human `FactorCredentials`, preventing
+/// removal of the last remaining human slot or sole OS-Keychain-backed local human slot, clearing
+/// affected `SoftCapsule` state, and deleting retired keychain or biometric split-secret artifacts.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `slot_id` - UUID of the unlock slot to revoke.
+/// * `allow_active` - Whether revoking the slot that unlocked the current session is permitted.
+/// * `current` - Human `FactorCredentials` authorizing the slot revocation.
+/// * `now` - Monotonic timestamp for session access.
+/// * `biometric_request` - When `true`, requires `slot_id` to be an enrolled biometric slot.
+///
+/// # Returns
+/// `Ok(())` once the slot and its local credentials are revoked, or a `VaultError` on safety-rail
+/// violation or failed human verification.
 fn revoke_slot(
     inner: &Arc<ServerInner>,
     slot_id: Uuid,
@@ -4466,6 +5445,24 @@ fn revoke_slot(
     Ok(())
 }
 
+/// Enrolls a device biometric split-secret unlock slot (optionally bound to YubiKey OTP or FIDO2
+/// `hmac-secret`): verifies human `FactorCredentials`, runs the interactive OS biometric presence
+/// prompt **outside** the `Session` mutex, commits the split-secret slot, refreshes `SoftCapsule`
+/// eligibility, and registers the slot with Distress tracking.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `device_label` - Human-readable label for this device's biometric enrollment.
+/// * `current` - Verified human `FactorCredentials` authorizing biometric enrollment.
+/// * `yubikey_slot` - Optional YubiKey OTP slot (`1` or `2`) paired with the biometric slot.
+/// * `yubikey_fido2` - When `true`, pairs a YubiKey FIDO2 `hmac-secret` credential with the biometric slot.
+/// * `new_yubikey_serial` - Optional YubiKey serial number binding.
+/// * `new_fido2_pin` - Optional FIDO2 PIN used during FIDO2 enrollment.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::BiometricEnrolled)` with the new `slot_id`, or a `VaultError` if biometrics
+/// are unavailable, user presence is canceled, or human credential verification fails.
 #[allow(clippy::too_many_arguments)]
 fn enroll_biometric(
     inner: &Arc<ServerInner>,
@@ -4543,6 +5540,19 @@ fn enroll_biometric(
     Ok(DaemonResponse::BiometricEnrolled { slot_id })
 }
 
+/// Constructs an optional `(YubiKeyConfig, Arc<dyn HardwareKeyProvider>)` pair for slot enrollment
+/// using either YubiKey OTP HMAC-SHA1 (`slot` `1` or `2`) or FIDO2 `hmac-secret` (`coyote.local`).
+///
+/// # Arguments
+/// * `factory` - `HardwareProviderFactory` used to create providers or enroll FIDO2 credentials.
+/// * `serial` - Optional YubiKey serial number filter.
+/// * `pin` - Optional zeroized FIDO2 PIN for FIDO2 token operations.
+/// * `yubikey_slot` - Optional OTP challenge-response slot number (`1` or `2`).
+/// * `yubikey_fido2` - When `true`, enrolls a FIDO2 `hmac-secret` credential via `factory`.
+///
+/// # Returns
+/// `Ok(Some((config, provider)))` when a hardware factor was requested, `Ok(None)` when neither
+/// hardware mode is enabled, or `Err(VaultError)` on invalid slot number or token failure.
 fn hardware_config(
     factory: &dyn HardwareProviderFactory,
     serial: Option<u32>,
@@ -4571,6 +5581,14 @@ fn hardware_config(
     Ok(None)
 }
 
+/// Rejects human unlock slot labels that begin with the reserved case-insensitive `"biometric:"`
+/// prefix used to distinguish biometric split-secret slots.
+///
+/// # Arguments
+/// * `label` - Candidate human slot label to check.
+///
+/// # Returns
+/// `Ok(())` when `label` does not use the reserved prefix, or `Err(VaultError::Crypto)` otherwise.
 fn reject_reserved_biometric_label(label: &str) -> Result<(), VaultError> {
     if label
         .trim()
@@ -4584,6 +5602,14 @@ fn reject_reserved_biometric_label(label: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Validates pre-KDF Master Password byte-length bounds (`1..=MAX_MASTER_PASSWORD_BYTES`, `1 MiB`)
+/// so empty or oversized inputs are rejected before Argon2id hashing.
+///
+/// # Arguments
+/// * `password` - Candidate `SensitiveString` Master Password.
+///
+/// # Returns
+/// `Ok(())` if `password` is non-empty and within `1 MiB`, or `Err(VaultError::Crypto)` otherwise.
 fn validate_master_password(password: &SensitiveString) -> Result<(), VaultError> {
     if password.as_str().is_empty() || password.as_str().len() > MAX_MASTER_PASSWORD_BYTES {
         return Err(VaultError::Crypto("invalid master password length"));
@@ -4591,6 +5617,15 @@ fn validate_master_password(password: &SensitiveString) -> Result<(), VaultError
     Ok(())
 }
 
+/// Resolves a required secret field from an incoming IPC `SensitiveString`, falling back to
+/// `existing` when `value` is `None` (concealed/unchanged UI edit) or `""` when neither exists.
+///
+/// # Arguments
+/// * `value` - Optional replacement secret sent by the IPC client.
+/// * `existing` - Optional secret currently stored on the `VaultRecord`.
+///
+/// # Returns
+/// An owned `String` containing the updated or preserved secret value.
 fn input_secret(value: Option<&SensitiveString>, existing: Option<&String>) -> String {
     value
         .map(|value| value.as_str().to_owned())
@@ -4598,6 +5633,15 @@ fn input_secret(value: Option<&SensitiveString>, existing: Option<&String>) -> S
         .unwrap_or_default()
 }
 
+/// Resolves an optional secret field from an incoming IPC `SensitiveString` or `existing`,
+/// normalizing empty strings to `None`.
+///
+/// # Arguments
+/// * `value` - Optional replacement secret sent by the IPC client.
+/// * `existing` - Optional secret currently stored on the `VaultRecord`.
+///
+/// # Returns
+/// `Some(String)` when the effective secret is non-empty, or `None` when cleared or unset.
 fn optional_input_secret(
     value: Option<&SensitiveString>,
     existing: Option<&String>,
@@ -4606,6 +5650,15 @@ fn optional_input_secret(
     (!value.is_empty()).then_some(value)
 }
 
+/// Merges incoming IPC `ItemDetailsInput` with optional `existing` `ItemDetails` so concealed UI
+/// fields (`None` secret inputs) preserve stored card numbers, CVVs, PINs, ID numbers, and SSH private keys.
+///
+/// # Arguments
+/// * `input` - Optional structured `ItemDetailsInput` from `AddItem` or `UpdateItem`.
+/// * `existing` - Optional existing `ItemDetails` from the stored `VaultRecord` of matching type.
+///
+/// # Returns
+/// `Some(ItemDetails)` for rich credential payloads, or `None` when neither `input` nor `existing` is present.
 fn details_from_input(
     input: Option<&ItemDetailsInput>,
     existing: Option<&ItemDetails>,
@@ -4684,6 +5737,15 @@ fn details_from_input(
     }
 }
 
+/// Builds a `Vec<CustomField>` from IPC `CustomFieldInput` entries, preserving existing concealed
+/// `Hidden` field values via `existing_index` (or label + kind match) whenever `field.value` is `None`.
+///
+/// # Arguments
+/// * `input` - Slice of `CustomFieldInput` records submitted by the client.
+/// * `existing` - Slice of `CustomField` records currently stored on the item.
+///
+/// # Returns
+/// A `Vec<CustomField>` ready to store inside an encrypted `VaultRecord`.
 fn custom_fields_from_input(
     input: &[crate::protocol::CustomFieldInput],
     existing: &[CustomField],
@@ -4711,6 +5773,16 @@ fn custom_fields_from_input(
         .collect()
 }
 
+/// Projects core `ItemDetails` into an IPC `ItemDetailsView`, redacting sensitive card numbers
+/// (exposing only `card_last4` and presence booleans), CVVs, PINs, ID numbers, and SSH private
+/// keys unless `reveal` is `true`.
+///
+/// # Arguments
+/// * `details` - Optional `ItemDetails` from a decrypted `VaultRecord`.
+/// * `reveal` - Whether secret fields should be populated in `SensitiveString` fields.
+///
+/// # Returns
+/// `Some(ItemDetailsView)` when `details` is present, or `None` for `Login` and `SecureNote` items.
 fn details_view(details: Option<&ItemDetails>, reveal: bool) -> Option<ItemDetailsView> {
     match details {
         Some(ItemDetails::PaymentCard(card)) => {
@@ -4778,6 +5850,19 @@ fn details_view(details: Option<&ItemDetails>, reveal: bool) -> Option<ItemDetai
     }
 }
 
+/// Validates lengths and control/bidirectional character rules on `title`, `username`, `password`,
+/// `url`, and `notes` and constructs a fresh revision-`1` `RecordKind::Real` `VaultRecord`.
+///
+/// # Arguments
+/// * `title` - Non-empty single-line item title (`<= 4,096` chars, no control/bidi characters).
+/// * `username` - Single-line item username (`<= 4,096` chars, no control/bidi characters).
+/// * `password` - Primary password or secret (`<= 1 MiB`).
+/// * `url` - Optional single-line URL (`<= 65,536` chars, no control/bidi characters).
+/// * `notes` - Optional multiline notes (`<= 65,536` chars, `\n` and `\t` allowed, no other control/bidi).
+/// * `folder_id` - Optional shared-folder UUID.
+///
+/// # Returns
+/// `Ok(VaultRecord)` stamped with `current_unix_seconds()`, or `Err(VaultError)` if validation fails.
 fn new_record(
     title: String,
     username: String,
@@ -4848,6 +5933,13 @@ fn new_record(
     })
 }
 
+/// Converts a core `FileSummary` into an IPC `FileSummaryView`.
+///
+/// # Arguments
+/// * `file` - Core `coyote_vault_core::files::FileSummary` metadata record.
+///
+/// # Returns
+/// A `FileSummaryView` describing the encrypted file's metadata without exposing file bytes.
 fn file_view(file: coyote_vault_core::files::FileSummary) -> FileSummaryView {
     FileSummaryView {
         id: file.id,
@@ -4863,6 +5955,14 @@ fn file_view(file: coyote_vault_core::files::FileSummary) -> FileSummaryView {
     }
 }
 
+/// Returns the current wall-clock timestamp in milliseconds since `UNIX_EPOCH` (or `0` on clock
+/// underflow/overflow) for outbound sync debounce and auto-compaction quiet-window calculations.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// Unsigned 64-bit Unix epoch milliseconds.
 fn current_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4876,6 +5976,15 @@ const OUTBOUND_MAX_COALESCE_MS: u64 = 5_000;
 const AUTO_COMPACT_IDLE_QUIET_MS: u64 = 30_000;
 const AUTO_COMPACT_HARD_CEILING_DELTAS: u32 = 2_048;
 
+/// Computes how many milliseconds remain before `coyoted-autosync` may flush dirty local mutations,
+/// enforcing a `1,500 ms` quiet window capped by a `5,000 ms` maximum batch-coalescing ceiling
+/// since `first_dirty_mutation_ms`.
+///
+/// # Arguments
+/// * `inner` - `ServerInner` holding `last_local_mutation_ms` and `first_dirty_mutation_ms`.
+///
+/// # Returns
+/// Remaining debounce delay in milliseconds (`0` when ready to flush immediately).
 fn outbound_debounce_remaining_ms(inner: &ServerInner) -> u64 {
     let now_ms = current_millis();
     let quiet_elapsed = now_ms.saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst));
@@ -4894,6 +6003,14 @@ fn outbound_debounce_remaining_ms(inner: &ServerInner) -> u64 {
     OUTBOUND_QUIET_DEBOUNCE_MS - quiet_elapsed
 }
 
+/// Draws a CSPRNG-jittered delta threshold in `512..=639` so peers sharing a Vault Data Folder do
+/// not trigger background blind-pool auto-compaction at identical deterministic delta counts.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(u32)` with the randomized auto-compaction delta threshold, or `Err(VaultError::Rng)` on CSPRNG failure.
 fn random_auto_compact_threshold() -> Result<u32, VaultError> {
     let mut byte = [0u8; 1];
     getrandom::fill(&mut byte).map_err(|_| VaultError::Rng)?;
@@ -4901,6 +6018,14 @@ fn random_auto_compact_threshold() -> Result<u32, VaultError> {
     Ok(512 + u32::from(sample) / 2)
 }
 
+/// Reports whether executing `request` modifies persistent vault state and therefore requires
+/// incrementing `vault_generation` and scheduling outbound blind-pool synchronization.
+///
+/// # Arguments
+/// * `request` - Incoming `DaemonRequest` to classify (`dry_run: true` imports return `false`).
+///
+/// # Returns
+/// `true` if `request` mutates vault records, files, folders, slots, or settings; `false` otherwise.
 fn request_mutates_vault(request: &DaemonRequest) -> bool {
     if let DaemonRequest::Import1PuxFromPath { dry_run, .. }
     | DaemonRequest::ImportKdbxFromPath { dry_run, .. } = request
@@ -4942,6 +6067,8 @@ fn request_mutates_vault(request: &DaemonRequest) -> bool {
     )
 }
 
+/// Classifies how a mutating `DaemonRequest` affects shared-folder blind pools so background
+/// auto-sync knows whether to push a targeted record delta or a full shared-folder checkpoint.
 enum SharedFolderMutation {
     None,
     Delta {
@@ -4952,12 +6079,24 @@ enum SharedFolderMutation {
     AllFull,
 }
 
+/// Outbound push strategy used by `sync_shared_pool` for a single shared-folder sync pass.
 enum SharedPushMode {
     None,
     Delta(BTreeSet<Uuid>),
     FullCheckpoint,
 }
 
+/// Inspects `request` (and current item/file folder bindings in `Vault` before mutation) to
+/// determine which shared folders, if any, must be marked dirty for delta or full-checkpoint sync.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state used to look up pre-mutation folder assignments.
+/// * `request` - Mutating `DaemonRequest` about to execute.
+/// * `now` - Monotonic timestamp for read-only pre-mutation vault lookup.
+///
+/// # Returns
+/// `Ok(SharedFolderMutation)` describing affected shared folders, or a `VaultError` if session
+/// lookup fails during shutdown.
 fn shared_folder_mutation(
     inner: &Arc<ServerInner>,
     request: &DaemonRequest,
@@ -5050,6 +6189,16 @@ fn shared_folder_mutation(
     }
 }
 
+/// Advances `vault_generation`, records dirty shared-folder delta or full-checkpoint queues from
+/// `shared` and `response`, and arms the outbound personal-sync debounce timers on `inner`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state to update after a committed local mutation or unlock.
+/// * `shared` - Pre-computed `SharedFolderMutation` scope for the completed request.
+/// * `response` - Committed `DaemonResponse` providing newly created item, file, or folder UUIDs.
+///
+/// # Returns
+/// `()` after updating atomic generation counters, shared-folder dirty sets, and debounce timestamps.
 fn note_local_mutation(
     inner: &Arc<ServerInner>,
     shared: &SharedFolderMutation,
@@ -5134,6 +6283,15 @@ fn note_local_mutation(
     }
 }
 
+/// Advances `vault_generation` and marks `outbound_dirty` whenever a foreground `SyncReportView`
+/// inserted or merged at least one peer record.
+///
+/// # Arguments
+/// * `inner` - `ServerInner` state tracking generation and dirty flags.
+/// * `report` - Completed `SyncReportView` from `SyncDataDirectory`.
+///
+/// # Returns
+/// `()` after conditionally bumping `vault_generation` and `outbound_dirty`.
 fn note_sync_report(inner: &ServerInner, report: &SyncReportView) {
     if report.inserted > 0 || report.merged > 0 {
         inner.vault_generation.fetch_add(1, Ordering::SeqCst);
@@ -5143,6 +6301,14 @@ fn note_sync_report(inner: &ServerInner, report: &SyncReportView) {
     }
 }
 
+/// Selects `BootstrapKdfProfile::Testing` when `inner.kdf_params` uses `MIN_TEST_M_COST_KIB` and
+/// `BootstrapKdfProfile::Production` otherwise for Setup Capsule sealing and bootstrap operations.
+///
+/// # Arguments
+/// * `inner` - `ServerInner` holding configured `kdf_params`.
+///
+/// # Returns
+/// The matching `BootstrapKdfProfile` variant.
 fn sync_bootstrap_profile(inner: &ServerInner) -> BootstrapKdfProfile {
     if inner.kdf_params.m_cost_kib == coyote_vault_core::crypto::MIN_TEST_M_COST_KIB {
         BootstrapKdfProfile::Testing
@@ -5154,6 +6320,19 @@ fn sync_bootstrap_profile(inner: &ServerInner) -> BootstrapKdfProfile {
 const MAX_DISTRESS_VERIFY_ATTEMPTS_PER_WINDOW: usize = 5;
 const DISTRESS_VERIFY_WINDOW: Duration = Duration::from_secs(60);
 
+/// Re-verifies human unlock credentials, confirms in constant time that `pin` differs from the
+/// Master Password, enrolls a keychain-peppered Argon2id Emergency Distress PIN verifier tracking
+/// all current slot IDs and `.key` paths, and bumps `distress_epoch`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `current` - Human `FactorCredentials` authorizing Distress PIN enrollment.
+/// * `pin` - Candidate Emergency Distress PIN wrapped in `SensitiveString`.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::Ack)` once the Distress PIN verifier is durably stored, or a `VaultError`
+/// on human auth failure, password collision, invalid PIN format, or storage error.
 fn set_distress_pin(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
@@ -5205,6 +6384,17 @@ fn set_distress_pin(
     Ok(DaemonResponse::Ack)
 }
 
+/// Re-verifies human unlock credentials, deletes all local Emergency Distress PIN verifier and
+/// keychain-pepper artifacts for the active vault cache, resets rate-limit state, and bumps `distress_epoch`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `current` - Human `FactorCredentials` authorizing Distress PIN removal.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::Ack)` after clearing Distress artifacts, or a `VaultError` if verification
+/// or removal fails.
 fn clear_distress_pin(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
@@ -5220,6 +6410,17 @@ fn clear_distress_pin(
     Ok(DaemonResponse::Ack)
 }
 
+/// Non-destructively checks whether `candidate_pin` matches the active vault's enrolled Emergency
+/// Distress PIN verifier, enforcing a sliding-window rate limit of `5` attempts per `60s`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state holding the rate-limiter queue and keychain handle.
+/// * `candidate_pin` - Candidate PIN to test without triggering destructive Distress execution.
+/// * `now` - Monotonic timestamp used for sliding-window rate limiting.
+///
+/// # Returns
+/// `Ok(DaemonResponse::DistressPinVerified { matches })`, or a `VaultError` if the session is
+/// locked, PIN syntax is invalid, the rate limit is exceeded, or no Distress PIN is configured.
 fn verify_distress_pin(
     inner: &Arc<ServerInner>,
     candidate_pin: &SensitiveString,
@@ -5255,14 +6456,23 @@ fn verify_distress_pin(
     Ok(DaemonResponse::DistressPinVerified { matches })
 }
 
-/// Two-phase `RotateRecoveryKit`:
-/// 1. Prepares the new `recovery_seed`, `Setup Capsule`, and full `0x03` checkpoint **without
-///    modifying SQLite**.
+/// Executes two-phase `RotateRecoveryKit` under `sync_lock` after verifying human credentials:
+/// 1. Prepares a fresh `recovery_seed`, `Setup Capsule`, and full `0x03` checkpoint without
+///    modifying SQLite.
 /// 2. Publishes and quantizes `<data_dir>/<new_channel_id_hex>/` while leaving
-///    `<data_dir>/<old_channel_id_hex>/` completely untouched.
-/// 3. Commits `SlotsManifest.recovery_seed`, `CloudSyncState`, and `pending_recovery_rotation` in
-///    SQLite. Once committed, registry errors never hide the rotated kit, and `<old_channel>/` is
-///    retained until acknowledged via `FinalizeRecoveryKitRotation`.
+///    `<data_dir>/<old_channel_id_hex>/` untouched.
+/// 3. Atomically commits `SlotsManifest.recovery_seed`, `CloudSyncState`, and
+///    `pending_recovery_rotation` in SQLite, retaining `<old_channel>/` until acknowledged via
+///    `FinalizeRecoveryKitRotation`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `current` - Human `FactorCredentials` verified before preparing rotation.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::RecoveryKitRotated)` containing the updated profile view and new `CYQ1`
+/// Recovery Kit (rolling back `<new_channel>/` on pre-commit failure), or a `VaultError` otherwise.
 fn rotate_recovery_kit(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
@@ -5383,8 +6593,17 @@ fn rotate_recovery_kit(
     })
 }
 
-/// Retrieves a committed-but-unacknowledged rotated `CYQ1` Recovery Kit after an interrupted
-/// IPC response or daemon crash.
+/// Re-verifies human unlock credentials and retrieves a committed-but-unacknowledged rotated
+/// `CYQ1` Recovery Kit after an interrupted IPC response or daemon crash.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `current` - Human `FactorCredentials` authorizing kit retrieval.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::RecoveryQrGenerated)` with the pending rotated `CYQ1` kit, or a
+/// `VaultError` if human verification fails or no unacknowledged rotation is pending.
 fn retrieve_pending_recovery_kit(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
@@ -5407,8 +6626,17 @@ fn retrieve_pending_recovery_kit(
     })
 }
 
-/// Finalizes a two-phase `RotateRecoveryKit` once the user/client confirms receipt of the new
-/// `CYQ1` Recovery Kit, purging `<data_dir>/<previous_channel_id>/` idempotently.
+/// Finalizes a two-phase `RotateRecoveryKit` once the client confirms receipt of the new `CYQ1`
+/// Recovery Kit, recording acknowledgment in SQLite and idempotently purging
+/// `<data_dir>/<previous_channel_id>/` under `sync_lock`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::Ack)` when no rotation is pending or after purging the superseded channel,
+/// or a `VaultError` (recording `SYNC_WARNING_PURGE_PENDING` for auto-sync retry) if purge fails.
 fn finalize_recovery_kit_rotation(
     inner: &Arc<ServerInner>,
     now: Instant,
@@ -5448,6 +6676,7 @@ fn finalize_recovery_kit_rotation(
     Ok(DaemonResponse::Ack)
 }
 
+/// Borrowed parameters for `DaemonRequest::ConnectVaultDataFolder` handled by `connect_vault_data_folder`.
 struct ConnectVaultOptions<'a> {
     display_name: Option<&'a str>,
     data_dir: &'a Path,
@@ -5458,6 +6687,16 @@ struct ConnectVaultOptions<'a> {
     enroll_biometric_requested: bool,
 }
 
+/// Atomically writes 512-bit Device Key bytes to `destination` via a `0600` temporary sibling file
+/// inside a private `0700` directory, rejecting symlink/non-file targets and zero-wiping the temp
+/// file on failure.
+///
+/// # Arguments
+/// * `destination` - Target default per-profile `.key` path under `state_dir/keys/`.
+/// * `bytes` - Raw Device Key bytes to persist.
+///
+/// # Returns
+/// `Ok(())` on durable atomic replacement, or a `VaultError` if `destination` is invalid or I/O fails.
 fn overwrite_private_key_file(destination: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     if let Some(parent) = destination.parent() {
         create_private_directory(parent)?;
@@ -5485,12 +6724,21 @@ fn overwrite_private_key_file(destination: &Path, bytes: &[u8]) -> Result<(), Va
     result
 }
 
-/// Unified new-device pairing and local disaster recovery (`ConnectVaultDataFolder`):
-/// 1. Validates `CYQ1` CRC-32 pre-KDF and resolves `<selected_dir>` or `<selected_dir>/<blind_channel_id>`.
-/// 2. Authenticates the Setup Capsule (`0x01`) under `CYQ1` + current Master Password.
-/// 3. Creates a fresh private SQLite cache in `state_dir/vaults/` with a brand-new local `DEK`
-///    and a brand-new 512-bit `.key` Device Key (never touching `data_dir` on failure).
-/// 4. Merges all personal checkpoints/deltas, CAS attachment slices, and shared-folder pools.
+/// Connects an existing Vault Data Folder (`ConnectVaultDataFolder`) for new-device pairing or
+/// local disaster recovery: validates `CYQ1` CRC-32 pre-KDF, resolves `<selected_dir>` or
+/// `<selected_dir>/<blind_channel_id>`, authenticates the Setup Capsule (`0x01`) under `CYQ1` +
+/// Master Password, creates a fresh `.vault` SQLite cache with a brand-new local `DEK` and 512-bit
+/// `.key` Device Key without mutating `data_dir` on failure, ingests personal/CAS/shared objects,
+/// cleans up any superseded local cache, adopts the session, and optionally enrolls biometrics.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `options` - `ConnectVaultOptions` specifying `data_dir`, `CYQ1` recovery code, Master Password, Device Key storage, and biometric opt-in.
+/// * `now` - Monotonic timestamp for session adoption.
+///
+/// # Returns
+/// `Ok(DaemonResponse::VaultConnected)` summarizing imported counts and active profile state
+/// (rolling back partial cache/keychain/keyfile artifacts on failure), or a `VaultError` otherwise.
 fn connect_vault_data_folder(
     inner: &Arc<ServerInner>,
     options: ConnectVaultOptions<'_>,
@@ -5800,6 +7048,22 @@ fn connect_vault_data_folder(
     })
 }
 
+/// Synchronizes a single shared folder's blind pool in `sync_dir`: scans settled or immediate peer
+/// frames, merges valid epoch-ordered bundles under memory-budgeted batches, optionally exports a
+/// targeted delta or full shared checkpoint according to `push_mode`, prunes superseded grantless
+/// groups, and re-quantizes `512 KiB` decoy chaff.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state (caller must hold `sync_lock`).
+/// * `sync_dir` - Validated Vault Data Folder or explicit shared sync directory.
+/// * `folder_id` - UUID of the shared folder being synchronized.
+/// * `background` - `true` when invoked by `coyoted-autosync` so session reads/writes do not extend idle auto-lock.
+/// * `observed` - Optional mutable `ObservedPeers` cache tracking settled and rejected peer files across watcher ticks.
+/// * `push_mode` - `SharedPushMode` controlling whether to pull only, push a delta, or push a full checkpoint.
+///
+/// # Returns
+/// `Ok(SyncReportView)` detailing inserted, merged, unchanged, and skipped-invalid counts, or a
+/// `VaultError` on fatal vault or transport failure.
 fn sync_shared_pool(
     inner: &Arc<ServerInner>,
     sync_dir: &Path,
@@ -6117,9 +7381,19 @@ fn sync_shared_pool(
     Ok(total)
 }
 
-/// Flushes a staged Setup Capsule (`RotateMasterPassword`) write-first to `<data_dir>/<channel>/`:
-/// writes the new random `.bin` capsule + `2` fresh decoys, unlinks the superseded capsule `.bin`
-/// + `2` old decoys, enforces `Quantum: 8` (`>= 3` decoys), and commits in SQLite.
+/// Flushes any staged Setup Capsule (queued by `RotateMasterPassword`) write-first into
+/// `<data_dir>/<channel>/`: writes the new random `.bin` capsule plus `2` fresh decoys, commits
+/// the rotation in SQLite, unlinks the superseded capsule `.bin` plus `2` old decoys, and enforces
+/// `Quantum: 8` (`>= 3` decoys).
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state (caller must hold `sync_lock`).
+/// * `now` - Monotonic timestamp for session access.
+/// * `background` - `true` when called from `coyoted-autosync` using non-activity-touching helpers.
+///
+/// # Returns
+/// `Ok(true)` when a pending Setup Capsule was flushed and committed, `Ok(false)` when none was
+/// pending (or no profile was active in background mode), or a `VaultError` on I/O or SQLite error.
 fn flush_sync_capsule(
     inner: &Arc<ServerInner>,
     now: Instant,
@@ -6191,6 +7465,15 @@ fn flush_sync_capsule(
     Ok(true)
 }
 
+/// Adds all counters from `report` into `total` using saturating arithmetic across multi-step
+/// personal blind-pool merge and pending-file retry passes.
+///
+/// # Arguments
+/// * `total` - Mutable cumulative `CloudSyncMergeReport` accumulator.
+/// * `report` - Incremental `CloudSyncMergeReport` to fold into `total`.
+///
+/// # Returns
+/// `()` after saturating addition of all merge counters.
 fn accumulate_binary_report(total: &mut CloudSyncMergeReport, report: CloudSyncMergeReport) {
     total.inserted = total.inserted.saturating_add(report.inserted);
     total.merged = total.merged.saturating_add(report.merged);
@@ -6200,6 +7483,14 @@ fn accumulate_binary_report(total: &mut CloudSyncMergeReport, report: CloudSyncM
     total.applied_frames = total.applied_frames.saturating_add(report.applied_frames);
 }
 
+/// Projects a core `CloudSyncMergeReport` into an IPC `SyncReportView` with `skipped_invalid`
+/// initialized to `0`.
+///
+/// # Arguments
+/// * `report` - Core `CloudSyncMergeReport` produced by personal sync frame merging.
+///
+/// # Returns
+/// A `SyncReportView` carrying `inserted`, `merged`, and `unchanged` totals.
 fn binary_report_view(report: &CloudSyncMergeReport) -> SyncReportView {
     SyncReportView {
         inserted: report.inserted,
@@ -6209,6 +7500,20 @@ fn binary_report_view(report: &CloudSyncMergeReport) -> SyncReportView {
     }
 }
 
+/// Synchronizes the personal blind pool in `sync_dir`: flushes any pending Setup Capsule, merges
+/// isolated peer frames and CAS file blobs, retries pending file assemblies, exports up to `256`
+/// local delta batches when dirty or foreground, re-quantizes `512 KiB` decoy chaff, and updates
+/// `vault_generation` and outbound debounce state.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state (caller must hold `sync_lock`).
+/// * `sync_dir` - Validated filesystem path to the active profile's Vault Data Folder.
+/// * `background` - `true` when executed by `coyoted-autosync` without extending idle auto-lock.
+/// * `observed` - Optional mutable `ObservedPeers` tracker for background file-settle and corrupt-entry caching.
+///
+/// # Returns
+/// `Ok(SyncReportView)` summarizing inserted, merged, unchanged, and skipped-invalid peer objects,
+/// or a `VaultError` on fatal storage or filesystem failure.
 fn sync_pool(
     inner: &Arc<ServerInner>,
     sync_dir: &Path,
@@ -6378,6 +7683,15 @@ fn sync_pool(
     Ok(view)
 }
 
+/// Annotates a `VaultError::Io` with a static non-secret pipeline `stage` description while
+/// preserving its `std::io::ErrorKind` and leaving non-I/O `VaultError` variants unchanged.
+///
+/// # Arguments
+/// * `error` - `VaultError` raised during a blind-pool sync or compaction step.
+/// * `stage` - Static diagnostic stage label (such as `"rotate sync capsule"`).
+///
+/// # Returns
+/// The stage-labeled `VaultError::Io` or the original non-I/O `VaultError`.
 fn sync_io_stage(error: VaultError, stage: &'static str) -> VaultError {
     match error {
         VaultError::Io(error) => VaultError::Io(std::io::Error::new(error.kind(), stage)),
@@ -6385,14 +7699,21 @@ fn sync_io_stage(error: VaultError, stage: &'static str) -> VaultError {
     }
 }
 
-/// Executes the 4-Step Write-First Compaction protocol over `<data_dir>/<blind_channel_id>/`:
-/// 1. **Step 1 (Merged Snapshot):** Records superseded delta/checkpoint shard & group IDs.
-/// 2. **Step 2 (Write All New Files First):** Atomically writes the new Checkpoint shard(s), a
-///    re-wrapped `512 KiB` Setup Capsule (`capsule_seq + 1`, new random `.bin` filename), and `2`
-///    fresh `512 KiB` decoy chaff files before unlinking any existing file.
-/// 3. **Step 3 (Delete Superseded Files):** Unlinks superseded checkpoint/delta shards, the old
-///    Setup Capsule `.bin`, `2` old decoy chaff `.bin` files, and expired orphaned CAS blobs.
-/// 4. **Step 4 (Re-Quantize):** Enforces `Quantum: 8` (`>= 3` decoy chaff) via `ensure_pool_quantized`.
+/// Executes the 4-step write-first compaction protocol over `<data_dir>/<blind_channel_id>/`:
+/// records superseded applied shards, writes all new CAS blobs, checkpoint shards, rotated
+/// `512 KiB` Setup Capsule (`capsule_seq + 1`), and `2` fresh decoys **before** unlinking anything,
+/// commits in SQLite, deletes superseded shards/old capsule/`2` locally minted decoys/aged
+/// orphaned CAS blobs, and re-quantizes the pool to a multiple of `8` (`>= 3` decoys).
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state (caller must hold `sync_lock`).
+/// * `transport` - `BlindSyncPool` bound to the active Vault Data Folder.
+/// * `background` - `true` when run automatically by `coyoted-autosync` without resetting idle auto-lock.
+/// * `prepared_capsule` - Optional pre-built `PendingSyncCapsule`; prepared on demand when `None`.
+///
+/// # Returns
+/// `Ok((compacted_groups, reclaimed_blobs))` reporting unlinked shard and GC'd CAS blob counts, or
+/// a `VaultError` if checkpoint export, atomic writes, or SQLite commits fail.
 fn compact_pool(
     inner: &Arc<ServerInner>,
     transport: &BlindSyncPool,
@@ -6590,6 +7911,17 @@ fn compact_pool(
     Ok((compacted_groups, reclaimed_blobs))
 }
 
+/// Handles foreground `DaemonRequest::CompactDataDirectory`: acquires `sync_lock`, validates
+/// `data_dir` isolation, pulls and merges pending peer shards via `sync_pool`, executes write-first
+/// `compact_pool` with Setup Capsule rotation, and refreshes `auto_compact_threshold`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `now` - Monotonic timestamp for active-profile lookup.
+///
+/// # Returns
+/// `Ok(DaemonResponse::DataDirectoryCompacted)` with `compacted_groups` and `reclaimed_blobs`, or
+/// a `VaultError` if the session is locked or sync/compaction fails.
 fn compact_data_directory(
     inner: &Arc<ServerInner>,
     now: Instant,
@@ -6626,6 +7958,18 @@ fn compact_data_directory(
     })
 }
 
+/// Runs one non-blocking tick of the background `coyoted-autosync` pipeline: skips when paused,
+/// contended on `sync_lock`, debouncing, or locked; retries acknowledged recovery-channel purges;
+/// syncs the personal pool; flushes deferred SQLite WAL checkpoints when clean; auto-compacts
+/// above `auto_compact_threshold`; and synchronizes all shared folders (re-queuing dirty flags on error).
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `observed` - Mutable `ObservedPeers` cache persisted across background watcher ticks.
+///
+/// # Returns
+/// `Ok(())` when idle or after completing personal and shared sync passes, or a `VaultError` to be
+/// surfaced via `ServerInner::last_sync_error`.
 fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Result<(), VaultError> {
     if inner.watcher_paused.load(Ordering::SeqCst) {
         return Ok(());
@@ -6738,6 +8082,17 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
     Ok(())
 }
 
+/// Main worker loop for the `coyoted-autosync` background thread: sleeps on `shutdown_signal`
+/// across `interval` and outbound debounce windows (`0%` idle CPU), runs `run_auto_sync`, clears
+/// `ObservedPeers` whenever the session locks, and publishes non-secret sync warnings or errors to
+/// `last_sync_error`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `interval` - Base polling/wakeup interval between background sync passes.
+///
+/// # Returns
+/// `()` when `coyoted` signals shutdown.
 fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
     let mut observed = ObservedPeers::new();
     let mut last_run = Instant::now();
@@ -6797,6 +8152,16 @@ const SYNC_WARNING_AUTH: &str =
 /// The superseded sync folder from an acknowledged Recovery Kit rotation could not be deleted yet.
 const SYNC_WARNING_PURGE_PENDING: &str = "Your new Recovery Kit is active, and cleanup of the superseded sync folder will retry when available.";
 
+/// Retries purging `<data_dir>/<previous_channel_id>/` in the background once a two-phase
+/// `CYQ1` Recovery Kit rotation has been acknowledged by the client, clearing the pending marker
+/// on success or recording `SYNC_WARNING_PURGE_PENDING` if files remain locked by a cloud client.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state (caller holds `sync_lock`).
+/// * `data_dir` - Validated active Vault Data Folder path.
+///
+/// # Returns
+/// `()` after best-effort superseded channel cleanup or warning recording.
 fn retry_acknowledged_recovery_purge(inner: &Arc<ServerInner>, data_dir: &Path) {
     let now = Instant::now();
     let Ok(Some((pending, _qr))) = sync_read(inner, now, true, Vault::pending_recovery_rotation)
@@ -6824,7 +8189,15 @@ fn retry_acknowledged_recovery_purge(inner: &Arc<ServerInner>, data_dir: &Path) 
     });
 }
 
-/// Records a non-fatal warning for the current sync pass (see `ServerInner::sync_warning`).
+/// Records a non-fatal sync integrity or transient-read warning on `inner.sync_warning` for the
+/// active sync pass, prioritizing `SYNC_WARNING_INVALID` over transient retry notices.
+///
+/// # Arguments
+/// * `inner` - `ServerInner` state holding the current pass's `sync_warning` slot.
+/// * `warning` - Static non-secret user-facing warning message to surface in `DaemonStatus`.
+///
+/// # Returns
+/// `()` after updating `inner.sync_warning`.
 fn record_sync_warning(inner: &ServerInner, warning: &'static str) {
     if let Ok(mut slot) = inner.sync_warning.lock() {
         // Prefer the more serious "failed verification" warning over "retry later".
@@ -6834,6 +8207,17 @@ fn record_sync_warning(inner: &ServerInner, warning: &'static str) {
     }
 }
 
+/// Executes a read-only `Vault` closure under `session`, choosing `with_vault_background` when
+/// `background` is `true` so background sync ticks never reset inactivity auto-lock timers.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `now` - Monotonic timestamp for timeout evaluation.
+/// * `background` - `true` for background worker reads; `false` for user-initiated foreground IPC reads.
+/// * `operation` - Read-only closure invoked with `&Vault`.
+///
+/// # Returns
+/// `Ok(T)` returned by `operation`, or a `VaultError` if the session is locked, shutting down, or `operation` fails.
 fn sync_read<T>(
     inner: &Arc<ServerInner>,
     now: Instant,
@@ -6847,6 +8231,17 @@ fn sync_read<T>(
     }
 }
 
+/// Executes a mutating `Vault` closure under `session`, choosing `with_vault_mut_background` when
+/// `background` is `true` so background sync merges and commits never extend idle auto-lock.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `now` - Monotonic timestamp for timeout evaluation.
+/// * `background` - `true` for background worker mutations; `false` for foreground IPC requests.
+/// * `operation` - Mutating closure invoked with `&mut Vault`.
+///
+/// # Returns
+/// `Ok(T)` returned by `operation`, or a `VaultError` if the session is locked, shutting down, or `operation` fails.
 fn sync_write<T>(
     inner: &Arc<ServerInner>,
     now: Instant,
@@ -6860,17 +8255,43 @@ fn sync_write<T>(
     }
 }
 
+/// Folds incremental shared-folder `SyncMergeReport` counters (`inserted`, `merged`, `unchanged`)
+/// into `total` using saturating addition.
+///
+/// # Arguments
+/// * `total` - Mutable `SyncReportView` accumulator.
+/// * `report` - Incremental `SyncMergeReport` from `Vault::merge_shared_folder_bundle`.
+///
+/// # Returns
+/// `()` after saturating counter updates.
 fn accumulate_sync_report(total: &mut SyncReportView, report: SyncMergeReport) {
     total.inserted = total.inserted.saturating_add(report.inserted);
     total.merged = total.merged.saturating_add(report.merged);
     total.unchanged = total.unchanged.saturating_add(report.unchanged);
 }
 
+/// Clones the configured Argon2id memory, time, and parallelism costs from `inner.kdf_params` into
+/// a freshly validated `KdfParams` struct with a new random salt when needed by callers.
+///
+/// # Arguments
+/// * `inner` - `ServerInner` holding the daemon's configured `kdf_params` template.
+///
+/// # Returns
+/// `Ok(KdfParams)` matching `inner.kdf_params` costs, or a `VaultError` if cost validation fails.
 fn fresh_kdf_params(inner: &ServerInner) -> Result<KdfParams, VaultError> {
     let template = &inner.kdf_params;
     KdfParams::with_costs(template.m_cost_kib, template.t_cost, template.p_cost)
 }
 
+/// Derives a combined 512-bit Device Key `LockedKey` factor from `paths`, returning `Ok(None)`
+/// when `paths` is empty.
+///
+/// # Arguments
+/// * `paths` - Slice of `.key` keyfile paths supplied in `FactorCredentials`.
+///
+/// # Returns
+/// `Ok(Some(LockedKey))` when one or more valid keyfiles are derived, `Ok(None)` when `paths` is
+/// empty, or a `VaultError` if any keyfile is missing, oversized, all-zero, or unreadable.
 fn derive_optional_keyfiles(paths: &[PathBuf]) -> Result<Option<LockedKey>, VaultError> {
     if paths.is_empty() {
         return Ok(None);
@@ -6879,6 +8300,15 @@ fn derive_optional_keyfiles(paths: &[PathBuf]) -> Result<Option<LockedKey>, Vaul
     derive_keyfiles_factor(&paths).map(Some)
 }
 
+/// Acquires `inner.sync_lock` (the outer mutex in the `sync_lock` -> `session` lock hierarchy)
+/// and checks `inner.shutdown` while holding the guard.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+///
+/// # Returns
+/// `Ok(MutexGuard<'_, ()>)` serializing foreground and background sync operations, or a
+/// `VaultError` if the mutex is poisoned or `coyoted` is shutting down.
 fn lock_sync(inner: &Arc<ServerInner>) -> Result<std::sync::MutexGuard<'_, ()>, VaultError> {
     let guard = inner
         .sync_lock
@@ -6890,6 +8320,15 @@ fn lock_sync(inner: &Arc<ServerInner>) -> Result<std::sync::MutexGuard<'_, ()>, 
     Ok(guard)
 }
 
+/// Acquires `inner.session` and verifies while holding the mutex that `inner.shutdown` has not
+/// been signaled so post-shutdown requests never reopen or access session state.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+///
+/// # Returns
+/// `Ok(MutexGuard<'_, Session>)` when active, or `Err(VaultError::AuthenticationFailed)` if
+/// poisoned or shutting down.
 fn lock_session(
     inner: &Arc<ServerInner>,
 ) -> Result<std::sync::MutexGuard<'_, Session>, VaultError> {
@@ -6903,6 +8342,14 @@ fn lock_session(
     Ok(guard)
 }
 
+/// Maps an internal `VaultError` to a categorized, non-secret `DaemonResponse::Error` reply,
+/// collapsing authentication and missing-entity errors into `DaemonErrorKind::Authentication`.
+///
+/// # Arguments
+/// * `error` - `VaultError` returned during IPC request execution.
+///
+/// # Returns
+/// A `DaemonResponse::Error` carrying the mapped `DaemonErrorKind` and non-secret message string.
 fn error_response(error: VaultError) -> DaemonResponse {
     let kind = match error {
         VaultError::AuthenticationFailed
@@ -6927,6 +8374,14 @@ fn error_response(error: VaultError) -> DaemonResponse {
     }
 }
 
+/// Parses the required `object_bytes` integer out of a serialized `UpdateRequired` diagnostic
+/// string (for example `"... (1048576 bytes)"`) when reconstructing `VaultError::UpdateRequired`.
+///
+/// # Arguments
+/// * `message` - Remote daemon error message text to scan for a parenthesized positive `u32`.
+///
+/// # Returns
+/// `Some(u32)` with the parsed `required_object_bytes` value when present and non-zero, or `None` otherwise.
 fn extract_update_required_bytes(message: &str) -> Option<u32> {
     let open = message.find('(')?;
     let rest = message.get(open.checked_add(1)?..)?;
@@ -6937,6 +8392,14 @@ fn extract_update_required_bytes(message: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|bytes| *bytes > 0)
 }
 
+/// Collapses a `DaemonClientError` into a `VaultError` for callers using `DaemonClient::request`
+/// or `IpcChannel::read_response`, sanitizing remote `Unavailable` and `Internal` diagnostics.
+///
+/// # Arguments
+/// * `error` - `DaemonClientError` (local `Vault` or remote `DaemonResponse::Error`).
+///
+/// # Returns
+/// The corresponding `VaultError` variant.
 fn client_error_to_vault(error: DaemonClientError) -> VaultError {
     match error {
         DaemonClientError::Vault(error) => error,
@@ -6963,9 +8426,15 @@ fn client_error_to_vault(error: DaemonClientError) -> VaultError {
     }
 }
 
-/// Bounds a daemon-supplied diagnostic to 240 printable characters, prefixed with `context`.
-/// Daemon error strings never carry secrets (see `error_response`), but they are still treated
-/// as untrusted text and stripped of control characters before reaching terminals or logs.
+/// Strips control characters from an untrusted remote daemon diagnostic string, clamps it to `240`
+/// printable characters, and prefixes it with `context`.
+///
+/// # Arguments
+/// * `context` - Static human-readable prefix describing the failed client operation category.
+/// * `message` - Raw diagnostic string received in `DaemonResponse::Error`.
+///
+/// # Returns
+/// A bounded, control-character-free `String` safe for terminal or log display.
 fn sanitize_remote_diagnostic(context: &str, message: &str) -> String {
     let cleaned = message
         .chars()
@@ -6979,6 +8448,17 @@ fn sanitize_remote_diagnostic(context: &str, message: &str) -> String {
     }
 }
 
+/// Resolves and validates an IPC-supplied file input path (`AddFileFromPath`, `ReplaceFileFromPath`,
+/// `AcceptFolderInviteFromPath`), rejecting any overlap with protected vault/keyfile/state/runtime/
+/// `data_dir` material or reserved Coyote file extensions on both raw and ancestor-resolved paths.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `path` - Untrusted input path received over IPC.
+/// * `now` - Monotonic timestamp for active-session protected-path lookup.
+///
+/// # Returns
+/// `Ok(PathBuf)` containing the validated ancestor-resolved input path, or `Err(VaultError)` on violation.
 fn validate_input(
     inner: &Arc<ServerInner>,
     path: &Path,
@@ -6996,6 +8476,16 @@ fn validate_input(
     Ok(candidate)
 }
 
+/// Validates an IPC-supplied `.1pux` import path: rejects protected Coyote path overlap, symlinks,
+/// non-files, files larger than `MAX_1PUX_ARCHIVE_BYTES` (`256 MiB`), and non-`.1pux` extensions.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `path` - Untrusted `.1pux` archive path received over IPC.
+/// * `now` - Monotonic timestamp for active-session protected-path lookup.
+///
+/// # Returns
+/// `Ok(PathBuf)` with the validated ancestor-resolved `.1pux` path, or `Err(VaultError)` otherwise.
 fn validate_1pux_input(
     inner: &Arc<ServerInner>,
     path: &Path,
@@ -7027,6 +8517,17 @@ fn validate_1pux_input(
     Ok(candidate)
 }
 
+/// Validates an IPC-supplied `.kdbx` import path: rejects protected Coyote path overlap, overlap
+/// with `state_dir` or `runtime_dir`, symlinks, empty files, files exceeding `MAX_KDBX_BYTES`
+/// (`256 MiB`), and non-`.kdbx` extensions.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `path` - Untrusted `.kdbx` database path received over IPC.
+/// * `now` - Monotonic timestamp for active-session protected-path lookup.
+///
+/// # Returns
+/// `Ok(PathBuf)` with the validated ancestor-resolved `.kdbx` path, or `Err(VaultError)` otherwise.
 fn validate_kdbx_input(
     inner: &Arc<ServerInner>,
     path: &Path,
@@ -7068,6 +8569,18 @@ fn validate_kdbx_input(
     Ok(candidate)
 }
 
+/// Validates an optional `.kdbx` keyfile path supplied to `ImportKdbxFromPath`, ensuring it is a
+/// non-empty regular non-symlink file (`<= 256 MiB`) distinct from `kdbx_path` and disjoint from
+/// Coyote's `state_dir`, `runtime_dir`, `.vault` caches, Vault Data Folders, and `.key` Device Keys.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `path` - Untrusted `.kdbx` keyfile path received over IPC.
+/// * `kdbx_path` - Already-resolved `.kdbx` archive path that the keyfile must not equal.
+/// * `now` - Monotonic timestamp for active-session protected-path lookup.
+///
+/// # Returns
+/// `Ok(PathBuf)` with the validated ancestor-resolved keyfile path, or `Err(VaultError)` otherwise.
 fn validate_kdbx_keyfile_input(
     inner: &Arc<ServerInner>,
     path: &Path,
@@ -7108,6 +8621,19 @@ fn validate_kdbx_keyfile_input(
     Ok(candidate)
 }
 
+/// Validates an IPC-supplied `ExportVaultToPath` destination before step-up KDFs run: confirms an
+/// existing parent directory, refuses to overwrite existing files, verifies the format extension,
+/// and rejects overlap with protected vault material, `state_dir`, `runtime_dir`, and every
+/// active or registered Vault Data Folder.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `path` - Proposed export destination path.
+/// * `format` - Requested `ExportFormat` (`.1pux`, `.kdbx`, or `.csv`).
+/// * `now` - Monotonic timestamp for active-session lookup.
+///
+/// # Returns
+/// `Ok(PathBuf)` with the ancestor-resolved export destination path, or `Err(VaultError)` on violation.
 fn validate_export_output(
     inner: &Arc<ServerInner>,
     path: &Path,
@@ -7161,6 +8687,17 @@ fn validate_export_output(
     Ok(candidate)
 }
 
+/// Validates a new output path for `SaveFileToPath`, `InviteFolderMemberToPath`, or
+/// `RevokeFolderMemberToPath`: rejects protected vault/state/runtime/`data_dir` overlap, existing
+/// targets, missing parent directories, and reserved Coyote file extensions.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `path` - Proposed new output file path received over IPC.
+/// * `now` - Monotonic timestamp for active-session lookup.
+///
+/// # Returns
+/// `Ok(PathBuf)` with the ancestor-resolved destination path, or `Err(VaultError)` on violation.
 fn validate_new_output(
     inner: &Arc<ServerInner>,
     path: &Path,
@@ -7204,6 +8741,20 @@ fn validate_new_output(
     Ok(candidate)
 }
 
+/// Checks whether `candidate_raw` (in raw or ancestor-resolved form, using platform-aware
+/// case-insensitive containment on macOS/Windows) overlaps the active `.vault` SQLite family,
+/// `state_dir`, `runtime_dir`, biometric/keychain/Distress/vaults/keys directories, active `.key`
+/// files, or any registered profile's `data_dir` or blind sync channel.
+///
+/// # Arguments
+/// * `inner` - `ServerInner` holding `state_dir` and `runtime_dir`.
+/// * `vault_path` - Active session's `.vault` SQLite cache path.
+/// * `active_keyfiles` - Active session's `.key` Device Key file paths.
+/// * `candidate_raw` - Untrusted filesystem path being checked for containment or equality.
+///
+/// # Returns
+/// `Ok(true)` if `candidate_raw` touches or resides inside any protected Coyote path, `Ok(false)`
+/// when completely disjoint, or `Err(VaultError)` if path or registry resolution fails.
 fn is_protected_path(
     inner: &ServerInner,
     vault_path: &Path,
@@ -7278,6 +8829,14 @@ fn is_protected_path(
     Ok(false)
 }
 
+/// Rejects binary input paths that carry reserved Coyote credential, SQLite cache, biometric,
+/// DPAPI, or IPC socket/capability extensions.
+///
+/// # Arguments
+/// * `path` - Candidate binary input path to inspect.
+///
+/// # Returns
+/// `Ok(())` when `path` does not use a reserved extension, or `Err(VaultError::Crypto)` otherwise.
 fn validate_binary_file_input(path: &Path) -> Result<(), VaultError> {
     reject_protected_extension(
         path,
@@ -7295,6 +8854,14 @@ fn validate_binary_file_input(path: &Path) -> Result<(), VaultError> {
     )
 }
 
+/// Verifies that `path` has an existing parent directory, does not yet exist on disk, and does not
+/// use any reserved Coyote or `.kdbx` file extension.
+///
+/// # Arguments
+/// * `path` - Proposed new output file path.
+///
+/// # Returns
+/// `Ok(())` when `path` is safe to create exclusively, or `Err(VaultError)` otherwise.
 fn validate_new_output_path(path: &Path) -> Result<(), VaultError> {
     validate_parent_directory(path)?;
     if path.symlink_metadata().is_ok() {
@@ -7317,6 +8884,14 @@ fn validate_new_output_path(path: &Path) -> Result<(), VaultError> {
     )
 }
 
+/// Rejects `path` if its file extension matches any entry in `protected` (compared ASCII case-insensitively).
+///
+/// # Arguments
+/// * `path` - Filesystem path whose extension is tested.
+/// * `protected` - Slice of forbidden lowercase extension strings without leading dots.
+///
+/// # Returns
+/// `Ok(())` when the extension is not in `protected`, or `Err(VaultError::Crypto)` on a match.
 fn reject_protected_extension(path: &Path, protected: &[&str]) -> Result<(), VaultError> {
     if path
         .extension()
@@ -7332,6 +8907,14 @@ fn reject_protected_extension(path: &Path, protected: &[&str]) -> Result<(), Vau
     Ok(())
 }
 
+/// Confirms that any non-empty parent component of `path` exists on disk and is a directory.
+///
+/// # Arguments
+/// * `path` - Candidate filesystem path whose parent directory is checked.
+///
+/// # Returns
+/// `Ok(())` when the parent directory exists (or `path` has no parent component), or
+/// `Err(VaultError::Io)` with `ErrorKind::NotFound` otherwise.
 pub(crate) fn validate_parent_directory(path: &Path) -> Result<(), VaultError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -7345,6 +8928,16 @@ pub(crate) fn validate_parent_directory(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Reads a regular non-symlink file up to `maximum` bytes into a `Zeroizing<Vec<u8>>` buffer while
+/// verifying on Unix that `dev` and `ino` did not change between `symlink_metadata` and `File::open`.
+///
+/// # Arguments
+/// * `path` - Validated filesystem path to read.
+/// * `maximum` - Maximum allowed byte length for the file.
+///
+/// # Returns
+/// `Ok(Zeroizing<Vec<u8>>)` containing the file bytes, or `Err(VaultError)` if `path` is a
+/// symlink, not a regular file, swapped mid-open, or larger than `maximum`.
 fn read_file_bounded(path: &Path, maximum: u64) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let pre_metadata = fs::symlink_metadata(path)?;
     if pre_metadata.file_type().is_symlink()
@@ -7375,11 +8968,28 @@ fn read_file_bounded(path: &Path, maximum: u64) -> Result<Zeroizing<Vec<u8>>, Va
     Ok(bytes)
 }
 
+/// Reads a regular non-symlink JSON file up to `MAX_INPUT_FILE_BYTES` (`128 MiB`) into zeroizing
+/// memory and deserializes an instance of `T`.
+///
+/// # Arguments
+/// * `path` - Validated filesystem path to the JSON input file.
+///
+/// # Returns
+/// `Ok(T)` on valid JSON within size bounds, or `Err(VaultError)` on I/O, size-cap, or parse failure.
 fn read_json_bounded<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, VaultError> {
     let bytes = read_file_bounded(path, MAX_INPUT_FILE_BYTES)?;
     serde_json::from_slice(&bytes).map_err(|_| VaultError::AuthenticationFailed)
 }
 
+/// Pretty-prints `value` as JSON with a trailing newline into a `Zeroizing<Vec<u8>>` buffer and
+/// writes it exclusively (`0600` on Unix) via `write_new_private_file`.
+///
+/// # Arguments
+/// * `path` - Validated non-existent destination path.
+/// * `value` - Serializable value (such as a shared-folder invite or revocation bundle).
+///
+/// # Returns
+/// `Ok(())` once the JSON file is durably created and synced, or `Err(VaultError)` on failure.
 fn write_json_new<T: Serialize>(path: &Path, value: &T) -> Result<(), VaultError> {
     let mut serialized =
         Zeroizing::new(serde_json::to_vec_pretty(value).map_err(|_| VaultError::Serialization)?);
@@ -7387,6 +8997,15 @@ fn write_json_new<T: Serialize>(path: &Path, value: &T) -> Result<(), VaultError
     write_new_private_file(path, &serialized)
 }
 
+/// Creates a brand-new private file (`create_new(true)`, mode `0600` on Unix), writes `bytes`, and
+/// flushes data and metadata to disk with `sync_all()`.
+///
+/// # Arguments
+/// * `path` - Destination filesystem path that must not already exist.
+/// * `bytes` - Raw byte slice to persist.
+///
+/// # Returns
+/// `Ok(())` on durable creation, or `Err(VaultError::Io)` if `path` exists or disk writing fails.
 pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -7401,12 +9020,30 @@ pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), Va
     Ok(())
 }
 
+/// Generates a fresh version-4 random `Uuid` directly from the OS CSPRNG (`getrandom`).
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(Uuid)` containing 122 bits of CSPRNG entropy, or `Err(VaultError::Rng)` if the OS CSPRNG fails.
 fn random_uuid() -> Result<Uuid, VaultError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| VaultError::Rng)?;
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 
+/// Builds `DaemonResponse::BreachAuditStatus` for the active unlocked profile by combining current
+/// vault breach candidates, persisted `breach_cache` entries, and live `BreachAuditCoordinator`
+/// progress without resetting inactivity auto-lock.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `now` - Monotonic timestamp for background-safe session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::BreachAuditStatus)` with projected findings and job phase, or
+/// `Err(VaultError)` if the session is locked or candidate inspection fails.
 fn get_breach_audit_status(
     inner: &Arc<ServerInner>,
     now: Instant,
@@ -7432,6 +9069,18 @@ fn get_breach_audit_status(
     Ok(DaemonResponse::BreachAuditStatus { status })
 }
 
+/// Launches a cancellable background `coyoted-breach-audit` worker thread for the active unlocked
+/// profile (checking password k-anonymity / offline raw dumps and optional HIBP account breaches),
+/// persisting results only if the same profile remains unlocked upon completion.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state (caller must already have verified Lookout `StepUpAuth`).
+/// * `force_refresh` - When `true`, re-checks candidates even when unexpired cached results exist.
+/// * `now` - Monotonic timestamp for session access.
+///
+/// # Returns
+/// `Ok(DaemonResponse::BreachAuditStatus)` reflecting the newly started job, or `Err(VaultError)`
+/// if the session is locked, another job cannot be prepared, or thread spawning fails.
 fn start_breach_audit(
     inner: &Arc<ServerInner>,
     force_refresh: bool,
@@ -7565,6 +9214,14 @@ fn start_breach_audit(
     get_breach_audit_status(inner, now)
 }
 
+/// Returns the current wall-clock UTC timestamp in whole seconds since `UNIX_EPOCH` as an `i64`.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(i64)` with the current Unix timestamp, or `Err(VaultError::Crypto)` if the system clock
+/// precedes `UNIX_EPOCH` or overflows `i64`.
 fn current_unix_seconds() -> Result<i64, VaultError> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)

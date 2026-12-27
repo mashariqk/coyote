@@ -3,9 +3,26 @@
 
 //! Vault-level personal sync engine, Setup Capsule lifecycle, and batched CRDT delta/checkpoint I/O.
 //!
-//! Every Coyote vault initializes [`CloudSyncState`] at creation (zero unsynced states). Item,
-//! folder, and file mutations mark record UUIDs dirty inside `SlotsManifest.sync_state`, batching
-//! multi-item operations (imports, trash purges, folder deletions) into a single `0x02` delta group.
+//! Every Coyote vault initializes `DEK`-encrypted [`CloudSyncState`] inside `SlotsManifest` at
+//! creation (`capsule_seq = 1`), leaving zero unsynced vault states. Item, folder, and attachment
+//! mutations mark record UUIDs in `dirty_record_ids`, batching multi-item operations (imports,
+//! trash purges, and folder deletions) into bounded `0x02` delta groups.
+//!
+//! # Architecture & Security Invariants
+//!
+//! - **Headless Cache / Blind-Pool Separation:** Operates purely over SQLite transactions and
+//!   in-memory [`CloudSyncFrame`] buffers; the daemon (`coyoted`) writes uniform `512 KiB` `.bin`
+//!   files to `<data_dir>/<blind_channel_id>/` and calls commit receipts (`commit_sync_delta`,
+//!   `commit_sync_checkpoint`, `commit_pending_sync_capsule`) only after atomic renames succeed.
+//! - **Independent Local `DEK` Bootstrap:** [`Vault::create_from_bootstrap_capsule`] authenticates
+//!   the two-layer Setup Capsule (`0x01`) under `recovery_seed` + `master_password` and mints a
+//!   brand-new device-local SQLite `DEK` and 512-bit Device Key slot while preserving the shared
+//!   `hybrid_identity_seed` and `sealed_capsule_box`.
+//! - **Fault-Isolated & Memory-Bounded Ingestion:** [`Vault::merge_sync_frames_isolated`] applies
+//!   complete `0x03` checkpoints before `0x02` deltas in HLC order within bounded memory passes,
+//!   records non-matching/chaff object IDs in `ignored_object_ids` so repeat scans skip header I/O,
+//!   tracks device-minted decoy chaff in `local_chaff_ids`, and fails outbound writes closed with
+//!   [`VaultError::UpdateRequired`] when future `object_bytes` upgrade notices are observed.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -85,6 +102,15 @@ pub(super) const MAX_DIRTY_RECORD_IDS: usize = crate::sync::MAX_CHECKPOINT_RECOR
 const MAX_TRACKED_CAS_FILES: usize = 65_536;
 const MAX_CAS_BLOBS_PER_FILE: usize = 256;
 
+/// Computes deterministic 16-byte content-addressed `0x04` slice IDs across `bytes` for `channel.object_bytes`.
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`] supplying `channel_root_secret` and `object_bytes`.
+/// * `bytes` - Raw attachment bytes to split into `max_cas_chunk_bytes(channel.object_bytes)` slices.
+///
+/// # Returns
+/// Ordered vector of 16-byte `HMAC-SHA384` CAS slice IDs (empty when `bytes` is empty), or
+/// [`VaultError`] if `channel.object_bytes` is unsupported/invalid.
 pub(super) fn cas_blob_ids_for_bytes(
     channel: &SyncChannelSecrets,
     bytes: &[u8],
@@ -107,6 +133,15 @@ pub(super) fn cas_blob_ids_for_bytes(
     Ok(out)
 }
 
+/// Validates structural invariants, collection cardinality caps, Setup Capsule sequence/length
+/// bounds, and 64-hex channel directory names on a persisted [`CloudSyncState`].
+///
+/// # Arguments
+/// * `state` - Candidate [`CloudSyncState`] loaded from or about to be stored into `SlotsManifest`.
+///
+/// # Returns
+/// `Ok(())` when every field satisfies structural and size invariants, or
+/// [`VaultError::AuthenticationFailed`] if any bound or channel invariant is violated.
 pub(super) fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultError> {
     if state.dirty_record_ids.len() > MAX_DIRTY_RECORD_IDS
         || state.applied_op_ids.len() > MAX_APPLIED_OP_IDS
@@ -159,6 +194,12 @@ const MAX_LOCAL_CHAFF_CHANNELS: usize = 256;
 const MAX_LOCAL_CHAFF_PER_CHANNEL: usize = 512;
 
 /// Returns `true` for a canonical 64-character lowercase hex channel directory name.
+///
+/// # Arguments
+/// * `channel` - Candidate blind channel directory string to validate.
+///
+/// # Returns
+/// `true` when `channel` consists of exactly 64 lowercase ASCII hex digits (`0-9`, `a-f`); `false` otherwise.
 pub(super) fn is_channel_hex(channel: &str) -> bool {
     channel.len() == 64
         && channel
@@ -166,6 +207,13 @@ pub(super) fn is_channel_hex(channel: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Validates a shared-folder ignore-cache scope key (`<64-hex-channel>` or `<64-hex-channel>:<decimal-epoch>`).
+///
+/// # Arguments
+/// * `scope` - Shared-folder ignore map key to check.
+///
+/// # Returns
+/// `true` when `scope` is either a valid 64-hex channel ID or `<64-hex-channel>:<1..=20 ASCII digits>`; `false` otherwise.
 fn is_shared_ignore_scope(scope: &str) -> bool {
     if is_channel_hex(scope) {
         return true;
@@ -179,6 +227,14 @@ fn is_shared_ignore_scope(scope: &str) -> bool {
         && epoch.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Reads, decrypts, and validates [`CloudSyncState`] from `vault_header`'s `DEK`-encrypted `SlotsManifest`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite connection or transaction reading `vault_header` and `vault_key_slots`.
+/// * `dek` - Page-locked local Data Encryption Key authenticating `SlotsManifest`.
+///
+/// # Returns
+/// Validated [`CloudSyncState`], or [`VaultError`] on SQLite, AEAD commitment, or structural validation failure.
 fn load_sync_state(conn: &Connection, dek: &LockedKey) -> Result<CloudSyncState, VaultError> {
     let header = super::read_header(conn)?;
     let slots = read_slots(conn)?;
@@ -188,6 +244,15 @@ fn load_sync_state(conn: &Connection, dek: &LockedKey) -> Result<CloudSyncState,
     Ok(state)
 }
 
+/// Validates `state` and re-seals it inside `vault_header`'s `DEK`-encrypted `SlotsManifest`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite connection or immediate transaction updating `vault_header`.
+/// * `dek` - Page-locked local Data Encryption Key used to verify and re-encrypt `SlotsManifest`.
+/// * `state` - Updated [`CloudSyncState`] to persist.
+///
+/// # Returns
+/// `Ok(())` once `SlotsManifest` is re-encrypted and written, or [`VaultError`] if validation or SQLite I/O fails.
 fn store_sync_state(
     conn: &Connection,
     dek: &LockedKey,
@@ -201,10 +266,24 @@ fn store_sync_state(
     refresh_slots_manifest(conn, dek, &header.identity_commitment(), &manifest)
 }
 
+/// Samples a fresh 16-byte CSPRNG group identifier for an outbound delta or checkpoint batch.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// 16-byte random identifier via [`random_object_id`], or [`VaultError::Rng`] on CSPRNG failure.
 fn random_frame_id() -> Result<[u8; 16], VaultError> {
     random_object_id()
 }
 
+/// Trims `set` down to [`MAX_APPLIED_OP_IDS`] (`65,536`) entries by evicting lexicographically smallest IDs.
+///
+/// # Arguments
+/// * `set` - Mutable `BTreeSet<[u8; 16]>` tracking applied or ignored 16-byte object/group IDs.
+///
+/// # Returns
+/// `()` after ensuring `set.len() <= MAX_APPLIED_OP_IDS`.
 fn prune_bounded_set(set: &mut BTreeSet<[u8; 16]>) {
     while set.len() > MAX_APPLIED_OP_IDS {
         let Some(first) = set.first().copied() else {
@@ -214,6 +293,13 @@ fn prune_bounded_set(set: &mut BTreeSet<[u8; 16]>) {
     }
 }
 
+/// Enforces [`MAX_APPLIED_OP_IDS`] cardinality caps on both `applied_op_ids` and `ignored_object_ids`.
+///
+/// # Arguments
+/// * `state` - Mutable [`CloudSyncState`] whose sliding-window ID caches are pruned prior to persistence.
+///
+/// # Returns
+/// `()` after bounding both caches in place.
 fn prune_sync_caches(state: &mut CloudSyncState) {
     prune_bounded_set(&mut state.applied_op_ids);
     prune_bounded_set(&mut state.ignored_object_ids);
@@ -221,6 +307,15 @@ fn prune_sync_caches(state: &mut CloudSyncState) {
 
 /// Builds the mandatory initial [`CloudSyncState`] and `512 KiB` Setup Capsule (`sequence = 1`)
 /// whenever a brand-new vault is created or its `CYQ1` Recovery Kit is rotated.
+///
+/// # Arguments
+/// * `recovery_seed` - Page-locked 32-byte `CYQ1` recovery seed anchoring `sync_root_key` and `<blind_channel_id>`.
+/// * `hybrid_seed` - Page-locked 96-byte hybrid `X25519 + ML-KEM-1024` identity seed sealed inside the Setup Capsule.
+/// * `master_password` - Human Master Password binding the inner `sealed_capsule_box` via Argon2id.
+/// * `profile` - Argon2id cost profile ([`BootstrapKdfProfile::Production`] or [`BootstrapKdfProfile::Testing`]).
+///
+/// # Returns
+/// Initialized [`CloudSyncState`] carrying a staged `sequence = 1` [`PendingSyncCapsule`], or [`VaultError`] on KDF/RNG failure.
 pub(super) fn initial_sync_state(
     recovery_seed: &LockedKey,
     hybrid_seed: &LockedHybridSeed,
@@ -282,6 +377,14 @@ pub(super) fn initial_sync_state(
     })
 }
 
+/// Computes the monotonic next Setup Capsule `sequence` number and the on-disk `previous_object_id`
+/// to supersede once the new capsule is flushed.
+///
+/// # Arguments
+/// * `state` - Current [`CloudSyncState`] containing `capsule_seq`, `capsule_object_id`, and any staged `pending_capsule`.
+///
+/// # Returns
+/// `(next_sequence, previous_object_id)`, or [`VaultError::Crypto`] if `u64` sequence numbers are exhausted.
 fn next_capsule_sequence_and_previous(
     state: &CloudSyncState,
 ) -> Result<(u64, Option<[u8; 16]>), VaultError> {
@@ -303,6 +406,18 @@ fn next_capsule_sequence_and_previous(
     Ok((sequence, previous))
 }
 
+/// Re-encrypts the inner `sealed_capsule_box` under a rotated Master Password while preserving the
+/// existing `recovery_seed`, blind channel directory, and printed `CYQ1` Recovery Kit.
+///
+/// # Arguments
+/// * `vault` - Unlocked [`Vault`] providing the `hybrid_identity_seed`.
+/// * `state` - Active [`CloudSyncState`] supplying channel secrets, epoch, and sequence state.
+/// * `recovery_seed` - Page-locked 32-byte `CYQ1` recovery seed preserved across password rotation.
+/// * `master_password` - Newly rotated Master Password binding the re-keyed `sealed_capsule_box`.
+/// * `profile` - Argon2id cost profile selected for capsule sealing.
+///
+/// # Returns
+/// Staged [`PendingSyncCapsule`] (`capsule_seq + 1`), or [`VaultError::UpdateRequired`] / [`VaultError`] if paused or sealing fails.
 fn build_rekeyed_capsule(
     vault: &Vault,
     state: &CloudSyncState,
@@ -351,6 +466,15 @@ fn build_rekeyed_capsule(
     })
 }
 
+/// Verifies that outbound personal sync writes are not paused by an unfulfilled upgrade notice and
+/// that `state.channel.object_bytes` is supported by this Coyote release.
+///
+/// # Arguments
+/// * `state` - Active [`CloudSyncState`] checked before exporting deltas, checkpoints, or capsule compactions.
+///
+/// # Returns
+/// `Ok(())` when writable, [`VaultError::UpdateRequired`] if an upgrade pause is active or
+/// `object_bytes` exceeds `SUPPORTED_OBJECT_BYTES`, or [`VaultError::AuthenticationFailed`] on malformed size.
 fn check_outbound_channel_writable(state: &CloudSyncState) -> Result<(), VaultError> {
     if let Some(required_object_bytes) = state.required_upgrade_object_bytes {
         return Err(VaultError::UpdateRequired {
@@ -360,6 +484,15 @@ fn check_outbound_channel_writable(state: &CloudSyncState) -> Result<(), VaultEr
     ensure_supported_object_bytes(state.channel.object_bytes)
 }
 
+/// Evaluates all [`SyncControlNotice`] entries carried in an authenticated delta or checkpoint,
+/// tracking the largest valid unsupported future `object_bytes` requirement.
+///
+/// # Arguments
+/// * `notices` - Slice of [`SyncControlNotice`] items decoded from a peer sync payload.
+///
+/// # Returns
+/// `Ok(None)` when all notices are supported in `v1`, `Ok(Some(max_required_object_bytes))` when a
+/// valid future block-size cutover is announced, or [`VaultError::AuthenticationFailed`] if any notice is malformed.
 fn inspect_notices(notices: &[SyncControlNotice]) -> Result<Option<u32>, VaultError> {
     let mut required_upgrade: Option<u32> = None;
     for notice in notices {
@@ -380,22 +513,47 @@ fn inspect_notices(notices: &[SyncControlNotice]) -> Result<Option<u32>, VaultEr
 
 impl Vault {
     /// Returns `(true, capsule_flush_pending)` for this vault's mandatory sync channel.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// `(true, has_pending_capsule)` indicating sync is active and whether a staged Setup Capsule
+    /// still needs to be written to `data_dir`, or [`VaultError`] if `SlotsManifest` verification fails.
     pub fn sync_status(&self) -> Result<(bool, bool), VaultError> {
         let state = load_sync_state(&self.conn, &self.dek)?;
         Ok((true, state.pending_capsule.is_some()))
     }
 
     /// Loads and authenticates the vault's [`CloudSyncState`] from `SlotsManifest`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// Authenticated [`CloudSyncState`], or [`VaultError`] on SQLite or AEAD failure.
     pub fn sync_state(&self) -> Result<CloudSyncState, VaultError> {
         load_sync_state(&self.conn, &self.dek)
     }
 
     /// Returns the 64-char lowercase hex blind directory name `<blind_channel_id>`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// 64-character lowercase hexadecimal blind channel directory name, or [`VaultError`] if loading sync state fails.
     pub fn sync_channel_id_hex(&self) -> Result<String, VaultError> {
         self.sync_state()?.channel.blind_channel_id_hex()
     }
 
     /// Returns the 32-char lowercase hex `<object_id>` of the active Setup Capsule `.bin` file.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// 32-character lowercase hexadecimal filename stem for the active Setup Capsule, or [`VaultError`].
     pub fn sync_capsule_file_id_hex(&self) -> Result<String, VaultError> {
         Ok(crate::sync::hex_lower(
             &self.sync_state()?.capsule_object_id,
@@ -403,18 +561,36 @@ impl Vault {
     }
 
     /// Returns the set of applied delta/checkpoint group and shard IDs.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// Cloned `BTreeSet<[u8; 16]>` of already-applied operation group and shard IDs, or [`VaultError`].
     pub fn sync_applied_op_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         Ok(self.sync_state()?.applied_op_ids.clone())
     }
 
     /// Returns cached 16-byte object IDs whose 64-byte headers failed `epoch_key` op/checkpoint
     /// locator decryption (identifying them as CAS slices or decoy chaff for the active epoch).
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// Cloned `BTreeSet<[u8; 16]>` of known non-operation object IDs on the personal channel, or [`VaultError`].
     pub fn sync_ignored_object_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         Ok(self.sync_state()?.ignored_object_ids.clone())
     }
 
     /// Persists newly discovered non-operation `.bin` object IDs into `ignored_object_ids` so
     /// subsequent background watcher scans skip even reading their 64-byte header prefixes.
+    ///
+    /// # Arguments
+    /// * `ids` - Slice of 16-byte `.bin` object IDs whose personal shard locator probe returned `None` or was rejected.
+    ///
+    /// # Returns
+    /// `Ok(())` after durably updating and pruning `ignored_object_ids` (no-op if `ids` adds nothing new), or [`VaultError`].
     pub fn record_sync_ignored_object_ids(&mut self, ids: &[[u8; 16]]) -> Result<(), VaultError> {
         if ids.is_empty() {
             return Ok(());
@@ -440,6 +616,12 @@ impl Vault {
     }
 
     /// Returns cached 16-byte object IDs ignored for a shared-folder channel or `<channel>:<epoch>` scope.
+    ///
+    /// # Arguments
+    /// * `scope_key` - 64-hex shared channel ID or `<64-hex-channel>:<epoch>` key.
+    ///
+    /// # Returns
+    /// Cloned `BTreeSet<[u8; 16]>` of cached non-matching `.bin` object IDs (empty if unseen), or [`VaultError`].
     pub fn sync_ignored_shared_object_ids(
         &self,
         scope_key: &str,
@@ -454,6 +636,13 @@ impl Vault {
 
     /// Persists non-matching `.bin` object IDs for a shared-folder channel or `<channel>:<epoch>`
     /// scope so uniform `512 KiB` first-touch scans read chaff/irrelevant objects at most once.
+    ///
+    /// # Arguments
+    /// * `scope_key` - Validated `<64-hex-channel>` or `<64-hex-channel>:<epoch>` ignore scope.
+    /// * `ids` - Slice of 16-byte object IDs to record in the bounded per-scope cache.
+    ///
+    /// # Returns
+    /// `Ok(())` once persisted, or [`VaultError::Serialization`] / [`VaultError`] if `scope_key` is invalid or SQLite fails.
     pub fn record_sync_ignored_shared_object_ids(
         &mut self,
         scope_key: &str,
@@ -507,6 +696,12 @@ impl Vault {
 
     /// Returns the decoy chaff object IDs this device minted for `channel_hex` (see
     /// [`CloudSyncState::local_chaff_ids`]). Only these IDs may ever be trimmed by pool maintenance.
+    ///
+    /// # Arguments
+    /// * `channel_hex` - 64-character lowercase hexadecimal blind channel directory name.
+    ///
+    /// # Returns
+    /// Cloned `BTreeSet<[u8; 16]>` of locally minted decoy chaff IDs for `channel_hex` (empty if none), or [`VaultError`].
     pub fn sync_local_chaff_ids(
         &self,
         channel_hex: &str,
@@ -526,6 +721,15 @@ impl Vault {
     ///
     /// Bounded by `MAX_LOCAL_CHAFF_PER_CHANNEL` / `MAX_LOCAL_CHAFF_CHANNELS`; overflowing IDs are
     /// simply forgotten, which can only ever cause an object to be *kept*, never deleted.
+    ///
+    /// # Arguments
+    /// * `channel_hex` - 64-character lowercase hexadecimal blind channel directory name.
+    /// * `created` - Newly written 16-byte decoy chaff `.bin` IDs minted by this device.
+    /// * `removed` - Locally owned 16-byte decoy chaff `.bin` IDs unlinked during quantization or churn.
+    ///
+    /// # Returns
+    /// `Ok(())` once `local_chaff_ids` (and personal `ignored_object_ids`) are updated, or
+    /// [`VaultError::Serialization`] / [`VaultError`] if `channel_hex` is malformed or SQLite fails.
     pub fn record_sync_pool_maintenance(
         &mut self,
         channel_hex: &str,
@@ -586,6 +790,12 @@ impl Vault {
 
     /// Forgets every locally-minted chaff ID for a channel directory that no longer exists (for
     /// example the superseded `<old_channel>/` purged by `RotateRecoveryKit`).
+    ///
+    /// # Arguments
+    /// * `channel_hex` - 64-character lowercase hexadecimal channel directory whose chaff tracking entry is removed.
+    ///
+    /// # Returns
+    /// `Ok(())` after removing `channel_hex` from `local_chaff_ids` (no-op when absent), or [`VaultError`].
     pub fn forget_sync_local_chaff_channel(&mut self, channel_hex: &str) -> Result<(), VaultError> {
         let transaction = self
             .conn
@@ -601,16 +811,36 @@ impl Vault {
     }
 
     /// Returns the count of delta groups applied since the last checkpoint compaction.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// Number of `0x02` delta groups committed or merged since the most recent `0x03` checkpoint, or [`VaultError`].
     pub fn sync_applied_delta_count(&self) -> Result<u32, VaultError> {
         Ok(self.sync_state()?.applied_delta_groups)
     }
 
     /// Returns `Some(required_object_bytes)` if outbound sync writes are paused awaiting an update.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// `Ok(Some(bytes))` when a newer Coyote release is required before writing to the sync pool,
+    /// `Ok(None)` when normal `v1` sync writes are active, or [`VaultError`].
     pub fn required_sync_upgrade_bytes(&self) -> Result<Option<u32>, VaultError> {
         Ok(self.sync_state()?.required_upgrade_object_bytes)
     }
 
     /// Persists a channel upgrade pause so outbound writes fail closed with [`VaultError::UpdateRequired`].
+    ///
+    /// # Arguments
+    /// * `required_object_bytes` - Power-of-two future `object_bytes` frame size (`[512 KiB, 64 MiB]`) required by the channel.
+    ///
+    /// # Returns
+    /// `Ok(())` once the maximum required upgrade size is recorded in `CloudSyncState`, or
+    /// [`VaultError::AuthenticationFailed`] if `required_object_bytes` is not a valid power-of-two frame shape.
     pub fn pause_sync_for_upgrade(&mut self, required_object_bytes: u32) -> Result<(), VaultError> {
         if !is_valid_object_bytes_shape(required_object_bytes) {
             return Err(VaultError::AuthenticationFailed);
@@ -635,6 +865,12 @@ impl Vault {
     }
 
     /// Returns CAS `blob_id`s still needed to materialize incomplete synced file attachments.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// `BTreeSet<[u8; 16]>` of content-addressed `0x04` slice IDs referenced by `pending_file_manifests`, or [`VaultError`].
     pub fn sync_pending_blob_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         let state = self.sync_state()?;
         let mut ids = BTreeSet::new();
@@ -648,6 +884,12 @@ impl Vault {
     /// pending Setup Capsules, applied delta/checkpoint shards, and referenced CAS attachment
     /// slices) in `O(1)` from `DEK`-encrypted `CloudSyncState` without scanning `vault_items` or
     /// `vault_blocks`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked, pool-verified [`Vault`] handle.
+    ///
+    /// # Returns
+    /// `BTreeSet<[u8; 16]>` containing every non-chaff personal `.bin` object ID known to this device, or [`VaultError`].
     pub fn sync_structured_object_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         self.ensure_pool_verified()?;
         let state = self.sync_state()?;
@@ -667,6 +909,12 @@ impl Vault {
 
     /// Computes a domain-separated `SHA-384` fingerprint of this device's private SQLite `DEK`
     /// (used in tests to verify each paired device generates an independent local `DEK`).
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle whose local `DEK` is hashed.
+    ///
+    /// # Returns
+    /// 48-byte `SHA-384` digest prefixed with `"coyote:v1:cnsa2:sync-local-dek-fingerprint"`.
     pub fn local_dek_fingerprint(&self) -> [u8; 48] {
         let mut hasher = Sha384::new();
         hasher.update(b"coyote:v1:cnsa2:sync-local-dek-fingerprint");
@@ -679,6 +927,17 @@ impl Vault {
 
     /// Rebuilds a fresh private local SQLite cache from a Data Folder's Setup Capsule (`0x01`)
     /// using production Argon2id parameters.
+    ///
+    /// # Arguments
+    /// * `vault_path` - Destination filesystem path for the new private `.vault` SQLite cache file.
+    /// * `master_password` - UTF-8 Master Password bytes authenticating the inner `sealed_capsule_box`.
+    /// * `recovery_seed` - Page-locked 32-byte `CYQ1` recovery seed authenticating the outer Setup Capsule.
+    /// * `capsule` - `512 KiB` Setup Capsule [`CloudSyncFrame`] read from `<data_dir>/<blind_channel_id>/`.
+    /// * `kdf_params` - Local Argon2id parameters for the newly enrolled primary human + Device Key slot.
+    /// * `keyfile_factor` - Page-locked 32-byte factor derived from this device's permanent 64-byte `.key` file.
+    ///
+    /// # Returns
+    /// Unlocked [`Vault`] initialized with a fresh local `DEK` and shared post-quantum identity, or [`VaultError`].
     pub fn create_from_bootstrap_capsule(
         vault_path: &Path,
         master_password: &[u8],
@@ -702,6 +961,17 @@ impl Vault {
 
     /// Authenticates `capsule` under `recovery_seed` + `master_password` and initializes a new
     /// local SQLite cache with a brand-new local `DEK` and 512-bit Device Key slot.
+    ///
+    /// # Arguments
+    /// * `vault_path` - Destination filesystem path for the new `.vault` SQLite cache (must not already exist).
+    /// * `master_password` - UTF-8 Master Password bytes authenticating `sealed_capsule_box`.
+    /// * `recovery_seed` - Page-locked 32-byte `CYQ1` recovery seed verified in constant time against the opened capsule.
+    /// * `capsule` - Setup Capsule [`CloudSyncFrame`] read from the Vault Data Folder.
+    /// * `options` - [`BootstrapOptions`] bundling local slot `kdf_params`, `keyfile_factor`, and KDF profile.
+    ///
+    /// # Returns
+    /// Newly initialized and unlocked [`Vault`], [`VaultError::UpdateRequired`] if `capsule` uses a
+    /// larger future `object_bytes`, or [`VaultError::AuthenticationFailed`] if password/seed/AEAD verification fails.
     pub fn create_from_bootstrap_capsule_with_profile(
         vault_path: &Path,
         master_password: &[u8],
@@ -748,6 +1018,18 @@ impl Vault {
         )
     }
 
+    /// Creates the local `.vault` SQLite cache file from an authenticated [`BootstrapPayload`],
+    /// verifying derived hybrid public-key equivalence and cleaning up partial files on failure.
+    ///
+    /// # Arguments
+    /// * `vault_path` - Target path for the new private `.vault` SQLite database.
+    /// * `master_password` - Verified UTF-8 Master Password bytes enrolling the local `"primary"` unlock slot.
+    /// * `sync_root` - 32-byte `sync_root_key` derived from `recovery_seed`.
+    /// * `payload` - Decrypted and validated [`BootstrapPayload`] from the Setup Capsule.
+    /// * `context` - `BootstrapContext` carrying local slot factors, capsule sequence, and `sealed_capsule_box`.
+    ///
+    /// # Returns
+    /// Unlocked [`Vault`] bound to the bootstrapped sync channel and hybrid identity, or [`VaultError`].
     fn initialize_from_bootstrap(
         vault_path: &Path,
         master_password: &[u8],
@@ -825,6 +1107,16 @@ impl Vault {
         Ok(vault)
     }
 
+    /// Collects records, file manifests, and sealed `0x04` CAS attachment slices for the vault's
+    /// active personal sync channel after verifying outbound writability.
+    ///
+    /// # Arguments
+    /// * `selected` - Optional subset of dirty record UUIDs (`None` scans all live + retained tombstone records for a checkpoint).
+    /// * `checkpoint` - When `true`, prunes tombstones older than `TOMBSTONE_RETENTION_SECS` (`90` days).
+    /// * `existing_blobs` - Optional set of 16-byte CAS `blob_id`s already present on disk to skip re-sealing.
+    ///
+    /// # Returns
+    /// `(records, file_manifests, sealed_blobs, record_max_hlcs)`, or [`VaultError`] if paused or record validation fails.
     fn collect_export_records(
         &mut self,
         selected: Option<&BTreeSet<Uuid>>,
@@ -841,6 +1133,17 @@ impl Vault {
         )
     }
 
+    /// Reads, validates, and packages selected or full-vault records and CAS file slices encrypted
+    /// under `channel` (supporting both routine exports and new-channel recovery-kit rotation checkpoints).
+    ///
+    /// # Arguments
+    /// * `channel` - Target [`SyncChannelSecrets`] used to derive CAS slice IDs, file HMACs, and encrypted `0x04` blobs.
+    /// * `selected` - Optional set of specific record UUIDs to read (`None` performs a full verified vault scan).
+    /// * `checkpoint` - Whether to omit expired tombstones older than 90 days.
+    /// * `existing_blobs` - Optional set of on-disk CAS slice IDs to deduplicate instead of re-encrypting.
+    ///
+    /// # Returns
+    /// `ExportRecordParts` tuple `(sync_records, file_manifests, sealed_cas_blobs, record_hlc_map)`, or [`VaultError`].
     pub(super) fn collect_export_records_for_channel(
         &self,
         channel: &SyncChannelSecrets,
@@ -911,6 +1214,13 @@ impl Vault {
 
     /// Exports pending dirty records and attachments into a bounded `0x02` delta group,
     /// adaptively splitting oversized imports across multiple valid delta batches when needed.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked [`Vault`] handle advancing its personal HLC clock for the emitted delta.
+    ///
+    /// # Returns
+    /// `Ok(Some(SyncDeltaExport))` when dirty records remain to flush, `Ok(None)` when `dirty_record_ids`
+    /// is empty (or only referenced vanished records), or [`VaultError::UpdateRequired`] / [`VaultError`].
     pub fn export_sync_delta(&mut self) -> Result<Option<SyncDeltaExport>, VaultError> {
         let state = self.sync_state()?;
         check_outbound_channel_writable(&state)?;
@@ -987,6 +1297,12 @@ impl Vault {
     }
 
     /// Exports a full-state `0x03` checkpoint recording `superseded_group_ids`.
+    ///
+    /// # Arguments
+    /// * `superseded_group_ids` - Slice of 16-byte delta/checkpoint group and shard IDs compacted by this checkpoint.
+    ///
+    /// # Returns
+    /// [`SyncCheckpointExport`] containing all sharded `0x03` frames and sealed `0x04` CAS blobs, or [`VaultError`].
     pub fn export_sync_checkpoint(
         &mut self,
         superseded_group_ids: &[[u8; 16]],
@@ -997,6 +1313,13 @@ impl Vault {
 
     /// Exports a full-state `0x03` checkpoint while skipping CAS slices already present on disk
     /// (preserving content-addressed deduplication across compactions).
+    ///
+    /// # Arguments
+    /// * `superseded_group_ids` - Slice of 16-byte delta/checkpoint IDs superseded by this full-state snapshot.
+    /// * `existing_blobs` - Set of 16-byte CAS `blob_id`s already verified on disk in `<data_dir>/<blind_channel_id>/`.
+    ///
+    /// # Returns
+    /// `(SyncCheckpointExport, referenced_blob_ids)` so pool compaction retains every live attachment slice, or [`VaultError`].
     pub fn export_sync_checkpoint_skipping_blobs(
         &mut self,
         superseded_group_ids: &[[u8; 16]],
@@ -1043,6 +1366,17 @@ impl Vault {
         Ok((export, referenced_blob_ids))
     }
 
+    /// Updates `CloudSyncState` inside an immediate SQLite transaction once exported delta or
+    /// checkpoint `.bin` shards have been durably written to `data_dir`, clearing `dirty_record_ids`
+    /// only for records whose `max_hlc()` did not advance concurrently since export.
+    ///
+    /// # Arguments
+    /// * `token` - [`SyncCommitToken`] identifying the exported group ID, shard object IDs, and per-record HLC snapshots.
+    /// * `superseded` - Additional 16-byte IDs superseded by a checkpoint compaction (`&[]` for delta commits).
+    /// * `checkpoint_hlc` - `Some(covered_up_to_hlc)` when committing a `0x03` checkpoint (resetting `applied_delta_groups`), or `None` for a `0x02` delta.
+    ///
+    /// # Returns
+    /// `Ok(())` once `SlotsManifest` is committed and WAL-checkpointed, or [`VaultError`].
     fn commit_exported_state(
         &mut self,
         token: &SyncCommitToken,
@@ -1079,11 +1413,23 @@ impl Vault {
     }
 
     /// Clears exported dirty flags after delta shards have been durably renamed into `data_dir`.
+    ///
+    /// # Arguments
+    /// * `token` - [`SyncCommitToken`] returned by [`Self::export_sync_delta`].
+    ///
+    /// # Returns
+    /// `Ok(())` once dirty flags and `applied_op_ids` are durably persisted, or [`VaultError`].
     pub fn commit_sync_delta(&mut self, token: &SyncCommitToken) -> Result<(), VaultError> {
         self.commit_exported_state(token, &[], None)
     }
 
     /// Clears exported dirty flags and resets `applied_delta_groups` after a checkpoint commit.
+    ///
+    /// # Arguments
+    /// * `export` - [`SyncCheckpointExport`] whose shards and CAS slices landed in `data_dir`.
+    ///
+    /// # Returns
+    /// `Ok(())` once checkpoint HLC, superseded IDs, and cleared dirty flags are committed, or [`VaultError`].
     pub fn commit_sync_checkpoint(
         &mut self,
         export: &SyncCheckpointExport,
@@ -1095,6 +1441,19 @@ impl Vault {
         )
     }
 
+    /// Validates incoming sync records and file manifests, decrypts and reassembles any complete
+    /// `0x04` CAS attachment slices (verifying constant-time `file_hmac`), and defers attachments
+    /// whose CAS `.bin` slices are still in flight.
+    ///
+    /// # Arguments
+    /// * `channel` - Active [`SyncChannelSecrets`] authenticating `0x04` CAS slices and file HMACs.
+    /// * `records` - Non-file [`SyncRecord`] entries decoded from a delta or checkpoint.
+    /// * `files` - [`FileSyncManifest`] entries decoded from a delta or checkpoint.
+    /// * `blob_frames` - Map of available on-disk `0x04` [`CloudSyncFrame`]s keyed by 16-byte `blob_id`.
+    ///
+    /// # Returns
+    /// `(SyncWirePayload, deferred_file_manifests, newly_imported_file_count)`, or
+    /// [`VaultError::AuthenticationFailed`] if any record, duplicate ID, chunk length, or HMAC is invalid.
     fn prepare_wire(
         &self,
         channel: &SyncChannelSecrets,
@@ -1203,6 +1562,18 @@ impl Vault {
         ))
     }
 
+    /// Validates remote HLC drift across personal and per-shared-folder clocks, atomically CRDT-merges
+    /// a prepared batch into SQLite, and classifies completed vs. still-pending file attachments.
+    ///
+    /// # Arguments
+    /// * `channel` - Active [`SyncChannelSecrets`] for `prepare_wire` CAS slice decryption.
+    /// * `records` - Incoming [`SyncRecord`] entries from a single checkpoint or delta group.
+    /// * `files` - Incoming [`FileSyncManifest`] entries from the same group (or pending retry queue).
+    /// * `blob_frames` - Available `0x04` CAS slice frames keyed by 16-byte `blob_id`.
+    ///
+    /// # Returns
+    /// `(CloudSyncMergeReport, completed_file_ids, pending_file_manifests)`, or [`VaultError`] if
+    /// pool verification, HLC drift validation, CAS authentication, or SQLite merge fails.
     fn merge_prepared_payload(
         &mut self,
         channel: &SyncChannelSecrets,
@@ -1249,6 +1620,19 @@ impl Vault {
         ))
     }
 
+    /// Persists post-merge bookkeeping (`applied_op_ids`, `pending_file_manifests`,
+    /// `applied_delta_groups`, `last_checkpoint_hlc`, and any `required_upgrade_object_bytes`) inside `SlotsManifest`.
+    ///
+    /// # Arguments
+    /// * `completed` - File UUIDs whose CAS slices are now fully materialized in SQLite.
+    /// * `pending` - [`FileSyncManifest`] entries still awaiting missing `0x04` CAS slices on disk.
+    /// * `applied` - Optional `(group_id, shard_object_ids)` of the newly merged delta or checkpoint group.
+    /// * `checkpoint_hlc` - `Some(covered_up_to_hlc)` when a `0x03` checkpoint was applied; `None` otherwise.
+    /// * `superseded` - 16-byte group/object IDs marked superseded by an applied checkpoint.
+    /// * `required_upgrade_bytes` - Optional future `object_bytes` upgrade requirement announced by control notices.
+    ///
+    /// # Returns
+    /// `Ok(())` once `CloudSyncState` is durably updated and WAL-checkpointed, or [`VaultError`].
     fn record_pending_changes(
         &mut self,
         completed: &[Uuid],
@@ -1301,6 +1685,14 @@ impl Vault {
     /// with per-shard and per-group fault isolation and bounded [`crate::sync::MAX_BATCH_REASSEMBLED_BYTES`]
     /// passes so malformed/poisoned frames, partial in-flight multi-shard groups, and large sync
     /// backlogs never block valid peer updates or exhaust memory.
+    ///
+    /// # Arguments
+    /// * `frames` - Candidate `0x02`/`0x03` [`CloudSyncFrame`]s read from `<data_dir>/<blind_channel_id>/`.
+    /// * `blob_frames` - Available `0x04` CAS attachment slice frames keyed by 16-byte `blob_id`.
+    ///
+    /// # Returns
+    /// `CloudSyncIsolatedMergeReport` detailing merged counts plus rejected and incomplete-deferred
+    /// object IDs, or [`VaultError::UpdateRequired`] / [`VaultError`] on channel upgrade cutover or SQLite error.
     pub fn merge_sync_frames_isolated(
         &mut self,
         frames: &[CloudSyncFrame],
@@ -1314,6 +1706,15 @@ impl Vault {
     }
 
     /// Fault-isolated personal sync merge using an explicit per-pass decoded byte budget.
+    ///
+    /// # Arguments
+    /// * `frames` - Candidate `0x02`/`0x03` [`CloudSyncFrame`]s to decrypt, reassemble, and merge in passes.
+    /// * `blob_frames` - Available `0x04` CAS attachment slice frames keyed by 16-byte `blob_id`.
+    /// * `max_batch_bytes` - Per-pass reassembled memory budget in bytes (`>= 1` enforced internally).
+    ///
+    /// # Returns
+    /// `CloudSyncIsolatedMergeReport` once all budget-deferred passes complete (persisting rejected
+    /// IDs into `ignored_object_ids`), or [`VaultError::UpdateRequired`] / [`VaultError`].
     pub fn merge_sync_frames_isolated_with_budget(
         &mut self,
         frames: &[CloudSyncFrame],
@@ -1493,6 +1894,13 @@ impl Vault {
     /// cleanly on the next tick. If a `ChannelUpgradeNotice` announces a larger future `object_bytes`,
     /// valid `v1` records in the frame are merged, outbound writes are paused, and
     /// [`VaultError::UpdateRequired`] is returned.
+    ///
+    /// # Arguments
+    /// * `frames` - Strict-mode `0x02`/`0x03` [`CloudSyncFrame`] batch where any tampered shard aborts the call.
+    /// * `blob_frames` - Available `0x04` CAS attachment slice frames keyed by 16-byte `blob_id`.
+    ///
+    /// # Returns
+    /// Aggregated [`CloudSyncMergeReport`], or [`VaultError::AuthenticationFailed`] / [`VaultError::UpdateRequired`] / [`VaultError`].
     pub fn merge_sync_frames(
         &mut self,
         frames: &[CloudSyncFrame],
@@ -1591,6 +1999,12 @@ impl Vault {
     }
 
     /// Retries materializing any attachments whose CAS `.bin` slices arrived after their manifest.
+    ///
+    /// # Arguments
+    /// * `blob_frames` - Newly available `0x04` CAS attachment slice frames keyed by 16-byte `blob_id`.
+    ///
+    /// # Returns
+    /// [`CloudSyncMergeReport`] reflecting newly imported attachments and remaining pending files, or [`VaultError`].
     pub fn retry_pending_files(
         &mut self,
         blob_frames: &BlobFrames,
@@ -1608,6 +2022,13 @@ impl Vault {
     }
 
     /// Returns any staged Setup Capsule awaiting flush to `<data_dir>/<blind_channel_id>/`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// `Ok(Some(PendingSyncCapsule))` when a newly created or rotated Setup Capsule has not yet been
+    /// acknowledged on disk, `Ok(None)` otherwise, or [`VaultError`].
     pub fn pending_sync_capsule(&self) -> Result<Option<PendingSyncCapsule>, VaultError> {
         Ok(self.sync_state()?.pending_capsule.clone())
     }
@@ -1615,6 +2036,12 @@ impl Vault {
     /// Re-wraps the cached `sealed_capsule_box` into a brand-new `512 KiB` `.bin` frame
     /// (`capsule_seq + 1`, fresh random `object_id`, fresh outer salt, fresh body nonce, fresh
     /// CSPRNG tail padding) without prompting for the Master Password.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle whose cached `sealed_capsule_box` is re-wrapped.
+    ///
+    /// # Returns
+    /// Fresh [`PendingSyncCapsule`] ready to write during background pool compaction, or [`VaultError`].
     pub fn prepare_sync_capsule_compaction(&self) -> Result<PendingSyncCapsule, VaultError> {
         let state = self.sync_state()?;
         check_outbound_channel_writable(&state)?;
@@ -1640,6 +2067,12 @@ impl Vault {
     }
 
     /// Marks `committed` durable in SQLite once the new Setup Capsule `.bin` file is on disk.
+    ///
+    /// # Arguments
+    /// * `committed` - [`PendingSyncCapsule`] whose `.bin` file has been synced and renamed into `data_dir`.
+    ///
+    /// # Returns
+    /// `Ok(())` once `capsule_seq` and `capsule_object_id` are updated and `pending_capsule` is cleared, or [`VaultError`].
     pub fn commit_pending_sync_capsule(
         &mut self,
         committed: &PendingSyncCapsule,
@@ -1649,6 +2082,13 @@ impl Vault {
 
     /// Marks `committed` durable in SQLite during on-disk Setup Capsule rotation, atomically
     /// demoting `previous_id` into `local_chaff_ids` before the superseded `.bin` file is unlinked.
+    ///
+    /// # Arguments
+    /// * `committed` - Newly flushed [`PendingSyncCapsule`] now active on disk.
+    /// * `previous_id` - Optional explicit 16-byte object ID of the superseded capsule to demote into `local_chaff_ids`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the new capsule and demoted chaff bookkeeping commit atomically, or [`VaultError`].
     pub fn commit_rotated_sync_capsule(
         &mut self,
         committed: &PendingSyncCapsule,
@@ -1657,6 +2097,17 @@ impl Vault {
         self.commit_pending_sync_capsule_inner(committed, true, previous_id)
     }
 
+    /// Verifies constant-time equivalence of `committed` against either `state.pending_capsule` or
+    /// `state.sealed_capsule_box` (`base_seq + 1`), updates active capsule pointers, and optionally
+    /// demotes the superseded capsule ID into `local_chaff_ids` and `ignored_object_ids`.
+    ///
+    /// # Arguments
+    /// * `committed` - [`PendingSyncCapsule`] being promoted to active status.
+    /// * `record_superseded_as_local_chaff` - Whether to track the displaced capsule object ID as locally removable chaff.
+    /// * `explicit_previous_id` - Optional caller-supplied displaced capsule ID overriding `committed.previous_object_id`.
+    ///
+    /// # Returns
+    /// `Ok(())` after committing `SlotsManifest`, or [`VaultError::AuthenticationFailed`] / [`VaultError`] on mismatch.
     fn commit_pending_sync_capsule_inner(
         &mut self,
         committed: &PendingSyncCapsule,
@@ -1755,6 +2206,14 @@ impl Vault {
     }
 }
 
+/// Saturatingly adds per-group merge counters from `report` into `total`.
+///
+/// # Arguments
+/// * `total` - Running [`CloudSyncMergeReport`] accumulator updated in place.
+/// * `report` - Single-group [`CloudSyncMergeReport`] to fold into `total`.
+///
+/// # Returns
+/// `()` after updating `total`.
 fn accumulate(total: &mut CloudSyncMergeReport, report: CloudSyncMergeReport) {
     total.inserted = total.inserted.saturating_add(report.inserted);
     total.merged = total.merged.saturating_add(report.merged);
@@ -1764,6 +2223,14 @@ fn accumulate(total: &mut CloudSyncMergeReport, report: CloudSyncMergeReport) {
     total.applied_frames = total.applied_frames.saturating_add(report.applied_frames);
 }
 
+/// Maps local slot [`KdfParams`] to the matching [`BootstrapKdfProfile`] so test-cost vaults keep
+/// `19 MiB` capsule KDF costs during password/recovery rotation while all other vaults use `256 MiB` production costs.
+///
+/// # Arguments
+/// * `params` - Local unlock slot [`KdfParams`] used to detect test vs. production memory cost.
+///
+/// # Returns
+/// [`BootstrapKdfProfile::Testing`] when `params.m_cost_kib == MIN_TEST_M_COST_KIB`, otherwise [`BootstrapKdfProfile::Production`].
 pub(super) fn rotation_profile(params: &KdfParams) -> BootstrapKdfProfile {
     if params.m_cost_kib == MIN_TEST_M_COST_KIB {
         BootstrapKdfProfile::Testing
@@ -1772,6 +2239,16 @@ pub(super) fn rotation_profile(params: &KdfParams) -> BootstrapKdfProfile {
     }
 }
 
+/// Loads `vault`'s active [`CloudSyncState`] and builds a Master-Password-rekeyed [`PendingSyncCapsule`]
+/// (`capsule_seq + 1`) preserving the existing `CYQ1` `recovery_seed` and blind sync channel.
+///
+/// # Arguments
+/// * `vault` - Unlocked [`Vault`] undergoing Master Password rotation.
+/// * `master_password` - New Master Password used to re-seal `sealed_capsule_box`.
+/// * `profile` - [`BootstrapKdfProfile`] governing Argon2id costs on the new `sealed_capsule_box`.
+///
+/// # Returns
+/// `(current_sync_state, rekeyed_pending_capsule)` ready to stage inside `SlotsManifest`, or [`VaultError`].
 pub(super) fn seal_rotation_capsule(
     vault: &Vault,
     master_password: &SecretString,

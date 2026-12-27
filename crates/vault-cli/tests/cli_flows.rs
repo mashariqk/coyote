@@ -1,6 +1,12 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Black-box binary integration tests for the `coyote` command-line client.
+//!
+//! Spawns the compiled `coyote` executable across `--stdin` and daemon-backed workflows to
+//! verify Apache-2.0 `notice` attribution, `0600` `.key` generation, vault initialization, item
+//! CRUD, `CYQ1` recovery bootstrap, `.kdbx` import, and secret-free argument handling.
+
 use std::{fs, path::Path, process::Command};
 
 use tempfile::TempDir;

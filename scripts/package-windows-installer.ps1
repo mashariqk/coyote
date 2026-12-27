@@ -1,10 +1,25 @@
 # Copyright 2026 Mashariq Khan and Coyote Contributors
 # SPDX-License-Identifier: Apache-2.0
-#
-# Packages `Coyote Vault` on Windows into a single per-user NSIS installer executable
-# (`coyote-<version>-<target>-setup.exe`) bundling `coyote-desktop.exe`, `coyoted.exe`, and
-# `coyote.exe` side-by-side in `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and
-# Desktop shortcuts, Windows Installed Apps uninstaller metadata, and Apache-2.0 attribution.
+
+<#
+.SYNOPSIS
+    Packages Coyote Vault on Windows into a single per-user NSIS installer executable.
+.DESCRIPTION
+    File Purpose: Assembles `coyote-<version>-<target>-setup.exe` bundling `coyote-desktop.exe`,
+    `coyoted.exe`, and `coyote.exe` side-by-side under `%LOCALAPPDATA%\Programs\Coyote Vault`
+    with Start Menu and Desktop shortcuts, Windows Installed Apps uninstaller metadata, and
+    Apache-2.0 `LICENSE`/`NOTICE` attribution files.
+.PARAMETER Build
+    Compile release binaries (`coyoted`, `coyote`, `coyote-desktop`) for `-Target` before packaging.
+.PARAMETER Target
+    Rust target triple to package (defaults to `x86_64-pc-windows-msvc`).
+.PARAMETER VersionLabel
+    Release tag label such as `v0.2.7` (defaults to `v<version>` from `tauri.conf.json`).
+.PARAMETER OutDir
+    Destination directory for the generated `-setup.exe` and `.sha256` checksum sidecar.
+.OUTPUTS
+    Writes `<OutDir>\coyote-<VersionLabel>-<Target>-setup.exe` and its `.sha256` digest file.
+#>
 
 [CmdletBinding()]
 param(

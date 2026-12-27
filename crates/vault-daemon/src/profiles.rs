@@ -39,9 +39,18 @@ pub const VAULTS_DIRECTORY: &str = "vaults";
 pub const KEYS_DIRECTORY: &str = "keys";
 /// Registry filename inside `state_dir` mapping local profiles to their `data_dir` and cache.
 pub const PROFILES_FILENAME: &str = "profiles.json";
+/// Maximum serialized byte size accepted when loading `state_dir/profiles.json` (`256 KiB`).
 const MAX_PROFILES_BYTES: u64 = 256 * 1024;
+/// Maximum number of vault profiles permitted in a single local `VaultProfileRegistry`.
 const MAX_PROFILE_COUNT: usize = 256;
 
+/// Serde `skip_serializing_if` predicate omitting `false` boolean fields from `profiles.json`.
+///
+/// # Arguments
+/// * `value` - Boolean field reference inspected during JSON serialization.
+///
+/// # Returns
+/// * `true` when `*value` is `false` (indicating the field should be omitted); `false` otherwise.
 const fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -50,14 +59,22 @@ const fn is_false(value: &bool) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultProfileEntry {
+    /// Stable local UUID identifying this profile across IPC, keychain, and cache filenames.
     pub profile_id: Uuid,
+    /// Validated human-readable label displayed in the CLI and desktop vault switcher.
     pub display_name: String,
+    /// Canonical path to the user-selected Vault Data Folder hosting the `<blind_channel_id>/` pool.
     pub data_dir: PathBuf,
+    /// Active 64-character lowercase hex blind sync channel directory name inside `data_dir`.
     pub blind_channel_id: String,
+    /// Private local SQLite `.vault` cache path stored under `state_dir/vaults/`.
     pub cache_vault_path: PathBuf,
+    /// Unix timestamp (seconds) recording when this profile was most recently opened or unlocked.
     pub last_opened_unix: i64,
+    /// Pre-auth mirror of the next Unix timestamp when periodic Master Password re-entry is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_password_due_at_unix: Option<i64>,
+    /// Pre-auth flag disabling biometric cold unlock until a human Master Password unlock succeeds.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force_master_password_unlock: bool,
 }
@@ -66,35 +83,74 @@ pub struct VaultProfileEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultProfileRegistry {
+    /// Registered local vault profiles tracked on this machine.
     pub profiles: Vec<VaultProfileEntry>,
 }
 
-/// Returns `state_dir/vaults`.
+/// Computes the private `state_dir/vaults` directory path holding local SQLite `.vault` caches.
+///
+/// # Arguments
+/// * `state_dir` - Root private daemon state directory.
+///
+/// # Returns
+/// * [`PathBuf`] pointing to `<state_dir>/vaults`.
 pub fn vaults_directory(state_dir: &Path) -> PathBuf {
     state_dir.join(VAULTS_DIRECTORY)
 }
 
-/// Returns `state_dir/keys`.
+/// Computes the private `state_dir/keys` directory path holding fallback `0600` `.key` Device Keys.
+///
+/// # Arguments
+/// * `state_dir` - Root private daemon state directory.
+///
+/// # Returns
+/// * [`PathBuf`] pointing to `<state_dir>/keys`.
 pub fn keys_directory(state_dir: &Path) -> PathBuf {
     state_dir.join(KEYS_DIRECTORY)
 }
 
-/// Returns the default private SQLite cache path `state_dir/vaults/<profile_id>.vault`.
+/// Computes the default private SQLite cache path `state_dir/vaults/<profile_id>.vault`.
+///
+/// # Arguments
+/// * `state_dir` - Root private daemon state directory.
+/// * `profile_id` - Local profile UUID naming the `.vault` cache file.
+///
+/// # Returns
+/// * [`PathBuf`] pointing to `<state_dir>/vaults/<profile_id>.vault`.
 pub fn default_profile_cache_path(state_dir: &Path, profile_id: &Uuid) -> PathBuf {
     vaults_directory(state_dir).join(format!("{profile_id}.vault"))
 }
 
-/// Returns the default `0600` disk Device Key path `state_dir/keys/<profile_id>.key`.
+/// Computes the default `0600` disk Device Key path `state_dir/keys/<profile_id>.key`.
+///
+/// # Arguments
+/// * `state_dir` - Root private daemon state directory.
+/// * `profile_id` - Local profile UUID naming the `.key` file.
+///
+/// # Returns
+/// * [`PathBuf`] pointing to `<state_dir>/keys/<profile_id>.key`.
 pub fn default_profile_key_path(state_dir: &Path, profile_id: &Uuid) -> PathBuf {
     keys_directory(state_dir).join(format!("{profile_id}.key"))
 }
 
-/// Returns `state_dir/profiles.json`.
+/// Computes the `state_dir/profiles.json` registry file path.
+///
+/// # Arguments
+/// * `state_dir` - Root private daemon state directory.
+///
+/// # Returns
+/// * [`PathBuf`] pointing to `<state_dir>/profiles.json`.
 pub fn profiles_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join(PROFILES_FILENAME)
 }
 
-/// Validates a human-readable profile display name (`1..=64` printable characters, no bidi/control).
+/// Validates and trims a human-readable profile display name (`1..=64` printable chars, no control or bidi chars).
+///
+/// # Arguments
+/// * `raw_name` - Untrusted display name supplied by a CLI or desktop IPC caller.
+///
+/// # Returns
+/// * `Ok(String)` containing the trimmed display name, or `Err(VaultError::Crypto)` if empty, over 64 chars, or containing control/bidi characters.
 pub fn validate_profile_display_name(raw_name: &str) -> Result<String, VaultError> {
     let trimmed = raw_name.trim();
     let count = trimmed.chars().count();
@@ -108,7 +164,14 @@ pub fn validate_profile_display_name(raw_name: &str) -> Result<String, VaultErro
     Ok(trimmed.to_owned())
 }
 
-/// Derives a friendly default profile display name from `data_dir`'s directory basename.
+/// Derives a validated default profile display name from `data_dir`'s final directory basename,
+/// falling back to `"Personal Vault"` when the basename is absent or invalid.
+///
+/// # Arguments
+/// * `data_dir` - Vault Data Folder path whose final segment is inspected.
+///
+/// # Returns
+/// * Validated human-readable profile display name `String`.
 pub fn derive_default_display_name(data_dir: &Path) -> String {
     data_dir
         .file_name()
@@ -118,7 +181,16 @@ pub fn derive_default_display_name(data_dir: &Path) -> String {
 }
 
 impl VaultProfileRegistry {
-    /// Loads `state_dir/profiles.json`, returning an empty registry if not yet created.
+    /// Loads and validates `state_dir/profiles.json`, returning an empty registry if not yet created.
+    ///
+    /// Rejects symlinks, non-regular files, files larger than `256 KiB`, malformed JSON, or
+    /// registries exceeding `256` profiles.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Root private daemon state directory containing `profiles.json`.
+    ///
+    /// # Returns
+    /// * `Ok(VaultProfileRegistry)` parsed from disk (or empty default if absent), or `Err(VaultError)` on I/O or validation failure.
     pub fn load(state_dir: &Path) -> Result<Self, VaultError> {
         let path = profiles_file_path(state_dir);
         let metadata = match fs::symlink_metadata(&path) {
@@ -146,7 +218,13 @@ impl VaultProfileRegistry {
         Ok(registry)
     }
 
-    /// Atomically writes `state_dir/profiles.json` with `0600` permissions via a temp file + rename.
+    /// Atomically persists `state_dir/profiles.json` with `0600` permissions via a private temp file and rename.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Root private daemon state directory where `profiles.json` resides.
+    ///
+    /// # Returns
+    /// * `Ok(())` once the replacement file is synced and atomically renamed, or `Err(VaultError)` if capacity, symlink, serialization, or I/O checks fail.
     pub fn save(&self, state_dir: &Path) -> Result<(), VaultError> {
         if self.profiles.len() > MAX_PROFILE_COUNT {
             return Err(VaultError::Crypto("vault profile registry exceeds maximum"));
@@ -174,7 +252,13 @@ impl VaultProfileRegistry {
         outcome
     }
 
-    /// Inserts or updates a profile entry, deduplicating by `profile_id` or `(data_dir, blind_channel_id)`.
+    /// Inserts or updates a profile entry in memory, deduplicating by `profile_id` or `(data_dir, blind_channel_id)`.
+    ///
+    /// # Arguments
+    /// * `entry` - [`VaultProfileEntry`] to insert or overwrite in place.
+    ///
+    /// # Returns
+    /// * `()` after mutating `self.profiles`.
     pub fn upsert(&mut self, entry: VaultProfileEntry) {
         if let Some(existing) = self.profiles.iter_mut().find(|candidate| {
             candidate.profile_id == entry.profile_id
@@ -187,14 +271,27 @@ impl VaultProfileRegistry {
         self.profiles.push(entry);
     }
 
-    /// Looks up a profile by exact `profile_id`.
+    /// Looks up a registered profile by exact `profile_id`.
+    ///
+    /// # Arguments
+    /// * `profile_id` - Target profile UUID to locate.
+    ///
+    /// # Returns
+    /// * `Some(&VaultProfileEntry)` when registered, or `None` if no matching profile exists.
     pub fn get(&self, profile_id: &Uuid) -> Option<&VaultProfileEntry> {
         self.profiles
             .iter()
             .find(|entry| &entry.profile_id == profile_id)
     }
 
-    /// Finds an existing profile matching canonical `data_dir` and `blind_channel_id`.
+    /// Finds an existing profile matching canonical `data_dir` and exact `blind_channel_id`.
+    ///
+    /// # Arguments
+    /// * `data_dir` - Vault Data Folder path compared using platform-aware [`paths_equal`].
+    /// * `blind_channel_id` - 64-character lowercase hex blind channel identifier.
+    ///
+    /// # Returns
+    /// * `Some(&VaultProfileEntry)` when a matching `(data_dir, blind_channel_id)` entry exists, or `None`.
     pub fn find_by_data_dir_and_channel(
         &self,
         data_dir: &Path,
@@ -205,14 +302,26 @@ impl VaultProfileRegistry {
         })
     }
 
-    /// Finds a profile by its SQLite cache file path.
+    /// Finds a registered profile by its private SQLite `.vault` cache file path.
+    ///
+    /// # Arguments
+    /// * `cache_path` - Candidate `.vault` cache path compared via [`paths_equal`].
+    ///
+    /// # Returns
+    /// * `Some(&VaultProfileEntry)` if owned by a registered profile, or `None`.
     pub fn find_by_cache_path(&self, cache_path: &Path) -> Option<&VaultProfileEntry> {
         self.profiles
             .iter()
             .find(|entry| paths_equal(&entry.cache_vault_path, cache_path))
     }
 
-    /// Resolves a CLI/UI selector matching UUID, case-insensitive `display_name`, or `data_dir`.
+    /// Resolves a CLI or desktop selector matching a profile UUID, case-insensitive `display_name`, or `data_dir` path.
+    ///
+    /// # Arguments
+    /// * `selector` - User-supplied profile UUID, display name, or filesystem path string.
+    ///
+    /// # Returns
+    /// * `Some(&VaultProfileEntry)` for the first matching profile, or `None` if blank or unmatched.
     pub fn find_by_selector(&self, selector: &str) -> Option<&VaultProfileEntry> {
         let trimmed = selector.trim();
         if trimmed.is_empty() {
@@ -236,7 +345,13 @@ impl VaultProfileRegistry {
             .find(|entry| paths_equal(&entry.data_dir, candidate_path))
     }
 
-    /// Returns the most recently opened profile, if any.
+    /// Returns the most recently opened profile in the registry, breaking ties by `profile_id`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Some(&VaultProfileEntry)` with the highest `last_opened_unix`, or `None` when empty.
     pub fn most_recent(&self) -> Option<&VaultProfileEntry> {
         self.profiles.iter().max_by(|left, right| {
             left.last_opened_unix
@@ -245,7 +360,13 @@ impl VaultProfileRegistry {
         })
     }
 
-    /// Returns all registered profiles ordered by most-recently-opened first.
+    /// Clones and sorts all registered profiles by `last_opened_unix` descending, then case-insensitive name and UUID.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Vec<VaultProfileEntry>` ordered most-recently-opened first.
     pub fn ordered(&self) -> Vec<VaultProfileEntry> {
         let mut sorted = self.profiles.clone();
         sorted.sort_by(|left, right| {
@@ -262,7 +383,14 @@ impl VaultProfileRegistry {
         sorted
     }
 
-    /// Updates `last_opened_unix` for `profile_id`.
+    /// Monotonically advances `last_opened_unix` for `profile_id` to at least `now_unix`.
+    ///
+    /// # Arguments
+    /// * `profile_id` - UUID of the profile being opened or unlocked.
+    /// * `now_unix` - Current Unix timestamp in seconds.
+    ///
+    /// # Returns
+    /// * `()` after updating the matching entry in place if present.
     pub fn touch_opened(&mut self, profile_id: &Uuid, now_unix: i64) {
         if let Some(entry) = self
             .profiles
@@ -273,7 +401,14 @@ impl VaultProfileRegistry {
         }
     }
 
-    /// Updates `blind_channel_id` after `RotateRecoveryKit` moves the profile to a new channel.
+    /// Updates `blind_channel_id` after `RotateRecoveryKit` transitions the profile to a new blind channel.
+    ///
+    /// # Arguments
+    /// * `profile_id` - UUID of the profile whose recovery kit and blind channel rotated.
+    /// * `blind_channel_id` - New 64-character lowercase hex blind channel directory name.
+    ///
+    /// # Returns
+    /// * `()` after updating the matching entry in place if present.
     pub fn update_channel(&mut self, profile_id: &Uuid, blind_channel_id: String) {
         if let Some(entry) = self
             .profiles
@@ -284,7 +419,15 @@ impl VaultProfileRegistry {
         }
     }
 
-    /// Updates pre-auth Master Password requirement metadata for `profile_id`.
+    /// Updates pre-auth Master Password cadence and forced-password metadata for `profile_id`.
+    ///
+    /// # Arguments
+    /// * `profile_id` - UUID of the profile being updated.
+    /// * `due_at_unix` - Optional next Unix timestamp when Master Password verification becomes mandatory.
+    /// * `force_unlock` - Whether biometric cold-unlock must remain blocked until Master Password entry succeeds.
+    ///
+    /// # Returns
+    /// * `()` after updating the matching entry in place if present.
     pub fn set_master_password_schedule(
         &mut self,
         profile_id: &Uuid,
@@ -304,10 +447,17 @@ impl VaultProfileRegistry {
     }
 }
 
+/// Maximum symbolic-link hops traversed by [`resolve_with_existing_ancestor`] before failing closed.
 const MAX_SYMLINK_HOPS: u32 = 40;
 
 /// Resolves a path through its existing ancestors, preserving lexical parent components in a
 /// missing tail and following dangling symlinks with a bounded hop count.
+///
+/// # Arguments
+/// * `path` - Candidate filesystem path (existing or not-yet-created) to canonicalize safely.
+///
+/// # Returns
+/// * `Ok(PathBuf)` containing the normalized absolute path, or `Err(VaultError)` if `path` is empty, contains control/bidi chars, traverses a non-directory ancestor, escapes root, or exceeds `40` symbolic-link hops.
 pub fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, VaultError> {
     if path.as_os_str().is_empty()
         || path
@@ -394,6 +544,15 @@ pub fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, VaultError
     }
 }
 
+/// Normalizes a `std::path::Prefix` (including Windows verbatim vs standard disk/UNC forms) into
+/// a canonical string key for component-wise containment checks.
+///
+/// # Arguments
+/// * `prefix` - Parsed path prefix component.
+/// * `case_insensitive` - Whether to lowercase the normalized prefix representation.
+///
+/// # Returns
+/// * Canonicalized `String` representation of `prefix`.
 fn folded_prefix(prefix: std::path::Prefix<'_>, case_insensitive: bool) -> String {
     let text = match prefix {
         std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
@@ -415,6 +574,14 @@ fn folded_prefix(prefix: std::path::Prefix<'_>, case_insensitive: bool) -> Strin
     }
 }
 
+/// Converts a single path [`Component`] into a normalized string key with optional case folding.
+///
+/// # Arguments
+/// * `component` - Path component to normalize.
+/// * `case_insensitive` - Whether to fold Unicode case on component names (enabled on macOS/Windows).
+///
+/// # Returns
+/// * Normalized `String` for component-wise equality checks.
 fn folded_component(component: Component<'_>, case_insensitive: bool) -> String {
     let text = match component {
         Component::Prefix(prefix) => folded_prefix(prefix.kind(), case_insensitive),
@@ -431,6 +598,14 @@ fn folded_component(component: Component<'_>, case_insensitive: bool) -> String 
 }
 
 /// Compares path components with optional case folding, normalizing Windows disk/UNC prefix forms.
+///
+/// # Arguments
+/// * `candidate` - Path being tested for containment under `root`.
+/// * `root` - Ancestor prefix path to match component-by-component.
+/// * `case_insensitive` - Whether component comparisons ignore case.
+///
+/// # Returns
+/// * `true` if `candidate` begins with every component of `root` (and neither path is empty); `false` otherwise.
 pub fn path_starts_with_mode(candidate: &Path, root: &Path, case_insensitive: bool) -> bool {
     if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
         return false;
@@ -444,6 +619,15 @@ pub fn path_starts_with_mode(candidate: &Path, root: &Path, case_insensitive: bo
     })
 }
 
+/// Checks whether `candidate` starts with `root` using host-OS case sensitivity rules
+/// (case-insensitive on macOS and Windows, case-sensitive elsewhere).
+///
+/// # Arguments
+/// * `candidate` - Path being tested for containment under `root`.
+/// * `root` - Ancestor prefix path.
+///
+/// # Returns
+/// * `true` when `candidate` is equal to or nested inside `root` under host-OS rules; `false` otherwise.
 pub fn path_starts_with(candidate: &Path, root: &Path) -> bool {
     path_starts_with_mode(
         candidate,
@@ -452,6 +636,15 @@ pub fn path_starts_with(candidate: &Path, root: &Path) -> bool {
     )
 }
 
+/// Determines whether `left` and `right` designate the same path either lexically or after
+/// ancestor-aware canonical resolution.
+///
+/// # Arguments
+/// * `left` - First path to compare.
+/// * `right` - Second path to compare.
+///
+/// # Returns
+/// * `true` when both paths resolve to the same normalized location; `false` otherwise.
 pub fn paths_equal(left: &Path, right: &Path) -> bool {
     if path_starts_with(left, right) && path_starts_with(right, left) {
         return true;
@@ -466,7 +659,14 @@ pub fn paths_equal(left: &Path, right: &Path) -> bool {
 }
 
 /// Checks raw and ancestor-resolved candidate paths against both representations of `root`.
-/// Resolution errors fail closed so an uninspectable path is never treated as safely outside it.
+/// Resolution errors fail closed (`true`) so an uninspectable path is never treated as safely outside `root`.
+///
+/// # Arguments
+/// * `candidate` - Untrusted path being checked for containment inside `root`.
+/// * `root` - Protected directory or file root.
+///
+/// # Returns
+/// * `true` if `candidate` resolves inside `root` or cannot be safely resolved; `false` when provably disjoint.
 pub fn path_overlaps_root(candidate: &Path, root: &Path) -> bool {
     if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
         return true;
@@ -489,12 +689,30 @@ pub fn path_overlaps_root(candidate: &Path, root: &Path) -> bool {
     }
 }
 
+/// Checks bidirectional containment between `left` and `right`, failing closed if either path
+/// nests inside the other or fails ancestor resolution.
+///
+/// # Arguments
+/// * `left` - First directory or file path.
+/// * `right` - Second directory or file path.
+///
+/// # Returns
+/// * `true` if `left` overlaps `right` in either direction (or fails resolution); `false` when strictly disjoint.
 pub fn paths_overlap_either_direction(left: &Path, right: &Path) -> bool {
     path_overlaps_root(left, right) || path_overlaps_root(right, left)
 }
 
 /// Validates and canonicalizes a Vault Data Folder (`data_dir`), rejecting symlinks, non-directory
 /// files, and any raw or canonical overlap with `state_dir` or `runtime_dir`.
+///
+/// # Arguments
+/// * `raw_data_dir` - User-supplied Vault Data Folder path.
+/// * `state_dir` - Private daemon state directory that must remain strictly disjoint.
+/// * `runtime_dir` - Private daemon runtime/socket directory that must remain strictly disjoint.
+/// * `create_if_missing` - Whether to create the leaf directory if it does not yet exist under a valid parent directory.
+///
+/// # Returns
+/// * `Ok(PathBuf)` with the canonicalized `data_dir`, or `Err(VaultError)` if isolation or directory checks fail.
 pub fn validate_data_dir_isolation(
     raw_data_dir: &Path,
     state_dir: &Path,
@@ -550,6 +768,15 @@ pub fn validate_data_dir_isolation(
 ///    `data_dir` one level up to its parent directory).
 /// 3. Probes `FUTURE_PROBE_OBJECT_BYTES` so newer channel formats return
 ///    [`VaultError::UpdateRequired`] instead of an opaque error.
+///
+/// # Arguments
+/// * `selected_dir` - Folder chosen by the user (either `<data_dir>` or `<data_dir>/<blind_channel_id>`).
+/// * `sync_root_key` - 32-byte sync root key derived from the scanned `CYQ1` recovery seed.
+/// * `state_dir` - Private daemon state directory enforced as disjoint.
+/// * `runtime_dir` - Private daemon runtime directory enforced as disjoint.
+///
+/// # Returns
+/// * `Ok((canonical_data_dir, object_bytes, blind_channel_id_hex))` on match, `Err(VaultError::UpdateRequired)` for a recognized future object size, or `Err(VaultError::AuthenticationFailed)` when no matching channel exists.
 pub fn resolve_connect_data_dir(
     selected_dir: &Path,
     sync_root_key: &[u8; 32],
@@ -599,6 +826,14 @@ pub fn resolve_connect_data_dir(
 
 /// Rejects any `.key` Device Key or Recovery Kit file path whose raw or canonical path resolves
 /// inside `active_data_dir` or any registered `VaultProfileEntry.data_dir`.
+///
+/// # Arguments
+/// * `candidate_raw` - Proposed `.key` or Recovery Kit file path to validate.
+/// * `active_data_dir` - Optional `data_dir` currently being created, connected, or unlocked.
+/// * `registry` - Local [`VaultProfileRegistry`] whose registered `data_dir` roots are also forbidden.
+///
+/// # Returns
+/// * `Ok(())` when `candidate_raw` is strictly outside every Vault Data Folder, or `Err(VaultError::InvalidKeyfile)` on overlap.
 pub fn reject_key_path_inside_data_dirs(
     candidate_raw: &Path,
     active_data_dir: Option<&Path>,
@@ -624,6 +859,14 @@ pub fn reject_key_path_inside_data_dirs(
 
 /// Returns `true` when `candidate` resolves inside `active_data_dir` or any registered `data_dir`
 /// (used by Emergency Distress PIN execution to ensure `<data_dir>` is never touched).
+///
+/// # Arguments
+/// * `candidate` - Local path being considered for cleanup or inspection.
+/// * `active_data_dir` - Optional active session `data_dir`.
+/// * `registry` - Local [`VaultProfileRegistry`] containing all registered `data_dir` paths.
+///
+/// # Returns
+/// * `true` if `candidate` overlaps any Vault Data Folder (or fails resolution); `false` when safely outside all of them.
 pub fn is_path_inside_any_data_dir(
     candidate: &Path,
     active_data_dir: Option<&Path>,

@@ -1,4 +1,16 @@
 #!/usr/bin/env bash
+# Copyright 2026 Mashariq Khan and Coyote Contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# File Purpose: Pre-commit 10-stage verification gate for the Coyote Vault monorepo and isolated
+# Tauri v2 desktop bridge.
+#
+# Inputs: None (discovers repository root via `git rev-parse --show-toplevel` and inspects
+# installed `rustup` cross-compilation targets automatically).
+# Outputs: Exits 0 only when formatting, workspace/feature/cross-target Clippy, release unit and
+# integration tests, zero-warning public+private Rustdoc builds and doctests, `cargo package`,
+# `cargo deny`, `cargo audit`, and Node.js WebView UI smoke tests all pass without warnings.
+
 set -euo pipefail
 
 ROOT_DIR="$(git rev-parse --show-toplevel)"
@@ -86,9 +98,12 @@ cargo test -p "${CLI_PACKAGE}" --no-default-features --locked --release
 echo "==> [6/10] Isolated Tauri desktop release tests"
 cargo test --manifest-path "${TAURI_MANIFEST}" --locked --release
 
-echo "==> [7/10] Rustdoc zero-warning gates"
+echo "==> [7/10] Rustdoc zero-warning gates (public + private items + doctests)"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --document-private-items --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "${TAURI_MANIFEST}" --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "${TAURI_MANIFEST}" --no-deps --document-private-items --locked
+cargo test --doc --workspace --locked
 
 echo "==> [8/10] Crate packaging verification"
 cargo package --workspace --list --allow-dirty --locked >/dev/null

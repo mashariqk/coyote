@@ -1,11 +1,18 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Standalone `coyoted` background daemon entrypoint.
+//! Standalone `coyoted` background daemon and isolated archive-worker binary entrypoint.
 //!
-//! Disables Unix core dumps (`RLIMIT_CORE = 0`) before touching any secret material, binds the
-//! authenticated local IPC endpoint inside `runtime_dir`, and runs session auto-lock and
-//! `BlindSyncPool` directory watching until a graceful shutdown request arrives.
+//! Architectural purpose and platform trust boundaries:
+//! - Suppresses Unix process core dumps (`RLIMIT_CORE = 0`) on macOS and Linux before parsing
+//!   inputs or loading any vault key material into RAM; runs as a safe no-op stub on Windows.
+//! - Dispatches short-lived, zero-`DEK` `--internal-parse-archive` child invocations directly to
+//!   `coyote_vault_daemon::archive_worker::run_archive_worker_stdio` so untrusted `.1pux` and
+//!   `.kdbx` parsing stays isolated from the unlocked parent daemon.
+//! - Binds the authenticated local IPC endpoint inside `runtime_dir` (Unix domain socket `0600`
+//!   on macOS/Linux, loopback TCP + `0600`/ACL auth token inside `runtime_dir`), manages local
+//!   profiles and `.vault` caches under a disjoint `state_dir`, and enforces idle auto-lock,
+//!   max-lifetime lock, and `BlindSyncPool` directory watching until graceful shutdown.
 
 #![cfg_attr(
     not(test),
@@ -28,6 +35,7 @@ use coyote_vault_daemon::{
     ipc::{default_runtime_dir, default_state_dir},
 };
 
+/// Command-line flags configuring the `coyoted` background daemon or internal archive parser mode.
 #[derive(Debug, Parser)]
 #[command(
     name = "coyoted",
@@ -36,20 +44,39 @@ use coyote_vault_daemon::{
     about = "Coyote zero-knowledge background vault daemon"
 )]
 struct Arguments {
+    /// Optional explicit directory for the local IPC socket/endpoint and ephemeral auth token.
     #[arg(long)]
     runtime_dir: Option<PathBuf>,
+    /// Optional explicit private directory for `profiles.json`, `.vault` caches, and credentials.
     #[arg(long)]
     state_dir: Option<PathBuf>,
+    /// Idle inactivity timeout in seconds before automatic session lock (max 7 days).
     #[arg(long, default_value_t = coyote_vault_daemon::DEFAULT_IDLE_TIMEOUT_SECS)]
     idle_timeout_secs: u64,
+    /// Absolute maximum unlocked session lifetime in seconds before forced lock (max 30 days).
     #[arg(long, default_value_t = coyote_vault_daemon::DEFAULT_MAX_LIFETIME_SECS)]
     max_lifetime_secs: u64,
+    /// Disables encrypted soft-lock biometric resume capsules for the daemon process.
     #[arg(long)]
     no_soft_biometric: bool,
+    /// Hidden internal flag selecting isolated stdio `.1pux` or `.kdbx` archive-worker mode.
     #[arg(long, hide = true)]
     internal_parse_archive: Option<String>,
 }
 
+/// Starts the `coyoted` background daemon or runs the isolated internal archive parser worker.
+///
+/// Suppresses core dumps first, checks whether `--internal-parse-archive` was requested, validates
+/// session timeout ceilings, resolves disjoint `runtime_dir` and `state_dir` roots, and blocks on
+/// `DaemonServer` until a shutdown request arrives.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(())` upon clean archive-worker exit or graceful `DaemonServer` shutdown, or an
+/// `anyhow::Error` if core-dump suppression, timeout validation, directory resolution, or IPC
+/// server startup fails.
 fn main() -> anyhow::Result<()> {
     disable_core_dumps()?;
     let arguments = Arguments::parse();
@@ -80,6 +107,15 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Disables Unix process core dumps by setting both soft and hard `RLIMIT_CORE` limits to `0` so
+/// an unexpected crash cannot write in-memory vault keys or plaintext records to disk.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(())` when `libc::setrlimit` succeeds, or an `anyhow::Error` wrapping the last OS error if
+/// the kernel rejects the resource limit change.
 #[cfg(unix)]
 fn disable_core_dumps() -> anyhow::Result<()> {
     let limit = libc::rlimit {
@@ -93,6 +129,14 @@ fn disable_core_dumps() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// No-op core-dump suppression stub on non-Unix platforms (such as Windows) where `RLIMIT_CORE`
+/// does not exist.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(())` unconditionally.
 #[cfg(not(unix))]
 fn disable_core_dumps() -> anyhow::Result<()> {
     Ok(())

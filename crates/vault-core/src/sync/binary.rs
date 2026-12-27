@@ -5,7 +5,7 @@
 //!
 //! Every file inside `<data_dir>/<blind_channel_id>/` has the exact byte length `object_bytes`
 //! (`524,288` bytes in `v1`), zero plaintext headers or magic bytes, and fresh single-use
-//! `HKDF-SHA384` `AES-256-GCM` subkeys:
+//! `HKDF-SHA384` `AES-256-GCM` subkeys prefixed with `coyote:v1:cnsa2:`:
 //!
 //! ```text
 //! Outer Object Frame (524,288 bytes total in v1; 92-byte AEAD/locator overhead)
@@ -24,6 +24,19 @@
 //! - `0x05`: Shared-folder delta shard (73-byte sharded header under `shared_discovery_key`)
 //! - `0x06`: Shared-folder checkpoint shard (73-byte sharded header under `shared_discovery_key`)
 //! - Decoy chaff objects: `524,288` uniform CSPRNG bytes (`Quantum: 8`, minimum `3` decoys).
+//!
+//! # Security & Trust-Boundary Invariants
+//!
+//! - **Headless & Indistinguishable Framing:** Pure-Rust framing with zero filesystem/network I/O;
+//!   every structured `.bin` frame is indistinguishable in size and byte distribution from CSPRNG
+//!   decoy chaff to an untrusted cloud sync provider without the channel secrets.
+//! - **Two-Layer Password Binding:** Paper `CYQ1` kits carry only `recovery_seed[32]`; Master
+//!   Password verification lives inside `sealed_capsule_box` (`Argon2id` keyed with `sync_root_key`),
+//!   allowing background compaction to re-wrap outer `0x01` frames without password prompts.
+//! - **Fault-Isolated Reassembly & Forward-Compatibility Hooks:** Multi-shard reassembly isolates
+//!   buckets by `(Reverse(kind), group_id, shard_count, whole_sha384)` under [`MAX_BATCH_REASSEMBLED_BYTES`],
+//!   and binds `u32::le(object_bytes)` into channel IDs, HKDF `info`, AEAD AAD, and CAS IDs so larger
+//!   future block sizes surface [`VaultError::UpdateRequired`] cleanly.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -85,18 +98,36 @@ pub const SYNC_CHURN_CHAFF_COUNT: usize = 2;
 /// These helpers are public and `const`, so they must never underflow when a caller passes an
 /// unvalidated size: an impossibly small `object_bytes` yields `0`, which every downstream length
 /// check then rejects instead of wrapping to a huge `usize`.
+///
+/// # Arguments
+/// * `object_bytes` - Total outer blind sync object byte length (`524,288` in `v1`).
+///
+/// # Returns
+/// Decrypted inner payload capacity (`object_bytes.saturating_sub(92)`), saturating at `0`.
 pub const fn sync_inner_bytes(object_bytes: u32) -> usize {
     (object_bytes as usize).saturating_sub(SYNC_FRAME_OVERHEAD_BYTES)
 }
 
 /// Computes the maximum raw attachment chunk bytes per `0x04` CAS object (`524,191` for `512 KiB`).
 /// Saturates at `0` for invalid sizes (see [`sync_inner_bytes`]).
+///
+/// # Arguments
+/// * `object_bytes` - Total outer blind sync object byte length.
+///
+/// # Returns
+/// Maximum raw attachment slice size (`sync_inner_bytes(object_bytes).saturating_sub(5)`).
 pub const fn max_cas_chunk_bytes(object_bytes: u32) -> usize {
     sync_inner_bytes(object_bytes).saturating_sub(5)
 }
 
 /// Computes the maximum serialized JSON slice bytes per sharded `0x02`/`0x03`/`0x05`/`0x06` object (`524,123` for `512 KiB`).
 /// Saturates at `0` for invalid sizes (see [`sync_inner_bytes`]).
+///
+/// # Arguments
+/// * `object_bytes` - Total outer blind sync object byte length.
+///
+/// # Returns
+/// Maximum per-shard JSON slice length (`sync_inner_bytes(object_bytes).saturating_sub(73)`).
 pub const fn max_shard_slice_bytes(object_bytes: u32) -> usize {
     sync_inner_bytes(object_bytes).saturating_sub(73)
 }
@@ -151,6 +182,12 @@ const SHARED_BODY_INFO: &[u8] = b"coyote:v1:cnsa2:sync-body-shared:";
 const SHARED_BODY_AAD: &[u8] = b"coyote:v1:cnsa2:sync-body-shared-aad:";
 
 /// Returns `true` when `object_bytes` is a power-of-two block size within `[512 KiB, 64 MiB]`.
+///
+/// # Arguments
+/// * `object_bytes` - Candidate blind sync object frame length in bytes.
+///
+/// # Returns
+/// `true` if `object_bytes` is a power of two between `524,288` (`512 KiB`) and `67,108,864` (`64 MiB`); `false` otherwise.
 pub const fn is_valid_object_bytes_shape(object_bytes: u32) -> bool {
     object_bytes >= SYNC_OBJECT_BYTES_V1
         && object_bytes <= MAX_REASONABLE_OBJECT_BYTES
@@ -160,6 +197,14 @@ pub const fn is_valid_object_bytes_shape(object_bytes: u32) -> bool {
 /// Verifies `object_bytes` is supported by this Coyote release, returning
 /// [`VaultError::UpdateRequired`] for valid larger future block sizes and
 /// [`VaultError::AuthenticationFailed`] for malformed sizes.
+///
+/// # Arguments
+/// * `object_bytes` - Uniform blind sync object frame size to check against [`SUPPORTED_OBJECT_BYTES`].
+///
+/// # Returns
+/// `Ok(())` when `object_bytes` is supported in this release (`524,288`),
+/// [`VaultError::UpdateRequired`] for valid larger power-of-two sizes, or
+/// [`VaultError::AuthenticationFailed`] when [`is_valid_object_bytes_shape`] fails.
 pub fn ensure_supported_object_bytes(object_bytes: u32) -> Result<(), VaultError> {
     if !is_valid_object_bytes_shape(object_bytes) {
         return Err(VaultError::AuthenticationFailed);
@@ -181,6 +226,13 @@ pub struct SyncDeviceMetadata {
 }
 
 impl Default for SyncDeviceMetadata {
+    /// Advertises [`MAX_SUPPORTED_OBJECT_BYTES`] (`512 KiB` in `v1`) as this device's maximum frame capability.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// Default [`SyncDeviceMetadata`] for the current Coyote release.
     fn default() -> Self {
         Self {
             max_supported_object_bytes: MAX_SUPPORTED_OBJECT_BYTES,
@@ -190,6 +242,13 @@ impl Default for SyncDeviceMetadata {
 
 impl SyncDeviceMetadata {
     /// Validates structural bounds on the sender's advertised `max_supported_object_bytes`.
+    ///
+    /// # Arguments
+    /// * `self` - Sender capability metadata decoded from a sync payload.
+    ///
+    /// # Returns
+    /// `Ok(())` if `max_supported_object_bytes` passes [`is_valid_object_bytes_shape`], or
+    /// [`VaultError::AuthenticationFailed`] otherwise.
     pub fn validate(&self) -> Result<(), VaultError> {
         if !is_valid_object_bytes_shape(self.max_supported_object_bytes) {
             return Err(VaultError::AuthenticationFailed);
@@ -212,6 +271,14 @@ pub enum SyncControlNotice {
 impl SyncControlNotice {
     /// Validates notice fields and returns [`VaultError::UpdateRequired`] if `next_object_bytes`
     /// exceeds [`SUPPORTED_OBJECT_BYTES`].
+    ///
+    /// # Arguments
+    /// * `self` - Control notice variant decoded from an authenticated sync payload.
+    ///
+    /// # Returns
+    /// `Ok(())` when `cutover_epoch > 0` and `next_object_bytes` is supported in this release,
+    /// [`VaultError::UpdateRequired`] for valid larger future frame sizes, or
+    /// [`VaultError::AuthenticationFailed`] if `cutover_epoch == 0` or `next_object_bytes` is malformed.
     pub fn validate_supported(&self) -> Result<(), VaultError> {
         match *self {
             Self::ChannelUpgradeNotice {
@@ -232,6 +299,14 @@ mod zeroizing_array32 {
     use serde::{Deserializer, Serializer};
     use zeroize::Zeroizing;
 
+    /// Serializes a 32-byte zeroizing key array as unpadded standard Base64 text.
+    ///
+    /// # Arguments
+    /// * `value` - Zeroizing 32-byte secret key to encode.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized Base64 string token or `S::Error`.
     pub fn serialize<S>(value: &Zeroizing<[u8; 32]>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -239,6 +314,13 @@ mod zeroizing_array32 {
         serializer.serialize_str(&STANDARD_NO_PAD.encode(value.as_slice()))
     }
 
+    /// Deserializes a length-bounded Base64 string (`32` decoded bytes) into `Zeroizing<[u8; 32]>`.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// Decoded `Zeroizing<[u8; 32]>`, or `D::Error` if Base64 syntax or decoded length (`!= 32`) is invalid.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<[u8; 32]>, D::Error>
     where
         D: Deserializer<'de>,
@@ -256,6 +338,14 @@ mod zeroizing_object_bytes {
     use serde::{Deserializer, Serializer};
     use zeroize::Zeroizing;
 
+    /// Serializes a zeroizing byte vector as unpadded standard Base64 text.
+    ///
+    /// # Arguments
+    /// * `value` - `Zeroizing<Vec<u8>>` buffer (such as a `512 KiB` staged Setup Capsule) to encode.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized Base64 string token or `S::Error`.
     pub fn serialize<S>(value: &Zeroizing<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -263,6 +353,13 @@ mod zeroizing_object_bytes {
         serializer.serialize_str(&STANDARD_NO_PAD.encode(value.as_slice()))
     }
 
+    /// Deserializes a Base64-encoded pending Setup Capsule verifying exact `SYNC_OBJECT_BYTES` (`512 KiB`) length.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// `Zeroizing<Vec<u8>>` of exact length `SYNC_OBJECT_BYTES`, or `D::Error` on Base64/length mismatch.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<Vec<u8>>, D::Error>
     where
         D: Deserializer<'de>,
@@ -287,6 +384,13 @@ pub enum BootstrapKdfProfile {
 }
 
 impl BootstrapKdfProfile {
+    /// Resolves `(m_cost_kib, t_cost, p_cost)` Argon2id parameters for this Setup Capsule profile.
+    ///
+    /// # Arguments
+    /// * `self` - Selected [`BootstrapKdfProfile`] (`Production` or `Testing`).
+    ///
+    /// # Returns
+    /// Tuple `(m_cost_kib, t_cost, p_cost)` (`(262_144, 3, 4)` in production or `(19_456, 1, 1)` in testing).
     fn costs(self) -> (u32, u32, u32) {
         match self {
             Self::Production => (BOOTSTRAP_M_COST_KIB, BOOTSTRAP_T_COST, BOOTSTRAP_P_COST),
@@ -299,6 +403,14 @@ mod zeroizing_bytes {
     use serde::{Deserializer, Serializer};
     use zeroize::Zeroizing;
 
+    /// Serializes a `sealed_capsule_box` byte buffer as unpadded standard Base64 text.
+    ///
+    /// # Arguments
+    /// * `value` - `Zeroizing<Vec<u8>>` containing the sealed inner capsule box.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized Base64 string token or `S::Error`.
     pub fn serialize<S>(value: &Zeroizing<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -306,6 +418,13 @@ mod zeroizing_bytes {
         super::zeroizing_object_bytes::serialize(value, serializer)
     }
 
+    /// Deserializes a bounded (`<= 4,096` bytes) Base64 string into a `Zeroizing<Vec<u8>>` `sealed_capsule_box`.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// Decoded `Zeroizing<Vec<u8>>`, or `D::Error` if the encoded box exceeds 4,096 decoded bytes or is malformed Base64.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<Vec<u8>>, D::Error>
     where
         D: Deserializer<'de>,
@@ -320,6 +439,14 @@ mod hybrid_seed_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserializer, Serializer};
 
+    /// Serializes a 96-byte hybrid post-quantum identity seed (`X25519 + ML-KEM-1024`) as unpadded Base64.
+    ///
+    /// # Arguments
+    /// * `value` - 96-byte hybrid identity seed array.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized Base64 string token or `S::Error`.
     pub fn serialize<S>(value: &[u8; 96], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -327,6 +454,13 @@ mod hybrid_seed_base64 {
         serializer.serialize_str(&STANDARD_NO_PAD.encode(value))
     }
 
+    /// Deserializes a bounded Base64 string (`96` decoded bytes) into a `[u8; 96]` hybrid identity seed.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// `[u8; 96]` hybrid identity seed, or `D::Error` if Base64 syntax or decoded length (`!= 96`) fails.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 96], D::Error>
     where
         D: Deserializer<'de>,
@@ -353,6 +487,13 @@ pub struct SyncChannelSecrets {
 }
 
 impl std::fmt::Debug for SyncChannelSecrets {
+    /// Formats [`SyncChannelSecrets`] while redacting `sync_root_key`, `channel_root_secret`, and `epoch_key`.
+    ///
+    /// # Arguments
+    /// * `formatter` - Destination [`std::fmt::Formatter`] receiving the redacted debug struct.
+    ///
+    /// # Returns
+    /// [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SyncChannelSecrets")
@@ -367,6 +508,13 @@ impl std::fmt::Debug for SyncChannelSecrets {
 
 impl SyncChannelSecrets {
     /// Mints fresh channel and epoch secrets anchored to `recovery_seed` for a `v1` `512 KiB` pool.
+    ///
+    /// # Arguments
+    /// * `recovery_seed` - Non-zero 32-byte `CYQ1` recovery seed from which `sync_root_key` is derived.
+    ///
+    /// # Returns
+    /// Fresh [`SyncChannelSecrets`] at `sync_epoch = 1` and `object_bytes = SYNC_OBJECT_BYTES_V1`, or
+    /// [`VaultError`] if `recovery_seed` is all-zero or CSPRNG/HKDF fails.
     pub fn from_recovery_seed(recovery_seed: &[u8; 32]) -> Result<Self, VaultError> {
         let sync_root_key = derive_sync_root_key(recovery_seed)?;
         let mut root = Zeroizing::new([0u8; 32]);
@@ -383,11 +531,23 @@ impl SyncChannelSecrets {
     }
 
     /// Derives the 32-byte blind directory identifier bound to `self.object_bytes`.
+    ///
+    /// # Arguments
+    /// * `self` - Active channel secrets supplying `sync_root_key` and `object_bytes`.
+    ///
+    /// # Returns
+    /// 32-byte blind channel ID array, or [`VaultError`] if `object_bytes` is invalid or HKDF fails.
     pub fn blind_channel_id(&self) -> Result<[u8; 32], VaultError> {
         blind_channel_id(&self.sync_root_key, self.object_bytes)
     }
 
     /// Formats [`Self::blind_channel_id`] as 64 lowercase hexadecimal characters.
+    ///
+    /// # Arguments
+    /// * `self` - Active channel secrets supplying `sync_root_key` and `object_bytes`.
+    ///
+    /// # Returns
+    /// 64-character lowercase hexadecimal directory name `<blind_channel_id>`, or [`VaultError`].
     pub fn blind_channel_id_hex(&self) -> Result<String, VaultError> {
         Ok(hex_lower(&self.blind_channel_id()?))
     }
@@ -408,6 +568,15 @@ pub struct FileSyncManifest {
 impl FileSyncManifest {
     /// Splits `bytes` into `max_cas_chunk_bytes(channel.object_bytes)` slices and computes
     /// deterministic `HMAC-SHA384` slice IDs plus a whole-file HMAC.
+    ///
+    /// # Arguments
+    /// * `file_id` - Unique UUID of the `RecordKind::File` attachment item.
+    /// * `record` - Attachment [`VaultRecord`] (whose device-local `file.local_storage` is stripped for the wire).
+    /// * `channel` - Active [`SyncChannelSecrets`] deriving CAS slice IDs and `file_hmac`.
+    /// * `bytes` - Raw unchunked file plaintext (`<= MAX_FILE_BYTES`).
+    ///
+    /// # Returns
+    /// Populated [`FileSyncManifest`], or [`VaultError`] if `record.kind != RecordKind::File` or size bounds fail.
     pub fn from_bytes(
         file_id: Uuid,
         mut record: VaultRecord,
@@ -436,6 +605,13 @@ impl FileSyncManifest {
     }
 
     /// Validates slice count, byte length bounds, and stripped `local_storage` metadata.
+    ///
+    /// # Arguments
+    /// * `object_bytes` - Uniform blind-pool object size determining expected CAS slice count.
+    ///
+    /// # Returns
+    /// `Ok(())` when `record.kind == RecordKind::File`, `total_size <= MAX_FILE_BYTES`, `blob_ids.len()`
+    /// matches `total_size`, and `local_storage.is_none()`; otherwise [`VaultError::AuthenticationFailed`] / [`VaultError::UpdateRequired`].
     pub fn validate_for_object_bytes(&self, object_bytes: u32) -> Result<(), VaultError> {
         ensure_supported_object_bytes(object_bytes)?;
         let chunk_cap = max_cas_chunk_bytes(object_bytes);
@@ -459,6 +635,12 @@ impl FileSyncManifest {
     }
 
     /// Validates against the `v1` `512 KiB` object frame size.
+    ///
+    /// # Arguments
+    /// * `self` - File manifest to validate under [`SYNC_OBJECT_BYTES_V1`].
+    ///
+    /// # Returns
+    /// `Ok(())` when valid for `512 KiB` `v1` frames, or [`VaultError::AuthenticationFailed`].
     pub fn validate(&self) -> Result<(), VaultError> {
         self.validate_for_object_bytes(SYNC_OBJECT_BYTES_V1)
     }
@@ -533,6 +715,14 @@ mod packed_uuid_set {
     use uuid::Uuid;
     use zeroize::Zeroizing;
 
+    /// Packs a `BTreeSet<Uuid>` into contiguous 16-byte big-endian entries encoded as unpadded Base64.
+    ///
+    /// # Arguments
+    /// * `value` - Ordered set of dirty record [`Uuid`]s to pack.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized Base64 string token or `S::Error`.
     pub fn serialize<S>(value: &BTreeSet<Uuid>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -544,6 +734,13 @@ mod packed_uuid_set {
         serializer.serialize_str(&STANDARD_NO_PAD.encode(raw.as_slice()))
     }
 
+    /// Deserializes a bounded Base64 string of packed 16-byte entries into a duplicate-free `BTreeSet<Uuid>`.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// Reconstructed `BTreeSet<Uuid>`, or `D::Error` on oversized input, non-multiple-of-16 length, or duplicate UUIDs.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeSet<Uuid>, D::Error>
     where
         D: Deserializer<'de>,
@@ -578,6 +775,14 @@ mod packed_id16_set {
     use serde::{Deserializer, Serializer};
     use zeroize::Zeroizing;
 
+    /// Packs a `BTreeSet<[u8; 16]>` of applied or ignored 16-byte object IDs into unpadded Base64.
+    ///
+    /// # Arguments
+    /// * `value` - Ordered set of 16-byte object/group IDs to pack.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized Base64 string token or `S::Error`.
     pub fn serialize<S>(value: &BTreeSet<[u8; 16]>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -589,6 +794,13 @@ mod packed_id16_set {
         serializer.serialize_str(&STANDARD_NO_PAD.encode(raw.as_slice()))
     }
 
+    /// Deserializes a bounded Base64 string of packed 16-byte IDs into a duplicate-free `BTreeSet<[u8; 16]>`.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// Reconstructed `BTreeSet<[u8; 16]>`, or `D::Error` on oversized input, misaligned length, or duplicate IDs.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeSet<[u8; 16]>, D::Error>
     where
         D: Deserializer<'de>,
@@ -627,6 +839,14 @@ mod packed_channel_id16_map {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use zeroize::Zeroizing;
 
+    /// Serializes a per-channel or per-scope map of 16-byte object ID sets using packed Base64 values.
+    ///
+    /// # Arguments
+    /// * `value` - Map from channel/scope key to `BTreeSet<[u8; 16]>`.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized map of channel keys to packed Base64 ID strings, or `S::Error`.
     pub fn serialize<S>(
         value: &BTreeMap<String, BTreeSet<[u8; 16]>>,
         serializer: S,
@@ -645,6 +865,13 @@ mod packed_channel_id16_map {
         encoded_map.serialize(serializer)
     }
 
+    /// Deserializes a bounded per-channel map of packed Base64 16-byte object ID sets.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// `BTreeMap<String, BTreeSet<[u8; 16]>>`, or `D::Error` if channel count, byte bounds, alignment, or uniqueness fails.
     pub fn deserialize<'de, D>(
         deserializer: D,
     ) -> Result<BTreeMap<String, BTreeSet<[u8; 16]>>, D::Error>
@@ -688,6 +915,14 @@ mod packed_file_blob_map {
     use uuid::Uuid;
     use zeroize::Zeroizing;
 
+    /// Packs `BTreeMap<Uuid, Vec<[u8; 16]>>` (`file_id[16] || u16::le(count) || blob_ids[count * 16]`) as Base64.
+    ///
+    /// # Arguments
+    /// * `value` - Map of file [`Uuid`]s to ordered content-addressed `0x04` slice IDs.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized Base64 string token or `S::Error` if any file exceeds `u16::MAX` blobs.
     pub fn serialize<S>(
         value: &BTreeMap<Uuid, Vec<[u8; 16]>>,
         serializer: S,
@@ -707,6 +942,13 @@ mod packed_file_blob_map {
         serializer.serialize_str(&STANDARD_NO_PAD.encode(raw.as_slice()))
     }
 
+    /// Deserializes a bounded Base64 `file_id -> Vec<blob_id>` index enforcing per-file and total size limits.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// Reconstructed `BTreeMap<Uuid, Vec<[u8; 16]>>`, or `D::Error` on truncated records, `> 256` blobs/file, or duplicate file IDs.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<Uuid, Vec<[u8; 16]>>, D::Error>
     where
         D: Deserializer<'de>,
@@ -817,6 +1059,13 @@ pub struct CloudSyncState {
 }
 
 impl Zeroize for CloudSyncState {
+    /// Scrubs all sync channel keys, staged capsules, pending manifests, CAS slice maps, and object ID sets.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable [`CloudSyncState`] instance to zeroize in place.
+    ///
+    /// # Returns
+    /// `()` after clearing and zeroizing all secret and metadata collections.
     fn zeroize(&mut self) {
         self.channel.zeroize();
         self.dirty_record_ids.clear();
@@ -861,6 +1110,13 @@ impl Zeroize for CloudSyncState {
 impl ZeroizeOnDrop for CloudSyncState {}
 
 impl Drop for CloudSyncState {
+    /// Invokes `Zeroize::zeroize` automatically when [`CloudSyncState`] is dropped.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable [`CloudSyncState`] leaving scope.
+    ///
+    /// # Returns
+    /// `()` after scrubbing all channel keys and sync metadata.
     fn drop(&mut self) {
         self.zeroize();
     }
@@ -884,6 +1140,13 @@ pub struct BootstrapPayload {
 
 impl BootstrapPayload {
     /// Validates structural invariants before checking whether `object_bytes` is supported.
+    ///
+    /// # Arguments
+    /// * `self` - Decrypted [`BootstrapPayload`] to check for format revision, epoch, shape, and non-zero seed.
+    ///
+    /// # Returns
+    /// `Ok(())` when `format_revision == 1`, `sync_epoch > 0`, `object_bytes` has a valid power-of-two shape,
+    /// and `recovery_seed` is non-zero; otherwise [`VaultError::AuthenticationFailed`].
     pub fn validate_shape(&self) -> Result<(), VaultError> {
         if self.format_revision != 1
             || self.sync_epoch == 0
@@ -896,6 +1159,13 @@ impl BootstrapPayload {
     }
 
     /// Validates both structural invariants and [`SUPPORTED_OBJECT_BYTES`] compatibility.
+    ///
+    /// # Arguments
+    /// * `self` - Decrypted [`BootstrapPayload`] to validate against both shape and current release capabilities.
+    ///
+    /// # Returns
+    /// `Ok(())` when valid and supported, [`VaultError::UpdateRequired`] if `object_bytes` requires a
+    /// newer Coyote release, or [`VaultError::AuthenticationFailed`] on structural invalidity.
     pub fn validate(&self) -> Result<(), VaultError> {
         self.validate_shape()?;
         ensure_supported_object_bytes(self.object_bytes)
@@ -996,6 +1266,12 @@ pub struct SharedSyncObject {
 }
 
 /// Samples a fresh 128-bit random object or group identifier from the OS CSPRNG.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// 16-byte CSPRNG identifier (`[u8; 16]`), or [`VaultError::Rng`] on entropy failure.
 pub fn random_object_id() -> Result<[u8; 16], VaultError> {
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).map_err(|_| VaultError::Rng)?;
@@ -1003,11 +1279,24 @@ pub fn random_object_id() -> Result<[u8; 16], VaultError> {
 }
 
 /// Allocates a `512 KiB` (`524,288`-byte) decoy chaff object on the heap filled directly from CSPRNG.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// Uniform `512 KiB` CSPRNG [`CloudSyncFrame`] indistinguishable from encrypted pool objects, or [`VaultError::Rng`].
 pub fn new_chaff_object() -> Result<CloudSyncFrame, VaultError> {
     new_chaff_object_with_bytes(SYNC_OBJECT_BYTES_V1)
 }
 
 /// Allocates a heap-backed decoy chaff object of `object_bytes` uniform CSPRNG bytes.
+///
+/// # Arguments
+/// * `object_bytes` - Target power-of-two object byte length (`[512 KiB, 64 MiB]`).
+///
+/// # Returns
+/// Heap-allocated [`CloudSyncFrame`] filled with `object_bytes` CSPRNG bytes, or
+/// [`VaultError::Serialization`] / [`VaultError::Rng`] if `object_bytes` is invalid or RNG fails.
 pub fn new_chaff_object_with_bytes(object_bytes: u32) -> Result<CloudSyncFrame, VaultError> {
     if !is_valid_object_bytes_shape(object_bytes) {
         return Err(VaultError::Serialization);
@@ -1020,7 +1309,15 @@ pub fn new_chaff_object_with_bytes(object_bytes: u32) -> Result<CloudSyncFrame, 
     })
 }
 
-/// Expands a 32-byte subkey via `HKDF-SHA384` using an explicit salt.
+/// Expands a 32-byte subkey via `HKDF-SHA384` using an explicit salt (or unsalted extract when `salt` is empty).
+///
+/// # Arguments
+/// * `ikm` - Input keying material slice.
+/// * `salt` - Optional HKDF salt slice (`&[]` passes `None` to `Hkdf::<Sha384>::new`).
+/// * `info` - Domain-separated context string (`coyote:v1:cnsa2:*`).
+///
+/// # Returns
+/// `Zeroizing<[u8; 32]>` derived subkey, or [`VaultError::Crypto`] if HKDF expansion fails.
 pub fn hkdf_sha384_32(
     ikm: &[u8],
     salt: &[u8],
@@ -1039,6 +1336,12 @@ pub fn hkdf_sha384_32(
 
 /// Derives `sync_root_key` from the 32-byte `CYQ1` `recovery_seed`:
 /// `HKDF-SHA384(ikm = recovery_seed, salt = None, info = "coyote:v1:cnsa2:sync-root-key")[..32]`.
+///
+/// # Arguments
+/// * `recovery_seed` - Non-zero 32-byte `CYQ1` recovery seed.
+///
+/// # Returns
+/// `Zeroizing<[u8; 32]>` `sync_root_key`, or [`VaultError::Crypto`] if `recovery_seed` is all-zero.
 pub fn derive_sync_root_key(recovery_seed: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     if bool::from(recovery_seed.ct_eq(&[0u8; 32])) {
         return Err(VaultError::Crypto("invalid all-zero recovery seed"));
@@ -1048,6 +1351,13 @@ pub fn derive_sync_root_key(recovery_seed: &[u8; 32]) -> Result<Zeroizing<[u8; 3
 
 /// Derives the 32-byte blind channel directory ID bound to `u32::le(object_bytes)`:
 /// `HKDF-SHA384(ikm = sync_root_key, salt = None, info = "coyote:v1:cnsa2:sync-blind-channel-id:" || u32::le(object_bytes))[..32]`.
+///
+/// # Arguments
+/// * `sync_root_key` - 32-byte personal sync root key derived from `recovery_seed`.
+/// * `object_bytes` - Power-of-two uniform blind-pool frame size in bytes.
+///
+/// # Returns
+/// 32-byte blind channel identifier (`[u8; 32]`), or [`VaultError::Serialization`] / [`VaultError::Crypto`].
 pub fn blind_channel_id(
     sync_root_key: &[u8; 32],
     object_bytes: u32,
@@ -1067,6 +1377,13 @@ pub fn blind_channel_id(
 }
 
 /// Formats `blind_channel_id(sync_root_key, object_bytes)` as 64 lowercase hex characters.
+///
+/// # Arguments
+/// * `sync_root_key` - 32-byte personal sync root key.
+/// * `object_bytes` - Power-of-two uniform blind-pool frame size in bytes.
+///
+/// # Returns
+/// 64-character lowercase ASCII hexadecimal directory name, or [`VaultError`].
 pub fn blind_channel_id_hex(
     sync_root_key: &[u8; 32],
     object_bytes: u32,
@@ -1075,6 +1392,12 @@ pub fn blind_channel_id_hex(
 }
 
 /// Encodes arbitrary bytes as lowercase hexadecimal text.
+///
+/// # Arguments
+/// * `bytes` - Raw byte slice to format.
+///
+/// # Returns
+/// Lowercase hexadecimal [`String`] of length `bytes.len() * 2`.
 pub fn hex_lower(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
@@ -1084,6 +1407,12 @@ pub fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Parses a fixed-length ASCII hexadecimal string into `[u8; N]`.
+///
+/// # Arguments
+/// * `input` - ASCII hexadecimal string of exact length `N * 2`.
+///
+/// # Returns
+/// Decoded `[u8; N]` byte array, or [`VaultError::Serialization`] if length or hex syntax is invalid.
 pub fn parse_hex_array<const N: usize>(input: &str) -> Result<[u8; N], VaultError> {
     if input.len() != N.checked_mul(2).ok_or(VaultError::Serialization)? || !input.is_ascii() {
         return Err(VaultError::Serialization);
@@ -1104,6 +1433,13 @@ pub fn parse_hex_array<const N: usize>(input: &str) -> Result<[u8; N], VaultErro
     Ok(output)
 }
 
+/// Converts a single ASCII hexadecimal byte (`0-9`, `a-f`, `A-F`) into its 4-bit nibble value.
+///
+/// # Arguments
+/// * `value` - Candidate ASCII byte.
+///
+/// # Returns
+/// `Some(0..=15)` for valid hexadecimal ASCII digits, or `None` otherwise.
 fn hex_nibble(value: u8) -> Option<u8> {
     match value {
         b'0'..=b'9' => Some(value - b'0'),
@@ -1113,6 +1449,16 @@ fn hex_nibble(value: u8) -> Option<u8> {
     }
 }
 
+/// Encrypts `plaintext` under `AES-256-GCM` with an explicit 96-bit `nonce` and `aad`.
+///
+/// # Arguments
+/// * `key` - Single-use 32-byte `AES-256-GCM` subkey derived via `HKDF-SHA384`.
+/// * `nonce` - 12-byte GCM nonce (`[0u8; 12]` for single-use salt-derived locator keys, or 12 CSPRNG bytes for bodies).
+/// * `plaintext` - Plaintext byte slice to seal.
+/// * `aad` - Domain-separated associated data (`coyote:v1:cnsa2:*`) authenticated alongside `plaintext`.
+///
+/// # Returns
+/// Ciphertext concatenated with its 16-byte GCM authentication tag, or [`VaultError::Crypto`].
 fn aes_seal(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -1132,6 +1478,17 @@ fn aes_seal(
         .map_err(|_| VaultError::Crypto("AES-256-GCM encryption failed"))
 }
 
+/// Decrypts and authenticates `AES-256-GCM` `ciphertext` with `aad` into a `Zeroizing<Vec<u8>>`,
+/// collapsing all authentication failures to [`VaultError::AuthenticationFailed`].
+///
+/// # Arguments
+/// * `key` - Single-use 32-byte `AES-256-GCM` subkey.
+/// * `nonce` - 12-byte GCM nonce.
+/// * `ciphertext` - Ciphertext slice ending with a 16-byte GCM tag.
+/// * `aad` - Associated data slice expected by the AEAD tag.
+///
+/// # Returns
+/// Decrypted `Zeroizing<Vec<u8>>` plaintext, or [`VaultError::AuthenticationFailed`] on tag mismatch.
 fn aes_open(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -1151,6 +1508,18 @@ fn aes_open(
         .map_err(|_| VaultError::AuthenticationFailed)
 }
 
+/// Seals a 16-byte outer frame `descriptor` into bytes `32..64` (`SYNC_BLIND_TAG_BYTES`) under a
+/// single-use `HKDF-SHA384(parent_key, salt, info)` `AES-256-GCM` subkey.
+///
+/// # Arguments
+/// * `parent_key` - 32-byte discovery root (`sync_root_key`, `epoch_key`, or `shared_discovery_key`).
+/// * `salt` - Per-object 32-byte CSPRNG `outer_salt` (`0..32`).
+/// * `info` - Domain-separated HKDF `info` binding channel/epoch/folder, `object_id`, and `object_bytes`.
+/// * `aad` - Domain-separated AEAD AAD binding `outer_salt`, `object_id`, and `object_bytes`.
+/// * `descriptor` - 16-byte plaintext locator descriptor (`kind` + sequence or shard metadata).
+///
+/// # Returns
+/// 32-byte encrypted locator tag (`16B ciphertext || 16B GCM tag`), or [`VaultError::Crypto`].
 fn locator_seal(
     parent_key: &[u8; 32],
     salt: &[u8; 32],
@@ -1163,6 +1532,18 @@ fn locator_seal(
     bytes_to_array::<32>(&sealed).map_err(|_| VaultError::Crypto("invalid locator length"))
 }
 
+/// Decrypts and authenticates a 32-byte outer frame `locator` (`32..64`) into its 16-byte plaintext descriptor.
+///
+/// # Arguments
+/// * `parent_key` - 32-byte candidate key (`sync_root_key`, `epoch_key`, or `shared_discovery_key`).
+/// * `salt` - 32-byte `outer_salt` read from bytes `0..32` of the `.bin` object.
+/// * `info` - Domain-separated HKDF `info` string matching [`locator_seal`].
+/// * `aad` - Domain-separated AEAD AAD slice matching [`locator_seal`].
+/// * `locator` - 32-byte encrypted locator slice read from bytes `32..64`.
+///
+/// # Returns
+/// 16-byte `Zeroizing<Vec<u8>>` descriptor plaintext, or [`VaultError::AuthenticationFailed`] for
+/// chaff, CAS objects, wrong keys, or tampered headers.
 fn locator_open(
     parent_key: &[u8; 32],
     salt: &[u8; 32],
@@ -1180,12 +1561,30 @@ fn locator_open(
     Ok(plaintext)
 }
 
+/// Appends each byte slice in `parts` sequentially onto `target`.
+///
+/// # Arguments
+/// * `target` - Destination `Vec<u8>` buffer to extend.
+/// * `parts` - Ordered slice of byte slices concatenated into `target`.
+///
+/// # Returns
+/// `()` after extending `target`.
 fn append_parts(target: &mut Vec<u8>, parts: &[&[u8]]) {
     for part in parts {
         target.extend_from_slice(part);
     }
 }
 
+/// Builds the domain-separated `(hkdf_info, aead_aad)` byte vectors for a Setup Capsule (`0x01`) header locator.
+///
+/// # Arguments
+/// * `channel` - 32-byte `blind_channel_id` bound to `object_bytes`.
+/// * `object_id` - 16-byte `.bin` filename identifier.
+/// * `salt` - 32-byte per-object `outer_salt`.
+/// * `object_bytes` - Uniform blind-pool object byte size encoded as little-endian `u32`.
+///
+/// # Returns
+/// `(locator_info, locator_aad)` byte vectors prefixed with `coyote:v1:cnsa2:sync-capsule-locator*`.
 fn capsule_locator_parts(
     channel: &[u8; 32],
     object_id: &[u8; 16],
@@ -1206,6 +1605,15 @@ fn capsule_locator_parts(
     (info, aad)
 }
 
+/// Builds the domain-separated `(hkdf_info, aead_aad)` byte vectors for a personal delta/checkpoint (`0x02`/`0x03`) header locator.
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`] supplying `sync_epoch` and `object_bytes`.
+/// * `object_id` - 16-byte `.bin` filename identifier.
+/// * `salt` - 32-byte per-object `outer_salt`.
+///
+/// # Returns
+/// `(locator_info, locator_aad)` byte vectors prefixed with `coyote:v1:cnsa2:sync-op-locator*`.
 fn personal_locator_parts(
     channel: &SyncChannelSecrets,
     object_id: &[u8; 16],
@@ -1226,6 +1634,16 @@ fn personal_locator_parts(
     (info, aad)
 }
 
+/// Builds the domain-separated `(hkdf_info, aead_aad)` byte vectors for a shared-folder (`0x05`/`0x06`) header locator.
+///
+/// # Arguments
+/// * `folder_id` - Shared folder [`Uuid`] bound into both HKDF `info` and AEAD AAD.
+/// * `object_id` - 16-byte `.bin` filename identifier.
+/// * `salt` - 32-byte per-object `outer_salt`.
+/// * `object_bytes` - Uniform blind-pool object byte size encoded as little-endian `u32`.
+///
+/// # Returns
+/// `(locator_info, locator_aad)` byte vectors prefixed with `coyote:v1:cnsa2:sync-shared-locator*`.
 fn shared_locator_parts(
     folder_id: &Uuid,
     object_id: &[u8; 16],
@@ -1257,6 +1675,17 @@ fn shared_locator_parts(
     (info, aad)
 }
 
+/// Assembles the full `AES-256-GCM` body AAD binding `aad_prefix`, `aad_context`, `outer_salt`,
+/// `locator`, `body_nonce`, `object_id`, and `u32::le(object_bytes)`.
+///
+/// # Arguments
+/// * `context` - `BodyContext` specifying domain prefix, channel/epoch/folder slices, `object_id`, and `object_bytes`.
+/// * `salt` - 32-byte `outer_salt` (`0..32`).
+/// * `locator` - 32-byte outer locator or random CAS bytes (`32..64`).
+/// * `nonce` - 12-byte random `body_nonce` (`64..76`).
+///
+/// # Returns
+/// Concatenated AAD `Vec<u8>` authenticating the entire 76-byte outer prefix and filename ID.
 fn body_aad(
     context: &BodyContext<'_>,
     salt: &[u8; 32],
@@ -1292,6 +1721,17 @@ struct ObjectParts<'a> {
     ciphertext: &'a [u8],
 }
 
+/// Encrypts an exact-size inner payload (`sync_inner_bytes(object_bytes)`) under a single-use
+/// `HKDF-SHA384` `AES-256-GCM` body subkey and packages `salt || locator || nonce || ciphertext` into a [`CloudSyncFrame`].
+///
+/// # Arguments
+/// * `context` - `BodyContext` carrying the parent key, HKDF `info`, AAD bindings, `object_id`, and `object_bytes`.
+/// * `salt` - 32-byte per-object `outer_salt`.
+/// * `locator` - 32-byte encrypted locator tag (or 32 CSPRNG bytes for `0x04` CAS slices).
+/// * `inner` - Padded inner plaintext slice of exact length `sync_inner_bytes(context.object_bytes)`.
+///
+/// # Returns
+/// Heap-allocated [`CloudSyncFrame`] of exact length `context.object_bytes`, or [`VaultError`].
 fn seal_body(
     context: BodyContext<'_>,
     salt: &[u8; 32],
@@ -1325,6 +1765,14 @@ fn seal_body(
     })
 }
 
+/// Validates `frame.bytes.len() == object_bytes` and splits the outer frame into `(salt, locator, nonce, ciphertext)`.
+///
+/// # Arguments
+/// * `frame` - Candidate [`CloudSyncFrame`] read from `<data_dir>/<channel_id>/<id>.bin`.
+/// * `object_bytes` - Expected uniform frame length in bytes.
+///
+/// # Returns
+/// `ObjectParts` borrowing `ciphertext` (`76..`), or [`VaultError::AuthenticationFailed`] if frame size is invalid.
 fn split_object_for_bytes(
     frame: &CloudSyncFrame,
     object_bytes: u32,
@@ -1362,6 +1810,15 @@ fn split_object_for_bytes(
     })
 }
 
+/// Derives the single-use `HKDF-SHA384` body subkey and authenticates `parts.ciphertext` into a
+/// `Zeroizing<Vec<u8>>` inner buffer of exact length `sync_inner_bytes(context.object_bytes)`.
+///
+/// # Arguments
+/// * `context` - `BodyContext` supplying `parent_key`, HKDF `info`, AAD context, `object_id`, and `object_bytes`.
+/// * `parts` - Parsed `ObjectParts` (`salt`, `locator`, `nonce`, `ciphertext`) from [`split_object_for_bytes`].
+///
+/// # Returns
+/// Decrypted `Zeroizing<Vec<u8>>` inner frame bytes, or [`VaultError::AuthenticationFailed`] on any AEAD or length failure.
 fn open_body(
     context: BodyContext<'_>,
     parts: &ObjectParts<'_>,
@@ -1386,6 +1843,16 @@ fn open_body(
     Ok(inner)
 }
 
+/// Derives the 32-byte `AES-256-GCM` Key Encryption Key protecting the inner `sealed_capsule_box`
+/// using `Argon2id` keyed with `sync_root_key` (`new_with_secret`) followed by `HKDF-SHA384`.
+///
+/// # Arguments
+/// * `master_password` - Non-empty UTF-8 Master Password bytes (`<= MAX_MASTER_PASSWORD_BYTES`).
+/// * `sync_root_key` - 32-byte personal sync root key derived from the `CYQ1` `recovery_seed`.
+/// * `params` - Validated Argon2id [`KdfParams`] (`m_cost_kib`, `t_cost`, `p_cost`, and 16-byte salt).
+///
+/// # Returns
+/// `Zeroizing<[u8; 32]>` capsule KEK, or [`VaultError`] if password bounds or Argon2id parameters are invalid.
 fn derive_capsule_kek(
     master_password: &[u8],
     sync_root_key: &[u8; 32],
@@ -1410,6 +1877,15 @@ fn derive_capsule_kek(
 
 /// Seals the inner password-bound `sealed_capsule_box` (`params || nonce || ciphertext_and_tag`),
 /// binding `"coyote:v1:cnsa2:sync-capsule-inner:" || blind_channel_id || u32::le(object_bytes)`.
+///
+/// # Arguments
+/// * `master_password` - Non-empty Master Password bytes binding the Setup Capsule.
+/// * `sync_root_key` - 32-byte personal sync root key derived from `recovery_seed`.
+/// * `payload` - [`BootstrapPayload`] containing channel secrets, `recovery_seed`, and `hybrid_identity_seed`.
+/// * `profile` - [`BootstrapKdfProfile`] selecting `256 MiB` production or `19 MiB` test Argon2id costs.
+///
+/// # Returns
+/// `Zeroizing<Vec<u8>>` containing `canonical_kdf_params[28] || nonce[12] || ciphertext_and_tag`, or [`VaultError`].
 pub fn seal_capsule_box(
     master_password: &[u8],
     sync_root_key: &[u8; 32],
@@ -1439,6 +1915,16 @@ pub fn seal_capsule_box(
 
 /// Opens and authenticates an inner `sealed_capsule_box` for `object_bytes`, returning
 /// [`VaultError::UpdateRequired`] if the authentic payload requires a newer Coyote release.
+///
+/// # Arguments
+/// * `master_password` - Candidate Master Password bytes.
+/// * `sync_root_key` - 32-byte `sync_root_key` derived from the `CYQ1` `recovery_seed`.
+/// * `object_bytes` - Expected uniform frame size bound into the inner capsule AAD.
+/// * `boxed` - Serialized `sealed_capsule_box` bytes (`>= 56` bytes).
+///
+/// # Returns
+/// Authenticated [`BootstrapPayload`], [`VaultError::UpdateRequired`] if `payload.object_bytes`
+/// exceeds `SUPPORTED_OBJECT_BYTES`, or [`VaultError::AuthenticationFailed`] on wrong password/tampering.
 pub fn open_sealed_capsule_box_for_object_bytes(
     master_password: &[u8],
     sync_root_key: &[u8; 32],
@@ -1470,6 +1956,14 @@ pub fn open_sealed_capsule_box_for_object_bytes(
 }
 
 /// Opens an inner `sealed_capsule_box` expecting `v1` `SYNC_OBJECT_BYTES_V1` (`512 KiB`).
+///
+/// # Arguments
+/// * `master_password` - Candidate Master Password bytes.
+/// * `sync_root_key` - 32-byte `sync_root_key` derived from `recovery_seed`.
+/// * `boxed` - Serialized `sealed_capsule_box` slice.
+///
+/// # Returns
+/// Authenticated `v1` [`BootstrapPayload`], or [`VaultError::AuthenticationFailed`].
 pub fn open_sealed_capsule_box(
     master_password: &[u8],
     sync_root_key: &[u8; 32],
@@ -1484,6 +1978,15 @@ pub fn open_sealed_capsule_box(
 }
 
 /// Probes the 64-byte header prefix of a `.bin` object for a `v1` Setup Capsule (`0x01`) locator.
+///
+/// # Arguments
+/// * `sync_root_key` - 32-byte `sync_root_key` derived from the `CYQ1` `recovery_seed`.
+/// * `object_id` - 16-byte `.bin` filename identifier.
+/// * `prefix` - 64-byte `outer_salt || locator` header prefix read from disk.
+///
+/// # Returns
+/// `Ok(Some(capsule_seq))` when `prefix` authenticates as a `v1` Setup Capsule (`0x01`), `Ok(None)`
+/// for non-capsule pool objects (deltas, checkpoints, CAS slices, or chaff), or [`VaultError::AuthenticationFailed`] on malformed prefix/zero sequence.
 pub fn bootstrap_capsule_locator(
     sync_root_key: &[u8; 32],
     object_id: &[u8; 16],
@@ -1493,6 +1996,16 @@ pub fn bootstrap_capsule_locator(
 }
 
 /// Probes a 64-byte header prefix for a Setup Capsule (`0x01`) locator at `object_bytes`.
+///
+/// # Arguments
+/// * `sync_root_key` - 32-byte `sync_root_key` derived from `recovery_seed`.
+/// * `object_bytes` - Candidate power-of-two blind-pool object size (`[512 KiB, 64 MiB]`).
+/// * `object_id` - 16-byte `.bin` filename identifier.
+/// * `prefix` - 64-byte `outer_salt || locator` header prefix.
+///
+/// # Returns
+/// `Ok(Some(capsule_seq))` when `prefix` authenticates as a Setup Capsule at `object_bytes`, `Ok(None)`
+/// when the locator belongs to another object kind or chaff, or [`VaultError::AuthenticationFailed`] on invalid bounds/zero sequence.
 pub fn bootstrap_capsule_locator_with_bytes(
     sync_root_key: &[u8; 32],
     object_bytes: u32,
@@ -1531,6 +2044,14 @@ pub fn bootstrap_capsule_locator_with_bytes(
 }
 
 /// Seals a complete two-layer Setup Capsule (`0x01`) using production Argon2id parameters.
+///
+/// # Arguments
+/// * `master_password` - UTF-8 Master Password bytes binding the inner `sealed_capsule_box`.
+/// * `sync_root_key` - 32-byte `sync_root_key` derived from `recovery_seed`.
+/// * `payload` - [`BootstrapPayload`] to seal at `capsule_seq = 1` under a random 16-byte `object_id`.
+///
+/// # Returns
+/// Uniform [`CloudSyncFrame`] of size `payload.object_bytes`, or [`VaultError`].
 pub fn seal_bootstrap_capsule(
     master_password: &[u8],
     sync_root_key: &[u8; 32],
@@ -1547,6 +2068,17 @@ pub fn seal_bootstrap_capsule(
 }
 
 /// Seals a complete two-layer Setup Capsule (`0x01`) with an explicit KDF profile and sequence.
+///
+/// # Arguments
+/// * `master_password` - UTF-8 Master Password bytes binding `sealed_capsule_box`.
+/// * `sync_root_key` - 32-byte `sync_root_key` protecting both outer and inner capsule layers.
+/// * `payload` - [`BootstrapPayload`] to serialize and encrypt.
+/// * `capsule_seq` - Monotonic non-zero Setup Capsule sequence number encoded in the outer locator.
+/// * `object_id` - 16-byte `.bin` filename identifier bound into outer HKDF `info` and AAD.
+/// * `profile` - [`BootstrapKdfProfile`] (`Production` or `Testing`).
+///
+/// # Returns
+/// Sealed [`CloudSyncFrame`] of length `payload.object_bytes`, or [`VaultError`].
 pub fn seal_bootstrap_capsule_with_profile(
     master_password: &[u8],
     sync_root_key: &[u8; 32],
@@ -1567,6 +2099,15 @@ pub fn seal_bootstrap_capsule_with_profile(
 
 /// Wraps a cached `sealed_capsule_box` into a fresh `512 KiB` (`v1`) outer frame without requiring
 /// the Master Password (used during password-free background compaction).
+///
+/// # Arguments
+/// * `sync_root_key` - 32-byte `sync_root_key` protecting the outer `0x01` locator and body.
+/// * `boxed` - Pre-sealed inner `sealed_capsule_box` bytes.
+/// * `capsule_seq` - Next monotonic non-zero capsule sequence number.
+/// * `object_id` - Fresh 16-byte `.bin` filename identifier.
+///
+/// # Returns
+/// Re-wrapped `512 KiB` [`CloudSyncFrame`] with fresh salt, nonce, and CSPRNG tail padding, or [`VaultError`].
 pub fn seal_capsule_object(
     sync_root_key: &[u8; 32],
     boxed: &[u8],
@@ -1584,6 +2125,16 @@ pub fn seal_capsule_object(
 
 /// Wraps `sealed_capsule_box` into an outer Setup Capsule frame of size `object_bytes` using a
 /// 4-byte little-endian `u32` box length and CSPRNG tail padding.
+///
+/// # Arguments
+/// * `sync_root_key` - 32-byte `sync_root_key` protecting the outer `0x01` locator and body.
+/// * `object_bytes` - Target power-of-two blind-pool object size (`[512 KiB, 64 MiB]`).
+/// * `boxed` - Inner `sealed_capsule_box` byte slice (`1..=sync_inner_bytes(object_bytes) - 5`).
+/// * `capsule_seq` - Monotonic non-zero capsule sequence number encoded in the outer locator.
+/// * `object_id` - 16-byte `.bin` filename identifier.
+///
+/// # Returns
+/// Outer-sealed [`CloudSyncFrame`] of exact length `object_bytes`, or [`VaultError`].
 pub fn seal_capsule_object_with_bytes(
     sync_root_key: &[u8; 32],
     object_bytes: u32,
@@ -1657,6 +2208,15 @@ pub fn seal_capsule_object_with_bytes(
 }
 
 /// Opens a `v1` (`512 KiB`) Setup Capsule (`0x01`) using `master_password` and `sync_root_key`.
+///
+/// # Arguments
+/// * `master_password` - Candidate UTF-8 Master Password bytes.
+/// * `sync_root_key` - 32-byte `sync_root_key` derived from the `CYQ1` `recovery_seed`.
+/// * `frame` - `512 KiB` Setup Capsule [`CloudSyncFrame`] read from `<data_dir>/<blind_channel_id>/`.
+///
+/// # Returns
+/// [`OpenedBootstrapCapsule`] containing the authenticated [`BootstrapPayload`], `capsule_seq`, and
+/// `sealed_capsule_box`, or [`VaultError::AuthenticationFailed`].
 pub fn open_bootstrap_capsule(
     master_password: &[u8],
     sync_root_key: &[u8; 32],
@@ -1674,6 +2234,15 @@ pub fn open_bootstrap_capsule(
 }
 
 /// Opens a `v1` (`512 KiB`) Setup Capsule verifying the expected blind channel ID.
+///
+/// # Arguments
+/// * `master_password` - Candidate UTF-8 Master Password bytes.
+/// * `sync_root_key` - 32-byte `sync_root_key` derived from `recovery_seed`.
+/// * `expected_blind_channel` - Expected 32-byte blind channel ID verified in constant time.
+/// * `frame` - `512 KiB` Setup Capsule [`CloudSyncFrame`].
+///
+/// # Returns
+/// [`OpenedBootstrapCapsule`] on success, or [`VaultError::AuthenticationFailed`] on channel/key/AEAD mismatch.
 pub fn open_bootstrap_capsule_at_channel(
     master_password: &[u8],
     sync_root_key: &[u8; 32],
@@ -1691,6 +2260,17 @@ pub fn open_bootstrap_capsule_at_channel(
 
 /// Opens and authenticates a Setup Capsule (`0x01`) of size `object_bytes`, surfacing
 /// [`VaultError::UpdateRequired`] cleanly if `object_bytes` exceeds [`SUPPORTED_OBJECT_BYTES`].
+///
+/// # Arguments
+/// * `master_password` - Candidate UTF-8 Master Password bytes.
+/// * `sync_root_key` - 32-byte `sync_root_key` derived from `recovery_seed`.
+/// * `expected_blind_channel` - Expected 32-byte blind channel ID bound to `object_bytes`.
+/// * `object_bytes` - Candidate power-of-two uniform frame length (`[512 KiB, 64 MiB]`).
+/// * `frame` - Setup Capsule [`CloudSyncFrame`] of length `object_bytes`.
+///
+/// # Returns
+/// [`OpenedBootstrapCapsule`], [`VaultError::UpdateRequired`] if an authentic capsule targets a newer
+/// `object_bytes` size, or [`VaultError::AuthenticationFailed`] on any AEAD/password/channel failure.
 pub fn open_bootstrap_capsule_at_channel_with_bytes(
     master_password: &[u8],
     sync_root_key: &[u8; 32],
@@ -1764,6 +2344,15 @@ pub fn open_bootstrap_capsule_at_channel_with_bytes(
     })
 }
 
+/// Encodes `(kind, shard_index, shard_count)` into a zeroizing 16-byte plaintext locator descriptor.
+///
+/// # Arguments
+/// * `kind` - Inner sharded object kind (`0x02`, `0x03`, `0x05`, or `0x06`).
+/// * `shard_index` - Zero-based shard index (`< shard_count`) encoded in little-endian at bytes `2..4`.
+/// * `shard_count` - Total shard count (`1..=MAX_SYNC_SHARDS`) encoded in little-endian at bytes `4..6`.
+///
+/// # Returns
+/// `Zeroizing<[u8; 16]>` locator plaintext ready for [`locator_seal`].
 fn descriptor_bytes(kind: u8, shard_index: u16, shard_count: u16) -> Zeroizing<[u8; 16]> {
     let mut descriptor = Zeroizing::new([0u8; 16]);
     if let Some(value) = descriptor.first_mut() {
@@ -1778,6 +2367,16 @@ fn descriptor_bytes(kind: u8, shard_index: u16, shard_count: u16) -> Zeroizing<[
     descriptor
 }
 
+/// Parses and validates a decrypted 16-byte locator buffer against expected sharded `kinds`,
+/// reserved zero padding bytes, and `MAX_SYNC_SHARDS` (`2048`) bounds.
+///
+/// # Arguments
+/// * `descriptor` - Decrypted 16-byte locator slice returned by [`locator_open`].
+/// * `kinds` - Allowed payload kind tags (`&[0x02, 0x03]` for personal or `&[0x05, 0x06]` for shared).
+///
+/// # Returns
+/// `Ok(Some(ShardDescriptor))` when `kind` is in `kinds` and indices/padding are valid, `Ok(None)` when
+/// `kind` is outside `kinds`, or [`VaultError::AuthenticationFailed`] on malformed reserved bytes or shard bounds.
 fn parse_descriptor(
     descriptor: &[u8],
     kinds: &[u8],
@@ -1818,6 +2417,15 @@ fn parse_descriptor(
 ///
 /// Returns `Ok(None)` for CAS attachment slices (`0x04`), Setup Capsules (`0x01`), and decoy chaff
 /// so callers can cache their `object_id` in `CloudSyncState.ignored_object_ids` and skip future reads.
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`] supplying `epoch_key`, `sync_epoch`, and `object_bytes`.
+/// * `object_id` - 16-byte `.bin` filename identifier.
+/// * `prefix` - 64-byte `outer_salt || locator` header prefix read from disk.
+///
+/// # Returns
+/// `Ok(Some(ShardDescriptor))` for `0x02`/`0x03` shards matching `channel`, `Ok(None)` for non-matching
+/// objects (capsules, CAS blobs, chaff), or [`VaultError`] if `prefix.len() != 64` or descriptor invariants fail.
 pub fn personal_shard_locator(
     channel: &SyncChannelSecrets,
     object_id: &[u8; 16],
@@ -1843,6 +2451,17 @@ pub fn personal_shard_locator(
 }
 
 /// Probes a 64-byte header prefix for a shared-folder delta (`0x05`) or checkpoint (`0x06`) shard.
+///
+/// # Arguments
+/// * `discovery_key` - 32-byte shared-folder outer discovery key from [`shared_channel_discovery_key`].
+/// * `folder_id` - Shared folder [`Uuid`] bound into the locator HKDF `info` and AAD.
+/// * `object_bytes` - Uniform blind-pool object frame length.
+/// * `object_id` - 16-byte `.bin` filename identifier.
+/// * `prefix` - 64-byte `outer_salt || locator` header prefix read from disk.
+///
+/// # Returns
+/// `Ok(Some(ShardDescriptor))` for matching `0x05`/`0x06` shards, `Ok(None)` for decoy chaff or
+/// unrelated objects, or [`VaultError`] on unsupported `object_bytes`, wrong prefix length, or invalid descriptor bounds.
 pub fn shared_shard_locator(
     discovery_key: &[u8; 32],
     folder_id: &Uuid,
@@ -1889,6 +2508,18 @@ struct OpenShardMeta<'a> {
     frame: &'a CloudSyncFrame,
 }
 
+/// Parses and validates the 73-byte inner shard header (`kind`, `group_id`, `shard_index`,
+/// `shard_count`, `slice_len`, `whole_sha384`) without retaining a copy of the payload slice bytes.
+///
+/// # Arguments
+/// * `descriptor` - Outer [`ShardDescriptor`] authenticated from the 64-byte header prefix.
+/// * `object_bytes` - Uniform blind-pool object byte size.
+/// * `inner` - Decrypted inner frame buffer of length `sync_inner_bytes(object_bytes)`.
+/// * `frame` - Borrowed [`CloudSyncFrame`] retained for deferred materialization.
+///
+/// # Returns
+/// Lightweight `OpenShardMeta` for group admission planning, or [`VaultError::AuthenticationFailed`]
+/// if inner header fields disagree with `descriptor` or exceed slice bounds.
 fn parse_shard_meta<'a>(
     descriptor: ShardDescriptor,
     object_bytes: u32,
@@ -1934,6 +2565,17 @@ fn parse_shard_meta<'a>(
     })
 }
 
+/// Parses the 73-byte inner shard header via [`parse_shard_meta`] and copies the unpadded JSON
+/// slice (`73..73 + slice_len`) into a `Zeroizing<Vec<u8>>`.
+///
+/// # Arguments
+/// * `descriptor` - Outer [`ShardDescriptor`] authenticated from bytes `32..64`.
+/// * `object_bytes` - Uniform blind-pool object byte size.
+/// * `inner` - Decrypted inner frame buffer.
+/// * `frame` - Borrowed source [`CloudSyncFrame`].
+///
+/// # Returns
+/// `OpenShard` holding both shard metadata and the zeroizing payload slice, or [`VaultError::AuthenticationFailed`].
 fn parse_shard_inner<'a>(
     descriptor: ShardDescriptor,
     object_bytes: u32,
@@ -1961,6 +2603,19 @@ fn parse_shard_inner<'a>(
     })
 }
 
+/// Splits a serialized personal delta (`0x02`) or checkpoint (`0x03`) JSON buffer into
+/// `max_shard_slice_bytes(channel.object_bytes)` slices, stamps each with the whole-payload
+/// `SHA-384` digest, CSPRNG-pads the tail, and seals each shard into a [`CloudSyncFrame`].
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`] supplying `epoch_key`, `sync_epoch`, and `object_bytes`.
+/// * `kind` - Personal sharded payload kind (`0x02` for delta, `0x03` for checkpoint).
+/// * `group_id` - 16-byte operation or checkpoint identifier shared across all shards in the group.
+/// * `serialized` - Serialized JSON bytes of the delta or checkpoint (`1..=maximum`).
+/// * `maximum` - Byte ceiling (`MAX_DELTA_OP_BYTES` or `MAX_CHECKPOINT_BYTES`).
+///
+/// # Returns
+/// Ordered vector of sealed [`CloudSyncFrame`] shards (`1..=MAX_SYNC_SHARDS`), or [`VaultError`].
 fn seal_sharded_payload(
     channel: &SyncChannelSecrets,
     kind: u8,
@@ -2040,6 +2695,18 @@ struct ShardHeader<'a> {
     shard_count: u16,
 }
 
+/// Writes the 73-byte sharded header (`kind`, `group_id`, `shard_index`, `shard_count`,
+/// `u32::le(slice.len())`, `whole_sha384`), copies `slice`, and fills trailing bytes with CSPRNG noise.
+///
+/// # Arguments
+/// * `inner` - Mutable inner payload buffer of exact length `sync_inner_bytes(object_bytes)`.
+/// * `object_bytes` - Uniform blind-pool object byte size.
+/// * `header` - `ShardHeader` identifying `kind`, `group_id`, `shard_index`, and `shard_count`.
+/// * `slice` - Non-empty payload slice (`<= max_shard_slice_bytes(object_bytes)`).
+/// * `whole_sha384` - 48-byte `SHA-384` digest over the entire unsharded serialized payload.
+///
+/// # Returns
+/// `Ok(())` once `inner` is populated and CSPRNG-padded, or [`VaultError`] on bounds or RNG failure.
 fn fill_shard_inner(
     inner: &mut [u8],
     object_bytes: u32,
@@ -2087,6 +2754,13 @@ fn fill_shard_inner(
 }
 
 /// Seals a batched personal delta (`0x02`) into one or more `512 KiB` sharded frames.
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`] (`payload.sync_epoch` must match `channel.sync_epoch`).
+/// * `payload` - [`SyncDeltaPayload`] containing `<= MAX_SYNC_RECORDS_PER_FRAME` records and file manifests.
+///
+/// # Returns
+/// Vector of sharded `0x02` [`CloudSyncFrame`]s (`<= MAX_DELTA_OP_BYTES` total JSON), or [`VaultError`].
 pub fn seal_delta_op(
     channel: &SyncChannelSecrets,
     payload: &SyncDeltaPayload,
@@ -2109,6 +2783,13 @@ pub fn seal_delta_op(
 }
 
 /// Seals a full-state personal checkpoint (`0x03`) into one or more `512 KiB` sharded frames.
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`] (`payload.sync_epoch` must match `channel.sync_epoch`).
+/// * `payload` - [`SyncCheckpointPayload`] containing `<= MAX_CHECKPOINT_RECORDS` items/files and superseded IDs.
+///
+/// # Returns
+/// Vector of sharded `0x03` [`CloudSyncFrame`]s (`<= MAX_CHECKPOINT_BYTES` total JSON), or [`VaultError`].
 pub fn seal_checkpoint(
     channel: &SyncChannelSecrets,
     payload: &SyncCheckpointPayload,
@@ -2131,6 +2812,14 @@ pub fn seal_checkpoint(
     )
 }
 
+/// Decrypts and authenticates a single personal `0x02`/`0x03` shard frame including its JSON slice bytes.
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`].
+/// * `frame` - Candidate [`CloudSyncFrame`] to open under `channel.epoch_key`.
+///
+/// # Returns
+/// Authenticated `OpenShard`, or [`VaultError::AuthenticationFailed`] / [`VaultError::UpdateRequired`].
 fn open_personal_shard<'a>(
     channel: &SyncChannelSecrets,
     frame: &'a CloudSyncFrame,
@@ -2164,6 +2853,16 @@ fn open_personal_shard<'a>(
     parse_shard_inner(descriptor, channel.object_bytes, &inner, frame)
 }
 
+/// Decrypts and authenticates a single shared-folder `0x05`/`0x06` shard frame including its JSON slice bytes.
+///
+/// # Arguments
+/// * `discovery_key` - 32-byte shared-folder outer discovery key.
+/// * `folder_id` - Shared folder [`Uuid`].
+/// * `object_bytes` - Uniform blind-pool object frame length.
+/// * `frame` - Candidate [`CloudSyncFrame`] to open.
+///
+/// # Returns
+/// Authenticated `OpenShard`, or [`VaultError::AuthenticationFailed`] / [`VaultError::UpdateRequired`].
 fn open_shared_shard<'a>(
     discovery_key: &[u8; 32],
     folder_id: &Uuid,
@@ -2204,6 +2903,15 @@ fn open_shared_shard<'a>(
     parse_shard_inner(descriptor, object_bytes, &inner, frame)
 }
 
+/// Authenticates a personal `0x02`/`0x03` shard frame and extracts only its 73-byte `OpenShardMeta`
+/// header (dropping the `512 KiB` inner plaintext immediately so planning retains `O(1)` memory per shard).
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`].
+/// * `frame` - Candidate [`CloudSyncFrame`] to inspect.
+///
+/// # Returns
+/// `OpenShardMeta` for budget-aware isolated group planning, or [`VaultError`].
 fn open_personal_shard_meta<'a>(
     channel: &SyncChannelSecrets,
     frame: &'a CloudSyncFrame,
@@ -2237,6 +2945,17 @@ fn open_personal_shard_meta<'a>(
     parse_shard_meta(descriptor, channel.object_bytes, &inner, frame)
 }
 
+/// Authenticates a shared-folder `0x05`/`0x06` shard frame and extracts only its lightweight
+/// `OpenShardMeta` header without retaining the decrypted slice in memory during group planning.
+///
+/// # Arguments
+/// * `discovery_key` - 32-byte shared-folder outer discovery key.
+/// * `folder_id` - Shared folder [`Uuid`].
+/// * `object_bytes` - Uniform blind-pool object frame length.
+/// * `frame` - Candidate [`CloudSyncFrame`] to inspect.
+///
+/// # Returns
+/// `OpenShardMeta` for budget-aware isolated group planning, or [`VaultError`].
 fn open_shared_shard_meta<'a>(
     discovery_key: &[u8; 32],
     folder_id: &Uuid,
@@ -2287,6 +3006,14 @@ struct ReassembledGroup {
 /// Groups decrypted shards by `(kind, group_id)`, deferring incomplete groups cleanly so in-flight
 /// cloud sync downloads complete on the next tick while rejecting conflicting or tampered shards
 /// via constant-time `whole_sha384` verification.
+///
+/// # Arguments
+/// * `shards` - Vector of authenticated `OpenShard` slices opened in strict batch mode.
+///
+/// # Returns
+/// Vector of complete, `SHA-384`-verified `ReassembledGroup` payloads within
+/// [`MAX_BATCH_REASSEMBLED_BYTES`], or [`VaultError`] on conflicting headers, duplicate indices,
+/// `whole_sha384` mismatch, or memory-budget overflow.
 fn reassemble<'a>(shards: Vec<OpenShard<'a>>) -> Result<Vec<ReassembledGroup>, VaultError> {
     let mut groups = BTreeMap::<(u8, [u8; 16], u16, [u8; 48]), Vec<OpenShard<'a>>>::new();
     let mut identities = BTreeMap::<(u8, [u8; 16]), (u16, [u8; 48])>::new();
@@ -2359,6 +3086,16 @@ fn reassemble<'a>(shards: Vec<OpenShard<'a>>) -> Result<Vec<ReassembledGroup>, V
     Ok(output)
 }
 
+/// Enforces `max_records` cardinality bounds and per-manifest CAS invariants on decoded records and files.
+///
+/// # Arguments
+/// * `object_bytes` - Uniform blind-pool frame size governing CAS slice count validation.
+/// * `records` - Decoded [`SyncRecord`] slice from a delta or checkpoint payload.
+/// * `files` - Decoded [`FileSyncManifest`] slice from a delta or checkpoint payload.
+/// * `max_records` - Maximum entry count allowed (`MAX_SYNC_RECORDS_PER_FRAME` or `MAX_CHECKPOINT_RECORDS`).
+///
+/// # Returns
+/// `Ok(())` when counts and every [`FileSyncManifest`] are valid, or [`VaultError`] otherwise.
 fn validate_records(
     object_bytes: u32,
     records: &[SyncRecord],
@@ -2406,6 +3143,13 @@ struct AdmittedGroupPlan<'a> {
 }
 
 impl<'a> AdmittedGroupPlan<'a> {
+    /// Collects every candidate `.bin` frame ID across all shard index buckets in this planned group.
+    ///
+    /// # Arguments
+    /// * `self` - Planned multi-shard group whose candidate frame IDs are enumerated.
+    ///
+    /// # Returns
+    /// Flattened `Vec<[u8; 16]>` of all candidate frame IDs (used when budget-deferring the group).
     fn all_frame_ids(&self) -> Vec<[u8; 16]> {
         self.candidates_by_index
             .iter()
@@ -2421,6 +3165,13 @@ struct PlannedIsolatedGroups<'a> {
     budget_deferred_object_ids: Vec<[u8; 16]>,
 }
 
+/// Returns `true` when `kind` identifies a personal (`0x03`) or shared-folder (`0x06`) checkpoint shard.
+///
+/// # Arguments
+/// * `kind` - Inner payload kind tag byte.
+///
+/// # Returns
+/// `true` for checkpoint kinds `0x03` and `0x06`; `false` otherwise.
 fn is_checkpoint_kind(kind: u8) -> bool {
     matches!(kind, 0x03 | 0x06)
 }
@@ -2436,6 +3187,13 @@ type GroupBucketKey = (std::cmp::Reverse<u8>, [u8; 16], u16, [u8; 48]);
 /// isolated bucket and can never cause valid peer checkpoints or deltas to be rejected. Once any
 /// checkpoint (`0x03`, `0x06`) is deferred by `max_batch_bytes`, lower-priority deltas (`0x02`,
 /// `0x05`) are also budget-deferred so checkpoints always apply in passes before deltas.
+///
+/// # Arguments
+/// * `shards` - Lightweight `OpenShardMeta` headers extracted across all authentic candidate frames.
+/// * `max_batch_bytes` - Per-pass reassembled payload memory budget in bytes (`>= 1` enforced).
+///
+/// # Returns
+/// `PlannedIsolatedGroups` partitioning frames into admitted plans, rejected IDs, incomplete-deferred IDs, and budget-deferred IDs.
 fn plan_isolated_groups<'a>(
     shards: Vec<OpenShardMeta<'a>>,
     max_batch_bytes: usize,
@@ -2556,6 +3314,16 @@ struct MaterializedGroupOutcome {
     deferred_object_ids: Vec<[u8; 16]>,
 }
 
+/// Opens full slice payloads for an admitted shard group, evaluates up to
+/// `MAX_DUPLICATE_INDEX_COMBINATIONS` (`32`) candidate combinations when duplicate `shard_index`
+/// frames exist, verifies constant-time `whole_sha384`, and isolates any forged duplicate shards.
+///
+/// # Arguments
+/// * `plan` - `AdmittedGroupPlan` containing candidate shard metadata grouped by `shard_index`.
+/// * `open_fn` - Closure opening and authenticating a full `OpenShard` from a borrowed [`CloudSyncFrame`].
+///
+/// # Returns
+/// `MaterializedGroupOutcome` carrying the verified `ReassembledGroup` (if found) alongside rejected and deferred object IDs.
 fn materialize_admitted_group<'a>(
     plan: AdmittedGroupPlan<'a>,
     mut open_fn: impl FnMut(&'a CloudSyncFrame) -> Result<OpenShard<'a>, VaultError>,
@@ -2729,6 +3497,15 @@ fn materialize_admitted_group<'a>(
     }
 }
 
+/// Estimates the live in-memory footprint of a decoded [`PersonalSyncObject`] (serialized slice bytes
+/// plus Rust struct overhead for decoded [`SyncRecord`]s and [`FileSyncManifest`]s).
+///
+/// # Arguments
+/// * `raw_bytes` - Reassembled JSON byte length of the group before deserialization.
+/// * `object` - Decoded [`PersonalSyncObject`] (`Delta` or `Checkpoint`).
+///
+/// # Returns
+/// Estimated byte footprint counted against the per-pass reassembly memory budget.
 fn personal_object_in_memory_bytes(raw_bytes: usize, object: &PersonalSyncObject) -> usize {
     let (record_count, file_count) = match object {
         PersonalSyncObject::Delta { payload, .. } => (payload.records.len(), payload.files.len()),
@@ -2742,6 +3519,15 @@ fn personal_object_in_memory_bytes(raw_bytes: usize, object: &PersonalSyncObject
     raw_bytes.saturating_add(struct_bytes)
 }
 
+/// Estimates the live in-memory footprint of a decoded [`SharedSyncObject`] (ciphertext bytes plus
+/// hybrid post-quantum `recipient_grants` envelope overhead).
+///
+/// # Arguments
+/// * `raw_bytes` - Reassembled JSON byte length of the shared-folder bundle.
+/// * `object` - Decoded [`SharedSyncObject`].
+///
+/// # Returns
+/// Estimated byte footprint counted against the per-pass reassembly memory budget.
 fn shared_object_in_memory_bytes(raw_bytes: usize, object: &SharedSyncObject) -> usize {
     let grant_bytes = object
         .bundle
@@ -2754,6 +3540,16 @@ fn shared_object_in_memory_bytes(raw_bytes: usize, object: &SharedSyncObject) ->
         .saturating_add(std::mem::size_of::<SharedSyncObject>())
 }
 
+/// Deserializes and validates a `SHA-384`-verified personal `ReassembledGroup` into a
+/// [`PersonalSyncObject`], returning the group's `object_ids` on failure so only the bad group is rejected.
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`] verifying `sync_epoch` and `object_bytes`.
+/// * `group` - Verified `ReassembledGroup` (`kind` `0x02` or `0x03`).
+///
+/// # Returns
+/// `Ok(PersonalSyncObject)` when JSON, `group_id`, `sync_epoch`, metadata, and record caps pass, or
+/// `Err(object_ids)` listing the shard IDs to isolate as rejected.
 fn decode_personal_group(
     channel: &SyncChannelSecrets,
     group: ReassembledGroup,
@@ -2817,6 +3613,17 @@ fn decode_personal_group(
     }
 }
 
+/// Deserializes and validates a `SHA-384`-verified shared-folder `ReassembledGroup` into a
+/// [`SharedSyncObject`], returning `Err(object_ids)` on schema or folder mismatch for fault isolation.
+///
+/// # Arguments
+/// * `folder_id` - Expected shared folder [`Uuid`].
+/// * `object_bytes` - Expected uniform blind-pool frame size.
+/// * `group` - Verified `ReassembledGroup` (`kind` `0x05` or `0x06`).
+///
+/// # Returns
+/// `Ok(SharedSyncObject)` when format version, `object_bytes`, `folder_id`, `key_epoch`, and grant caps pass,
+/// or `Err(object_ids)` listing the shard IDs to reject.
 fn decode_shared_group(
     folder_id: &Uuid,
     object_bytes: u32,
@@ -2851,6 +3658,14 @@ fn decode_shared_group(
 
 /// Decrypts and reassembles personal delta (`0x02`) and checkpoint (`0x03`) groups with per-shard
 /// and per-group fault isolation within [`MAX_BATCH_REASSEMBLED_BYTES`].
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`].
+/// * `frames` - Slice of candidate [`CloudSyncFrame`]s read from `<data_dir>/<blind_channel_id>/`.
+///
+/// # Returns
+/// [`PersonalBatchOpenOutput`] partitioning admitted objects, rejected frame IDs, and deferred frame IDs,
+/// or [`VaultError::UpdateRequired`] / [`VaultError::AuthenticationFailed`] if `channel.object_bytes` is unsupported/invalid.
 pub fn open_personal_objects_isolated(
     channel: &SyncChannelSecrets,
     frames: &[CloudSyncFrame],
@@ -2861,6 +3676,14 @@ pub fn open_personal_objects_isolated(
 /// Decrypts and reassembles personal delta (`0x02`) and checkpoint (`0x03`) groups with per-shard
 /// and per-group fault isolation, deferring additional complete groups once `max_batch_bytes` of
 /// reassembled payloads have been admitted in this pass.
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`].
+/// * `frames` - Candidate [`CloudSyncFrame`]s to inspect and reassemble.
+/// * `max_batch_bytes` - Per-pass reassembled memory budget in bytes (`>= 1` enforced, always admitting at least one complete group).
+///
+/// # Returns
+/// [`PersonalBatchOpenOutput`] with admitted [`PersonalSyncObject`]s, rejected IDs, incomplete-deferred IDs, and budget-deferred IDs, or [`VaultError`].
 pub fn open_personal_objects_isolated_with_budget(
     channel: &SyncChannelSecrets,
     frames: &[CloudSyncFrame],
@@ -2931,6 +3754,14 @@ pub fn open_personal_objects_isolated_with_budget(
 }
 
 /// Decrypts and reassembles complete personal delta (`0x02`) and checkpoint (`0x03`) groups.
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`].
+/// * `frames` - Strict-mode [`CloudSyncFrame`] slice where any tampered shard fails the entire call.
+///
+/// # Returns
+/// Vector of complete [`PersonalSyncObject`]s (incomplete multi-shard groups are omitted cleanly),
+/// or [`VaultError`] if any shard fails AEAD, `SHA-384`, JSON schema, or memory-budget checks.
 pub fn open_personal_objects(
     channel: &SyncChannelSecrets,
     frames: &[CloudSyncFrame],
@@ -3012,6 +3843,14 @@ pub fn open_personal_objects(
     Ok(output)
 }
 
+/// Computes a zeroizing 48-byte `HMAC-SHA384` tag over concatenated `parts` under a 32-byte `key`.
+///
+/// # Arguments
+/// * `key` - 32-byte HMAC key (such as [`cas_id_key`]).
+/// * `parts` - Ordered message slices fed sequentially into the MAC state.
+///
+/// # Returns
+/// `Zeroizing<[u8; 48]>` `HMAC-SHA384` digest, or [`VaultError::Crypto`] if MAC setup fails.
 fn hmac384(key: &[u8; 32], parts: &[&[u8]]) -> Result<Zeroizing<[u8; 48]>, VaultError> {
     let mut mac = <hmac::Hmac<Sha384> as KeyInit>::new_from_slice(key)
         .map_err(|_| VaultError::Crypto("HMAC-SHA384 configuration failed"))?;
@@ -3025,6 +3864,12 @@ fn hmac384(key: &[u8; 32], parts: &[&[u8]]) -> Result<Zeroizing<[u8; 48]>, Vault
 }
 
 /// Derives the per-channel `HMAC-SHA384` key used for content-addressed `0x04` slice IDs.
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`] supplying `channel_root_secret` (stable across epoch rotations).
+///
+/// # Returns
+/// `Zeroizing<[u8; 32]>` `cas_id_key` derived via `HKDF-SHA384`, or [`VaultError::Crypto`].
 pub fn cas_id_key(channel: &SyncChannelSecrets) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     hkdf_sha384_32(
         channel.channel_root_secret.as_slice(),
@@ -3035,6 +3880,14 @@ pub fn cas_id_key(channel: &SyncChannelSecrets) -> Result<Zeroizing<[u8; 32]>, V
 
 /// Computes the 16-byte content-addressed filename ID for an attachment slice:
 /// `HMAC-SHA384(cas_id_key, u32::le(object_bytes) || u32::le(raw_chunk.len()) || raw_chunk)[..16]`.
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`] deriving `cas_id_key`.
+/// * `object_bytes` - Uniform blind-pool object size bound into the MAC input.
+/// * `raw_chunk` - Non-empty raw attachment slice (`1..=max_cas_chunk_bytes(object_bytes)`).
+///
+/// # Returns
+/// Deterministic 16-byte content-addressed `blob_id`, or [`VaultError`] if `raw_chunk` or `object_bytes` is out of bounds.
 pub fn cas_blob_id(
     channel: &SyncChannelSecrets,
     object_bytes: u32,
@@ -3058,6 +3911,13 @@ pub fn cas_blob_id(
 }
 
 /// Computes a 32-byte whole-file `HMAC-SHA384` over reassembled attachment bytes.
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`] deriving `cas_id_key`.
+/// * `bytes` - Complete unchunked attachment plaintext bytes.
+///
+/// # Returns
+/// 32-byte truncated `HMAC-SHA384` tag prefixed with `"coyote:v1:cnsa2:sync-cas-file"`, or [`VaultError`].
 pub fn cas_file_hmac(channel: &SyncChannelSecrets, bytes: &[u8]) -> Result<[u8; 32], VaultError> {
     let key = cas_id_key(channel)?;
     let tag = hmac384(&key, &[b"coyote:v1:cnsa2:sync-cas-file", bytes])?;
@@ -3069,6 +3929,15 @@ pub fn cas_file_hmac(channel: &SyncChannelSecrets, bytes: &[u8]) -> Result<[u8; 
 }
 
 /// Verifies `manifest.file_hmac` in constant time over reassembled file bytes.
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`] deriving `cas_id_key`.
+/// * `manifest` - [`FileSyncManifest`] declaring `total_size`, `blob_ids`, and `file_hmac`.
+/// * `bytes` - Reassembled attachment plaintext bytes to verify.
+///
+/// # Returns
+/// `Ok(())` when `manifest` is valid, `bytes.len() == manifest.total_size`, and `file_hmac` matches
+/// in constant time; otherwise [`VaultError::AuthenticationFailed`] / [`VaultError::UpdateRequired`].
 pub fn verify_cas_file_hmac(
     channel: &SyncChannelSecrets,
     manifest: &FileSyncManifest,
@@ -3087,6 +3956,13 @@ pub fn verify_cas_file_hmac(
 
 /// Seals a single attachment chunk (`1..=524_191` bytes in `v1`) into a `512 KiB` `0x04` CAS object
 /// with 32 CSPRNG bytes in `32..64` (no scan locator).
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`] supplying `channel_root_secret` and `object_bytes`.
+/// * `raw_chunk` - Non-empty raw attachment slice (`<= max_cas_chunk_bytes(channel.object_bytes)`).
+///
+/// # Returns
+/// [`SealedCasBlob`] pairing the deterministic 16-byte `blob_id` with its encrypted `512 KiB` [`CloudSyncFrame`], or [`VaultError`].
 pub fn seal_cas_blob(
     channel: &SyncChannelSecrets,
     raw_chunk: &[u8],
@@ -3136,6 +4012,15 @@ pub fn seal_cas_blob(
 }
 
 /// Opens and authenticates a `0x04` CAS attachment slice and verifies its content-addressed ID.
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`] supplying `channel_root_secret` and `object_bytes`.
+/// * `expected_blob_id` - Expected 16-byte content-addressed `blob_id` from a [`FileSyncManifest`].
+/// * `frame` - Encrypted `0x04` [`CloudSyncFrame`] read from `<data_dir>/<blind_channel_id>/<blob_id>.bin`.
+///
+/// # Returns
+/// `Zeroizing<Vec<u8>>` raw attachment chunk verified against `expected_blob_id` in constant time,
+/// or [`VaultError::AuthenticationFailed`] / [`VaultError::UpdateRequired`].
 pub fn open_cas_blob(
     channel: &SyncChannelSecrets,
     expected_blob_id: &[u8; 16],
@@ -3188,6 +4073,13 @@ pub fn open_cas_blob(
 }
 
 /// Splits `bytes` into `max_cas_chunk_bytes(channel.object_bytes)` slices and seals each slice.
+///
+/// # Arguments
+/// * `channel` - Active [`SyncChannelSecrets`].
+/// * `bytes` - Raw unchunked file attachment plaintext (`<= MAX_FILE_BYTES`).
+///
+/// # Returns
+/// Ordered vector of [`SealedCasBlob`] objects (empty when `bytes` is empty), or [`VaultError`].
 pub fn seal_cas_chunks(
     channel: &SyncChannelSecrets,
     bytes: &[u8],
@@ -3204,6 +4096,15 @@ pub fn seal_cas_chunks(
 }
 
 /// Derives the shared-folder outer-frame discovery key bound to `folder_id` and `object_bytes`.
+///
+/// # Arguments
+/// * `folder_id` - Shared folder [`Uuid`] bound into HKDF `info`.
+/// * `epoch_one_anchor` - 48-byte `SHA-384` epoch-1 anchor of the shared folder's reverse hash chain.
+/// * `object_bytes` - Power-of-two uniform blind-pool frame size.
+///
+/// # Returns
+/// `Zeroizing<[u8; 32]>` outer discovery key protecting `0x05`/`0x06` shard envelopes (while inner
+/// items remain encrypted under the epoch `FEK`), or [`VaultError`].
 pub fn shared_channel_discovery_key(
     folder_id: &Uuid,
     epoch_one_anchor: &[u8; 48],
@@ -3230,6 +4131,15 @@ pub fn shared_channel_discovery_key(
 }
 
 /// Seals a [`crate::sharing::SharedFolderSyncBundle`] into sharded `0x05` / `0x06` pool objects.
+///
+/// # Arguments
+/// * `discovery_key` - 32-byte shared-folder outer discovery key from [`shared_channel_discovery_key`].
+/// * `group_id` - 16-byte group identifier shared across all shards of this bundle.
+/// * `bundle` - Authenticated [`crate::sharing::SharedFolderSyncBundle`] (`key_epoch > 0`, `<= MAX_FOLDER_MEMBERS + 1` grants).
+/// * `checkpoint` - Selects `0x06` full-folder/revocation checkpoint when `true`, or `0x05` delta when `false`.
+///
+/// # Returns
+/// Ordered vector of sharded [`CloudSyncFrame`]s of size `bundle.object_bytes`, or [`VaultError`].
 pub fn seal_shared_folder_objects(
     discovery_key: &[u8; 32],
     group_id: &[u8; 16],
@@ -3316,6 +4226,16 @@ pub fn seal_shared_folder_objects(
 
 /// Opens and reassembles sharded `0x05` / `0x06` shared-folder objects with per-shard and
 /// per-group fault isolation within [`MAX_BATCH_REASSEMBLED_BYTES`].
+///
+/// # Arguments
+/// * `discovery_key` - 32-byte shared-folder outer discovery key.
+/// * `folder_id` - Expected shared folder [`Uuid`].
+/// * `object_bytes` - Uniform blind-pool frame length (`524,288` in `v1`).
+/// * `frames` - Candidate [`CloudSyncFrame`]s read from the shared folder's blind channel directory.
+///
+/// # Returns
+/// [`SharedBatchOpenOutput`] partitioning admitted [`SharedSyncObject`]s (checkpoints first),
+/// rejected frame IDs, and deferred frame IDs, or [`VaultError`].
 pub fn open_shared_folder_objects_isolated(
     discovery_key: &[u8; 32],
     folder_id: &Uuid,
@@ -3334,6 +4254,17 @@ pub fn open_shared_folder_objects_isolated(
 /// Opens and reassembles sharded `0x05` / `0x06` shared-folder objects with per-shard and
 /// per-group fault isolation, deferring additional complete groups once `max_batch_bytes` of
 /// reassembled payloads have been admitted in this pass.
+///
+/// # Arguments
+/// * `discovery_key` - 32-byte shared-folder outer discovery key.
+/// * `folder_id` - Expected shared folder [`Uuid`].
+/// * `object_bytes` - Uniform blind-pool frame length.
+/// * `frames` - Candidate [`CloudSyncFrame`]s to inspect and reassemble.
+/// * `max_batch_bytes` - Per-pass reassembled memory budget in bytes (`>= 1` enforced).
+///
+/// # Returns
+/// [`SharedBatchOpenOutput`] ensuring forged colliding `group_id` or duplicate-index shards never
+/// suppress valid `0x06` revocation checkpoints or `0x05` deltas, or [`VaultError`].
 pub fn open_shared_folder_objects_isolated_with_budget(
     discovery_key: &[u8; 32],
     folder_id: &Uuid,
@@ -3405,6 +4336,16 @@ pub fn open_shared_folder_objects_isolated_with_budget(
 }
 
 /// Opens and reassembles sharded `0x05` / `0x06` shared-folder objects for `object_bytes`.
+///
+/// # Arguments
+/// * `discovery_key` - 32-byte shared-folder outer discovery key.
+/// * `folder_id` - Expected shared folder [`Uuid`].
+/// * `object_bytes` - Uniform blind-pool frame length (`524,288` in `v1`).
+/// * `frames` - Strict-mode [`CloudSyncFrame`] slice where any tampered shard fails the call.
+///
+/// # Returns
+/// Vector of complete [`SharedSyncObject`] bundles (omitting incomplete in-flight multi-shard groups),
+/// or [`VaultError::AuthenticationFailed`] / [`VaultError::UpdateRequired`].
 pub fn open_shared_folder_objects(
     discovery_key: &[u8; 32],
     folder_id: &Uuid,

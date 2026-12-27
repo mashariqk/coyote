@@ -1,6 +1,24 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Build-time asset validator and Tauri code generator for `coyote-desktop`.
+//!
+//! Registers Cargo rerun triggers for `icons/icon.png`, `icons/icon.ico`, and `icons/icon.icns`,
+//! verifies that all three platform bundle icon containers satisfy their magic headers and that
+//! `icons/icon.png` is an 8-bit RGBA square PNG within `32..=1024` pixels, and then invokes
+//! `tauri_build::build()` to emit Tauri v2 capability and context metadata.
+
+/// Validates cross-platform desktop application icon assets and invokes `tauri_build::build()`.
+///
+/// Ensures corrupted, missing, or non-RGBA bundle icons fail the Cargo build deterministically
+/// before packaging macOS `.dmg`, Windows `.msi`/`.exe`, or Linux `.deb` artifacts.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// * `()` after emitting `cargo:rerun-if-changed` directives and Tauri build metadata; panics at
+///   compile time if any required icon asset is missing or malformed.
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.png");
     println!("cargo:rerun-if-changed=icons/icon.ico");

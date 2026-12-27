@@ -1,17 +1,29 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Headless `coyote` command-line interface, interactive TTY secret prompting, hardware-token
-//! enrollment, and profile-backed Vault Data Folder management.
+//! Thin `coyote` TTY command-line client for profile-backed Vault Data Folder management,
+//! zero-argument-leak interactive secret entry, hardware-token enrollment, and authenticated
+//! `coyoted` IPC delegation.
 //!
-//! Architecture & CLI hygiene invariants:
-//! - Every vault is initialized against a mandatory Vault Data Folder (`coyote init --data-dir <DIR>`),
-//!   storing its local SQLite `.vault` cache privately inside `state_dir/vaults/<profile_id>.vault`
-//!   and tracking profiles in `state_dir/profiles.json`.
-//! - Passwords, Distress PINs, FIDO2 PINs, and `CYQ1` recovery codes are never accepted via argv or
-//!   environment variables; interactive commands read via `rpassword` on echo-disabled TTYs.
-//! - Every human and YubiKey slot permanently requires the 512-bit (`.key`) Device Key, and `.key`
-//!   paths resolving inside any Vault Data Folder are strictly rejected.
+//! Architectural purpose & zero-argument-leak CLI workflow:
+//! - Coordinates both live `coyoted` local AEAD IPC execution (delegating mutations, queries,
+//!   `.1pux` archive imports, `Lookout` audits, and vault exports when the daemon holds the active
+//!   profile or is invoked directly) and standalone `.vault` SQLite cache + `BlindSyncPool`
+//!   operations when `coyoted` is offline or locked.
+//! - Never accepts Master Passwords, entry secrets, hidden custom fields, Distress PINs, FIDO2
+//!   PINs, `.kdbx` passwords, or `CYQ1` recovery codes via `argv` or environment variables; secrets
+//!   are prompted on echo-disabled TTYs via `rpassword` or read from bounded zeroizing `stdin`
+//!   streams (`--stdin`, `--fido2-pin-stdin`), while terminal output scrubs ANSI/OSC-52 control and
+//!   bidirectional spoofing characters.
+//! - Binds every vault profile in `state_dir/profiles.json` to a mandatory user-selected Vault Data
+//!   Folder (`<data_dir>`), stores private `.vault` caches under `state_dir/vaults/<profile_id>.vault`,
+//!   enforces a permanent 512-bit (`.key`) Device Key (in the OS keychain or a `0600` file outside
+//!   every Vault Data Folder), and flushes standalone deltas plus quantized `512 KiB` decoy chaff.
+//! - Preserves coercion, Velocity Guard, and Step-Up invariants across standalone and IPC paths:
+//!   evaluates pre-authentication Emergency Distress PIN verifiers before normal slot unlock,
+//!   cold-locks any soft-locked `coyoted` capsule before standalone credential/slot/recovery/Distress
+//!   mutations, requires explicit `StepUpAuth` for `Lookout`, exports, and shared-folder transitions,
+//!   and disables Unix core dumps before parsing arguments.
 
 #![cfg_attr(
     not(test),
@@ -101,6 +113,7 @@ const UPDATE_REQUIRED_BANNER: &str =
 const DATA_DIR_GUIDANCE: &str = "Choose a Vault Data Folder. Pick a folder inside iCloud Drive, Dropbox, OneDrive, Syncthing, or a network drive to sync across devices and back up automatically, or pick a local folder for single-device storage.";
 const FIDO2_RP_ID: &str = "coyote.local";
 
+/// Top-level `coyote` command-line parser and global vault selection options.
 #[derive(Debug, Parser)]
 #[command(
     name = "coyote",
@@ -135,18 +148,32 @@ struct Cli {
     command: Command,
 }
 
+/// Vault item category selector accepted by CLI item creation, update, and filter flags.
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 enum ItemTypeArg {
+    /// Website, application, or service login credential.
     #[default]
     Login,
+    /// Encrypted free-form note without structured login fields.
     SecureNote,
+    /// Credit, debit, or payment card record.
     PaymentCard,
+    /// Personal identity, address, and government ID record.
     Identity,
+    /// OpenSSH public and private keypair credential.
     SshKey,
+    /// API token or machine access key with optional scope and expiry.
     ApiCredential,
 }
 
 impl ItemTypeArg {
+    /// Maps the CLI item-type flag variant to its `coyote_vault_core::envelope::ItemType` counterpart.
+    ///
+    /// # Arguments
+    /// * `self` - Parsed CLI item-type variant.
+    ///
+    /// # Returns
+    /// The corresponding `ItemType` stored in encrypted `VaultRecord` envelopes.
     fn core(self) -> ItemType {
         match self {
             Self::Login => ItemType::Login,
@@ -159,15 +186,26 @@ impl ItemTypeArg {
     }
 }
 
+/// OpenSSH key generation algorithm selector for `coyote add --generate-ssh-key`.
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 enum SshKeyAlgorithmArg {
+    /// Ed25519 signing keypair (`ssh-ed25519`).
     #[default]
     Ed25519,
+    /// NIST P-256 ECDSA keypair (`ecdsa-sha2-nistp256`).
     EcdsaP256,
+    /// NIST P-384 ECDSA keypair (`ecdsa-sha2-nistp384`).
     EcdsaP384,
 }
 
 impl SshKeyAlgorithmArg {
+    /// Converts the CLI SSH algorithm flag into `coyote_vault_core::ssh::SshKeyAlgorithm`.
+    ///
+    /// # Arguments
+    /// * `self` - Parsed CLI SSH key algorithm variant.
+    ///
+    /// # Returns
+    /// The core `SshKeyAlgorithm` enum value used by `generate_openssh_keypair`.
     fn core(self) -> coyote_vault_core::ssh::SshKeyAlgorithm {
         match self {
             Self::Ed25519 => coyote_vault_core::ssh::SshKeyAlgorithm::Ed25519,
@@ -177,15 +215,26 @@ impl SshKeyAlgorithmArg {
     }
 }
 
+/// Output archive format selector for `coyote export`.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ExportFormatArg {
+    /// Unencrypted 1Password `.1pux` archive including items, folders, and attachments.
     #[value(name = "1pux")]
     OnePux,
+    /// Encrypted KeePass `.kdbx` v4.0 database protected by an export password.
     Kdbx,
+    /// Unencrypted `.csv` credential table (excludes attachments and password history).
     Csv,
 }
 
 impl ExportFormatArg {
+    /// Converts the CLI export format argument into the daemon/exporter `ExportFormat` enum.
+    ///
+    /// # Arguments
+    /// * `self` - Parsed CLI export format variant.
+    ///
+    /// # Returns
+    /// The matching `coyote_vault_daemon::ExportFormat` value.
     fn into_daemon(self) -> ExportFormat {
         match self {
             Self::OnePux => ExportFormat::OnePux,
@@ -195,6 +244,7 @@ impl ExportFormatArg {
     }
 }
 
+/// Structured item detail flags and custom-field arguments shared by `coyote add` and `coyote update`.
 #[derive(Debug, Default, Args)]
 struct RichItemOptions {
     #[arg(long)]
@@ -253,10 +303,14 @@ struct RichItemOptions {
     prompt_secrets: bool,
 }
 
+/// Primary subcommands supported by the `coyote` CLI.
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Print third-party open-source attribution notices.
     Notice,
+    /// List registered local vault profiles and their Vault Data Folders.
     Profiles,
+    /// Create a new vault backed by a Vault Data Folder.
     #[command(
         about = "Create a new vault backed by a Vault Data Folder",
         long_about = DATA_DIR_GUIDANCE
@@ -281,6 +335,7 @@ enum Command {
         #[arg(long, conflicts_with = "yubikey_slot")]
         yubikey_fido2: bool,
     },
+    /// Connect an existing Vault Data Folder or recover this device with `CYQ1` and Master Password.
     #[command(
         about = "Connect an existing Vault Data Folder or recover this device with CYQ1 + Master Password"
     )]
@@ -298,10 +353,12 @@ enum Command {
         #[arg(long)]
         stdin: bool,
     },
+    /// Generate or back up 512-bit Device Keys and export `CYQ1` recovery sheets.
     Keyfile {
         #[command(subcommand)]
         command: KeyfileCommand,
     },
+    /// Import entries and attachments from a KeePass or KeePassXC `.kdbx` archive.
     ImportKdbx {
         kdbx_path: PathBuf,
         #[arg(long)]
@@ -311,6 +368,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Import items, folders, links, and attachments from an unencrypted 1Password `.1pux` export.
     #[command(name = "import-1pux")]
     Import1Pux {
         input_path: PathBuf,
@@ -323,38 +381,47 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// List, add, or revoke vault unlock slots.
     Slot {
         #[command(subcommand)]
         command: SlotCommand,
     },
+    /// Synchronize or compact the blind sync pool in the Vault Data Folder.
     Sync {
         #[command(subcommand)]
         command: Option<SyncCommand>,
     },
+    /// Manage post-quantum shared folders, member invites, revocations, and sync bundles.
     Folder {
         #[command(subcommand)]
         command: FolderCommand,
     },
+    /// Create, list, rename, or delete private personal folders.
     PersonalFolder {
         #[command(subcommand)]
         command: PersonalFolderCommand,
     },
+    /// Store, inspect, update, save, or delete encrypted vault files and attachments.
     File {
         #[command(subcommand)]
         command: FileCommand,
     },
+    /// Check status, enroll, test unlock, or revoke device biometric split-secret slots.
     Biometric {
         #[command(subcommand)]
         command: BiometricCommand,
     },
+    /// Configure, verify, inspect, or clear the local Emergency Distress PIN.
     Distress {
         #[command(subcommand)]
         command: DistressCommand,
     },
+    /// Start, stop, lock, unlock, and query the local `coyoted` background daemon.
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    /// Add a new encrypted item to the vault.
     Add {
         #[arg(long)]
         title: String,
@@ -381,6 +448,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = SshKeyAlgorithmArg::Ed25519)]
         ssh_key_type: SshKeyAlgorithmArg,
     },
+    /// Update fields, secrets, folders, tags, or links on an existing vault item.
     Update {
         id: Uuid,
         #[arg(long)]
@@ -418,12 +486,14 @@ enum Command {
         #[arg(long = "link-field")]
         link_fields: Vec<String>,
     },
+    /// List non-trashed vault item summaries with optional folder or item-type filters.
     List {
         #[arg(long)]
         folder: Option<Uuid>,
         #[arg(long)]
         item_type: Option<ItemTypeArg>,
     },
+    /// Display an encrypted vault item, redacting secrets unless `--reveal` or `--password-only` is set.
     Get {
         id: Uuid,
         #[arg(long)]
@@ -431,11 +501,13 @@ enum Command {
         #[arg(long, conflicts_with = "reveal")]
         password_only: bool,
     },
+    /// Generate the current TOTP verification code for a vault item.
     Totp {
         id: Uuid,
         #[arg(long)]
         code_only: bool,
     },
+    /// Inspect or clear previous passwords recorded in an item's password history.
     History {
         id: Uuid,
         #[arg(long)]
@@ -443,21 +515,26 @@ enum Command {
         #[arg(long, conflicts_with = "reveal")]
         clear: bool,
     },
-    Delete {
-        id: Uuid,
-    },
+    /// Permanently delete a vault item immediately.
+    Delete { id: Uuid },
+    /// Move items to Trash, list trashed records, restore items, or empty Trash.
     Trash {
         #[command(subcommand)]
         command: TrashCommand,
     },
+    /// Rotate the active unlock slot's Master Password while keeping the printed `CYQ1` kit valid.
     RotatePassword,
+    /// Display the vault's immutable `CYQ1` Recovery Kit QR code and grouped text key.
     RecoveryKit,
+    /// Rotate the `CYQ1` Recovery Kit seed and migrate the Vault Data Folder to a new blind sync channel.
     RotateRecoveryKit,
+    /// Run a step-up authenticated full-vault Lookout security scan.
     #[command(about = "Run a step-up authenticated full-vault Lookout security scan")]
     Lookout {
         #[arg(long)]
         biometric: bool,
     },
+    /// Export the full vault in 1Password (`.1pux`), KeePass (`.kdbx`), or CSV (`.csv`) format.
     #[command(
         about = "Export the full vault in 1Password (.1pux), KeePass (.kdbx), or CSV (.csv) format"
     )]
@@ -471,29 +548,37 @@ enum Command {
         #[arg(long)]
         biometric: bool,
     },
+    /// Export this vault's authenticated hybrid post-quantum recipient public key bundle as JSON.
     ExportPubkey {
         #[arg(long)]
         out: Option<PathBuf>,
     },
 }
 
+/// Subcommands for managing encrypted Trash items and files.
 #[derive(Debug, Subcommand)]
 enum TrashCommand {
+    /// List all items and files currently in Trash.
     List,
+    /// Move an item into Trash by UUID.
     Item { id: Uuid },
+    /// Restore a trashed item back to active vault listings.
     Restore { id: Uuid },
+    /// Permanently purge all items and files currently in Trash.
     Empty,
 }
 
+/// Subcommands for generating and backing up Device Keys and `CYQ1` recovery kits.
 #[derive(Debug, Subcommand)]
 enum KeyfileCommand {
-    Generate {
-        path: PathBuf,
-    },
+    /// Generate a new 512-bit Device Key file outside any Vault Data Folder.
+    Generate { path: PathBuf },
+    /// Export a verified `.key` backup copy of the active Device Key.
     ExportBackup {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Render or save the vault's immutable `CYQ1` Recovery Kit QR sheet.
     QrExport {
         #[arg(long)]
         out: Option<PathBuf>,
@@ -502,17 +587,25 @@ enum KeyfileCommand {
     },
 }
 
+/// Subcommands for organizing items with private personal folders.
 #[derive(Debug, Subcommand)]
 enum PersonalFolderCommand {
+    /// Create a new personal folder.
     Create { name: String },
+    /// List all personal folders in the vault.
     List,
+    /// Rename an existing personal folder.
     Rename { folder_id: Uuid, name: String },
+    /// Delete a personal folder and safely unfile its items.
     Delete { folder_id: Uuid },
 }
 
+/// Subcommands for inspecting, enrolling, and revoking vault unlock slots.
 #[derive(Debug, Subcommand)]
 enum SlotCommand {
+    /// List enrolled unlock slots and their required authentication factors.
     List,
+    /// Enroll an additional human or YubiKey-protected unlock slot.
     Add {
         #[arg(long, default_value = "backup")]
         label: String,
@@ -529,6 +622,7 @@ enum SlotCommand {
         #[arg(long, conflicts_with_all = ["yubikey_slot", "new_yubikey_serial"])]
         yubikey_fido2: bool,
     },
+    /// Revoke an unlock slot while preserving at least one human unlock slot.
     Revoke {
         slot_id: Uuid,
         #[arg(long)]
@@ -536,19 +630,26 @@ enum SlotCommand {
     },
 }
 
+/// Subcommands for synchronizing and compacting the Vault Data Folder blind pool.
 #[derive(Debug, Subcommand)]
 enum SyncCommand {
+    /// Merge peer sync frames and flush pending local deltas to the Vault Data Folder.
     Now,
+    /// Compact superseded sync shards, rotate the Setup Capsule, and churn local decoy chaff.
     Compact,
 }
 
+/// Subcommands for hybrid post-quantum shared folders and member key management.
 #[derive(Debug, Subcommand)]
 enum FolderCommand {
+    /// Create a new shared folder owned by this vault.
     Create {
         #[arg(long)]
         name: String,
     },
+    /// List shared folders, key epochs, and member counts.
     List,
+    /// Seal a post-quantum shared-folder invitation for a recipient public key bundle.
     Invite {
         folder_id: Uuid,
         #[arg(long)]
@@ -558,9 +659,9 @@ enum FolderCommand {
         #[arg(long)]
         out: PathBuf,
     },
-    Accept {
-        path: PathBuf,
-    },
+    /// Accept an encrypted shared-folder invitation file.
+    Accept { path: PathBuf },
+    /// Revoke a member by public-key fingerprint, rotate the folder key epoch, and write a sync bundle.
     RevokeMember {
         folder_id: Uuid,
         #[arg(long)]
@@ -568,14 +669,15 @@ enum FolderCommand {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Export an encrypted shared-folder sync bundle to a JSON file.
     SyncOut {
         folder_id: Uuid,
         #[arg(long)]
         out: PathBuf,
     },
-    SyncIn {
-        path: PathBuf,
-    },
+    /// Merge an encrypted shared-folder sync bundle file into the local vault.
+    SyncIn { path: PathBuf },
+    /// Synchronize a shared folder through the blind sync pool directory.
     SyncDir {
         folder_id: Uuid,
         #[arg(long)]
@@ -583,8 +685,10 @@ enum FolderCommand {
     },
 }
 
+/// Subcommands for adding, listing, saving, updating, replacing, and deleting encrypted vault files.
 #[derive(Debug, Subcommand)]
 enum FileCommand {
+    /// Encrypt and add a file (up to `12 MiB`) to the vault or attach it to an item.
     Add {
         input: PathBuf,
         #[arg(long)]
@@ -598,20 +702,22 @@ enum FileCommand {
         #[arg(long)]
         attach: Option<Uuid>,
     },
+    /// List non-trashed encrypted files with optional folder or parent-item filters.
     List {
         #[arg(long)]
         folder: Option<Uuid>,
         #[arg(long)]
         attached_to: Option<Uuid>,
     },
-    Info {
-        file_id: Uuid,
-    },
+    /// Display metadata for an encrypted vault file without writing its contents to disk.
+    Info { file_id: Uuid },
+    /// Decrypt, verify, and write a vault file to a new destination path.
     Save {
         file_id: Uuid,
         #[arg(long)]
         out: PathBuf,
     },
+    /// Update filename, MIME type, notes, attachment parent, or shared folder on a vault file.
     Update {
         file_id: Uuid,
         #[arg(long)]
@@ -631,6 +737,7 @@ enum FileCommand {
         #[arg(long)]
         clear_folder: bool,
     },
+    /// Replace the encrypted binary payload of an existing vault file.
     Replace {
         file_id: Uuid,
         input: PathBuf,
@@ -639,14 +746,16 @@ enum FileCommand {
         #[arg(long)]
         mime: Option<String>,
     },
-    Delete {
-        file_id: Uuid,
-    },
+    /// Permanently delete an encrypted file from the vault.
+    Delete { file_id: Uuid },
 }
 
+/// Subcommands for device biometric split-secret slot enrollment and management.
 #[derive(Debug, Subcommand)]
 enum BiometricCommand {
+    /// Display platform biometric backend availability and factor directory status.
     Status,
+    /// Enroll a biometric split-secret unlock slot on this device.
     Enroll {
         #[arg(long, default_value = "this-device")]
         label: String,
@@ -655,7 +764,9 @@ enum BiometricCommand {
         #[arg(long, conflicts_with = "yubikey_slot")]
         yubikey_fido2: bool,
     },
+    /// Test unlocking the selected vault profile via an enrolled biometric slot.
     Unlock,
+    /// Revoke an enrolled biometric unlock slot and wipe its local split secrets.
     Revoke {
         slot_id: Uuid,
         #[arg(long)]
@@ -663,16 +774,23 @@ enum BiometricCommand {
     },
 }
 
+/// Subcommands for local Emergency Distress PIN management and non-destructive verification.
 #[derive(Debug, Subcommand)]
 enum DistressCommand {
+    /// Report whether an Emergency Distress PIN is configured for the selected vault.
     Status,
+    /// Set or replace the keychain-peppered Argon2id Emergency Distress PIN verifier.
     Set,
+    /// Non-destructively test whether a candidate PIN matches the active Distress PIN enrollment.
     Verify,
+    /// Remove the configured Emergency Distress PIN verifier for the selected vault.
     Clear,
 }
 
+/// Subcommands for controlling and querying the local `coyoted` IPC daemon.
 #[derive(Debug, Subcommand)]
 enum DaemonCommand {
+    /// Start the `coyoted` daemon in the background or foreground.
     Start {
         #[arg(long)]
         foreground: bool,
@@ -683,27 +801,34 @@ enum DaemonCommand {
         #[arg(long)]
         no_soft_biometric: bool,
     },
+    /// Query `coyoted` session lock posture, active profile, and security advisories.
     Status,
+    /// List registered vault profiles reported by `coyoted`.
     Profiles,
+    /// Unlock a vault profile inside `coyoted` using human/YubiKey factors or biometrics.
     Unlock {
         #[arg(long)]
         biometric: bool,
         #[arg(long)]
         yubikey_fido2: bool,
     },
+    /// Soft-lock, cold-lock, or force-password-lock the active `coyoted` session.
     Lock {
         #[arg(long)]
         hard: bool,
         #[arg(long)]
         require_password: bool,
     },
+    /// Shut down the running `coyoted` daemon cleanly.
     Stop,
+    /// List active vault items from an unlocked `coyoted` session over IPC.
     List {
         #[arg(long)]
         folder: Option<Uuid>,
         #[arg(long)]
         item_type: Option<ItemTypeArg>,
     },
+    /// Fetch and display a single item from an unlocked `coyoted` session over IPC.
     Get {
         id: Uuid,
         #[arg(long)]
@@ -711,6 +836,7 @@ enum DaemonCommand {
         #[arg(long, conflicts_with = "reveal")]
         password_only: bool,
     },
+    /// Generate a TOTP verification code through an unlocked `coyoted` session.
     Totp {
         id: Uuid,
         #[arg(long)]
@@ -718,6 +844,7 @@ enum DaemonCommand {
     },
 }
 
+/// Borrowed parameters describing a new human or YubiKey-bound unlock slot for `coyote slot add`.
 struct NewSlotOptions<'a> {
     label: &'a str,
     new_key_files: &'a [PathBuf],
@@ -728,6 +855,7 @@ struct NewSlotOptions<'a> {
     yubikey_fido2: bool,
 }
 
+/// Unlocked standalone CLI vault session holding verified factors for subsequent slot or sync operations.
 struct Session {
     vault: Vault,
     profile: VaultProfileEntry,
@@ -737,6 +865,15 @@ struct Session {
     hardware_provider: Option<SystemHardwareProvider>,
 }
 
+/// Entry point for the `coyote` binary: suppresses core dumps, parses CLI flags, dispatches the
+/// requested command, and formats anti-harvesting cold-lock or format-upgrade alerts on error.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(())` when the subcommand completes cleanly, or an `anyhow::Error` (after emitting any
+/// required security or upgrade banner to `stderr`) when execution fails.
 fn main() -> anyhow::Result<()> {
     disable_core_dumps()?;
     let cli = Cli::parse();
@@ -764,6 +901,15 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Dispatches the parsed top-level `Cli` command to either an unlocked `coyoted` daemon over IPC
+/// or a standalone `.vault` session backed by the selected profile's Vault Data Folder.
+///
+/// # Arguments
+/// * `cli` - Parsed global flags and subcommand selection.
+///
+/// # Returns
+/// `Ok(())` after executing and flushing the requested subcommand, or an `anyhow::Error` on
+/// validation, authentication, filesystem, sync, or IPC failure.
 fn run_cli(cli: &Cli) -> anyhow::Result<()> {
     match &cli.command {
         Command::Notice => {
@@ -1241,6 +1387,15 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
     }
 }
 
+/// Loads `profiles.json` from the CLI state directory and prints every registered vault profile
+/// in recency order with terminal-sanitized display names and Vault Data Folder paths.
+///
+/// # Arguments
+/// * `cli` - Parsed CLI flags providing an optional `--state-dir` override.
+///
+/// # Returns
+/// `Ok(())` after printing the profile table, or an `anyhow::Error` if the state directory or
+/// registry cannot be loaded.
 fn list_cli_profiles(cli: &Cli) -> anyhow::Result<()> {
     let state_dir = cli_sync_state_dir(cli)?;
     let registry = VaultProfileRegistry::load(&state_dir)?;
@@ -1256,6 +1411,15 @@ fn list_cli_profiles(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolves the target `VaultProfileEntry` from `--profile`, `--cache-path`, or the most recently
+/// opened entry in `profiles.json`, applying any explicit `--cache-path` override.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments containing profile and cache overrides.
+///
+/// # Returns
+/// `Ok(VaultProfileEntry)` for the selected profile, or an `anyhow::Error` if no profile is
+/// registered or the selector matches nothing.
 fn resolve_cli_profile(cli: &Cli) -> anyhow::Result<VaultProfileEntry> {
     let state_dir = cli_sync_state_dir(cli)?;
     let registry = VaultProfileRegistry::load(&state_dir)?;
@@ -1287,6 +1451,17 @@ fn resolve_cli_profile(cli: &Cli) -> anyhow::Result<VaultProfileEntry> {
     Ok(entry)
 }
 
+/// Executes `coyote distress` subcommands (`status`, `set`, `verify`, `clear`), delegating
+/// non-destructive verification to an unlocked `coyoted` session when available and refusing
+/// standalone Distress mutations while `coyoted` holds the profile unlocked.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI flags for profile, keyfile, runtime, and state-directory resolution.
+/// * `command` - Requested `DistressCommand` action.
+///
+/// # Returns
+/// `Ok(())` on success (or exits with status `1` on a `Verify` mismatch), or an `anyhow::Error`
+/// if TTY PIN prompting, unlock verification, or Distress artifact updates fail.
 fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> {
     if matches!(command, DistressCommand::Verify)
         && let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)?
@@ -1382,6 +1557,16 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Executes `coyote biometric` subcommands (`status`, `enroll`, `unlock`, `revoke`) against the
+/// platform `SystemBiometricProvider` while cold-locking any soft-locked daemon session on mutations.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI flags for profile, hardware serial, target slot, and state directory.
+/// * `command` - Requested `BiometricCommand` subcommand.
+///
+/// # Returns
+/// `Ok(())` when the biometric query, enrollment, test unlock, or revocation succeeds, or an
+/// `anyhow::Error` on invalid labels, active unlocked `coyoted` conflict, or auth failure.
 fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()> {
     let state_dir = cli_sync_state_dir(cli)?;
     if state_dir.symlink_metadata().is_ok() && !state_dir.is_dir() {
@@ -1497,6 +1682,16 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
     }
 }
 
+/// Executes `coyote daemon` subcommands to spawn `coyoted` (waiting for its authenticated runtime
+/// capability) or to query, unlock, lock, stop, and read items/TOTP codes over local AEAD IPC.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options supplying runtime/state directory, profile, and hardware flags.
+/// * `command` - Requested `DaemonCommand` variant.
+///
+/// # Returns
+/// `Ok(())` when the daemon lifecycle action or IPC request completes, or an `anyhow::Error` if
+/// bounds fail, `coyoted` fails readiness, or the IPC request returns an error.
 fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
     let runtime_dir = cli
         .runtime_dir
@@ -1847,6 +2042,14 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
     }
 }
 
+/// Normalizes all user-supplied `--key-file` paths into absolute filesystem paths before sending
+/// them to `coyoted`, which may run with a different working directory.
+///
+/// # Arguments
+/// * `cli` - Parsed CLI flags containing zero or more `--key-file` paths.
+///
+/// # Returns
+/// A `Vec<PathBuf>` of canonicalized or current-directory-joined absolute `.key` paths.
 fn daemon_keyfile_paths(cli: &Cli) -> Vec<PathBuf> {
     cli.key_file
         .iter()
@@ -1854,6 +2057,14 @@ fn daemon_keyfile_paths(cli: &Cli) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Constructs a `SystemKeychainProvider` rooted at the CLI's resolved `state_dir`.
+///
+/// # Arguments
+/// * `cli` - Parsed CLI flags providing an optional `--state-dir` override.
+///
+/// # Returns
+/// `Ok(SystemKeychainProvider)` for the active state directory, or an `anyhow::Error` if the
+/// platform default state directory cannot be determined.
 fn system_keychain(cli: &Cli) -> anyhow::Result<SystemKeychainProvider> {
     let state_dir = cli
         .state_dir
@@ -1863,6 +2074,16 @@ fn system_keychain(cli: &Cli) -> anyhow::Result<SystemKeychainProvider> {
     Ok(SystemKeychainProvider::new(state_dir))
 }
 
+/// Resolves the default per-profile `.key` file under `state_dir/keys/<profile_id>.key` when no
+/// explicit `--key-file` flags were supplied and the default file exists on disk.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `profile_id` - Optional target profile UUID; falls back to the most recent registered profile when `None`.
+///
+/// # Returns
+/// `Some(PathBuf)` pointing to the existing default `.key` file, or `None` when explicit keyfiles
+/// were passed, no profile exists, or the profile uses OS keychain storage.
 fn daemon_default_keyfile_path(cli: &Cli, profile_id: Option<Uuid>) -> Option<PathBuf> {
     if !cli.key_file.is_empty() {
         return None;
@@ -1877,6 +2098,14 @@ fn daemon_default_keyfile_path(cli: &Cli, profile_id: Option<Uuid>) -> Option<Pa
     path.is_file().then_some(path)
 }
 
+/// Converts `path` into an absolute `PathBuf`, preferring `fs::canonicalize` when `path` exists
+/// and falling back to joining relative paths against `std::env::current_dir()`.
+///
+/// # Arguments
+/// * `path` - Relative or absolute filesystem path to normalize.
+///
+/// # Returns
+/// An absolute `PathBuf` suitable for cross-process daemon IPC requests.
 fn absolute_path(path: &Path) -> PathBuf {
     if let Ok(canonical) = fs::canonicalize(path) {
         return canonical;
@@ -1889,6 +2118,15 @@ fn absolute_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Verifies that a candidate `coyoted` binary path is a regular non-symlink file and, on Unix,
+/// is neither group-writable nor world-writable (`mode & 0o022 == 0`).
+///
+/// # Arguments
+/// * `path` - Candidate filesystem path to the `coyoted` executable.
+///
+/// # Returns
+/// `Ok(())` when the executable metadata is safe to spawn, or an `anyhow::Error` if missing, a
+/// symlink, not a regular file, or writable by other users.
 fn validate_daemon_executable(path: &Path) -> anyhow::Result<()> {
     let link_meta = fs::symlink_metadata(path)
         .with_context(|| format!("cannot inspect coyoted binary {}", path.display()))?;
@@ -1911,6 +2149,15 @@ fn validate_daemon_executable(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Locates and validates the `coyoted` daemon binary from `COYOTED_BIN` (if set) or as a sibling
+/// executable next to the running `coyote` binary.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(PathBuf)` pointing to a permission-validated `coyoted` binary, or an `anyhow::Error` if
+/// missing or fails executable permission checks.
 fn locate_coyoted() -> anyhow::Result<PathBuf> {
     if let Some(path) = std::env::var_os("COYOTED_BIN").map(PathBuf::from) {
         validate_daemon_executable(&path)?;
@@ -1934,6 +2181,17 @@ fn locate_coyoted() -> anyhow::Result<PathBuf> {
     }
 }
 
+/// Executes `coyote file` subcommands (`add`, `list`, `info`, `save`, `update`, `replace`,
+/// `delete`), delegating mutations and verified saves to an unlocked `coyoted` session when active
+/// (with `StepUpAuth` when moving a personal file into a shared folder) or running standalone.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `command` - Requested `FileCommand` action.
+///
+/// # Returns
+/// `Ok(())` once the file operation and any blind-pool sync flush succeed, or an `anyhow::Error`
+/// on invalid metadata, protected-path overlap, missing targets, or vault/IPC errors.
 fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
     match command {
         FileCommand::Add {
@@ -2234,6 +2492,16 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
     }
 }
 
+/// Validates and canonicalizes a Vault Data Folder or shared-folder sync directory, confirming
+/// strict disjointness from the CLI's `state_dir` and `runtime_dir`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options providing optional state/runtime directory overrides.
+/// * `directory` - Candidate sync pool root directory to validate.
+///
+/// # Returns
+/// `Ok(PathBuf)` with the canonical isolated directory path, or an `anyhow::Error` if `directory`
+/// is missing, invalid, or overlaps `state_dir` or `runtime_dir`.
 fn validate_sync_root_cli(cli: &Cli, directory: &Path) -> anyhow::Result<PathBuf> {
     let state_dir = cli_sync_state_dir(cli)?;
     let runtime_dir = cli
@@ -2249,12 +2517,29 @@ fn validate_sync_root_cli(cli: &Cli, directory: &Path) -> anyhow::Result<PathBuf
     )?)
 }
 
+/// Drains any deferred post-commit SQLite maintenance warning from `vault` and prints a non-secret
+/// diagnostic line to `stderr`.
+///
+/// # Arguments
+/// * `vault` - Mutable reference to the open `Vault` whose warning slot is checked and cleared.
+///
+/// # Returns
+/// `()` after emitting any pending post-commit maintenance warning.
 fn drain_cli_vault_warning(vault: &mut Vault) {
     if let Some(warning) = vault.take_maintenance_warning() {
         eprintln!("Warning: committed locally; post-commit maintenance deferred ({warning})");
     }
 }
 
+/// Flushes committed local SQLite mutations to the profile's Vault Data Folder blind sync pool,
+/// downgrading post-commit transport errors to `stderr` warnings so local commits remain durable.
+///
+/// # Arguments
+/// * `session` - Mutable standalone CLI `Session` holding the open `Vault` and profile `data_dir`.
+///
+/// # Returns
+/// `Ok(())` after flushing (or logging that sync was deferred until `coyote sync`) and draining
+/// post-commit SQLite maintenance warnings.
 fn flush_cli_mutation_to_data_dir(session: &mut Session) -> anyhow::Result<()> {
     drain_cli_vault_warning(&mut session.vault);
     if let Err(error) = flush_cli_mutation_to_data_dir_inner(session) {
@@ -2266,6 +2551,15 @@ fn flush_cli_mutation_to_data_dir(session: &mut Session) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Exports any pending Setup Capsule rotation, CAS file blobs, and delta frames from `session.vault`
+/// into the profile's `BlindSyncPool` and re-quantizes the `512 KiB` pool with decoy chaff.
+///
+/// # Arguments
+/// * `session` - Mutable standalone CLI `Session` whose pending sync deltas are published.
+///
+/// # Returns
+/// `Ok(())` when all pending capsules, blobs, deltas, and decoy-chaff quantizations commit cleanly,
+/// or an `anyhow::Error` on filesystem or sync-state failure.
 fn flush_cli_mutation_to_data_dir_inner(session: &mut Session) -> anyhow::Result<()> {
     let transport = BlindSyncPool::new(session.profile.data_dir.clone())?;
     let state = session.vault.sync_state()?;
@@ -2300,6 +2594,18 @@ fn flush_cli_mutation_to_data_dir_inner(session: &mut Session) -> anyhow::Result
     Ok(())
 }
 
+/// Synchronizes a single shared folder against `root`'s `BlindSyncPool`, merging authenticated
+/// peer bundles in epoch order under memory-budgeted batches, publishing the local shared bundle,
+/// and quantizing the shared channel's `512 KiB` object count.
+///
+/// # Arguments
+/// * `session` - Mutable standalone CLI `Session` holding the unlocked `Vault`.
+/// * `root` - Validated filesystem path to the sync pool directory.
+/// * `folder_id` - UUID of the shared folder to synchronize.
+///
+/// # Returns
+/// `Ok(())` after merging peer bundles, writing updated shared frames, quantizing chaff, and
+/// printing merge statistics, or an `anyhow::Error` on fatal vault or I/O errors.
 fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> anyhow::Result<()> {
     let transport = BlindSyncPool::new(root.to_path_buf())?;
     let object_bytes = session.vault.shared_folder_object_bytes(&folder_id)?;
@@ -2415,6 +2721,18 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
     Ok(())
 }
 
+/// Synchronizes either the personal blind sync pool (`folder_id == None`) or a specific shared
+/// folder (`folder_id == Some(...)`), delegating to `coyoted` over IPC when the profile is already
+/// unlocked in the daemon.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `directory` - Optional explicit directory override (used by `coyote folder sync-dir --dir`).
+/// * `folder_id` - Optional shared-folder UUID; `None` synchronizes the personal Vault Data Folder.
+///
+/// # Returns
+/// `Ok(())` after completing the sync pass and printing inserted/merged/unchanged counts, or an
+/// `anyhow::Error` on path isolation, unlock, IPC, or sync failure.
 fn sync_directory(
     cli: &Cli,
     directory: Option<&Path>,
@@ -2455,6 +2773,14 @@ fn sync_directory(
     }
 }
 
+/// Resolves the private Coyote `state_dir` from `--state-dir` or the platform default location.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+///
+/// # Returns
+/// `Ok(PathBuf)` pointing to the private state directory, or an `anyhow::Error` if the platform
+/// state directory cannot be determined.
 fn cli_sync_state_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
     Ok(cli
         .state_dir
@@ -2463,6 +2789,17 @@ fn cli_sync_state_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
         .unwrap_or_else(default_state_dir)?)
 }
 
+/// Performs a full standalone synchronization pass on the personal `BlindSyncPool` at `root`:
+/// rotates any pending Setup Capsule, merges isolated peer frames and CAS blobs, retries pending
+/// file assemblies, exports local deltas, and quantizes the `512 KiB` object pool.
+///
+/// # Arguments
+/// * `session` - Mutable standalone CLI `Session` holding the unlocked `Vault`.
+/// * `root` - Validated filesystem root of the personal Vault Data Folder.
+///
+/// # Returns
+/// `Ok(())` after merging peer changes, exporting local commits, and printing sync counters, or an
+/// `anyhow::Error` on fatal storage or transport errors.
 fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     let transport = BlindSyncPool::new(root.to_path_buf())?;
     let initial_state = session.vault.sync_state()?;
@@ -2540,6 +2877,18 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Compacts the personal `BlindSyncPool` by writing a consolidated checkpoint and rotated Setup
+/// Capsule, churning up to `SYNC_CHURN_CHAFF_COUNT` locally minted decoys, deleting superseded
+/// shards, garbage-collecting aged orphaned CAS blobs, and re-quantizing the pool.
+///
+/// # Arguments
+/// * `vault` - Mutable reference to the unlocked `Vault` being compacted.
+/// * `transport` - `BlindSyncPool` transport bound to the Vault Data Folder.
+/// * `prepared` - Optional pre-built `PendingSyncCapsule`; prepared on demand when `None`.
+///
+/// # Returns
+/// `Ok(())` once the checkpoint and rotated capsule commit and obsolete shards/blobs are pruned,
+/// or an `anyhow::Error` if export, disk writes, or SQLite commits fail.
 fn compact_cli_pool(
     vault: &mut Vault,
     transport: &BlindSyncPool,
@@ -2654,6 +3003,18 @@ fn compact_cli_pool(
     Ok(())
 }
 
+/// Renders a `CYQ1` `RecoveryQrBundle` as Unicode QR art plus grouped recovery text and either
+/// writes it to a new `0600` sheet outside all Vault Data Folders or prints it to `stdout`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options used to validate output path isolation.
+/// * `active_data_dir` - Optional active Vault Data Folder path checked against `save_kit`.
+/// * `bundle` - Sealed `CYQ1` recovery QR modules and grouped code string.
+/// * `save_kit` - Optional destination file path; when `None`, prints directly to the terminal.
+///
+/// # Returns
+/// `Ok(())` after writing or displaying the `CYQ1` sheet, or an `anyhow::Error` if `save_kit`
+/// overlaps a protected path, already exists, or QR rendering/writing fails.
 fn display_recovery_kit(
     cli: &Cli,
     active_data_dir: Option<&Path>,
@@ -2684,6 +3045,15 @@ fn display_recovery_kit(
     Ok(())
 }
 
+/// Reads up to `1 MiB` from standard input into a `Zeroizing` buffer and splits it into exactly
+/// `expected_lines` non-empty secret lines for scripted `coyote connect --stdin` flows.
+///
+/// # Arguments
+/// * `expected_lines` - Exact number of non-empty newline-delimited secret lines required.
+///
+/// # Returns
+/// `Ok(Vec<Zeroizing<String>>)` containing the stripped non-empty secret lines, or an
+/// `anyhow::Error` if `stdin` exceeds `1 MiB`, contains empty lines, or has a different line count.
 fn read_sync_stdin(expected_lines: usize) -> anyhow::Result<Vec<Zeroizing<String>>> {
     let mut input = Zeroizing::new(String::new());
     std::io::stdin()
@@ -2702,6 +3072,7 @@ fn read_sync_stdin(expected_lines: usize) -> anyhow::Result<Vec<Zeroizing<String
     Ok(lines)
 }
 
+/// Borrowed command-line options for `coyote connect` bootstrap and device recovery.
 struct ConnectCliOptions<'a> {
     data_dir: &'a Path,
     name: Option<&'a str>,
@@ -2711,6 +3082,16 @@ struct ConnectCliOptions<'a> {
     use_stdin: bool,
 }
 
+/// Atomically writes 512-bit Device Key material to `destination` via a `0600` temporary sibling
+/// file inside a private (`0700`) parent directory, zero-wiping the temp file on failure.
+///
+/// # Arguments
+/// * `destination` - Target filesystem path for the private `.key` file.
+/// * `bytes` - Raw Device Key bytes to persist.
+///
+/// # Returns
+/// `Ok(())` after atomic replacement succeeds, or an `anyhow::Error` if directory creation, temp
+/// write, or atomic rename fails.
 fn overwrite_cli_private_key(destination: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = destination.parent() {
         create_private_directory(parent)?;
@@ -2730,6 +3111,18 @@ fn overwrite_cli_private_key(destination: &Path, bytes: &[u8]) -> anyhow::Result
     result
 }
 
+/// Connects an existing Vault Data Folder to this device using the immutable `CYQ1` Recovery Kit
+/// and Master Password, minting a fresh 512-bit Device Key, bootstrapping a local `.vault` SQLite
+/// cache from the blind pool's Setup Capsule, ingesting personal and shared sync objects, and
+/// registering the profile in `profiles.json`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `options` - `ConnectCliOptions` specifying `data_dir`, profile name, `CYQ1` input source, and keychain/keyfile mode.
+///
+/// # Returns
+/// `Ok(())` when local cache bootstrap, Device Key storage, sync ingestion, and profile registration
+/// succeed (rolling back partial cache/key artifacts on error), or an `anyhow::Error` otherwise.
 fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> {
     let state_dir = cli_sync_state_dir(cli)?;
     let runtime_dir = cli
@@ -3023,6 +3416,15 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Synchronizes and compacts the active profile's Vault Data Folder blind pool and rotates its
+/// Setup Capsule, delegating to `coyoted` over IPC when the profile is currently unlocked there.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+///
+/// # Returns
+/// `Ok(())` after pool sync and capsule compaction complete, or an `anyhow::Error` on unlock,
+/// path-isolation, IPC, or compaction failure.
 fn sync_compact_cli(cli: &Cli) -> anyhow::Result<()> {
     if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
         client.request_detailed(&DaemonRequest::CompactDataDirectory)?;
@@ -3039,6 +3441,16 @@ fn sync_compact_cli(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Rotates the vault's `CYQ1` Recovery Kit seed and blind sync channel, delegating two-phase
+/// rotation and `FinalizeRecoveryKitRotation` cleanup to an unlocked `coyoted` session or running
+/// standalone after prompting for the Master Password.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+///
+/// # Returns
+/// `Ok(())` after displaying the newly minted `CYQ1` Recovery Kit and committing the new blind
+/// sync channel, or an `anyhow::Error` if human step-up verification or channel migration fails.
 fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
     if let Some((client, profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
         let credentials = collect_daemon_human_credentials(cli, &client)?;
@@ -3074,6 +3486,18 @@ fn rotate_recovery_cli(cli: &Cli) -> anyhow::Result<()> {
     rotate_recovery_standalone_with_password(cli, read_password("Master Password: ")?)
 }
 
+/// Performs standalone two-phase `CYQ1` Recovery Kit and blind-channel rotation: verifies human
+/// factors, cold-locks any soft-locked `coyoted` capsule, publishes the new channel's capsule,
+/// checkpoint, CAS blobs, and quantized chaff before committing locally, displays the new `CYQ1`
+/// kit, updates `profiles.json`, and purges the superseded blind channel.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `current_password` - Verified Master Password for the active human unlock slot.
+///
+/// # Returns
+/// `Ok(())` once the new recovery seed and blind channel are durably committed and printed (rolling
+/// back the uncommitted new channel directory on pre-commit failure), or an `anyhow::Error` otherwise.
 fn rotate_recovery_standalone_with_password(
     cli: &Cli,
     current_password: SecretString,
@@ -3188,6 +3612,15 @@ fn rotate_recovery_standalone_with_password(
     Ok(())
 }
 
+/// Dispatches `coyote sync` subcommands, defaulting to `SyncCommand::Now` when invoked without a
+/// nested subcommand.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `command` - Optional nested `SyncCommand` (`Now` or `Compact`).
+///
+/// # Returns
+/// `Ok(())` after running sync or compaction, or an `anyhow::Error` on failure.
 fn sync_command(cli: &Cli, command: Option<&SyncCommand>) -> anyhow::Result<()> {
     match command.unwrap_or(&SyncCommand::Now) {
         SyncCommand::Now => sync_directory(cli, None, None),
@@ -3195,6 +3628,16 @@ fn sync_command(cli: &Cli, command: Option<&SyncCommand>) -> anyhow::Result<()> 
     }
 }
 
+/// Executes `coyote personal-folder` subcommands (`create`, `list`, `rename`, `delete`) via an
+/// unlocked `coyoted` session over IPC or directly against a standalone `.vault` session.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `command` - Requested `PersonalFolderCommand` action.
+///
+/// # Returns
+/// `Ok(())` after applying and syncing the personal-folder operation, or an `anyhow::Error` on
+/// validation, unlock, storage, or IPC failure.
 fn personal_folder_command(cli: &Cli, command: &PersonalFolderCommand) -> anyhow::Result<()> {
     if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
         match command {
@@ -3269,6 +3712,17 @@ fn personal_folder_command(cli: &Cli, command: &PersonalFolderCommand) -> anyhow
     Ok(())
 }
 
+/// Executes `coyote folder` shared-folder subcommands (`create`, `list`, `invite`, `accept`,
+/// `revoke-member`, `sync-out`, `sync-dir`, `sync-in`), enforcing human `StepUpAuth` on daemon
+/// member invites and revocations and flushing standalone mutations to the blind sync pool.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `command` - Requested `FolderCommand` subcommand.
+///
+/// # Returns
+/// `Ok(())` when the shared-folder operation succeeds, or an `anyhow::Error` on invalid labels or
+/// paths, step-up failure, daemon state conflict, or cryptographic/storage errors.
 fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
     match command {
         FolderCommand::Create { name } => {
@@ -3431,6 +3885,14 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
     }
 }
 
+/// Validates a human unlock slot label against core length/character rules and forbids the
+/// reserved case-insensitive `"biometric:"` prefix.
+///
+/// # Arguments
+/// * `label` - Candidate human slot label supplied on the CLI.
+///
+/// # Returns
+/// `Ok(())` if `label` is valid for a non-biometric slot, or an `anyhow::Error` otherwise.
 fn validate_human_slot_label(label: &str) -> anyhow::Result<()> {
     validate_slot_label(label)?;
     if label
@@ -3442,6 +3904,7 @@ fn validate_human_slot_label(label: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Borrowed command-line options for `coyote init` vault creation and initial slot enrollment.
 struct InitCliOptions<'a> {
     data_dir: &'a Path,
     name: Option<&'a str>,
@@ -3454,6 +3917,14 @@ struct InitCliOptions<'a> {
     yubikey_fido2: bool,
 }
 
+/// Zero-wipes (up to `64 MiB`) and unlinks a `.vault` SQLite cache file along with its `-wal`,
+/// `-shm`, and `-journal` sidecars during failed initialization/bootstrap rollback or cache replacement.
+///
+/// # Arguments
+/// * `vault_path` - Filesystem path to the target `.vault` SQLite database file.
+///
+/// # Returns
+/// `()` after best-effort zero-wiping and removal of the database and its SQLite sidecar paths.
 fn cleanup_cache_and_sidecars(vault_path: &Path) {
     zero_wipe_and_remove(vault_path);
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -3463,6 +3934,20 @@ fn cleanup_cache_and_sidecars(vault_path: &Path) {
     }
 }
 
+/// Initializes a brand-new Coyote vault profile: validates Vault Data Folder isolation, generates
+/// or loads the mandatory 512-bit Device Key (in OS keychain or `.key` file outside `data_dir`),
+/// confirms the Master Password on TTY, optionally binds a YubiKey factor, initializes the `.vault`
+/// cache, publishes the quantized initial Setup Capsule to `BlindSyncPool`, registers the profile,
+/// and displays or saves the immutable `CYQ1` Recovery Kit.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI flags.
+/// * `options` - `InitCliOptions` controlling `data_dir`, profile name, slot label, Device Key storage, YubiKey mode, and kit output.
+///
+/// # Returns
+/// `Ok(())` when vault initialization, blind-pool bootstrap, profile registration, and `CYQ1`
+/// output succeed (cleaning up any partial files/keychain entries/channel on failure), or an
+/// `anyhow::Error` otherwise.
 fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
     validate_human_slot_label(options.label)?;
     let state_dir = cli_sync_state_dir(cli)?;
@@ -3677,6 +4162,16 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Unlocks the selected vault profile and writes a verified `0600` `.key` backup copy of the
+/// active 512-bit Device Key to a new path outside all Vault Data Folders and protected directories.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `out` - Destination path ending in `.key` for the exported Device Key backup.
+///
+/// # Returns
+/// `Ok(())` after verifying the backup bytes match the unlocked session's `keyfile_factor` and
+/// persisting them to `out`, or an `anyhow::Error` on path overlap, extension mismatch, or auth failure.
 fn export_keyfile_backup_cli(cli: &Cli, out: &Path) -> anyhow::Result<()> {
     if out
         .extension()
@@ -3707,10 +4202,33 @@ fn export_keyfile_backup_cli(cli: &Cli, out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Prompts for the Master Password on the interactive TTY and unlocks a standalone CLI `Session`
+/// for the selected vault profile.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments selecting the profile, keyfiles, and YubiKey flags.
+///
+/// # Returns
+/// `Ok(Session)` containing the unlocked `Vault` and verified human/hardware factors, or an
+/// `anyhow::Error` if TTY input fails, Distress PIN triggers, or authentication fails.
 fn unlock_session(cli: &Cli) -> anyhow::Result<Session> {
     unlock_session_with_password(cli, read_password("Master Password: ")?)
 }
 
+/// Evaluates the pre-authentication Emergency Distress PIN verifier before attempting standalone
+/// slot unlock, destroying local keychain/biometric/`.key` credentials, bricking local SQLite cache
+/// unlock headers, and signaling any running `coyoted` instance if the candidate matches.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments providing state and runtime directory overrides.
+/// * `profile` - Target `VaultProfileEntry` being unlocked.
+/// * `master_password` - Candidate secret entered at the Master Password prompt.
+/// * `requested_keyfile_paths` - Explicit `--key-file` paths passed on the CLI.
+/// * `default_keyfile_path` - Optional default per-profile `.key` path when no `--key-file` was supplied.
+///
+/// # Returns
+/// `Ok(())` when no Distress PIN matched, or an `anyhow::Error` wrapping opaque
+/// `VaultError::AuthenticationFailed` after executing local credential and header destruction.
 fn check_cli_distress(
     cli: &Cli,
     profile: &VaultProfileEntry,
@@ -3756,6 +4274,17 @@ fn check_cli_distress(
     Ok(())
 }
 
+/// Unlocks a standalone CLI `Session` for the selected profile using `master_password`, running
+/// pre-authentication Distress PIN evaluation first and trying explicit `--key-file` paths, OS
+/// keychain Device Keys, or the default per-profile `.key` file alongside any YubiKey factor.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `master_password` - Master Password supplied by the user.
+///
+/// # Returns
+/// `Ok(Session)` with the open `Vault`, profile metadata, and verified factors, or an
+/// `anyhow::Error` if path checks, Distress execution, or factor authentication fail.
 fn unlock_session_with_password(
     cli: &Cli,
     master_password: SecretString,
@@ -3878,6 +4407,17 @@ fn unlock_session_with_password(
     })
 }
 
+/// Extracts and cryptographically verifies the raw 512-bit Device Key bytes backing `session`
+/// (from OS keychain material or the active `.key` file) so backup or slot-keyfile generation
+/// never exports unverified bytes.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `session` - Active unlocked standalone `Session` holding `keyfile_factor`.
+///
+/// # Returns
+/// `Ok(Zeroizing<Vec<u8>>)` containing the verified Device Key bytes, or an `anyhow::Error` if the
+/// source file is invalid or its derived factor does not match `session.keyfile_factor`.
 fn cli_backup_keyfile_bytes(cli: &Cli, session: &Session) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let state_dir = cli_sync_state_dir(cli)?;
     let bytes = if let Some(material) = &session.raw_keyfile_material {
@@ -3904,6 +4444,18 @@ fn cli_backup_keyfile_bytes(cli: &Cli, session: &Session) -> anyhow::Result<Zero
     Ok(bytes)
 }
 
+/// Enrolls an additional human or YubiKey-bound unlock slot on the selected vault profile after
+/// validating keyfile isolation, refusing unlocked `coyoted` conflicts, cold-locking any
+/// soft-locked daemon capsule, rejecting Distress PIN collisions, and registering new slot/key
+/// paths with Distress tracking.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `options` - `NewSlotOptions` specifying label, Device Key reuse/generation/paths, and YubiKey configuration.
+///
+/// # Returns
+/// `Ok(())` after committing the new slot (zero-wiping any newly generated `.key` file on rollback),
+/// or an `anyhow::Error` on factor validation, active daemon conflict, or enrollment failure.
 fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
     validate_human_slot_label(options.label)?;
     let has_explicit_factor = !options.new_key_files.is_empty()
@@ -4067,6 +4619,16 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Rotates the Master Password on the active human unlock slot while preserving the vault's
+/// hybrid post-quantum public key and printed `CYQ1` Recovery Kit, delegating to `coyoted` over
+/// IPC when unlocked or running standalone.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+///
+/// # Returns
+/// `Ok(())` after re-wrapping the slot DEK, queuing the re-encrypted Setup Capsule, and flushing
+/// to the Vault Data Folder, or an `anyhow::Error` if confirmation or authentication fails.
 fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
     if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
         let credentials = collect_daemon_human_credentials(cli, &client)?;
@@ -4086,6 +4648,19 @@ fn rotate_password(cli: &Cli) -> anyhow::Result<()> {
     })
 }
 
+/// Rotates the active human unlock slot's Master Password in standalone mode using caller-supplied
+/// current-password and new-password closures, cold-locking any soft-locked `coyoted` capsule,
+/// rejecting Distress PIN collisions, flushing the rekeyed Setup Capsule, and verifying hybrid
+/// public-key continuity.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `current_password` - Current Master Password used to unlock and re-verify the active slot.
+/// * `read_new_password` - Closure returning the confirmed replacement `SecretString`.
+///
+/// # Returns
+/// `Ok(())` once the rotated slot credentials and blind-pool Setup Capsule are committed, or an
+/// `anyhow::Error` if authentication, Distress collision checks, or key-fingerprint checks fail.
 fn rotate_password_standalone_with_inputs<F>(
     cli: &Cli,
     current_password: SecretString,
@@ -4156,6 +4731,17 @@ where
     Ok(())
 }
 
+/// Builds an optional `YubiKeyConfig` for slot enrollment from `--yubikey-slot` (`1` or `2`
+/// challenge-response) or `--yubikey-fido2` (enrolling a FIDO2 `hmac-secret` credential for `coyote.local`).
+///
+/// # Arguments
+/// * `provider` - Platform `SystemHardwareProvider` used for serial binding and FIDO2 enrollment.
+/// * `yubikey_slot` - Optional YubiKey OTP HMAC-SHA1 slot number (`1` or `2`).
+/// * `yubikey_fido2` - When `true`, enrolls a FIDO2 `hmac-secret` credential on the token.
+///
+/// # Returns
+/// `Ok(Some(YubiKeyConfig))` when a hardware factor was requested, `Ok(None)` when neither flag
+/// was set, or an `anyhow::Error` on invalid slot numbers or hardware enrollment errors.
 fn hardware_config(
     provider: &SystemHardwareProvider,
     yubikey_slot: Option<u8>,
@@ -4184,6 +4770,14 @@ fn hardware_config(
     Ok(None)
 }
 
+/// Replaces Unicode control characters (including newlines, tabs, ANSI CSI, and OSC-52 escapes)
+/// and bidirectional formatting characters with `U+FFFD` for safe single-line terminal display.
+///
+/// # Arguments
+/// * `input` - Untrusted string slice to render on a single terminal line.
+///
+/// # Returns
+/// A terminal-safe `String` with all control and bidirectional characters replaced by `\u{FFFD}`.
 fn sanitize_terminal_line(input: &str) -> String {
     input
         .chars()
@@ -4197,6 +4791,14 @@ fn sanitize_terminal_line(input: &str) -> String {
         .collect()
 }
 
+/// Replaces Unicode control characters other than `\n` and `\t`, as well as bidirectional override
+/// characters, with `U+FFFD` for safe multiline terminal output.
+///
+/// # Arguments
+/// * `input` - Untrusted multiline string slice (such as item notes or OpenSSH public/private keys).
+///
+/// # Returns
+/// A terminal-safe `String` preserving line breaks and tabs while neutralizing escape/spoofing bytes.
 fn sanitize_terminal_multiline(input: &str) -> String {
     input
         .chars()
@@ -4212,6 +4814,15 @@ fn sanitize_terminal_multiline(input: &str) -> String {
         .collect()
 }
 
+/// Formats and prints a single `KeySlotSummary` row including its UUID, sanitized label, required
+/// factor chain, creation timestamp, and `[ACTIVE]` marker when matching `active`.
+///
+/// # Arguments
+/// * `slot` - Unlock slot summary read from the unlocked `Vault`.
+/// * `active` - UUID of the slot used to unlock the current session.
+///
+/// # Returns
+/// `()` after writing the formatted slot summary line to `stdout`.
 fn print_slot(slot: &KeySlotSummary, active: Uuid) {
     let mut factors = vec!["password".to_owned()];
     if slot.requires_keyfile {
@@ -4240,6 +4851,15 @@ fn print_slot(slot: &KeySlotSummary, active: Uuid) {
     );
 }
 
+/// Prompts for a single hidden line on an interactive TTY with terminal echo disabled and wraps
+/// the response in `Zeroizing<String>`.
+///
+/// # Arguments
+/// * `prompt` - Prompt text displayed on the terminal before reading hidden input.
+///
+/// # Returns
+/// `Ok(Zeroizing<String>)` with the entered line, or an `anyhow::Error` if standard input is not
+/// a terminal or `rpassword` fails.
 fn read_tty_line_hidden(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
     if !std::io::stdin().is_terminal() {
         bail!("failed to read input from TTY: standard input is not a terminal");
@@ -4249,6 +4869,15 @@ fn read_tty_line_hidden(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
         .map_err(|error| anyhow!("failed to read input from TTY: {error}"))
 }
 
+/// Prompts for a secret password on an interactive TTY with echo disabled and returns it wrapped
+/// in a `SecretString`.
+///
+/// # Arguments
+/// * `prompt` - Prompt text displayed on the terminal.
+///
+/// # Returns
+/// `Ok(SecretString)` containing the entered secret, or an `anyhow::Error` if standard input is
+/// not a terminal or TTY reading fails.
 fn read_password(prompt: &str) -> anyhow::Result<SecretString> {
     if !std::io::stdin().is_terminal() {
         bail!("failed to read password from TTY: standard input is not a terminal");
@@ -4258,6 +4887,16 @@ fn read_password(prompt: &str) -> anyhow::Result<SecretString> {
     Ok(SecretString::from(password))
 }
 
+/// Prompts twice on an interactive TTY for a new password and verifies that both entries match
+/// and are non-empty.
+///
+/// # Arguments
+/// * `first_prompt` - Initial password prompt string.
+/// * `confirmation_prompt` - Confirmation password prompt string.
+///
+/// # Returns
+/// `Ok(SecretString)` with the confirmed non-empty password, or an `anyhow::Error` if TTY input
+/// fails, the entries differ, or the password is empty.
 fn confirm_master_password(
     first_prompt: &str,
     confirmation_prompt: &str,
@@ -4273,6 +4912,15 @@ fn confirm_master_password(
     Ok(first)
 }
 
+/// Prints security guidance to `stderr` explaining that `CYQ1` recovery sheets store only the
+/// recovery seed (no password-derived material), survive Master Password rotation, and must be
+/// stored separately from devices and Vault Data Folders.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `()` after writing the four advisory lines to `stderr`.
 fn print_recovery_tradeoffs() {
     eprintln!("CYQ1 contains your recovery seed, but no password-derived material.");
     eprintln!(
@@ -4284,6 +4932,17 @@ fn print_recovery_tradeoffs() {
     );
 }
 
+/// Verifies active unlock factors and exports the vault's immutable `CYQ1` Recovery Kit either to
+/// `stdout` or to a new `0600` file outside all protected directories and Vault Data Folders.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `out` - Optional output path for saving the rendered `CYQ1` sheet; prints to `stdout` when `None`.
+/// * `acknowledge_tradeoff` - When `false`, prompts the user on TTY to type `YES` confirming separate storage.
+///
+/// # Returns
+/// `Ok(())` after rendering and writing/printing the `CYQ1` sheet, or an `anyhow::Error` if path
+/// checks, interactive acknowledgment, or slot re-verification fail.
 fn export_recovery_qr(
     cli: &Cli,
     out: Option<&Path>,
@@ -4332,6 +4991,15 @@ fn export_recovery_qr(
     Ok(())
 }
 
+/// Generates fresh 512-bit Device Key material and writes it exclusively (`create_new(true)`,
+/// mode `0600` on Unix) with `sync_all()` durability to `path`.
+///
+/// # Arguments
+/// * `path` - Destination filesystem path for the new `.key` file.
+///
+/// # Returns
+/// `Ok(())` once the Device Key file is durably created, or an `anyhow::Error` if CSPRNG
+/// generation fails, `path` already exists, or disk I/O fails.
 fn generate_keyfile(path: &Path) -> anyhow::Result<()> {
     let material = generate_keyfile_bytes()?;
     let mut options = OpenOptions::new();
@@ -4349,6 +5017,14 @@ fn generate_keyfile(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Returns the four filesystem paths belonging to a SQLite database family (`<path>`, `<path>-wal`,
+/// `<path>-shm`, and `<path>-journal`) for overlap checks.
+///
+/// # Arguments
+/// * `path` - Base path to a `.vault` SQLite database file.
+///
+/// # Returns
+/// An array `[PathBuf; 4]` covering the main SQLite file and its three journal/WAL sidecars.
 fn sqlite_path_family(path: &Path) -> [PathBuf; 4] {
     ["", "-wal", "-shm", "-journal"].map(|suffix| {
         let mut path = path.as_os_str().to_os_string();
@@ -4357,6 +5033,18 @@ fn sqlite_path_family(path: &Path) -> [PathBuf; 4] {
     })
 }
 
+/// Rejects `candidate` if it overlaps Coyote's `state_dir`, `runtime_dir`, keychain/biometric/Distress
+/// subdirectories, `.key` files, `--cache-path` SQLite family, or registered blind sync channels
+/// (and full `data_dir` roots when `include_data_dirs` is `true`).
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments providing directory and keyfile overrides.
+/// * `candidate` - User-supplied input or output path to check.
+/// * `registry` - Loaded `VaultProfileRegistry` listing all registered profiles and Vault Data Folders.
+/// * `include_data_dirs` - When `true`, forbids `candidate` anywhere under any registered `data_dir`.
+///
+/// # Returns
+/// `Ok(())` when `candidate` is disjoint from all protected Coyote paths, or an `anyhow::Error` on overlap.
 fn reject_protected_cli_path(
     cli: &Cli,
     candidate: &Path,
@@ -4408,6 +5096,17 @@ fn reject_protected_cli_path(
     Ok(())
 }
 
+/// Validates that an output path for exported JSON, saved files, or recovery sheets has an
+/// existing parent directory, does not already exist, does not use a protected Coyote file
+/// extension, and does not overlap any protected state, runtime, or Vault Data Folder root.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `path` - Proposed output file path.
+///
+/// # Returns
+/// `Ok(())` when `path` is safe to create exclusively, or an `anyhow::Error` if it exists, uses a
+/// reserved extension, or overlaps protected material.
 fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
     validate_parent_dir(path)?;
     if path.symlink_metadata().is_ok() {
@@ -4447,6 +5146,15 @@ fn validate_json_output(cli: &Cli, path: &Path) -> anyhow::Result<()> {
     reject_protected_cli_path(cli, &resolved, &registry, true)
 }
 
+/// Rejects input paths bearing reserved Coyote credential, SQLite cache, biometric, DPAPI, or IPC
+/// extensions (`.vault`, `.vault-wal`, `.vault-shm`, `.vault-journal`, `.key`, `.bio`, `.dpapi`,
+/// `.auth`, `.sock`) so secrets cannot be ingested as vault attachments.
+///
+/// # Arguments
+/// * `path` - Candidate input file path whose extension is checked case-insensitively.
+///
+/// # Returns
+/// `Ok(())` when the extension is permitted, or an `anyhow::Error` if it matches a protected suffix.
 fn reject_protected_extension(path: &Path) -> anyhow::Result<()> {
     if path
         .extension()
@@ -4472,6 +5180,17 @@ fn reject_protected_extension(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reads an untrusted input file up to `MAX_FILE_BYTES` (`12 MiB`) into a `Zeroizing<Vec<u8>>`
+/// buffer while rejecting symlinks, protected extensions, protected Coyote paths, and Unix
+/// mid-open `dev`/`ino` replacement.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments used for protected-path resolution.
+/// * `path` - Filesystem path to the user input file.
+///
+/// # Returns
+/// `Ok(Zeroizing<Vec<u8>>)` containing the file's bytes, or an `anyhow::Error` if validation,
+/// size bounds, TOCTOU checks, or reading fail.
 fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let pre_metadata = fs::symlink_metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
@@ -4510,6 +5229,16 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
     Ok(bytes)
 }
 
+/// Creates a brand-new file (`create_new(true)`, mode `0600` on Unix), writes `bytes`, and flushes
+/// data and metadata via `sync_all()`.
+///
+/// # Arguments
+/// * `path` - Destination path that must not already exist and must have a valid parent directory.
+/// * `bytes` - Byte slice to write to the newly created file.
+///
+/// # Returns
+/// `Ok(())` once `bytes` are durably written, or an `anyhow::Error` if the parent directory is
+/// missing, the file already exists, or disk I/O fails.
 fn write_bytes_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     validate_parent_dir(path)?;
     let mut options = OpenOptions::new();
@@ -4527,6 +5256,14 @@ fn write_bytes_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Returns the current wall-clock UTC time in seconds since `UNIX_EPOCH` as a signed 64-bit integer.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(i64)` with the current Unix timestamp, or an `anyhow::Error` if the system clock precedes
+/// `UNIX_EPOCH` or overflows `i64`.
 fn current_unix_seconds() -> anyhow::Result<i64> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4535,6 +5272,15 @@ fn current_unix_seconds() -> anyhow::Result<i64> {
     i64::try_from(seconds).context("system timestamp exceeds supported range")
 }
 
+/// Reads a non-empty regular JSON file up to `128 MiB` into a `Zeroizing<Vec<u8>>` buffer with
+/// Unix `dev`/`ino` TOCTOU verification for shared-folder public-key, invite, and bundle files.
+///
+/// # Arguments
+/// * `path` - Filesystem path to the JSON input file.
+///
+/// # Returns
+/// `Ok(Zeroizing<Vec<u8>>)` containing the raw JSON bytes, or an `anyhow::Error` if the file is
+/// missing, not a regular file, empty, larger than `128 MiB`, or swapped during open.
 fn read_json_input(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let pre_metadata = fs::symlink_metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
@@ -4564,6 +5310,15 @@ fn read_json_input(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+/// Creates a new `0600` file exclusively (`create_new(true)`), writes `json` followed by a
+/// trailing newline, and calls `sync_all()`.
+///
+/// # Arguments
+/// * `path` - Destination path for the JSON artifact.
+/// * `json` - Serialized JSON string to persist.
+///
+/// # Returns
+/// `Ok(())` on durable creation, or an `anyhow::Error` if `path` already exists or writing fails.
 fn write_json_output(path: &Path, json: &str) -> anyhow::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -4581,6 +5336,14 @@ fn write_json_output(path: &Path, json: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Confirms that any non-empty parent component of `path` exists on disk and is a directory.
+///
+/// # Arguments
+/// * `path` - Candidate filesystem path whose parent directory is checked.
+///
+/// # Returns
+/// `Ok(())` when `path` has a valid existing parent directory (or is a bare relative filename),
+/// or an `anyhow::Error` if the parent does not exist or is not a directory.
 fn validate_parent_dir(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -4594,6 +5357,14 @@ fn validate_parent_dir(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies that an existing `--key-file` path refers to a non-empty regular file no larger than
+/// `MAX_KEYFILE_BYTES` (`64 MiB`).
+///
+/// # Arguments
+/// * `path` - Filesystem path to an existing Device Key or keyfile factor.
+///
+/// # Returns
+/// `Ok(())` if `path` is a non-empty regular file within `64 MiB`, or an `anyhow::Error` otherwise.
 fn validate_existing_keyfile(path: &Path) -> anyhow::Result<()> {
     let metadata =
         fs::metadata(path).with_context(|| format!("cannot access keyfile {}", path.display()))?;
@@ -4606,6 +5377,15 @@ fn validate_existing_keyfile(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Checks filesystem permissions on `path` and prints a `chmod 600` warning to `stderr` if group
+/// or world access bits are set on Unix.
+///
+/// # Arguments
+/// * `path` - Filesystem path to the keyfile being inspected.
+///
+/// # Returns
+/// `Ok(())` after inspecting permissions (and emitting any advisory warning), or an `anyhow::Error`
+/// if metadata inspection fails.
 fn warn_if_insecure(path: &Path) -> anyhow::Result<()> {
     if !check_keyfile_permissions(path)? {
         eprintln!(
@@ -4616,6 +5396,14 @@ fn warn_if_insecure(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Overwrites a regular file up to `64 MiB` in-place with zero bytes, flushes with `sync_all()`,
+/// and unlinks `path` on a best-effort basis.
+///
+/// # Arguments
+/// * `path` - Filesystem path to scrub and unlink.
+///
+/// # Returns
+/// `()` after attempting zero-overwrite and removal.
 fn zero_wipe_and_remove(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.is_file()
@@ -4640,12 +5428,27 @@ fn zero_wipe_and_remove(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
+/// Zero-wipes and removes every path in `paths` during rollback of failed multi-file operations.
+///
+/// # Arguments
+/// * `paths` - Slice of filesystem paths to scrub and unlink.
+///
+/// # Returns
+/// `()` after running `zero_wipe_and_remove` on each entry.
 fn cleanup_files(paths: &[PathBuf]) {
     for path in paths {
         zero_wipe_and_remove(path);
     }
 }
 
+/// Returns the bracketed display suffix (such as `" [note]"` or `" [ssh]"`, or `""` for `Login`)
+/// appended to compact CLI item summary lines.
+///
+/// # Arguments
+/// * `item_type` - Core `ItemType` of the vault record.
+///
+/// # Returns
+/// A static `&'static str` tag suitable for compact summary listings.
 fn item_type_tag(item_type: ItemType) -> &'static str {
     match item_type {
         ItemType::Login => "",
@@ -4657,6 +5460,14 @@ fn item_type_tag(item_type: ItemType) -> &'static str {
     }
 }
 
+/// Returns the human-readable category label (such as `"Login"` or `"SSH key"`) printed in
+/// detailed `coyote get` and `coyote daemon get` views.
+///
+/// # Arguments
+/// * `item_type` - Core `ItemType` of the vault record.
+///
+/// # Returns
+/// A static `&'static str` display name for `item_type`.
 fn item_type_name(item_type: ItemType) -> &'static str {
     match item_type {
         ItemType::Login => "Login",
@@ -4668,6 +5479,14 @@ fn item_type_name(item_type: ItemType) -> &'static str {
     }
 }
 
+/// Reports whether any structured Payment Card, Identity, SSH Key, or API Credential flag on
+/// `RichItemOptions` was explicitly supplied on the command line.
+///
+/// # Arguments
+/// * `options` - Parsed `RichItemOptions` flags from `coyote add` or `coyote update`.
+///
+/// # Returns
+/// `true` if at least one type-specific metadata or key-file option is `Some`, or `false` otherwise.
 fn rich_metadata_requested(options: &RichItemOptions) -> bool {
     options.cardholder.is_some()
         || options.brand.is_some()
@@ -4692,6 +5511,16 @@ fn rich_metadata_requested(options: &RichItemOptions) -> bool {
         || options.expires_unix.is_some()
 }
 
+/// Reads a bounded UTF-8 text file via `read_file_input` and normalizes `\r\n` and `\r` line
+/// endings to `\n` inside a `Zeroizing<String>` buffer.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options for protected-path validation.
+/// * `path` - Filesystem path to the UTF-8 text file (such as an SSH key or `CYQ1` code file).
+///
+/// # Returns
+/// `Ok(Zeroizing<String>)` containing the normalized UTF-8 text, or an `anyhow::Error` if path
+/// isolation, file bounds, or UTF-8 decoding fail.
 fn read_text_file(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<String>> {
     let bytes = read_file_input(cli, path)?;
     let text = std::str::from_utf8(bytes.as_slice()).context("key file must contain UTF-8 text")?;
@@ -4710,6 +5539,17 @@ fn read_text_file(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<String>> {
     Ok(normalized)
 }
 
+/// Prompts for a sensitive structured field value on TTY and optionally preserves `existing` when
+/// the user submits an empty response during updates.
+///
+/// # Arguments
+/// * `prompt` - Echo-disabled TTY prompt label.
+/// * `existing` - Optional current field value from the existing record.
+/// * `preserve_empty` - When `true`, an empty TTY input retains `existing` (or `""` if unset).
+///
+/// # Returns
+/// `Ok(Zeroizing<String>)` with the newly entered or preserved field value, or an `anyhow::Error`
+/// if TTY prompting fails.
 fn prompted_or_existing(
     prompt: &str,
     existing: Option<&String>,
@@ -4722,6 +5562,21 @@ fn prompted_or_existing(
     Ok(Zeroizing::new(value.expose_secret().to_owned()))
 }
 
+/// Constructs type-specific `ItemDetails` (`PaymentCard`, `Identity`, `SshKey`, or `ApiCredential`)
+/// by combining CLI metadata flags, bounded SSH key files, existing record fields, and optional
+/// TTY prompts for sensitive numbers/CVV/PIN/ID secrets.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments used when reading SSH key files.
+/// * `item_type` - Target `ItemType` for the record being created or updated.
+/// * `options` - Structured `RichItemOptions` supplied on the command line.
+/// * `existing` - Optional existing `VaultRecord` when updating an item in standalone mode.
+/// * `updating` - `true` when updating an existing item so blank optional prompts preserve current values.
+/// * `prompt_rich_secrets` - `true` when sensitive card/identity fields should be prompted on TTY.
+///
+/// # Returns
+/// `Ok(Some(ItemDetails))` for rich item types, `Ok(None)` for `Login` and `SecureNote`, or an
+/// `anyhow::Error` if file reads or TTY prompts fail.
 fn build_details(
     cli: &Cli,
     item_type: ItemType,
@@ -4928,6 +5783,16 @@ fn build_details(
     }
 }
 
+/// Merges `--field LABEL=VALUE`, `--url-field LABEL=VALUE`, and TTY-prompted `--secret-field LABEL`
+/// custom attributes onto `existing`, replacing matching labels in place and appending new ones.
+///
+/// # Arguments
+/// * `options` - Parsed `RichItemOptions` carrying text, URL, and hidden custom-field arguments.
+/// * `existing` - Slice of `CustomField` entries currently stored on the item (empty on `add`).
+///
+/// # Returns
+/// `Ok(Vec<CustomField>)` with the merged custom fields, or an `anyhow::Error` if `LABEL=VALUE`
+/// syntax is malformed, a label is blank, or hidden-field TTY input fails.
 fn build_custom_fields(
     options: &RichItemOptions,
     existing: &[CustomField],
@@ -5000,6 +5865,17 @@ fn build_custom_fields(
     Ok(fields)
 }
 
+/// Checks whether `value` satisfies empty/non-empty rules, `maximum` character count, and control
+/// or bidirectional character prohibitions (allowing `\n` and `\t` only when `multiline` is `true`).
+///
+/// # Arguments
+/// * `value` - Candidate string slice to validate.
+/// * `maximum` - Maximum permitted number of Unicode scalar values (`char`).
+/// * `allow_empty` - Whether an empty string is considered valid.
+/// * `multiline` - Whether `\n` and `\t` whitespace characters are permitted.
+///
+/// # Returns
+/// `true` if `value` conforms to all length and character constraints, or `false` otherwise.
 fn valid_cli_text(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -> bool {
     (allow_empty || !value.is_empty())
         && value.chars().count() <= maximum
@@ -5009,6 +5885,17 @@ fn valid_cli_text(value: &str, maximum: usize, allow_empty: bool, multiline: boo
         })
 }
 
+/// Validates optional `title`, `username`, `url`, and `notes` CLI inputs against Coyote's core
+/// character-count limits and control/bidirectional character restrictions before prompting or unlocking.
+///
+/// # Arguments
+/// * `title` - Optional item title (must be non-empty single-line up to `MAX_ITEM_TITLE_CHARS`).
+/// * `username` - Optional item username (single-line up to `MAX_ITEM_USERNAME_CHARS`).
+/// * `url` - Optional item URL (single-line up to `MAX_ITEM_URL_CHARS`).
+/// * `notes` - Optional multiline item notes (up to `MAX_ITEM_NOTES_CHARS`).
+///
+/// # Returns
+/// `Ok(())` when all supplied strings are valid, or an `anyhow::Error` if any field fails bounds.
 fn validate_cli_item_text(
     title: Option<&str>,
     username: Option<&str>,
@@ -5049,6 +5936,15 @@ fn validate_cli_item_text(
     Ok(())
 }
 
+/// Pre-validates `RichItemOptions` card expiry ranges, structured attribute lengths, custom-field
+/// `LABEL=VALUE` syntax, and SSH key input files before running expensive vault unlock or KDF work.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments used to validate SSH key file paths.
+/// * `options` - Structured `RichItemOptions` from `coyote add` or `coyote update`.
+///
+/// # Returns
+/// `Ok(())` if every supplied rich field and key file is valid, or an `anyhow::Error` otherwise.
 fn validate_rich_item_inputs(cli: &Cli, options: &RichItemOptions) -> anyhow::Result<()> {
     if options
         .exp_month
@@ -5115,6 +6011,28 @@ fn validate_rich_item_inputs(cli: &Cli, options: &RichItemOptions) -> anyhow::Re
     Ok(())
 }
 
+/// Validates inputs, prompts on TTY for secrets/TOTP/hidden fields (or generates an OpenSSH
+/// keypair when `--generate-ssh-key` is requested), and adds a new item via an unlocked `coyoted`
+/// session over IPC or a standalone `.vault` session flushed to the Vault Data Folder.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `title` - Non-empty title for the new vault item.
+/// * `username` - Optional username or account identifier.
+/// * `item_type` - Requested `ItemTypeArg` category.
+/// * `options` - Structured metadata, custom fields, and secret-prompting flags.
+/// * `url` - Optional primary URL associated with the item.
+/// * `notes` - Optional free-form notes text.
+/// * `folder` - Optional shared-folder UUID.
+/// * `favorite` - Whether to mark the new item as a favorite.
+/// * `tags` - Slice of tag strings (`<= 16` tags, `1..=64` chars each).
+/// * `personal_folder` - Optional personal-folder UUID.
+/// * `generate_ssh_key` - When `true`, generates a fresh OpenSSH keypair in memory for an `SshKey` item.
+/// * `ssh_algorithm` - OpenSSH key algorithm used when `generate_ssh_key` is `true`.
+///
+/// # Returns
+/// `Ok(())` after persisting the item and printing its UUID (plus generated SSH public key and
+/// fingerprint when applicable), or an `anyhow::Error` on validation, TTY, vault, or IPC failure.
 #[allow(clippy::too_many_arguments)]
 fn add_cli_item(
     cli: &Cli,
@@ -5258,6 +6176,34 @@ fn add_cli_item(
     Ok(())
 }
 
+/// Updates an existing non-trashed vault item over `coyoted` IPC (enforcing `StepUpAuth` when
+/// moving a personal item into a shared folder) or in standalone mode, merging rich details,
+/// custom fields, linked-item references, TOTP settings, folders, favorites, and tags.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `id` - UUID of the existing vault item to modify.
+/// * `title` - Optional replacement title.
+/// * `username` - Optional replacement username.
+/// * `item_type` - Optional replacement `ItemTypeArg`.
+/// * `options` - Structured detail flags, custom fields, and secret-prompting options.
+/// * `keep_password` - When `true`, retains the current item password without prompting on TTY.
+/// * `clear_totp` - When `true`, removes any configured TOTP secret from the item.
+/// * `url` - Optional replacement URL.
+/// * `notes` - Optional replacement notes.
+/// * `folder` - Optional target shared-folder UUID.
+/// * `clear_folder` - When `true`, removes the item from its shared folder.
+/// * `favorite` - When `true`, marks the item as a favorite.
+/// * `tags` - Replacement tag list when non-empty.
+/// * `personal_folder` - Optional target personal-folder UUID.
+/// * `unfavorite` - When `true`, clears the item's favorite flag.
+/// * `clear_personal_folder` - When `true`, unfiles the item from its personal folder.
+/// * `clear_tags` - When `true`, removes all tags from the item.
+/// * `link_fields` - Raw `LABEL=TARGET_UUID` linked-item custom-field specifications.
+///
+/// # Returns
+/// `Ok(())` after committing the new item revision and printing confirmation, or an `anyhow::Error`
+/// if the item is in Trash, validation fails, step-up fails, or storage/IPC updates fail.
 #[allow(clippy::too_many_arguments)]
 fn update_cli_item(
     cli: &Cli,
@@ -5509,6 +6455,14 @@ fn update_cli_item(
     Ok(())
 }
 
+/// Validates that an item tag slice contains at most `16` tags, each `1..=64` characters long and
+/// free of control or bidirectional formatting characters.
+///
+/// # Arguments
+/// * `tags` - Slice of user-supplied tag strings.
+///
+/// # Returns
+/// `Ok(())` if all tags satisfy count, length, and character bounds, or an `anyhow::Error` otherwise.
 fn validate_tag_list(tags: &[String]) -> anyhow::Result<()> {
     if tags.len() > 16 {
         bail!("use at most 16 tags per item");
@@ -5524,6 +6478,15 @@ fn validate_tag_list(tags: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parses `--link-field LABEL=TARGET_UUID` arguments into `CustomFieldKind::ItemLink` custom
+/// fields after validating the label and requiring canonical lowercase UUID formatting.
+///
+/// # Arguments
+/// * `inputs` - Slice of raw `LABEL=TARGET_UUID` strings passed on the CLI.
+///
+/// # Returns
+/// `Ok(Vec<CustomField>)` containing validated `ItemLink` fields, or an `anyhow::Error` on
+/// missing `=`, invalid labels, or non-canonical target UUIDs.
 fn parse_link_fields(inputs: &[String]) -> anyhow::Result<Vec<CustomField>> {
     inputs
         .iter()
@@ -5549,6 +6512,17 @@ fn parse_link_fields(inputs: &[String]) -> anyhow::Result<Vec<CustomField>> {
         .collect()
 }
 
+/// Executes `coyote trash` subcommands (`list`, `item`, `restore`, `empty`) via an unlocked
+/// `coyoted` session over IPC or directly against a standalone `.vault` session flushed to the
+/// Vault Data Folder.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `command` - Requested `TrashCommand` action.
+///
+/// # Returns
+/// `Ok(())` after listing, trashing, restoring, or purging records, or an `anyhow::Error` on
+/// unlock, missing-item, storage, or IPC failure.
 fn trash_cli_command(cli: &Cli, command: &TrashCommand) -> anyhow::Result<()> {
     if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
         match command {
@@ -5656,6 +6630,15 @@ fn trash_cli_command(cli: &Cli, command: &TrashCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reads an optional YubiKey FIDO2 PIN either as a single bounded (`<= 4 KiB`) zeroized line from
+/// `stdin` when `--fido2-pin-stdin` is set or via an echo-disabled TTY prompt.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options indicating whether `--fido2-pin-stdin` was requested.
+///
+/// # Returns
+/// `Ok(Some(SensitiveString))` when a non-empty PIN was provided, `Ok(None)` when left blank, or
+/// an `anyhow::Error` if `stdin` exceeds `4 KiB` or TTY prompting fails.
 fn read_cli_fido2_pin(
     cli: &Cli,
 ) -> anyhow::Result<Option<coyote_vault_daemon::protocol::SensitiveString>> {
@@ -5674,6 +6657,16 @@ fn read_cli_fido2_pin(
         .then(|| coyote_vault_daemon::protocol::SensitiveString::new(raw_pin.as_str())))
 }
 
+/// Queries `coyoted` with `DaemonRequest::InspectProfile` to obtain pre-authentication slot,
+/// YubiKey, FIDO2, and biometric capabilities for `profile_id`.
+///
+/// # Arguments
+/// * `client` - Connected `DaemonClient`.
+/// * `profile_id` - Optional target profile UUID (`None` inspects the daemon's default/recent profile).
+///
+/// # Returns
+/// `Ok(VaultInspectionView)` describing the profile's unlock posture, or an `anyhow::Error` if
+/// the IPC call fails or returns an unexpected variant.
 fn inspect_daemon_profile_for_cli(
     client: &DaemonClient,
     profile_id: Option<Uuid>,
@@ -5684,6 +6677,16 @@ fn inspect_daemon_profile_for_cli(
     }
 }
 
+/// Checks whether `coyoted` is currently running with `SessionState::Unlocked` on the exact vault
+/// profile selected by `cli` (returning `Ok(None)` whenever `--cache-path` is overridden or the
+/// daemon is offline, locked, or unlocked on another profile).
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+///
+/// # Returns
+/// `Ok(Some((DaemonClient, VaultProfileEntry)))` when `coyoted` has the target profile unlocked,
+/// `Ok(None)` when standalone mode should be used, or an `anyhow::Error` if profile resolution fails.
 fn probe_unlocked_daemon_for_cli_profile(
     cli: &Cli,
 ) -> anyhow::Result<Option<(DaemonClient, VaultProfileEntry)>> {
@@ -5714,6 +6717,17 @@ fn probe_unlocked_daemon_for_cli_profile(
     }
 }
 
+/// Sends a hard `Lock { hard: true }` request to `coyoted` if the daemon is currently `SoftLocked`
+/// on `profile_id` (or without an active profile) so standalone credential, slot, recovery, or
+/// Distress mutations never leave a stale `SoftCapsule` in daemon RAM.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments providing runtime and cache-override flags.
+/// * `profile_id` - UUID of the vault profile about to undergo a standalone security mutation.
+///
+/// # Returns
+/// `Ok(())` when `coyoted` is offline, unaffected, or transitioned to `ColdLocked`, or an
+/// `anyhow::Error` if the hard-lock IPC request fails.
 fn cold_lock_soft_locked_daemon_for_cli_profile(cli: &Cli, profile_id: Uuid) -> anyhow::Result<()> {
     if cli.cache_path.is_some() {
         return Ok(());
@@ -5739,6 +6753,14 @@ fn cold_lock_soft_locked_daemon_for_cli_profile(cli: &Cli, profile_id: Uuid) -> 
     Ok(())
 }
 
+/// Converts core `ItemDetails` into daemon IPC `ItemDetailsInput`, wrapping sensitive card,
+/// identity, and SSH private-key strings in zeroizing `SensitiveString` fields.
+///
+/// # Arguments
+/// * `details` - Core `ItemDetails` value assembled from CLI flags and TTY prompts.
+///
+/// # Returns
+/// The corresponding `coyote_vault_daemon::protocol::ItemDetailsInput` payload for IPC requests.
 fn core_details_to_daemon_input(
     details: &ItemDetails,
 ) -> coyote_vault_daemon::protocol::ItemDetailsInput {
@@ -5786,6 +6808,14 @@ fn core_details_to_daemon_input(
     }
 }
 
+/// Converts a core `CustomField` into a daemon IPC `CustomFieldInput` with its value wrapped in
+/// `SensitiveString` and `existing_index` set to `None`.
+///
+/// # Arguments
+/// * `field` - Core `CustomField` entry to serialize over IPC.
+///
+/// # Returns
+/// A `coyote_vault_daemon::protocol::CustomFieldInput` ready for `AddItem` or `UpdateItem`.
 fn core_custom_field_to_daemon_input(
     field: &CustomField,
 ) -> coyote_vault_daemon::protocol::CustomFieldInput {
@@ -5799,6 +6829,15 @@ fn core_custom_field_to_daemon_input(
     }
 }
 
+/// Connects an authenticated `DaemonClient` using the `coyoted.auth` bootstrap capability in the
+/// CLI's resolved `runtime_dir`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options providing an optional `--runtime-dir` override.
+///
+/// # Returns
+/// `Ok(DaemonClient)` bound to the running `coyoted` endpoint, or an `anyhow::Error` if the
+/// runtime directory cannot be resolved or `coyoted` is unavailable.
 fn connect_cli_daemon(cli: &Cli) -> anyhow::Result<DaemonClient> {
     let runtime_dir = cli
         .runtime_dir
@@ -5809,6 +6848,17 @@ fn connect_cli_daemon(cli: &Cli) -> anyhow::Result<DaemonClient> {
         .map_err(|_| anyhow!("coyoted is not running or its runtime capability is invalid"))
 }
 
+/// Ensures `coyoted` is unlocked on the CLI's target profile, inspecting pre-authentication slot
+/// metadata and prompting on TTY for the Master Password (and FIDO2 PIN if required) when locked
+/// or unlocked on a different profile.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options selecting profile, keyfiles, and YubiKey options.
+/// * `client` - Connected `DaemonClient` used to inspect status and send `UnlockWithFactors`.
+///
+/// # Returns
+/// `Ok(())` once `coyoted` has the target profile unlocked, or an `anyhow::Error` if status
+/// inspection, TTY prompting, or factor unlock fails.
 fn unlock_cli_daemon(cli: &Cli, client: &DaemonClient) -> anyhow::Result<()> {
     let status = match client.request_detailed(&DaemonRequest::Status)? {
         DaemonResponse::Status { ref status } => status.clone(),
@@ -5853,6 +6903,21 @@ fn unlock_cli_daemon(cli: &Cli, client: &DaemonClient) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validates a regular non-symlink `.1pux` archive path (`<= 256 MiB`, disjoint from protected
+/// Coyote paths), unlocks the target profile in `coyoted`, executes `Import1PuxFromPath` (which
+/// parses the archive inside `coyoted`'s isolated subprocess worker), and prints import totals.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `input_path` - Filesystem path to the 1Password `.1pux` export archive.
+/// * `create_vault_folders` - When `true`, maps `.1pux` vaults into Coyote personal folders.
+/// * `include_archived` - When `true`, imports archived `.1pux` items.
+/// * `include_trashed` - When `true`, imports trashed `.1pux` items.
+/// * `dry_run` - When `true`, previews counts without committing records to the vault.
+///
+/// # Returns
+/// `Ok(())` after printing the import or preview summary and shredding reminder, or an
+/// `anyhow::Error` if path bounds fail, `coyoted` is offline, unlock fails, or import fails.
 fn import_1pux_cli(
     cli: &Cli,
     input_path: &Path,
@@ -5926,6 +6991,17 @@ fn import_1pux_cli(
     Ok(())
 }
 
+/// Unlocks a standalone session and prints the current TOTP verification code (with remaining
+/// validity seconds unless `code_only` is `true`) for item `id`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `id` - UUID of the vault item holding a TOTP configuration.
+/// * `code_only` - When `true`, prints only the raw numeric OTP code line for scripting.
+///
+/// # Returns
+/// `Ok(())` after printing the generated TOTP code, or an `anyhow::Error` if unlock fails or the
+/// item lacks a valid TOTP secret.
 fn totp_cli_item(cli: &Cli, id: &Uuid, code_only: bool) -> anyhow::Result<()> {
     let session = unlock_session(cli)?;
     let snapshot = session.vault.generate_totp(id)?;
@@ -5941,6 +7017,18 @@ fn totp_cli_item(cli: &Cli, id: &Uuid, code_only: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Displays or clears the encrypted password history of item `id`, redacting historical passwords
+/// unless `reveal` is `true` and delegating `clear` to an unlocked `coyoted` session when active.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `id` - UUID of the target vault item.
+/// * `reveal` - When `true`, prints historical passwords (terminal-sanitized) instead of `[REDACTED]`.
+/// * `clear` - When `true`, permanently clears all historical passwords on `id`.
+///
+/// # Returns
+/// `Ok(())` after printing or clearing the item's password history, or an `anyhow::Error` on
+/// unlock, missing-item, sync, or IPC failure.
 fn history_cli_item(cli: &Cli, id: &Uuid, reveal: bool, clear: bool) -> anyhow::Result<()> {
     if clear && let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
         if let DaemonResponse::ItemUpdated { revision } =
@@ -5976,6 +7064,15 @@ fn history_cli_item(cli: &Cli, id: &Uuid, reveal: bool, clear: bool) -> anyhow::
     Ok(())
 }
 
+/// Prints a `"<label>: <value>"` line to `stdout` with both label and optional value sanitized
+/// against terminal control and bidirectional escape sequences.
+///
+/// # Arguments
+/// * `label` - Field name prefix to display.
+/// * `value` - Optional field text (`None` prints an empty value after the colon).
+///
+/// # Returns
+/// `()` after writing the sanitized line to `stdout`.
 fn print_optional(label: &str, value: Option<&str>) {
     println!(
         "{}: {}",
@@ -5984,6 +7081,16 @@ fn print_optional(label: &str, value: Option<&str>) {
     );
 }
 
+/// Prints a sensitive optional field to `stdout`, revealing the terminal-sanitized value only when
+/// `reveal` is `true` and printing `[REDACTED]` whenever a non-empty value is concealed.
+///
+/// # Arguments
+/// * `label` - Field label to display.
+/// * `value` - Optional secret value (`None` prints an empty value).
+/// * `reveal` - Whether secret contents may be written to `stdout`.
+///
+/// # Returns
+/// `()` after writing the redacted or revealed field line to `stdout`.
 fn print_optional_secret(label: &str, value: Option<&str>, reveal: bool) {
     match value {
         Some(value) if reveal => print_optional(label, Some(value)),
@@ -5992,6 +7099,15 @@ fn print_optional_secret(label: &str, value: Option<&str>, reveal: bool) {
     }
 }
 
+/// Renders type-specific `ItemDetailsView` fields returned by `coyoted` (`PaymentCard`,
+/// `Identity`, `SshKey`, or `ApiCredential`) to `stdout`, honoring `reveal` redaction rules.
+///
+/// # Arguments
+/// * `details` - Optional `ItemDetailsView` projected by the daemon.
+/// * `reveal` - Whether concealed card numbers, CVVs, PINs, ID numbers, and SSH private keys are shown.
+///
+/// # Returns
+/// `()` after printing all applicable detail lines.
 fn print_daemon_item_details(
     details: Option<&coyote_vault_daemon::protocol::ItemDetailsView>,
     reveal: bool,
@@ -6081,6 +7197,17 @@ fn print_daemon_item_details(
     }
 }
 
+/// Renders a standalone `VaultRecord` (including structured `ItemDetails`, custom fields, live
+/// TOTP code when revealed, password-history count, URL, notes, folder, and timestamp) to `stdout`.
+///
+/// # Arguments
+/// * `vault` - Unlocked `Vault` used to compute a live TOTP snapshot when `reveal` is `true`.
+/// * `id` - UUID of the item being displayed.
+/// * `record` - Decrypted `VaultRecord` to format.
+/// * `reveal` - When `true`, prints terminal-sanitized secrets instead of `[REDACTED]` placeholders.
+///
+/// # Returns
+/// `Ok(())` after printing the record, or an `anyhow::Error` if live TOTP generation fails during reveal.
 fn print_record_details(
     vault: &Vault,
     id: &Uuid,
@@ -6205,6 +7332,19 @@ fn print_record_details(
     Ok(())
 }
 
+/// Constructs a baseline `RecordKind::Real` (`ItemType::Login`, revision `1`) `VaultRecord`
+/// stamped with the current Unix timestamp from `title`, `username`, `password`, `url`, and `notes`.
+///
+/// # Arguments
+/// * `title` - Validated item title.
+/// * `username` - Validated item username.
+/// * `password` - Item password or primary secret wrapped in `SecretString`.
+/// * `url` - Optional primary URL.
+/// * `notes` - Optional multiline notes.
+///
+/// # Returns
+/// `Ok(VaultRecord)` initialized with default metadata fields, or an `anyhow::Error` if the
+/// system clock precedes `UNIX_EPOCH` or overflows `i64`.
 fn make_record(
     title: String,
     username: String,
@@ -6244,6 +7384,18 @@ fn make_record(
     })
 }
 
+/// Collects explicit `StepUpAuth` (`StepUpAuth::Biometric` or `StepUpAuth::HumanCredentials`) for
+/// privileged daemon IPC operations (`Lookout`, vault export, and shared-folder boundary changes),
+/// unlocking `coyoted` on the target profile first if currently locked or on another profile.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI flags.
+/// * `client` - Connected `DaemonClient`.
+/// * `biometric` - When `true`, uses biometric split-secret step-up (with optional FIDO2 PIN); otherwise prompts for human credentials.
+///
+/// # Returns
+/// `Ok(StepUpAuth)` ready to attach to the privileged `DaemonRequest`, or an `anyhow::Error` if
+/// inspection, TTY prompting, or initial unlock fails.
 fn collect_daemon_step_up_auth(
     cli: &Cli,
     client: &DaemonClient,
@@ -6307,6 +7459,17 @@ fn collect_daemon_step_up_auth(
     Ok(StepUpAuth::HumanCredentials { credentials })
 }
 
+/// Collects verified non-biometric `FactorCredentials` (Master Password, `.key` paths, and any
+/// required YubiKey/FIDO2 factor) for human-only daemon security mutations such as Master Password
+/// or `CYQ1` Recovery Kit rotation, unlocking `coyoted` first if needed.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `client` - Connected `DaemonClient`.
+///
+/// # Returns
+/// `Ok(FactorCredentials)` populated from interactive TTY prompts and active slot inspection, or
+/// an `anyhow::Error` on IPC or TTY failure.
 fn collect_daemon_human_credentials(
     cli: &Cli,
     client: &DaemonClient,
@@ -6347,6 +7510,20 @@ fn collect_daemon_human_credentials(
     )
 }
 
+/// Prompts for the Master Password (and optional FIDO2 PIN) to build `FactorCredentials`, and
+/// unlocks `coyoted` on `requested_profile_id` when `needs_unlock` is `true`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `client` - Connected `DaemonClient`.
+/// * `requested_profile_id` - Optional target profile UUID to unlock or re-verify against.
+/// * `needs_unlock` - `true` when `coyoted` is not yet unlocked on `requested_profile_id`.
+/// * `inspection` - Pre-authentication `VaultInspectionView` for hardware/FIDO2 detection.
+/// * `active_slot_uses_yubikey` - `true` when the currently active human daemon slot requires a YubiKey.
+///
+/// # Returns
+/// `Ok(FactorCredentials)` containing the freshly prompted human and hardware credentials, or an
+/// `anyhow::Error` if TTY input or daemon unlock fails.
 fn collect_daemon_human_credentials_inner(
     cli: &Cli,
     client: &DaemonClient,
@@ -6400,6 +7577,18 @@ fn collect_daemon_human_credentials_inner(
     Ok(credentials)
 }
 
+/// Unlocks a standalone `Vault` with explicit step-up verification—either cryptographically
+/// re-deriving an enrolled biometric split-secret slot (plus optional YubiKey) when `biometric`
+/// is `true`, or prompting for the human Master Password + Device Key (+ YubiKey) via `unlock_session`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `biometric` - When `true`, unlocks via `unlock_with_biometric_slot` instead of human password prompt.
+/// * `reason` - Human-readable description of the privileged action requesting step-up.
+///
+/// # Returns
+/// `Ok(Vault)` unlocked via verified cryptographic factors, or an `anyhow::Error` if biometrics
+/// are unavailable or authentication fails.
 fn unlock_standalone_vault_with_step_up(
     cli: &Cli,
     biometric: bool,
@@ -6432,6 +7621,17 @@ fn unlock_standalone_vault_with_step_up(
     Ok(unlock_session(cli)?.vault)
 }
 
+/// Executes a step-up authenticated full-vault `Lookout` security audit (delegating to `coyoted`
+/// over IPC when running without `--cache-path`, or running standalone otherwise) and prints the
+/// health score and per-item findings.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `biometric` - When `true`, performs step-up via an enrolled biometric split-secret slot.
+///
+/// # Returns
+/// `Ok(())` after printing the `Lookout` report, or an `anyhow::Error` if step-up authentication
+/// or scan execution fails.
 fn lookout_cli(cli: &Cli, biometric: bool) -> anyhow::Result<()> {
     let report = if cli.cache_path.is_none()
         && let Ok(client) = connect_cli_daemon(cli)
@@ -6479,6 +7679,15 @@ fn lookout_cli(cli: &Cli, biometric: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolves `path` via its deepest existing ancestor, verifies that the parent directory exists,
+/// and rejects overwriting any existing file or symlink at either the raw or resolved path.
+///
+/// # Arguments
+/// * `path` - Proposed new output file path.
+///
+/// # Returns
+/// `Ok(PathBuf)` containing the ancestor-resolved destination path, or an `anyhow::Error` if the
+/// parent directory is invalid or the target already exists.
 fn validate_new_cli_output(path: &Path) -> anyhow::Result<PathBuf> {
     let resolved = resolve_with_existing_ancestor(path)?;
     for candidate in [path, resolved.as_path()] {
@@ -6493,6 +7702,18 @@ fn validate_new_cli_output(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Pre-validates a `coyote export` output path before any KDF or unlock prompt: checks the format
+/// file extension, requires a non-existent path in an existing directory, and rejects overlap with
+/// all protected Coyote directories, `.vault` caches, `.key` files, and Vault Data Folders.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `out_path` - User-supplied export destination path.
+/// * `format` - Target `ExportFormat` (`.1pux`, `.kdbx`, or `.csv`).
+///
+/// # Returns
+/// `Ok(PathBuf)` with the validated resolved output path, or an `anyhow::Error` on extension
+/// mismatch, existing destination, or protected-path overlap.
 fn validate_cli_export_destination(
     cli: &Cli,
     out_path: &Path,
@@ -6519,6 +7740,14 @@ fn validate_cli_export_destination(
     Ok(resolved)
 }
 
+/// Confirms via `symlink_metadata` that `path` is an existing regular non-symlink `.vault` cache file.
+///
+/// # Arguments
+/// * `path` - Filesystem path to the expected `.vault` SQLite cache file.
+///
+/// # Returns
+/// `Ok(())` when `path` is an existing regular file, or an `anyhow::Error` if missing, a symlink,
+/// or a non-file node.
 fn require_existing_vault_file(path: &Path) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(path).context("selected vault cache is unavailable")?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -6527,6 +7756,19 @@ fn require_existing_vault_file(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validates pre-unlock export preconditions against the selected profile (via `coyoted`
+/// `InspectProfile` when connected or local metadata when standalone), confirming that the vault
+/// exists, biometric unlock is enrolled when `--biometric` is set, and `resolved_out` lies outside
+/// the active Vault Data Folder and SQLite cache family.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `resolved_out` - Ancestor-resolved destination path returned by `validate_cli_export_destination`.
+/// * `biometric` - Whether `--biometric` step-up authentication was requested.
+///
+/// # Returns
+/// `Ok(())` when the target vault profile and biometric posture are ready for export, or an
+/// `anyhow::Error` otherwise.
 fn validate_export_target(cli: &Cli, resolved_out: &Path, biometric: bool) -> anyhow::Result<()> {
     let explicit_profile = if cli.profile.is_some() || cli.cache_path.is_some() {
         Some(resolve_cli_profile(cli)?)
@@ -6605,6 +7847,21 @@ fn validate_export_target(cli: &Cli, resolved_out: &Path, biometric: bool) -> an
     Ok(())
 }
 
+/// Runs `coyote export` for `.1pux`, `.kdbx` v4.0, or `.csv`: validates destination isolation and
+/// profile readiness upfront, emits unencrypted/CSV security warnings, prompts and confirms the
+/// `.kdbx` export password when applicable, requires `StepUpAuth`, writes the export via `coyoted`
+/// or standalone exporter, and prints item/file/folder and formula-neutralization summaries.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `format` - Target `ExportFormat` (`OnePux`, `Kdbx`, or `Csv`).
+/// * `out_path` - Destination path for the exported archive or table.
+/// * `include_trashed` - When `true`, includes trashed records in the export.
+/// * `biometric` - When `true`, satisfies `StepUpAuth` using an enrolled biometric split-secret slot.
+///
+/// # Returns
+/// `Ok(())` once the export file is durably written and summarized, or an `anyhow::Error` if
+/// pre-validation, password confirmation, step-up authentication, or export writing fails.
 fn export_vault_cli(
     cli: &Cli,
     format: ExportFormat,
@@ -6710,6 +7967,15 @@ fn export_vault_cli(
     Ok(())
 }
 
+/// Sets the Unix `RLIMIT_CORE` soft and hard resource limits to `0` at startup so unexpected
+/// crashes cannot spill decrypted vault secrets into core-dump files on disk.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(())` when core dumps are disabled, or an `anyhow::Error` wrapping the OS error if
+/// `setrlimit` fails.
 #[cfg(unix)]
 fn disable_core_dumps() -> anyhow::Result<()> {
     let limit = libc::rlimit {
@@ -6723,6 +7989,13 @@ fn disable_core_dumps() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// No-op core-dump suppression stub on non-Unix targets where `RLIMIT_CORE` does not apply.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// Always returns `Ok(())`.
 #[cfg(not(unix))]
 fn disable_core_dumps() -> anyhow::Result<()> {
     Ok(())

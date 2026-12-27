@@ -15,6 +15,8 @@
 //!   first.
 //! - Windows can briefly refuse the rename with a sharing violation while an antivirus or indexer
 //!   holds the destination open; those transient errors are retried for up to ~500 ms.
+//! - After the atomic directory-entry swap succeeds, Unix targets issue a best-effort parent
+//!   directory `fsync` without treating filesystem-specific directory-sync refusals as fatal.
 
 use std::{
     fs, io,
@@ -24,12 +26,14 @@ use std::{
     time::Duration,
 };
 
+/// Internal test fault-injection configuration for synthetic parent-directory `sync_all()` errors.
 #[derive(Default)]
 struct ParentSyncFaultState {
     target_root: Option<PathBuf>,
     error_kind: Option<io::ErrorKind>,
 }
 
+/// Process-wide fault-injection slot consulted by `best_effort_sync_parent_dir` during tests.
 static PARENT_SYNC_FAULT: Mutex<ParentSyncFaultState> = Mutex::new(ParentSyncFaultState {
     target_root: None,
     error_kind: None,
@@ -39,6 +43,15 @@ static PARENT_SYNC_FAULT: Mutex<ParentSyncFaultState> = Mutex::new(ParentSyncFau
 #[doc(hidden)]
 pub struct ParentSyncFaultGuard;
 
+/// Installs a test-only synthetic parent-directory `sync_all()` fault for directories under `root`
+/// until the returned `ParentSyncFaultGuard` is dropped.
+///
+/// # Arguments
+/// * `root` - Directory subtree under which `best_effort_sync_parent_dir` simulates a sync fault.
+/// * `kind` - `io::ErrorKind` recorded for the simulated parent-directory `sync_all()` failure.
+///
+/// # Returns
+/// A `ParentSyncFaultGuard` whose `Drop` implementation clears the injected fault state.
 #[doc(hidden)]
 pub fn install_test_parent_sync_fault(root: &Path, kind: io::ErrorKind) -> ParentSyncFaultGuard {
     let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -50,6 +63,13 @@ pub fn install_test_parent_sync_fault(root: &Path, kind: io::ErrorKind) -> Paren
 }
 
 impl Drop for ParentSyncFaultGuard {
+    /// Clears the active synthetic parent-directory `sync_all()` fault when the guard drops.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `()` after resetting `PARENT_SYNC_FAULT`.
     fn drop(&mut self) {
         if let Ok(mut guard) = PARENT_SYNC_FAULT.lock() {
             guard.target_root = None;
@@ -64,6 +84,12 @@ impl Drop for ParentSyncFaultGuard {
 /// return `EINVAL`, `ENOTSUP`, `EBADF`, `EISDIR`, or `EACCES` when `sync_all()` is called on a
 /// directory handle. Because the atomic `rename` has already committed the new directory entry,
 /// directory `sync_all()` errors must never cause callers to return `Err` or unlink `destination`.
+///
+/// # Arguments
+/// * `directory` - Parent directory whose updated entry should be flushed to durable storage.
+///
+/// # Returns
+/// `()` after attempting `sync_all()` on Unix (or no-op on non-Unix / fault-injected paths).
 pub(crate) fn best_effort_sync_parent_dir(directory: &Path) {
     let injected = PARENT_SYNC_FAULT.lock().ok().and_then(|guard| {
         let root = guard.target_root.as_ref()?;
@@ -81,9 +107,18 @@ pub(crate) fn best_effort_sync_parent_dir(directory: &Path) {
     let _ = directory;
 }
 
-/// Atomically moves `temporary` over `destination`, replacing any existing file in one step.
+/// Atomically moves `temporary` over `destination`, replacing any existing file in one step
+/// without unlinking `destination` first, and retries transient Windows sharing violations.
 ///
 /// The caller owns cleanup of `temporary` if this returns an error.
+///
+/// # Arguments
+/// * `temporary` - Path to the pre-written, `fsync`ed private staging file on the same filesystem.
+/// * `destination` - Target path to create or atomically overwrite.
+///
+/// # Returns
+/// `Ok(())` once `destination` points to the new file and best-effort parent directory sync has
+/// completed, or an `io::Error` if `fs::rename` fails after exhausting platform retries.
 pub fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
     let attempts = if cfg!(windows) { 20 } else { 1 };
     let mut attempt = 0;
@@ -104,8 +139,15 @@ pub fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
-/// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32), or `ERROR_DELETE_PENDING` (303) on
-/// Windows; never on Unix.
+/// Checks whether `error` is a transient Windows file-sharing refusal (`ERROR_ACCESS_DENIED` `5`,
+/// `ERROR_SHARING_VIOLATION` `32`, or `ERROR_DELETE_PENDING` `303`) worthy of a bounded rename
+/// retry; always returns `false` on Unix.
+///
+/// # Arguments
+/// * `error` - The `io::Error` returned by `fs::rename`.
+///
+/// # Returns
+/// `true` on Windows when the raw OS error code is `5`, `32`, or `303`; `false` otherwise.
 fn is_transient_sharing_error(error: &io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 303))
 }

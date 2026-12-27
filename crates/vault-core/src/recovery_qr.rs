@@ -1,24 +1,31 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Immutable 37-byte `CYQ1` Recovery Kit codec and pure-Rust ISO/IEC 18004 QR encoder.
+//! Immutable 37-byte `CYQ1` Recovery Kit codec and pure-Rust ISO/IEC 18004 QR Version 6-M encoder.
 //!
-//! Wire format (`37` bytes total, zero password bytes on paper):
-//! - `0..1`: `version: u8 = 1`
-//! - `1..33`: `recovery_seed: [u8; 32]` (non-zero CSPRNG root seed)
-//! - `33..37`: `crc32: [u8; 4]` (little-endian IEEE CRC-32 over `0..33`)
+//! Wire format (`37` bytes total, zero password-derived bytes or AEAD tags on paper):
+//! - `[0..1]`: `version: u8 = 1`
+//! - `[1..33]`: `recovery_seed: [u8; 32]` (non-zero CSPRNG root seed)
+//! - `[33..37]`: `crc32: [u8; 4]` (little-endian IEEE 802.3 CRC-32 over `[0..33]`)
 //!
-//! Encoded as `60` uppercase unpadded Base32 characters (`A-Z`, `2-7`) with prefix `CYQ1-` and
-//! 12 hyphen-separated 5-character groups (`76` chars total), plus a 41x41 QR Version 6-M matrix.
-//! All format, version, and CRC-32 checks run pre-KDF before touching disk or running Argon2id.
+//! Encoded as `60` uppercase unpadded RFC 4648 Base32 characters (`A-Z`, `2-7`) with prefix
+//! `CYQ1-` and 12 hyphen-separated 5-character groups (`76` characters total in
+//! [`RecoveryQrBundle::grouped_code`]), alongside a `41x41` ISO/IEC 18004 QR Version 6-M matrix
+//! (`4` interleaved `RS(43, 27)` Reed-Solomon blocks over `GF(2^8)`, evaluated across all `8` mask
+//! patterns). Password binding lives exclusively in the blind sync pool's two-layer Setup Capsule
+//! so Master Password rotation preserves the printed kit, and all format, version, CRC-32, and
+//! non-zero seed checks run pre-KDF before touching disk or allocating Argon2id memory.
 
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{VaultError, memory::LockedKey};
 
+/// Total binary byte length (`37` bytes: `1B version || 32B seed || 4B CRC-32`) of a `CYQ1` packet.
 pub const RECOVERY_QR_PACKET_BYTES: usize = 37;
+/// Exact Base32 character count (`60` uppercase characters, excluding the `"CYQ1"` prefix) encoding `37` bytes.
 pub const RECOVERY_QR_CODE_CHARS: usize = 60;
+/// Dimension (`41` modules per side) of an ISO/IEC 18004 QR Version 6 symbol.
 pub const QR_V6_MODULES: usize = 41;
 const QR_V6_M_MAX_ALPHANUMERIC_CHARS: usize = 154;
 const MAX_RAW_RECOVERY_CODE_BYTES: usize = 1024;
@@ -30,6 +37,8 @@ const QR_TOTAL_CODEWORDS: usize = 172;
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const QR_ALPHANUMERIC: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 
+/// Zeroizing `CYQ1` Recovery Kit representation pairing compact and hyphen-grouped Base32 strings
+/// with the rendered `41x41` QR Version 6-M boolean module grid.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct RecoveryQrBundle {
     pub compact_code: String,
@@ -39,10 +48,30 @@ pub struct RecoveryQrBundle {
     pub qr_modules: Vec<bool>,
 }
 
+/// Wraps a human-readable pre-KDF `CYQ1` validation failure reason in
+/// [`VaultError::InvalidKeyfile`].
+///
+/// # Arguments
+///
+/// * `reason` - Static diagnostic message describing why the `CYQ1` recovery code was rejected.
+///
+/// # Returns
+///
+/// Returns `VaultError::InvalidKeyfile(reason.to_owned())`.
 fn invalid_recovery_code(reason: &str) -> VaultError {
     VaultError::InvalidKeyfile(reason.to_owned())
 }
 
+/// Copies `source` into `target` after verifying exact slice length equality without panicking.
+///
+/// # Arguments
+///
+/// * `target` - Mutable destination byte slice.
+/// * `source` - Source byte slice that must have the exact length of `target`.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after copying, or [`VaultError::Serialization`] if `target.len() != source.len()`.
 fn copy_bytes(target: &mut [u8], source: &[u8]) -> Result<(), VaultError> {
     if target.len() != source.len() {
         return Err(VaultError::Serialization);
@@ -51,6 +80,16 @@ fn copy_bytes(target: &mut [u8], source: &[u8]) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Computes the reflected IEEE 802.3 `CRC-32` checksum (polynomial `0xedb8_8320`) over `bytes`
+/// using branchless bit masking to detect paper transcription or QR mis-scan errors pre-KDF.
+///
+/// # Arguments
+///
+/// * `bytes` - Byte slice (`[0..33]` of the `CYQ1` packet) to checksum.
+///
+/// # Returns
+///
+/// Returns the 32-bit unsigned IEEE `CRC-32` value.
 fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for byte in bytes {
@@ -63,6 +102,17 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// Encodes `bytes` into an unpadded uppercase RFC 4648 Base32 string (`A-Z`, `2-7`) inside a
+/// `Zeroizing<String>`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw binary packet slice (`37` bytes for `CYQ1`, producing `60` characters).
+///
+/// # Returns
+///
+/// Returns `Ok(Zeroizing<String>)` containing the Base32 characters, or
+/// [`VaultError::Serialization`] if an alphabet lookup index is out of bounds.
 fn base32_encode(bytes: &[u8]) -> Result<Zeroizing<String>, VaultError> {
     let mut encoded = Zeroizing::new(String::with_capacity(RECOVERY_QR_CODE_CHARS));
     let mut accumulator = 0u32;
@@ -91,6 +141,18 @@ fn base32_encode(bytes: &[u8]) -> Result<Zeroizing<String>, VaultError> {
     Ok(encoded)
 }
 
+/// Enforces `MAX_RAW_RECOVERY_CODE_BYTES` (`1024`), uppercases `raw_code` into a zeroizing buffer,
+/// strips the mandatory `"CYQ1"` prefix and formatting separators (whitespace, `'-'`, `':'`), and
+/// verifies that exactly [`RECOVERY_QR_CODE_CHARS`] (`60`) valid Base32 characters remain.
+///
+/// # Arguments
+///
+/// * `raw_code` - User-typed or QR-scanned `CYQ1` recovery string.
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<String>` containing the normalized 60-character Base32 body, or
+/// [`VaultError::InvalidKeyfile`] if oversized, missing `"CYQ1"`, wrong length, or invalid Base32.
 fn normalize_code(raw_code: &str) -> Result<Zeroizing<String>, VaultError> {
     if raw_code.len() > MAX_RAW_RECOVERY_CODE_BYTES {
         return Err(invalid_recovery_code("invalid Recovery QR code length"));
@@ -117,6 +179,18 @@ fn normalize_code(raw_code: &str) -> Result<Zeroizing<String>, VaultError> {
     Ok(normalized)
 }
 
+/// Decodes a normalized 60-character uppercase Base32 string into exactly
+/// [`RECOVERY_QR_PACKET_BYTES`] (`37` bytes) while rejecting non-canonical non-zero trailing pad
+/// bits (`4` trailing bits in `60 * 5 = 300` bits vs `37 * 8 = 296` bits).
+///
+/// # Arguments
+///
+/// * `code` - Normalized 60-character uppercase Base32 `CYQ1` payload string.
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<Vec<u8>>` of length `37`, or [`VaultError::InvalidKeyfile`] if any
+/// character is outside `A-Z` / `2-7` or trailing unused bits are non-zero.
 fn base32_decode(code: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let mut decoded = Zeroizing::new(Vec::with_capacity(RECOVERY_QR_PACKET_BYTES));
     let mut accumulator = 0u32;
@@ -150,6 +224,19 @@ fn base32_decode(code: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     Ok(decoded)
 }
 
+/// Normalizes and Base32-decodes `raw_code`, verifies `version == 1`, checks the little-endian
+/// IEEE `CRC-32` over `[0..33]`, rejects an all-zero `[0u8; 32]` recovery seed in constant time,
+/// and pins the 32-byte `recovery_seed` into a 64 KiB [`LockedKey`].
+///
+/// # Arguments
+///
+/// * `raw_code` - Raw user-supplied `CYQ1` Recovery Kit string.
+///
+/// # Returns
+///
+/// Returns the 32-byte page-locked [`LockedKey`] `recovery_seed`, or
+/// [`VaultError::InvalidKeyfile`] / [`VaultError::MemoryLock`] if malformed, wrong version,
+/// checksum-mismatched, all-zero, or unable to lock RAM.
 fn parse_recovery_packet(raw_code: &str) -> Result<LockedKey, VaultError> {
     let normalized = normalize_code(raw_code)?;
     let bytes = base32_decode(&normalized)?;
@@ -178,7 +265,19 @@ fn parse_recovery_packet(raw_code: &str) -> Result<LockedKey, VaultError> {
     LockedKey::from_mut_array(&mut seed)
 }
 
-/// Encodes a 32-byte page-locked `recovery_seed` into an immutable 37-byte `CYQ1` text + QR bundle.
+/// Encodes a non-zero 32-byte page-locked `recovery_seed` into the immutable 37-byte `CYQ1`
+/// packet (`1 || seed || crc32_le`), formats both compact (`64`-char) and hyphen-grouped (`76`-char)
+/// Base32 strings, and renders the optimal-mask `41x41` QR Version 6-M matrix.
+///
+/// # Arguments
+///
+/// * `recovery_seed` - Non-zero 32-byte page-locked [`LockedKey`] recovery root seed.
+///
+/// # Returns
+///
+/// Returns a zeroizing [`RecoveryQrBundle`] containing text codes and `41x41` QR modules, or
+/// [`VaultError::Crypto`] if `recovery_seed` is all-zero, or [`VaultError::Serialization`] on
+/// encoding failure.
 pub fn seal_recovery_seed(recovery_seed: &LockedKey) -> Result<RecoveryQrBundle, VaultError> {
     if bool::from(recovery_seed.expose().as_slice().ct_eq(&[0u8; 32])) {
         return Err(VaultError::Crypto("invalid all-zero recovery seed"));
@@ -222,21 +321,65 @@ pub fn seal_recovery_seed(recovery_seed: &LockedKey) -> Result<RecoveryQrBundle,
     })
 }
 
+/// Validates a `CYQ1` Recovery Kit string pre-KDF (prefix, Base32 syntax, version `1`, IEEE
+/// `CRC-32`, and non-zero seed) without retaining the decoded `recovery_seed` in memory.
+///
+/// # Arguments
+///
+/// * `raw_code` - Candidate `CYQ1` Recovery Kit text to inspect.
+///
+/// # Returns
+///
+/// Returns `Ok(1)` representing verified `CYQ1` format version `1`, or
+/// [`VaultError::InvalidKeyfile`] / [`VaultError::MemoryLock`] if validation fails.
 pub fn inspect_recovery_qr(raw_code: &str) -> Result<u8, VaultError> {
     let _ = parse_recovery_packet(raw_code)?;
     Ok(1)
 }
 
+/// Decodes and validates a `CYQ1` Recovery Kit string pre-KDF and returns its 32-byte
+/// `recovery_seed` inside a 64 KiB page-pinned [`LockedKey`].
+///
+/// # Arguments
+///
+/// * `raw_code` - User-entered or QR-scanned `CYQ1` Recovery Kit string.
+///
+/// # Returns
+///
+/// Returns the 32-byte page-locked [`LockedKey`] `recovery_seed`, or
+/// [`VaultError::InvalidKeyfile`] / [`VaultError::MemoryLock`] if invalid.
 pub fn open_recovery_qr(raw_code: &str) -> Result<LockedKey, VaultError> {
     parse_recovery_packet(raw_code)
 }
 
+/// Appends the `count` least-significant bits of `value` in most-significant-bit-first order onto
+/// `bits`.
+///
+/// # Arguments
+///
+/// * `bits` - Destination bit vector being assembled for QR codeword packing.
+/// * `value` - Unsigned integer holding the bits to append.
+/// * `count` - Number of low-order bits (`0..=32`) to emit MSB-first.
+///
+/// # Returns
+///
+/// Returns `()` after extending `bits`.
 fn append_bits(bits: &mut Vec<bool>, value: u32, count: usize) {
     for shift in (0..count).rev() {
         bits.push((value >> shift) & 1 != 0);
     }
 }
 
+/// Maps an ASCII byte to its ISO/IEC 18004 Table 5 Alphanumeric mode index (`0..=44`).
+///
+/// # Arguments
+///
+/// * `character` - Single ASCII byte from the payload string.
+///
+/// # Returns
+///
+/// Returns `Some(0..=44)` if `character` belongs to the 45-character QR alphanumeric alphabet, or
+/// `None` otherwise.
 fn alphanumeric_value(character: u8) -> Option<u32> {
     QR_ALPHANUMERIC
         .iter()
@@ -244,6 +387,19 @@ fn alphanumeric_value(character: u8) -> Option<u32> {
         .and_then(|value| u32::try_from(value).ok())
 }
 
+/// Encodes `code` (`1..=154` QR alphanumeric characters) into `108` ISO/IEC 18004 Version 6-M data
+/// codewords using mode indicator `0010`, a 9-bit character count, 11-bit character pairs (6-bit
+/// trailing singleton), terminator zeros, byte alignment, and alternating `0xec`/`0x11` pad bytes.
+///
+/// # Arguments
+///
+/// * `code` - Uppercase alphanumeric string (such as `"CYQ1..."`) to pack into QR data codewords.
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<Vec<u8>>` of `108` data codewords, or [`VaultError::InvalidKeyfile`] /
+/// [`VaultError::Serialization`] if `code` is empty, exceeds `154` chars, or contains unsupported
+/// characters.
 fn alphanumeric_data(code: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     if code.is_empty() || code.len() > QR_V6_M_MAX_ALPHANUMERIC_CHARS {
         return Err(invalid_recovery_code("QR alphanumeric payload is too long"));
@@ -295,6 +451,17 @@ fn alphanumeric_data(code: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     Ok(data)
 }
 
+/// Multiplies two elements in the QR Galois field `GF(2^8)` modulo irreducible polynomial
+/// `x^8 + x^4 + x^3 + x^2 + 1` (`0x11d`).
+///
+/// # Arguments
+///
+/// * `left` - First `GF(2^8)` field element.
+/// * `right` - Second `GF(2^8)` field element.
+///
+/// # Returns
+///
+/// Returns the `GF(2^8)` product byte `u8`.
 fn gf_multiply(mut left: u8, mut right: u8) -> u8 {
     let mut product = 0u8;
     for _ in 0..8 {
@@ -311,6 +478,17 @@ fn gf_multiply(mut left: u8, mut right: u8) -> u8 {
     product
 }
 
+/// Builds the degree-16 Reed-Solomon generator polynomial `prod_{i=0..15} (x - 2^i)` over
+/// `GF(2^8)` required for QR Version 6-M (`16` ECC codewords per 27-byte data block).
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<Vec<u8>>` containing the `17` generator polynomial coefficients in
+/// descending degree order.
 fn rs_generator() -> Zeroizing<Vec<u8>> {
     let mut generator = Zeroizing::new(vec![1u8]);
     let mut root = 1u8;
@@ -330,6 +508,18 @@ fn rs_generator() -> Zeroizing<Vec<u8>> {
     generator
 }
 
+/// Computes the 16-byte Reed-Solomon polynomial division remainder (`ECC` codewords) for a single
+/// 27-byte QR Version 6-M data block over `GF(2^8)`.
+///
+/// # Arguments
+///
+/// * `data` - Single 27-byte QR data block slice.
+/// * `generator` - Degree-16 Reed-Solomon generator coefficients from `rs_generator`.
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<Vec<u8>>` of `16` error-correction bytes, or
+/// [`VaultError::Serialization`] on bounds error.
 fn rs_remainder(data: &[u8], generator: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let mut remainder = Zeroizing::new(vec![0u8; QR_BLOCK_ECC]);
     for byte in data {
@@ -349,6 +539,18 @@ fn rs_remainder(data: &[u8], generator: &[u8]) -> Result<Zeroizing<Vec<u8>>, Vau
     Ok(remainder)
 }
 
+/// Splits `108` data codewords into `4` blocks of `27` bytes, computes `16` Reed-Solomon ECC bytes
+/// per block, and interleaves data codewords followed by ECC codewords into the final `172`-byte
+/// QR Version 6-M codeword stream.
+///
+/// # Arguments
+///
+/// * `data` - Exact `108`-byte packed alphanumeric data codeword slice.
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<Vec<u8>>` of `172` interleaved data + ECC codewords, or
+/// [`VaultError::Serialization`] if `data.len() != 108`.
 fn rs_codewords(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     if data.len() != QR_DATA_CODEWORDS {
         return Err(VaultError::Serialization);
@@ -374,6 +576,8 @@ fn rs_codewords(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     Ok(result)
 }
 
+/// Zeroizing `41x41` QR Version 6 grid tracking module darkness alongside a parallel boolean map
+/// marking non-maskable function patterns (finders, separators, timing, alignment, and format).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct QrMatrix {
     modules: Vec<bool>,
@@ -381,6 +585,16 @@ struct QrMatrix {
 }
 
 impl QrMatrix {
+    /// Allocates a blank `41x41` (`1,681`-module) `QrMatrix` initialized to light non-function
+    /// cells.
+    ///
+    /// # Arguments
+    ///
+    /// * None.
+    ///
+    /// # Returns
+    ///
+    /// Returns a zero-initialized `41x41` `QrMatrix`.
     fn new() -> Self {
         Self {
             modules: vec![false; QR_V6_MODULES * QR_V6_MODULES],
@@ -388,6 +602,20 @@ impl QrMatrix {
         }
     }
 
+    /// Sets module `(row, column)` to `dark` and optionally marks it as a protected QR function
+    /// module immune to data masking. Out-of-range coordinates are ignored safely.
+    ///
+    /// # Arguments
+    ///
+    /// * `&mut self` - Target `QrMatrix` being populated.
+    /// * `row` - Zero-based row coordinate (`0..41`).
+    /// * `column` - Zero-based column coordinate (`0..41`).
+    /// * `dark` - `true` for a dark module, `false` for a light module.
+    /// * `function` - `true` to mark `(row, column)` as a reserved function-pattern cell.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()`.
     fn set(&mut self, row: usize, column: usize, dark: bool, function: bool) {
         let Some(index) = row
             .checked_mul(QR_V6_MODULES)
@@ -406,6 +634,18 @@ impl QrMatrix {
         }
     }
 
+    /// Reports whether `(row, column)` is reserved by a QR function pattern (returning `true` for
+    /// out-of-bounds coordinates so callers skip them).
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - `QrMatrix` to query.
+    /// * `row` - Zero-based row coordinate.
+    /// * `column` - Zero-based column coordinate.
+    ///
+    /// # Returns
+    ///
+    /// Returns `true` if `(row, column)` is a function module or out of range, else `false`.
     fn is_function(&self, row: usize, column: usize) -> bool {
         row.checked_mul(QR_V6_MODULES)
             .and_then(|value| value.checked_add(column))
@@ -414,6 +654,17 @@ impl QrMatrix {
             .unwrap_or(true)
     }
 
+    /// Reads the dark/light boolean state of module `(row, column)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - `QrMatrix` to query.
+    /// * `row` - Zero-based row coordinate (`0..41`).
+    /// * `column` - Zero-based column coordinate (`0..41`).
+    ///
+    /// # Returns
+    ///
+    /// Returns `true` if `(row, column)` is dark, or `false` if light or out of bounds.
     fn module(&self, row: usize, column: usize) -> bool {
         row.checked_mul(QR_V6_MODULES)
             .and_then(|value| value.checked_add(column))
@@ -423,6 +674,18 @@ impl QrMatrix {
     }
 }
 
+/// Stamps a `7x7` ISO/IEC 18004 finder pattern plus its surrounding 1-module light separator at
+/// top-left anchor `(row, column)` (clipping separator cells that fall outside the `41x41` border).
+///
+/// # Arguments
+///
+/// * `matrix` - Target `QrMatrix` receiving the finder pattern and separator.
+/// * `row` - Top-left signed row anchor (`0` or `34`).
+/// * `column` - Top-left signed column anchor (`0` or `34`).
+///
+/// # Returns
+///
+/// Returns `()`.
 fn place_finder(matrix: &mut QrMatrix, row: isize, column: isize) {
     for row_offset in -1isize..=7 {
         for column_offset in -1isize..=7 {
@@ -449,6 +712,16 @@ fn place_finder(matrix: &mut QrMatrix, row: isize, column: isize) {
     }
 }
 
+/// Marks both 15-bit format-information strips around the three finder patterns as reserved
+/// function modules prior to zigzag codeword placement.
+///
+/// # Arguments
+///
+/// * `matrix` - Target `QrMatrix` in which format-information coordinates are reserved.
+///
+/// # Returns
+///
+/// Returns `()`.
 fn reserve_format(matrix: &mut QrMatrix) {
     for index in 0..=8 {
         if index != 6 {
@@ -464,6 +737,19 @@ fn reserve_format(matrix: &mut QrMatrix) {
     }
 }
 
+/// Constructs the unmasked QR Version 6-M `41x41` matrix containing all three finder patterns,
+/// timing lines, the `(34, 34)` `5x5` alignment pattern, the fixed dark module `(33, 8)`, reserved
+/// format cells, and all `172 * 8` interleaved data/ECC bits plus `7` remainder zero bits placed in
+/// upward/downward two-column zigzags skipping timing column `6`.
+///
+/// # Arguments
+///
+/// * `data` - `108`-byte packed alphanumeric data codeword slice.
+///
+/// # Returns
+///
+/// Returns the populated unmasked `QrMatrix`, or [`VaultError::Serialization`] if codeword or bit
+/// counts fail the exact `1,383`-module data capacity invariant.
 fn base_qr_matrix(data: &[u8]) -> Result<QrMatrix, VaultError> {
     let codewords = rs_codewords(data)?;
     let mut matrix = QrMatrix::new();
@@ -531,6 +817,19 @@ fn base_qr_matrix(data: &[u8]) -> Result<QrMatrix, VaultError> {
     Ok(matrix)
 }
 
+/// Evaluates ISO/IEC 18004 Table 10 data-masking predicate `mask` (`0..=7`) at coordinate
+/// `(row, column)`.
+///
+/// # Arguments
+///
+/// * `mask` - QR mask pattern index (`0..=7`).
+/// * `row` - Zero-based module row coordinate.
+/// * `column` - Zero-based module column coordinate.
+///
+/// # Returns
+///
+/// Returns `true` when non-function module `(row, column)` must be inverted under `mask`, or
+/// `false` otherwise.
 fn mask_bit(mask: u8, row: usize, column: usize) -> bool {
     let product = row.saturating_mul(column);
     let sum = row.saturating_add(column);
@@ -547,6 +846,16 @@ fn mask_bit(mask: u8, row: usize, column: usize) -> bool {
     }
 }
 
+/// Computes the 15-bit `BCH(15, 5)` format-information codeword for Error Correction Level `M`
+/// (`0b00`) and `mask` (`0..=7`) XORed with ISO/IEC 18004 format mask `0x5412`.
+///
+/// # Arguments
+///
+/// * `mask` - Selected QR mask pattern index (`0..=7`).
+///
+/// # Returns
+///
+/// Returns the masked 15-bit format codeword in the low 15 bits of a `u16`.
 fn format_bits(mask: u8) -> u16 {
     let data = u16::from(mask);
     let mut remainder = data << 10;
@@ -558,10 +867,31 @@ fn format_bits(mask: u8) -> u16 {
     ((data << 10) | (remainder & 0x3ff)) ^ 0x5412
 }
 
+/// Extracts bit `index` (`0..15`) from a 15-bit QR format-information codeword.
+///
+/// # Arguments
+///
+/// * `format` - 15-bit masked BCH format word returned by `format_bits`.
+/// * `index` - Bit position (`0..15`, LSB-indexed) to extract.
+///
+/// # Returns
+///
+/// Returns `true` if bit `index` of `format` is `1`, or `false` if `0`.
 fn format_bit(format: u16, index: usize) -> bool {
     (format >> index) & 1 != 0
 }
 
+/// Writes both redundant copies of the 15-bit Level-M format codeword for `mask` (plus the fixed
+/// dark module at `(QR_V6_MODULES - 8, 8)`) into `matrix`.
+///
+/// # Arguments
+///
+/// * `matrix` - Masked `QrMatrix` receiving format-information bits.
+/// * `mask` - Mask index (`0..=7`) encoded into the format strips.
+///
+/// # Returns
+///
+/// Returns `()`.
 fn place_format(matrix: &mut QrMatrix, mask: u8) {
     let format = format_bits(mask);
     for index in 0..=5 {
@@ -592,6 +922,16 @@ fn place_format(matrix: &mut QrMatrix, mask: u8) {
     matrix.set(QR_V6_MODULES - 8, 8, true, true);
 }
 
+/// Evaluates ISO/IEC 18004 mask-penalty rules N1 (`>= 5` consecutive same-color modules) and N3
+/// (`1:1:3:1:1` finder-like patterns adjacent to 4 light modules) along a single row or column.
+///
+/// # Arguments
+///
+/// * `line` - 41-element boolean slice representing one QR row or column.
+///
+/// # Returns
+///
+/// Returns the combined N1 + N3 penalty score for `line`.
 fn line_penalty(line: &[bool]) -> usize {
     let mut penalty = 0usize;
     let mut index = 0usize;
@@ -621,6 +961,17 @@ fn line_penalty(line: &[bool]) -> usize {
     penalty
 }
 
+/// Computes the total ISO/IEC 18004 mask-selection penalty score across all four rules: N1
+/// (run-length), N2 (`2x2` solid blocks), N3 (`1:1:3:1:1` false finders), and N4 (deviation from
+/// 50% dark-module balance).
+///
+/// # Arguments
+///
+/// * `matrix` - Fully formatted candidate `QrMatrix` to score.
+///
+/// # Returns
+///
+/// Returns the aggregate `usize` penalty score (lower is better).
 fn penalty(matrix: &QrMatrix) -> usize {
     let mut result = 0usize;
     for index in 0..QR_V6_MODULES {
@@ -649,6 +1000,18 @@ fn penalty(matrix: &QrMatrix) -> usize {
     result + deviation * 10
 }
 
+/// Encodes an uppercase alphanumeric payload (`1..=154` chars, such as `"CYQ1..."`) into an
+/// ISO/IEC 18004 QR Version 6-M (`41x41`) row-major boolean module vector by evaluating all 8 data
+/// masks, zeroizing superseded candidates, and returning the lowest-penalty symbol.
+///
+/// # Arguments
+///
+/// * `compact_code` - Compact uppercase alphanumeric `CYQ1` string (`64` chars) to QR-encode.
+///
+/// # Returns
+///
+/// Returns a `1,681`-element (`41 * 41`) row-major `Vec<bool>` (`true` = dark module), or
+/// [`VaultError::InvalidKeyfile`] / [`VaultError::Serialization`] if `compact_code` is invalid.
 pub fn encode_qr_v6_m(compact_code: &str) -> Result<Vec<bool>, VaultError> {
     let data = alphanumeric_data(compact_code)?;
     let base = base_qr_matrix(&data)?;
@@ -677,6 +1040,19 @@ pub fn encode_qr_v6_m(compact_code: &str) -> Result<Vec<bool>, VaultError> {
     best.ok_or(VaultError::Serialization)
 }
 
+/// Samples module `(row, column)` from a `size x size` row-major QR grid while treating negative
+/// or `>= size` quiet-zone coordinates as light (`false`).
+///
+/// # Arguments
+///
+/// * `modules` - Row-major QR boolean grid of length `size * size`.
+/// * `size` - Side dimension of the square QR grid (`41` for Version 6).
+/// * `row` - Signed row coordinate (including negative/overflow quiet-zone margin).
+/// * `column` - Signed column coordinate (including negative/overflow quiet-zone margin).
+///
+/// # Returns
+///
+/// Returns `true` if `(row, column)` lies inside `0..size` and is dark, or `false` otherwise.
 fn unicode_module(modules: &[bool], size: usize, row: isize, column: isize) -> bool {
     if row < 0 || column < 0 || row >= size as isize || column >= size as isize {
         return false;
@@ -689,6 +1065,19 @@ fn unicode_module(modules: &[bool], size: usize, row: isize, column: isize) -> b
         .unwrap_or(false)
 }
 
+/// Renders a `size x size` row-major QR module grid with a 2-module light quiet zone on all four
+/// sides using vertically packed Unicode half-block characters (`'█'`, `'▀'`, `'▄'`, `' '`) for
+/// scannable TTY output.
+///
+/// # Arguments
+///
+/// * `modules` - Row-major boolean QR grid of length `size * size` (`true` = dark).
+/// * `size` - Non-zero side dimension of the square QR grid (`41` for [`QR_V6_MODULES`]).
+///
+/// # Returns
+///
+/// Returns a newline-terminated multi-line Unicode `String`, or [`VaultError::Serialization`] if
+/// `size == 0` or `modules.len() != size * size`.
 pub fn render_qr_unicode(modules: &[bool], size: usize) -> Result<String, VaultError> {
     let expected = size.checked_mul(size).ok_or(VaultError::Serialization)?;
     if size == 0 || modules.len() != expected {

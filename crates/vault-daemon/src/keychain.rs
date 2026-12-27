@@ -1,6 +1,24 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Cross-platform OS credential storage for 512-bit Device Key slot enrollments, HTTPS relay
+//! bearer tokens, and 256-bit Emergency Distress PIN peppers.
+//!
+//! Platform backends, trust boundaries, and security invariants:
+//! - **macOS (`macos-keychain`):** Stores and retrieves generic-password entries via
+//!   `/usr/bin/security -i` interactive `stdin` pipes so secret material never appears in process
+//!   `argv` or environment variables.
+//! - **Windows (`windows-dpapi`):** Protects credentials under `CurrentUser` DPAPI
+//!   (`System.Security.Cryptography.ProtectedData`) with domain-separated `coyote:v1:cnsa2:*`
+//!   additional entropy and persists `.dpapi` blobs atomically inside `state_dir/keychain/`.
+//! - **Linux (`linux-secret-service`):** Persists items in the `org.freedesktop.secrets` D-Bus
+//!   Secret Service keyring via verified non-group/world-writable `secret-tool` binaries (including
+//!   NixOS `/nix/store/` canonical targets), piping secrets exclusively over `stdin`.
+//! - **Verification gates:** Every slot key is canonicalized as printable ASCII and validated
+//!   through `derive_keyfile_slices_factor` before storage, every write performs a constant-time
+//!   read-back check, and every slot-key deletion verifies absence afterwards so Distress PIN
+//!   execution never trusts silent keyring deletion failures.
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -30,13 +48,27 @@ use crate::{
     ipc::write_new_private_file,
 };
 
+/// Subdirectory name inside `state_dir` holding Windows `.dpapi` blobs and headless Distress fallbacks.
 pub const KEYCHAIN_DIRECTORY: &str = "keychain";
+/// Keychain / Secret Service `service` identifier for per-slot 512-bit Device Key enrollments.
 pub const SLOT_KEY_SERVICE: &str = "coyote.vault.slot-key.v1";
+/// Keychain / Secret Service `service` identifier for 256-bit Emergency Distress PIN peppers.
 pub const DISTRESS_PEPPER_SERVICE: &str = "coyote.vault.distress-pepper.v1";
 pub(crate) mod provider_distress;
 
+/// Expands the shared `SystemKeychainProvider` Distress PIN pepper trait methods delegating to
+/// `provider_distress`.
 macro_rules! system_distress_methods {
     () => {
+        /// Stores a 256-bit Emergency Distress PIN pepper for `locator_id` in the OS credential
+        /// backend (or private `0600` fallback when unavailable) and verifies constant-time read-back.
+        ///
+        /// # Arguments
+        /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+        /// * `pepper` - Raw 32-byte Distress PIN pepper bytes.
+        ///
+        /// # Returns
+        /// `Ok(())` once persisted and verified, or a `VaultError` if storage or read-back fails.
         fn store_distress_pepper(
             &self,
             locator_id: &str,
@@ -45,6 +77,15 @@ macro_rules! system_distress_methods {
             provider_distress::store_system(self, locator_id, pepper)
         }
 
+        /// Loads the 256-bit Emergency Distress PIN pepper for `locator_id` from the OS credential
+        /// backend or private `0600` fallback store.
+        ///
+        /// # Arguments
+        /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+        ///
+        /// # Returns
+        /// `Ok(Zeroizing<[u8; 32]>)` containing the 32-byte pepper, or a `VaultError` if absent or
+        /// unreadable.
         fn load_distress_pepper(
             &self,
             locator_id: &str,
@@ -52,36 +93,186 @@ macro_rules! system_distress_methods {
             provider_distress::load_system(self, locator_id)
         }
 
+        /// Deletes the Emergency Distress PIN pepper for `locator_id` from the active OS credential
+        /// backend or private `0600` fallback store.
+        ///
+        /// # Arguments
+        /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+        ///
+        /// # Returns
+        /// `Ok(())` when removed or already absent, or a `VaultError` if deletion fails.
         fn delete_distress_pepper(&self, locator_id: &str) -> Result<(), VaultError> {
             provider_distress::delete_system(self, locator_id)
         }
     };
 }
+/// Sentinel nil UUID queried during Linux Secret Service availability probes.
 #[cfg(target_os = "linux")]
 const MISSING_SLOT: &str = "00000000-0000-0000-0000-000000000000";
 
+/// Cross-platform abstraction over OS credential stores (macOS Keychain, Windows DPAPI, Linux
+/// Secret Service, and in-memory test simulation) for Device Keys, relay tokens, and Distress
+/// peppers.
 pub trait KeychainProvider: Send + Sync {
+    /// Returns the static identifier of the active keychain backend (e.g. `"macos-keychain"`,
+    /// `"windows-dpapi"`, `"linux-secret-service"`, or `"simulated-keychain"`).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// A `'static` string naming the credential backend.
     fn backend_name(&self) -> &'static str;
+
+    /// Reports whether the OS credential backend is reachable and operational in the current user
+    /// session.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `true` if credentials can be stored and queried; `false` when unavailable or headless.
     fn is_available(&self) -> bool;
+
+    /// Probes whether a Device Key is enrolled for `slot_id`, distinguishing definitive absence
+    /// (`Ok(false)`) from backend lookup errors (`Err(...)`).
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID to query in the OS credential store.
+    ///
+    /// # Returns
+    /// `Ok(true)` if an entry exists, `Ok(false)` if provably absent, or a `VaultError` if the
+    /// lookup operation failed.
     fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError>;
+
+    /// Convenience wrapper around `try_has_slot_key` that collapses lookup errors to `false` for
+    /// non-destructive UI status checks.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID to query in the OS credential store.
+    ///
+    /// # Returns
+    /// `true` when `try_has_slot_key(slot_id)` returns `Ok(true)`; `false` otherwise.
     fn has_slot_key(&self, slot_id: &Uuid) -> bool {
         self.try_has_slot_key(slot_id).unwrap_or(false)
     }
+
+    /// Canonicalizes, stores, and read-back verifies the printable ASCII 512-bit Device Key
+    /// material for `slot_id`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID associated with the Device Key.
+    /// * `keyfile_material` - Printable ASCII Device Key text read from the user's `.key` file.
+    ///
+    /// # Returns
+    /// `Ok(())` once the canonical Device Key is stored and verified in constant time, or a
+    /// `VaultError` if validation, storage, or read-back fails.
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError>;
+
+    /// Loads and canonicalizes the enrolled printable ASCII Device Key material for `slot_id`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID whose Device Key material is requested.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the canonical newline-terminated ASCII Device Key, or a
+    /// `VaultError` if the slot is not enrolled or the stored payload is invalid.
     fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError>;
+
+    /// Deletes the enrolled Device Key for `slot_id` and verifies that the entry no longer exists
+    /// in the credential store.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID whose keychain Device Key must be destroyed.
+    ///
+    /// # Returns
+    /// `Ok(())` when the entry is provably absent, or a `VaultError` if deletion fails or the
+    /// entry survives removal.
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError>;
+
+    /// Validates, stores, and read-back verifies the optional sync relay bearer token.
+    ///
+    /// # Arguments
+    /// * `token` - Bearer token string to validate and persist.
+    ///
+    /// # Returns
+    /// `Ok(())` once persisted and verified in constant time, or a `VaultError` if invalid or
+    /// rejected by the backend.
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError>;
+
+    /// Loads and validates the stored sync relay bearer token from the OS credential backend.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the validated bearer token, or a `VaultError` if no
+    /// token is stored or validation fails.
     fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError>;
+
+    /// Removes any stored sync relay bearer token from the OS credential backend, treating absence
+    /// as idempotent success.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(())` when the relay token is removed or already absent, or a `VaultError` on failure.
     fn delete_relay_token(&self) -> Result<(), VaultError>;
+
+    /// Stores a 256-bit Emergency Distress PIN pepper under `locator_id`.
+    ///
+    /// # Arguments
+    /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+    /// * `pepper` - Raw 32-byte Distress PIN pepper bytes.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and read-back verified, or a `VaultError` on failure.
     fn store_distress_pepper(&self, locator_id: &str, pepper: &[u8; 32]) -> Result<(), VaultError>;
+
+    /// Loads the 256-bit Emergency Distress PIN pepper associated with `locator_id`.
+    ///
+    /// # Arguments
+    /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the 32-byte pepper, or a `VaultError` if absent or
+    /// unreadable.
     fn load_distress_pepper(&self, locator_id: &str) -> Result<Zeroizing<[u8; 32]>, VaultError>;
+
+    /// Deletes the Emergency Distress PIN pepper associated with `locator_id`, treating absence as
+    /// idempotent success.
+    ///
+    /// # Arguments
+    /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+    ///
+    /// # Returns
+    /// `Ok(())` when removed or already absent, or a `VaultError` if deletion is refused.
     fn delete_distress_pepper(&self, locator_id: &str) -> Result<(), VaultError>;
 }
 
+/// Returns the private keychain storage directory (`state_dir/keychain`) used for Windows DPAPI
+/// blobs and headless Distress PIN pepper fallback files.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// `PathBuf` pointing to `state_dir/keychain`.
 pub fn keychain_directory(state_dir: &Path) -> PathBuf {
     state_dir.join(KEYCHAIN_DIRECTORY)
 }
 
+/// Validates and canonicalizes printable ASCII Device Key text (rejecting control characters,
+/// quotes, backslashes, non-ASCII bytes, and zero/invalid keyfile entropy) into a single
+/// newline-terminated `Zeroizing<String>`.
+///
+/// # Arguments
+/// * `keyfile_material` - Raw ASCII Device Key text loaded from `.key` or an OS keychain entry.
+///
+/// # Returns
+/// `Ok(Zeroizing<String>)` containing the canonicalized newline-terminated keyfile material after
+/// verifying `derive_keyfile_slices_factor`, or `VaultError::InvalidKeyfile` on invalid input.
 pub fn canonicalize_slot_key_material(
     keyfile_material: &str,
 ) -> Result<Zeroizing<String>, VaultError> {
@@ -102,6 +293,16 @@ pub fn canonicalize_slot_key_material(
     Ok(canonical)
 }
 
+/// Loads the enrolled Device Key material for `slot_id` from `provider` and derives its page-locked
+/// 32-byte `LockedKey` slot unlock factor.
+///
+/// # Arguments
+/// * `provider` - Active `KeychainProvider` queried for `slot_id`.
+/// * `slot_id` - Target unlock slot UUID.
+///
+/// # Returns
+/// `Ok((LockedKey, Zeroizing<String>))` containing the derived keyfile unlock factor and canonical
+/// ASCII material, or a `VaultError` if the slot is not enrolled or factor derivation fails.
 pub fn load_slot_locked_key(
     provider: &dyn KeychainProvider,
     slot_id: &Uuid,
@@ -111,6 +312,7 @@ pub fn load_slot_locked_key(
     Ok((factor, material))
 }
 
+/// Production `KeychainProvider` backed by macOS Keychain, Windows DPAPI, or Linux Secret Service.
 pub struct SystemKeychainProvider {
     state_dir: PathBuf,
     #[cfg(target_os = "linux")]
@@ -119,10 +321,20 @@ pub struct SystemKeychainProvider {
     availability_cache: Mutex<Option<(std::time::Instant, bool)>>,
 }
 
+/// Time-to-live (`60s`) for cached macOS and Linux keychain subprocess availability probes so
+/// idle status polling causes zero background subprocess churn.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const KEYCHAIN_AVAILABILITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl SystemKeychainProvider {
+    /// Creates a `SystemKeychainProvider` rooted at `state_dir` with an initially empty
+    /// availability cache.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory for DPAPI blobs and fallback files.
+    ///
+    /// # Returns
+    /// A new `SystemKeychainProvider` instance.
     pub fn new(state_dir: PathBuf) -> Self {
         Self {
             state_dir,
@@ -133,6 +345,14 @@ impl SystemKeychainProvider {
         }
     }
 
+    /// Returns a cached keychain availability result within `KEYCHAIN_AVAILABILITY_TTL` (`60s`) or
+    /// runs `probe` once and caches the fresh boolean result.
+    ///
+    /// # Arguments
+    /// * `probe` - Closure executing the platform availability check when the cache is cold/expired.
+    ///
+    /// # Returns
+    /// `true` if the platform credential store is available; `false` otherwise.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn cached_availability(&self, probe: impl FnOnce() -> bool) -> bool {
         let now = std::time::Instant::now();
@@ -150,6 +370,16 @@ impl SystemKeychainProvider {
     }
 }
 
+/// Runs a non-interactive OS credential helper command under `NON_INTERACTIVE_TIMEOUT`, piping
+/// optional secret `input` via `stdin` and returning zeroizing `stdout` bytes on exit code `0`.
+///
+/// # Arguments
+/// * `command` - Pre-configured `Command` for `/usr/bin/security`, `powershell.exe`, or `secret-tool`.
+/// * `input` - Optional secret byte slice written to the child's `stdin`.
+///
+/// # Returns
+/// `Ok(Zeroizing<Vec<u8>>)` containing captured `stdout`, `VaultError::Io` on spawn/timeout error,
+/// or `VaultError::InvalidKeyfile` if the subprocess exits with a non-zero status.
 fn command_output(
     command: &mut Command,
     input: Option<&[u8]>,
@@ -164,6 +394,17 @@ fn command_output(
     Ok(output.stdout)
 }
 
+/// Reads back the stored Device Key material for `slot_id` and verifies constant-time byte
+/// equality against `expected`.
+///
+/// # Arguments
+/// * `provider` - `KeychainProvider` from which the newly written slot key is re-loaded.
+/// * `slot_id` - Unlock slot UUID that was just written.
+/// * `expected` - Canonical Device Key string expected from the read-back load.
+///
+/// # Returns
+/// `Ok(())` when the read-back matches `expected` in constant time, or a `VaultError` if loading
+/// fails or the returned bytes diverge.
 fn verify_stored_material(
     provider: &dyn KeychainProvider,
     slot_id: &Uuid,
@@ -179,6 +420,16 @@ fn verify_stored_material(
     Ok(())
 }
 
+/// Reads back the stored sync relay bearer token from `provider` and verifies constant-time byte
+/// equality against `expected`.
+///
+/// # Arguments
+/// * `provider` - `KeychainProvider` from which the relay token is re-loaded.
+/// * `expected` - Validated relay bearer token expected from the read-back load.
+///
+/// # Returns
+/// `Ok(())` when the read-back matches `expected` in constant time, or a `VaultError` on load
+/// failure or mismatch.
 fn verify_stored_relay_token(
     provider: &dyn KeychainProvider,
     expected: &Zeroizing<String>,
@@ -197,10 +448,26 @@ fn verify_stored_relay_token(
 impl KeychainProvider for SystemKeychainProvider {
     system_distress_methods!();
 
+    /// Returns `"macos-keychain"` as the active credential backend identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"macos-keychain"`.
     fn backend_name(&self) -> &'static str {
         "macos-keychain"
     }
 
+    /// Probes `/usr/bin/security default-keychain` (cached for 60 seconds) to confirm an active
+    /// user login keychain is configured on macOS.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `true` when `security default-keychain` exits cleanly with a non-empty path; `false`
+    /// otherwise.
     fn is_available(&self) -> bool {
         self.cached_availability(|| {
             let mut cmd = Command::new("/usr/bin/security");
@@ -211,6 +478,15 @@ impl KeychainProvider for SystemKeychainProvider {
         })
     }
 
+    /// Queries the macOS Keychain for a generic-password entry under `SLOT_KEY_SERVICE` and
+    /// `slot_id`, mapping `errSecItemNotFound` (`44`) to `Ok(false)`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID queried as the Keychain account attribute.
+    ///
+    /// # Returns
+    /// `Ok(true)` if found, `Ok(false)` on exit code `44`, or a `VaultError` on I/O or Keychain
+    /// errors.
     fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
         let mut cmd = Command::new("/usr/bin/security");
         cmd.args(["find-generic-password", "-s", SLOT_KEY_SERVICE, "-a"])
@@ -230,6 +506,16 @@ impl KeychainProvider for SystemKeychainProvider {
         }
     }
 
+    /// Canonicalizes `keyfile_material`, upserts it into the macOS Keychain via
+    /// `/usr/bin/security -i` interactive `stdin`, and verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID stored as the Keychain account attribute.
+    /// * `keyfile_material` - Printable ASCII 512-bit Device Key text.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and verified, or a `VaultError` on invalid material, Keychain failure,
+    /// or read-back mismatch.
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
         let canonical = canonicalize_slot_key_material(keyfile_material)?;
         let command = Zeroizing::new(format!(
@@ -243,6 +529,14 @@ impl KeychainProvider for SystemKeychainProvider {
         verify_stored_material(self, slot_id, &canonical)
     }
 
+    /// Reads and canonicalizes the Device Key material for `slot_id` from the macOS Keychain.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID queried in `SLOT_KEY_SERVICE`.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the canonical ASCII Device Key, or a `VaultError` if the
+    /// entry is missing, non-UTF-8, or invalid.
     fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
         let output = command_output(
             Command::new("/usr/bin/security")
@@ -256,6 +550,14 @@ impl KeychainProvider for SystemKeychainProvider {
         canonicalize_slot_key_material(text)
     }
 
+    /// Deletes the macOS Keychain entry for `slot_id` and re-queries `try_has_slot_key` to confirm
+    /// the entry did not survive deletion.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID to remove from `SLOT_KEY_SERVICE`.
+    ///
+    /// # Returns
+    /// `Ok(())` when provably absent, or a `VaultError` if deletion fails or the item survives.
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
         if matches!(self.try_has_slot_key(slot_id), Ok(false)) {
             return Ok(());
@@ -274,6 +576,14 @@ impl KeychainProvider for SystemKeychainProvider {
         }
     }
 
+    /// Validates and stores the sync relay bearer token in the macOS Keychain via
+    /// `/usr/bin/security -i` `stdin` and verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `token` - Sync relay bearer token string.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and verified, or a `VaultError` on invalid token or Keychain error.
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
         let canonical = validate_relay_token(token)?;
         let command = Zeroizing::new(format!(
@@ -287,6 +597,14 @@ impl KeychainProvider for SystemKeychainProvider {
         verify_stored_relay_token(self, &canonical)
     }
 
+    /// Loads and validates the sync relay bearer token from the macOS Keychain.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the validated bearer token, or a `VaultError` if absent
+    /// or malformed.
     fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
         let output = command_output(
             Command::new("/usr/bin/security").args([
@@ -304,6 +622,13 @@ impl KeychainProvider for SystemKeychainProvider {
         validate_relay_token(text)
     }
 
+    /// Deletes the sync relay bearer token from the macOS Keychain if present.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(())` when deleted or already absent, or a `VaultError` if deletion fails.
     fn delete_relay_token(&self) -> Result<(), VaultError> {
         let mut find_cmd = Command::new("/usr/bin/security");
         find_cmd.args([
@@ -332,16 +657,40 @@ impl KeychainProvider for SystemKeychainProvider {
     }
 }
 
+/// Builds the Windows DPAPI slot-key blob path `state_dir/keychain/<slot_id>.dpapi`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `slot_id` - Unlock slot UUID.
+///
+/// # Returns
+/// `PathBuf` pointing to the slot's DPAPI ciphertext file.
 #[cfg(target_os = "windows")]
 fn slot_blob_path(state_dir: &Path, slot_id: &Uuid) -> PathBuf {
     keychain_directory(state_dir).join(format!("{slot_id}.dpapi"))
 }
 
+/// Builds the Windows DPAPI sync relay bearer token path `state_dir/keychain/relay-token.dpapi`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// `PathBuf` pointing to the DPAPI-protected relay token file.
 #[cfg(target_os = "windows")]
 fn relay_token_path(state_dir: &Path) -> PathBuf {
     keychain_directory(state_dir).join("relay-token.dpapi")
 }
 
+/// Resolves the canonical `%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\powershell.exe` binary path
+/// on Windows without searching untrusted relative directories.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(PathBuf)` to the system `powershell.exe`, or `VaultError::InvalidKeyfile` if `SYSTEMROOT` /
+/// `WINDIR` or `powershell.exe` is unavailable.
 #[cfg(target_os = "windows")]
 fn system_powershell_exe() -> Result<PathBuf, VaultError> {
     let root = std::env::var_os("SYSTEMROOT")
@@ -362,6 +711,16 @@ fn system_powershell_exe() -> Result<PathBuf, VaultError> {
     }
 }
 
+/// Encrypts `input` under Windows `CurrentUser` DPAPI (`ProtectedData::Protect`) bound to
+/// non-secret domain `entropy`, piping `input` over `stdin` and clearing temporary managed arrays.
+///
+/// # Arguments
+/// * `input` - UTF-8 secret byte slice written to PowerShell `stdin`.
+/// * `entropy` - Domain-separation string passed as DPAPI additional entropy.
+///
+/// # Returns
+/// `Ok(Zeroizing<Vec<u8>>)` containing Base64-encoded DPAPI ciphertext bytes, or a `VaultError` if
+/// PowerShell execution or DPAPI protection fails.
 #[cfg(target_os = "windows")]
 fn dpapi_protect(input: &[u8], entropy: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let script = r#"
@@ -382,6 +741,16 @@ $protected = [Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, [S
     )
 }
 
+/// Decrypts Base64-encoded `input` under Windows `CurrentUser` DPAPI (`ProtectedData::Unprotect`)
+/// using domain `entropy` and clears temporary managed byte arrays before process exit.
+///
+/// # Arguments
+/// * `input` - Base64-encoded DPAPI ciphertext piped over `stdin`.
+/// * `entropy` - Domain-separation string matching the `entropy` supplied during `dpapi_protect`.
+///
+/// # Returns
+/// `Ok(Zeroizing<Vec<u8>>)` containing the unprotected plaintext bytes, or a `VaultError` if DPAPI
+/// authentication/decryption fails.
 #[cfg(target_os = "windows")]
 fn dpapi_unprotect(input: &[u8], entropy: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let script = r#"
@@ -406,14 +775,37 @@ $stdout.Write($bytes, 0, $bytes.Length);
 impl KeychainProvider for SystemKeychainProvider {
     system_distress_methods!();
 
+    /// Returns `"windows-dpapi"` as the active credential backend identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"windows-dpapi"`.
     fn backend_name(&self) -> &'static str {
         "windows-dpapi"
     }
 
+    /// Reports `true` on Windows because per-user DPAPI is natively available in user sessions.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `true`.
     fn is_available(&self) -> bool {
         true
     }
 
+    /// Checks whether a regular non-symlink `<slot_id>.dpapi` blob exists under
+    /// `state_dir/keychain/`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID to inspect.
+    ///
+    /// # Returns
+    /// `Ok(true)` if a regular file exists, `Ok(false)` if `NotFound`, or a `VaultError` if the
+    /// path is a symlink/non-file or metadata inspection fails.
     fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
         let path = slot_blob_path(&self.state_dir, slot_id);
         match std::fs::symlink_metadata(&path) {
@@ -426,6 +818,16 @@ impl KeychainProvider for SystemKeychainProvider {
         }
     }
 
+    /// Canonicalizes `keyfile_material`, encrypts it under Windows `CurrentUser` DPAPI with
+    /// per-slot entropy, atomically writes `<slot_id>.dpapi`, and verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID bound into the filename and DPAPI entropy.
+    /// * `keyfile_material` - Printable ASCII 512-bit Device Key text.
+    ///
+    /// # Returns
+    /// `Ok(())` once atomically persisted and verified, or a `VaultError` on validation, DPAPI,
+    /// filesystem, or read-back failure.
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
         let canonical = canonicalize_slot_key_material(keyfile_material)?;
         create_private_directory(&keychain_directory(&self.state_dir))?;
@@ -442,6 +844,15 @@ impl KeychainProvider for SystemKeychainProvider {
         verify_stored_material(self, slot_id, &canonical)
     }
 
+    /// Reads and unprotects `<slot_id>.dpapi` via Windows `CurrentUser` DPAPI and canonicalizes the
+    /// resulting ASCII Device Key material.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID whose DPAPI blob is loaded.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the canonical ASCII Device Key, or a `VaultError` if the
+    /// blob is missing, DPAPI decryption fails, or the plaintext is invalid.
     fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
         let encrypted = Zeroizing::new(std::fs::read(slot_blob_path(&self.state_dir, slot_id))?);
         let entropy = format!("coyote:v1:cnsa2:slot-key-dpapi:{slot_id}");
@@ -451,6 +862,15 @@ impl KeychainProvider for SystemKeychainProvider {
         canonicalize_slot_key_material(text)
     }
 
+    /// Zero-wipes and removes `<slot_id>.dpapi` and verifies via `try_has_slot_key` that the blob
+    /// no longer exists on disk.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID whose DPAPI blob must be destroyed.
+    ///
+    /// # Returns
+    /// `Ok(())` when provably absent, or a `VaultError` if wiping/unlinking fails or the file
+    /// survives deletion.
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
         match zero_wipe_and_remove_file(&slot_blob_path(&self.state_dir, slot_id)) {
             Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -465,6 +885,15 @@ impl KeychainProvider for SystemKeychainProvider {
         }
     }
 
+    /// Validates, DPAPI-protects, atomically stores, and read-back verifies the sync relay bearer
+    /// token inside `state_dir/keychain/relay-token.dpapi`.
+    ///
+    /// # Arguments
+    /// * `token` - Sync relay bearer token string.
+    ///
+    /// # Returns
+    /// `Ok(())` once persisted and verified, or a `VaultError` on invalid token, DPAPI failure, or
+    /// I/O error.
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
         let canonical = validate_relay_token(token)?;
         create_private_directory(&keychain_directory(&self.state_dir))?;
@@ -481,6 +910,15 @@ impl KeychainProvider for SystemKeychainProvider {
         verify_stored_relay_token(self, &canonical)
     }
 
+    /// Reads, DPAPI-unprotects, and validates the sync relay bearer token from
+    /// `state_dir/keychain/relay-token.dpapi`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the validated bearer token, or a `VaultError` if missing,
+    /// corrupt, or invalid.
     fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
         let encrypted = Zeroizing::new(std::fs::read(relay_token_path(&self.state_dir))?);
         let plaintext =
@@ -490,6 +928,14 @@ impl KeychainProvider for SystemKeychainProvider {
         validate_relay_token(text)
     }
 
+    /// Zero-wipes and deletes `state_dir/keychain/relay-token.dpapi`, treating `NotFound` as
+    /// idempotent success.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(())` when removed or already absent, or a `VaultError` if deletion fails.
     fn delete_relay_token(&self) -> Result<(), VaultError> {
         match zero_wipe_and_remove_file(&relay_token_path(&self.state_dir)) {
             Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -498,6 +944,15 @@ impl KeychainProvider for SystemKeychainProvider {
     }
 }
 
+/// Locates a trusted, non-group/world-writable `secret-tool` binary across standard Linux FHS
+/// locations and NixOS `/run/current-system/sw/bin/secret-tool` (`/nix/store/` canonical target).
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(&'static str)` path to the verified `secret-tool` binary, or `VaultError::InvalidKeyfile`
+/// if no trusted installation is present.
 #[cfg(target_os = "linux")]
 fn linux_secret_tool_bin() -> Result<&'static str, VaultError> {
     use std::os::unix::fs::PermissionsExt;
@@ -532,10 +987,25 @@ fn linux_secret_tool_bin() -> Result<&'static str, VaultError> {
 impl KeychainProvider for SystemKeychainProvider {
     system_distress_methods!();
 
+    /// Returns `"linux-secret-service"` as the active credential backend identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"linux-secret-service"`.
     fn backend_name(&self) -> &'static str {
         "linux-secret-service"
     }
 
+    /// Checks whether a trusted `secret-tool` binary and an active `DBUS_SESSION_BUS_ADDRESS`
+    /// Secret Service daemon respond cleanly to a sentinel `lookup` probe (cached once verified).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `true` when D-Bus Secret Service is reachable and unlocked; `false` otherwise.
     fn is_available(&self) -> bool {
         if self.verified_available.load(Ordering::SeqCst) {
             return true;
@@ -566,6 +1036,15 @@ impl KeychainProvider for SystemKeychainProvider {
         })
     }
 
+    /// Queries `secret-tool lookup` for `slot_id` under `SLOT_KEY_SERVICE`, distinguishing clean
+    /// empty-stderr absence (`Ok(false)`) from D-Bus or keyring failures (`Err(...)`).
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID queried in the Secret Service keyring.
+    ///
+    /// # Returns
+    /// `Ok(true)` if an entry exists, `Ok(false)` on a clean miss, or a `VaultError` if the
+    /// keyring lookup fails.
     fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
         let mut cmd = Command::new(linux_secret_tool_bin()?);
         cmd.args(["lookup", "service", SLOT_KEY_SERVICE, "slot_id"])
@@ -586,6 +1065,16 @@ impl KeychainProvider for SystemKeychainProvider {
         }
     }
 
+    /// Canonicalizes `keyfile_material`, pipes it over `stdin` to `secret-tool store`, and
+    /// verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID stored as the `slot_id` keyring attribute.
+    /// * `keyfile_material` - Printable ASCII 512-bit Device Key text.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and verified, or a `VaultError` on invalid material, `secret-tool`
+    /// failure, or read-back mismatch.
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
         let canonical = canonicalize_slot_key_material(keyfile_material)?;
         let _ = command_output(
@@ -603,6 +1092,14 @@ impl KeychainProvider for SystemKeychainProvider {
         verify_stored_material(self, slot_id, &canonical)
     }
 
+    /// Loads and canonicalizes the ASCII Device Key material for `slot_id` via `secret-tool lookup`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID queried in `SLOT_KEY_SERVICE`.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the canonical ASCII Device Key, or a `VaultError` if
+    /// missing, non-UTF-8, or invalid.
     fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
         let output = command_output(
             Command::new(linux_secret_tool_bin()?)
@@ -615,6 +1112,14 @@ impl KeychainProvider for SystemKeychainProvider {
         canonicalize_slot_key_material(text)
     }
 
+    /// Clears the Secret Service item for `slot_id` via `secret-tool clear` and verifies via
+    /// `try_has_slot_key` that the entry did not survive deletion.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID to remove from `SLOT_KEY_SERVICE`.
+    ///
+    /// # Returns
+    /// `Ok(())` when provably absent, or a `VaultError` if deletion fails or the entry survives.
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
         if matches!(self.try_has_slot_key(slot_id), Ok(false)) {
             return Ok(());
@@ -633,6 +1138,14 @@ impl KeychainProvider for SystemKeychainProvider {
         }
     }
 
+    /// Validates and stores the sync relay bearer token in Linux Secret Service via `secret-tool`
+    /// `stdin` and verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `token` - Sync relay bearer token string.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and verified, or a `VaultError` on invalid token or keyring error.
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
         let canonical = validate_relay_token(token)?;
         let _ = command_output(
@@ -649,6 +1162,14 @@ impl KeychainProvider for SystemKeychainProvider {
         verify_stored_relay_token(self, &canonical)
     }
 
+    /// Loads and validates the sync relay bearer token from Linux Secret Service.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the validated bearer token, or a `VaultError` if absent
+    /// or invalid.
     fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
         let output = command_output(
             Command::new(linux_secret_tool_bin()?).args([
@@ -665,6 +1186,13 @@ impl KeychainProvider for SystemKeychainProvider {
         validate_relay_token(text)
     }
 
+    /// Clears any stored sync relay bearer token from Linux Secret Service.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(())` when cleared or already absent, or a `VaultError` if `secret-tool clear` fails.
     fn delete_relay_token(&self) -> Result<(), VaultError> {
         if self.load_relay_token().is_err() {
             return Ok(());
@@ -683,6 +1211,8 @@ impl KeychainProvider for SystemKeychainProvider {
     }
 }
 
+/// Deterministic in-memory `KeychainProvider` with configurable availability and deletion/lookup
+/// fault-injection toggles for integration and coercion-resilience tests.
 pub struct SimulatedKeychainProvider {
     available: AtomicBool,
     /// Fault injection: when `false`, `delete_slot_key` fails and leaves the entry in place.
@@ -697,6 +1227,14 @@ pub struct SimulatedKeychainProvider {
 }
 
 impl SimulatedKeychainProvider {
+    /// Creates an initially available, empty `SimulatedKeychainProvider` with all operations
+    /// permitted.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// A new `SimulatedKeychainProvider`.
     pub fn new() -> Self {
         Self {
             available: AtomicBool::new(true),
@@ -709,30 +1247,71 @@ impl SimulatedKeychainProvider {
         }
     }
 
+    /// Toggles simulated OS keychain availability (for headless fallback and error-path tests).
+    ///
+    /// # Arguments
+    /// * `available` - `true` when the simulated keychain is reachable; `false` when offline.
+    ///
+    /// # Returns
+    /// `()` after updating the atomic availability flag.
     pub fn set_available(&self, available: bool) {
         self.available.store(available, Ordering::SeqCst);
     }
 
-    /// Simulates an OS keychain that refuses to delete entries (locked keyring, denied ACL).
+    /// Simulates an OS keychain that refuses to delete slot-key entries (e.g. locked keyring or
+    /// denied MDM ACL).
+    ///
+    /// # Arguments
+    /// * `allowed` - `true` to permit `delete_slot_key`; `false` to inject a deletion refusal.
+    ///
+    /// # Returns
+    /// `()` after updating the slot-deletion fault toggle.
     pub fn set_slot_deletion_allowed(&self, allowed: bool) {
         self.slot_deletion_allowed.store(allowed, Ordering::SeqCst);
     }
 
     /// Simulates an OS keychain that refuses to delete the Distress PIN pepper entry.
+    ///
+    /// # Arguments
+    /// * `allowed` - `true` to permit `delete_distress_pepper`; `false` to inject a refusal.
+    ///
+    /// # Returns
+    /// `()` after updating the pepper-deletion fault toggle.
     pub fn set_pepper_deletion_allowed(&self, allowed: bool) {
         self.pepper_deletion_allowed
             .store(allowed, Ordering::SeqCst);
     }
 
-    /// Simulates an OS keychain whose lookup/existence probe returns an error (e.g. D-Bus or `security` failure).
+    /// Simulates an OS keychain whose lookup/existence probe returns an error (e.g. D-Bus or
+    /// `security` failure).
+    ///
+    /// # Arguments
+    /// * `allowed` - `true` to permit `try_has_slot_key`; `false` to inject an I/O lookup error.
+    ///
+    /// # Returns
+    /// `()` after updating the slot-lookup fault toggle.
     pub fn set_slot_lookup_allowed(&self, allowed: bool) {
         self.slot_lookup_allowed.store(allowed, Ordering::SeqCst);
     }
 
+    /// Returns the number of Device Key slot entries currently held in the simulated keychain.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// Count of enrolled slot keys currently stored in memory (`0` if poisoned).
     pub fn stored_count(&self) -> usize {
         self.slots.lock().map(|slots| slots.len()).unwrap_or(0)
     }
 
+    /// Returns the number of Distress PIN peppers currently held in the simulated keychain.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// Count of Distress PIN peppers currently stored in memory (`0` if poisoned).
     pub fn stored_distress_pepper_count(&self) -> usize {
         self.distress_peppers
             .lock()
@@ -742,12 +1321,28 @@ impl SimulatedKeychainProvider {
 }
 
 impl Default for SimulatedKeychainProvider {
+    /// Constructs a default available `SimulatedKeychainProvider` via `Self::new()`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// A fresh `SimulatedKeychainProvider`.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl KeychainProvider for SimulatedKeychainProvider {
+    /// Stores a zeroizing copy of `pepper` under `locator_id` inside the simulated in-memory map.
+    ///
+    /// # Arguments
+    /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+    /// * `pepper` - Raw 32-byte Distress PIN pepper bytes.
+    ///
+    /// # Returns
+    /// `Ok(())` when stored, or `VaultError::InvalidKeyfile` / `VaultError::Io` if unavailable or
+    /// poisoned.
     fn store_distress_pepper(&self, locator_id: &str, pepper: &[u8; 32]) -> Result<(), VaultError> {
         if !self.is_available() {
             return Err(VaultError::InvalidKeyfile(
@@ -761,6 +1356,14 @@ impl KeychainProvider for SimulatedKeychainProvider {
         Ok(())
     }
 
+    /// Loads a zeroizing copy of the 32-byte Distress PIN pepper for `locator_id` from memory.
+    ///
+    /// # Arguments
+    /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` if enrolled, or `VaultError::InvalidKeyfile` /
+    /// `VaultError::AuthenticationFailed` if unavailable or absent.
     fn load_distress_pepper(&self, locator_id: &str) -> Result<Zeroizing<[u8; 32]>, VaultError> {
         if !self.is_available() {
             return Err(VaultError::InvalidKeyfile(
@@ -775,6 +1378,14 @@ impl KeychainProvider for SimulatedKeychainProvider {
             .ok_or(VaultError::AuthenticationFailed)
     }
 
+    /// Removes the simulated Distress PIN pepper for `locator_id` unless unavailability or
+    /// `pepper_deletion_allowed == false` injects a failure.
+    ///
+    /// # Arguments
+    /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+    ///
+    /// # Returns
+    /// `Ok(())` when removed or already absent, or a `VaultError` if deletion is blocked.
     fn delete_distress_pepper(&self, locator_id: &str) -> Result<(), VaultError> {
         let mut peppers = self
             .distress_peppers
@@ -797,14 +1408,36 @@ impl KeychainProvider for SimulatedKeychainProvider {
         Ok(())
     }
 
+    /// Returns `"simulated-keychain"` as the simulated backend identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `"simulated-keychain"`.
     fn backend_name(&self) -> &'static str {
         "simulated-keychain"
     }
 
+    /// Reports the current atomic availability flag of the simulated keychain.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `true` when simulated availability is enabled; `false` otherwise.
     fn is_available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
     }
 
+    /// Checks whether `slot_id` is stored in the simulated map unless fault injection blocks lookup.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID to inspect.
+    ///
+    /// # Returns
+    /// `Ok(true)` if present, `Ok(false)` if absent, or a `VaultError` when unavailable or
+    /// `slot_lookup_allowed` is `false`.
     fn try_has_slot_key(&self, slot_id: &Uuid) -> Result<bool, VaultError> {
         if !self.is_available() {
             return Err(VaultError::InvalidKeyfile(
@@ -823,6 +1456,15 @@ impl KeychainProvider for SimulatedKeychainProvider {
         Ok(slots.contains_key(slot_id))
     }
 
+    /// Canonicalizes `keyfile_material`, inserts it into the simulated map under `slot_id`, and
+    /// verifies constant-time read-back.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID.
+    /// * `keyfile_material` - Printable ASCII 512-bit Device Key text.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and verified, or a `VaultError` if unavailable or invalid.
     fn store_slot_key(&self, slot_id: &Uuid, keyfile_material: &str) -> Result<(), VaultError> {
         if !self.is_available() {
             return Err(VaultError::InvalidKeyfile(
@@ -840,6 +1482,14 @@ impl KeychainProvider for SimulatedKeychainProvider {
         verify_stored_material(self, slot_id, &expected)
     }
 
+    /// Loads and canonicalizes the simulated Device Key material for `slot_id`.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the canonical ASCII Device Key, or
+    /// `VaultError::InvalidKeyfile` if unavailable or not enrolled.
     fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
         if !self.is_available() {
             return Err(VaultError::InvalidKeyfile(
@@ -856,6 +1506,14 @@ impl KeychainProvider for SimulatedKeychainProvider {
         canonicalize_slot_key_material(&material)
     }
 
+    /// Removes `slot_id` from the simulated slot map and verifies deletion unless
+    /// `slot_deletion_allowed == false` injects an error.
+    ///
+    /// # Arguments
+    /// * `slot_id` - Unlock slot UUID to remove.
+    ///
+    /// # Returns
+    /// `Ok(())` when provably absent, or a `VaultError` if deletion is refused or lookup fails.
     fn delete_slot_key(&self, slot_id: &Uuid) -> Result<(), VaultError> {
         if matches!(self.try_has_slot_key(slot_id), Ok(false)) {
             return Ok(());
@@ -877,6 +1535,13 @@ impl KeychainProvider for SimulatedKeychainProvider {
         }
     }
 
+    /// Validates, stores, and read-back verifies `token` in the simulated relay-token slot.
+    ///
+    /// # Arguments
+    /// * `token` - Sync relay bearer token string.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and verified, or a `VaultError` if unavailable or invalid.
     fn store_relay_token(&self, token: &str) -> Result<(), VaultError> {
         if !self.is_available() {
             return Err(VaultError::InvalidKeyfile(
@@ -891,6 +1556,14 @@ impl KeychainProvider for SimulatedKeychainProvider {
         verify_stored_relay_token(self, &expected)
     }
 
+    /// Loads the simulated sync relay bearer token from memory.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the stored bearer token, or `VaultError::InvalidKeyfile`
+    /// if unavailable or unset.
     fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
         if !self.is_available() {
             return Err(VaultError::InvalidKeyfile(
@@ -905,6 +1578,13 @@ impl KeychainProvider for SimulatedKeychainProvider {
             .ok_or_else(|| VaultError::InvalidKeyfile("relay token is not enrolled".into()))
     }
 
+    /// Clears any stored sync relay bearer token from the simulated keychain.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(())` once cleared, or `VaultError::Io` if the mutex is poisoned.
     fn delete_relay_token(&self) -> Result<(), VaultError> {
         *self.relay_token.lock().map_err(|_| {
             VaultError::Io(std::io::Error::other("simulated keychain lock failed"))

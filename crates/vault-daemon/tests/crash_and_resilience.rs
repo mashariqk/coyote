@@ -1,6 +1,12 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Crash-consistency, abrupt-abort, and OS-helper resilience integration tests for `coyoted`.
+//!
+//! Verifies two-phase `CYQ1` recovery rotation, write-first Setup Capsule rotation under child
+//! `SIGABRT` failpoints, retired blind-channel purge retries, bounded subprocess timeouts/pipe
+//! caps, and fail-closed screen-lock / auto-lock behavior.
+
 use std::{
     collections::BTreeSet,
     fs,

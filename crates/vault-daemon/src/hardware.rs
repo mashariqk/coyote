@@ -3,9 +3,17 @@
 
 //! Concrete YubiKey OTP challenge-response (`ykman`) and FIDO2 `hmac-secret` hardware providers.
 //!
-//! Validates executable permissions before invoking `ykman` for OTP Slot 1/2 HMAC-SHA1 challenges
-//! and optionally drives native USB/HID CTAP2 `hmac-secret` assertions behind the `fido2-hid`
-//! feature flag without leaking FIDO2 PINs via process arguments or environment variables.
+//! Platform backends, trust boundaries, and security invariants:
+//! - Hardware challenge-response is strictly additive to the human Master Password and permanent
+//!   512-bit Device Key (`.key`) or enrolled biometric split-secret slot.
+//! - Before invoking `ykman` (`ykman.exe` on Windows) for OTP Slot 1/2 HMAC-SHA1 challenges, Unix
+//!   targets (macOS and Linux) verify an absolute executable file path free of world-write bits on
+//!   both the binary and its parent directory; multi-key ambiguity fails closed unless a serial is
+//!   pinned or explicitly selected.
+//! - Behind the opt-in `fido2-hid` Cargo feature, native USB/HID CTAP2 `hmac-secret` credentials
+//!   and assertions run in-process without spawning external helpers; FIDO2 PINs are read via
+//!   echo-disabled TTY prompts or zeroizing IPC envelopes, never CLI arguments or environment
+//!   variables, and cached PINs are cleared immediately on authentication failure.
 
 use std::{
     path::{Path, PathBuf},
@@ -24,6 +32,15 @@ use crate::subprocess::{
     HARDWARE_TOUCH_TIMEOUT, NON_INTERACTIVE_TIMEOUT, run_command_with_timeout,
 };
 
+/// Checks whether `path` is an absolute, regular executable `ykman` binary with non-world-writable
+/// file, symlink, and parent-directory permissions on Unix (or an absolute regular file on
+/// non-Unix targets).
+///
+/// # Arguments
+/// * `path` - Candidate filesystem path to the `ykman` (`ykman.exe`) executable.
+///
+/// # Returns
+/// `true` when `path` satisfies all platform executable and permission checks; `false` otherwise.
 fn is_trusted_ykman_binary(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
@@ -50,13 +67,35 @@ fn is_trusted_ykman_binary(path: &Path) -> bool {
     }
 }
 
+/// Factory interface used by `coyoted` IPC handlers and tests to construct hardware challenge
+/// providers and enroll FIDO2 `hmac-secret` credentials without TTY coupling.
 pub trait HardwareProviderFactory: Send + Sync {
+    /// Constructs a `HardwareKeyProvider` bound to an optional YubiKey serial override and optional
+    /// pre-supplied FIDO2 PIN.
+    ///
+    /// # Arguments
+    /// * `serial_override` - Optional YubiKey serial number restricting OTP device selection.
+    /// * `pin` - Optional zeroizing FIDO2 PIN supplied over encrypted IPC.
+    ///
+    /// # Returns
+    /// An `Arc<dyn HardwareKeyProvider>` ready to service OTP or FIDO2 challenge-response calls.
     fn create(
         &self,
         serial_override: Option<u32>,
         pin: Option<Zeroizing<String>>,
     ) -> Arc<dyn HardwareKeyProvider>;
 
+    /// Enrolls a new FIDO2 `hmac-secret` credential for relying party `rp_id` and returns both the
+    /// configured provider and the raw CTAP2 credential descriptor ID.
+    ///
+    /// # Arguments
+    /// * `serial_override` - Optional YubiKey serial number override retained on the provider.
+    /// * `pin` - Optional zeroizing FIDO2 PIN used to authorize CTAP2 `makeCredential`.
+    /// * `rp_id` - Relying party identifier bound to the new FIDO2 credential.
+    ///
+    /// # Returns
+    /// `Ok((Arc<dyn HardwareKeyProvider>, Vec<u8>))` containing the provider and credential ID
+    /// bytes, or `VaultError::HardwareKey` / `VaultError::Rng` if FIDO2 enrollment fails.
     fn enroll_fido2(
         &self,
         serial_override: Option<u32>,
@@ -65,9 +104,19 @@ pub trait HardwareProviderFactory: Send + Sync {
     ) -> Result<(Arc<dyn HardwareKeyProvider>, Vec<u8>), VaultError>;
 }
 
+/// Production `HardwareProviderFactory` constructing headless `SystemHardwareProvider` instances
+/// inside the `coyoted` background daemon.
 pub struct SystemHardwareProviderFactory;
 
 impl HardwareProviderFactory for SystemHardwareProviderFactory {
+    /// Creates a headless `SystemHardwareProvider` configured with `serial_override` and `pin`.
+    ///
+    /// # Arguments
+    /// * `serial_override` - Optional YubiKey serial number restricting OTP device selection.
+    /// * `pin` - Optional zeroizing FIDO2 PIN supplied over encrypted IPC.
+    ///
+    /// # Returns
+    /// An `Arc<dyn HardwareKeyProvider>` backed by `SystemHardwareProvider::headless`.
     fn create(
         &self,
         serial_override: Option<u32>,
@@ -76,6 +125,17 @@ impl HardwareProviderFactory for SystemHardwareProviderFactory {
         Arc::new(SystemHardwareProvider::headless(serial_override, pin))
     }
 
+    /// Creates a headless `SystemHardwareProvider` and enrolls a new FIDO2 `hmac-secret`
+    /// credential for `rp_id`.
+    ///
+    /// # Arguments
+    /// * `serial_override` - Optional YubiKey serial number override retained on the provider.
+    /// * `pin` - Optional zeroizing FIDO2 PIN authorizing CTAP2 credential creation.
+    /// * `rp_id` - Relying party identifier bound to the enrolled credential.
+    ///
+    /// # Returns
+    /// `Ok((Arc<dyn HardwareKeyProvider>, Vec<u8>))` with the provider and raw credential ID, or a
+    /// `VaultError` if no FIDO2 device is available, `fido2-hid` is disabled, or enrollment fails.
     fn enroll_fido2(
         &self,
         serial_override: Option<u32>,
@@ -88,7 +148,10 @@ impl HardwareProviderFactory for SystemHardwareProviderFactory {
     }
 }
 
+/// System hardware key provider driving `ykman` OTP HMAC-SHA1 challenges and optional USB/HID
+/// CTAP2 FIDO2 `hmac-secret` operations.
 pub struct SystemHardwareProvider {
+    /// Optional YubiKey serial number pinned or selected by the caller.
     pub serial_override: Option<u32>,
     interactive_tty: bool,
     cached_otp_serials: Mutex<Option<Option<Vec<u32>>>>,
@@ -99,6 +162,14 @@ pub struct SystemHardwareProvider {
 }
 
 impl SystemHardwareProvider {
+    /// Creates an interactive TTY-enabled `SystemHardwareProvider` that can emit touch prompts to
+    /// `stderr` and prompt for a FIDO2 PIN via `rpassword` when attached to a terminal.
+    ///
+    /// # Arguments
+    /// * `serial_override` - Optional YubiKey serial number restricting OTP device selection.
+    ///
+    /// # Returns
+    /// A new interactive `SystemHardwareProvider`.
     pub fn new(serial_override: Option<u32>) -> Self {
         Self {
             serial_override,
@@ -111,6 +182,15 @@ impl SystemHardwareProvider {
         }
     }
 
+    /// Creates a non-interactive headless `SystemHardwareProvider` for background daemon sessions
+    /// that never blocks on TTY prompts or writes interactive touch notices to `stderr`.
+    ///
+    /// # Arguments
+    /// * `serial_override` - Optional YubiKey serial number restricting OTP device selection.
+    /// * `pin` - Optional zeroizing FIDO2 PIN pre-supplied over encrypted IPC.
+    ///
+    /// # Returns
+    /// A headless `SystemHardwareProvider` instance.
     pub fn headless(serial_override: Option<u32>, pin: Option<Zeroizing<String>>) -> Self {
         let provider = Self::with_fido2_pin(serial_override, pin);
         Self {
@@ -119,6 +199,15 @@ impl SystemHardwareProvider {
         }
     }
 
+    /// Creates an interactive `SystemHardwareProvider` pre-populated with an optional FIDO2 PIN
+    /// (dropping `pin` immediately when built without the `fido2-hid` feature).
+    ///
+    /// # Arguments
+    /// * `serial_override` - Optional YubiKey serial number restricting OTP device selection.
+    /// * `pin` - Optional zeroizing FIDO2 PIN cached for CTAP2 operations.
+    ///
+    /// # Returns
+    /// A `SystemHardwareProvider` holding the pre-supplied PIN when `fido2-hid` is enabled.
     pub fn with_fido2_pin(serial_override: Option<u32>, pin: Option<Zeroizing<String>>) -> Self {
         #[cfg(feature = "fido2-hid")]
         {
@@ -137,6 +226,15 @@ impl SystemHardwareProvider {
         }
     }
 
+    /// Searches well-known platform installation prefixes first and absolute `PATH` directories
+    /// second for a trusted `ykman` (`ykman.exe` on Windows) executable passing
+    /// `is_trusted_ykman_binary`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Some(PathBuf)` pointing to the first verified `ykman` binary, or `None` if unavailable.
     fn locate_trusted_ykman() -> Option<PathBuf> {
         #[cfg(unix)]
         let candidates = [
@@ -184,6 +282,15 @@ impl SystemHardwareProvider {
             .find(|path| is_trusted_ykman_binary(path))
     }
 
+    /// Enumerates and caches the serial numbers of currently connected YubiKeys reported by
+    /// `ykman list --serials`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Some(Vec<u32>)` of connected YubiKey serial numbers when `ykman` succeeds, or `None` if
+    /// `ykman` is absent or enumeration fails.
     fn connected_otp_serials(&self) -> Option<Vec<u32>> {
         let mut cached = self.cached_otp_serials.lock().ok()?;
         if let Some(serials) = cached.as_ref() {
@@ -209,6 +316,18 @@ impl SystemHardwareProvider {
         serials
     }
 
+    /// Executes a 32-byte HMAC-SHA1 challenge-response against the specified YubiKey OTP slot via
+    /// a trusted `ykman` subprocess, enforcing serial pinning and multi-key disambiguation.
+    ///
+    /// # Arguments
+    /// * `slot` - Target YubiKey OTP slot (`Slot1` or `Slot2`).
+    /// * `configured_serial` - Optional YubiKey serial number bound to the vault unlock slot.
+    /// * `challenge` - 32-byte random challenge stored on the unlock slot.
+    ///
+    /// # Returns
+    /// `Ok(HardwareResponse::OtpHmacSha1)` wrapping the zeroizing 20-byte HMAC-SHA1 digest, or
+    /// `VaultError::AuthenticationFailed` / `VaultError::HardwareKey` on serial mismatch, missing
+    /// or ambiguous YubiKeys, untrusted `ykman`, timeout, or malformed hex output.
     fn otp_challenge(
         &self,
         slot: YubiKeyOtpSlot,
@@ -284,6 +403,17 @@ impl SystemHardwareProvider {
         Ok(HardwareResponse::OtpHmacSha1(response))
     }
 
+    /// Resolves the zeroizing FIDO2 PIN from the provider's in-memory cache, returns an empty PIN
+    /// in headless mode when none was supplied, or prompts interactively via echo-disabled TTY
+    /// input (`rpassword`).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<String>)` containing the FIDO2 PIN (empty when no PIN is used), or
+    /// `VaultError::HardwareKey` if the cache mutex is poisoned, `stdin` is not a TTY in
+    /// interactive mode, or reading the prompt fails.
     #[cfg(feature = "fido2-hid")]
     fn fido2_pin(&self) -> Result<Zeroizing<String>, VaultError> {
         let mut cached = self
@@ -310,6 +440,18 @@ impl SystemHardwareProvider {
         Ok(pin)
     }
 
+    /// Evaluates a CTAP2 `hmac-secret` assertion over USB/HID for `rp_id` and `credential_id`,
+    /// invalidating any interactively cached FIDO2 PIN if the assertion fails.
+    ///
+    /// # Arguments
+    /// * `rp_id` - Relying party identifier bound to the enrolled FIDO2 credential.
+    /// * `credential_id` - Raw CTAP2 credential descriptor bytes.
+    /// * `challenge` - 32-byte salt/challenge fed into the FIDO2 `hmac-secret` extension.
+    ///
+    /// # Returns
+    /// `Ok(HardwareResponse::Fido2HmacSecret)` containing the zeroizing 32-byte secret, or
+    /// `VaultError::HardwareKey` if the device is absent, assertion fails, or `hmac-secret` is
+    /// omitted from the authenticator response.
     #[cfg(feature = "fido2-hid")]
     fn fido2_response(
         &self,
@@ -359,6 +501,14 @@ impl SystemHardwareProvider {
         ))
     }
 
+    /// Returns a clear `VaultError::HardwareKey` diagnostic when FIDO2 `hmac-secret` unlock is
+    /// requested on a build compiled without the `fido2-hid` feature.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Err(VaultError::HardwareKey)` explaining that `fido2-hid` is required for FIDO2 slots.
     #[cfg(not(feature = "fido2-hid"))]
     fn fido2_response(&self) -> Result<HardwareResponse, VaultError> {
         Err(VaultError::HardwareKey(
@@ -366,6 +516,16 @@ impl SystemHardwareProvider {
         ))
     }
 
+    /// Creates a new CTAP2 credential with the `hmac-secret` extension enabled on a connected
+    /// USB/HID FIDO2 security key and verifies that the authenticator confirmed `hmac-secret`.
+    ///
+    /// # Arguments
+    /// * `rp_id` - Relying party identifier bound to the new FIDO2 credential.
+    ///
+    /// # Returns
+    /// `Ok(Vec<u8>)` containing the raw CTAP2 credential descriptor ID, or
+    /// `VaultError::HardwareKey` / `VaultError::Rng` if no FIDO2 device is reachable, CSPRNG
+    /// fails, PIN verification fails, or `hmac-secret` is not enabled.
     #[cfg(feature = "fido2-hid")]
     pub fn enroll_fido2_credential(&self, rp_id: &str) -> Result<Vec<u8>, VaultError> {
         use ctap_hid_fido2::fidokey::CredentialExtension;
@@ -411,6 +571,14 @@ impl SystemHardwareProvider {
         Ok(attestation.credential_descriptor.id)
     }
 
+    /// Returns a `VaultError::HardwareKey` diagnostic when FIDO2 credential enrollment is invoked
+    /// on a build compiled without the `fido2-hid` feature.
+    ///
+    /// # Arguments
+    /// * `_rp_id` - Relying party identifier (unused without `fido2-hid`).
+    ///
+    /// # Returns
+    /// `Err(VaultError::HardwareKey)` explaining that `fido2-hid` is required for FIDO2 enrollment.
     #[cfg(not(feature = "fido2-hid"))]
     pub fn enroll_fido2_credential(&self, _rp_id: &str) -> Result<Vec<u8>, VaultError> {
         Err(VaultError::HardwareKey(
@@ -420,6 +588,17 @@ impl SystemHardwareProvider {
 }
 
 impl HardwareKeyProvider for SystemHardwareProvider {
+    /// Validates `config` and dispatches the 32-byte hardware slot challenge to either `ykman` OTP
+    /// HMAC-SHA1 or USB/HID CTAP2 FIDO2 `hmac-secret`.
+    ///
+    /// # Arguments
+    /// * `config` - Slot-bound `YubiKeyConfig` specifying OTP slot/serial or FIDO2 `rp_id` and
+    ///   credential ID.
+    /// * `challenge` - 32-byte challenge bound to the vault unlock slot.
+    ///
+    /// # Returns
+    /// `Ok(HardwareResponse)` containing the zeroizing OTP or FIDO2 secret bytes, or a `VaultError`
+    /// if `config` is invalid or hardware interaction fails.
     fn challenge_response(
         &self,
         config: &YubiKeyConfig,
@@ -448,6 +627,14 @@ impl HardwareKeyProvider for SystemHardwareProvider {
     }
 }
 
+/// Opens a USB/HID connection to an attached CTAP2 FIDO2 security key.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(ctap_hid_fido2::FidoKeyHid)` handle to the connected authenticator, or
+/// `VaultError::HardwareKey` if no FIDO2 device is detected or the HID interface is busy.
 #[cfg(feature = "fido2-hid")]
 fn fido2_device() -> Result<ctap_hid_fido2::FidoKeyHid, VaultError> {
     ctap_hid_fido2::FidoKeyHidFactory::create(&ctap_hid_fido2::LibCfg::init())

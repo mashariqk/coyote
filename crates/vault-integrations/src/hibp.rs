@@ -3,6 +3,19 @@
 
 //! Online Have I Been Pwned (`k`-anonymity password range, public site breach catalog, and BYOK
 //! paced per-email account breach) providers.
+//!
+//! # Protocol & Security Invariants
+//!
+//! - **Password `k`-Anonymity ([`HibpOnlinePasswordProvider`]):** Splits sorted 20-byte SHA-1
+//!   digests into 5-uppercase-hex prefixes (`GET /range/{5-HEX}`) and zeroizing 35-hex suffixes,
+//!   requests `Add-Padding: true` and discards `:0` padded decoy rows, shuffles unique prefix
+//!   queries with a rejection-sampled CSPRNG Fisher-Yates permutation so network observers cannot
+//!   infer sorted digest order, and matches suffixes in constant time (`subtle::ConstantTimeEq`).
+//! - **Site Catalog & BYOK Account Checks ([`HibpAccountProvider`]):** Caches the unauthenticated
+//!   `/api/v3/breaches` catalog in memory for 1 hour, matches registrable eTLD+1 domains locally
+//!   against item `password_updated_at_unix` timestamps using dependency-free civil calendar math,
+//!   and wraps percent-encoded `/api/v3/breachedaccount/{email}` URLs and BYOK `hibp-api-key`
+//!   credentials inside `Zeroizing` buffers over [`HardenedHttpClient`].
 
 use std::{
     collections::BTreeMap,
@@ -22,8 +35,11 @@ use crate::{
     raw_dump::parse_dump_record_line,
 };
 
+/// Default HTTPS origin for the unauthenticated HIBP Pwned Passwords `k`-anonymity range API.
 const HIBP_RANGE_BASE_URL: &str = "https://api.pwnedpasswords.com";
+/// Default HTTPS origin for the HIBP v3 site breach catalog and BYOK breached-account API.
 const HIBP_V3_BASE_URL: &str = "https://haveibeenpwned.com";
+/// In-memory TTL (`1` hour) for cached public `/api/v3/breaches` site catalog snapshots.
 const SITE_CATALOG_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Online HIBP Pwned Passwords `k`-anonymity range provider (`GET /range/{5-HEX}` with
@@ -34,6 +50,13 @@ pub struct HibpOnlinePasswordProvider {
 }
 
 impl HibpOnlinePasswordProvider {
+    /// Creates an online HIBP Pwned Passwords `k`-anonymity provider targeting `https://api.pwnedpasswords.com`.
+    ///
+    /// # Arguments
+    /// * `client` - Shared SSRF-guarded [`HardenedHttpClient`] used to issue padded `/range/{5-HEX}` requests.
+    ///
+    /// # Returns
+    /// Configured [`HibpOnlinePasswordProvider`] instance.
     pub fn new(client: Arc<HardenedHttpClient>) -> Self {
         Self {
             client,
@@ -51,6 +74,16 @@ impl HibpOnlinePasswordProvider {
 }
 
 impl PasswordBreachProvider for HibpOnlinePasswordProvider {
+    /// Queries unique 5-hex SHA-1 prefixes in CSPRNG-shuffled order with `Add-Padding: true`,
+    /// strips `:0` padded decoy entries, and matches 35-hex suffixes in constant time.
+    ///
+    /// # Arguments
+    /// * `digests` - Ascending-sorted slice of 20-byte SHA-1 password digests to check.
+    ///
+    /// # Returns
+    /// Vector of breach occurrence counts (`0` when unbreached or only matched by `:0` padding)
+    /// aligned 1:1 with `digests`, or [`IntegrationError`] on unsorted input, HTTP `429` rate
+    /// limiting, transport failure, or malformed range lines.
     fn check_sorted_sha1(&self, digests: &[[u8; 20]]) -> Result<Vec<u64>, IntegrationError> {
         if digests.is_empty() {
             return Ok(Vec::new());
@@ -143,6 +176,13 @@ impl PasswordBreachProvider for HibpOnlinePasswordProvider {
     }
 }
 
+/// Encodes a 20-byte SHA-1 digest into a zeroizing 40-byte uppercase ASCII hexadecimal buffer.
+///
+/// # Arguments
+/// * `digest` - Raw 20-byte SHA-1 password digest.
+///
+/// # Returns
+/// `Zeroizing<[u8; 40]>` containing uppercase hexadecimal ASCII bytes (`0-9`, `A-F`).
 fn upper_hex_40(digest: &[u8; 20]) -> Zeroizing<[u8; 40]> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = Zeroizing::new([0u8; 40]);
@@ -161,6 +201,14 @@ fn upper_hex_40(digest: &[u8; 20]) -> Zeroizing<[u8; 40]> {
     out
 }
 
+/// Permutes `items` uniformly in place using a Fisher-Yates shuffle backed by rejection-sampled
+/// 64-bit OS CSPRNG draws (`getrandom`) to eliminate modulo bias.
+///
+/// # Arguments
+/// * `items` - Mutable slice of elements (such as 5-hex SHA-1 prefixes) to shuffle in place.
+///
+/// # Returns
+/// `Ok(())` after shuffling `items`, or [`IntegrationError::Transport`] if the OS CSPRNG fails.
 fn csprng_fisher_yates_shuffle<T>(items: &mut [T]) -> Result<(), IntegrationError> {
     if items.len() <= 1 {
         return Ok(());
@@ -182,6 +230,7 @@ fn csprng_fisher_yates_shuffle<T>(items: &mut [T]) -> Result<(), IntegrationErro
     Ok(())
 }
 
+/// Deserialized breach entry returned by HIBP `/api/v3/breaches` and `/api/v3/breachedaccount/{email}`.
 #[derive(Debug, Clone, Deserialize)]
 struct HibpCatalogEntry {
     #[serde(rename = "Name")]
@@ -218,6 +267,15 @@ pub struct HibpAccountProvider {
 }
 
 impl HibpAccountProvider {
+    /// Creates an HIBP account and site-catalog breach provider targeting `https://haveibeenpwned.com`.
+    ///
+    /// # Arguments
+    /// * `client` - Shared SSRF-guarded [`HardenedHttpClient`] for outbound HTTPS requests.
+    /// * `catalog_cache` - Shared 1-hour TTL cache for the public `/api/v3/breaches` catalog.
+    /// * `api_key` - Optional zeroizing BYOK `hibp-api-key` required for per-email `/api/v3/breachedaccount` checks.
+    ///
+    /// # Returns
+    /// Configured [`HibpAccountProvider`] instance.
     pub fn new(
         client: Arc<HardenedHttpClient>,
         catalog_cache: Arc<SiteCatalogCache>,
@@ -246,6 +304,15 @@ impl HibpAccountProvider {
         }
     }
 
+    /// Returns the public HIBP site breach catalog from the 1-hour in-memory cache or fetches and
+    /// validates a fresh JSON snapshot from `GET /api/v3/breaches`.
+    ///
+    /// # Arguments
+    /// * `self` - Account breach provider holding the HTTP client and shared [`SiteCatalogCache`].
+    ///
+    /// # Returns
+    /// Cloned vector of [`HibpCatalogEntry`] records, or [`IntegrationError`] on rate limiting,
+    /// non-`200` HTTP status, non-JSON content, or JSON deserialization failure.
     fn load_catalog(&self) -> Result<Vec<HibpCatalogEntry>, IntegrationError> {
         if let Ok(guard) = self.catalog_cache.inner.lock()
             && let Some((fetched_at, entries)) = guard.as_ref()
@@ -279,6 +346,15 @@ impl HibpAccountProvider {
 }
 
 impl AccountBreachProvider for HibpAccountProvider {
+    /// Matches login items' registrable eTLD+1 domains locally against non-retired, non-spam HIBP
+    /// site catalog entries whose UTC end-of-day breach date exceeds `password_updated_at_unix`.
+    ///
+    /// # Arguments
+    /// * `domains` - Slice of [`DomainCheck`] items containing item UUIDs, domains/URLs, and password timestamps.
+    ///
+    /// # Returns
+    /// Vector of [`SiteBreachHit`] matches requiring password rotation, or [`IntegrationError`] if
+    /// loading the public site catalog fails.
     fn check_site_catalog(
         &self,
         domains: &[DomainCheck],
@@ -326,6 +402,15 @@ impl AccountBreachProvider for HibpAccountProvider {
         Ok(hits)
     }
 
+    /// Queries `GET /api/v3/breachedaccount/{email}?truncateResponse=false` using the configured
+    /// BYOK `hibp-api-key`, zeroizing both the percent-encoded email component and request URL on drop.
+    ///
+    /// # Arguments
+    /// * `email` - Account email address to query (empty or `@`-less strings return `Ok(Vec::new())` without network I/O).
+    ///
+    /// # Returns
+    /// Vector of [`AccountBreachHit`] records (`Ok(Vec::new())` on HTTP `404`), or
+    /// [`IntegrationError`] when the API key is missing/rejected (`401`/`403`), rate-limited (`429`), or malformed.
     fn check_email(&self, email: &str) -> Result<Vec<AccountBreachHit>, IntegrationError> {
         let api_key = self
             .api_key
@@ -389,6 +474,16 @@ impl AccountBreachProvider for HibpAccountProvider {
     }
 }
 
+/// Verifies that an HTTP response declares a JSON `Content-Type` (when present) and starts with a
+/// JSON object (`{`) or array (`[`) delimiter after leading ASCII whitespace.
+///
+/// # Arguments
+/// * `content_type` - Optional `Content-Type` header string returned by the upstream endpoint.
+/// * `body` - Raw response body bytes to inspect before `serde_json` parsing.
+///
+/// # Returns
+/// `Ok(())` when both header and leading byte shape are JSON-compatible, or
+/// [`IntegrationError::MalformedResponse`] if an HTML error page or non-JSON payload was returned.
 pub(crate) fn ensure_json_content_type_or_shape(
     content_type: &Option<String>,
     body: &[u8],
@@ -409,8 +504,15 @@ pub(crate) fn ensure_json_content_type_or_shape(
     Ok(())
 }
 
-/// Converts `"YYYY-MM-DD"` to UTC `23:59:59` Unix seconds using civil calendar math (Howard
-/// Hinnant's `days_from_civil` formula) with zero external date crates.
+/// Converts an ISO-8601 `"YYYY-MM-DD"` calendar date into UTC `23:59:59` Unix timestamp seconds
+/// using Howard Hinnant's `days_from_civil` formula with zero external date crates.
+///
+/// # Arguments
+/// * `raw` - Date string expected in strict 10-byte `"YYYY-MM-DD"` format within years `1970..=2500`.
+///
+/// # Returns
+/// `Some(unix_seconds)` representing `23:59:59` UTC on that date, or `None` if `raw` is malformed
+/// or outside `1970..=2500` / `01..=12` / `01..=31`.
 pub fn parse_yyyy_mm_dd_end_of_day_utc(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     if trimmed.len() != 10

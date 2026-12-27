@@ -1,6 +1,13 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Deterministic failpoint regression suite for SQLite WAL checkpointing and two-phase `CYQ1`
+//! Recovery Kit rotation in `coyote-vault-core`.
+//!
+//! Injects [`coyote_vault_core::failpoints::CoreFailpoint`] faults across post-commit WAL
+//! truncation and staged recovery-seed rotation to verify that local mutations stay durable and
+//! pending recovery kits remain retrievable after interrupted commits.
+
 use std::error::Error;
 
 use coyote_vault_core::{

@@ -3,11 +3,16 @@
 
 //! Bounded external helper execution with deadline enforcement and output zeroization.
 //!
-//! All OS helper invocations in `coyoted` (idle/screen-lock probes, Keychain / Secret Service /
-//! DPAPI helpers, Touch ID / Windows Hello / Polkit verifiers, `ykman`, and out-of-process archive
-//! workers) route through [`run_command_with_timeout`] so a hung subprocess is terminated and
-//! reaped cleanly instead of stalling daemon threads, and transient `stdin`/`stdout`/`stderr`
-//! byte buffers are scrubbed on drop.
+//! Architectural role & trust boundaries:
+//! - Centralizes every external OS subprocess invocation inside `coyoted`, including workstation
+//!   idle/screen-lock probes, macOS Keychain / Linux Secret Service / Windows DPAPI helpers,
+//!   Touch ID / Windows Hello / Polkit verifiers, `ykman` hardware-key challenges, and isolated
+//!   out-of-process `.1pux` / `.kdbx` archive workers.
+//! - Prevents hung or runaway child processes from stalling daemon mutexes or exhausting daemon
+//!   memory by enforcing explicit wall-clock deadlines and per-stream `stdout`/`stderr` byte caps
+//!   on dedicated reader threads.
+//! - Wraps piped `stdin`, `stdout`, and `stderr` buffers in [`Zeroizing`] allocations and scrubs
+//!   partial output immediately upon overflow or I/O failure before killing and reaping the child.
 
 use std::{
     io::{self, Read, Write},
@@ -40,14 +45,26 @@ pub const DEFAULT_MAX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Zeroized output captured from a completed external helper command.
 pub struct CommandResult {
+    /// Process termination status returned once the child exits and is reaped.
     pub status: ExitStatus,
+    /// Bounded standard output bytes wrapped in [`Zeroizing`] so secrets scrub on drop.
     pub stdout: Zeroizing<Vec<u8>>,
+    /// Bounded standard error bytes wrapped in [`Zeroizing`] so diagnostic text scrubs on drop.
     pub stderr: Zeroizing<Vec<u8>>,
 }
 
 /// Spawns `command` with default `1 MiB` `stdout` and `256 KiB` `stderr` byte caps, optionally
 /// pipes `stdin_bytes` on a dedicated writer thread, captures output into [`Zeroizing`] buffers,
 /// and enforces `timeout`.
+///
+/// # Arguments
+/// * `command` - Configured [`Command`] whose stdio handles will be overridden and spawned.
+/// * `stdin_bytes` - Optional input payload copied into a [`Zeroizing`] buffer and written to child `stdin`.
+/// * `timeout` - Maximum wall-clock execution duration before the child process is killed and reaped.
+///
+/// # Returns
+/// * `Ok(CommandResult)` containing the exit status and zeroizing `stdout`/`stderr` buffers, or
+///   an [`io::Error`] (`TimedOut`, `InvalidData` on output cap overflow, `BrokenPipe`, or spawn/read error).
 pub fn run_command_with_timeout(
     command: &mut Command,
     stdin_bytes: Option<&[u8]>,
@@ -68,6 +85,17 @@ pub fn run_command_with_timeout(
 /// If either output stream exceeds its byte budget or `timeout` elapses, zeroizes buffered bytes,
 /// immediately kills and reaps the child process, and returns [`io::ErrorKind::InvalidData`] or
 /// [`io::ErrorKind::TimedOut`].
+///
+/// # Arguments
+/// * `command` - Configured [`Command`] to spawn with piped `stdout`/`stderr` and piped or null `stdin`.
+/// * `stdin_bytes` - Optional byte slice piped asynchronously to the child's standard input.
+/// * `timeout` - Hard execution deadline after which the child process is forcefully terminated.
+/// * `max_stdout_bytes` - Maximum bytes permitted on `stdout` before aborting with `InvalidData`.
+/// * `max_stderr_bytes` - Maximum bytes permitted on `stderr` before aborting with `InvalidData`.
+///
+/// # Returns
+/// * `Ok(CommandResult)` when the child exits within `timeout` and within both stream budgets, or
+///   an [`io::Error`] if spawning fails, `stdin` fails on a zero-exit helper, output overflows, or `timeout` expires.
 pub fn run_command_with_timeout_bounded(
     command: &mut Command,
     stdin_bytes: Option<&[u8]>,

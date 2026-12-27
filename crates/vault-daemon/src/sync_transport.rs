@@ -4,16 +4,20 @@
 //! Flat on-disk `BlindSyncPool` (`<data_dir>/<blind_channel_id>/<object_id_hex>.bin`) and
 //! optional out-of-process relay helper transport.
 //!
-//! Directory pool invariants:
+//! Architectural role, trust boundaries, & pool invariants:
 //! - Every `.bin` file in `<data_dir>/<blind_channel_id>/` is checked via `symlink_metadata` to be
 //!   a regular non-symlink file of exact byte length `channel.object_bytes` (`524,288` bytes =
-//!   `512 KiB` in `v1`) **before** allocating heap memory or reading bytes.
+//!   `512 KiB` in `v1`) **before** allocating heap memory or reading bytes, performing uniform
+//!   full-object first-touch reads so file access patterns leak no record category or payload length.
 //! - Zero subdirectories exist inside `<blind_channel_id>/`; Setup Capsules, delta shards,
 //!   checkpoint shards, CAS attachment slices, shared-folder shards, and decoy chaff files sit
 //!   flat in `<blind_channel_id>/` and are written via `.tmp-<uuid>.part` + `fsync` + `rename`.
-//! - Pool quantization ([`BlindSyncPool::ensure_pool_quantized`]) pads or trims decoy chaff `.bin`
-//!   files so total `.bin` count is always an exact multiple of `SYNC_POOL_QUANTUM` (`8`) with at
-//!   least `SYNC_MIN_CHAFF_OBJECTS` (`3`) decoy chaff files (`8` files = `4 MiB` initial pool).
+//! - Pool quantization ([`BlindSyncPool::ensure_pool_quantized`]) pads or trims only locally
+//!   provable decoy chaff `.bin` files (`local_chaff`) so total `.bin` count is always an exact
+//!   multiple of `SYNC_POOL_QUANTUM` (`8`) with at least `SYNC_MIN_CHAFF_OBJECTS` (`3`) decoys
+//!   without ever deleting unrecognized peer objects.
+//! - [`RelayHelperTransport`] isolates optional network sync inside a permission-verified
+//!   `coyote-sync-relay` child process speaking length-prefixed JSON over stdio with strict frame caps.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,11 +54,20 @@ pub const RELAY_HELPER_PROTOCOL_VERSION: u32 = 1;
 pub const RELAY_TOKEN_SERVICE: &str = "coyote.vault.relay-token.v1";
 /// Maximum JSON frame size accepted over stdio from `coyote-sync-relay` (`64 MiB`).
 pub const MAX_RELAY_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Hard execution deadline for a single `coyote-sync-relay` stdio request (`15` seconds).
 const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Byte length of the leading `outer_salt || blind_locator` header prefix inside every sync object (`64` bytes).
 const LOCATOR_PREFIX_BYTES: usize = SYNC_OUTER_SALT_BYTES + SYNC_BLIND_TAG_BYTES;
+/// Maximum number of `.bin` sync objects permitted in a single `<blind_channel_id>/` directory (`8,192`).
 const MAX_SYNC_POOL_OBJECTS: usize = 8192;
 
-/// Validates an ASCII sync relay token (`1..=512` chars, free of whitespace, quotes, or control chars).
+/// Validates an ASCII sync relay token (`1..=512` chars, free of whitespace, quotes, backslashes, or control chars).
+///
+/// # Arguments
+/// * `token` - Raw relay bearer token supplied by the caller.
+///
+/// # Returns
+/// * `Ok(Zeroizing<String>)` containing the trimmed canonical ASCII token, or `Err(VaultError::Crypto)` if invalid.
 pub fn validate_relay_token(token: &str) -> Result<Zeroizing<String>, VaultError> {
     let trimmed = token.trim_ascii();
     if !(1..=512).contains(&trimmed.len())
@@ -74,12 +87,42 @@ pub fn validate_relay_token(token: &str) -> Result<Zeroizing<String>, VaultError
 
 /// Abstract binary object transport keyed by `(channel_id_hex, object_id_hex)`.
 pub trait SyncTransport: Send + Sync {
+    /// Returns a static diagnostic identifier for this sync transport backend.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Static transport backend name `&'static str`.
     fn transport_name(&self) -> &'static str;
+
+    /// Uploads a uniform `512 KiB` encrypted [`CloudSyncFrame`] into `channel_id_hex`.
+    ///
+    /// # Arguments
+    /// * `channel_id_hex` - 64-character lowercase hex blind channel identifier.
+    /// * `frame` - Uniform-sized encrypted sync object frame to push.
+    ///
+    /// # Returns
+    /// * `Ok(())` when acknowledged by the transport, or `Err(VaultError)` on validation or transport failure.
     fn push_object(&self, channel_id_hex: &str, frame: &CloudSyncFrame) -> Result<(), VaultError>;
+
+    /// Downloads all encrypted [`CloudSyncFrame`] objects currently stored under `channel_id_hex`.
+    ///
+    /// # Arguments
+    /// * `channel_id_hex` - 64-character lowercase hex blind channel identifier.
+    ///
+    /// # Returns
+    /// * `Ok(Vec<CloudSyncFrame>)` containing validated uniform sync frames, or `Err(VaultError)` on failure.
     fn pull_objects(&self, channel_id_hex: &str) -> Result<Vec<CloudSyncFrame>, VaultError>;
 }
 
 /// Identifies non-fatal peer bundle deserialization/key errors in shared-folder pools.
+///
+/// # Arguments
+/// * `error` - [`VaultError`] returned while decoding or verifying a candidate peer bundle.
+///
+/// # Returns
+/// * `true` for [`VaultError::Serialization`] or [`VaultError::InvalidPublicKey`]; `false` otherwise.
 pub fn is_invalid_peer_bundle_error(error: &VaultError) -> bool {
     matches!(
         error,
@@ -130,6 +173,12 @@ pub struct PoolMaintenance {
 
 impl PoolMaintenance {
     /// Folds a later maintenance pass into this one, cancelling chaff created then removed.
+    ///
+    /// # Arguments
+    /// * `later` - Subsequent [`PoolMaintenance`] delta to merge into `self`.
+    ///
+    /// # Returns
+    /// * `()` after updating `self.created` and `self.removed` in place.
     pub fn absorb(&mut self, later: PoolMaintenance) {
         for id in later.removed {
             if let Some(position) = self.created.iter().position(|created| *created == id) {
@@ -152,6 +201,7 @@ const CONFLICTING_OBJECT: &str = "a different sync object already exists with th
 /// Number of attempts for filesystem calls that can fail transiently on Windows.
 const TRANSIENT_IO_ATTEMPTS: u32 = if cfg!(windows) { 20 } else { 1 };
 
+/// Partitioned `(valid_objects, anomalous_paths)` directory listing for a blind sync channel.
 type ClassifiedChannelEntries = (Vec<(PathBuf, [u8; 16])>, Vec<PathBuf>);
 
 /// On Windows, a `.bin` file that another process (a peer daemon on the same machine, or a cloud
@@ -159,11 +209,23 @@ type ClassifiedChannelEntries = (Vec<(PathBuf, [u8; 16])>, Vec<PathBuf>);
 /// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32), or `ERROR_DELETE_PENDING` (303)
 /// until the last handle closes. These clear within milliseconds and must be retried rather than
 /// surfaced as a hard sync failure. Always `false` on other platforms.
+///
+/// # Arguments
+/// * `error` - Host OS [`std::io::Error`] returned by `metadata`, `open`, `rename`, or `remove_*`.
+///
+/// # Returns
+/// * `true` on Windows raw OS errors `5`, `32`, or `303`; `false` otherwise.
 fn is_transient_windows_io(error: &std::io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 303))
 }
 
 /// Runs `operation`, retrying briefly while it fails with a transient Windows sharing error.
+///
+/// # Arguments
+/// * `operation` - Closure executing a repeatable filesystem call.
+///
+/// # Returns
+/// * `std::io::Result<T>` from the first non-transient attempt or final retry.
 fn retry_transient_io<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut attempt = 0;
     loop {
@@ -181,11 +243,23 @@ fn retry_transient_io<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> s
 
 /// Returns `true` when `error` means the object vanished (deleted by a peer) between listing
 /// and reading, which every scanner treats as "skip this object" rather than a failure.
+///
+/// # Arguments
+/// * `error` - [`VaultError`] observed while opening or reading a listed `.bin` object.
+///
+/// # Returns
+/// * `true` when `error` wraps [`std::io::ErrorKind::NotFound`]; `false` otherwise.
 fn is_vanished(error: &VaultError) -> bool {
     matches!(error, VaultError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Identifies benign host OS or cloud-sync staging filenames ignored inside `<blind_channel_id>/`.
+///
+/// # Arguments
+/// * `name` - Bare filename inside `<blind_channel_id>/`.
+///
+/// # Returns
+/// * `true` for dotfiles (including `.tmp-*.part` and `.DS_Store`), `thumbs.db`, or `desktop.ini`; `false` otherwise.
 fn is_benign_sync_metadata_name(name: &str) -> bool {
     name.starts_with('.')
         || name.eq_ignore_ascii_case("thumbs.db")
@@ -207,6 +281,13 @@ static READ_TELEMETRY: Mutex<ReadTelemetryState> = Mutex::new(ReadTelemetryState
 #[doc(hidden)]
 pub struct ReadTelemetryGuard;
 
+/// Installs read-size telemetry scoped to `root` and clears any prior recorded read events.
+///
+/// # Arguments
+/// * `root` - Directory prefix under which blind-pool reads should be recorded.
+///
+/// # Returns
+/// * [`ReadTelemetryGuard`] that clears telemetry state automatically on drop.
 #[doc(hidden)]
 pub fn install_read_telemetry(root: &Path) -> ReadTelemetryGuard {
     let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -217,6 +298,13 @@ pub fn install_read_telemetry(root: &Path) -> ReadTelemetryGuard {
     ReadTelemetryGuard
 }
 
+/// Drains and returns all `(path, bytes_read)` events recorded since [`install_read_telemetry`].
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// * `Vec<(PathBuf, usize)>` of recorded read events in chronological order.
 #[doc(hidden)]
 pub fn take_read_telemetry_events() -> Vec<(PathBuf, usize)> {
     READ_TELEMETRY
@@ -227,6 +315,13 @@ pub fn take_read_telemetry_events() -> Vec<(PathBuf, usize)> {
 }
 
 impl Drop for ReadTelemetryGuard {
+    /// Clears the active telemetry root and drains recorded events when the guard leaves scope.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after resetting `READ_TELEMETRY`.
     fn drop(&mut self) {
         if let Ok(mut guard) = READ_TELEMETRY.lock() {
             guard.target_root = None;
@@ -235,6 +330,14 @@ impl Drop for ReadTelemetryGuard {
     }
 }
 
+/// Appends `(path, byte_len)` to `READ_TELEMETRY` whenever an active telemetry root encloses `path`.
+///
+/// # Arguments
+/// * `path` - Filesystem path of the sync object just read.
+/// * `byte_len` - Number of bytes read from `path`.
+///
+/// # Returns
+/// * `()` after recording matching read telemetry.
 fn record_read_telemetry(path: &Path, byte_len: usize) {
     if let Ok(mut guard) = READ_TELEMETRY.lock()
         && let Some(root) = guard.target_root.as_ref()
@@ -248,7 +351,7 @@ fn record_read_telemetry(path: &Path, byte_len: usize) {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPoolFailpoint {
-    /// Fails `write_atomic` with `ErrorKind::StorageFull` after `n` successful writes.
+    /// Fails `write_atomic` with an injected I/O error after `n` successful writes.
     WriteAfterCount(usize),
     /// Immediately aborts the process (`std::process::abort()`) after `n` successful writes.
     AbortAfterWrites(usize),
@@ -273,6 +376,14 @@ static SYNC_POOL_FAILPOINT: Mutex<SyncPoolFailpointState> = Mutex::new(SyncPoolF
 #[doc(hidden)]
 pub struct SyncPoolFailpointGuard;
 
+/// Installs a deterministic [`SyncPoolFailpoint`] scoped to writes or purges under `root`.
+///
+/// # Arguments
+/// * `root` - Directory prefix under which the failpoint triggers.
+/// * `mode` - [`SyncPoolFailpoint`] behavior to arm.
+///
+/// # Returns
+/// * [`SyncPoolFailpointGuard`] that disarms the failpoint on drop.
 #[doc(hidden)]
 pub fn install_sync_pool_failpoint(root: &Path, mode: SyncPoolFailpoint) -> SyncPoolFailpointGuard {
     let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -285,6 +396,13 @@ pub fn install_sync_pool_failpoint(root: &Path, mode: SyncPoolFailpoint) -> Sync
 }
 
 impl Drop for SyncPoolFailpointGuard {
+    /// Disarms any active [`SyncPoolFailpoint`] and resets the completed-write counter on drop.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after clearing `SYNC_POOL_FAILPOINT`.
     fn drop(&mut self) {
         if let Ok(mut guard) = SYNC_POOL_FAILPOINT.lock() {
             guard.target_root = None;
@@ -294,6 +412,13 @@ impl Drop for SyncPoolFailpointGuard {
     }
 }
 
+/// Checks whether an armed [`SyncPoolFailpoint::WriteAfterCount`] should fail a write targeting `path`.
+///
+/// # Arguments
+/// * `path` - Destination `.bin` object path about to be written.
+///
+/// # Returns
+/// * `Ok(())` normally, or `Err(VaultError::Io)` when the injected write threshold is reached.
 fn check_before_pool_write(path: &Path) -> Result<(), VaultError> {
     if let Ok(guard) = SYNC_POOL_FAILPOINT.lock()
         && let (Some(root), Some(SyncPoolFailpoint::WriteAfterCount(limit))) =
@@ -308,6 +433,14 @@ fn check_before_pool_write(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Increments the failpoint write counter for `path` and triggers `std::process::abort()` when
+/// [`SyncPoolFailpoint::AbortAfterWrites`] reaches its configured count.
+///
+/// # Arguments
+/// * `path` - Destination `.bin` object path whose atomic write just succeeded.
+///
+/// # Returns
+/// * `()` (or aborts the process in crash-recovery failpoint tests).
 fn note_after_pool_write(path: &Path) {
     if let Ok(mut guard) = SYNC_POOL_FAILPOINT.lock()
         && let (Some(root), Some(mode)) = (guard.target_root.as_ref(), guard.mode)
@@ -322,6 +455,13 @@ fn note_after_pool_write(path: &Path) {
     }
 }
 
+/// Checks whether [`SyncPoolFailpoint::PurgeChannel`] is armed for `directory`.
+///
+/// # Arguments
+/// * `directory` - Channel directory path about to be purged.
+///
+/// # Returns
+/// * `Ok(())` normally, or `Err(VaultError::Io)` with `PermissionDenied` when armed.
 fn check_before_channel_purge(directory: &Path) -> Result<(), VaultError> {
     if let Ok(guard) = SYNC_POOL_FAILPOINT.lock()
         && let (Some(root), Some(SyncPoolFailpoint::PurgeChannel)) =
@@ -352,6 +492,12 @@ pub struct BlindSyncPool {
 
 impl BlindSyncPool {
     /// Opens a `BlindSyncPool` rooted at an existing non-symlink `data_dir`.
+    ///
+    /// # Arguments
+    /// * `root` - Filesystem path to the Vault Data Folder (`data_dir`).
+    ///
+    /// # Returns
+    /// * `Ok(BlindSyncPool)` holding the canonicalized `data_dir` path, or `Err(VaultError)` if `root` is missing, a symlink, or not a directory.
     pub fn new(root: PathBuf) -> Result<Self, VaultError> {
         let metadata = fs::symlink_metadata(&root)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -364,12 +510,24 @@ impl BlindSyncPool {
         })
     }
 
-    /// Canonical `data_dir` root path.
+    /// Borrows the canonical `data_dir` root path of this blind sync pool.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Shared `&Path` slice pointing to `data_dir`.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
     /// Validates a 64-char lowercase hex `<blind_channel_id>` and returns `<data_dir>/<blind_channel_id>`.
+    ///
+    /// # Arguments
+    /// * `blind_channel_id` - 64-character lowercase hex channel directory name.
+    ///
+    /// # Returns
+    /// * `Ok(PathBuf)` pointing to `<data_dir>/<blind_channel_id>`, or `Err(VaultError::Serialization)` if malformed or uppercase.
     pub fn channel_path(&self, blind_channel_id: &str) -> Result<PathBuf, VaultError> {
         let _: [u8; 32] = coyote_vault_core::sync::parse_hex_array(blind_channel_id)?;
         if blind_channel_id
@@ -381,6 +539,13 @@ impl BlindSyncPool {
         Ok(self.root.join(blind_channel_id))
     }
 
+    /// Ensures `path` (and its immediate parent if present) exists as a private non-symlink directory (`0700` on Unix).
+    ///
+    /// # Arguments
+    /// * `path` - Target directory path to create or validate.
+    ///
+    /// # Returns
+    /// * `Ok(())` when `path` is a valid private directory, or `Err(VaultError)` on symlink or I/O failure.
     fn prepare_directory(&self, path: &Path) -> Result<(), VaultError> {
         if let Some(parent) = path.parent() {
             crate::biometrics::create_private_directory(parent)?;
@@ -388,18 +553,43 @@ impl BlindSyncPool {
         crate::biometrics::create_private_directory(path)
     }
 
+    /// Validates `channel` and creates `<data_dir>/<channel>` as a private directory if not yet present.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    ///
+    /// # Returns
+    /// * `Ok(PathBuf)` directory path `<data_dir>/<channel>`, or `Err(VaultError)` on validation/creation failure.
     fn prepare_channel(&self, channel: &str) -> Result<PathBuf, VaultError> {
         let directory = self.channel_path(channel)?;
         self.prepare_directory(&directory)?;
         Ok(directory)
     }
 
+    /// Computes `<data_dir>/<channel>/<object_id_hex>.bin` for a 16-byte object ID.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `id` - 16-byte binary sync object identifier.
+    ///
+    /// # Returns
+    /// * `Ok(PathBuf)` to the `.bin` object file, or `Err(VaultError::Serialization)` if `channel` is invalid.
     fn object_path(&self, channel: &str, id: &[u8; 16]) -> Result<PathBuf, VaultError> {
         Ok(self
             .channel_path(channel)?
             .join(format!("{}.bin", coyote_vault_core::sync::hex_lower(id))))
     }
 
+    /// Atomically stages `bytes` of exact `object_bytes` length via `.tmp-<uuid>.part` (`0600` + `fsync`)
+    /// and renames it to `path`, failing closed if `path` already exists.
+    ///
+    /// # Arguments
+    /// * `path` - Destination `<id_hex>.bin` path inside `<data_dir>/<channel>/`.
+    /// * `bytes` - Ciphertext frame slice of exact length `object_bytes`.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(())` once renamed and parent-synced, or `Err(VaultError)` on size mismatch, existing destination, failpoint, or I/O error.
     fn write_atomic(path: &Path, bytes: &[u8], object_bytes: u32) -> Result<(), VaultError> {
         ensure_supported_object_bytes(object_bytes)?;
         if bytes.len() != object_bytes as usize {
@@ -432,6 +622,13 @@ impl BlindSyncPool {
     }
 
     /// Atomically writes a `512 KiB` (`v1`) object frame via `.tmp-<uuid>.part` + `fsync` + `rename`.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `frame` - `512 KiB` encrypted [`CloudSyncFrame`] to persist.
+    ///
+    /// # Returns
+    /// * `Ok(true)` when newly created, `Ok(false)` when an identical retry object already existed, or `Err(VaultError)` on conflict/I/O error.
     pub fn write_object(&self, channel: &str, frame: &CloudSyncFrame) -> Result<bool, VaultError> {
         self.write_object_for_bytes(channel, frame, SYNC_OBJECT_BYTES_V1)
     }
@@ -442,6 +639,14 @@ impl BlindSyncPool {
     /// identical** (an idempotent retry). Any other existing object fails closed: a same-sized but
     /// different file is never mistaken for a successful write. Content-addressed CAS slices,
     /// whose bytes legitimately differ between writers, use [`Self::write_cas_object_for_bytes`].
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `frame` - Encrypted [`CloudSyncFrame`] of length `object_bytes`.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(true)` if newly written, `Ok(false)` if byte-identical in constant time, or `Err(VaultError)` on conflict or I/O error.
     pub fn write_object_for_bytes(
         &self,
         channel: &str,
@@ -455,6 +660,14 @@ impl BlindSyncPool {
 
     /// Writes a sealed CAS slice for the channel described by `secrets`, accepting an existing
     /// object only if it authenticates under that channel (see [`Self::write_cas_object_for_bytes`]).
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `frame` - Content-addressed encrypted CAS slice frame (`kind = 0x04`).
+    /// * `secrets` - [`SyncChannelSecrets`] used to authenticate any pre-existing same-ID CAS slice.
+    ///
+    /// # Returns
+    /// * `Ok(true)` when newly written or atomically repaired, `Ok(false)` when a valid slice already exists, or `Err(VaultError)`.
     pub fn write_cas_blob(
         &self,
         channel: &str,
@@ -469,6 +682,15 @@ impl BlindSyncPool {
     /// Re-quantizes `channel` using `vault`'s persisted provable-chaff set, pre-recording planned
     /// decoy IDs in SQLite before writing `.bin` files so an abrupt crash mid-quantization never
     /// strands untracked decoys.
+    ///
+    /// # Arguments
+    /// * `vault` - Mutable unlocked [`coyote_vault_core::storage::Vault`] persisting `local_chaff_ids`.
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `structured_ids` - Known real (non-chaff) object IDs currently active for this vault.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(())` once pool quantization and SQLite chaff-tracking commits succeed, or `Err(VaultError)`.
     pub fn quantize_pool_for_vault(
         &self,
         vault: &mut coyote_vault_core::storage::Vault,
@@ -494,6 +716,15 @@ impl BlindSyncPool {
     /// object is therefore accepted only if `existing_is_valid` authenticates it (callers pass
     /// `open_cas_blob`); an existing object that fails authentication is a corrupted or forged
     /// slice and is atomically **replaced** with the freshly sealed one.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `frame` - Newly sealed CAS [`CloudSyncFrame`].
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `existing_is_valid` - Predicate verifying cryptographic authenticity of an already-present `.bin` file.
+    ///
+    /// # Returns
+    /// * `Ok(true)` if created or atomically replaced, `Ok(false)` if an authenticated copy already existed, or `Err(VaultError)`.
     pub fn write_cas_object_for_bytes(
         &self,
         channel: &str,
@@ -511,6 +742,17 @@ impl BlindSyncPool {
         }
     }
 
+    /// Writes `frame` to `<data_dir>/<channel>/<id_hex>.bin` if absent, or validates any existing
+    /// object (including concurrent writer races) with `existing_matches`.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `frame` - Encrypted [`CloudSyncFrame`] to write.
+    /// * `object_bytes` - Supported uniform object byte size.
+    /// * `existing_matches` - Closure returning `true` when an existing `.bin` satisfies idempotency.
+    ///
+    /// # Returns
+    /// * `Ok(true)` when newly written, `Ok(false)` when `existing_matches` accepts an existing file, or `Err(VaultError)` on conflict/I/O error.
     fn write_object_checked(
         &self,
         channel: &str,
@@ -546,7 +788,15 @@ impl BlindSyncPool {
         }
     }
 
-    /// Atomically replaces an existing (corrupted) object with `bytes` via temp file + rename.
+    /// Atomically replaces an existing (corrupted) regular `.bin` object with `bytes` via temp file + rename.
+    ///
+    /// # Arguments
+    /// * `path` - Existing regular non-symlink `.bin` object path to overwrite.
+    /// * `bytes` - Replacement ciphertext slice of exact length `object_bytes`.
+    /// * `object_bytes` - Supported uniform object byte size.
+    ///
+    /// # Returns
+    /// * `Ok(())` on durable atomic replacement, or `Err(VaultError)` if `path` is a symlink/non-file or I/O fails.
     fn replace_atomic(path: &Path, bytes: &[u8], object_bytes: u32) -> Result<(), VaultError> {
         ensure_supported_object_bytes(object_bytes)?;
         if bytes.len() != object_bytes as usize {
@@ -575,12 +825,25 @@ impl BlindSyncPool {
     }
 
     /// Locates and reads the highest-sequence Setup Capsule (`kind = 0x01`) in `<data_dir>/<channel>/`.
+    ///
+    /// # Arguments
+    /// * `sync_root_key` - 32-byte sync root key derived from the `CYQ1` recovery seed.
+    ///
+    /// # Returns
+    /// * `Ok(CloudSyncFrame)` for the newest authenticated Setup Capsule, or `Err(VaultError::AuthenticationFailed)` if none exists.
     pub fn read_capsule(&self, sync_root_key: &[u8; 32]) -> Result<CloudSyncFrame, VaultError> {
         self.read_capsule_for_bytes(sync_root_key, SYNC_OBJECT_BYTES_V1)
     }
 
     /// Locates and reads the highest-sequence Setup Capsule (`0x01`) for `object_bytes` using
     /// uniform full-object (`object_bytes`) reads across all candidates.
+    ///
+    /// # Arguments
+    /// * `sync_root_key` - 32-byte sync root key derived from the `CYQ1` recovery seed.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(CloudSyncFrame)` for the highest `(sequence, object_id)` Setup Capsule, or `Err(VaultError)` if absent or unreadable.
     pub fn read_capsule_for_bytes(
         &self,
         sync_root_key: &[u8; 32],
@@ -619,6 +882,14 @@ impl BlindSyncPool {
     /// Scans `<data_dir>/<blind_channel_id>/` immediately for unapplied personal `0x02`/`0x03`
     /// shards, skipping both `applied` and `ignored` object IDs before touching disk and
     /// performing uniform full-object (`object_bytes`) reads on every unclassified `.bin` file.
+    ///
+    /// # Arguments
+    /// * `channel` - [`SyncChannelSecrets`] authenticating personal shard locators.
+    /// * `applied` - Object IDs already merged into local SQLite state.
+    /// * `ignored` - Object IDs previously classified as non-shard objects (chaff, Setup Capsules, CAS slices).
+    ///
+    /// # Returns
+    /// * `Ok((matching_frames, newly_ignored_ids))`, or `Err(VaultError)` on I/O or format error.
     pub fn personal_frames(
         &self,
         channel: &SyncChannelSecrets,
@@ -656,6 +927,16 @@ impl BlindSyncPool {
     /// already contains at least one authenticated `0x06` shared-folder checkpoint shard, skipping
     /// known `ignored` non-shard IDs and scanning all remaining unclassified candidates uniformly
     /// without early-returning mid-directory.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex shared-folder blind channel ID.
+    /// * `discovery_key` - 32-byte shared-folder discovery key authenticating shard locators.
+    /// * `folder_id` - Shared folder [`Uuid`].
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `ignored` - Object IDs already classified as non-shard objects.
+    ///
+    /// # Returns
+    /// * `Ok((found_checkpoint, newly_ignored_ids))`, or `Err(VaultError)` on I/O or validation error.
     pub fn has_shared_checkpoint(
         &self,
         channel: &str,
@@ -695,6 +976,16 @@ impl BlindSyncPool {
 
     /// Scans a shared-folder channel directory immediately for `0x05`/`0x06` shards, skipping
     /// `ignored` non-matching object IDs and performing uniform full-object first-touch reads.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex shared-folder blind channel ID.
+    /// * `discovery_key` - 32-byte shared-folder discovery key.
+    /// * `folder_id` - Shared folder [`Uuid`].
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `ignored` - Object IDs previously determined not to be shared shards for `folder_id`.
+    ///
+    /// # Returns
+    /// * `Ok((matching_frames, newly_ignored_ids))`, or `Err(VaultError)` on directory or object read failure.
     pub fn shared_frames_filtered(
         &self,
         channel: &str,
@@ -730,7 +1021,16 @@ impl BlindSyncPool {
         Ok((frames, newly_ignored))
     }
 
-    /// Scans a shared-folder channel directory immediately for `0x05`/`0x06` shards.
+    /// Scans a shared-folder channel directory immediately for all `0x05`/`0x06` shards without an ignore filter.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex shared-folder blind channel ID.
+    /// * `discovery_key` - 32-byte shared-folder discovery key.
+    /// * `folder_id` - Shared folder [`Uuid`].
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(Vec<CloudSyncFrame>)` of authenticated shared-folder shard frames, or `Err(VaultError)`.
     pub fn shared_frames(
         &self,
         channel: &str,
@@ -744,6 +1044,17 @@ impl BlindSyncPool {
         Ok(frames)
     }
 
+    /// Performs one two-tick-settled background watcher scan over `filter.channel`, waiting for
+    /// `(len, mtime)` stability before reading full objects and persisting `rejected_invalid` state
+    /// across subsequent ticks so corrupt files keep their warning active without re-reading `512 KiB` bodies.
+    ///
+    /// # Arguments
+    /// * `filter` - [`ScanFilter`] specifying channel, `object_bytes`, `applied`/`ignored` sets, and observer scope.
+    /// * `observed` - Mutable [`ObservedPeers`] tracking `(len, modified, settled, rejected_invalid)` across ticks.
+    /// * `locator` - Closure authenticating the 64-byte `outer_salt || blind_locator` header prefix.
+    ///
+    /// # Returns
+    /// * `Ok(StableScanOutput)` classifying settled frames, newly ignored IDs, skipped invalid files, and transient I/O retries, or `Err(VaultError)`.
     fn stable_scan<F>(
         &self,
         filter: ScanFilter<'_>,
@@ -892,6 +1203,15 @@ impl BlindSyncPool {
     }
 
     /// Background watcher scan skipping `applied` and `ignored` IDs without opening `.bin` files.
+    ///
+    /// # Arguments
+    /// * `channel` - [`SyncChannelSecrets`] for the active personal sync channel.
+    /// * `applied` - Object IDs already applied to local SQLite state.
+    /// * `ignored` - Object IDs already classified as non-personal-shard files.
+    /// * `observed` - Mutable [`ObservedPeers`] tracking two-tick stability and rejected corrupt files.
+    ///
+    /// # Returns
+    /// * `Ok(StableScanOutput)` for the current personal watcher tick, or `Err(VaultError)`.
     pub fn stable_personal_frames(
         &self,
         channel: &SyncChannelSecrets,
@@ -914,6 +1234,17 @@ impl BlindSyncPool {
     }
 
     /// Background watcher scan for shared-folder `0x05`/`0x06` shards.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex shared-folder blind channel ID.
+    /// * `discovery_key` - 32-byte shared-folder discovery key.
+    /// * `folder_id` - Shared folder [`Uuid`] scoping `observed` entries.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `ignored` - Object IDs already classified as non-shard files for `folder_id`.
+    /// * `observed` - Mutable [`ObservedPeers`] tracking two-tick stability and corrupt entries.
+    ///
+    /// # Returns
+    /// * `Ok(StableScanOutput)` for the current shared-folder watcher tick, or `Err(VaultError)`.
     pub fn stable_shared_frames(
         &self,
         channel: &str,
@@ -937,6 +1268,15 @@ impl BlindSyncPool {
         )
     }
 
+    /// Marks `(scope, path)` as settled and valid in `observed` after a shard merge succeeds.
+    ///
+    /// # Arguments
+    /// * `observed` - Mutable [`ObservedPeers`] map owned by the background watcher.
+    /// * `scope` - `None` for the personal channel or `Some(folder_id)` for a shared folder.
+    /// * `path` - Filesystem path of the merged `.bin` shard.
+    ///
+    /// # Returns
+    /// * `()` after marking the existing observer state `settled = true` and `rejected_invalid = false`.
     pub fn mark_object_observed(
         &self,
         observed: &mut ObservedPeers,
@@ -949,6 +1289,16 @@ impl BlindSyncPool {
         }
     }
 
+    /// Marks `(scope, path)` as settled and `rejected_invalid` in `observed` when full-frame AEAD
+    /// or payload validation fails so subsequent ticks retain the warning without re-reading `512 KiB`.
+    ///
+    /// # Arguments
+    /// * `observed` - Mutable [`ObservedPeers`] map owned by the background watcher.
+    /// * `scope` - `None` for the personal channel or `Some(folder_id)` for a shared folder.
+    /// * `path` - Filesystem path of the corrupt `.bin` shard.
+    ///
+    /// # Returns
+    /// * `()` after setting `settled = true` and `rejected_invalid = true` on the entry.
     pub fn mark_object_invalid(
         &self,
         observed: &mut ObservedPeers,
@@ -962,6 +1312,13 @@ impl BlindSyncPool {
     }
 
     /// Fetches specific CAS attachment slices strictly by `object_id` (from `FileSyncManifest.blob_ids`).
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `ids` - Requested 16-byte CAS slice object IDs.
+    ///
+    /// # Returns
+    /// * `Ok(BTreeMap<[u8; 16], CloudSyncFrame>)` containing every available non-symlink `.bin` slice, or `Err(VaultError)`.
     pub fn read_blobs(
         &self,
         channel: &str,
@@ -989,12 +1346,25 @@ impl BlindSyncPool {
 
     /// Enumerates all valid `512 KiB` (`v1`) `.bin` object paths in `<data_dir>/<channel>/`,
     /// ignoring benign OS metadata and isolating partial cloud downloads or foreign conflict files.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    ///
+    /// # Returns
+    /// * `Ok(Vec<PathBuf>)` sorted ascending by path, or `Err(VaultError)` if invalid or over capacity.
     pub fn object_paths(&self, channel: &str) -> Result<Vec<PathBuf>, VaultError> {
         self.object_paths_for_bytes(channel, SYNC_OBJECT_BYTES_V1)
     }
 
     /// Enumerates valid `<32-lowercase-hex>.bin` objects of exact `object_bytes` length alongside
     /// any non-benign partial/foreign directory entries so scanners never abort on stray cloud files.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `object_bytes` - Expected exact `.bin` file size in bytes.
+    ///
+    /// # Returns
+    /// * `Ok((valid_entries, anomalous_paths))` sorted deterministically, or `Err(VaultError)` if valid object count exceeds [`MAX_SYNC_POOL_OBJECTS`].
     fn enumerate_channel_entries(
         &self,
         channel: &str,
@@ -1048,6 +1418,13 @@ impl BlindSyncPool {
 
     /// Enumerates all valid `.bin` object paths in `<data_dir>/<channel>/` enforcing exact
     /// `object_bytes` length pre-read while isolating partial cloud files and foreign metadata.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `object_bytes` - Expected exact `.bin` file size in bytes.
+    ///
+    /// # Returns
+    /// * `Ok(Vec<PathBuf>)` sorted ascending by path, or `Err(VaultError)`.
     pub fn object_paths_for_bytes(
         &self,
         channel: &str,
@@ -1058,6 +1435,12 @@ impl BlindSyncPool {
     }
 
     /// Returns all 16-byte `.bin` object IDs currently present in `<data_dir>/<channel>/`.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    ///
+    /// # Returns
+    /// * `Ok(BTreeSet<[u8; 16]>)` of valid `512 KiB` object IDs on disk, or `Err(VaultError)`.
     pub fn object_ids(&self, channel: &str) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         self.object_paths(channel)?
             .iter()
@@ -1065,12 +1448,26 @@ impl BlindSyncPool {
             .collect()
     }
 
+    /// Alias for [`Self::object_ids`] returning all present `.bin` object IDs when checking CAS availability.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    ///
+    /// # Returns
+    /// * `Ok(BTreeSet<[u8; 16]>)` of valid `512 KiB` object IDs on disk, or `Err(VaultError)`.
     pub fn existing_blob_ids(&self, channel: &str) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         self.object_ids(channel)
     }
 
     /// Unlinks superseded or trimmed `.bin` objects, treating `ErrorKind::NotFound` as success so
     /// concurrent two-device compactions remain conflict-free.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `ids` - Slice of 16-byte object IDs to unlink from `<data_dir>/<channel>/`.
+    ///
+    /// # Returns
+    /// * `Ok(usize)` count of `.bin` files actually unlinked on this device, or `Err(VaultError)`.
     pub fn delete_objects(&self, channel: &str, ids: &[[u8; 16]]) -> Result<usize, VaultError> {
         let mut deleted = 0usize;
         for id in ids {
@@ -1099,6 +1496,15 @@ impl BlindSyncPool {
     ///
     /// Returns which chaff was minted and removed so the caller can persist them; IDs in
     /// `local_chaff` that are no longer on disk are reported as removed so the set stays tight.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `structured_ids` - Known real (non-chaff) object IDs for this channel.
+    /// * `local_chaff` - Decoy chaff IDs provably minted by this local device.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` listing created and removed local chaff IDs, or `Err(VaultError)`.
     pub fn ensure_pool_quantized(
         &self,
         channel: &str,
@@ -1118,6 +1524,16 @@ impl BlindSyncPool {
     /// Variant of [`Self::ensure_pool_quantized`] that notifies `before_create` with candidate
     /// decoy `object_id`s **before** writing their `.bin` files to disk so callers can persist
     /// `local_chaff_ids` ahead of filesystem mutations.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `structured_ids` - Known real (non-chaff) object IDs for this channel.
+    /// * `local_chaff` - Decoy chaff IDs provably minted by this local device.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `before_create` - Callback invoked with planned decoy IDs prior to writing `.bin` files.
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` listing created and removed local chaff IDs, or `Err(VaultError)`.
     pub fn ensure_pool_quantized_with_hook(
         &self,
         channel: &str,
@@ -1199,6 +1615,15 @@ impl BlindSyncPool {
     /// Pads a shared-folder pool up to an exact `SYNC_POOL_QUANTUM` (`8`) multiple with `>= 3`
     /// decoy chaff objects, trimming only chaff this device minted (see
     /// [`Self::ensure_pool_quantized`]).
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex shared-folder blind channel ID.
+    /// * `structured_ids` - Known real shard and CAS object IDs in `channel`.
+    /// * `local_chaff` - Decoy chaff IDs provably minted by this local device in `channel`.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` recording created and removed local chaff IDs, or `Err(VaultError)`.
     pub fn quantize_shared(
         &self,
         channel: &str,
@@ -1214,6 +1639,17 @@ impl BlindSyncPool {
     ///    `SYNC_CHURN_CHAFF_COUNT` (`2`) fresh `512 KiB` decoy chaff files FIRST.
     /// 2. Unlinks `previous_id.bin` and up to `2` old decoy chaff files **this device minted**.
     /// 3. Re-quantizes the directory to an exact multiple of `8` (`>= 3` decoys).
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `previous_id` - Optional object ID of the superseded Setup Capsule.
+    /// * `capsule` - Newly sealed [`PendingSyncCapsule`] with incremented sequence and fresh random ID.
+    /// * `structured_ids` - Active structured object IDs prior to rotation.
+    /// * `local_chaff` - Locally minted decoy chaff IDs prior to rotation.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` summarizing created and removed chaff/superseded IDs, or `Err(VaultError)`.
     pub fn rotate_capsule_write_first(
         &self,
         channel: &str,
@@ -1238,10 +1674,20 @@ impl BlindSyncPool {
     /// 1. Pre-records planned churn chaff IDs (plus `capsule.object_id` if not yet in
     ///    `structured_ids`) in SQLite before writing any `.bin` file.
     /// 2. Writes `capsule.object_id.bin` and `2` fresh `512 KiB` decoy chaff files to `data_dir`.
-    /// 3. Commits `vault.commit_pending_sync_capsule(capsule)` in SQLite (atomically promoting
+    /// 3. Commits `vault.commit_rotated_sync_capsule(capsule, previous_id)` in SQLite (atomically promoting
     ///    `capsule.object_id` and recording `previous_id` into `local_chaff_ids` before unlinking).
     /// 4. Unlinks `previous_id` and excess `local_chaff_ids`, quantizes to `Quantum: 8`, and
     ///    persists final `maintenance.removed` in SQLite.
+    ///
+    /// # Arguments
+    /// * `vault` - Mutable unlocked [`coyote_vault_core::storage::Vault`] coordinating durable capsule and chaff state.
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `previous_id` - Optional object ID of the superseded Setup Capsule.
+    /// * `capsule` - Newly sealed [`PendingSyncCapsule`].
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` once all 4 crash-safe phases complete, or `Err(VaultError)`.
     pub fn rotate_capsule_for_vault(
         &self,
         vault: &mut coyote_vault_core::storage::Vault,
@@ -1280,6 +1726,18 @@ impl BlindSyncPool {
 
     /// Variant of [`Self::rotate_capsule_write_first`] invoking `before_create` with candidate
     /// decoy IDs before writing decoy `.bin` files to disk.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `previous_id` - Optional superseded Setup Capsule object ID.
+    /// * `capsule` - Newly sealed [`PendingSyncCapsule`].
+    /// * `structured_ids` - Active structured object IDs prior to rotation.
+    /// * `local_chaff` - Locally minted decoy chaff IDs prior to rotation.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `before_create` - Callback invoked with planned decoy IDs prior to creating `.bin` files.
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` recording created and removed chaff/superseded IDs, or `Err(VaultError)`.
     #[allow(clippy::too_many_arguments)]
     pub fn rotate_capsule_write_first_with_hook(
         &self,
@@ -1306,6 +1764,19 @@ impl BlindSyncPool {
     /// Full 4-step crash-safe Setup Capsule rotation invoking `before_create` before any disk
     /// write and `commit_capsule` after new files are written/fsynced and *before* unlinking
     /// `previous_id`.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `previous_id` - Optional superseded Setup Capsule object ID (must differ from `capsule.object_id`).
+    /// * `capsule` - Newly sealed [`PendingSyncCapsule`] (`sequence > 0`).
+    /// * `structured_ids` - Active structured object IDs prior to rotation.
+    /// * `local_chaff` - Locally minted decoy chaff IDs prior to rotation.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `before_create` - Pre-write hook persisting planned chaff/capsule IDs in SQLite.
+    /// * `commit_capsule` - Post-write, pre-unlink hook promoting `capsule` in SQLite.
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` summarizing created and removed IDs after re-quantization, or `Err(VaultError)`.
     #[allow(clippy::too_many_arguments)]
     pub fn rotate_capsule_write_first_with_commit_hook(
         &self,
@@ -1401,6 +1872,15 @@ impl BlindSyncPool {
     }
 
     /// Reclaims unreferenced CAS attachment slices older than `grace` (protecting in-flight uploads).
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `candidate_blob_ids` - Known CAS object IDs eligible for garbage collection if unreferenced.
+    /// * `protected` - Referenced or structured object IDs that must not be unlinked.
+    /// * `grace` - Minimum modification age required before unlinking an unreferenced CAS slice.
+    ///
+    /// # Returns
+    /// * `Ok(usize)` count of unlinked CAS `.bin` objects, or `Err(VaultError)` on I/O failure.
     pub fn garbage_collect_blobs(
         &self,
         channel: &str,
@@ -1438,6 +1918,12 @@ impl BlindSyncPool {
     /// unlinking all regular files (including partial `.bin` downloads, cloud-provider conflict
     /// copies, temporary `.part` files, and OS metadata) and unlinking symlink entries without
     /// traversing them.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier of the superseded channel.
+    ///
+    /// # Returns
+    /// * `Ok(())` once `<data_dir>/<channel>/` and its flat contents are removed (or already absent), or `Err(VaultError)`.
     pub fn purge_channel(&self, channel: &str) -> Result<(), VaultError> {
         let directory = self.channel_path(channel)?;
         let dir_meta = match retry_transient_io(|| fs::symlink_metadata(&directory)) {
@@ -1489,6 +1975,13 @@ impl BlindSyncPool {
     }
 }
 
+/// Parses a `<32-lowercase-hex>.bin` file path into its 16-byte binary object identifier.
+///
+/// # Arguments
+/// * `path` - Candidate `.bin` object path inside a blind sync channel directory.
+///
+/// # Returns
+/// * `Ok([u8; 16])` decoded object ID, or `Err(VaultError::Serialization)` if extension, case, or hex length is invalid.
 pub(crate) fn object_id_from_path(path: &Path) -> Result<[u8; 16], VaultError> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("bin") {
         return Err(VaultError::Serialization);
@@ -1503,6 +1996,15 @@ pub(crate) fn object_id_from_path(path: &Path) -> Result<[u8; 16], VaultError> {
     coyote_vault_core::sync::parse_hex_array::<16>(stem)
 }
 
+/// Opens `path` only after verifying via `symlink_metadata` and post-open handle `metadata`
+/// (including Unix `(dev, ino)` equality) that it is a regular non-symlink file of exact `object_bytes` length.
+///
+/// # Arguments
+/// * `path` - Filesystem path to the `.bin` sync object.
+/// * `object_bytes` - Expected exact byte size (`524,288` in `v1`).
+///
+/// # Returns
+/// * `Ok(fs::File)` open handle ready for reading, or `Err(VaultError)` if missing, a symlink, wrong size, or swapped mid-open.
 fn open_regular_object(path: &Path, object_bytes: u32) -> Result<fs::File, VaultError> {
     let before = retry_transient_io(|| fs::symlink_metadata(path))?;
     if before.file_type().is_symlink()
@@ -1548,10 +2050,27 @@ fn read_object_prefix_for_bytes(
 }
 
 /// Reads a full `512 KiB` (`524,288`-byte) `.bin` object onto the heap (`Zeroizing<Vec<u8>>`).
+///
+/// # Arguments
+/// * `path` - Filesystem path to the `.bin` sync object.
+/// * `id` - 16-byte object identifier attached to the returned [`CloudSyncFrame`].
+///
+/// # Returns
+/// * `Ok(CloudSyncFrame)` containing `id` and exact `512 KiB` zeroizing bytes, or `Err(VaultError)`.
 pub fn read_sync_object(path: &Path, id: [u8; 16]) -> Result<CloudSyncFrame, VaultError> {
     read_sync_object_for_bytes(path, id, SYNC_OBJECT_BYTES_V1)
 }
 
+/// Reads an exact `object_bytes`-length `.bin` object from `path` into a [`Zeroizing`] frame buffer,
+/// verifying EOF immediately after `object_bytes` bytes.
+///
+/// # Arguments
+/// * `path` - Filesystem path to the `.bin` sync object.
+/// * `id` - 16-byte object identifier attached to the returned [`CloudSyncFrame`].
+/// * `object_bytes` - Expected exact byte length (`524,288` in `v1`).
+///
+/// # Returns
+/// * `Ok(CloudSyncFrame)` when `path` is a regular non-symlink file of exact `object_bytes` length, or `Err(VaultError)`.
 pub fn read_sync_object_for_bytes(
     path: &Path,
     id: [u8; 16],
@@ -1568,6 +2087,14 @@ pub fn read_sync_object_for_bytes(
     Ok(CloudSyncFrame { id, bytes })
 }
 
+/// Unlinks a regular non-symlink ciphertext file at `path` with transient Windows sharing retries,
+/// treating `ErrorKind::NotFound` as `Ok(false)`.
+///
+/// # Arguments
+/// * `path` - Filesystem path to the regular file inside `<data_dir>/<channel>/`.
+///
+/// # Returns
+/// * `Ok(true)` if removed, `Ok(false)` if already absent, or `Err(VaultError)` if `path` is a symlink/directory or removal fails.
 fn unlink_ciphertext(path: &Path) -> Result<bool, VaultError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
@@ -1603,6 +2130,7 @@ pub struct RelayObject {
     pub object_base64: SensitiveString,
 }
 
+/// Length-prefixed JSON request sent over stdio from `coyoted` to `coyote-sync-relay`.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RelayHelperRequest {
@@ -1617,6 +2145,7 @@ pub enum RelayHelperRequest {
     },
 }
 
+/// Structured non-secret error code returned by `coyote-sync-relay` so untrusted server text never crosses into daemon errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelayReasonCode {
@@ -1629,6 +2158,7 @@ pub enum RelayReasonCode {
     ProtocolMismatch,
 }
 
+/// Length-prefixed JSON response returned over stdio by `coyote-sync-relay`.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RelayHelperResponse {
@@ -1648,6 +2178,12 @@ pub enum RelayHelperResponse {
 
 /// Verifies ownership and non-group/world-writable permissions on an optional relay helper binary
 /// and its containing parent directory.
+///
+/// # Arguments
+/// * `override_path` - Optional explicit path to `coyote-sync-relay` (`None` checks alongside `current_exe()`).
+///
+/// # Returns
+/// * `Some(PathBuf)` when the binary exists as a trusted regular executable in a safe parent directory, or `None`.
 pub fn locate_verified_relay_helper(override_path: Option<&Path>) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "coyote-sync-relay.exe"
@@ -1661,6 +2197,13 @@ pub fn locate_verified_relay_helper(override_path: Option<&Path>) -> Option<Path
     crate::archive_worker::is_trusted_worker_binary(&candidate).then_some(candidate)
 }
 
+/// Serializes `value` as a 4-byte little-endian length-prefixed JSON frame inside a [`Zeroizing`] buffer.
+///
+/// # Arguments
+/// * `value` - Serializable request or response payload (`<= 64 MiB`).
+///
+/// # Returns
+/// * `Ok(Zeroizing<Vec<u8>>)` coalesced `[len_le_u32 || json]` frame, or `Err(VaultError)` if serialization fails or exceeds [`MAX_RELAY_FRAME_BYTES`].
 fn encode_frame<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let payload = Zeroizing::new(serde_json::to_vec(value).map_err(|_| VaultError::Serialization)?);
     let length = u32::try_from(payload.len()).map_err(|_| VaultError::Serialization)?;
@@ -1673,6 +2216,13 @@ fn encode_frame<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, VaultErro
     Ok(frame)
 }
 
+/// Reads and deserializes a 4-byte little-endian length-prefixed JSON frame from `reader` with pre-allocation size checks.
+///
+/// # Arguments
+/// * `reader` - Input byte stream (`stdout` of `coyote-sync-relay`).
+///
+/// # Returns
+/// * `Ok(T)` deserialized frame, or `Err(VaultError)` if empty, over [`MAX_RELAY_FRAME_BYTES`], truncated, or malformed JSON.
 fn decode_frame<T: DeserializeOwned>(reader: &mut impl Read) -> Result<T, VaultError> {
     let mut prefix = [0u8; 4];
     reader.read_exact(&mut prefix)?;
@@ -1685,6 +2235,13 @@ fn decode_frame<T: DeserializeOwned>(reader: &mut impl Read) -> Result<T, VaultE
     serde_json::from_slice(payload.as_slice()).map_err(|_| VaultError::Serialization)
 }
 
+/// Maps a closed-set [`RelayReasonCode`] into a fixed, non-secret [`VaultError::Crypto`] message.
+///
+/// # Arguments
+/// * `code` - Structured error code reported by `coyote-sync-relay`.
+///
+/// # Returns
+/// * Fixed [`VaultError::Crypto`] message free of untrusted server strings.
 fn relay_reason(code: RelayReasonCode) -> VaultError {
     VaultError::Crypto(match code {
         RelayReasonCode::Unauthorized => "relay authorization failed",
@@ -1697,6 +2254,15 @@ fn relay_reason(code: RelayReasonCode) -> VaultError {
     })
 }
 
+/// Spawns a permission-verified `coyote-sync-relay` subprocess with a scrubbed environment, sends
+/// one length-prefixed `request` frame, and awaits one length-prefixed response within `15` seconds.
+///
+/// # Arguments
+/// * `helper_path` - Path to the `coyote-sync-relay` binary verified via [`locate_verified_relay_helper`].
+/// * `request` - [`RelayHelperRequest`] to transmit over piped `stdin`.
+///
+/// # Returns
+/// * `Ok(RelayHelperResponse)` for non-error responses, or `Err(VaultError)` if untrusted, timed out, malformed, or rejected by the relay.
 pub fn invoke_relay_helper(
     helper_path: &Path,
     request: &RelayHelperRequest,
@@ -1786,6 +2352,14 @@ pub struct RelayHelperTransport {
 }
 
 impl RelayHelperTransport {
+    /// Verifies `helper_path` permissions and `auth_token` syntax and constructs a [`RelayHelperTransport`].
+    ///
+    /// # Arguments
+    /// * `helper_path` - Path to the `coyote-sync-relay` binary.
+    /// * `auth_token` - Zeroizing ASCII bearer token (`1..=512` chars).
+    ///
+    /// # Returns
+    /// * `Ok(RelayHelperTransport)` when both binary trust and token validation pass, or `Err(VaultError::Crypto)`.
     pub fn new(helper_path: PathBuf, auth_token: Zeroizing<String>) -> Result<Self, VaultError> {
         let helper_path = locate_verified_relay_helper(Some(&helper_path))
             .ok_or(VaultError::Crypto("relay helper binary is not trusted"))?;
@@ -1796,6 +2370,13 @@ impl RelayHelperTransport {
         })
     }
 
+    /// Queries `coyote-sync-relay` for protocol capabilities and enforces version `1` and exact `512 KiB` object size.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Ok((max_object_bytes, realtime_events))` on protocol match, or `Err(VaultError)` on mismatch or IPC error.
     pub fn capabilities(&self) -> Result<(usize, bool), VaultError> {
         match invoke_relay_helper(&self.helper_path, &RelayHelperRequest::Capabilities)? {
             RelayHelperResponse::Capabilities {
@@ -1815,6 +2396,13 @@ impl RelayHelperTransport {
     }
 }
 
+/// Validates that `channel_id_hex` is an exact canonical 64-character lowercase hex `SyncChannelId`.
+///
+/// # Arguments
+/// * `channel_id_hex` - Candidate channel identifier string.
+///
+/// # Returns
+/// * `Ok(())` when canonical, or `Err(VaultError::Serialization)` if invalid or non-lowercase.
 fn validate_channel(channel_id_hex: &str) -> Result<(), VaultError> {
     let channel = SyncChannelId::from_hex(channel_id_hex)?;
     if channel.to_hex() != channel_id_hex {
@@ -1823,6 +2411,14 @@ fn validate_channel(channel_id_hex: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Encodes a `512 KiB` [`CloudSyncFrame`] into an unpadded-Base64 [`RelayObject`] for `channel_id_hex`.
+///
+/// # Arguments
+/// * `channel_id_hex` - Canonical 64-character lowercase hex channel identifier.
+/// * `frame` - Uniform `512 KiB` encrypted [`CloudSyncFrame`].
+///
+/// # Returns
+/// * `Ok(RelayObject)` ready for JSON transport, or `Err(VaultError::Serialization)` on channel or size mismatch.
 fn relay_object(channel_id_hex: &str, frame: &CloudSyncFrame) -> Result<RelayObject, VaultError> {
     validate_channel(channel_id_hex)?;
     if frame.bytes.len() != SYNC_OBJECT_BYTES {
@@ -1835,6 +2431,14 @@ fn relay_object(channel_id_hex: &str, frame: &CloudSyncFrame) -> Result<RelayObj
     })
 }
 
+/// Decodes and validates a [`RelayObject`] returned by `coyote-sync-relay` against `expected_channel` and `SYNC_OBJECT_BYTES`.
+///
+/// # Arguments
+/// * `object` - Received [`RelayObject`] envelope.
+/// * `expected_channel` - Requested 64-character lowercase hex channel identifier.
+///
+/// # Returns
+/// * `Ok(CloudSyncFrame)` holding the 16-byte ID and `512 KiB` zeroizing ciphertext, or `Err(VaultError::Serialization)`.
 fn decode_relay_object(
     object: &RelayObject,
     expected_channel: &str,
@@ -1857,10 +2461,25 @@ fn decode_relay_object(
 }
 
 impl SyncTransport for RelayHelperTransport {
+    /// Returns the static `"coyote-sync-relay"` transport identifier.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `"coyote-sync-relay"`.
     fn transport_name(&self) -> &'static str {
         "coyote-sync-relay"
     }
 
+    /// Pushes a uniform `512 KiB` [`CloudSyncFrame`] to `channel_id_hex` via `coyote-sync-relay`.
+    ///
+    /// # Arguments
+    /// * `channel_id_hex` - Canonical 64-character lowercase hex channel identifier.
+    /// * `frame` - Encrypted `512 KiB` sync object frame.
+    ///
+    /// # Returns
+    /// * `Ok(())` on `RelayHelperResponse::Ack`, or `Err(VaultError)` on validation or relay failure.
     fn push_object(&self, channel_id_hex: &str, frame: &CloudSyncFrame) -> Result<(), VaultError> {
         let request = RelayHelperRequest::Push {
             auth_token: SensitiveString::new(self.auth_token.as_str()),
@@ -1872,6 +2491,13 @@ impl SyncTransport for RelayHelperTransport {
         }
     }
 
+    /// Pulls and validates all uniform `512 KiB` [`CloudSyncFrame`] objects for `channel_id_hex` via `coyote-sync-relay`.
+    ///
+    /// # Arguments
+    /// * `channel_id_hex` - Canonical 64-character lowercase hex channel identifier.
+    ///
+    /// # Returns
+    /// * `Ok(Vec<CloudSyncFrame>)` decoded sync frames, or `Err(VaultError)` on validation or relay failure.
     fn pull_objects(&self, channel_id_hex: &str) -> Result<Vec<CloudSyncFrame>, VaultError> {
         validate_channel(channel_id_hex)?;
         let request = RelayHelperRequest::Pull {
@@ -1888,15 +2514,37 @@ impl SyncTransport for RelayHelperTransport {
     }
 }
 
+/// Validates and stores a sync relay bearer token in the OS credential store via `provider`.
+///
+/// # Arguments
+/// * `provider` - Active [`KeychainProvider`] backend.
+/// * `token` - Raw ASCII relay bearer token to validate and store.
+///
+/// # Returns
+/// * `Ok(())` once persisted in the keychain, or `Err(VaultError)` on invalid token or keychain failure.
 pub fn store_relay_token(provider: &dyn KeychainProvider, token: &str) -> Result<(), VaultError> {
     let canonical = validate_relay_token(token)?;
     provider.store_relay_token(canonical.as_str())
 }
 
+/// Loads the configured sync relay bearer token from `provider` into a [`Zeroizing`] string.
+///
+/// # Arguments
+/// * `provider` - Active [`KeychainProvider`] backend.
+///
+/// # Returns
+/// * `Ok(Zeroizing<String>)` holding the stored relay token, or `Err(VaultError)` if absent or unavailable.
 pub fn load_relay_token(provider: &dyn KeychainProvider) -> Result<Zeroizing<String>, VaultError> {
     provider.load_relay_token()
 }
 
+/// Deletes any stored sync relay bearer token from `provider`.
+///
+/// # Arguments
+/// * `provider` - Active [`KeychainProvider`] backend.
+///
+/// # Returns
+/// * `Ok(())` once removed (or already absent), or `Err(VaultError)` on keychain failure.
 pub fn clear_relay_token(provider: &dyn KeychainProvider) -> Result<(), VaultError> {
     provider.delete_relay_token()
 }

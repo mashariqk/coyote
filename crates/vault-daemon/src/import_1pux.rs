@@ -3,11 +3,16 @@
 
 //! Zero-knowledge 1Password (`.1pux`) ZIP/JSON archive importer with strict resource bounds.
 //!
-//! Parses `.1pux` exports in memory with pre-decompression ZIP entry/byte caps, scrubs parsed
-//! `serde_json::Value` trees via `ZeroizedJson` on drop, preserves Personal Folders, tags,
-//! password history, TOTP authenticators, SSH keys, cross-item UUID links, trashed state, and
-//! attachments up to Coyote's `8 x 12 MiB` per-item limit, and commits all imported records in a
-//! single batched sync mutation.
+//! Architectural boundary & DoS-resistance invariants:
+//! - Exposes [`prepare_1pux_from_path`] so untrusted `.1pux` ZIP extraction and JSON parsing can
+//!   execute in an isolated out-of-process worker without holding an open [`Vault`] or DEK.
+//! - Rejects symlinks and archives over [`MAX_1PUX_ARCHIVE_BYTES`] (`512 MiB`), validates ZIP /
+//!   ZIP64 central directories, path-traversal segments, compression methods, bounded Deflate
+//!   streams, and CRC32 checksums in memory before reading entry payloads.
+//! - Scrubs parsed `serde_json::Value` trees recursively via `ZeroizedJson` on drop, preserves
+//!   Personal Folders, tags, password history, TOTP authenticators, SSH keys, cross-item UUID
+//!   links, trashed state, and attachments up to Coyote's `8 x 12 MiB` per-item limit, and commits
+//!   all imported records in a single batched sync mutation.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,16 +39,30 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Maximum raw `.1pux` archive byte size accepted on disk (`512 MiB`).
 pub const MAX_1PUX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum decompressed JSON byte size accepted for `export.attributes` or `export.data` (`256 MiB`).
 pub const MAX_1PUX_DATA_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum total items accepted from a single `.1pux` archive (`131,072`).
 pub const MAX_1PUX_ITEMS: usize = 131_072;
+/// Maximum cumulative decompressed attachment bytes accepted per `.1pux` import (`256 MiB`).
 const MAX_1PUX_ATTACHMENT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum central-directory entries accepted in a `.1pux` ZIP container (`262,144`).
 const MAX_ZIP_ENTRIES: usize = 262_144;
+/// Maximum trailing byte window searched for the ZIP End of Central Directory record (`65,557` bytes).
 const EOCD_MAX_SEARCH: usize = 65_557;
 
+/// RAII wrapper around `serde_json::Value` that recursively zeroizes all JSON keys and string values on drop.
 struct ZeroizedJson(Value);
 
 impl ZeroizedJson {
+    /// Recursively scrubs string values, object keys, and nested array/object nodes inside `value`.
+    ///
+    /// # Arguments
+    /// * `value` - Mutable [`Value`] tree to zeroize in place.
+    ///
+    /// # Returns
+    /// * `()` after zeroizing every string/key allocation and resetting scalar nodes to `Value::Null`.
     fn scrub(value: &mut Value) {
         match value {
             Value::String(text) => text.zeroize(),
@@ -64,6 +83,13 @@ impl ZeroizedJson {
 }
 
 impl Drop for ZeroizedJson {
+    /// Recursively zeroizes the wrapped JSON document when dropped.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after scrubbing `self.0`.
     fn drop(&mut self) {
         Self::scrub(&mut self.0);
     }
@@ -72,11 +98,19 @@ impl Drop for ZeroizedJson {
 impl std::ops::Deref for ZeroizedJson {
     type Target = Value;
 
+    /// Borrows the underlying `serde_json::Value` tree for read-only traversal.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Shared `&Value` reference to the parsed JSON root.
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
+/// Options controlling which items and vault folders are imported or previewed from a `.1pux` archive.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OnePuxImportOptions {
@@ -87,6 +121,13 @@ pub struct OnePuxImportOptions {
 }
 
 impl Default for OnePuxImportOptions {
+    /// Returns default `.1pux` import options (`include_archived`, `include_trashed`, and `create_vault_folders` enabled; `dry_run: false`).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Default [`OnePuxImportOptions`].
     fn default() -> Self {
         Self {
             include_archived: true,
@@ -97,6 +138,7 @@ impl Default for OnePuxImportOptions {
     }
 }
 
+/// Non-secret summary metrics produced by a `.1pux` dry-run preview or committed import.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OnePuxImportReport {
@@ -112,10 +154,25 @@ pub struct OnePuxImportReport {
     pub truncated_fields: usize,
 }
 
+/// Constructs a generic non-session [`VaultError::Crypto`] for malformed or unsupported `.1pux` archives.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// * [`VaultError::Crypto`] indicating an invalid or unsupported 1Password archive.
 fn invalid_archive() -> VaultError {
     VaultError::Crypto("invalid or unsupported 1Password archive")
 }
 
+/// Advances `input` by `length` bytes and returns the consumed prefix slice.
+///
+/// # Arguments
+/// * `input` - Mutable cursor over a byte slice.
+/// * `length` - Exact number of bytes to consume.
+///
+/// # Returns
+/// * `Ok(&[u8])` prefix of length `length`, or `Err(VaultError::Crypto)` if `input` is shorter than `length`.
 fn take_bytes<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], VaultError> {
     if length > input.len() {
         return Err(invalid_archive());
@@ -125,6 +182,13 @@ fn take_bytes<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], Vault
     Ok(prefix)
 }
 
+/// Consumes 2 bytes from `input` and decodes a little-endian `u16`.
+///
+/// # Arguments
+/// * `input` - Mutable byte cursor.
+///
+/// # Returns
+/// * `Ok(u16)` decoded value, or `Err(VaultError::Crypto)` on truncation.
 fn read_u16(input: &mut &[u8]) -> Result<u16, VaultError> {
     let bytes: [u8; 2] = take_bytes(input, 2)?
         .try_into()
@@ -132,6 +196,13 @@ fn read_u16(input: &mut &[u8]) -> Result<u16, VaultError> {
     Ok(u16::from_le_bytes(bytes))
 }
 
+/// Consumes 4 bytes from `input` and decodes a little-endian `u32`.
+///
+/// # Arguments
+/// * `input` - Mutable byte cursor.
+///
+/// # Returns
+/// * `Ok(u32)` decoded value, or `Err(VaultError::Crypto)` on truncation.
 fn read_u32(input: &mut &[u8]) -> Result<u32, VaultError> {
     let bytes: [u8; 4] = take_bytes(input, 4)?
         .try_into()
@@ -139,6 +210,13 @@ fn read_u32(input: &mut &[u8]) -> Result<u32, VaultError> {
     Ok(u32::from_le_bytes(bytes))
 }
 
+/// Consumes 8 bytes from `input` and decodes a little-endian `u64`.
+///
+/// # Arguments
+/// * `input` - Mutable byte cursor.
+///
+/// # Returns
+/// * `Ok(u64)` decoded value, or `Err(VaultError::Crypto)` on truncation.
 fn read_u64(input: &mut &[u8]) -> Result<u64, VaultError> {
     let bytes: [u8; 8] = take_bytes(input, 8)?
         .try_into()
@@ -146,11 +224,27 @@ fn read_u64(input: &mut &[u8]) -> Result<u64, VaultError> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+/// Returns a bounds-checked subslice `bytes[offset..offset + length]` without panicking or overflowing.
+///
+/// # Arguments
+/// * `bytes` - Backing archive buffer.
+/// * `offset` - Starting byte offset.
+/// * `length` - Window length in bytes.
+///
+/// # Returns
+/// * `Ok(&[u8])` subslice, or `Err(VaultError::Crypto)` on arithmetic overflow or out-of-bounds range.
 fn checked_window(bytes: &[u8], offset: usize, length: usize) -> Result<&[u8], VaultError> {
     let end = offset.checked_add(length).ok_or_else(invalid_archive)?;
     bytes.get(offset..end).ok_or_else(invalid_archive)
 }
 
+/// Scans backwards across the trailing [`EOCD_MAX_SEARCH`] bytes of `bytes` for the `PK\x05\x06` End of Central Directory signature.
+///
+/// # Arguments
+/// * `bytes` - Raw ZIP archive buffer.
+///
+/// # Returns
+/// * `Ok(usize)` byte offset of the EOCD header, or `Err(VaultError::Crypto)` if absent.
 fn find_end_record(bytes: &[u8]) -> Result<usize, VaultError> {
     let start = bytes.len().saturating_sub(EOCD_MAX_SEARCH);
     for index in (start..bytes.len().saturating_sub(3)).rev() {
@@ -161,6 +255,14 @@ fn find_end_record(bytes: &[u8]) -> Result<usize, VaultError> {
     Err(invalid_archive())
 }
 
+/// Parses the ZIP64 EOCD locator (`PK\x06\x07`) and ZIP64 EOCD record (`PK\x06\x06`) immediately preceding `end_offset`.
+///
+/// # Arguments
+/// * `bytes` - Raw ZIP archive buffer.
+/// * `end_offset` - Byte offset of the standard `PK\x05\x06` EOCD header.
+///
+/// # Returns
+/// * `Ok((central_size, central_offset, entry_count, zip64_record_offset))`, or `Err(VaultError::Crypto)` if multi-disk or malformed.
 fn zip64_directory(
     bytes: &[u8],
     end_offset: usize,
@@ -202,6 +304,7 @@ fn zip64_directory(
     ))
 }
 
+/// Validated central-directory metadata for a single regular file entry inside a `.1pux` ZIP container.
 struct ZipEntry {
     name: Zeroizing<String>,
     method: u16,
@@ -211,12 +314,20 @@ struct ZipEntry {
     local_offset: usize,
 }
 
+/// In-memory zeroizing ZIP reader enforcing central-directory bounds, path-traversal guards, and CRC32 integrity.
 struct ZipArchive {
     bytes: Zeroizing<Vec<u8>>,
     entries: Vec<ZipEntry>,
 }
 
 impl ZipArchive {
+    /// Verifies `path` is a non-symlink regular file within [`MAX_1PUX_ARCHIVE_BYTES`] and parses its ZIP central directory.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the `.1pux` archive.
+    ///
+    /// # Returns
+    /// * `Ok(ZipArchive)` holding the zeroizing archive buffer and validated entries, or `Err(VaultError)`.
     fn open(path: &Path) -> Result<Self, VaultError> {
         let metadata = fs::symlink_metadata(path)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -235,6 +346,14 @@ impl ZipArchive {
         })
     }
 
+    /// Parses and validates all central-directory records in `bytes`, rejecting encrypted entries,
+    /// unsupported compression methods, duplicate names, absolute paths, and `..` traversal segments.
+    ///
+    /// # Arguments
+    /// * `bytes` - Complete raw `.1pux` ZIP bytes wrapped in [`Zeroizing`].
+    ///
+    /// # Returns
+    /// * `Ok(ZipArchive)` with validated regular-file entries, or `Err(VaultError::Crypto)` on malformed structure.
     fn parse(bytes: Zeroizing<Vec<u8>>) -> Result<Self, VaultError> {
         if bytes.len() < 22 || bytes.len() > MAX_1PUX_ARCHIVE_BYTES {
             return Err(invalid_archive());
@@ -387,6 +506,13 @@ impl ZipArchive {
         Ok(Self { bytes, entries })
     }
 
+    /// Looks up a parsed [`ZipEntry`] by exact archive-relative path.
+    ///
+    /// # Arguments
+    /// * `name` - Exact archive member path (such as `"export.attributes"` or `"export.data"`).
+    ///
+    /// # Returns
+    /// * `Ok(&ZipEntry)` when present, or `Err(VaultError::Crypto)` if missing.
     fn entry(&self, name: &str) -> Result<&ZipEntry, VaultError> {
         self.entries
             .iter()
@@ -394,6 +520,15 @@ impl ZipArchive {
             .ok_or_else(invalid_archive)
     }
 
+    /// Extracts and CRC32-verifies `entry` into a [`Zeroizing`] byte vector while enforcing a hard
+    /// `maximum` decompressed byte ceiling against zip-bomb expansion.
+    ///
+    /// # Arguments
+    /// * `entry` - Validated [`ZipEntry`] to extract.
+    /// * `maximum` - Maximum allowed uncompressed size in bytes.
+    ///
+    /// # Returns
+    /// * `Ok(Zeroizing<Vec<u8>>)` decompressed entry payload, or `Err(VaultError::Crypto)` on size cap, header mismatch, or CRC32 failure.
     fn extract(&self, entry: &ZipEntry, maximum: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         if entry.uncompressed_size > maximum {
             return Err(VaultError::Crypto("decompressed entry exceeds its limit"));
@@ -451,6 +586,13 @@ impl ZipArchive {
         Ok(output)
     }
 
+    /// Extracts archive member `name` up to [`MAX_1PUX_DATA_BYTES`] and deserializes it into a [`ZeroizedJson`] tree.
+    ///
+    /// # Arguments
+    /// * `name` - JSON member path inside the `.1pux` archive.
+    ///
+    /// # Returns
+    /// * `Ok(ZeroizedJson)` wrapping the parsed JSON document, or `Err(VaultError)` on missing entry, decompression cap, or JSON syntax error.
     fn json(&self, name: &str) -> Result<ZeroizedJson, VaultError> {
         let entry = self.entry(name)?;
         let bytes = self
@@ -466,6 +608,13 @@ impl ZipArchive {
     }
 }
 
+/// Coerces a JSON string, number, boolean, or `{"value": ...}` wrapper object into a plain `String`.
+///
+/// # Arguments
+/// * `value` - JSON [`Value`] node to inspect.
+///
+/// # Returns
+/// * `Some(String)` textual representation for scalar or `{"value": ...}` nodes, or `None` for arrays/null/unwrapped objects.
 fn value_text(value: &Value) -> Option<String> {
     match value {
         Value::String(value) => Some(value.clone()),
@@ -476,6 +625,14 @@ fn value_text(value: &Value) -> Option<String> {
     }
 }
 
+/// Searches `map`, nested `fields` objects, and `sections[*].fields[*]` arrays for the first non-empty value matching `keys`.
+///
+/// # Arguments
+/// * `map` - JSON object map (`overview`, `details`, or nested value object).
+/// * `keys` - Candidate field names or IDs checked in priority order.
+///
+/// # Returns
+/// * `Some(String)` for the first non-empty match, or `None`.
 fn direct_value(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(value) = map.get(*key).and_then(value_text)
@@ -511,6 +668,17 @@ fn direct_value(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
         })
 }
 
+/// Sanitizes up to `maximum` Unicode characters from `raw`, normalizing line endings, replacing
+/// bidi and control characters with spaces, optionally retaining newlines/tabs, and trimming edges.
+///
+/// # Arguments
+/// * `raw` - Untrusted UTF-8 text extracted from `.1pux` JSON.
+/// * `maximum` - Maximum number of characters emitted before trimming.
+/// * `multiline` - Whether `\n` line breaks are preserved (`true`) or collapsed to `' '` (`false`).
+/// * `allow_tabs` - Whether `\t` tabs are preserved when `multiline` is `true`.
+///
+/// # Returns
+/// * Sanitized and trimmed `String`.
 fn sanitize_text_with_options(
     raw: &str,
     maximum: usize,
@@ -556,14 +724,38 @@ fn sanitize_text_with_options(
     normalized.trim().to_owned()
 }
 
+/// Sanitizes `raw` up to `maximum` characters with tabs normalized to spaces.
+///
+/// # Arguments
+/// * `raw` - Input string to clean.
+/// * `maximum` - Maximum character count retained.
+/// * `multiline` - Whether `\n` newlines are preserved.
+///
+/// # Returns
+/// * Sanitized `String`.
 fn sanitize_text(raw: &str, maximum: usize, multiline: bool) -> String {
     sanitize_text_with_options(raw, maximum, multiline, false)
 }
 
+/// Sanitizes free-form item notes up to `maximum` characters while preserving `\n` and `\t`.
+///
+/// # Arguments
+/// * `raw` - Raw notes string from `.1pux` JSON.
+/// * `maximum` - Maximum character count retained.
+///
+/// # Returns
+/// * Sanitized multiline notes `String`.
 fn sanitize_notes_text(raw: &str, maximum: usize) -> String {
     sanitize_text_with_options(raw, maximum, true, true)
 }
 
+/// Clamps `raw` on a UTF-8 character boundary so its byte length never exceeds `MAX_ITEM_PASSWORD_BYTES`.
+///
+/// # Arguments
+/// * `raw` - Raw password or credential secret string.
+///
+/// # Returns
+/// * Valid UTF-8 `String` at most `MAX_ITEM_PASSWORD_BYTES` bytes long.
 fn clamp_password_bytes(raw: &str) -> String {
     let max_bytes = coyote_vault_core::envelope::MAX_ITEM_PASSWORD_BYTES;
     if raw.len() <= max_bytes {
@@ -576,6 +768,14 @@ fn clamp_password_bytes(raw: &str) -> String {
     raw.get(..end).unwrap_or_default().to_owned()
 }
 
+/// Formats a sanitized custom-field label (`<= 128` chars), prefixing meaningful section titles as `"<Section> — <Field>"`.
+///
+/// # Arguments
+/// * `section` - Optional `.1pux` section title.
+/// * `raw` - Optional field title, label, or identifier (defaults to `"Field"` when blank).
+///
+/// # Returns
+/// * Non-empty single-line custom-field label `String`.
 fn field_label(section: Option<&str>, raw: Option<&str>) -> String {
     let raw = sanitize_text(raw.unwrap_or("Field"), 128, false);
     let raw = if raw.is_empty() { "Field".into() } else { raw };
@@ -590,6 +790,14 @@ fn field_label(section: Option<&str>, raw: Option<&str>) -> String {
     }
 }
 
+/// Appends sanitized `text` onto `record.notes` separated by a blank line and bounded to `65,536` chars.
+///
+/// # Arguments
+/// * `record` - Target [`VaultRecord`] whose `notes` field is extended.
+/// * `text` - Additional note paragraph (ignored when empty after sanitization).
+///
+/// # Returns
+/// * `()` after updating `record.notes`.
 fn append_note(record: &mut VaultRecord, text: &str) {
     let text = sanitize_notes_text(text, 65_536);
     if text.is_empty() {
@@ -603,6 +811,13 @@ fn append_note(record: &mut VaultRecord, text: &str) {
     record.notes = Some(sanitize_notes_text(&notes, 65_536));
 }
 
+/// Extracts, sorts newest-first, and bounds `details.passwordHistory` to [`MAX_PASSWORD_HISTORY`] entries.
+///
+/// # Arguments
+/// * `details` - Item `details` JSON object map.
+///
+/// # Returns
+/// * `Vec<PasswordHistoryEntry>` ordered by `replaced_at_unix` descending.
 fn parse_history(details: &Map<String, Value>) -> Vec<PasswordHistoryEntry> {
     let mut history = details
         .get("passwordHistory")
@@ -634,6 +849,14 @@ fn parse_history(details: &Map<String, Value>) -> Vec<PasswordHistoryEntry> {
     history
 }
 
+/// Returns the valid Gregorian calendar day count for `(year, month)`.
+///
+/// # Arguments
+/// * `year` - Gregorian year (supporting leap-year rules).
+/// * `month` - 1-based month number (`1..=12`).
+///
+/// # Returns
+/// * `Some(days)` for months `1..=12`, or `None` if `month` is out of range.
 fn days_in_month(year: i64, month: i64) -> Option<i64> {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
@@ -647,6 +870,13 @@ fn days_in_month(year: i64, month: i64) -> Option<i64> {
     }
 }
 
+/// Parses a non-negative Unix timestamp string or ISO-8601 `YYYY-MM-DD` (with optional `T...` suffix) into UTC Unix seconds.
+///
+/// # Arguments
+/// * `raw` - Raw timestamp or date string from an API credential expiration field.
+///
+/// # Returns
+/// * `Some(i64)` Unix epoch seconds, or `None` if invalid or negative.
 fn date_to_unix(raw: &str) -> Option<i64> {
     if let Ok(seconds) = raw.parse::<i64>() {
         return (seconds >= 0).then_some(seconds);
@@ -668,6 +898,13 @@ fn date_to_unix(raw: &str) -> Option<i64> {
     (era * 146_097 + day_of_era - 719_468).checked_mul(86_400)
 }
 
+/// Parses `YYYYMM`, `YYYY/MM`, `YYYY-MM`, or `MM/YYYY` payment card expiration values into `(month, year)`.
+///
+/// # Arguments
+/// * `raw` - Optional raw card expiry string from `.1pux` details.
+///
+/// # Returns
+/// * `(Some(month), Some(year))` when `month` is in `1..=12` and `year` is in `2000..=2200`, else `(None, None)`.
 fn card_expiry(raw: Option<String>) -> (Option<u8>, Option<u16>) {
     let Some(raw) = raw else { return (None, None) };
     let digits = raw
@@ -701,6 +938,13 @@ fn card_expiry(raw: Option<String>) -> (Option<u8>, Option<u16>) {
     (None, None)
 }
 
+/// Initializes a default `RecordKind::Real` login [`VaultRecord`] with the given `title`.
+///
+/// # Arguments
+/// * `title` - Sanitized non-empty item title.
+///
+/// # Returns
+/// * Baseline [`VaultRecord`] ready for category-specific population.
 fn base_record(title: String) -> VaultRecord {
     VaultRecord {
         kind: RecordKind::Real,
@@ -730,10 +974,28 @@ fn base_record(title: String) -> VaultRecord {
     }
 }
 
+/// Marks a `.1pux` field key as already mapped onto structured [`VaultRecord`] fields so section scanning skips duplicates.
+///
+/// # Arguments
+/// * `consumed` - Mutable set of consumed field keys/IDs.
+/// * `key` - Field key to record.
+///
+/// # Returns
+/// * `()` after inserting `key` into `consumed`.
 fn consume(consumed: &mut BTreeSet<String>, key: &str) {
     consumed.insert(key.to_owned());
 }
 
+/// Maps 1Password `categoryUuid` codes (`001` Login, `002` Card, `003`/`006` Note, `004`/`103`..`108` Identity,
+/// `005` Password, `112` API Credential, `114` SSH Key, plus heuristic fallback) onto `record`.
+///
+/// # Arguments
+/// * `record` - Mutable [`VaultRecord`] being populated.
+/// * `category` - `.1pux` `categoryUuid` string.
+/// * `details` - Item `details` JSON object map.
+///
+/// # Returns
+/// * `BTreeSet<String>` of field keys consumed into structured record properties.
 fn apply_category(
     record: &mut VaultRecord,
     category: &str,
@@ -1049,6 +1311,7 @@ fn apply_category(
     consumed
 }
 
+/// Pre-assigned Coyote UUID lookup table resolving `.1pux` cross-item `reference` fields within and across vaults.
 #[derive(Default)]
 struct GraphIds {
     by_position: BTreeMap<(usize, usize), Uuid>,
@@ -1057,6 +1320,17 @@ struct GraphIds {
 }
 
 impl GraphIds {
+    /// Registers a freshly assigned Coyote `id` for `(vault_index, item_index)` and `(vault_uuid, item_uuid)`,
+    /// marking `fallback` ambiguous (`None`) if two distinct vaults reuse the same `item_uuid`.
+    ///
+    /// # Arguments
+    /// * `position` - `(vault_index, item_index)` coordinates in `export.data`.
+    /// * `vault_uuid` - Source `.1pux` vault identifier.
+    /// * `item_uuid` - Source `.1pux` item identifier.
+    /// * `id` - Assigned Coyote item [`Uuid`].
+    ///
+    /// # Returns
+    /// * `()` after updating position, per-vault, and unambiguous global fallback maps.
     fn insert(&mut self, position: (usize, usize), vault_uuid: &str, item_uuid: &str, id: Uuid) {
         self.by_position.insert(position, id);
         let key = (vault_uuid.to_owned(), item_uuid.to_owned());
@@ -1071,10 +1345,25 @@ impl GraphIds {
             .or_insert(Some(id));
     }
 
+    /// Looks up the pre-assigned Coyote item [`Uuid`] for `(vault_index, item_index)`.
+    ///
+    /// # Arguments
+    /// * `position` - `(vault_index, item_index)` tuple.
+    ///
+    /// # Returns
+    /// * `Some(Uuid)` when the item at `position` was included in the import, or `None`.
     fn id_for_position(&self, position: (usize, usize)) -> Option<Uuid> {
         self.by_position.get(&position).copied()
     }
 
+    /// Resolves a `.1pux` item reference `item_uuid` preferring the same `vault_uuid` before an unambiguous cross-vault match.
+    ///
+    /// # Arguments
+    /// * `vault_uuid` - Source `.1pux` vault UUID of the referencing item.
+    /// * `item_uuid` - Referenced `.1pux` target item UUID.
+    ///
+    /// # Returns
+    /// * `Some(Uuid)` target Coyote item ID when uniquely resolved, or `None` if omitted or ambiguous.
     fn resolve(&self, vault_uuid: &str, item_uuid: &str) -> Option<Uuid> {
         self.by_vault
             .get(&(vault_uuid.to_owned(), item_uuid.to_owned()))
@@ -1083,6 +1372,7 @@ impl GraphIds {
     }
 }
 
+/// Shared conversion context bundling the open [`ZipArchive`], link graph, mutable report, and running attachment byte total.
 struct Conversion<'a> {
     archive: &'a ZipArchive,
     ids: &'a GraphIds,
@@ -1090,6 +1380,16 @@ struct Conversion<'a> {
     attachment_bytes: usize,
 }
 
+/// Locates, bounds-checks (`<= 12 MiB` per file, `<= 8` per item, `<= 256 MiB` total), extracts,
+/// and filename-sanitizes a `files/<documentId>__*` attachment referenced by `attributes`.
+///
+/// # Arguments
+/// * `conversion` - Mutable [`Conversion`] context holding the ZIP archive, byte counters, and report.
+/// * `attributes` - `.1pux` `file` or `documentAttributes` JSON object.
+/// * `attachments` - Destination per-item `(sanitized_filename, Zeroizing<Vec<u8>>)` attachment list.
+///
+/// # Returns
+/// * `Ok(())` after extracting or recording a skipped attachment, or `Err(VaultError)` on cumulative cap overflow or ZIP corruption.
 fn attach_document(
     conversion: &mut Conversion<'_>,
     attributes: &Map<String, Value>,
@@ -1151,6 +1451,20 @@ fn attach_document(
     Ok(())
 }
 
+/// Converts a single unconsumed `.1pux` section or detail field into an `ItemLink`, primary/secondary TOTP,
+/// file attachment, or typed (`Hidden`, `Url`, `Text`) [`CustomField`] on `record`.
+///
+/// # Arguments
+/// * `conversion` - Mutable [`Conversion`] state for link resolution, attachments, and report counters.
+/// * `record` - Target [`VaultRecord`] receiving TOTP or custom fields.
+/// * `vault_uuid` - Source `.1pux` vault UUID used when resolving cross-item references.
+/// * `field` - JSON object representing the field (`id`/`name`, `title`/`label`, `value`).
+/// * `section` - Optional enclosing section title prefixed onto custom-field labels.
+/// * `consumed` - Set of field IDs already absorbed by [`apply_category`].
+/// * `attachments` - Mutable per-item attachment vector.
+///
+/// # Returns
+/// * `Ok(())` when the field is converted or skipped cleanly, or `Err(VaultError)` if an embedded document fails extraction.
 fn convert_section_field(
     conversion: &mut Conversion<'_>,
     record: &mut VaultRecord,
@@ -1288,6 +1602,16 @@ fn convert_section_field(
     Ok(())
 }
 
+/// Scans `value` recursively for unexported passkey metadata objects and appends human-readable
+/// re-enrollment reminders to `record.notes`.
+///
+/// # Arguments
+/// * `value` - Item JSON subtree being inspected.
+/// * `record` - Target [`VaultRecord`] receiving explanatory passkey notes.
+/// * `report` - Mutable [`OnePuxImportReport`] incrementing `passkey_notes_count`.
+///
+/// # Returns
+/// * `()` after recording any discovered passkey stubs.
 fn preserve_passkeys(value: &Value, record: &mut VaultRecord, report: &mut OnePuxImportReport) {
     match value {
         Value::Array(values) => {
@@ -1321,6 +1645,15 @@ fn preserve_passkeys(value: &Value, record: &mut VaultRecord, report: &mut OnePu
     }
 }
 
+/// Prioritizes `ItemLink` and `Hidden` custom fields ahead of plain text/URLs when truncating at [`MAX_CUSTOM_FIELDS`],
+/// spilling overflow non-secret `Text` and `Url` fields into `record.notes`.
+///
+/// # Arguments
+/// * `record` - Mutable [`VaultRecord`] whose `custom_fields` vector is finalized.
+/// * `report` - Mutable [`OnePuxImportReport`] incrementing `truncated_fields` on overflow.
+///
+/// # Returns
+/// * `()` after sorting and bounding `record.custom_fields`.
 fn finish_custom_fields(record: &mut VaultRecord, report: &mut OnePuxImportReport) {
     record.custom_fields.sort_by_key(|field| match field.kind {
         CustomFieldKind::ItemLink => 0,
@@ -1337,6 +1670,15 @@ fn finish_custom_fields(record: &mut VaultRecord, report: &mut OnePuxImportRepor
     }
 }
 
+/// Evaluates whether `item` inside `vault` should be imported under `options.include_archived` and `options.include_trashed`.
+///
+/// # Arguments
+/// * `vault` - Enclosing `.1pux` vault JSON object.
+/// * `item` - Candidate `.1pux` item JSON object.
+/// * `options` - Active [`OnePuxImportOptions`].
+///
+/// # Returns
+/// * `true` when `item` passes archived and trashed filters; `false` when excluded.
 fn item_included(vault: &Value, item: &Value, options: OnePuxImportOptions) -> bool {
     let state = item
         .get("state")
@@ -1351,6 +1693,18 @@ fn item_included(vault: &Value, item: &Value, options: OnePuxImportOptions) -> b
     (!state.eq("archived") || options.include_archived) && (!trashed || options.include_trashed)
 }
 
+/// Converts a single `.1pux` item JSON object into a validated [`PreparedImportEntry`] (`(Uuid, VaultRecord, attachments)`).
+///
+/// # Arguments
+/// * `conversion` - Mutable [`Conversion`] context holding the archive, link graph, and report.
+/// * `id` - Pre-assigned Coyote item [`Uuid`].
+/// * `vault_uuid` - Source `.1pux` vault UUID used for same-vault link resolution.
+/// * `vault` - Enclosing `.1pux` vault JSON object.
+/// * `item` - `.1pux` item JSON object to map.
+/// * `personal_folder_id` - Optional target Personal Folder [`Uuid`].
+///
+/// # Returns
+/// * `Ok(PreparedImportEntry)` with validated record and zeroizing attachment payloads, or `Err(VaultError)`.
 fn convert_item(
     conversion: &mut Conversion<'_>,
     id: Uuid,
@@ -1544,11 +1898,19 @@ fn convert_item(
     Ok((id, record, attachments))
 }
 
+/// Maps `.1pux` vault indices to resolved/planned Personal Folder UUIDs alongside newly created `(Uuid, name)` pairs.
 struct FolderPlan {
     folders: BTreeMap<usize, Option<Uuid>>,
     create: Vec<(Uuid, String)>,
 }
 
+/// Collects all vault JSON objects from `export.data` across either `accounts[*].vaults[*]` or top-level `vaults[*]`.
+///
+/// # Arguments
+/// * `data` - Root `export.data` JSON [`Value`].
+///
+/// # Returns
+/// * `Vec<&Value>` referencing every vault object in `data`.
 fn collect_1pux_vaults(data: &Value) -> Vec<&Value> {
     let from_accounts = data
         .get("accounts")
@@ -1568,6 +1930,13 @@ fn collect_1pux_vaults(data: &Value) -> Vec<&Value> {
         .collect()
 }
 
+/// Verifies that `export.attributes.version` parses as a supported `.1pux` schema version (`1..=10`).
+///
+/// # Arguments
+/// * `attributes` - Root JSON object parsed from `export.attributes`.
+///
+/// # Returns
+/// * `true` when `version` is an integer in `1..=10`; `false` otherwise.
 fn is_supported_1pux_version(attributes: &Map<String, Value>) -> bool {
     attributes
         .get("version")
@@ -1583,6 +1952,15 @@ pub type PreparedOnePuxOutput = (
     OnePuxImportReport,
 );
 
+/// Plans Personal Folder reuse and creation for non-default `.1pux` vaults when `options.create_vault_folders` is enabled.
+///
+/// # Arguments
+/// * `existing` - Existing `(folder_id, name)` Personal Folders in the destination Coyote vault.
+/// * `vault_entries` - Slice of `.1pux` vault JSON objects from `export.data`.
+/// * `options` - Active [`OnePuxImportOptions`].
+///
+/// # Returns
+/// * `Ok(FolderPlan)` mapping each `.1pux` vault index to its optional Personal Folder UUID, or `Err(VaultError)` if a folder name fails validation.
 fn plan_folders(
     existing: &[(Uuid, String)],
     vault_entries: &[&Value],
@@ -1637,6 +2015,14 @@ fn plan_folders(
 }
 
 /// Validates and converts a `.1pux` archive without holding an open [`Vault`] handle.
+///
+/// # Arguments
+/// * `existing_folders` - Existing `(folder_id, name)` Personal Folders in the destination vault.
+/// * `path` - Filesystem path to the regular `.1pux` archive (`<= 512 MiB`).
+/// * `options` - [`OnePuxImportOptions`] controlling archived/trashed items, folder creation, and dry-run mode.
+///
+/// # Returns
+/// * `Ok(PreparedOnePuxOutput)` containing planned folders, prepared records/attachments (empty on `dry_run`), and [`OnePuxImportReport`], or `Err(VaultError)`.
 pub fn prepare_1pux_from_path(
     existing_folders: &[(Uuid, String)],
     path: &Path,
@@ -1742,6 +2128,15 @@ pub fn prepare_1pux_from_path(
     }
 }
 
+/// Validates, converts, and atomically imports (or dry-run previews) a `.1pux` archive into `vault`.
+///
+/// # Arguments
+/// * `vault` - Mutable unlocked [`Vault`] receiving imported Personal Folders, items, and attachments.
+/// * `path` - Filesystem path to the regular `.1pux` archive (`<= 512 MiB`).
+/// * `options` - [`OnePuxImportOptions`] controlling archived/trashed items, folder creation, and dry-run mode.
+///
+/// # Returns
+/// * `Ok(OnePuxImportReport)` summarizing imported or previewed counts, or `Err(VaultError)` on archive validation or SQLite commit failure.
 pub fn import_1pux_from_path(
     vault: &mut Vault,
     path: &Path,

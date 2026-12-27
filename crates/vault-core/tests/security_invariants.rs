@@ -1,6 +1,14 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Adversarial cryptographic, storage, CRDT sync, and zero-leakage integration test suite for
+//! `coyote-vault-core`.
+//!
+//! Exercises AEAD nonce/AAD binding, `BLAKE3` key commitment, `Argon2id` parameter bounds,
+//! 64-byte `.key` and YubiKey slot factors, 37-byte `CYQ1` QR round-trips, hybrid
+//! `X25519` + `ML-KEM-1024` sharing, `512 KiB` blind-pool framing, and raw on-disk SQLite
+//! ciphertext non-leakage invariants.
+
 mod common;
 
 use std::{

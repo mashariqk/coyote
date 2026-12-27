@@ -1,5 +1,12 @@
 /* Copyright 2026 Mashariq Khan and Coyote Contributors */
 /* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * File Purpose: Theme tokens, responsive spatial 3-pane layout, and component styling for Coyote Desktop.
+ *
+ * Defines dark and light design-token palettes (`[data-theme="dark"]` / `[data-theme="light"]`),
+ * native OS typography stacks, compact single-viewport auth/onboarding cards, virtualized item-list
+ * rows, grouped detail/editor inspector surfaces, Quick Access / Mini Window chrome, and modal dialogs.
+ */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;

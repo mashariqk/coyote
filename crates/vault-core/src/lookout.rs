@@ -1,12 +1,22 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Zero-knowledge local security audit (`Lookout`) and anti-harvesting incident types.
+//! Zero-knowledge local security audit (`Lookout`), breach-cache tags, Master Password cadence,
+//! and Anti-Harvesting Velocity Guard incident forensics.
 //!
-//! Summarizes reused passwords, weak entropy, missing TOTP two-factor authentication, expired or
-//! expiring credentials, 6-month full-scan posture timestamps, and `DEK`-encrypted rapid-access
-//! (anti-harvesting) incident forensics — stored exclusively inside the 512-byte-padded
-//! [`crate::crypto::SlotsManifest`] with zero plaintext metadata on disk.
+//! Defines the local credential-health report types ([`LookoutReport`], [`LookoutItem`],
+//! [`LookoutIssue`]) summarizing reused passwords (keyed under the session's
+//! `coyote.v2.watchtower-hmac` subkey), weak entropy, missing TOTP two-factor authentication, and
+//! expired or expiring items, alongside zeroizing in-memory breach-check projections
+//! ([`BreachAuditCandidate`]) and keyed-digest breach cache entries ([`PersistedBreachEntry`]) that
+//! prevent raw plaintext passwords from crossing crate boundaries into `vault-daemon`.
+//!
+//! Also models rapid secret-extraction forensics ([`HarvestIncident`], [`CompromisedItemRef`],
+//! [`SecretAccessKind`], [`HarvestTriggerReason`]) and mandatory periodic human Master Password
+//! re-authentication cadences (`7` days or `30` days, never disabled) inside
+//! [`VaultSecurityState`], which is serialized exclusively within the 512-byte-padded,
+//! `DEK`-encrypted [`crate::crypto::SlotsManifest`] so zero plaintext posture metadata touches
+//! SQLite columns on disk.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -45,12 +55,32 @@ pub const DEFAULT_MASTER_PASSWORD_CADENCE_SECS: u64 = MASTER_PASSWORD_CADENCE_MO
 /// unlocked advisory banner offering one-step Master Password verification.
 pub const MASTER_PASSWORD_WARNING_WINDOW_SECS: i64 = 2 * 86_400;
 
+/// Serde default helper returning [`DEFAULT_MASTER_PASSWORD_CADENCE_SECS`] (`30` days) when
+/// deserializing [`VaultSecurityState::master_password_cadence_secs`].
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns [`DEFAULT_MASTER_PASSWORD_CADENCE_SECS`] (`2,592,000` seconds).
 const fn default_master_password_cadence_secs() -> u64 {
     DEFAULT_MASTER_PASSWORD_CADENCE_SECS
 }
 
-/// Validates that a requested periodic Master Password cadence is strictly `7` days or `30` days
-/// (never disabled and never longer than one month).
+/// Validates that a requested periodic Master Password re-authentication cadence is strictly one of
+/// the two supported policies: [`MASTER_PASSWORD_CADENCE_WEEK_SECS`] (`7` days) or
+/// [`MASTER_PASSWORD_CADENCE_MONTH_SECS`] (`30` days), rejecting zero/disabled or >1-month values.
+///
+/// # Arguments
+///
+/// * `cadence_secs` - Candidate Master Password cadence interval in seconds.
+///
+/// # Returns
+///
+/// Returns `Ok(cadence_secs)` when `cadence_secs` equals `7` days or `30` days, or
+/// [`VaultError::Crypto`] otherwise.
 pub fn validate_master_password_cadence_secs(cadence_secs: u64) -> Result<u64, VaultError> {
     match cadence_secs {
         MASTER_PASSWORD_CADENCE_WEEK_SECS | MASTER_PASSWORD_CADENCE_MONTH_SECS => Ok(cadence_secs),
@@ -60,14 +90,36 @@ pub fn validate_master_password_cadence_secs(cadence_secs: u64) -> Result<u64, V
     }
 }
 
+/// Serde adapter encoding and strict-length-decoding fixed 32-byte `[u8; 32]` tags or commitments
+/// as 43-character unpadded Base64 strings.
 pub mod bytes32_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
+    /// Encodes a 32-byte array as a 43-character unpadded standard Base64 string.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Reference to the 32-byte `[u8; 32]` value to serialize.
+    /// * `serializer` - Active serde [`Serializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(S::Ok)` on successful serialization, or `S::Error` on serializer failure.
     pub fn serialize<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&STANDARD_NO_PAD.encode(bytes))
     }
 
+    /// Deserializes a 43-character unpadded Base64 string into a fixed `[u8; 32]` array.
+    ///
+    /// # Arguments
+    ///
+    /// * `deserializer` - Active serde [`Deserializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok([u8; 32])` when the input is valid 43-character unpadded Base64 decoding to 32
+    /// bytes, or `D::Error` otherwise.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
         let encoded = String::deserialize(deserializer)?;
         if encoded.len() != 43 {
@@ -81,10 +133,22 @@ pub mod bytes32_base64 {
     }
 }
 
+/// Serde adapter encoding and strict-length-decoding `Option<[u8; 32]>` keyed digest tags as
+/// optional 43-character unpadded Base64 strings.
 pub mod opt_bytes32_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
+    /// Serializes `Some([u8; 32])` as a 43-character unpadded Base64 string or `None` as null.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Optional 32-byte tag to encode.
+    /// * `serializer` - Active serde [`Serializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(S::Ok)` on successful serialization, or `S::Error` on serializer failure.
     pub fn serialize<S: Serializer>(
         bytes: &Option<[u8; 32]>,
         serializer: S,
@@ -95,6 +159,16 @@ pub mod opt_bytes32_base64 {
         }
     }
 
+    /// Deserializes an optional 43-character unpadded Base64 string into `Option<[u8; 32]>`.
+    ///
+    /// # Arguments
+    ///
+    /// * `deserializer` - Active serde [`Deserializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(None)` when absent/null, `Ok(Some([u8; 32]))` when valid 43-character unpadded
+    /// Base64, or `D::Error` if the encoded string length or Base64 alphabet is invalid.
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<[u8; 32]>, D::Error> {
@@ -140,6 +214,17 @@ pub struct PersistedBreachEntry {
 }
 
 impl std::fmt::Debug for PersistedBreachEntry {
+    /// Formats [`PersistedBreachEntry`] omitting keyed HMAC tags and raw breach name lists while
+    /// reporting item ID, timestamp, pwned count, and aggregate breach counts.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`PersistedBreachEntry`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PersistedBreachEntry")
@@ -169,16 +254,24 @@ pub struct BreachAuditCandidate {
     pub email_hmac_tag: Option<[u8; 32]>,
 }
 
+/// Credential hygiene issue category flagged on an active vault item during a local Lookout scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(rename_all = "snake_case")]
 pub enum LookoutIssue {
+    /// Two or more active items share the same non-empty password digest.
     ReusedPassword,
+    /// Password entropy or length falls below Coyote's local strength threshold.
     WeakPassword,
+    /// Login credential has no configured TOTP two-factor authenticator secret.
     MissingTwoFactor,
+    /// Payment card or API credential expiration date has already passed.
     Expired,
+    /// Payment card or API credential expires within the upcoming warning horizon.
     ExpiringSoon,
 }
 
+/// Per-item finding entry included inside a [`LookoutReport`] when one or more [`LookoutIssue`]s
+/// are detected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct LookoutItem {
@@ -190,6 +283,7 @@ pub struct LookoutItem {
     pub issues: Vec<LookoutIssue>,
 }
 
+/// Aggregate zeroizing health summary produced by an on-demand local Lookout vault audit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct LookoutReport {
@@ -202,6 +296,16 @@ pub struct LookoutReport {
 }
 
 impl Default for LookoutReport {
+    /// Constructs a clean baseline [`LookoutReport`] with a perfect `100` health score and zero
+    /// flagged issues.
+    ///
+    /// # Arguments
+    ///
+    /// * None.
+    ///
+    /// # Returns
+    ///
+    /// Returns an empty [`LookoutReport`] with `health_score: 100`.
     fn default() -> Self {
         Self {
             health_score: 100,
@@ -252,6 +356,17 @@ pub struct CompromisedItemRef {
 }
 
 impl std::fmt::Debug for CompromisedItemRef {
+    /// Formats [`CompromisedItemRef`] with `title` redacted as `"[REDACTED]"` so item titles
+    /// involved in an anti-harvesting incident never leak into logs.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`CompromisedItemRef`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CompromisedItemRef")
@@ -282,6 +397,17 @@ pub struct HarvestIncident {
 }
 
 impl std::fmt::Debug for HarvestIncident {
+    /// Formats [`HarvestIncident`] showing only non-sensitive incident identifiers, trigger reason,
+    /// exposed count, and acknowledgment boolean without printing item titles.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`HarvestIncident`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("HarvestIncident")
@@ -317,6 +443,16 @@ pub struct VaultSecurityState {
 }
 
 impl Default for VaultSecurityState {
+    /// Constructs a zero-timestamped [`VaultSecurityState`] initialized to the default 30-day
+    /// Master Password cadence with empty incident and breach-cache logs.
+    ///
+    /// # Arguments
+    ///
+    /// * None.
+    ///
+    /// # Returns
+    ///
+    /// Returns a default [`VaultSecurityState`].
     fn default() -> Self {
         Self {
             created_at_unix: 0,
@@ -335,6 +471,17 @@ impl Default for VaultSecurityState {
 }
 
 impl std::fmt::Debug for VaultSecurityState {
+    /// Formats [`VaultSecurityState`] displaying only high-level scan presence, incident count, and
+    /// Master Password cadence seconds without exposing exact timestamps or breach cache entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`VaultSecurityState`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("VaultSecurityState")
@@ -349,7 +496,17 @@ impl std::fmt::Debug for VaultSecurityState {
 }
 
 impl VaultSecurityState {
-    /// Initializes fresh encrypted security state stamped with the vault's creation time.
+    /// Initializes fresh encrypted security state stamped with the vault's creation timestamp as
+    /// both `created_at_unix` and the initial human Master Password verification baseline.
+    ///
+    /// # Arguments
+    ///
+    /// * `created_at_unix` - Unix epoch timestamp (seconds) when the vault was initialized.
+    ///
+    /// # Returns
+    ///
+    /// Returns a newly initialized [`VaultSecurityState`] using
+    /// [`DEFAULT_MASTER_PASSWORD_CADENCE_SECS`].
     pub fn new(created_at_unix: i64) -> Self {
         Self {
             created_at_unix,
@@ -366,7 +523,18 @@ impl VaultSecurityState {
         }
     }
 
-    /// Validates bounded lengths before accepting deserialized manifest state.
+    /// Enforces Master Password cadence policy (`7` or `30` days) and bounded collection sizes on
+    /// `harvest_incidents`, `breach_cache`, breach catalog names, and incident item titles before
+    /// accepting deserialized [`crate::crypto::SlotsManifest`] state.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Deserialized [`VaultSecurityState`] to verify.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` when all collection and string bounds hold, or
+    /// [`VaultError::AuthenticationFailed`] if any field violates manifest limits.
     pub fn validate(&self) -> Result<(), VaultError> {
         validate_master_password_cadence_secs(self.master_password_cadence_secs)
             .map_err(|_| VaultError::AuthenticationFailed)?;
@@ -407,13 +575,31 @@ impl VaultSecurityState {
     }
 
     /// Returns the baseline Unix timestamp of the most recent verified human Master Password
-    /// authentication (falling back to `created_at_unix`).
+    /// authentication, falling back to `created_at_unix` when no subsequent verification timestamp
+    /// is recorded.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Encrypted [`VaultSecurityState`] to inspect.
+    ///
+    /// # Returns
+    ///
+    /// Returns the baseline Unix timestamp (`i64`) in seconds.
     pub fn effective_master_password_baseline_unix(&self) -> i64 {
         self.last_master_password_auth_unix
             .unwrap_or(self.created_at_unix)
     }
 
-    /// Computes the Unix timestamp at which human Master Password authentication becomes mandatory.
+    /// Computes the saturating Unix timestamp at which biometric-only unlock expires and a human
+    /// Master Password verification becomes mandatory.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Encrypted [`VaultSecurityState`] supplying baseline and cadence seconds.
+    ///
+    /// # Returns
+    ///
+    /// Returns the deadline Unix timestamp (`i64`) in seconds.
     pub fn master_password_due_at_unix(&self) -> i64 {
         let cadence = i64::try_from(self.master_password_cadence_secs)
             .unwrap_or(i64::try_from(DEFAULT_MASTER_PASSWORD_CADENCE_SECS).unwrap_or(2_592_000));
@@ -421,20 +607,54 @@ impl VaultSecurityState {
             .saturating_add(cadence)
     }
 
-    /// Returns `true` when the periodic Master Password deadline has arrived (`now_unix >= due_at`).
+    /// Determines whether the periodic human Master Password deadline has arrived or passed at
+    /// `now_unix`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Encrypted [`VaultSecurityState`] to evaluate.
+    /// * `now_unix` - Current wall-clock Unix timestamp (seconds).
+    ///
+    /// # Returns
+    ///
+    /// Returns `true` when `now_unix >= self.master_password_due_at_unix()`, or `false` otherwise.
     pub fn is_master_password_overdue(&self, now_unix: i64) -> bool {
         now_unix >= self.master_password_due_at_unix()
     }
 
-    /// Returns `true` when `<= 2` days remain before Master Password re-authentication is required.
+    /// Determines whether `<= 2` days ([`MASTER_PASSWORD_WARNING_WINDOW_SECS`]) remain before human
+    /// Master Password re-authentication is required so clients can surface a gentle early-verify
+    /// banner.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Encrypted [`VaultSecurityState`] to evaluate.
+    /// * `now_unix` - Current wall-clock Unix timestamp (seconds).
+    ///
+    /// # Returns
+    ///
+    /// Returns `true` when remaining time until [`Self::master_password_due_at_unix`] is at most
+    /// [`MASTER_PASSWORD_WARNING_WINDOW_SECS`], or `false` otherwise.
     pub fn is_master_password_warning_due(&self, now_unix: i64) -> bool {
         let remaining = self.master_password_due_at_unix().saturating_sub(now_unix);
         remaining <= MASTER_PASSWORD_WARNING_WINDOW_SECS
     }
 
-    /// Returns `true` when the vault holds at least one active item, 6 months (`180` days) have
-    /// elapsed since the last full Lookout scan (or since vault creation if never scanned), and
-    /// any user snooze window has expired.
+    /// Determines whether to surface the 6-month (`180`-day) Lookout checkup nudge by checking that
+    /// the vault holds at least one active item, no snooze window is active at `now_unix`, and at
+    /// least [`LOOKOUT_RECOMMENDED_INTERVAL_SECS`] have elapsed since the last full scan (or vault
+    /// creation).
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Encrypted [`VaultSecurityState`] holding scan and snooze timestamps.
+    /// * `now_unix` - Current wall-clock Unix timestamp (seconds).
+    /// * `active_item_count` - Number of non-trashed real items currently stored in the vault.
+    ///
+    /// # Returns
+    ///
+    /// Returns `true` if a Lookout full-scan reminder is due, or `false` if the vault is empty,
+    /// snoozed, or recently scanned.
     pub fn is_lookout_overdue(&self, now_unix: i64, active_item_count: usize) -> bool {
         if active_item_count == 0 {
             return false;

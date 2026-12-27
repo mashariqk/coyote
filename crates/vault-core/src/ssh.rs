@@ -2,11 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rust OpenSSH (`ssh-ed25519`, `ecdsa-sha2-nistp256`, and `ecdsa-sha2-nistp384`) keypair
-//! generation, PEM parsing, and `SHA256` fingerprinting.
+//! generation, `openssh-key-v1` PEM parsing, and `SHA256` fingerprinting.
 //!
-//! Generates standard `openssh-key-v1` unencrypted private keys (for immediate storage inside
-//! Coyote's `XChaCha20-Poly1305` item records) and validates imported OpenSSH public/private keys
-//! using constant-time check-int comparisons, on-curve SEC1 verification, and zeroized buffers.
+//! Generates standard `openssh-key-v1` unencrypted private keys ([`GeneratedSshKeyPair`]) for
+//! immediate storage inside Coyote's `XChaCha20-Poly1305`-encrypted [`crate::envelope::VaultRecord`]
+//! items, enforcing RFC 4251 length-prefixed `string` and minimal two's-complement positive
+//! `mpint` scalar encoding, 70-column PEM line wrapping, and BiDi/control-free comment strings.
+//!
+//! Also validates imported OpenSSH public lines and `openssh-key-v1` private PEM blocks
+//! ([`inspect_openssh_key`], [`SshKeyMetadata`]) using constant-time `checkint` comparisons,
+//! SEC1 uncompressed curve-point verification (`secp256r1` / `secp384r1`), private-to-public key
+//! consistency checks, sequential `1..=pad` block-padding verification, and zeroized secret
+//! staging buffers.
 
 use base64::{
     Engine,
@@ -42,7 +49,15 @@ pub enum SshKeyAlgorithm {
 }
 
 impl SshKeyAlgorithm {
-    /// Returns the OpenSSH wire key-type identifier for this algorithm.
+    /// Maps an [`SshKeyAlgorithm`] variant to its canonical OpenSSH wire key-type identifier.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - The [`SshKeyAlgorithm`] variant to inspect.
+    ///
+    /// # Returns
+    ///
+    /// Returns `"ssh-ed25519"`, `"ecdsa-sha2-nistp256"`, or `"ecdsa-sha2-nistp384"`.
     #[must_use]
     pub const fn openssh_key_type(self) -> &'static str {
         match self {
@@ -53,6 +68,8 @@ impl SshKeyAlgorithm {
     }
 }
 
+/// Newly generated OpenSSH keypair pairing `authorized_keys` public text and `SHA256:<base64>`
+/// fingerprint with a `Zeroizing<String>` `openssh-key-v1` PEM private key.
 pub struct GeneratedSshKeyPair {
     pub key_type: String,
     pub public_key: String,
@@ -60,6 +77,7 @@ pub struct GeneratedSshKeyPair {
     pub fingerprint: String,
 }
 
+/// Non-secret OpenSSH key metadata extracted by inspecting a public key line or private PEM block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshKeyMetadata {
     pub key_type: String,
@@ -67,10 +85,31 @@ pub struct SshKeyMetadata {
     pub fingerprint: String,
 }
 
+/// Constructs the canonical [`VaultError::Crypto`] error returned for malformed OpenSSH keys.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns `VaultError::Crypto("invalid OpenSSH key")`.
 fn invalid_ssh_key() -> VaultError {
     VaultError::Crypto("invalid OpenSSH key")
 }
 
+/// Normalizes an optional OpenSSH key comment by replacing control and BiDi-override characters
+/// with spaces, collapsing runs of whitespace to single ASCII spaces, and returning `None` when
+/// empty.
+///
+/// # Arguments
+///
+/// * `comment` - Optional raw user-supplied or key-embedded comment slice.
+///
+/// # Returns
+///
+/// Returns `Some(String)` containing the single-line sanitized comment, or `None` if absent or
+/// whitespace-only.
 fn sanitized_comment(comment: Option<&str>) -> Option<String> {
     let cleaned = comment?
         .chars()
@@ -90,10 +129,31 @@ fn sanitized_comment(comment: Option<&str>) -> Option<String> {
     }
 }
 
+/// Appends a 32-bit unsigned integer in network (big-endian) byte order as required by RFC 4251.
+///
+/// # Arguments
+///
+/// * `output` - Mutable OpenSSH wire buffer receiving the 4 big-endian bytes.
+/// * `value` - Unsigned 32-bit integer to encode.
+///
+/// # Returns
+///
+/// Returns `()` after extending `output`.
 fn append_u32(output: &mut Vec<u8>, value: u32) {
     output.extend_from_slice(&value.to_be_bytes());
 }
 
+/// Encodes `value` as an RFC 4251 `string` (`u32` big-endian byte length followed by raw bytes).
+///
+/// # Arguments
+///
+/// * `output` - Mutable OpenSSH wire buffer receiving the length-prefixed field.
+/// * `value` - Byte slice to encode.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after appending the string, or [`VaultError::Serialization`] if `value.len()`
+/// overflows `u32`.
 fn append_ssh_string(output: &mut Vec<u8>, value: &[u8]) -> Result<(), VaultError> {
     let length = u32::try_from(value.len()).map_err(|_| VaultError::Serialization)?;
     append_u32(output, length);
@@ -101,7 +161,19 @@ fn append_ssh_string(output: &mut Vec<u8>, value: &[u8]) -> Result<(), VaultErro
     Ok(())
 }
 
-/// Encodes a positive big-endian unsigned integer as an RFC 4251 §5 two's-complement `mpint`.
+/// Encodes a non-zero positive big-endian unsigned integer as an RFC 4251 §5 minimal
+/// two's-complement `mpint`, stripping leading zero bytes and prepending a single `0x00` sign pad
+/// iff the most significant bit (`0x80`) of the leading non-zero byte is set.
+///
+/// # Arguments
+///
+/// * `output` - Mutable OpenSSH private-key wire buffer receiving the encoded `mpint`.
+/// * `big_endian` - Big-endian positive scalar bytes (must contain at least one non-zero byte).
+///
+/// # Returns
+///
+/// Returns `Ok(())` on success, or [`VaultError::Serialization`] if `big_endian` is all-zero or
+/// overflows `u32` length framing.
 fn append_ssh_mpint_positive(output: &mut Vec<u8>, big_endian: &[u8]) -> Result<(), VaultError> {
     let first_nonzero = big_endian
         .iter()
@@ -125,6 +197,17 @@ fn append_ssh_mpint_positive(output: &mut Vec<u8>, big_endian: &[u8]) -> Result<
     }
 }
 
+/// Consumes `length` leading bytes from `*input` and advances the slice cursor across them.
+///
+/// # Arguments
+///
+/// * `input` - Mutable slice cursor over the remaining OpenSSH wire bytes.
+/// * `length` - Exact number of bytes to read.
+///
+/// # Returns
+///
+/// Returns the borrowed `&[u8]` prefix of length `length`, or [`VaultError::Crypto`] if fewer than
+/// `length` bytes remain.
 fn take_bytes<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], VaultError> {
     if length > input.len() {
         return Err(invalid_ssh_key());
@@ -134,6 +217,15 @@ fn take_bytes<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], Vault
     Ok(prefix)
 }
 
+/// Reads a big-endian `u32` from `*input` and advances the cursor by 4 bytes.
+///
+/// # Arguments
+///
+/// * `input` - Mutable slice cursor over OpenSSH wire bytes.
+///
+/// # Returns
+///
+/// Returns the decoded `u32`, or [`VaultError::Crypto`] if fewer than 4 bytes remain.
 fn read_u32(input: &mut &[u8]) -> Result<u32, VaultError> {
     let bytes = take_bytes(input, 4)?;
     let mut raw = [0u8; 4];
@@ -141,11 +233,30 @@ fn read_u32(input: &mut &[u8]) -> Result<u32, VaultError> {
     Ok(u32::from_be_bytes(raw))
 }
 
+/// Reads an RFC 4251 `u32`-length-prefixed byte string from `*input`.
+///
+/// # Arguments
+///
+/// * `input` - Mutable slice cursor over OpenSSH wire bytes.
+///
+/// # Returns
+///
+/// Returns the borrowed `&[u8]` string payload, or [`VaultError::Crypto`] if truncated.
 fn read_ssh_string<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], VaultError> {
     let length = usize::try_from(read_u32(input)?).map_err(|_| invalid_ssh_key())?;
     take_bytes(input, length)
 }
 
+/// Checks whether `key_type` is a recognized OpenSSH key algorithm identifier (`ssh-ed25519`,
+/// `ecdsa-sha2-*`, `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-*`, `ssh-rsa`, or `ssh-dss`).
+///
+/// # Arguments
+///
+/// * `key_type` - Wire or `authorized_keys` algorithm identifier string.
+///
+/// # Returns
+///
+/// Returns `true` when `key_type` is recognized for inspection, or `false` otherwise.
 fn supported_key_type(key_type: &str) -> bool {
     matches!(
         key_type,
@@ -154,6 +265,19 @@ fn supported_key_type(key_type: &str) -> bool {
         || key_type.starts_with("sk-ecdsa-")
 }
 
+/// Parses an OpenSSH binary public-key `blob`, validates curve/point geometry for `ssh-ed25519`,
+/// `ecdsa-sha2-nistp256`, and `ecdsa-sha2-nistp384`, computes its `SHA256:<base64>` fingerprint,
+/// and formats canonical single-line `authorized_keys` text with an optional sanitized comment.
+///
+/// # Arguments
+///
+/// * `blob` - Raw OpenSSH binary public-key wire payload.
+/// * `comment` - Optional comment string appended after the Base64 public blob.
+///
+/// # Returns
+///
+/// Returns [`SshKeyMetadata`] containing `key_type`, canonical `public_key`, and `fingerprint`, or
+/// [`VaultError::Crypto`] if the wire structure, curve name, or SEC1 point is invalid.
 fn metadata_from_blob(blob: &[u8], comment: Option<&str>) -> Result<SshKeyMetadata, VaultError> {
     let mut input = blob;
     let key_type = std::str::from_utf8(read_ssh_string(&mut input)?)
@@ -208,6 +332,15 @@ fn metadata_from_blob(blob: &[u8], comment: Option<&str>) -> Result<SshKeyMetada
     })
 }
 
+/// Decodes a standard padded or unpadded Base64 OpenSSH payload into a `Zeroizing<Vec<u8>>`.
+///
+/// # Arguments
+///
+/// * `value` - Base64-encoded public-key or PEM body string.
+///
+/// # Returns
+///
+/// Returns `Ok(Zeroizing<Vec<u8>>)` on valid Base64, or [`VaultError::Crypto`] on decode failure.
 fn decode_base64(value: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     STANDARD
         .decode(value)
@@ -216,6 +349,17 @@ fn decode_base64(value: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         .map_err(|_| invalid_ssh_key())
 }
 
+/// Parses an OpenSSH `authorized_keys`-formatted `<key-type> <base64-blob> [comment]` line and
+/// verifies that the outer declared key type matches the inner wire key type inside the blob.
+///
+/// # Arguments
+///
+/// * `public_key` - Whitespace-delimited OpenSSH public-key line.
+///
+/// # Returns
+///
+/// Returns validated [`SshKeyMetadata`], or [`VaultError::Crypto`] if fields are missing, key
+/// types mismatch, or public-blob validation fails.
 fn inspect_public_line(public_key: &str) -> Result<SshKeyMetadata, VaultError> {
     let mut parts = public_key.split_whitespace();
     let declared_type = parts.next().ok_or_else(invalid_ssh_key)?;
@@ -231,6 +375,18 @@ fn inspect_public_line(public_key: &str) -> Result<SshKeyMetadata, VaultError> {
     Ok(metadata)
 }
 
+/// Decodes an RFC 4251 minimal positive two's-complement `mpint` into a fixed-width big-endian
+/// `Zeroizing<[u8; N]>` scalar, rejecting negative values, redundant leading zero bytes, and
+/// oversized scalars (`> N` bytes).
+///
+/// # Arguments
+///
+/// * `mpint` - Raw `mpint` payload slice (without its outer `u32` length prefix).
+///
+/// # Returns
+///
+/// Returns left-zero-padded big-endian scalar bytes in `Zeroizing<[u8; N]>`, or
+/// [`VaultError::Crypto`] if `mpint` is zero, negative, non-minimally padded, or wider than `N`.
 fn decode_positive_mpint_fixed<const N: usize>(
     mpint: &[u8],
 ) -> Result<Zeroizing<[u8; N]>, VaultError> {
@@ -260,6 +416,17 @@ fn decode_positive_mpint_fixed<const N: usize>(
     Ok(out)
 }
 
+/// Verifies that the trailing `1..=8` block-alignment bytes of an `openssh-key-v1` private section
+/// equal the deterministic sequence `[1, 2, ..., remaining.len()]`.
+///
+/// # Arguments
+///
+/// * `remaining` - Unconsumed trailing bytes at the end of the private key section.
+///
+/// # Returns
+///
+/// Returns `Ok(())` when `1 <= remaining.len() <= 8` and every byte matches its 1-based index, or
+/// [`VaultError::Crypto`] otherwise.
 fn verify_openssh_padding(remaining: &[u8]) -> Result<(), VaultError> {
     if remaining.is_empty() || remaining.len() > 8 {
         return Err(invalid_ssh_key());
@@ -273,6 +440,20 @@ fn verify_openssh_padding(remaining: &[u8]) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Parses and validates an unencrypted `-----BEGIN OPENSSH PRIVATE KEY-----` (`openssh-key-v1`)
+/// PEM block: enforces single-key `cipher = "none"` / `kdf = "none"` framing, constant-time
+/// `checkint` equality, outer-vs-inner key-type consistency, sequential padding, and constant-time
+/// derivation of the public key from the private scalar for Ed25519, P-256, and P-384.
+///
+/// # Arguments
+///
+/// * `private_key` - PEM-encoded `openssh-key-v1` private key text.
+///
+/// # Returns
+///
+/// Returns [`SshKeyMetadata`] containing the verified public key, key type, sanitized comment, and
+/// `SHA256` fingerprint, or [`VaultError::Crypto`] if encrypted, malformed, or cryptographically
+/// inconsistent.
 fn inspect_private_pem(private_key: &str) -> Result<SshKeyMetadata, VaultError> {
     let mut encoded = Zeroizing::new(String::new());
     let mut inside = false;
@@ -391,6 +572,19 @@ fn inspect_private_pem(private_key: &str) -> Result<SshKeyMetadata, VaultError> 
     metadata_from_blob(&public_blob, extracted_comment)
 }
 
+/// Appends deterministic `[1..=pad]` 8-byte block padding to `private_blob`, assembles the binary
+/// `openssh-key-v1\0` container (`cipher = "none"`, `kdf = "none"`, `nkeys = 1`), and formats it
+/// as a 70-column PEM string inside `Zeroizing<String>`.
+///
+/// # Arguments
+///
+/// * `public_blob` - Serialized OpenSSH public-key wire blob.
+/// * `private_blob` - Zeroizing private section starting with the repeated 32-bit `checkint`.
+///
+/// # Returns
+///
+/// Returns the `-----BEGIN OPENSSH PRIVATE KEY-----` PEM document in `Zeroizing<String>`, or
+/// [`VaultError::Serialization`] if length framing overflows.
 fn wrap_openssh_private_pem(
     public_blob: &[u8],
     mut private_blob: Zeroizing<Vec<u8>>,
@@ -420,6 +614,17 @@ fn wrap_openssh_private_pem(
     Ok(pem)
 }
 
+/// Allocates a new zeroizing private-key section buffer seeded with a fresh 32-bit OS-CSPRNG
+/// `checkint` written twice consecutively as required by the `openssh-key-v1` specification.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<Vec<u8>>` initialized with `checkint || checkint`, or
+/// [`VaultError::Rng`] if OS CSPRNG generation fails.
 fn new_check_int_private_blob() -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let mut private_blob = Zeroizing::new(Vec::new());
     let mut random_check = [0u8; 4];
@@ -430,7 +635,19 @@ fn new_check_int_private_blob() -> Result<Zeroizing<Vec<u8>>, VaultError> {
     Ok(private_blob)
 }
 
-/// Generates an OpenSSH (`openssh-key-v1`) keypair for the requested [`SshKeyAlgorithm`].
+/// Generates an OpenSSH (`openssh-key-v1`) keypair for the requested [`SshKeyAlgorithm`] using OS
+/// CSPRNG entropy (with bounded rejection sampling for NIST P-256 / P-384 curve-order scalars),
+/// sanitizes `comment`, and computes the canonical `authorized_keys` line and `SHA256` fingerprint.
+///
+/// # Arguments
+///
+/// * `algorithm` - Target [`SshKeyAlgorithm`] (`Ed25519`, `EcdsaP256`, or `EcdsaP384`).
+/// * `comment` - Optional human-readable key comment sanitized of control/BiDi characters.
+///
+/// # Returns
+///
+/// Returns [`GeneratedSshKeyPair`] with `private_key` wrapped in `Zeroizing<String>`, or
+/// [`VaultError::Rng`] / [`VaultError::Serialization`] / [`VaultError::Crypto`] on failure.
 pub fn generate_openssh_keypair(
     algorithm: SshKeyAlgorithm,
     comment: Option<&str>,
@@ -538,13 +755,36 @@ pub fn generate_openssh_keypair(
     }
 }
 
-/// Generates an OpenSSH `ssh-ed25519` keypair.
+/// Convenience wrapper generating an OpenSSH `ssh-ed25519` keypair via
+/// [`generate_openssh_keypair`].
+///
+/// # Arguments
+///
+/// * `comment` - Optional human-readable key comment sanitized of control/BiDi characters.
+///
+/// # Returns
+///
+/// Returns [`GeneratedSshKeyPair`] for [`SshKeyAlgorithm::Ed25519`], or a [`VaultError`] if entropy
+/// generation or wire encoding fails.
 pub fn generate_ed25519_openssh_keypair(
     comment: Option<&str>,
 ) -> Result<GeneratedSshKeyPair, VaultError> {
     generate_openssh_keypair(SshKeyAlgorithm::Ed25519, comment)
 }
 
+/// Extracts and validates [`SshKeyMetadata`] (`key_type`, canonical `public_key`, and
+/// `SHA256:<base64>` `fingerprint`), preferring `private_key` PEM inspection when non-empty and
+/// falling back to `public_key` `authorized_keys` line parsing.
+///
+/// # Arguments
+///
+/// * `public_key` - Optional `authorized_keys` public-key line.
+/// * `private_key` - Optional `openssh-key-v1` PEM private-key string.
+///
+/// # Returns
+///
+/// Returns validated [`SshKeyMetadata`], or [`VaultError::Crypto`] if both inputs are blank or the
+/// selected key fails structural or cryptographic validation.
 pub fn inspect_openssh_key(
     public_key: Option<&str>,
     private_key: Option<&str>,

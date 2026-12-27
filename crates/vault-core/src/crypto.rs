@@ -95,7 +95,18 @@ pub struct SessionSubkeys {
 }
 
 impl SessionSubkeys {
-    /// Derives all session subkeys from `dek` into isolated 64 KiB `mlock`/`VirtualLock` pages.
+    /// Derives the three domain-separated session subkeys (`coyote.v2.record-xchacha20`,
+    /// `coyote.v2.attachment-xchacha20`, and `coyote.v2.watchtower-hmac`) once on unlock from `dek`
+    /// into isolated 64 KiB `mlock`/`VirtualLock` pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `dek` - Unlocked 256-bit vault Data Encryption Key ([`LockedKey`]).
+    ///
+    /// # Returns
+    ///
+    /// Returns [`SessionSubkeys`] holding all three pinned [`LockedKey`] allocations, or
+    /// [`VaultError::MemoryLock`] if any 64 KiB page cannot be pinned in physical RAM.
     pub fn derive(dek: &LockedKey) -> Result<Self, VaultError> {
         Ok(Self {
             record_key: derive_blake3_locked_subkey(DOMAIN_RECORD_XCHACHA20, dek)?,
@@ -105,7 +116,18 @@ impl SessionSubkeys {
     }
 }
 
-/// Derives one 32-byte domain-separated subkey via `blake3::derive_key` into a [`LockedKey`].
+/// Derives one 32-byte domain-separated subkey via `blake3::derive_key(context, parent)` through a
+/// zeroizing staging array directly into a 64 KiB page-locked [`LockedKey`].
+///
+/// # Arguments
+///
+/// * `context` - Globally unique `BLAKE3` KDF context string (such as `coyote.v2.*`).
+/// * `parent` - Parent 256-bit [`LockedKey`] (`DEK` or `FEK`) supplying input key material.
+///
+/// # Returns
+///
+/// Returns the derived 32-byte page-pinned [`LockedKey`], or [`VaultError::MemoryLock`] if
+/// `region::lock` fails.
 pub fn derive_blake3_locked_subkey(
     context: &str,
     parent: &LockedKey,
@@ -114,13 +136,33 @@ pub fn derive_blake3_locked_subkey(
     LockedKey::from_mut_array(&mut staged)
 }
 
-/// Computes the 32-byte `BLAKE3` key-commitment tag (`"coyote.v2.key-commit"`) over a 256-bit key.
+/// Computes the 32-byte `BLAKE3` key-commitment tag (`"coyote.v2.key-commit"`) over a 256-bit
+/// symmetric key (`DEK` or `FEK`) to prevent multi-key AEAD ambiguity ("invisible salamanders").
+///
+/// # Arguments
+///
+/// * `key` - 32-byte symmetric key `[u8; 32]` to commit to.
+///
+/// # Returns
+///
+/// Returns the deterministic 32-byte key-commitment tag `[u8; 32]`.
 pub fn derive_key_commitment(key: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key(DOMAIN_KEY_COMMIT, key)
 }
 
-/// Verifies a 32-byte `BLAKE3` key-commitment tag in constant time, collapsing mismatches into
+/// Recomputes the 32-byte `BLAKE3` `"coyote.v2.key-commit"` tag for `key` inside a zeroizing
+/// buffer and verifies it in constant time against `expected`, collapsing mismatches into
 /// [`VaultError::AuthenticationFailed`].
+///
+/// # Arguments
+///
+/// * `key` - Candidate 32-byte symmetric key (`DEK` or `FEK`).
+/// * `expected` - Expected 32-byte key-commitment tag from `vault_header` or a sync bundle.
+///
+/// # Returns
+///
+/// Returns `Ok(())` when the commitment matches in constant time, or
+/// [`VaultError::AuthenticationFailed`] otherwise.
 pub fn verify_key_commitment(key: &[u8; 32], expected: &[u8; 32]) -> Result<(), VaultError> {
     let actual = Zeroizing::new(derive_key_commitment(key));
     if !bool::from(actual.as_slice().ct_eq(expected)) {
@@ -129,7 +171,17 @@ pub fn verify_key_commitment(key: &[u8; 32], expected: &[u8; 32]) -> Result<(), 
     Ok(())
 }
 
-/// Computes a 32-byte keyed `BLAKE3` MAC tag under `mac_key` over `parts`.
+/// Computes a 32-byte keyed `BLAKE3` MAC digest under `mac_key` sequentially over every slice in
+/// `parts` (used for Lookout password-reuse grouping and breach-cache invalidation tags).
+///
+/// # Arguments
+///
+/// * `mac_key` - Page-locked 256-bit `BLAKE3` MAC key (such as `watchtower_hmac_key`).
+/// * `parts` - Ordered slice of byte slices fed sequentially into `blake3::Hasher::new_keyed`.
+///
+/// # Returns
+///
+/// Returns the 32-byte keyed `BLAKE3` digest `[u8; 32]`.
 pub fn blake3_keyed_tag(mac_key: &LockedKey, parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(mac_key.expose());
     for part in parts {
@@ -149,6 +201,17 @@ pub struct XChaChaEnvelope {
 }
 
 impl std::fmt::Debug for XChaChaEnvelope {
+    /// Formats [`XChaChaEnvelope`] with `nonce` redacted as `"[REDACTED]"` and only
+    /// `ciphertext_len` exposed.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`XChaChaEnvelope`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("XChaChaEnvelope")
@@ -158,7 +221,21 @@ impl std::fmt::Debug for XChaChaEnvelope {
     }
 }
 
-/// Encrypts `buffer` in-place under `subkey` with a fresh 24-byte CSPRNG `XNonce` and `aad`.
+/// Samples a fresh 24-byte OS-CSPRNG `XNonce` and encrypts `buffer` in-place with
+/// `XChaCha20-Poly1305` under `subkey` and `aad`, explicitly zeroizing `buffer` on any RNG or
+/// cipher failure path before returning.
+///
+/// # Arguments
+///
+/// * `subkey` - 256-bit page-pinned [`LockedKey`] (`record_key`, `attachment_key`, or `FEK` subkey).
+/// * `buffer` - Owned plaintext byte vector encrypted in-place and extended with the 16-byte
+///   `Poly1305` tag.
+/// * `aad` - Domain-separated Associated Data authenticated alongside `buffer`.
+///
+/// # Returns
+///
+/// Returns [`XChaChaEnvelope`] containing the 24-byte `nonce` and in-place `ciphertext`, or
+/// [`VaultError::Rng`] / [`VaultError::Crypto`] (after zeroizing `buffer`) on failure.
 pub fn xchacha_seal_in_place(
     subkey: &LockedKey,
     mut buffer: Vec<u8>,
@@ -189,7 +266,20 @@ pub fn xchacha_seal_in_place(
     })
 }
 
-/// Decrypts and authenticates an [`XChaChaEnvelope`] in-place into a zeroizing buffer.
+/// Verifies `Poly1305` authentication and decrypts an [`XChaChaEnvelope`] in-place inside a newly
+/// allocated `Zeroizing<Vec<u8>>`, collapsing truncated ciphertexts or tag mismatches into
+/// [`VaultError::AuthenticationFailed`].
+///
+/// # Arguments
+///
+/// * `subkey` - 256-bit page-pinned [`LockedKey`] expected to open `envelope`.
+/// * `envelope` - [`XChaChaEnvelope`] supplying the 24-byte `nonce` and tagged `ciphertext`.
+/// * `aad` - Expected Associated Data slice.
+///
+/// # Returns
+///
+/// Returns the authenticated plaintext in `Zeroizing<Vec<u8>>`, or
+/// [`VaultError::AuthenticationFailed`] if `ciphertext.len() < 16` or `Poly1305` verification fails.
 pub fn xchacha_open_in_place(
     subkey: &LockedKey,
     envelope: &XChaChaEnvelope,
@@ -207,9 +297,22 @@ pub fn xchacha_open_in_place(
     Ok(buffer)
 }
 
-/// Decrypts and authenticates raw `XChaCha20-Poly1305` `ciphertext` in-place inside a reusable
-/// [`Zeroizing`] `scratch` buffer, scrubbing `scratch` on failure so bulk metadata scans avoid
-/// per-row heap allocations.
+/// Zeroizes and reuses a caller-owned `Zeroizing<Vec<u8>>` `scratch` buffer to decrypt and
+/// authenticate raw `XChaCha20-Poly1305` `ciphertext` in-place, scrubbing and clearing `scratch` on
+/// any failure so bulk vault scans avoid per-row heap allocations.
+///
+/// # Arguments
+///
+/// * `subkey` - 256-bit page-pinned [`LockedKey`] used for decryption.
+/// * `nonce` - 24-byte `XNonce` paired with `ciphertext`.
+/// * `ciphertext` - Raw `XChaCha20-Poly1305` ciphertext including its 16-byte `Poly1305` tag.
+/// * `aad` - Expected Associated Data slice.
+/// * `scratch` - Reusable zeroizing buffer populated with authenticated plaintext on `Ok(())`.
+///
+/// # Returns
+///
+/// Returns `Ok(())` with decrypted bytes stored in `scratch`, or
+/// [`VaultError::AuthenticationFailed`] (with `scratch` zeroized and cleared) on tag failure.
 pub fn xchacha_open_into_scratch(
     subkey: &LockedKey,
     nonce: &[u8; XCHACHA_NONCE_BYTES],
@@ -247,6 +350,17 @@ pub struct KdfParams {
 }
 
 impl std::fmt::Debug for KdfParams {
+    /// Formats [`KdfParams`] displaying memory, time, and parallelism costs while redacting `salt`
+    /// as `"[REDACTED]"`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`KdfParams`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("KdfParams")
@@ -259,17 +373,49 @@ impl std::fmt::Debug for KdfParams {
 }
 
 impl KdfParams {
-    /// Generates production Argon2id parameters (`256 MiB`, `t = 3`, `p = 4`) with a fresh CSPRNG salt.
+    /// Generates production Argon2id parameters (`256 MiB`, `t = 3`, `p = 4`) paired with a fresh
+    /// 128-bit OS-CSPRNG salt.
+    ///
+    /// # Arguments
+    ///
+    /// * None.
+    ///
+    /// # Returns
+    ///
+    /// Returns validated production [`KdfParams`], or [`VaultError::Rng`] if CSPRNG generation
+    /// fails.
     pub fn new_default() -> Result<Self, VaultError> {
         Self::with_costs(DEFAULT_M_COST_KIB, DEFAULT_T_COST, DEFAULT_P_COST)
     }
 
-    /// Generates fast test Argon2id parameters (`19 MiB`, `t = 1`, `p = 1`) with a fresh CSPRNG salt.
+    /// Generates OWASP-floor test Argon2id parameters (`19 MiB`, `t = 1`, `p = 1`) paired with a
+    /// fresh 128-bit OS-CSPRNG salt for fast integration tests.
+    ///
+    /// # Arguments
+    ///
+    /// * None.
+    ///
+    /// # Returns
+    ///
+    /// Returns validated test-floor [`KdfParams`], or [`VaultError::Rng`] if CSPRNG generation
+    /// fails.
     pub fn new_for_testing() -> Result<Self, VaultError> {
         Self::with_costs(MIN_TEST_M_COST_KIB, 1, 1)
     }
 
-    /// Builds validated Argon2id parameters with explicit cost values and a fresh CSPRNG salt.
+    /// Samples a fresh 16-byte CSPRNG salt and constructs [`KdfParams`] with explicit cost
+    /// parameters after verifying [`KdfParams::validate`] bounds.
+    ///
+    /// # Arguments
+    ///
+    /// * `m_cost_kib` - Argon2id memory cost in KiB (`19,456..=1,048,576`).
+    /// * `t_cost` - Argon2id pass count (`1..=16`).
+    /// * `p_cost` - Argon2id lane parallelism (`1..=16`).
+    ///
+    /// # Returns
+    ///
+    /// Returns validated [`KdfParams`], [`VaultError::Rng`] on CSPRNG failure, or
+    /// [`VaultError::Crypto`] if costs fall outside permitted bounds.
     pub fn with_costs(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Result<Self, VaultError> {
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
@@ -283,7 +429,17 @@ impl KdfParams {
         Ok(params)
     }
 
-    /// Validates floor, ceiling, and aggregate work-factor bounds prior to running Argon2id.
+    /// Enforces pre-KDF floor, ceiling, aggregate `m_cost_kib * t_cost <= MAX_KDF_WORK_FACTOR_KIB`,
+    /// and RFC 9106 `Params::new(..., Some(48))` structural bounds before allocating Argon2id RAM.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Candidate [`KdfParams`] to validate prior to KDF execution.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` when all bounds hold, or [`VaultError::Crypto`] if any cost parameter or
+    /// aggregate work factor is out of range.
     pub fn validate(&self) -> Result<(), VaultError> {
         let work_factor = u64::from(self.m_cost_kib).saturating_mul(u64::from(self.t_cost));
         if !(MIN_TEST_M_COST_KIB..=MAX_M_COST_KIB).contains(&self.m_cost_kib)
@@ -297,7 +453,17 @@ impl KdfParams {
         Ok(())
     }
 
-    /// Encodes `m_cost_kib || t_cost || p_cost || salt` into a fixed 28-byte little-endian blob.
+    /// Encodes `m_cost_kib_le || t_cost_le || p_cost_le || salt` into a fixed 28-byte binary header
+    /// stored in `vault_key_slots.kdf_params` and bound into slot Associated Data (with zero JSON
+    /// metadata on disk).
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`KdfParams`] to serialize into canonical binary form.
+    ///
+    /// # Returns
+    ///
+    /// Returns a 28-byte `Vec<u8>`.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(28);
         bytes.extend_from_slice(&self.m_cost_kib.to_le_bytes());
@@ -307,8 +473,18 @@ impl KdfParams {
         bytes
     }
 
-    /// Parses and validates a 28-byte canonical KDF header, collapsing malformed data into
+    /// Parses a 28-byte canonical binary KDF header and runs [`KdfParams::validate`] pre-KDF,
+    /// collapsing malformed lengths or out-of-range cost parameters into
     /// [`VaultError::AuthenticationFailed`].
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Raw binary slice read from `vault_key_slots.kdf_params` or a Setup Capsule.
+    ///
+    /// # Returns
+    ///
+    /// Returns validated [`KdfParams`], or [`VaultError::AuthenticationFailed`] if `bytes.len() != 28`
+    /// or cost bounds fail.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
         if bytes.len() != 28 {
             return Err(VaultError::AuthenticationFailed);
@@ -345,6 +521,17 @@ pub struct DerivedAeadEnvelope {
 }
 
 impl std::fmt::Debug for DerivedAeadEnvelope {
+    /// Formats [`DerivedAeadEnvelope`] redacting `salt` and `nonce` as `"[REDACTED]"` while
+    /// reporting `ciphertext_len`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`DerivedAeadEnvelope`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("DerivedAeadEnvelope")
@@ -375,6 +562,17 @@ pub(crate) mod record_envelope_serde {
     mod record_vec_base64 {
         use serde::Deserializer;
 
+        /// Deserializes a Base64 ciphertext string capped at
+        /// [`crate::envelope::MAX_RECORD_CIPHERTEXT_BYTES`] prior to heap allocation.
+        ///
+        /// # Arguments
+        ///
+        /// * `deserializer` - Active serde [`Deserializer`].
+        ///
+        /// # Returns
+        ///
+        /// Returns `Ok(Vec<u8>)` containing the decoded ciphertext, or `D::Error` if oversized or
+        /// malformed Base64.
         pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
         where
             D: Deserializer<'de>,
@@ -392,6 +590,16 @@ pub(crate) mod record_envelope_serde {
         }
     }
 
+    /// Serializes a [`DerivedAeadEnvelope`] using its standard Base64 field representation.
+    ///
+    /// # Arguments
+    ///
+    /// * `envelope` - [`DerivedAeadEnvelope`] to serialize.
+    /// * `serializer` - Active serde [`Serializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(S::Ok)` on success, or `S::Error` on serializer failure.
     pub fn serialize<S>(envelope: &DerivedAeadEnvelope, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -399,6 +607,17 @@ pub(crate) mod record_envelope_serde {
         envelope.serialize(serializer)
     }
 
+    /// Deserializes a [`DerivedAeadEnvelope`] enforcing `MAX_RECORD_CIPHERTEXT_BYTES` on its
+    /// `ciphertext` field.
+    ///
+    /// # Arguments
+    ///
+    /// * `deserializer` - Active serde [`Deserializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(DerivedAeadEnvelope)` when valid and within record bounds, or `D::Error`
+    /// otherwise.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<DerivedAeadEnvelope, D::Error>
     where
         D: Deserializer<'de>,
@@ -416,6 +635,16 @@ mod array_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserializer, Serializer};
 
+    /// Serializes a fixed-size `[u8; N]` byte array (salt or nonce) as an unpadded Base64 string.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Fixed-length `[u8; N]` array to encode.
+    /// * `serializer` - Active serde [`Serializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(S::Ok)` on success, or `S::Error` on serializer failure.
     pub fn serialize<S, const N: usize>(bytes: &[u8; N], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -423,6 +652,15 @@ mod array_base64 {
         serializer.serialize_str(&STANDARD_NO_PAD.encode(bytes))
     }
 
+    /// Deserializes a size-bounded Base64 string into an exact `[u8; N]` byte array.
+    ///
+    /// # Arguments
+    ///
+    /// * `deserializer` - Active serde [`Deserializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok([u8; N])` when Base64 decoding produces `N` bytes, or `D::Error` otherwise.
     pub fn deserialize<'de, D, const N: usize>(deserializer: D) -> Result<[u8; N], D::Error>
     where
         D: Deserializer<'de>,
@@ -438,6 +676,16 @@ mod bounded_vec_base64 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserializer, Serializer};
 
+    /// Serializes a `Vec<u8>` ciphertext buffer as an unpadded Base64 string.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Ciphertext byte vector to encode.
+    /// * `serializer` - Active serde [`Serializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(S::Ok)` on success, or `S::Error` on serializer failure.
     pub fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -445,6 +693,16 @@ mod bounded_vec_base64 {
         serializer.serialize_str(&STANDARD_NO_PAD.encode(bytes))
     }
 
+    /// Deserializes a Base64 ciphertext string capped at
+    /// [`crate::sync::MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES`] prior to allocation.
+    ///
+    /// # Arguments
+    ///
+    /// * `deserializer` - Active serde [`Deserializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(Vec<u8>)` when valid and within sync-bundle bounds, or `D::Error` otherwise.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
     where
         D: Deserializer<'de>,
@@ -462,6 +720,19 @@ mod bounded_vec_base64 {
     }
 }
 
+/// Derives a single-use 256-bit `AES-256-GCM` key from `parent_key` and per-message `salt` via
+/// `HKDF-SHA384` under `domain_info` inside a `Zeroizing<[u8; 32]>`.
+///
+/// # Arguments
+///
+/// * `parent_key` - 32-byte parent key (`DEK`, `KEK`, or hybrid shared key).
+/// * `salt` - Per-envelope 32-byte random HKDF salt.
+/// * `domain_info` - `coyote:v1:cnsa2:*` HKDF `info` label isolating subkey usage.
+///
+/// # Returns
+///
+/// Returns `Ok(Zeroizing<[u8; 32]>)` containing the derived 256-bit AES key, or
+/// [`VaultError::Crypto`] if HKDF expansion fails.
 fn derive_aead_subkey(
     parent_key: &[u8; 32],
     salt: &[u8; 32],
@@ -474,6 +745,18 @@ fn derive_aead_subkey(
     Ok(subkey)
 }
 
+/// Concatenates `caller_aad || salt || nonce` so `AES-256-GCM` authenticates the envelope's HKDF
+/// salt and GCM nonce alongside the caller's contextual Associated Data.
+///
+/// # Arguments
+///
+/// * `caller_aad` - Domain-separated caller Associated Data slice.
+/// * `salt` - 32-byte HKDF salt stored in [`DerivedAeadEnvelope::salt`].
+/// * `nonce` - 12-byte GCM nonce stored in [`DerivedAeadEnvelope::nonce`].
+///
+/// # Returns
+///
+/// Returns the combined `Vec<u8>` Associated Data buffer (`caller_aad.len() + 44` bytes).
 fn authenticated_data(caller_aad: &[u8], salt: &[u8; 32], nonce: &[u8; 12]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(caller_aad.len().saturating_add(44));
     aad.extend_from_slice(caller_aad);
@@ -482,8 +765,21 @@ fn authenticated_data(caller_aad: &[u8], salt: &[u8; 32], nonce: &[u8; 12]) -> V
     aad
 }
 
-/// Encrypts `plaintext` under a fresh single-use `HKDF-SHA384` subkey derived from `parent_key`,
-/// binding `caller_aad || salt || nonce` into `AES-256-GCM` Associated Data.
+/// Encrypts `plaintext` under a fresh single-use `HKDF-SHA384` subkey derived from `parent_key`
+/// with a fresh 32-byte CSPRNG salt and 12-byte nonce, binding `caller_aad || salt || nonce` into
+/// `AES-256-GCM` Associated Data.
+///
+/// # Arguments
+///
+/// * `parent_key` - 32-byte parent symmetric key (`[u8; 32]`).
+/// * `domain_info` - `coyote:v1:cnsa2:*` HKDF `info` domain-separation label.
+/// * `plaintext` - Secret payload bytes to encrypt.
+/// * `caller_aad` - Contextual Associated Data bound to the ciphertext.
+///
+/// # Returns
+///
+/// Returns [`DerivedAeadEnvelope`] containing `salt`, `nonce`, and authenticated `ciphertext`, or
+/// [`VaultError::Rng`] / [`VaultError::Crypto`] on entropy or encryption failure.
 pub fn aead_seal_with_subkey(
     parent_key: &[u8; 32],
     domain_info: &[u8],
@@ -493,6 +789,19 @@ pub fn aead_seal_with_subkey(
     aead_seal_with_subkey_internal(parent_key, domain_info, plaintext, caller_aad)
 }
 
+/// Internal implementation backing [`aead_seal_with_subkey`]: samples CSPRNG `salt` and `nonce`,
+/// derives the single-use `HKDF-SHA384` subkey, and seals `plaintext` with `AES-256-GCM`.
+///
+/// # Arguments
+///
+/// * `parent_key` - 32-byte parent symmetric key (`[u8; 32]`).
+/// * `domain_info` - `coyote:v1:cnsa2:*` HKDF `info` domain-separation label.
+/// * `plaintext` - Secret payload bytes to encrypt.
+/// * `caller_aad` - Contextual Associated Data bound to the ciphertext.
+///
+/// # Returns
+///
+/// Returns [`DerivedAeadEnvelope`], or [`VaultError::Rng`] / [`VaultError::Crypto`] on failure.
 fn aead_seal_with_subkey_internal(
     parent_key: &[u8; 32],
     domain_info: &[u8],
@@ -525,7 +834,21 @@ fn aead_seal_with_subkey_internal(
     })
 }
 
-/// Decrypts and authenticates an [`aead_seal_with_subkey`] envelope into a zeroizing buffer.
+/// Re-derives the single-use `HKDF-SHA384` subkey from `parent_key` and `envelope.salt`,
+/// authenticates `caller_aad || envelope.salt || envelope.nonce` under `AES-256-GCM`, and decrypts
+/// `envelope.ciphertext` into a `Zeroizing<Vec<u8>>`.
+///
+/// # Arguments
+///
+/// * `parent_key` - 32-byte parent symmetric key (`[u8; 32]`).
+/// * `domain_info` - Expected `coyote:v1:cnsa2:*` HKDF `info` label.
+/// * `envelope` - [`DerivedAeadEnvelope`] to authenticate and decrypt.
+/// * `caller_aad` - Expected contextual Associated Data slice.
+///
+/// # Returns
+///
+/// Returns the authenticated plaintext in `Zeroizing<Vec<u8>>`, or
+/// [`VaultError::AuthenticationFailed`] on any key, AAD, or GCM tag mismatch.
 pub fn aead_open_with_subkey(
     parent_key: &[u8; 32],
     domain_info: &[u8],
@@ -549,8 +872,19 @@ pub fn aead_open_with_subkey(
     Ok(Zeroizing::new(plaintext))
 }
 
-/// Builds the domain-separated AAD for wrapping the 96-byte hybrid identity seed in `vault_header`,
-/// binding `version`, `cipher_suite`, and the 32-byte `BLAKE3` `dek_commitment`.
+/// Builds the domain-separated AAD (`coyote:v1:cnsa2:identity-seed-aad:`) for wrapping the 96-byte
+/// hybrid identity seed in `vault_header`, binding `version`, `cipher_suite`, and the 32-byte
+/// `BLAKE3` `dek_commitment`.
+///
+/// # Arguments
+///
+/// * `version` - Vault SQLite schema format version.
+/// * `cipher_suite` - Header cipher-suite identifier ([`CIPHER_SUITE_XCHACHA20_POLY1305`]).
+/// * `dek_commitment` - 32-byte `BLAKE3` `"coyote.v2.key-commit"` commitment to `DEK`.
+///
+/// # Returns
+///
+/// Returns the assembled `Vec<u8>` Associated Data buffer.
 pub fn identity_seed_aad(version: u32, cipher_suite: u8, dek_commitment: &[u8; 32]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(IDENTITY_SEED_AAD_PREFIX.len() + 4 + 1 + 32);
     aad.extend_from_slice(IDENTITY_SEED_AAD_PREFIX);
@@ -560,11 +894,23 @@ pub fn identity_seed_aad(version: u32, cipher_suite: u8, dek_commitment: &[u8; 3
     aad
 }
 
-/// Computes the 48-byte `SHA-384` commitment over `vault_header`'s cipher suite, key commitment,
-/// and wrapped identity envelope.
+/// Computes the 48-byte `SHA-384` commitment (`coyote:v1:cnsa2:identity-envelope:`) over
+/// `vault_header`'s format version, cipher suite, `dek_commitment`, and `wrapped_identity`
+/// envelope.
 ///
-/// Every unlock slot, manifest, and local distress verifier binds this commitment into its AAD
-/// or HKDF context so cross-vault row swaps or header cipher downgrades fail deterministically.
+/// Every unlock slot, manifest, and local distress verifier binds this commitment into its AAD or
+/// HKDF context so cross-vault row swaps or header cipher downgrades fail deterministically.
+///
+/// # Arguments
+///
+/// * `version` - Vault SQLite schema format version.
+/// * `cipher_suite` - Header cipher-suite identifier byte.
+/// * `dek_commitment` - 32-byte `BLAKE3` key commitment to `DEK`.
+/// * `wrapped_identity` - [`DerivedAeadEnvelope`] holding the encrypted 96-byte hybrid seed.
+///
+/// # Returns
+///
+/// Returns the 48-byte `SHA-384` identity commitment `[u8; 48]`.
 pub fn identity_envelope_commitment(
     version: u32,
     cipher_suite: u8,
@@ -585,7 +931,22 @@ pub fn identity_envelope_commitment(
     output
 }
 
-/// Encrypts the 96-byte `X25519 + ML-KEM-1024` hybrid seed under the local `DEK`.
+/// Encrypts the 96-byte `X25519 + ML-KEM-1024` [`LockedHybridSeed`] under the local `DEK` using a
+/// single-use `HKDF-SHA384` + `AES-256-GCM` subkey (`coyote:v1:cnsa2:identity-wrap-subkey`) and
+/// [`identity_seed_aad`].
+///
+/// # Arguments
+///
+/// * `dek` - Vault Data Encryption Key ([`LockedKey`]).
+/// * `hybrid_seed` - 96-byte page-pinned [`LockedHybridSeed`] to wrap for `vault_header`.
+/// * `version` - Vault schema format version bound into AAD.
+/// * `cipher_suite` - Vault record cipher-suite byte bound into AAD.
+/// * `dek_commitment` - 32-byte `BLAKE3` commitment to `dek` bound into AAD.
+///
+/// # Returns
+///
+/// Returns [`DerivedAeadEnvelope`] containing the 112-byte (`96 + 16`) ciphertext, or
+/// [`VaultError::Rng`] / [`VaultError::Crypto`] on failure.
 pub fn wrap_hybrid_seed(
     dek: &LockedKey,
     hybrid_seed: &LockedHybridSeed,
@@ -601,7 +962,22 @@ pub fn wrap_hybrid_seed(
     )
 }
 
-/// Decrypts the 96-byte hybrid identity seed into a 64 KiB page-locked [`LockedHybridSeed`].
+/// Enforces exact `112`-byte (`96 + 16`) ciphertext length pre-AEAD, authenticates and decrypts
+/// `vault_header`'s wrapped hybrid seed under `dek` and [`identity_seed_aad`], and pins the
+/// 96-byte seed directly into a 64 KiB [`LockedHybridSeed`].
+///
+/// # Arguments
+///
+/// * `dek` - Unlocked vault Data Encryption Key ([`LockedKey`]).
+/// * `envelope` - Wrapped hybrid identity [`DerivedAeadEnvelope`] from `vault_header`.
+/// * `version` - Vault schema format version bound into AAD.
+/// * `cipher_suite` - Vault record cipher-suite byte bound into AAD.
+/// * `dek_commitment` - 32-byte `BLAKE3` commitment to `dek` bound into AAD.
+///
+/// # Returns
+///
+/// Returns the pinned [`LockedHybridSeed`], or [`VaultError::AuthenticationFailed`] /
+/// [`VaultError::MemoryLock`] on length, tag, or page-lock failure.
 pub fn unwrap_hybrid_seed(
     dek: &LockedKey,
     envelope: &DerivedAeadEnvelope,
@@ -626,12 +1002,35 @@ pub fn unwrap_hybrid_seed(
     LockedHybridSeed::from_mut_array(&mut seed)
 }
 
+/// Converts a borrowed byte slice into a fixed-length `[u8; N]` array, mapping length mismatches
+/// to [`VaultError::AuthenticationFailed`].
+///
+/// # Arguments
+///
+/// * `bytes` - Borrowed byte slice expected to have exact length `N`.
+///
+/// # Returns
+///
+/// Returns `Ok([u8; N])` when `bytes.len() == N`, or [`VaultError::AuthenticationFailed`]
+/// otherwise.
 pub(crate) fn bytes_to_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], VaultError> {
     <[u8; N]>::try_from(bytes).map_err(|_| VaultError::AuthenticationFailed)
 }
 
-/// Combines the mandatory 512-bit `.key` factor (and optional YubiKey factor) into a 32-byte
-/// page-locked pepper bound into Argon2id's RFC 9106 secret slot.
+/// Combines `factor_mask`, the mandatory 32-byte `.key` factor (`FACTOR_KEYFILE`), and an optional
+/// 32-byte additive YubiKey factor (`FACTOR_YUBIKEY`) via `HKDF-SHA384` salted with `salt`
+/// (`coyote:v1:cnsa2:composite-pepper`) into a 32-byte page-locked Argon2id secret pepper.
+///
+/// # Arguments
+///
+/// * `salt` - 16-byte per-slot Argon2id salt from [`KdfParams::salt`].
+/// * `keyfile_factor` - Mandatory 32-byte page-locked Device Key factor ([`LockedKey`]).
+/// * `yubikey_factor` - Optional additive 32-byte page-locked hardware factor ([`LockedKey`]).
+///
+/// # Returns
+///
+/// Returns `(factor_mask, composite_pepper)` with `factor_mask` always setting [`FACTOR_KEYFILE`],
+/// or [`VaultError::Crypto`] / [`VaultError::MemoryLock`] on failure.
 pub fn derive_composite_pepper(
     salt: &[u8; 16],
     keyfile_factor: &LockedKey,
@@ -655,8 +1054,22 @@ pub fn derive_composite_pepper(
     Ok((factor_mask, LockedKey::from_mut_array(&mut pepper)?))
 }
 
-/// Runs Argon2id using an explicit `Zeroizing<Vec<Block>>` arena so working memory is scrubbed
-/// deterministically before returning to the allocator.
+/// Records an Argon2id evaluation for test telemetry and runs `argon2` over `(password, salt)`
+/// inside a caller-managed `Zeroizing<Vec<argon2::Block>>` arena so all `1 KiB` working memory
+/// blocks are deterministically zeroed before returning to the heap allocator.
+///
+/// # Arguments
+///
+/// * `argon2` - Configured `Argon2` (`V0x13`, `Argon2id`) instance (optionally secret-keyed).
+/// * `password` - Raw UTF-8 Master Password or Distress PIN bytes.
+/// * `salt` - 16-byte KDF salt.
+/// * `out` - Mutable destination slice (such as a 48-byte `Zeroizing` MUK buffer) receiving the
+///   derived output.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after filling `out` and scrubbing all Argon2id memory blocks, or
+/// [`VaultError::Crypto`] if Argon2id derivation fails.
 pub(crate) fn argon2_hash_into_zeroized(
     argon2: &Argon2<'_>,
     password: &[u8],
@@ -671,8 +1084,20 @@ pub(crate) fn argon2_hash_into_zeroized(
         .map_err(|_| VaultError::Crypto("Argon2id derivation failed"))
 }
 
-/// Derives a single-slot Key Encryption Key (`KEK`) from `master_password` and `composite_pepper`
-/// via `Argon2id(V0x13, 48B MUK) -> HKDF-SHA384`.
+/// Validates password length (`1..=1 MiB`) and `params`, runs `Argon2id` (`V0x13`, 48-byte MUK)
+/// keyed with `composite_pepper` in RFC 9106's secret slot using zeroized working memory, and
+/// expands a 32-byte slot `KEK` via `HKDF-SHA384` (`coyote:v1:cnsa2:slot-kek`) into a [`LockedKey`].
+///
+/// # Arguments
+///
+/// * `master_password` - User Master Password wrapped in [`SecretString`].
+/// * `composite_pepper` - 32-byte page-locked [`LockedKey`] from [`derive_composite_pepper`].
+/// * `params` - Pre-validated [`KdfParams`] governing memory, time, parallelism, and salt.
+///
+/// # Returns
+///
+/// Returns the 32-byte page-pinned slot `KEK` ([`LockedKey`]), or [`VaultError::Crypto`] /
+/// [`VaultError::MemoryLock`] on validation, KDF, or page-lock failure.
 pub fn derive_slot_kek(
     master_password: &SecretString,
     composite_pepper: &LockedKey,
@@ -711,8 +1136,19 @@ pub struct SlotBinding<'a> {
     pub identity_commitment: &'a [u8; 48],
 }
 
-/// Constructs canonical Associated Data for a `vault_key_slots` row, rejecting any slot that
-/// lacks the mandatory [`FACTOR_KEYFILE`] bit with [`VaultError::AuthenticationFailed`].
+/// Constructs canonical Associated Data (`coyote:v1:cnsa2:slot-dek-aad:`) for a `vault_key_slots`
+/// row, binding `version`, `slot_id`, `factor_mask`, canonical 28-byte `params`, optional YubiKey
+/// challenge/config, and `identity_commitment` while rejecting any slot lacking [`FACTOR_KEYFILE`].
+///
+/// # Arguments
+///
+/// * `binding` - [`SlotBinding`] referencing all public/header columns bound to this unlock slot.
+///
+/// # Returns
+///
+/// Returns the canonical Associated Data `Vec<u8>`, or [`VaultError::AuthenticationFailed`] /
+/// [`VaultError::HardwareKey`] if [`FACTOR_KEYFILE`] is missing, unknown bits are set, or YubiKey
+/// presence mismatches [`FACTOR_YUBIKEY`].
 pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
     if binding.factor_mask & FACTOR_KEYFILE == 0
         || binding.factor_mask & !(FACTOR_KEYFILE | FACTOR_YUBIKEY) != 0
@@ -742,7 +1178,19 @@ pub fn slot_dek_aad(binding: &SlotBinding<'_>) -> Result<Vec<u8>, VaultError> {
     Ok(aad)
 }
 
-/// Wraps the local `DEK` under a slot's `KEK` and full [`SlotBinding`] AAD.
+/// Wraps the 32-byte local `DEK` under a slot's `KEK` using a single-use `HKDF-SHA384` +
+/// `AES-256-GCM` subkey (`coyote:v1:cnsa2:slot-dek-wrap-subkey`) and full [`SlotBinding`] AAD.
+///
+/// # Arguments
+///
+/// * `kek` - Derived 32-byte slot Key Encryption Key ([`LockedKey`]).
+/// * `dek` - 32-byte vault Data Encryption Key ([`LockedKey`]) to wrap.
+/// * `binding` - [`SlotBinding`] columns authenticated in `AES-256-GCM` Associated Data.
+///
+/// # Returns
+///
+/// Returns [`DerivedAeadEnvelope`] containing the 48-byte (`32 + 16`) wrapped `DEK`, or a
+/// [`VaultError`] if [`slot_dek_aad`], CSPRNG generation, or AEAD sealing fails.
 pub fn wrap_slot_dek(
     kek: &LockedKey,
     dek: &LockedKey,
@@ -757,7 +1205,20 @@ pub fn wrap_slot_dek(
     )
 }
 
-/// Unwraps the local `DEK` from a `vault_key_slots` row into a page-pinned [`LockedKey`].
+/// Enforces exact `48`-byte (`32 + 16`) ciphertext length pre-AEAD, authenticates [`SlotBinding`]
+/// AAD under `kek`, and unwraps the 32-byte local `DEK` directly into a page-pinned [`LockedKey`].
+///
+/// # Arguments
+///
+/// * `kek` - Candidate 32-byte slot Key Encryption Key ([`LockedKey`]).
+/// * `envelope` - Wrapped `DEK` [`DerivedAeadEnvelope`] from `vault_key_slots`.
+/// * `binding` - [`SlotBinding`] columns expected by this unlock slot.
+///
+/// # Returns
+///
+/// Returns the unlocked 32-byte page-pinned `DEK` ([`LockedKey`]), or
+/// [`VaultError::AuthenticationFailed`] / [`VaultError::MemoryLock`] on wrong password/factors,
+/// tampered slot columns, or page-lock failure.
 pub fn unwrap_slot_dek(
     kek: &LockedKey,
     envelope: &DerivedAeadEnvelope,
@@ -792,6 +1253,17 @@ pub struct SlotMetadata {
 }
 
 impl std::fmt::Debug for SlotMetadata {
+    /// Formats [`SlotMetadata`] preserving `slot_id` while redacting `label` and `created_at_unix`
+    /// as `"[REDACTED]"`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`SlotMetadata`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SlotMetadata")
@@ -827,6 +1299,16 @@ pub struct VaultRuntimeIndex {
 }
 
 impl Zeroize for VaultRuntimeIndex {
+    /// Scrubs all item counts, HLC watermarks, `BTreeMap` folder HLC floors, and packed Base64
+    /// chaff/folder/attachment topology strings in [`VaultRuntimeIndex`].
+    ///
+    /// # Arguments
+    ///
+    /// * `&mut self` - Mutable [`VaultRuntimeIndex`] to zeroize in place.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()` after overwriting all scalar, string, and map values.
     fn zeroize(&mut self) {
         self.non_chaff_rows.zeroize();
         self.total_real_items.zeroize();
@@ -848,6 +1330,16 @@ impl Zeroize for VaultRuntimeIndex {
 impl ZeroizeOnDrop for VaultRuntimeIndex {}
 
 impl Drop for VaultRuntimeIndex {
+    /// Automatically invokes [`Zeroize::zeroize`] when a [`VaultRuntimeIndex`] is dropped so
+    /// decrypted vault topology and item counts do not linger on the heap after locking.
+    ///
+    /// # Arguments
+    ///
+    /// * `&mut self` - The [`VaultRuntimeIndex`] being dropped.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()`.
     fn drop(&mut self) {
         self.zeroize();
     }
@@ -869,6 +1361,17 @@ pub struct SlotsManifest {
 }
 
 impl std::fmt::Debug for SlotsManifest {
+    /// Formats [`SlotsManifest`] exposing only `version` and `slot_count` while omitting
+    /// `recovery_seed`, slot labels, sync keys, security posture, and runtime topology.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`SlotsManifest`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SlotsManifest")
@@ -878,7 +1381,19 @@ impl std::fmt::Debug for SlotsManifest {
     }
 }
 
-/// Builds the AAD binding `SlotsManifest` to the vault identity commitment and exact `vault_key_slots` table digest.
+/// Builds the `AES-256-GCM` Associated Data (`coyote:v1:cnsa2:slots-manifest-aad:`) binding
+/// [`SlotsManifest`] to `version`, the 48-byte `identity_commitment`, and the 48-byte `SHA-384`
+/// digest over every row in `vault_key_slots` (`all_slots_sha384`).
+///
+/// # Arguments
+///
+/// * `version` - Vault schema format version.
+/// * `identity_commitment` - 48-byte `vault_header` identity commitment.
+/// * `all_slots_sha384` - 48-byte `SHA-384` digest over all `vault_key_slots` rows.
+///
+/// # Returns
+///
+/// Returns the canonical Associated Data `Vec<u8>`.
 pub fn slots_manifest_aad(
     version: u32,
     identity_commitment: &[u8; 48],
@@ -892,7 +1407,22 @@ pub fn slots_manifest_aad(
     aad
 }
 
-/// Pads [`SlotsManifest`] to a 512-byte boundary and seals it under `DEK`.
+/// Serializes [`SlotsManifest`] to JSON in a zeroizing buffer, applies ISO/IEC 7816-4 `512`-byte
+/// block padding capped at [`MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES`] (`16 MiB`), and encrypts it under
+/// `dek` (`coyote:v1:cnsa2:slots-manifest-subkey`) and [`slots_manifest_aad`].
+///
+/// # Arguments
+///
+/// * `dek` - Vault Data Encryption Key ([`LockedKey`]).
+/// * `version` - Vault schema format version bound into AAD.
+/// * `manifest` - [`SlotsManifest`] to serialize, pad, and seal.
+/// * `identity_commitment` - 48-byte `vault_header` identity commitment.
+/// * `all_slots_sha384` - 48-byte `SHA-384` digest over all `vault_key_slots` rows.
+///
+/// # Returns
+///
+/// Returns [`DerivedAeadEnvelope`] for `vault_header.wrapped_slots_manifest`, or a [`VaultError`]
+/// on serialization, size-ceiling, CSPRNG, or AEAD failure.
 pub fn wrap_slots_manifest(
     dek: &LockedKey,
     version: u32,
@@ -911,7 +1441,23 @@ pub fn wrap_slots_manifest(
     )
 }
 
-/// Decrypts, unpads, and deserializes [`SlotsManifest`], verifying the `vault_key_slots` table digest.
+/// Verifies pre-AEAD 512-byte padding and [`MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES`] bounds,
+/// authenticates `all_slots_sha384` and `identity_commitment` via `AES-256-GCM` under `dek`, strips
+/// block padding, and deserializes [`SlotsManifest`].
+///
+/// # Arguments
+///
+/// * `dek` - Unlocked vault Data Encryption Key ([`LockedKey`]).
+/// * `envelope` - Wrapped [`SlotsManifest`] [`DerivedAeadEnvelope`] from `vault_header`.
+/// * `version` - Expected vault schema format version.
+/// * `identity_commitment` - 48-byte `vault_header` identity commitment.
+/// * `all_slots_sha384` - 48-byte `SHA-384` digest computed over `vault_key_slots` (detecting
+///   unauthorized slot insertion or deletion).
+///
+/// # Returns
+///
+/// Returns the authenticated [`SlotsManifest`], or [`VaultError::AuthenticationFailed`] if bounds,
+/// `AES-256-GCM` authentication, unpadding, or JSON deserialization fail.
 pub fn unwrap_slots_manifest(
     dek: &LockedKey,
     envelope: &DerivedAeadEnvelope,

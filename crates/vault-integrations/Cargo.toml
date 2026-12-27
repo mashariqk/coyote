@@ -4,11 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/coyote-vault-integrations"
 rust-version.workspace = true
 readme = "../../README.md"
 description = "Open-core breach intelligence, offline HIBP raw-dump engine, and email alias providers for Coyote Vault"
 keywords = ["password-manager", "hibp", "simplelogin", "privacy", "security"]
 categories = ["authentication", "cryptography"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 coyote-vault-core = { path = "../vault-core", version = "0.2.7" }

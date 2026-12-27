@@ -14,7 +14,11 @@
 //!   outer stream cipher + `HMAC-SHA256` header MAC & `HmacBlockStream` + `GZip` compression +
 //!   `ChaCha20` `InnerRandomStreamID = 3` protected XML values and binary attachment slots).
 //! - Output files are written atomically via a private `0600` sibling `.part` file, `fsync`ed, and
-//!   renamed into place only after refusing to overwrite existing files.
+//!   published strictly via create-if-absent `fs::hard_link` (falling back to exclusive `create_new`
+//!   on non-hardlink filesystems like FAT/exFAT) across macOS, Windows, and Linux so an export can
+//!   never overwrite an existing file or expose a partially written archive.
+//! - CSV exports neutralize OWASP spreadsheet-formula prefixes on descriptive text columns while
+//!   preserving credential columns (`password`, `totp`) byte-exact and disclosing all omissions.
 
 use std::{
     collections::BTreeMap,
@@ -51,36 +55,57 @@ use crate::{
     protocol::{ExportFormat, ExportVaultReportView},
 };
 
+/// Primary 4-byte KeePass file magic signature (`0x9AA2D903` little-endian).
 const KDBX_SIG_PRIMARY: [u8; 4] = [0x03, 0xD9, 0xA2, 0x9A];
+/// Secondary 4-byte KeePass 2.x / KDBX 4.x magic signature (`0xB54BFB67` little-endian).
 const KDBX_SIG_SECONDARY: [u8; 4] = [0x67, 0xFB, 0x4B, 0xB5];
+/// KDBX 4.0 minor format version written to the outer header.
 const KDBX4_MINOR_VERSION: u16 = 0;
+/// KDBX 4.0 major format version written to the outer header.
 const KDBX4_MAJOR_VERSION: u16 = 4;
+/// Standard 16-byte KDBX cipher UUID selecting outer `ChaCha20` (`RFC 7539` 12-byte nonce).
 const CIPHER_UUID_CHACHA20: [u8; 16] = [
     0xD6, 0x03, 0x8A, 0x2B, 0x8B, 0x6F, 0x4C, 0xB5, 0xA5, 0x24, 0x33, 0x9A, 0x31, 0xDB, 0xB5, 0x9A,
 ];
+/// Standard 16-byte KDBX 4.0 KDF UUID selecting `Argon2id`.
 const KDF_UUID_ARGON2ID: [u8; 16] = [
     0x9E, 0x29, 0x8B, 0x19, 0x56, 0xDB, 0x47, 0x73, 0xB2, 0x3D, 0xFC, 0x3E, 0xC6, 0xF0, 0xA1, 0xE6,
 ];
+/// Production Argon2id memory cost (`64 MiB`) used for portable cross-client KDBX 4.0 exports.
 const KDBX_PROD_ARGON2_M_COST_KIB: u32 = 65_536; // 64 MiB for cross-platform KDBX 4.0 portability
+/// Production Argon2id iteration count (`3`) for KDBX 4.0 exports.
 const KDBX_PROD_ARGON2_T_COST: u32 = 3;
+/// Production Argon2id lane parallelism (`4`) for KDBX 4.0 exports.
 const KDBX_PROD_ARGON2_P_COST: u32 = 4;
+/// KDBX 4.0 `HmacBlockStream` chunk size (`1 MiB`).
 const KDBX_HMAC_BLOCK_SIZE: usize = 1024 * 1024;
+/// Seconds elapsed between `0001-01-01T00:00:00Z` and `1970-01-01T00:00:00Z` for KDBX 4.0 binary timestamps.
 const KDBX_EPOCH_UNIX_OFFSET_SECS: i64 = 62_135_596_800; // Seconds from 0001-01-01T00:00:00Z to 1970-01-01T00:00:00Z
+/// Minimum Unicode scalar character length (`12`) required for a `.kdbx` export archive passphrase.
 const MIN_KDBX_EXPORT_PASSWORD_CHARS: usize = 12;
+/// Maximum UTF-8 byte length (`1 MiB`) accepted for a `.kdbx` export archive passphrase.
 const MAX_KDBX_EXPORT_PASSWORD_BYTES: usize = 1024 * 1024;
 
+/// HMAC-SHA256 alias used for KDBX 4.0 outer-header MACs and `HmacBlockStream` authentication.
 type HmacSha256 = Hmac<Sha256>;
 
 /// Options controlling a full-vault export run.
 pub struct ExportVaultOptions<'a> {
+    /// Target archive format (`OnePux`, `Kdbx`, or `Csv`).
     pub format: ExportFormat,
+    /// Validated destination file path that must not already exist on disk.
     pub out_path: &'a Path,
+    /// Required passphrase for encrypted `.kdbx` exports (must be `None` / empty for `.1pux` and `.csv`).
     pub kdbx_password: Option<&'a str>,
+    /// Server Argon2id KDF parameters (switches `.kdbx` export to minimal test cost only in test fixtures).
     pub kdf_params: &'a KdfParams,
+    /// Whether soft-deleted items and files currently in Trash should be included in the export.
     pub include_trashed: bool,
+    /// Current Unix timestamp in seconds recorded into archive metadata and `SlotsManifest`.
     pub now_unix: i64,
 }
 
+/// Zeroizing in-memory export payload paired with item/file/folder counts and CSV disclosure metrics.
 struct EncodedExport {
     bytes: Zeroizing<Vec<u8>>,
     exported_items: usize,
@@ -98,9 +123,19 @@ struct CsvDisclosures {
     formula_like_secret_cells: usize,
 }
 
+/// Drop-safe wrapper around `serde_json::Value` that recursively zeroizes all heap strings and
+/// object keys when dropped.
 struct ZeroizingJsonValue(Value);
 
 impl ZeroizingJsonValue {
+    /// Recursively zeroizes every string value and object key inside a `serde_json::Value` tree in
+    /// place.
+    ///
+    /// # Arguments
+    /// * `value` - Mutable JSON value node whose string and map allocations are scrubbed.
+    ///
+    /// # Returns
+    /// `()` after overwriting all string buffers and resetting scalar primitives to `Value::Null`.
     fn scrub(value: &mut Value) {
         match value {
             Value::String(text) => text.zeroize(),
@@ -121,6 +156,13 @@ impl ZeroizingJsonValue {
 }
 
 impl Drop for ZeroizingJsonValue {
+    /// Scrubs the wrapped `serde_json::Value` tree when `ZeroizingJsonValue` goes out of scope.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `()` after recursively zeroizing the JSON value.
     fn drop(&mut self) {
         Self::scrub(&mut self.0);
     }
@@ -131,6 +173,13 @@ impl Drop for ZeroizingJsonValue {
 struct ZeroizingBuckets(BTreeMap<OnePuxBucket, Vec<Value>>);
 
 impl Drop for ZeroizingBuckets {
+    /// Scrubs every staged 1PUX JSON item across all folder buckets when dropped.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `()` after zeroizing every remaining JSON tree.
     fn drop(&mut self) {
         for (_, items) in std::mem::take(&mut self.0) {
             for mut item in items {
@@ -140,8 +189,18 @@ impl Drop for ZeroizingBuckets {
     }
 }
 
-/// Exports the unlocked [`Vault`] to `options.out_path` in the requested [`ExportFormat`], writes
-/// the archive atomically with `0600` permissions, and records `last_export_at_unix` in `SlotsManifest`.
+/// Exports the unlocked `Vault` to `options.out_path` in the requested `ExportFormat`, publishes
+/// the archive atomically with `0600` permissions without overwriting existing files, and records
+/// `last_export_at_unix` in `SlotsManifest`.
+///
+/// # Arguments
+/// * `vault` - Mutable unlocked `Vault` from which items, folders, and files are streamed.
+/// * `options` - `ExportVaultOptions` specifying format, destination path, optional `.kdbx`
+///   passphrase, KDF parameters, trash inclusion, and Unix timestamp.
+///
+/// # Returns
+/// `Ok(ExportVaultReportView)` summarizing exported counts, encryption posture, and CSV disclosures,
+/// or a `VaultError` if path/extension/password checks, record decryption, or atomic output fail.
 pub fn export_vault_to_path(
     vault: &mut Vault,
     options: ExportVaultOptions<'_>,
@@ -211,7 +270,15 @@ pub fn export_vault_to_path(
     })
 }
 
-/// Validates that `path` ends with the exact file extension required for `format`.
+/// Validates that `path` ends with the exact case-insensitive file extension required for `format`
+/// (`.1pux`, `.kdbx`, or `.csv`).
+///
+/// # Arguments
+/// * `path` - Destination filesystem path chosen for the export.
+/// * `format` - Requested `ExportFormat` variant.
+///
+/// # Returns
+/// `Ok(())` when the extension matches `format.extension()`, or `VaultError::Crypto` otherwise.
 pub fn validate_export_extension(path: &Path, format: ExportFormat) -> Result<(), VaultError> {
     let expected = format.extension();
     let matches = path
@@ -228,6 +295,16 @@ pub fn validate_export_extension(path: &Path, format: ExportFormat) -> Result<()
     Ok(())
 }
 
+/// Enforces that a KeePass `.kdbx` export archive passphrase has at least `12` non-whitespace
+/// Unicode scalar characters, does not exceed `1 MiB`, and contains no control or bidirectional
+/// override characters.
+///
+/// # Arguments
+/// * `password` - Candidate `.kdbx` export passphrase.
+///
+/// # Returns
+/// `Ok(())` when `password` meets all strength and hygiene bounds, or `VaultError::Crypto`
+/// otherwise.
 pub fn validate_kdbx_export_password(password: &str) -> Result<(), VaultError> {
     // The archive leaves Coyote's protection entirely, so its password is the only thing between
     // an attacker holding the file and every secret in it. Require a real passphrase.
@@ -245,6 +322,17 @@ pub fn validate_kdbx_export_password(password: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Stages `bytes` into a private `0600` `.part` sibling file, `fsync`s it, and publishes it to
+/// `dest_path` via `fs::hard_link` (with an exclusive `create_new` fallback on filesystems without
+/// hard links) so an export never overwrites an existing file or exposes a half-written archive.
+///
+/// # Arguments
+/// * `dest_path` - Final export file path that must not already exist.
+/// * `bytes` - Complete serialized archive or CSV byte slice to write.
+///
+/// # Returns
+/// `Ok(())` once `dest_path` is durably published, or a `VaultError` if `dest_path` exists, the
+/// parent directory is missing, CSPRNG fails, or disk I/O fails.
 fn write_atomic_export_file(dest_path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     if dest_path.symlink_metadata().is_ok() {
         return Err(VaultError::Crypto("refusing to overwrite an existing path"));
@@ -319,7 +407,14 @@ fn write_atomic_export_file(dest_path: &Path, bytes: &[u8]) -> Result<(), VaultE
     }
 }
 
-/// Opens `path` with `create_new` (fails if it exists) and `0600` permissions on Unix.
+/// Opens `path` exclusively with `create_new(true)` (failing if it already exists) and `0600`
+/// permissions on Unix.
+///
+/// # Arguments
+/// * `path` - New file path to create exclusively for writing.
+///
+/// # Returns
+/// `Ok(fs::File)` opened for writing, or `VaultError::Io` if `path` already exists or open fails.
 fn private_create_new(path: &Path) -> Result<fs::File, VaultError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -331,6 +426,8 @@ fn private_create_new(path: &Path) -> Result<fs::File, VaultError> {
     Ok(options.open(path)?)
 }
 
+/// Deterministically sorted folder maps, item summaries, item attachments, and standalone file
+/// metadata gathered prior to streaming full decrypted records during an export.
 struct CollectedStructure {
     personal_folders: BTreeMap<Uuid, String>,
     shared_folders: BTreeMap<Uuid, String>,
@@ -339,6 +436,17 @@ struct CollectedStructure {
     standalone_files: Vec<FileSummary>,
 }
 
+/// Collects and deterministically sorts personal folders, shared folders, item summaries, and
+/// attached/standalone file summaries from `vault`, filtering out trashed entries unless
+/// `include_trashed` is `true`.
+///
+/// # Arguments
+/// * `vault` - Unlocked `Vault` queried for folder, item, and file metadata summaries.
+/// * `include_trashed` - Whether soft-deleted items and files should be retained.
+///
+/// # Returns
+/// `Ok(CollectedStructure)` ready for format-specific streaming export, or a `VaultError` if
+/// reading vault summaries fails.
 fn collect_vault_structure(
     vault: &Vault,
     include_trashed: bool,
@@ -401,11 +509,14 @@ fn collect_vault_structure(
 // 1. 1Password (.1pux) ZIP/JSON Exporter
 // ============================================================================
 
+/// Minimal pure-Rust PKZIP archive writer storing all local file payloads and central directory
+/// bytes inside a `Zeroizing<Vec<u8>>` buffer for `.1pux` export generation.
 struct ZipFileBuilder {
     buffer: Zeroizing<Vec<u8>>,
     central_records: Vec<CentralRecord>,
 }
 
+/// Central-directory entry metadata tracked by `ZipFileBuilder` for each written ZIP member.
 struct CentralRecord {
     name: Zeroizing<String>,
     method: u16,
@@ -416,6 +527,13 @@ struct CentralRecord {
 }
 
 impl ZipFileBuilder {
+    /// Creates an empty `ZipFileBuilder` backed by a zeroizing byte vector.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// A new empty `ZipFileBuilder`.
     fn new() -> Self {
         Self {
             buffer: Zeroizing::new(Vec::new()),
@@ -423,6 +541,16 @@ impl ZipFileBuilder {
         }
     }
 
+    /// Compresses `data` with raw Deflate (falling back to `STORE` when incompressible), appends a
+    /// PKZIP Local File Header + payload for `name`, and records its `CentralRecord`.
+    ///
+    /// # Arguments
+    /// * `name` - UTF-8 relative entry path inside the `.1pux` ZIP archive.
+    /// * `data` - Uncompressed entry bytes to CRC32-hash and Deflate-compress.
+    ///
+    /// # Returns
+    /// `Ok(())` once appended to the zeroizing ZIP buffer, or a `VaultError` if entry/archive size
+    /// exceeds standard 32-bit PKZIP bounds (`4 GiB`) or Deflate encoding fails.
     fn add_deflated_file(&mut self, name: &str, data: &[u8]) -> Result<(), VaultError> {
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len()).map_err(|_| VaultError::Serialization)?;
@@ -476,6 +604,15 @@ impl ZipFileBuilder {
         Ok(())
     }
 
+    /// Appends all PKZIP Central Directory headers (`0600` Unix mode) and the End of Central
+    /// Directory record, returning the completed zeroizing `.1pux` ZIP archive bytes.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<Vec<u8>>)` containing the finalized ZIP archive, or a `VaultError` if the
+    /// archive exceeds `65,535` entries or the `4 GiB` standard PKZIP offset ceiling.
     fn finish(mut self) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         let entry_count = u16::try_from(self.central_records.len())
             .map_err(|_| VaultError::Crypto("export archive exceeds 65,535 ZIP entry limit"))?;
@@ -531,6 +668,7 @@ impl ZipFileBuilder {
     }
 }
 
+/// Logical 1PUX vault bucket grouping root items, personal folders, and shared folders.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum OnePuxBucket {
     PersonalRoot,
@@ -538,6 +676,17 @@ enum OnePuxBucket {
     SharedFolder(Uuid),
 }
 
+/// Streams items, attachments, standalone files, and folder definitions from `vault` into a
+/// 1Password-compatible `.1pux` ZIP archive (`export.attributes`, `export.data`, and `files/*`).
+///
+/// # Arguments
+/// * `vault` - Unlocked `Vault` supplying decrypted records and attachment bytes.
+/// * `include_trashed` - Whether trashed items and files are included with `"state": "trashed"`.
+/// * `now_unix` - Unix timestamp in seconds written to `export.attributes`.
+///
+/// # Returns
+/// `Ok(EncodedExport)` holding the zeroizing `.1pux` archive bytes and exported counts, or a
+/// `VaultError` if reading records/files, JSON serialization, or ZIP assembly fails.
 fn build_one_pux_archive(
     vault: &Vault,
     include_trashed: bool,
@@ -744,6 +893,16 @@ fn build_one_pux_archive(
     })
 }
 
+/// Converts a single decrypted `VaultRecord` and its staged attachment descriptors into a 1PUX
+/// item JSON object matching 1Password's category and section schema.
+///
+/// # Arguments
+/// * `item_id` - Vault item UUID.
+/// * `record` - Decrypted `VaultRecord` being serialized.
+/// * `attachments` - Slice of `(document_id, sanitized_filename, byte_len)` tuples already added to `files/`.
+///
+/// # Returns
+/// A `serde_json::Value` representing one 1PUX item entry.
 fn one_pux_item_value(
     item_id: &Uuid,
     record: &VaultRecord,
@@ -1074,6 +1233,9 @@ fn one_pux_item_value(
 // 2. KeePass (.kdbx) v4.0 Encrypted Database Exporter
 // ============================================================================
 
+/// Streaming KDBX 4.0 XML builder that masks protected string fields under `InnerRandomStreamID = 3`
+/// (`ChaCha20` over `SHA-512(inner_stream_key)`) and deduplicates binary attachment slots inside
+/// zeroizing buffers.
 struct KdbxXmlWriter {
     xml: Zeroizing<String>,
     inner_cipher: ChaCha20,
@@ -1081,6 +1243,15 @@ struct KdbxXmlWriter {
 }
 
 impl KdbxXmlWriter {
+    /// Initializes a `KdbxXmlWriter` deriving its inner `ChaCha20` key (`[..32]`) and 12-byte
+    /// nonce (`[32..44]`) from `SHA-512(inner_stream_key)` per the KDBX 4.0 specification.
+    ///
+    /// # Arguments
+    /// * `inner_stream_key` - 64-byte CSPRNG inner stream seed written to Inner Header TLV ID `2`.
+    ///
+    /// # Returns
+    /// `Ok(KdbxXmlWriter)` with an empty zeroizing XML buffer and initialized `ChaCha20` stream
+    /// cipher, or `VaultError::Crypto` if digest slicing fails.
     fn new(inner_stream_key: &[u8; 64]) -> Result<Self, VaultError> {
         let mut digest = Zeroizing::new([0u8; 64]);
         digest.copy_from_slice(Sha512::digest(inner_stream_key).as_slice());
@@ -1102,10 +1273,25 @@ impl KdbxXmlWriter {
         })
     }
 
+    /// Appends trusted static XML markup directly to the zeroizing XML buffer without escaping.
+    ///
+    /// # Arguments
+    /// * `raw` - Trusted static XML tag or Base64 fragment.
+    ///
+    /// # Returns
+    /// `()` after appending `raw` to `self.xml`.
     fn push_raw(&mut self, raw: &str) {
         self.xml.push_str(raw);
     }
 
+    /// Appends `value` to the XML buffer while escaping `&`, `<`, `>`, `"`, and `'` and stripping
+    /// disallowed XML 1.0 control characters (preserving `\n` and `\t`).
+    ///
+    /// # Arguments
+    /// * `value` - Untrusted user text to XML-escape.
+    ///
+    /// # Returns
+    /// `()` after appending escaped XML character data to `self.xml`.
     fn push_escaped(&mut self, value: &str) {
         for ch in value.chars() {
             match ch {
@@ -1121,6 +1307,16 @@ impl KdbxXmlWriter {
         }
     }
 
+    /// Writes a `<String><Key>...</Key><Value>...</Value></String>` element, advancing the inner
+    /// `ChaCha20` stream cipher and marking `Protected="True"` Base64 output when `protected` is `true`.
+    ///
+    /// # Arguments
+    /// * `key` - Entry string field key name (XML-escaped).
+    /// * `value` - Entry string field value (ChaCha20-masked if `protected`, XML-escaped otherwise).
+    /// * `protected` - `true` for secret fields (passwords, TOTP, CVV, PIN, private keys, hidden custom fields).
+    ///
+    /// # Returns
+    /// `()` after writing the `<String>` XML node.
     fn write_string_field(&mut self, key: &str, value: &str, protected: bool) {
         self.xml.push_str("<String><Key>");
         self.push_escaped(key);
@@ -1138,6 +1334,14 @@ impl KdbxXmlWriter {
         }
     }
 
+    /// Deduplicates `bytes` into the KDBX 4.0 inner-header binary attachment table and returns its
+    /// zero-based `Ref` index.
+    ///
+    /// # Arguments
+    /// * `bytes` - Zeroizing decrypted attachment payload.
+    ///
+    /// # Returns
+    /// Zero-based inner-header binary slot index referencing `bytes`.
     fn intern_binary(&mut self, bytes: Zeroizing<Vec<u8>>) -> usize {
         if let Some(existing) = self
             .binaries
@@ -1152,12 +1356,34 @@ impl KdbxXmlWriter {
     }
 }
 
+/// Encodes a Unix timestamp in seconds into KDBX 4.0's Base64 little-endian `i64` seconds since
+/// `0001-01-01T00:00:00Z`.
+///
+/// # Arguments
+/// * `unix_secs` - Unix epoch timestamp in seconds (clamped at `0` for pre-1970 values).
+///
+/// # Returns
+/// Standard Base64-encoded 8-byte little-endian KDBX 4.0 timestamp string.
 fn kdbx4_timestamp_base64(unix_secs: i64) -> String {
     let clamped = unix_secs.max(0);
     let kdbx_secs = clamped.saturating_add(KDBX_EPOCH_UNIX_OFFSET_SECS);
     STANDARD.encode(kdbx_secs.to_le_bytes())
 }
 
+/// Builds a complete encrypted KDBX 4.0 database (`Argon2id` KDF, `ChaCha20` outer cipher,
+/// `HMAC-SHA256` header MAC + `HmacBlockStream`, `GZip` payload compression, and `ChaCha20`
+/// inner-stream protected values/attachments) from `vault`.
+///
+/// # Arguments
+/// * `vault` - Unlocked `Vault` from which items, folders, and attachments are streamed.
+/// * `password` - Validated `.kdbx` archive passphrase (`>= 12` chars).
+/// * `server_kdf_params` - Daemon KDF parameters (selects test memory cost only when `MIN_TEST_M_COST_KIB`).
+/// * `include_trashed` - Whether trashed items and files are exported into a `Recycle Bin` group.
+/// * `now_unix` - Current Unix timestamp in seconds encoded into database/group `<Times>`.
+///
+/// # Returns
+/// `Ok(EncodedExport)` containing the zeroizing KDBX 4.0 ciphertext and counts, or a `VaultError`
+/// on CSPRNG, record read, GZip, Argon2id, or HMAC framing failure.
 fn build_kdbx4_archive(
     vault: &Vault,
     password: &str,
@@ -1467,6 +1693,15 @@ fn build_kdbx4_archive(
     })
 }
 
+/// Derives the 64-byte per-block KDBX 4.0 HMAC key `SHA-512(block_index_le || hmac_key_base)`
+/// (`u64::MAX` for the outer header MAC; `0..=N` for `HmacBlockStream` chunks).
+///
+/// # Arguments
+/// * `block_index` - Little-endian 64-bit block index (`u64::MAX` for outer header authentication).
+/// * `hmac_key_base` - 64-byte master HMAC seed derived from `master_seed` and `transformed_key`.
+///
+/// # Returns
+/// A `Zeroizing<[u8; 64]>` per-block HMAC-SHA256 key.
 fn kdbx4_block_hmac_key(block_index: u64, hmac_key_base: &[u8; 64]) -> Zeroizing<[u8; 64]> {
     let mut hasher = Sha512::new();
     hasher.update(block_index.to_le_bytes());
@@ -1476,6 +1711,18 @@ fn kdbx4_block_hmac_key(block_index: u64, hmac_key_base: &[u8; 64]) -> Zeroizing
     out
 }
 
+/// Appends one authenticated KDBX 4.0 `HmacBlockStream` frame
+/// (`hmac_sha256[32] || block_len_le[4] || block_bytes`) to `out`.
+///
+/// # Arguments
+/// * `out` - Destination KDBX 4.0 output buffer.
+/// * `block_index` - Monotonic zero-based block counter authenticated inside the block MAC.
+/// * `block_bytes` - Encrypted payload chunk (`<= 1 MiB`, or empty `&[]` for the terminal EOF block).
+/// * `hmac_key_base` - 64-byte master HMAC key seed.
+///
+/// # Returns
+/// `Ok(())` once the authenticated block is appended, or `VaultError::Serialization` /
+/// `VaultError::Crypto` if `block_bytes` exceeds `u32::MAX` or HMAC initialization fails.
 fn write_kdbx4_hmac_block(
     out: &mut Vec<u8>,
     block_index: u64,
@@ -1496,6 +1743,16 @@ fn write_kdbx4_hmac_block(
     Ok(())
 }
 
+/// Appends a KDBX 4.0 outer- or inner-header TLV record (`field_id: u8 || len_le: u32 || payload`)
+/// to `out`.
+///
+/// # Arguments
+/// * `out` - Header byte vector receiving the TLV field.
+/// * `field_id` - KDBX 4.0 header field identifier (`0` marks `EndOfHeader`).
+/// * `payload` - Raw TLV field body bytes.
+///
+/// # Returns
+/// `Ok(())` once written, or `VaultError::Serialization` if `payload.len()` overflows `u32`.
 fn write_kdbx4_tlv(out: &mut Vec<u8>, field_id: u8, payload: &[u8]) -> Result<(), VaultError> {
     let len = u32::try_from(payload.len()).map_err(|_| VaultError::Serialization)?;
     out.push(field_id);
@@ -1504,6 +1761,17 @@ fn write_kdbx4_tlv(out: &mut Vec<u8>, field_id: u8, payload: &[u8]) -> Result<()
     Ok(())
 }
 
+/// Encodes a KDBX 4.0 `VariantDictionary` v1.0 (`0x0100`) configuring `Argon2id` v0x13 with `salt`,
+/// memory cost `m_cost_kib * 1024`, iterations `t_cost`, and parallelism `p_cost`.
+///
+/// # Arguments
+/// * `salt` - 32-byte random Argon2id salt (`"S"`).
+/// * `m_cost_kib` - Memory cost in KiB converted to bytes (`"M"`).
+/// * `t_cost` - Argon2id time/iteration count (`"I"`).
+/// * `p_cost` - Argon2id parallelism lane count (`"P"`).
+///
+/// # Returns
+/// A `Zeroizing<Vec<u8>>` containing the serialized KDBX `VariantDictionary`.
 fn encode_kdbx4_argon2id_dict(
     salt: &[u8; 32],
     m_cost_kib: u32,
@@ -1523,8 +1791,20 @@ fn encode_kdbx4_argon2id_dict(
     dict
 }
 
+/// Alias of `KDF_UUID_ARGON2ID` written as the `$UUID` entry inside KDBX 4.0 `VariantDictionary`.
 const KDBX_UUID_BYTES_ARGON2ID: [u8; 16] = KDF_UUID_ARGON2ID;
 
+/// Appends one typed key-value entry (`value_type || key_len_le || key || val_len_le || val`) to a
+/// KDBX 4.0 `VariantDictionary` buffer.
+///
+/// # Arguments
+/// * `dict` - Mutable `VariantDictionary` byte vector.
+/// * `value_type` - KDBX `VariantDictionary` type tag (`0x04` `UInt32`, `0x05` `UInt64`, `0x42` `ByteArray`).
+/// * `key` - ASCII dictionary parameter key (e.g. `"$UUID"`, `"S"`, `"M"`, `"I"`, `"P"`, `"V"`).
+/// * `val` - Little-endian encoded value bytes.
+///
+/// # Returns
+/// `()` after appending the serialized entry to `dict`.
 fn push_vd_entry(dict: &mut Vec<u8>, value_type: u8, key: &str, val: &[u8]) {
     dict.push(value_type);
     dict.extend_from_slice(&(key.len() as u32).to_le_bytes());
@@ -1533,6 +1813,16 @@ fn push_vd_entry(dict: &mut Vec<u8>, value_type: u8, key: &str, val: &[u8]) {
     dict.extend_from_slice(val);
 }
 
+/// Emits a KDBX 4.0 `<Times>...</Times>` XML block encoding creation, modification, access, and
+/// optional expiry timestamps in Base64 binary seconds.
+///
+/// # Arguments
+/// * `writer` - Target `KdbxXmlWriter`.
+/// * `updated_unix` - Item/group/file modification Unix timestamp in seconds.
+/// * `expires_unix` - Optional expiration Unix timestamp in seconds (sets `<Expires>True</Expires>`).
+///
+/// # Returns
+/// `()` after appending the `<Times>` XML element.
 fn write_kdbx_times(writer: &mut KdbxXmlWriter, updated_unix: i64, expires_unix: Option<i64>) {
     let ts = kdbx4_timestamp_base64(updated_unix);
     writer.push_raw("<Times><CreationTime>");
@@ -1556,6 +1846,18 @@ fn write_kdbx_times(writer: &mut KdbxXmlWriter, updated_unix: i64, expires_unix:
     writer.push_raw("</LocationChanged></Times>");
 }
 
+/// Streams one item record and its attached files from `vault`, interns any binary attachments into
+/// `writer`, and emits its `<Entry>...</Entry>` XML block (including `<History>` snapshots).
+///
+/// # Arguments
+/// * `vault` - Unlocked `Vault` from which the item and attachments are decrypted.
+/// * `writer` - Mutable `KdbxXmlWriter` receiving XML and interned attachment blobs.
+/// * `summary` - `ItemSummary` identifying the item to export.
+/// * `attachments` - Optional list of `FileSummary` attachments belonging to `summary.id`.
+///
+/// # Returns
+/// `Ok(usize)` count of attachments exported for this item, or a `VaultError` if decrypting the
+/// item or any attachment fails.
 fn write_kdbx_item_entry(
     vault: &Vault,
     writer: &mut KdbxXmlWriter,
@@ -1578,6 +1880,16 @@ fn write_kdbx_item_entry(
     Ok(exported_attachments)
 }
 
+/// Decrypts a standalone vault file, interns its payload into `writer`, and writes a dedicated
+/// KDBX `<Entry>` carrying the file's `<Binary>` reference, notes, and MIME type.
+///
+/// # Arguments
+/// * `vault` - Unlocked `Vault` supplying the decrypted standalone file bytes.
+/// * `writer` - Mutable `KdbxXmlWriter` receiving the `<Entry>` and binary attachment slot.
+/// * `file` - `FileSummary` metadata for the standalone file.
+///
+/// # Returns
+/// `Ok(())` once the standalone file entry is written, or a `VaultError` if `Vault::get_file` fails.
 fn write_kdbx_standalone_file_entry(
     vault: &Vault,
     writer: &mut KdbxXmlWriter,
@@ -1604,6 +1916,20 @@ fn write_kdbx_standalone_file_entry(
     Ok(())
 }
 
+/// Serializes a `VaultRecord` (standard login fields, typed `ItemDetails`, custom fields with
+/// collision-free key suffixes, binary references, and optional recursive `<History>` entries) as
+/// a KDBX 4.0 `<Entry>` XML element.
+///
+/// # Arguments
+/// * `writer` - Mutable `KdbxXmlWriter` receiving the `<Entry>` XML and ChaCha20-protected fields.
+/// * `item_id` - Vault item UUID encoded as Base64 `<UUID>`.
+/// * `record` - Decrypted `VaultRecord` (or historical snapshot) to serialize.
+/// * `binary_refs` - Slice of `(sanitized_filename, binary_slot_index)` attachment references.
+/// * `include_history` - `true` for the live entry to emit `<History>` snapshots; `false` inside
+///   recursive history snapshots.
+///
+/// # Returns
+/// `()` after writing the complete `<Entry>...</Entry>` block.
 fn write_kdbx_record_body(
     writer: &mut KdbxXmlWriter,
     item_id: &Uuid,
@@ -1773,8 +2099,20 @@ fn write_kdbx_record_body(
 // 3. RFC 4180 UTF-8 CSV Exporter
 // ============================================================================
 
+/// CRLF-terminated RFC 4180 column header row emitted at the top of `.csv` vault exports.
 const CSV_HEADER: &str = "folder,favorite,trashed,type,title,username,password,url,totp,notes,tags,type_details,custom_fields,updated_at_unix\r\n";
 
+/// Streams items from `vault` into a zeroizing RFC 4180 UTF-8 `.csv` table, neutralizing OWASP
+/// spreadsheet formula prefixes on descriptive text cells while preserving `password` and `totp`
+/// secret cells byte-exact and recording explicit disclosure counts.
+///
+/// # Arguments
+/// * `vault` - Unlocked `Vault` supplying decrypted item records.
+/// * `include_trashed` - Whether soft-deleted items are included (`trashed = 1`).
+///
+/// # Returns
+/// `Ok(EncodedExport)` holding the zeroizing UTF-8 CSV bytes and `CsvDisclosures`, or a
+/// `VaultError` if reading records or serializing typed details/custom fields fails.
 fn build_csv_export(vault: &Vault, include_trashed: bool) -> Result<EncodedExport, VaultError> {
     let structure = collect_vault_structure(vault, include_trashed)?;
     let mut csv = Zeroizing::new(String::with_capacity(8_192));
@@ -1904,8 +2242,15 @@ enum CsvCell {
     Secret,
 }
 
-/// Returns `true` if spreadsheet apps (Excel, Numbers, LibreOffice, Sheets) would evaluate a cell
-/// starting with this value as a formula (OWASP CSV-injection prefixes).
+/// Checks whether spreadsheet applications (Excel, Numbers, LibreOffice, Google Sheets) would
+/// interpret `value` as an active formula (OWASP CSV-injection leading characters `=`, `+`, `-`,
+/// `@`, `\t`, or `\r`).
+///
+/// # Arguments
+/// * `value` - Cell string slice to inspect.
+///
+/// # Returns
+/// `true` if `value` starts with an OWASP formula-triggering byte; `false` otherwise.
 fn is_spreadsheet_formula_prefix(value: &str) -> bool {
     matches!(
         value.as_bytes().first(),
@@ -1913,6 +2258,15 @@ fn is_spreadsheet_formula_prefix(value: &str) -> bool {
     )
 }
 
+/// Serializes `fields` into a compact JSON array string for the `custom_fields` CSV column,
+/// returning an empty string when `fields` is empty.
+///
+/// # Arguments
+/// * `fields` - Slice of `CustomField` entries attached to a `VaultRecord`.
+///
+/// # Returns
+/// `Ok(String)` containing serialized JSON (or `""` when empty), or `VaultError::Serialization` if
+/// JSON encoding fails.
 fn serialize_custom_fields_csv(fields: &[CustomField]) -> Result<String, VaultError> {
     if fields.is_empty() {
         return Ok(String::new());
@@ -1920,6 +2274,16 @@ fn serialize_custom_fields_csv(fields: &[CustomField]) -> Result<String, VaultEr
     serde_json::to_string(fields).map_err(|_| VaultError::Serialization)
 }
 
+/// Appends one RFC 4180 CSV field to `out`, enclosing `value` in double quotes and doubling
+/// embedded `"` characters whenever `value` contains commas, quotes, CR/LF newlines, or
+/// leading/trailing spaces.
+///
+/// # Arguments
+/// * `out` - Destination zeroizing CSV string buffer.
+/// * `value` - Raw or formula-neutralized cell text to format.
+///
+/// # Returns
+/// `()` after appending the formatted CSV cell to `out`.
 fn write_csv_field(out: &mut String, value: &str) {
     let needs_quotes = value.is_empty()
         || value.starts_with(' ')

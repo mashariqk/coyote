@@ -1,12 +1,19 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Post-quantum shared folders, epoch hash-chain anchors, and grant-bound sync envelopes.
+//! Post-quantum shared folders, reverse epoch hash-chain anchors, and grant-bound sync envelopes.
 //!
-//! Shared folders isolate folder encryption keys (`FEK`) inside 64 KiB page-locked allocations,
-//! authenticate membership grants with owner-bound `X25519` + `ML-KEM-1024` transcripts, and bind
-//! forward-compatible `object_bytes` capabilities across [`SharedEpochAnchor`], [`FolderMember`],
-//! [`FolderInviteEnvelope`], and [`SharedFolderSyncBundle`].
+//! Shared folders isolate each folder encryption key (`FEK`) inside a 64 KiB page-locked
+//! [`LockedKey`], track key rotations (`1..=1024`) against a reverse `SHA-384` epoch chain
+//! ([`SharedEpochAnchor`]), and authenticate per-recipient [`FolderKeyGrant`] invitations using an
+//! owner-bound `X25519` + `ML-KEM-1024` MAC transcript ([`folder_grant_transcript`]).
+//!
+//! To prevent multi-recipient key-confusion and grant-stripping attacks in blind-pool sync shards,
+//! [`SharedFolderSyncBundle`] binds a 32-byte `BLAKE3` `fek_commitment` (`"coyote.v2.key-commit"`)
+//! together with the `SHA-384` digest of all `recipient_grants` ([`grants_sha384`]) into the
+//! `XChaCha20-Poly1305` Associated Data ([`shared_sync_aad`]). Forward-compatible `object_bytes`
+//! sync block capabilities are carried and verified across [`SharedEpochAnchor`],
+//! [`FolderMember`], [`FolderInviteEnvelope`], and [`SharedFolderSyncBundle`].
 
 use std::fmt;
 
@@ -38,6 +45,17 @@ pub struct SharedEpochAnchor {
 }
 
 impl fmt::Debug for SharedEpochAnchor {
+    /// Formats [`SharedEpochAnchor`] with `token` redacted as `"[REDACTED]"` so reverse hash-chain
+    /// preimages never leak into debug output.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`SharedEpochAnchor`] being formatted.
+    /// * `formatter` - Destination [`fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SharedEpochAnchor")
@@ -48,7 +66,17 @@ impl fmt::Debug for SharedEpochAnchor {
 }
 
 impl SharedEpochAnchor {
-    /// Validates structural sanity and verifies this Coyote release supports `object_bytes`.
+    /// Validates that `object_bytes` is a power-of-two blind-sync block size supported by this
+    /// Coyote release.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`SharedEpochAnchor`] whose `object_bytes` hook is being checked.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` when `object_bytes` has a valid shape and is supported by this build, or
+    /// [`VaultError::AuthenticationFailed`] / [`VaultError::UpdateRequired`] otherwise.
     pub fn validate(&self) -> Result<(), VaultError> {
         if !crate::sync::is_valid_object_bytes_shape(self.object_bytes) {
             return Err(VaultError::AuthenticationFailed);
@@ -81,6 +109,17 @@ pub struct SharedFolderMeta {
 }
 
 impl fmt::Debug for SharedFolderMeta {
+    /// Formats [`SharedFolderMeta`] with `fek_base64` redacted as `"[REDACTED]"` while preserving
+    /// non-secret epoch and roster diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`SharedFolderMeta`] being formatted.
+    /// * `formatter` - Destination [`fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SharedFolderMeta")
@@ -116,6 +155,17 @@ pub struct FolderKeyGrant {
 }
 
 impl fmt::Debug for FolderKeyGrant {
+    /// Formats [`FolderKeyGrant`] with `fek_base64` redacted and secret epoch/MAC tokens omitted
+    /// via `finish_non_exhaustive`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`FolderKeyGrant`] being formatted.
+    /// * `formatter` - Destination [`fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FolderKeyGrant")
@@ -154,6 +204,18 @@ pub struct SharedFolderSyncBundle {
     pub encrypted_items: XChaChaEnvelope,
 }
 
+/// Streaming serde sequence deserializer that caps `recipient_grants` at `MAX_FOLDER_MEMBERS + 1`
+/// elements before allocating, defeating pre-authentication memory exhaustion from untrusted sync
+/// bundles.
+///
+/// # Arguments
+///
+/// * `deserializer` - Active serde [`serde::Deserializer`] reading the grant array.
+///
+/// # Returns
+///
+/// Returns `Ok(Vec<SealedShareEnvelope>)` containing at most `MAX_FOLDER_MEMBERS + 1` grants, or a
+/// serde deserialization error if the array exceeds the member ceiling or contains malformed items.
 fn deserialize_bounded_grants<'de, D>(deserializer: D) -> Result<Vec<SealedShareEnvelope>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -163,10 +225,33 @@ where
     impl<'de> serde::de::Visitor<'de> for BoundedGrantsVisitor {
         type Value = Vec<SealedShareEnvelope>;
 
+        /// Describes the bounded grant array expected by `BoundedGrantsVisitor` for serde error
+        /// messages.
+        ///
+        /// # Arguments
+        ///
+        /// * `&self` - Visitor instance.
+        /// * `formatter` - Destination [`fmt::Formatter`] receiving the expectation text.
+        ///
+        /// # Returns
+        ///
+        /// Returns [`fmt::Result`] indicating whether writing the description succeeded.
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str("a bounded array of sealed folder grants")
         }
 
+        /// Streams elements from `seq` with capped pre-allocation and aborts immediately if more
+        /// than `MAX_FOLDER_MEMBERS + 1` grants appear.
+        ///
+        /// # Arguments
+        ///
+        /// * `self` - Visitor instance.
+        /// * `seq` - Serde [`serde::de::SeqAccess`] cursor over serialized [`SealedShareEnvelope`]
+        ///   entries.
+        ///
+        /// # Returns
+        ///
+        /// Returns the bounded `Vec<SealedShareEnvelope>`, or `A::Error` if the limit is exceeded.
         fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
         where
             A: serde::de::SeqAccess<'de>,
@@ -202,7 +287,18 @@ pub struct SharedFolderSummary {
     pub is_owner: bool,
 }
 
-/// Builds an unsigned [`FolderKeyGrant`] template from [`SharedFolderMeta`].
+/// Builds an unsigned [`FolderKeyGrant`] template from [`SharedFolderMeta`] with an all-zero
+/// `owner_auth_tag` placeholder ready to be signed by [`sealed_owner_folder_grant`].
+///
+/// # Arguments
+///
+/// * `folder_id` - Unique UUID of the shared folder.
+/// * `name` - Human-readable folder title.
+/// * `meta` - Active [`SharedFolderMeta`] supplying epoch, `object_bytes`, `FEK`, and roster state.
+///
+/// # Returns
+///
+/// Returns an unsigned [`FolderKeyGrant`] populated from `meta`.
 pub fn folder_grant(folder_id: Uuid, name: &str, meta: &SharedFolderMeta) -> FolderKeyGrant {
     FolderKeyGrant {
         folder_id,
@@ -217,7 +313,19 @@ pub fn folder_grant(folder_id: Uuid, name: &str, meta: &SharedFolderMeta) -> Fol
     }
 }
 
-/// Pads and seals a [`FolderKeyGrant`] to `recipient` using hybrid `X25519` + `ML-KEM-1024`.
+/// Serializes `grant` to JSON inside a zeroizing buffer, pads it to a 512-byte ISO/IEC 7816-4
+/// block boundary, and encapsulates it to `recipient` via hybrid `X25519` + `ML-KEM-1024`.
+///
+/// # Arguments
+///
+/// * `recipient` - Validated [`HybridPublicKey`] of the target folder member.
+/// * `grant` - Populated [`FolderKeyGrant`] to serialize, pad, and encrypt.
+/// * `context_aad` - Domain-separated context bytes bound into the hybrid `AES-256-GCM` AAD.
+///
+/// # Returns
+///
+/// Returns the [`SealedShareEnvelope`] addressed to `recipient`, or a [`VaultError`] if JSON
+/// serialization, block padding, CSPRNG generation, or hybrid KEM encapsulation fails.
 pub fn sealed_folder_grant(
     recipient: &HybridPublicKey,
     grant: &FolderKeyGrant,
@@ -229,17 +337,49 @@ pub fn sealed_folder_grant(
     seal_share_payload(recipient, &padded, context_aad)
 }
 
-/// Alias for [`folder_grant`] used when exporting grants from folder metadata.
+/// Alias for [`folder_grant`] used when constructing a [`FolderKeyGrant`] template from
+/// [`SharedFolderMeta`].
+///
+/// # Arguments
+///
+/// * `folder_id` - Unique UUID of the shared folder.
+/// * `name` - Human-readable folder title.
+/// * `meta` - Active [`SharedFolderMeta`] supplying epoch, `object_bytes`, `FEK`, and roster state.
+///
+/// # Returns
+///
+/// Returns an unsigned [`FolderKeyGrant`] populated from `meta`.
 pub fn grant_from_meta(folder_id: Uuid, name: &str, meta: &SharedFolderMeta) -> FolderKeyGrant {
     folder_grant(folder_id, name, meta)
 }
 
-/// Decodes a folder's Base64 `FEK` into a 64 KiB page-locked [`LockedKey`].
+/// Decodes a shared folder's Base64 `FEK` from [`SharedFolderMeta::fek_base64`] directly into a
+/// 64 KiB page-pinned [`LockedKey`].
+///
+/// # Arguments
+///
+/// * `meta` - [`SharedFolderMeta`] containing the Base64-encoded 256-bit folder encryption key.
+///
+/// # Returns
+///
+/// Returns the page-locked [`LockedKey`], or [`VaultError::AuthenticationFailed`] /
+/// [`VaultError::MemoryLock`] if `fek_base64` is malformed or page pinning fails.
 pub fn locked_fek(meta: &SharedFolderMeta) -> Result<LockedKey, VaultError> {
     locked_fek_base64(&meta.fek_base64)
 }
 
-/// Decodes a bounded Base64 32-byte `FEK` string into a page-pinned [`LockedKey`].
+/// Decodes a size-bounded Base64 string representing a 32-byte `FEK` into a zeroized staging array
+/// and pins it inside a 64 KiB [`LockedKey`].
+///
+/// # Arguments
+///
+/// * `encoded` - Base64 string expected to decode to exactly `32` bytes.
+///
+/// # Returns
+///
+/// Returns the 32-byte page-pinned [`LockedKey`], or [`VaultError::AuthenticationFailed`] if
+/// Base64 decoding or length validation fails, or [`VaultError::MemoryLock`] on `region::lock`
+/// failure.
 pub fn locked_fek_base64(encoded: &str) -> Result<LockedKey, VaultError> {
     let decoded = crate::pqc::decode_base64_bounded(encoded, 32)
         .map_err(|_| VaultError::AuthenticationFailed)?;
@@ -247,7 +387,20 @@ pub fn locked_fek_base64(encoded: &str) -> Result<LockedKey, VaultError> {
     LockedKey::from_mut_array(&mut bytes)
 }
 
-/// Deterministically merges concurrent member additions occurring within the same key epoch.
+/// Deterministically merges concurrent member lists from the same key epoch keyed by hybrid public
+/// key `fingerprint` (`primary_members` winning ties over `secondary_members`), placing the folder
+/// owner first and enforcing [`MAX_FOLDER_MEMBERS`].
+///
+/// # Arguments
+///
+/// * `owner_fingerprint` - Short hex fingerprint of the folder owner's [`HybridPublicKey`].
+/// * `primary_members` - Local or higher-precedence member roster slice.
+/// * `secondary_members` - Incoming or lower-precedence member roster slice.
+///
+/// # Returns
+///
+/// Returns the deduplicated, owner-first `Vec<FolderMember>`, or [`VaultError::Crypto`] if the
+/// merged roster exceeds [`MAX_FOLDER_MEMBERS`].
 pub fn merge_same_epoch_members(
     owner_fingerprint: &str,
     primary_members: &[FolderMember],
@@ -268,8 +421,18 @@ pub fn merge_same_epoch_members(
     Ok(combined)
 }
 
-/// Hashes all recipient grant envelopes with length prefixes so `SharedFolderSyncBundle` item
-/// ciphertexts cannot be transplanted onto a modified grant list.
+/// Computes a 48-byte `SHA-384` digest over `u64` little-endian length-prefixed JSON encodings of
+/// every [`SealedShareEnvelope`] in `grants` so item ciphertexts in [`SharedFolderSyncBundle`]
+/// remain cryptographically bound to the exact recipient grant list.
+///
+/// # Arguments
+///
+/// * `grants` - Ordered slice of recipient [`SealedShareEnvelope`] entries from a sync bundle.
+///
+/// # Returns
+///
+/// Returns the 48-byte `SHA-384` digest `[u8; 48]`, or [`VaultError::Serialization`] if JSON
+/// encoding fails.
 pub fn grants_sha384(grants: &[SealedShareEnvelope]) -> Result<[u8; 48], VaultError> {
     let mut hasher = Sha384::new();
     for grant in grants {
@@ -283,8 +446,22 @@ pub fn grants_sha384(grants: &[SealedShareEnvelope]) -> Result<[u8; 48], VaultEr
     Ok(output)
 }
 
-/// Builds the domain-separated AAD for [`SharedFolderSyncBundle::encrypted_items`], binding
-/// `version`, `object_bytes`, `folder_id`, `key_epoch`, `fek_commitment`, and `grant_hash`.
+/// Constructs the domain-separated Associated Data (`coyote:v1:cnsa2:shared-folder-sync-aad:`) for
+/// [`SharedFolderSyncBundle::encrypted_items`], binding `version`, `object_bytes`, `folder_id`,
+/// `key_epoch`, the 32-byte `BLAKE3` `fek_commitment`, and the 48-byte `grant_hash`.
+///
+/// # Arguments
+///
+/// * `version` - Sync bundle wire format version.
+/// * `object_bytes` - Uniform blind-pool object byte size (`524_288` in v1).
+/// * `folder_id` - Shared folder UUID.
+/// * `key_epoch` - Monotonic folder key epoch (`1..=1024`).
+/// * `fek_commitment` - 32-byte `BLAKE3` `"coyote.v2.key-commit"` commitment to the folder's `FEK`.
+/// * `grant_hash` - 48-byte [`grants_sha384`] digest over `recipient_grants`.
+///
+/// # Returns
+///
+/// Returns a `Vec<u8>` containing the canonical Associated Data slice.
 pub fn shared_sync_aad(
     version: u32,
     object_bytes: u32,
@@ -304,7 +481,17 @@ pub fn shared_sync_aad(
     aad
 }
 
-/// Builds the domain-separated context AAD for out-of-band [`FolderInviteEnvelope`] payloads.
+/// Builds the domain-separated context AAD (`coyote:v1:cnsa2:folder-invite-v1:` +
+/// `object_bytes_le`) for out-of-band [`FolderInviteEnvelope`] payloads so outer `object_bytes`
+/// metadata cannot be tampered with prior to decapsulation.
+///
+/// # Arguments
+///
+/// * `object_bytes` - Uniform blind-pool object byte size advertised by the invitation.
+///
+/// # Returns
+///
+/// Returns the 38-byte context Associated Data `Vec<u8>`.
 pub fn folder_invite_aad(object_bytes: u32) -> Vec<u8> {
     let mut aad = Vec::with_capacity(38);
     aad.extend_from_slice(b"coyote:v1:cnsa2:folder-invite-v1:");
@@ -312,13 +499,34 @@ pub fn folder_invite_aad(object_bytes: u32) -> Vec<u8> {
     aad
 }
 
+/// Appends a 64-bit little-endian byte-length prefix followed by `bytes` to a canonical grant
+/// transcript buffer, preventing field-boundary ambiguity across variable-length fields.
+///
+/// # Arguments
+///
+/// * `output` - Mutable transcript byte vector being assembled.
+/// * `bytes` - Field bytes to length-prefix and append.
+///
+/// # Returns
+///
+/// Returns `()` after extending `output`.
 fn push_transcript_field(output: &mut Vec<u8>, bytes: &[u8]) {
     output.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     output.extend_from_slice(bytes);
 }
 
-/// Serializes a length-prefixed transcript of `grant` (including `object_bytes` and member
-/// capabilities) for owner grant-tag authentication.
+/// Serializes an unambiguous `u64`-length-prefixed binary transcript over `FORMAT_VERSION`,
+/// `object_bytes`, `folder_id`, `name`, `key_epoch`, `owner_fingerprint`, `fek_base64`,
+/// `epoch_token`, and serialized `members` for owner grant-MAC computation and verification.
+///
+/// # Arguments
+///
+/// * `grant` - [`FolderKeyGrant`] whose identity, key, epoch token, and roster fields are bound.
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<Vec<u8>>` transcript buffer, or [`VaultError::Serialization`] if member
+/// roster serialization fails.
 pub fn folder_grant_transcript(grant: &FolderKeyGrant) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let members =
         Zeroizing::new(serde_json::to_vec(&grant.members).map_err(|_| VaultError::Serialization)?);
@@ -338,7 +546,24 @@ pub fn folder_grant_transcript(grant: &FolderKeyGrant) -> Result<Zeroizing<Vec<u
     Ok(transcript)
 }
 
-/// Computes the owner's epoch token and grant MAC, then seals `grant` to `recipient`.
+/// Derives the reverse hash-chain `epoch_token` for `grant.key_epoch` (`1..=1024`) from
+/// `owner_seed`, computes the 48-byte post-quantum-bound `owner_auth_tag` for `recipient`, and
+/// hybrid-seals the signed [`FolderKeyGrant`] under `context_aad`.
+///
+/// # Arguments
+///
+/// * `owner_seed` - Folder owner's 96-byte page-locked [`crate::memory::LockedHybridSeed`].
+/// * `owner_pk` - Folder owner's [`HybridPublicKey`] corresponding to `owner_seed`.
+/// * `recipient` - Target member's [`HybridPublicKey`].
+/// * `grant` - Unsigned [`FolderKeyGrant`] template whose `epoch_token` and `owner_auth_tag` will
+///   be populated on a cloned copy.
+/// * `context_aad` - Outer context AAD (`folder_invite_aad` or sync grant context).
+///
+/// # Returns
+///
+/// Returns the [`SealedShareEnvelope`] containing the owner-signed grant, or a [`VaultError`] if
+/// `object_bytes` or `key_epoch` is invalid, `owner_seed` does not match `owner_pk`, or sealing
+/// fails.
 pub fn sealed_owner_folder_grant(
     owner_seed: &crate::memory::LockedHybridSeed,
     owner_pk: &HybridPublicKey,
@@ -361,8 +586,23 @@ pub fn sealed_owner_folder_grant(
     sealed_folder_grant(recipient, &grant, context_aad)
 }
 
-/// Authenticates a decrypted [`FolderKeyGrant`] against the folder owner's hybrid identity and
-/// verifies all member public keys and `object_bytes` capabilities.
+/// Validates a decrypted [`FolderKeyGrant`] against expected `folder_id` and `key_epoch`, checks
+/// folder name BiDi/control hygiene, verifies every member's unique fingerprint, hybrid public key
+/// validity, and `max_supported_object_bytes >= grant.object_bytes` capability, and authenticates
+/// `grant.owner_auth_tag` in constant time against the owner's public key in the roster.
+///
+/// # Arguments
+///
+/// * `grant` - Decrypted [`FolderKeyGrant`] under inspection.
+/// * `folder_id` - Expected shared folder UUID from the outer envelope or bundle.
+/// * `key_epoch` - Expected key epoch (`1..=1024`) from the outer envelope or bundle.
+/// * `recipient_seed` - Local recipient's 96-byte page-locked [`crate::memory::LockedHybridSeed`].
+/// * `recipient_pk` - Local recipient's [`HybridPublicKey`].
+///
+/// # Returns
+///
+/// Returns `Ok(())` when every structural, roster, public-key, capability, and owner-MAC check
+/// succeeds, or [`VaultError::AuthenticationFailed`] / [`VaultError::MemoryLock`] otherwise.
 pub fn validate_folder_grant(
     grant: &FolderKeyGrant,
     folder_id: &Uuid,

@@ -3,9 +3,15 @@
 
 //! Typed IPC request/response wire protocol between `coyoted` and thin clients (`coyote`, desktop).
 //!
-//! Enforces strict serde schema validation (`#[serde(deny_unknown_fields)]`), explicit secret
-//! redaction in `Debug` implementations, and zeroization on `Drop` for all request and response
-//! payloads carrying sensitive material.
+//! Architectural purpose & security invariants:
+//! - Defines the complete JSON-serializable command and response contract exchanged over `coyoted`'s
+//!   authenticated local IPC channel (Unix domain socket on macOS/Linux, authenticated loopback TCP
+//!   on Windows bootstrapped through [`AuthBootstrapFile`]).
+//! - Enforces strict schema validation via `#[serde(deny_unknown_fields)]` across wire payloads so
+//!   malformed or unexpected fields fail closed before dispatch.
+//! - Wraps passwords, PINs, TOTP seeds, private keys, card secrets, API keys, and `CYQ1` recovery
+//!   codes in [`SensitiveString`], redacting secrets in `Debug` output and scrubbing sensitive
+//!   request and response fields via explicit [`Zeroize`] / [`Drop`] implementations.
 
 use std::path::PathBuf;
 
@@ -27,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+/// Wire protocol revision shared by `coyoted`, `coyote`, and `coyote-desktop`.
 pub const DAEMON_PROTOCOL_REVISION: u32 = 1;
 /// Maximum long-poll wait duration accepted by `WatchVaultActivity` (`25` seconds).
 pub const MAX_ACTIVITY_WATCH_TIMEOUT_MS: u64 = 25_000;
@@ -43,11 +50,15 @@ pub struct ActivitySnapshotView {
     pub recent_secret_targets_in_window: u8,
 }
 
+/// High-level unlock posture of the active `coyoted` session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
+    /// No open vault or sealed soft-lock capsule resides in daemon memory.
     ColdLocked,
+    /// Open `Vault` and DEK are dropped, while a page-locked `SoftCapsule` awaits biometric presence.
     SoftLocked,
+    /// Active profile's SQLite `.vault` cache is open in daemon memory.
     Unlocked,
 }
 
@@ -63,6 +74,13 @@ pub struct VaultProfileView {
     pub active: bool,
 }
 
+/// Serde default helper returning `true` for opt-out boolean fields.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// * `true`.
 const fn default_true() -> bool {
     true
 }
@@ -170,6 +188,7 @@ pub struct VaultInspectionView {
     pub master_password_required: bool,
 }
 
+/// Rendered `CYQ1` Recovery Kit payload containing compact/grouped Base32 codes and QR matrix modules.
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryQrExportView {
@@ -180,32 +199,62 @@ pub struct RecoveryQrExportView {
     pub qr_modules: Vec<bool>,
 }
 
+/// Non-secret CRC-verified format metadata extracted from a scanned or pasted `CYQ1` code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryQrInspectionView {
     pub version: u8,
 }
 
+/// Heap-allocated string wrapper that redacts `Debug` output and zeroizes its UTF-8 buffer on drop.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(transparent)]
 pub struct SensitiveString(pub String);
 
 impl SensitiveString {
+    /// Wraps `value` inside a [`SensitiveString`] that zeroizes on drop.
+    ///
+    /// # Arguments
+    /// * `value` - Owned or borrowed UTF-8 string convertible into `String`.
+    ///
+    /// # Returns
+    /// * New [`SensitiveString`] owning the secret text.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 
+    /// Borrows the underlying UTF-8 string slice without cloning.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Shared `&str` slice referencing the wrapped secret text.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
 impl std::fmt::Debug for SensitiveString {
+    /// Formats [`SensitiveString`] with a fixed redacted placeholder so secrets never leak to logs.
+    ///
+    /// # Arguments
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    /// * [`std::fmt::Result`] after writing `"SensitiveString([REDACTED])"`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("SensitiveString([REDACTED])")
     }
 }
 
+/// Prepends the canonical `"CYQ1"` prefix to a normalized Base32 recovery payload inside a zeroizing buffer.
+///
+/// # Arguments
+/// * `encoded` - Uppercase Base32 body (`RECOVERY_QR_CODE_CHARS` characters without prefix or separators).
+///
+/// # Returns
+/// * Canonical `CYQ1`-prefixed [`SensitiveString`].
 fn canonical_recovery_code(encoded: &str) -> SensitiveString {
     let mut canonical = Zeroizing::new(String::with_capacity(encoded.len() + 4));
     canonical.push_str("CYQ1");
@@ -213,6 +262,14 @@ fn canonical_recovery_code(encoded: &str) -> SensitiveString {
     SensitiveString::new(std::mem::take(&mut *canonical))
 }
 
+/// Scans arbitrary pasted or OCR-extracted text for a CRC32-valid `CYQ1` recovery code and returns
+/// its canonical compact representation.
+///
+/// # Arguments
+/// * `text` - Raw user input, printed kit text, or QR scanner payload.
+///
+/// # Returns
+/// * `Some(SensitiveString)` containing the canonical `CYQ1...` code when a valid CRC-checked payload is found, or `None`.
 pub fn extract_valid_recovery_qr(text: &str) -> Option<SensitiveString> {
     if inspect_recovery_qr(text.trim()).is_ok() {
         let uppercase = Zeroizing::new(text.trim().to_ascii_uppercase());
@@ -279,6 +336,7 @@ pub fn extract_valid_recovery_qr(text: &str) -> Option<SensitiveString> {
     None
 }
 
+/// Multi-factor human unlock and step-up verification credentials (`Master Password` + `.key` paths + optional YubiKey/FIDO2).
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct FactorCredentials {
@@ -294,6 +352,13 @@ pub struct FactorCredentials {
 }
 
 impl std::fmt::Debug for FactorCredentials {
+    /// Formats [`FactorCredentials`] while redacting `master_password` and `fido2_pin`.
+    ///
+    /// # Arguments
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    /// * [`std::fmt::Result`] after writing the redacted debug representation.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("FactorCredentials")
@@ -307,6 +372,7 @@ impl std::fmt::Debug for FactorCredentials {
     }
 }
 
+/// Write-side payment card fields supplied to `AddItem` or `UpdateItem`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct CardDetailsInput {
@@ -320,6 +386,7 @@ pub struct CardDetailsInput {
     pub billing_zip: Option<String>,
 }
 
+/// Write-side personal identity fields supplied to `AddItem` or `UpdateItem`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityDetailsInput {
@@ -336,6 +403,7 @@ pub struct IdentityDetailsInput {
     pub id_number: Option<SensitiveString>,
 }
 
+/// Write-side OpenSSH keypair fields supplied to `AddItem` or `UpdateItem`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SshKeyDetailsInput {
@@ -345,6 +413,7 @@ pub struct SshKeyDetailsInput {
     pub key_type: Option<String>,
 }
 
+/// Write-side API token/credential metadata supplied to `AddItem` or `UpdateItem`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ApiCredentialDetailsInput {
@@ -353,6 +422,7 @@ pub struct ApiCredentialDetailsInput {
     pub expires_at_unix: Option<i64>,
 }
 
+/// Tagged union of category-specific write-side item detail payloads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ItemDetailsInput {
@@ -362,6 +432,7 @@ pub enum ItemDetailsInput {
     ApiCredential(ApiCredentialDetailsInput),
 }
 
+/// Write-side custom field entry (`Text`, `Hidden`, `Url`, or `ItemLink`), supporting in-place secret preservation via `existing_index`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct CustomFieldInput {
@@ -371,6 +442,7 @@ pub struct CustomFieldInput {
     pub existing_index: Option<usize>,
 }
 
+/// Read-side payment card projection concealing `card_number`, `cvv`, and `pin` unless `reveal: true`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct CardDetailsView {
@@ -388,6 +460,7 @@ pub struct CardDetailsView {
     pub billing_zip: Option<String>,
 }
 
+/// Read-side identity projection concealing `id_number` unless `reveal: true`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityDetailsView {
@@ -405,6 +478,7 @@ pub struct IdentityDetailsView {
     pub id_number: Option<SensitiveString>,
 }
 
+/// Read-side SSH keypair projection concealing `private_key` unless `reveal: true`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SshKeyDetailsView {
@@ -415,6 +489,7 @@ pub struct SshKeyDetailsView {
     pub key_type: Option<String>,
 }
 
+/// Read-side API credential metadata projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ApiCredentialDetailsView {
@@ -423,6 +498,7 @@ pub struct ApiCredentialDetailsView {
     pub expires_at_unix: Option<i64>,
 }
 
+/// Tagged union of category-specific read-side item detail projections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ItemDetailsView {
@@ -432,6 +508,7 @@ pub enum ItemDetailsView {
     ApiCredential(ApiCredentialDetailsView),
 }
 
+/// Read-side custom field projection concealing `Hidden` values when `reveal == false`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct CustomFieldView {
@@ -441,6 +518,7 @@ pub struct CustomFieldView {
     pub value: Option<SensitiveString>,
 }
 
+/// Historical password entry returned by `GetPasswordHistory`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordHistoryEntryView {
@@ -448,6 +526,7 @@ pub struct PasswordHistoryEntryView {
     pub replaced_at_unix: i64,
 }
 
+/// Non-secret item summary row used in virtualized list views, search results, and link edges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ItemSummaryView {
@@ -538,6 +617,7 @@ pub struct ItemQueryParams {
     pub include_sidebar_metrics: bool,
 }
 
+/// Active item count for a single [`ItemType`] category in the sidebar navigation pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct CategoryCountView {
@@ -546,6 +626,7 @@ pub struct CategoryCountView {
     pub count: usize,
 }
 
+/// Active item count filed inside a single Personal Folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct PersonalFolderCountView {
@@ -554,6 +635,7 @@ pub struct PersonalFolderCountView {
     pub count: usize,
 }
 
+/// Active item count carrying a specific tag label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct TagCountView {
@@ -602,6 +684,7 @@ pub struct LinkedItemEdgeView {
     pub item: ItemSummaryView,
 }
 
+/// Full single-item detail projection returned by `GetItem`, concealing secrets unless `reveal: true`.
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ItemView {
@@ -632,6 +715,13 @@ pub struct ItemView {
 }
 
 impl std::fmt::Debug for ItemView {
+    /// Formats [`ItemView`] while redacting `password`, `totp`, and `notes`.
+    ///
+    /// # Arguments
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    /// * [`std::fmt::Result`] after writing the redacted debug struct.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ItemView")
@@ -655,6 +745,7 @@ impl std::fmt::Debug for ItemView {
     }
 }
 
+/// Encrypted file or attachment metadata summary returned by `ListFiles` and `GetFileBytes`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct FileSummaryView {
@@ -674,6 +765,13 @@ pub struct FileSummaryView {
 }
 
 impl std::fmt::Debug for FileSummaryView {
+    /// Formats [`FileSummaryView`] while redacting any optional `notes` text.
+    ///
+    /// # Arguments
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    /// * [`std::fmt::Result`] after writing the redacted debug struct.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("FileSummaryView")
@@ -690,6 +788,7 @@ impl std::fmt::Debug for FileSummaryView {
     }
 }
 
+/// Non-secret metadata for a user-created Personal Folder inside the vault.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct PersonalFolderView {
@@ -700,6 +799,7 @@ pub struct PersonalFolderView {
     pub updated_at_unix: i64,
 }
 
+/// Selector identifying which concealed secret field `CopyItemSecret` or `RevealItemSecret` reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CopySecretField {
@@ -725,6 +825,13 @@ pub enum StepUpAuth {
 }
 
 impl std::fmt::Debug for StepUpAuth {
+    /// Formats [`StepUpAuth`] while redacting `fido2_pin` and embedded [`FactorCredentials`].
+    ///
+    /// # Arguments
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    /// * [`std::fmt::Result`] after writing the redacted debug variant.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Biometric {
@@ -753,7 +860,13 @@ pub enum ExportFormat {
 }
 
 impl ExportFormat {
-    /// Canonical lowercase file extension without leading dot.
+    /// Returns the canonical lowercase file extension without a leading dot (`"1pux"`, `"kdbx"`, or `"csv"`).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * Static lowercase file extension slice `&'static str`.
     pub fn extension(self) -> &'static str {
         match self {
             Self::OnePux => "1pux",
@@ -762,7 +875,13 @@ impl ExportFormat {
         }
     }
 
-    /// Returns `true` when the exported file is encrypted at rest (`KDBX 4.0`).
+    /// Indicates whether the exported archive is encrypted at rest (`true` only for `KDBX 4.0`).
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` for [`Self::Kdbx`]; `false` for unencrypted `.1pux` or `.csv` exports.
     pub fn is_encrypted(self) -> bool {
         matches!(self, Self::Kdbx)
     }
@@ -795,8 +914,11 @@ pub struct ExportVaultReportView {
     pub formula_like_secret_cells: usize,
 }
 
+/// Wire-protocol alias for [`coyote_vault_core::lookout::LookoutReport`].
 pub type LookoutReportView = coyote_vault_core::lookout::LookoutReport;
+/// Wire-protocol alias for [`crate::import_1pux::OnePuxImportReport`].
 pub type OnePuxImportReportView = crate::import_1pux::OnePuxImportReport;
+/// Wire-protocol alias for [`crate::import_kdbx::KdbxImportReport`].
 pub type KdbxImportReportView = crate::import_kdbx::KdbxImportReport;
 
 /// Progress phase of an opt-in Lookout data-breach check.
@@ -841,6 +963,7 @@ pub struct BreachAuditStatusView {
     pub findings: Vec<ItemBreachFindingView>,
 }
 
+/// Unlocked-only metadata summary of an enrolled vault unlock slot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeySlotView {
@@ -853,6 +976,7 @@ pub struct KeySlotView {
     pub active: bool,
 }
 
+/// Unlocked-only summary of a post-quantum shared folder and its membership epoch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedFolderView {
@@ -863,6 +987,7 @@ pub struct SharedFolderView {
     pub is_owner: bool,
 }
 
+/// Non-secret counters summarizing a foreground `SyncDataDirectory` merge pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncReportView {
@@ -872,6 +997,8 @@ pub struct SyncReportView {
     pub skipped_invalid: usize,
 }
 
+/// Structured IPC error category enabling thin clients to distinguish authentication, input,
+/// availability, update-required, anti-harvest cold-lock, and step-up prompts cleanly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonErrorKind {
@@ -884,6 +1011,13 @@ pub enum DaemonErrorKind {
     StepUpRequired,
 }
 
+/// Tagged IPC command envelope sent from thin clients (`coyote` CLI, `coyote-desktop`) to `coyoted`.
+///
+/// Encompasses profile discovery, vault creation and `CYQ1` data-folder connection, multi-factor
+/// and biometric unlock/lock lifecycle, Distress PIN enrollment and verification, paged item/file
+/// CRUD, TOTP and SSH key utilities, Personal and post-quantum Shared Folders, `.1pux` / `.kdbx`
+/// imports and authorized exports, blind-pool sync/compaction, activity long-polling, and
+/// SimpleLogin / Lookout data-breach integrations. Zeroizes all secret-bearing variants on drop.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
@@ -1275,6 +1409,12 @@ pub enum DaemonRequest {
     CancelBreachAudit,
 }
 
+/// Tagged IPC response envelope returned by `coyoted` for a completed [`DaemonRequest`].
+///
+/// Pairs structured views (`Status`, `QueriedItems`, `Item`, `TotpCode`, `SecretValue`, `Lookout`,
+/// import/export/sync reports, and `Error { kind, message }`) with deterministic [`Drop`]
+/// zeroization so decrypted records, TOTP codes, SSH keys, and `CYQ1` codes scrub immediately after
+/// frame serialization or client receipt.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonResponse {
@@ -1476,6 +1616,8 @@ pub enum DaemonResponse {
     },
 }
 
+/// Private `0600` IPC bootstrap metadata file (`coyoted.auth`) pairing the daemon's active socket
+/// or loopback TCP endpoint with its per-instance Base64 IPC session key.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct AuthBootstrapFile {
@@ -1488,6 +1630,14 @@ pub struct AuthBootstrapFile {
 }
 
 impl AuthBootstrapFile {
+    /// Verifies that `version` matches `FORMAT_VERSION` and that `endpoint` resolves to the
+    /// expected Unix domain socket in `runtime_dir` (Unix) or a strict loopback IP socket (Windows).
+    ///
+    /// # Arguments
+    /// * `runtime_dir` - Expected private daemon runtime directory hosting the Unix socket.
+    ///
+    /// # Returns
+    /// * `Ok(())` when the bootstrap metadata is authentic and local, or `Err(VaultError::AuthenticationFailed)` on mismatch.
     pub fn validate(
         &self,
         runtime_dir: &std::path::Path,
@@ -1514,6 +1664,13 @@ impl AuthBootstrapFile {
     }
 }
 
+/// Scrubs the suite string and encoded X25519 / ML-KEM-1024 public-key strings inside a [`RecipientKeyBundle`].
+///
+/// # Arguments
+/// * `recipient` - Mutable [`RecipientKeyBundle`] to zeroize in place.
+///
+/// # Returns
+/// * `()` after zeroizing all heap strings in `recipient`.
 fn zeroize_recipient(recipient: &mut RecipientKeyBundle) {
     recipient.suite.zeroize();
     recipient.x25519_public_key.zeroize();
@@ -1521,6 +1678,14 @@ fn zeroize_recipient(recipient: &mut RecipientKeyBundle) {
 }
 
 impl Drop for DaemonRequest {
+    /// Zeroizes all secret credentials, recovery codes, item fields, API keys, and query strings
+    /// carried by [`DaemonRequest`] variants when dropped.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after scrubbing sensitive in-memory buffers.
     fn drop(&mut self) {
         match self {
             Self::UnlockWithFactors { credentials, .. } => credentials.zeroize(),
@@ -1810,6 +1975,14 @@ impl Drop for DaemonRequest {
 }
 
 impl Drop for DaemonResponse {
+    /// Zeroizes decrypted item records, TOTP codes, file payloads, SSH keys, `CYQ1` recovery codes,
+    /// and user metadata carried by [`DaemonResponse`] variants on drop.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after scrubbing sensitive response buffers.
     fn drop(&mut self) {
         match self {
             Self::Pong { daemon_version, .. } => {

@@ -1,6 +1,15 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+/**
+ * File Purpose: Node.js DOM, accessibility, security-guardrail, and interactive workflow smoke suite
+ * for Coyote Desktop (`apps/coyote-desktop/ui/{index.html,styles.css,app.js}`).
+ *
+ * Mounts `index.html` and `app.js` against a synthetic Tauri IPC harness to verify modal ARIA contracts,
+ * CSP/offline asset rules, virtualized 50,000-item list rendering, unsaved-edit guards, Quick Access /
+ * Mini Window isolation, SimpleLogin alias flows, Distress PIN UX, and zero-leakage secret handling.
+ */
+
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import fs from "node:fs";

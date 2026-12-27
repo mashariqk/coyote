@@ -1,6 +1,13 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Workspace-wide structural, cryptographic, WebView CSP/DOM, license, and documentation
+//! guardrail test suite for Coyote Vault.
+//!
+//! Verifies static and runtime invariants across `crates/*`, `apps/coyote-desktop`, `.agents/*`,
+//! and `docs/architecture/*` (skipping monorepo-relative checks cleanly when executed inside a
+//! standalone published `.crate` tarball).
+
 use std::{fs, path::Path, path::PathBuf};
 
 use coyote_vault_core::{
@@ -1314,6 +1321,324 @@ fn test_raw_ciphertext_leakage_assertions_enforce_collision_safe_sentinel_floor(
         assert_eq!(
             dynamic_window_calls, expected_dynamic_windows,
             "{path:?} has {dynamic_window_calls} dynamic byte-window call(s), expected {expected_dynamic_windows}; route all raw-ciphertext leakage checks through assert_no_raw_leak / contains_bytes"
+        );
+    }
+}
+
+fn find_cfg_test_line_indices(lines: &[&str]) -> std::collections::HashSet<usize> {
+    let mut test_lines = std::collections::HashSet::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let stripped = lines[index].trim();
+        if stripped == "#[cfg(test)]" || stripped.starts_with("#[cfg(all(test,") {
+            let start = index;
+            let mut cursor = index + 1;
+            while cursor < lines.len() {
+                let candidate = lines[cursor].trim();
+                if candidate.starts_with("#[")
+                    || candidate.starts_with("//")
+                    || candidate.is_empty()
+                {
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            if cursor >= lines.len() {
+                test_lines.insert(start);
+                break;
+            }
+            let mut brace_depth = 0i32;
+            let mut saw_open = false;
+            let mut scan = cursor;
+            while scan < lines.len() {
+                let code_part = lines[scan].split("//").next().unwrap_or("");
+                for ch in code_part.chars() {
+                    if ch == '{' {
+                        brace_depth += 1;
+                        saw_open = true;
+                    } else if ch == '}' {
+                        brace_depth -= 1;
+                    }
+                }
+                if saw_open && brace_depth <= 0 {
+                    for covered in start..=scan {
+                        test_lines.insert(covered);
+                    }
+                    index = scan + 1;
+                    break;
+                }
+                if !saw_open && code_part.contains(';') {
+                    for covered in start..=scan {
+                        test_lines.insert(covered);
+                    }
+                    index = scan + 1;
+                    break;
+                }
+                scan += 1;
+            }
+            if scan >= lines.len() {
+                for covered in start..lines.len() {
+                    test_lines.insert(covered);
+                }
+                break;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    test_lines
+}
+
+fn extract_rust_fn_declaration_name(line: &str) -> Option<&str> {
+    let mut rest = line.trim_start();
+    if rest.starts_with("//")
+        || rest.starts_with('*')
+        || rest.starts_with('#')
+        || rest.starts_with('"')
+    {
+        return None;
+    }
+    if let Some(after_pub) = rest.strip_prefix("pub") {
+        if let Some(after_paren) = after_pub.strip_prefix('(') {
+            let close = after_paren.find(')')?;
+            rest = after_paren[close + 1..].trim_start();
+        } else if after_pub.starts_with(char::is_whitespace) {
+            rest = after_pub.trim_start();
+        }
+    }
+    loop {
+        if let Some(next) = rest.strip_prefix("default")
+            && next.starts_with(char::is_whitespace)
+        {
+            rest = next.trim_start();
+            continue;
+        }
+        if let Some(next) = rest.strip_prefix("const")
+            && next.starts_with(char::is_whitespace)
+        {
+            rest = next.trim_start();
+            continue;
+        }
+        if let Some(next) = rest.strip_prefix("async")
+            && next.starts_with(char::is_whitespace)
+        {
+            rest = next.trim_start();
+            continue;
+        }
+        if let Some(next) = rest.strip_prefix("unsafe")
+            && next.starts_with(char::is_whitespace)
+        {
+            rest = next.trim_start();
+            continue;
+        }
+        if let Some(after_extern) = rest.strip_prefix("extern") {
+            let trimmed_extern = after_extern.trim_start();
+            if let Some(after_quote) = trimmed_extern.strip_prefix('"') {
+                let end_quote = after_quote.find('"')?;
+                rest = after_quote[end_quote + 1..].trim_start();
+                continue;
+            } else if after_extern.starts_with(char::is_whitespace) {
+                rest = trimmed_extern;
+                continue;
+            }
+        }
+        break;
+    }
+    let after_fn = rest.strip_prefix("fn")?;
+    if !after_fn.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let ident_start = after_fn.trim_start();
+    let ident_len = ident_start
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .count();
+    if ident_len == 0 {
+        return None;
+    }
+    Some(&ident_start[..ident_len])
+}
+
+fn assert_rust_file_and_method_documentation(path: &Path, check_methods: bool) {
+    let source = fs::read_to_string(path).unwrap();
+    let lines: Vec<&str> = source.lines().collect();
+    let module_doc_count = lines
+        .iter()
+        .take(220)
+        .filter(|line| line.trim_start().starts_with("//!"))
+        .count();
+    assert!(
+        module_doc_count >= 3,
+        "{path:?} must include a descriptive `//!` file-level purpose header (>= 3 `//!` lines, found {module_doc_count})"
+    );
+    if !check_methods {
+        return;
+    }
+    let cfg_test_lines = find_cfg_test_line_indices(&lines);
+    for (idx, line) in lines.iter().enumerate() {
+        if cfg_test_lines.contains(&idx) {
+            continue;
+        }
+        let Some(fn_name) = extract_rust_fn_declaration_name(line) else {
+            continue;
+        };
+        let mut doc_lines = Vec::new();
+        let mut cursor = idx;
+        while cursor > 0 {
+            cursor -= 1;
+            let prev = lines[cursor].trim();
+            if prev.starts_with("///") && !prev.starts_with("////") {
+                doc_lines.push(prev[3..].trim());
+                continue;
+            }
+            if prev.starts_with("#[") {
+                continue;
+            }
+            if prev.ends_with(")]") && !prev.starts_with("//") {
+                while cursor > 0 && !lines[cursor].trim().starts_with("#[") {
+                    cursor -= 1;
+                }
+                continue;
+            }
+            break;
+        }
+        doc_lines.reverse();
+        assert!(
+            !doc_lines.is_empty(),
+            "{path:?}:{} non-test fn `{fn_name}` is missing a `///` doc comment",
+            idx + 1
+        );
+        let doc_blob = doc_lines.join("\n");
+        let has_summary = doc_lines
+            .iter()
+            .any(|ln| !ln.is_empty() && !ln.starts_with("# ") && !ln.starts_with("- "));
+        let has_inputs = doc_blob.contains("# Arguments") || doc_blob.contains("# Inputs");
+        let has_outputs = doc_blob.contains("# Returns") || doc_blob.contains("# Outputs");
+        assert!(
+            has_summary && has_inputs && has_outputs,
+            "{path:?}:{} non-test fn `{fn_name}` doc comment must explain (1) summary/what it does, (2) `# Arguments`, and (3) `# Returns`",
+            idx + 1
+        );
+    }
+}
+
+#[test]
+fn test_all_files_and_non_test_methods_carry_structured_documentation() {
+    for path in rust_files(&crate_dir().join("src")) {
+        assert_rust_file_and_method_documentation(&path, true);
+    }
+    for path in rust_files(&crate_dir().join("tests")) {
+        assert_rust_file_and_method_documentation(&path, false);
+    }
+
+    let root = workspace();
+    if !is_monorepo(&root) {
+        return;
+    }
+
+    for src_dir in [
+        "crates/vault-integrations/src",
+        "crates/vault-daemon/src",
+        "crates/vault-cli/src",
+        "apps/coyote-desktop/src-tauri/src",
+    ] {
+        for path in rust_files(&root.join(src_dir)) {
+            assert_rust_file_and_method_documentation(&path, true);
+        }
+    }
+    for build_script in [
+        "crates/vault-daemon/build.rs",
+        "apps/coyote-desktop/src-tauri/build.rs",
+    ] {
+        assert_rust_file_and_method_documentation(&root.join(build_script), true);
+    }
+    for test_dir in ["crates/vault-daemon/tests", "crates/vault-cli/tests"] {
+        for path in rust_files(&root.join(test_dir)) {
+            assert_rust_file_and_method_documentation(&path, false);
+        }
+    }
+
+    let app_js_path = root.join("apps/coyote-desktop/ui/app.js");
+    let app_js = fs::read_to_string(&app_js_path).unwrap();
+    let app_lines: Vec<&str> = app_js.lines().collect();
+    assert!(
+        app_lines
+            .iter()
+            .take(40)
+            .any(|line| line.contains("Purpose:") || line.contains("File Purpose")),
+        "apps/coyote-desktop/ui/app.js must start with a descriptive file-level purpose header"
+    );
+    for (idx, line) in app_lines.iter().enumerate() {
+        let after_fn = line
+            .strip_prefix("function ")
+            .or_else(|| line.strip_prefix("async function "));
+        let Some(rest) = after_fn else {
+            continue;
+        };
+        let fn_name: String = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .collect();
+        if fn_name.is_empty() || !rest[fn_name.len()..].trim_start().starts_with('(') {
+            continue;
+        }
+        assert!(
+            idx > 0 && app_lines[idx - 1].trim().ends_with("*/"),
+            "apps/coyote-desktop/ui/app.js:{} top-level function `{fn_name}` is missing a `/** ... */` JSDoc block",
+            idx + 1
+        );
+        let mut cursor = idx - 1;
+        let mut block = Vec::new();
+        let mut found_open = false;
+        loop {
+            let trimmed = app_lines[cursor].trim();
+            block.push(trimmed);
+            if trimmed.starts_with("/**") {
+                found_open = true;
+                break;
+            }
+            if cursor == 0 {
+                break;
+            }
+            cursor -= 1;
+        }
+        assert!(
+            found_open,
+            "apps/coyote-desktop/ui/app.js:{} malformed JSDoc block above `{fn_name}`",
+            idx + 1
+        );
+        block.reverse();
+        let blob = block.join("\n");
+        assert!(
+            (blob.contains("@param") || blob.contains("Inputs:"))
+                && (blob.contains("@returns") || blob.contains("Outputs:")),
+            "apps/coyote-desktop/ui/app.js:{} JSDoc for `{fn_name}` must document inputs (`@param` / `Inputs:`) and outputs (`@returns` / `Outputs:`)",
+            idx + 1
+        );
+    }
+
+    for (rel_path, marker) in [
+        ("apps/coyote-desktop/ui/coyote-icon.js", "/*"),
+        ("apps/coyote-desktop/ui/wordlist.js", "/*"),
+        ("apps/coyote-desktop/ui/styles.css", "/*"),
+        ("apps/coyote-desktop/ui/index.html", "<!--"),
+        ("apps/coyote-desktop/tests/ui_smoke.test.mjs", "/*"),
+        ("scripts/package-macos-dmg.sh", "# "),
+        ("scripts/package-linux-deb.sh", "# "),
+        ("scripts/package-windows-installer.ps1", "<#"),
+        ("scripts/release.sh", "# "),
+        (
+            ".agents/skills/verify-and-commit/scripts/full-check.sh",
+            "# ",
+        ),
+    ] {
+        let full_path = root.join(rel_path);
+        let text = fs::read_to_string(&full_path).unwrap();
+        let header: String = text.lines().take(30).collect::<Vec<_>>().join("\n");
+        assert!(
+            header.contains(marker),
+            "{rel_path} must carry a descriptive file-level header comment ({marker})"
         );
     }
 }

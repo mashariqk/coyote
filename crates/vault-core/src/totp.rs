@@ -1,11 +1,18 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! RFC 6238 TOTP authenticator parser (`otpauth://totp/...` & Base32) and code generator.
+//! RFC 6238 Time-Based One-Time Password (`TOTP`) parser and code generator.
 //!
-//! Supports `SHA1`, `SHA256`, and `SHA512` HMAC algorithms, `6..=8` digit codes, and `15..=300`
-//! second periods while zeroizing decoded Base32 secrets, intermediate HMAC digests, and generated
-//! OTP strings on [`Drop`].
+//! Parses both standard `otpauth://totp/...` provisioning URIs (with percent-encoded labels,
+//! issuer/account metadata, and duplicate-query rejection) and standalone whitespace- or
+//! hyphen-separated RFC 4648 Base32 shared secrets into [`TotpConfig`]. Counter-based
+//! `otpauth://hotp` URIs, URI fragments, ASCII control characters, and Unicode BiDi override
+//! characters are rejected pre-evaluation.
+//!
+//! Supports `HMAC-SHA1`, `HMAC-SHA256`, and `HMAC-SHA512` ([`TotpAlgorithm`]), `6..=8` output
+//! digits, `15..=300`-second time steps, and up to `512`-byte decoded secrets. Decoded secret
+//! bytes, intermediate HMAC outputs, 4-byte dynamic truncation slices, and formatted OTP strings
+//! in [`TotpSnapshot`] are wrapped in [`Zeroizing`] and redacted in [`std::fmt::Debug`].
 
 use std::{
     collections::BTreeMap,
@@ -20,24 +27,45 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::VaultError;
 
+/// Default RFC 6238 TOTP code width (`6` decimal digits).
 pub const DEFAULT_TOTP_DIGITS: u8 = 6;
+/// Minimum accepted TOTP code width (`6` decimal digits).
 pub const MIN_TOTP_DIGITS: u8 = 6;
+/// Maximum accepted TOTP code width (`8` decimal digits).
 pub const MAX_TOTP_DIGITS: u8 = 8;
+/// Default RFC 6238 TOTP time-step duration (`30` seconds).
 pub const DEFAULT_TOTP_PERIOD: u16 = 30;
+/// Minimum accepted TOTP time-step duration (`15` seconds).
 pub const MIN_TOTP_PERIOD: u16 = 15;
+/// Maximum accepted TOTP time-step duration (`300` seconds / `5` minutes).
 pub const MAX_TOTP_PERIOD: u16 = 300;
+/// Maximum decoded TOTP shared-secret length (`512` bytes).
 pub const MAX_TOTP_SECRET_BYTES: usize = 512;
+/// Maximum character count accepted for a raw Base32 secret or `otpauth://totp` URI (`2048`).
 pub const MAX_TOTP_URI_CHARS: usize = 2048;
 
+/// RFC 6238 HMAC digest algorithm used to derive TOTP dynamic truncation codes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 pub enum TotpAlgorithm {
+    /// `HMAC-SHA1` (`160`-bit digest, RFC 6238 default).
     #[default]
     Sha1,
+    /// `HMAC-SHA256` (`256`-bit digest).
     Sha256,
+    /// `HMAC-SHA512` (`512`-bit digest).
     Sha512,
 }
 
 impl TotpAlgorithm {
+    /// Returns the canonical uppercase `otpauth://` algorithm identifier string.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`TotpAlgorithm`] variant to format.
+    ///
+    /// # Returns
+    ///
+    /// Returns `"SHA1"`, `"SHA256"`, or `"SHA512"`.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Sha1 => "SHA1",
@@ -47,6 +75,8 @@ impl TotpAlgorithm {
     }
 }
 
+/// Validated, zeroizing TOTP authenticator configuration holding the decoded binary shared secret,
+/// HMAC digest algorithm, digit count, step period, and optional issuer/account metadata.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct TotpConfig {
     pub secret: Zeroizing<Vec<u8>>,
@@ -58,6 +88,17 @@ pub struct TotpConfig {
 }
 
 impl std::fmt::Debug for TotpConfig {
+    /// Formats [`TotpConfig`] with `secret`, `issuer`, and `account_name` replaced by
+    /// `"[REDACTED]"` so debug output exposes only non-sensitive step parameters.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`TotpConfig`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TotpConfig")
@@ -74,6 +115,7 @@ impl std::fmt::Debug for TotpConfig {
     }
 }
 
+/// Point-in-time generated TOTP code paired with step countdown metadata and zeroized on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct TotpSnapshot {
     pub code: Zeroizing<String>,
@@ -85,6 +127,17 @@ pub struct TotpSnapshot {
 }
 
 impl std::fmt::Debug for TotpSnapshot {
+    /// Formats [`TotpSnapshot`] with `code` and `issuer` redacted as `"[REDACTED]"` to prevent
+    /// live OTP codes or service identifiers from leaking into logs.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`TotpSnapshot`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TotpSnapshot")
@@ -98,16 +151,46 @@ impl std::fmt::Debug for TotpSnapshot {
     }
 }
 
+/// Constructs the canonical [`VaultError::Crypto`] error returned for malformed TOTP secrets or
+/// `otpauth://` URIs.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns `VaultError::Crypto("invalid TOTP secret or otpauth URI")`.
 fn invalid_totp() -> VaultError {
     VaultError::Crypto("invalid TOTP secret or otpauth URI")
 }
 
+/// Verifies that an issuer or account label string contains no Unicode control or BiDi-override
+/// characters.
+///
+/// # Arguments
+///
+/// * `value` - Decoded URI label, issuer, or account-name text to inspect.
+///
+/// # Returns
+///
+/// Returns `true` when every character is free of control and BiDi-spoofing code points, or
+/// `false` otherwise.
 fn valid_metadata(value: &str) -> bool {
     !value
         .chars()
         .any(|character| character.is_control() || crate::envelope::is_bidi_control(character))
 }
 
+/// Converts a single ASCII hexadecimal byte (`0-9`, `a-f`, `A-F`) into its 4-bit numeric value.
+///
+/// # Arguments
+///
+/// * `byte` - Single ASCII byte following a `'%'` escape in a URI component.
+///
+/// # Returns
+///
+/// Returns `Some(0..=15)` when `byte` is a valid ASCII hex digit, or `None` otherwise.
 fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -117,6 +200,17 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+/// Percent-decodes an `otpauth://` URI path or query component into a valid UTF-8
+/// `Zeroizing<String>`, rejecting truncated `%XX` escapes and non-UTF-8 byte sequences.
+///
+/// # Arguments
+///
+/// * `input` - Raw URI label, query parameter key, or query parameter value slice.
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<String>` containing the decoded UTF-8 text, or [`VaultError::Crypto`] on
+/// invalid `%XX` hex escapes or invalid UTF-8 bytes.
 fn percent_decode(input: &str) -> Result<Zeroizing<String>, VaultError> {
     let mut output = Zeroizing::new(Vec::with_capacity(input.len()));
     let mut bytes = input.bytes();
@@ -135,6 +229,19 @@ fn percent_decode(input: &str) -> Result<Zeroizing<String>, VaultError> {
     Ok(Zeroizing::new(decoded))
 }
 
+/// Strips ASCII whitespace and hyphens, validates RFC 4648 Base32 alphabet (`A-Z`, `2-7`,
+/// case-insensitive) and optional `=` quantum padding, and decodes `1..=512` secret bytes into a
+/// `Zeroizing<Vec<u8>>`.
+///
+/// # Arguments
+///
+/// * `input` - Base32-encoded TOTP secret string (from standalone user input or URI `secret=`).
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<Vec<u8>>` containing the decoded secret key bytes, or
+/// [`VaultError::Crypto`] if padding, quantum length, alphabet characters, or decoded byte bounds
+/// (`1..=512`) are invalid.
 fn decode_base32(input: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let mut normalized = Zeroizing::new(String::with_capacity(input.len()));
     for character in input.chars() {
@@ -187,6 +294,17 @@ fn decode_base32(input: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     Ok(decoded)
 }
 
+/// Parses an optional `otpauth://` `algorithm` query parameter (such as `"SHA1"`, `"SHA256"`,
+/// `"SHA-512"`, or `"HMAC-SHA256"`), defaulting to [`TotpAlgorithm::Sha1`].
+///
+/// # Arguments
+///
+/// * `value` - Optional percent-decoded `algorithm` query string.
+///
+/// # Returns
+///
+/// Returns the matching [`TotpAlgorithm`], or [`VaultError::Crypto`] if an unrecognized digest
+/// algorithm is requested.
 fn parse_algorithm(value: Option<&str>) -> Result<TotpAlgorithm, VaultError> {
     let Some(value) = value else {
         return Ok(TotpAlgorithm::Sha1);
@@ -200,6 +318,17 @@ fn parse_algorithm(value: Option<&str>) -> Result<TotpAlgorithm, VaultError> {
     }
 }
 
+/// Parses an optional `otpauth://` `digits` query parameter and enforces `6..=8` output digits
+/// (defaulting to [`DEFAULT_TOTP_DIGITS`]).
+///
+/// # Arguments
+///
+/// * `value` - Optional percent-decoded `digits` query string.
+///
+/// # Returns
+///
+/// Returns the validated `u8` digit count in `6..=8`, or [`VaultError::Crypto`] if non-numeric or
+/// out of range.
 fn parse_digits(value: Option<&str>) -> Result<u8, VaultError> {
     let digits = match value {
         Some(value) => value.parse::<u8>().map_err(|_| invalid_totp())?,
@@ -211,6 +340,17 @@ fn parse_digits(value: Option<&str>) -> Result<u8, VaultError> {
     Ok(digits)
 }
 
+/// Parses an optional `otpauth://` `period` query parameter and enforces `15..=300` seconds
+/// (defaulting to [`DEFAULT_TOTP_PERIOD`]).
+///
+/// # Arguments
+///
+/// * `value` - Optional percent-decoded `period` query string.
+///
+/// # Returns
+///
+/// Returns the validated `u16` step duration in seconds, or [`VaultError::Crypto`] if non-numeric
+/// or outside `15..=300`.
 fn parse_period(value: Option<&str>) -> Result<u16, VaultError> {
     let period = match value {
         Some(value) => value.parse::<u16>().map_err(|_| invalid_totp())?,
@@ -223,6 +363,18 @@ fn parse_period(value: Option<&str>) -> Result<u16, VaultError> {
 }
 
 impl TotpConfig {
+    /// Parses either an `otpauth://totp/...` URI or a raw Base32 shared secret into a validated
+    /// [`TotpConfig`], enforcing character-count (`<= 2048`) and control-character checks first.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - Raw `otpauth://totp/...` URI or Base32 secret string.
+    ///
+    /// # Returns
+    ///
+    /// Returns a validated [`TotpConfig`] (defaulting raw Base32 secrets to `SHA1`, `6` digits,
+    /// `30`s period), or [`VaultError::Crypto`] if the URI scheme, parameters, or Base32 secret
+    /// are invalid.
     pub fn parse(input: &str) -> Result<Self, VaultError> {
         let input = input.trim_ascii();
         if input.is_empty()
@@ -250,6 +402,18 @@ impl TotpConfig {
         }
     }
 
+    /// Parses a validated `otpauth://` URI, rejecting `#` fragments, `hotp` or unknown authority
+    /// types, duplicate query keys, empty `issuer=` overrides, and BiDi/control characters.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - Trimmed string known to start with an ASCII case-insensitive `"otpauth://"`
+    ///   prefix.
+    ///
+    /// # Returns
+    ///
+    /// Returns the populated [`TotpConfig`], or [`VaultError::Crypto`] if the authority is `hotp`
+    /// or malformed, `secret` is missing/invalid, or any parameter fails validation.
     fn parse_uri(input: &str) -> Result<Self, VaultError> {
         let remainder = input.get(10..).ok_or_else(invalid_totp)?;
         if remainder.contains('#') {
@@ -320,6 +484,17 @@ impl TotpConfig {
         })
     }
 
+    /// Re-verifies secret length (`1..=512`), digit width (`6..=8`), step period (`15..=300`), and
+    /// BiDi/control hygiene on manually constructed [`TotpConfig`] instances prior to HMAC code
+    /// generation.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`TotpConfig`] to validate before computing an OTP code.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` if all invariants hold, or [`VaultError::Crypto`] otherwise.
     fn validate(&self) -> Result<(), VaultError> {
         if !(1..=MAX_TOTP_SECRET_BYTES).contains(&self.secret.len())
             || !(MIN_TOTP_DIGITS..=MAX_TOTP_DIGITS).contains(&self.digits)
@@ -338,6 +513,19 @@ impl TotpConfig {
         Ok(())
     }
 
+    /// Computes the RFC 6238 TOTP code and remaining time-step seconds at an explicit Unix
+    /// timestamp using 8-byte big-endian step counter HMAC evaluation and RFC 4226 dynamic
+    /// truncation while zeroizing all intermediate HMAC buffers.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Validated [`TotpConfig`] holding the shared secret and step parameters.
+    /// * `unix_seconds` - Seconds elapsed since the Unix epoch (`1970-01-01T00:00:00Z`).
+    ///
+    /// # Returns
+    ///
+    /// Returns a zeroizing [`TotpSnapshot`] containing the zero-padded OTP code and countdown
+    /// seconds, or [`VaultError::Crypto`] if configuration validation or arithmetic checks fail.
     pub fn generate_at(&self, unix_seconds: u64) -> Result<TotpSnapshot, VaultError> {
         self.validate()?;
         let counter = unix_seconds
@@ -400,6 +588,17 @@ impl TotpConfig {
         })
     }
 
+    /// Reads the current wall-clock Unix timestamp from [`SystemTime::now`] and generates the live
+    /// RFC 6238 [`TotpSnapshot`].
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Validated [`TotpConfig`] holding the shared secret and step parameters.
+    ///
+    /// # Returns
+    ///
+    /// Returns the live [`TotpSnapshot`], or [`VaultError::Crypto`] if the system clock precedes
+    /// [`UNIX_EPOCH`] or [`TotpConfig::generate_at`] fails.
     pub fn generate_now(&self) -> Result<TotpSnapshot, VaultError> {
         let unix_seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)

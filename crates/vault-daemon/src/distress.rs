@@ -13,10 +13,13 @@
 //! Stealth invariants:
 //! - Enrollments are indexed by `HMAC-SHA384("coyote:v1:cnsa2:distress-locator", identity_commitment)[..16]`
 //!   at `state_dir/distress/<locator_id>.bin` (`0600`) encrypted under a 32-byte `distress_pepper`
-//!   stored in the OS Keychain (falling back to `state_dir/keychain/` only when `is_available() == false`).
-//! - Trigger execution runs **before** normal slot authentication, wipes all local device keys,
-//!   biometric secrets, relay tokens, local SQLite unlock headers, and its own distress verifier,
-//!   pauses background watching, and returns standard [`VaultError::AuthenticationFailed`].
+//!   stored in the OS Keychain (macOS Keychain, Windows DPAPI, or Linux Secret Service, falling
+//!   back to `state_dir/keychain/` only when `is_available() == false`).
+//! - Trigger execution runs **before** normal slot authentication and human Step-Up verification,
+//!   cold-locks active and external `coyoted` sessions, wipes local device keys, biometric secrets,
+//!   and relay tokens without touching `data_dir`, executes unconditional two-stage SQLite unlock
+//!   header shredding, self-destructs verifier artifacts only once local cache bricking and daemon
+//!   neutralization are proven, and always returns opaque `VaultError::AuthenticationFailed`.
 
 use std::{
     collections::BTreeSet,
@@ -53,16 +56,24 @@ use crate::{
     sync_transport::clear_relay_token,
 };
 
+/// Subdirectory inside `state_dir` holding AEAD-encrypted `<locator_id>.bin` Distress enrollments.
 const DISTRESS_DIRECTORY: &str = "distress";
+/// Maximum accepted on-disk byte size for an encrypted Distress enrollment envelope (`64 KiB`).
 const MAX_ENROLLMENT_BYTES: u64 = 65_536;
+/// HKDF-SHA384 `info` label deriving the single-use AES-256-GCM subkey for enrollment envelopes.
 const ENROLLMENT_SUBKEY: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-subkey";
+/// AES-256-GCM AAD domain prefix binding enrollment ciphertexts to `locator_id` and `identity_commitment`.
 const ENROLLMENT_AAD: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-aad:";
+/// HKDF-SHA384 `info` domain prefix expanding the keyed Argon2id output into the 48-byte verifier hash.
 const VERIFIER_INFO: &[u8] = b"coyote:v1:cnsa2:distress-pin-verifier:";
+/// HMAC-SHA384 key domain deriving the 16-byte enrollment locator from `identity_commitment`.
 const LOCATOR_DOMAIN: &[u8] = b"coyote:v1:cnsa2:distress-locator";
 
 /// Minimum number of Unicode scalar characters required for an Emergency Distress PIN.
 pub const MIN_DISTRESS_PIN_CHARS: usize = 8;
 
+/// AEAD-sealed on-disk Distress PIN enrollment payload persisted under
+/// `state_dir/distress/<locator_id>.bin` and zeroized on drop.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 struct DistressEnrollment {
@@ -81,16 +92,29 @@ struct DistressEnrollment {
     known_keyfile_paths: Vec<PathBuf>,
 }
 
-/// Runtime handles supplied to [`check_and_execute_distress`] during pre-unlock checks.
+/// Runtime handles supplied to `check_and_execute_distress` during pre-unlock and Step-Up checks.
 pub struct DistressRuntime<'a> {
+    /// Daemon private state root directory containing `distress/`, `keychain/`, `biometrics/`, and `keys/`.
     pub state_dir: &'a Path,
+    /// Platform OS keychain provider holding slot Device Keys, relay tokens, and Distress peppers.
     pub keychain: &'a dyn KeychainProvider,
+    /// Platform biometric provider holding OS-half biometric slot secrets.
     pub biometric: &'a dyn BiometricProvider,
+    /// Optional atomic flag pausing background `data_dir` sync watching immediately on trigger.
     pub watcher_paused: Option<&'a AtomicBool>,
+    /// Optional `runtime_dir` of an external live `coyoted` instance to cold-lock from CLI flows.
     pub external_runtime_dir: Option<&'a Path>,
 }
 
-/// Computes `hex(HMAC-SHA384("coyote:v1:cnsa2:distress-locator", identity_commitment)[..16])`.
+/// Computes the 32-character lowercase hex Distress enrollment locator
+/// `hex(HMAC-SHA384("coyote:v1:cnsa2:distress-locator", identity_commitment)[..16])`.
+///
+/// # Arguments
+/// * `identity_commitment` - Pre-authentication 48-byte identity commitment read from `vault_header`.
+///
+/// # Returns
+/// `Ok(String)` containing the 32-character lowercase hexadecimal locator ID, or `VaultError::Crypto`
+/// if HMAC initialization fails.
 pub fn distress_locator_id(identity_commitment: &[u8; 48]) -> Result<String, VaultError> {
     let mut mac = <hmac::Hmac<Sha384> as KeyInit>::new_from_slice(LOCATOR_DOMAIN)
         .map_err(|_| VaultError::Crypto("distress locator configuration failed"))?;
@@ -102,6 +126,16 @@ pub fn distress_locator_id(identity_commitment: &[u8; 48]) -> Result<String, Vau
     Ok(coyote_vault_core::sync::hex_lower(prefix))
 }
 
+/// Validates `locator_id` as 32 lowercase ASCII hex characters and returns
+/// `state_dir/distress/<locator_id>.bin`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+///
+/// # Returns
+/// `Ok(PathBuf)` pointing to the encrypted enrollment file, or `VaultError::AuthenticationFailed`
+/// if `locator_id` is malformed.
 fn enrollment_path(state_dir: &Path, locator_id: &str) -> Result<PathBuf, VaultError> {
     if locator_id.len() != 32
         || locator_id
@@ -115,6 +149,15 @@ fn enrollment_path(state_dir: &Path, locator_id: &str) -> Result<PathBuf, VaultE
         .join(format!("{locator_id}.bin")))
 }
 
+/// Validates that a candidate Emergency Distress PIN meets length (`>= 8` Unicode scalar chars,
+/// `<= MAX_MASTER_PASSWORD_BYTES`) and control/bidirectional character hygiene rules.
+///
+/// # Arguments
+/// * `pin` - Candidate Distress PIN string slice.
+///
+/// # Returns
+/// `Ok(())` when `pin` satisfies all length and character constraints, or `VaultError::Crypto`
+/// otherwise.
 pub(crate) fn validate_pin(pin: &str) -> Result<(), VaultError> {
     if pin.is_empty()
         || pin.len() > MAX_MASTER_PASSWORD_BYTES
@@ -128,6 +171,17 @@ pub(crate) fn validate_pin(pin: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Persists the 32-byte `pepper` for `locator_id` in `keychain` when available, or in the private
+/// `0600` file fallback under `state_dir/keychain/` when no OS keyring is active.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` implementation.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+/// * `pepper` - Raw 256-bit (`[u8; 32]`) Distress PIN pepper bytes.
+///
+/// # Returns
+/// `Ok(())` when `pepper` is stored and verified, or a `VaultError` on storage failure.
 fn store_pepper(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -141,6 +195,16 @@ fn store_pepper(
     }
 }
 
+/// Loads the 32-byte `distress_pepper` for `locator_id` from `keychain` or the private `0600`
+/// fallback store inside `state_dir/keychain/`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` implementation.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+///
+/// # Returns
+/// `Ok(Zeroizing<[u8; 32]>)` containing the 256-bit pepper, or a `VaultError` if absent or unreadable.
 fn load_pepper(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -156,6 +220,16 @@ fn load_pepper(
     }
 }
 
+/// Deletes the Distress PIN pepper for `locator_id` from both `keychain` (when available) and any
+/// private `0600` fallback file under `state_dir/keychain/`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` implementation.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+///
+/// # Returns
+/// `Ok(())` when both stores report removal or absence, or a `VaultError` if either deletion fails.
 fn delete_pepper(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -170,6 +244,18 @@ fn delete_pepper(
     keychain_res.and(fallback_res)
 }
 
+/// Derives the 48-byte Distress PIN verifier using `pepper`-keyed Argon2id v0x13 over zeroizing
+/// memory blocks followed by HKDF-SHA384 domain expansion bound to `identity_commitment`.
+///
+/// # Arguments
+/// * `pin` - Candidate or enrolled Distress PIN string slice.
+/// * `pepper` - Page-locked 32-byte `LockedKey` pepper retrieved from the OS keychain.
+/// * `params` - Validated Argon2id cost parameters and 32-byte random salt.
+/// * `identity_commitment` - 48-byte vault identity commitment bound into HKDF `info`.
+///
+/// # Returns
+/// `Ok(Zeroizing<[u8; 48]>)` containing the 48-byte verifier digest, or `VaultError::Crypto` if
+/// `params` fail validation or Argon2id/HKDF derivation fails.
 fn derive_verifier(
     pin: &str,
     pepper: &LockedKey,
@@ -210,6 +296,16 @@ fn derive_verifier(
     Ok(verifier)
 }
 
+/// Builds the domain-separated AES-256-GCM associated data
+/// (`ENROLLMENT_AAD || locator_id || identity_commitment`) binding an encrypted Distress
+/// enrollment file to its vault identity.
+///
+/// # Arguments
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+/// * `identity_commitment` - 48-byte pre-authentication identity commitment from `vault_header`.
+///
+/// # Returns
+/// `Vec<u8>` containing the concatenated associated data bytes.
 fn enrollment_aad(locator_id: &str, identity_commitment: &[u8; 48]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(ENROLLMENT_AAD.len() + 32 + 48);
     aad.extend_from_slice(ENROLLMENT_AAD);
@@ -218,6 +314,18 @@ fn enrollment_aad(locator_id: &str, identity_commitment: &[u8; 48]) -> Vec<u8> {
     aad
 }
 
+/// Serializes and AEAD-seals `enrollment` under `pepper`, writing the encrypted envelope to a new
+/// private `0600` temporary sibling file inside `state_dir/distress/`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+/// * `pepper` - Page-locked 32-byte `LockedKey` sealing the enrollment envelope.
+/// * `enrollment` - `DistressEnrollment` record to serialize and encrypt.
+///
+/// # Returns
+/// `Ok((temporary_path, destination_path))` ready for atomic commit, or a `VaultError` if
+/// directory creation, symlink rejection, serialization, AEAD sealing, or file creation fails.
 fn stage_enrollment_temp_file(
     state_dir: &Path,
     locator_id: &str,
@@ -253,6 +361,22 @@ fn stage_enrollment_temp_file(
     Ok((temporary, destination))
 }
 
+/// Commits a staged Distress enrollment file and its new OS-keychain `new_pepper` transactionally,
+/// rolling back to any previous enrollment and pepper if atomic file replacement or read-back
+/// verification fails.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` storing `new_pepper`.
+/// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
+/// * `identity_commitment` - 48-byte vault identity commitment verified during read-back.
+/// * `new_pepper` - Newly generated 32-byte Distress PIN pepper bytes.
+/// * `temporary` - Staged `0600` temporary enrollment file path.
+/// * `destination` - Final `state_dir/distress/<locator_id>.bin` destination path.
+///
+/// # Returns
+/// `Ok(())` once both `new_pepper` and `destination` are committed and round-trip verified via
+/// `read_enrollment`, or a `VaultError` after restoring prior enrollment state.
 fn commit_staged_enrollment(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -326,6 +450,18 @@ fn commit_staged_enrollment(
     }
 }
 
+/// Loads, decrypts, and validates the Distress PIN enrollment for `identity_commitment` if an
+/// enrollment file exists under `state_dir/distress/`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` supplying the 32-byte `distress_pepper`.
+/// * `identity_commitment` - 48-byte pre-authentication identity commitment of the target vault.
+///
+/// # Returns
+/// `Ok(Some((locator_id, enrollment, pepper)))` when a valid authenticated enrollment exists,
+/// `Ok(None)` when no enrollment file is present, or `VaultError::AuthenticationFailed` /
+/// `VaultError::Io` if the file or AEAD envelope is tampered, oversized, or unreadable.
 fn read_enrollment(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -376,6 +512,14 @@ fn read_enrollment(
 
 /// Evaluates a dummy keyed Argon2id KDF at `params` cost to equalize failed-unlock KDF counts
 /// across unenrolled vaults, Distress-enrolled vaults, Distress PIN triggers, and shredded caches.
+///
+/// # Arguments
+/// * `candidate` - Candidate unlock passphrase hashed into the throwaway zeroizing Argon2id buffer.
+/// * `params` - Validated Argon2id cost parameters matching the vault's KDF work factor.
+///
+/// # Returns
+/// `Ok(())` after completing one full keyed Argon2id evaluation over fresh random salt and secret
+/// bytes, or `VaultError::Rng` / `VaultError::Crypto` if `params` are invalid or CSPRNG fails.
 pub fn run_dummy_argon2_equalizer(candidate: &str, params: &KdfParams) -> Result<(), VaultError> {
     params.validate()?;
     let mut salt = Zeroizing::new([0u8; 32]);
@@ -409,8 +553,18 @@ pub fn run_dummy_argon2_equalizer(candidate: &str, params: &KdfParams) -> Result
     Ok(())
 }
 
+/// Minimum required Unicode scalar Levenshtein edit distance between a Distress PIN and the
+/// vault's Master Password.
 const MIN_DISTRESS_PASSWORD_EDIT_DISTANCE: usize = 4;
 
+/// Checks whether `haystack` contains `needle` as a contiguous Unicode scalar subslice.
+///
+/// # Arguments
+/// * `haystack` - Lowercased Unicode scalar slice being searched.
+/// * `needle` - Lowercased Unicode scalar subslice to test for containment.
+///
+/// # Returns
+/// `true` if `needle` is empty or occurs contiguously inside `haystack`; `false` otherwise.
 fn contains_char_subslice(haystack: &[char], needle: &[char]) -> bool {
     if needle.is_empty() {
         return true;
@@ -423,8 +577,17 @@ fn contains_char_subslice(haystack: &[char], needle: &[char]) -> bool {
         .any(|window| window == needle)
 }
 
-/// Returns `true` when the Unicode scalar Levenshtein edit distance between `left` and `right`
-/// is strictly less than `threshold` (`O(N * threshold)` banded DP with zeroizing row buffers).
+/// Checks whether the Unicode scalar Levenshtein edit distance between `left` and `right` is
+/// strictly less than `threshold` using `O(N * threshold)` banded dynamic programming with
+/// zeroizing row buffers.
+///
+/// # Arguments
+/// * `left` - First lowercased character slice.
+/// * `right` - Second lowercased character slice.
+/// * `threshold` - Exclusive upper bound on edit distance (returns `false` immediately when `0`).
+///
+/// # Returns
+/// `true` when the edit distance between `left` and `right` is `< threshold`; `false` otherwise.
 fn edit_distance_below(left: &[char], right: &[char], threshold: usize) -> bool {
     if threshold == 0 {
         return false;
@@ -500,6 +663,17 @@ fn edit_distance_below(left: &[char], right: &[char], threshold: usize) -> bool 
         .is_some_and(|dist| dist < threshold)
 }
 
+/// Enforces that `distress_pin` neither matches `current_master_password`, shares a case-insensitive
+/// substring in either direction, nor lies within `MIN_DISTRESS_PASSWORD_EDIT_DISTANCE` (`4`) edits
+/// so a typo during normal unlock cannot accidentally trigger Distress wiping.
+///
+/// # Arguments
+/// * `distress_pin` - Candidate or enrolled Emergency Distress PIN.
+/// * `current_master_password` - Active or proposed Master Password to compare against.
+///
+/// # Returns
+/// `Ok(())` when the two secrets are sufficiently distinct, or `VaultError::Crypto` if they match
+/// or are too similar.
 fn ensure_pin_distinct_from_master_password(
     distress_pin: &str,
     current_master_password: &str,
@@ -532,7 +706,22 @@ fn ensure_pin_distinct_from_master_password(
     Ok(())
 }
 
-/// Enrolls or rotates a vault's Keychain-peppered Argon2id Distress PIN verifier.
+/// Enrolls or rotates a vault's Keychain-peppered Argon2id Emergency Distress PIN verifier after
+/// validating PIN rules and minimum edit-distance separation from `current_master_password`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` storing the fresh 256-bit `distress_pepper`.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+/// * `current_master_password` - Verified current human Master Password checked for separation.
+/// * `distress_pin` - New Emergency Distress PIN (`>= 8` Unicode scalar characters).
+/// * `kdf_params` - Production-validated Argon2id cost parameters and salt for the verifier.
+/// * `known_slot_ids` - Currently enrolled unlock slot UUIDs recorded for complete Distress cleanup.
+/// * `known_keyfile_paths` - Known local `.key` paths recorded for zero-wipe removal on trigger.
+///
+/// # Returns
+/// `Ok(())` once the new pepper and AEAD-sealed enrollment file are transactionally committed and
+/// verified, or a `VaultError` if validation, KDF derivation, or storage fails.
 #[allow(clippy::too_many_arguments)]
 pub fn set_distress_pin(
     state_dir: &Path,
@@ -576,6 +765,17 @@ pub fn set_distress_pin(
 
 /// Non-destructively verifies whether `candidate_pin` matches the enrolled Distress PIN for
 /// `vault_path` in constant time, without locking the session or wiping any credentials.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` holding the 256-bit `distress_pepper`.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+/// * `candidate_pin` - Single-input candidate Distress PIN entered by the user to test memory.
+///
+/// # Returns
+/// `Ok(true)` if `candidate_pin` matches the enrolled Distress PIN, `Ok(false)` if it does not
+/// match, or `VaultError::Crypto` if `candidate_pin` is malformed or no readable Distress PIN is
+/// configured.
 pub fn verify_remembered_distress_pin(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -604,7 +804,17 @@ pub fn verify_remembered_distress_pin(
     ))
 }
 
-/// Removes any enrolled Distress PIN pepper and encrypted verifier file for `vault_path`.
+/// Removes any enrolled Distress PIN pepper and zero-wipes the encrypted verifier file for
+/// `vault_path`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` from which the pepper is deleted.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+///
+/// # Returns
+/// `Ok(())` once both the enrollment file (if present) and keychain/fallback pepper are removed,
+/// or a `VaultError` if header inspection or credential deletion fails.
 pub fn clear_distress_pin(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -626,6 +836,16 @@ pub fn clear_distress_pin(
 /// Best-effort appends newly enrolled unlock slot IDs and external `.key` file paths to an
 /// existing Distress PIN enrollment so subsequent Distress executions wipe slots and keyfiles
 /// added after initial Distress PIN setup.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` unlocking the existing Distress enrollment envelope.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+/// * `new_slot_id` - Optional newly enrolled unlock slot UUID to track.
+/// * `new_keyfile_paths` - Slice of newly associated `.key` file paths to track.
+///
+/// # Returns
+/// `()` after updating the encrypted enrollment file in place when an active enrollment exists.
 pub fn register_enrolled_slot_and_paths(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -668,6 +888,16 @@ pub fn register_enrolled_slot_and_paths(
 /// Best-effort purges orphaned OS keychain slot keys, biometric secrets/files, and Distress PIN
 /// verifier artifacts belonging to a superseded `.vault` cache before its file is unlinked during
 /// local `ConnectVaultDataFolder` / `coyote connect` re-pairing.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` holding slot keys and Distress peppers.
+/// * `biometric` - Active `BiometricProvider` holding OS biometric slot secrets.
+/// * `old_vault_path` - Path to the superseded `.vault` SQLite cache file being replaced.
+/// * `keep_slot_id` - Optional slot UUID to preserve when shared across re-pairing.
+///
+/// # Returns
+/// `()` after best-effort cleanup of superseded keychain, biometric, and Distress artifacts.
 pub fn cleanup_superseded_cache_artifacts(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -688,7 +918,18 @@ pub fn cleanup_superseded_cache_artifacts(
     let _ = clear_distress_pin(state_dir, keychain, old_vault_path);
 }
 
-/// Returns `true` when an Emergency Distress PIN is configured and readable for `vault_path`.
+/// Checks whether an Emergency Distress PIN enrollment is currently configured, decryptable, and
+/// valid for `vault_path`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` holding the Distress pepper.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+///
+/// # Returns
+/// `Ok(true)` when a valid authenticated Distress enrollment is present for `vault_path`,
+/// `Ok(false)` when unconfigured or unreadable, or a `VaultError` if `vault_path` header
+/// inspection fails.
 pub fn configuration_status(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -704,6 +945,16 @@ pub fn configuration_status(
 /// Verifies in constant time that `proposed_password` neither matches nor is too similar to an
 /// active Distress PIN (`edit_distance >= 4` and no shared prefix/substring) during
 /// `RotateMasterPassword` or `AddUnlockSlot`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` holding the Distress pepper.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+/// * `proposed_password` - Candidate Master Password being enrolled or rotated.
+///
+/// # Returns
+/// `Ok(())` when no active Distress PIN exists or `proposed_password` is safely distinct from it,
+/// or `VaultError::Crypto` if `proposed_password` matches or lies too close to the Distress PIN.
 pub fn reject_distress_password(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
@@ -734,6 +985,15 @@ pub fn reject_distress_password(
     Ok(())
 }
 
+/// Clears read-only attributes, best-effort overwrites a regular non-symlink secret file with
+/// zeros + `fsync`, and unlinks it from the filesystem, treating `NotFound` as idempotent success.
+///
+/// # Arguments
+/// * `path` - Filesystem path to the local `.key`, `.bio`, or Distress enrollment file to destroy.
+///
+/// # Returns
+/// `Ok(())` once `path` is unlinked (or already absent / non-regular), or `VaultError::Io` if
+/// unlinking fails while the file remains on disk.
 fn remove_secret_file(path: &Path) -> Result<(), VaultError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -795,9 +1055,12 @@ fn remove_secret_file(path: &Path) -> Result<(), VaultError> {
 /// standalone CLI command), forces `Lock { hard: true }` (dropping any open `Vault` and
 /// `SoftCapsule` in daemon RAM), and confirms `DaemonStatus.state == SessionState::ColdLocked`.
 ///
-/// Returns `true` when either no daemon endpoint exists in `runtime_dir` or `ColdLocked` is
-/// confirmed; returns `false` if a daemon endpoint/auth file exists and `ColdLocked` could not be
-/// verified (escalating local SQLite unlock-header shredding).
+/// # Arguments
+/// * `runtime_dir` - Runtime IPC directory of the external `coyoted` process to probe and lock.
+///
+/// # Returns
+/// `true` when either no daemon endpoint exists in `runtime_dir` or `SessionState::ColdLocked` is
+/// confirmed; `false` if an endpoint or auth file exists and cold-lock could not be verified.
 fn neutralize_external_daemon(runtime_dir: &Path) -> bool {
     let has_auth = crate::ipc::auth_file_path(runtime_dir)
         .symlink_metadata()
@@ -830,9 +1093,17 @@ fn neutralize_external_daemon(runtime_dir: &Path) -> bool {
         .is_ok_and(|(_, status)| status.state == crate::protocol::SessionState::ColdLocked)
 }
 
-/// Returns `true` unless `path` is provably absent (`ErrorKind::NotFound`), treating surviving
-/// regular files, symlinks, non-regular entries, and permission-denied inspection errors as
-/// potentially surviving credential material so local cache header shredding is forced.
+/// Checks whether `path` might still exist on disk, returning `true` unless `symlink_metadata`
+/// fails specifically with `io::ErrorKind::NotFound`.
+///
+/// Treats surviving regular files, symlinks, non-regular entries, and permission-denied inspection
+/// errors conservatively as potentially surviving credential material.
+///
+/// # Arguments
+/// * `path` - Filesystem path to inspect after attempted deletion.
+///
+/// # Returns
+/// `false` strictly when `path` is provably absent (`ErrorKind::NotFound`); `true` otherwise.
 fn secret_file_survives(path: &Path) -> bool {
     !matches!(
         fs::symlink_metadata(path),
@@ -840,10 +1111,21 @@ fn secret_file_survives(path: &Path) -> bool {
     )
 }
 
-/// Wipes a candidate `.key` path while strictly protecting all Vault Data Folders. If `path` is a
-/// symlink pointing to a regular `.key` file outside all `data_dir`s, wipes both the target and
-/// the symlink; any ambiguous, unresolvable, or `data_dir`-resident target is left untouched in
-/// `data_dir` while reporting `true` (credential survived) so local SQLite headers are shredded.
+/// Wipes a candidate `.key` path while strictly protecting all Vault Data Folders.
+///
+/// If `path` is a symlink pointing to a regular `.key` file outside every registered or active
+/// `data_dir`, wipes both the target and the symlink; any ambiguous, unresolvable, or
+/// `data_dir`-resident target is left untouched inside `data_dir` while reporting whether
+/// credential material survived.
+///
+/// # Arguments
+/// * `path` - Candidate local `.key` file or symlink path to destroy.
+/// * `active_data_dir` - Optional active Vault Data Folder path that must never be modified.
+/// * `registry` - Loaded `VaultProfileRegistry` whose `data_dir` roots are all write-protected.
+///
+/// # Returns
+/// `false` when the candidate (and any valid external `.key` symlink target) is provably absent
+/// after wiping; `true` if any file or protected target still survives.
 fn wipe_distress_keyfile_candidate(
     path: &Path,
     active_data_dir: Option<&Path>,
@@ -888,24 +1170,33 @@ fn wipe_distress_keyfile_candidate(
     secret_file_survives(path)
 }
 
-/// Evaluates `candidate` against any enrolled Distress PIN **before** normal slot authentication.
+/// Evaluates `candidate` against any enrolled Distress PIN **before** normal slot authentication
+/// or human Step-Up verification.
 ///
-/// On constant-time match, wipes local Keychain slot keys, biometric secrets/files, local `.key`
-/// files (never touching `<data_dir>`), relay tokens, optional SQLite unlock headers, and its own
-/// distress verifier, then returns `Err(VaultError::AuthenticationFailed)`.
+/// On constant-time match, cold-locks the in-process and external `coyoted` sessions, pauses
+/// background directory watching, wipes OS Keychain slot keys, biometric split-secrets/files,
+/// local `.key` files (never touching `<data_dir>`), and relay tokens, executes unconditional
+/// two-stage SQLite cache header shredding (`shred_slot_keys_and_manifests_at_path` followed by
+/// `shred_unlock_headers_at_path`), self-destructs the Distress pepper and verifier strictly once
+/// Stage 1 shredding and external daemon cold-lock are proven, and returns opaque
+/// `Err(VaultError::AuthenticationFailed)`.
 ///
-/// # Failure handling (never "fail open")
-/// Every cleanup step is attempted even if an earlier one fails, and each credential deletion is
-/// **verified** afterwards (Keychain entry absent, `.bio`/`.key` file no longer present):
-/// - If any device-key material survives, the local cache's unlock headers are shredded anyway,
-///   even when header shredding was not selected. The cache is only a device-local copy; the
-///   vault stays fully recoverable from the Vault Data Folder with the `CYQ1` kit, so bricking it
-///   is the safe outcome when a credential could not be destroyed.
-/// - The distress pepper and verifier are destroyed **only** once the device is provably bricked
-///   (all credentials destroyed and any requested shred done, or a forced shred succeeded).
-///   Otherwise they are kept so the next Distress PIN entry retries the remaining cleanup.
+/// # Arguments
+/// * `runtime` - `DistressRuntime` providing `state_dir`, OS providers, watcher pause handle, and
+///   optional external `runtime_dir`.
+/// * `session` - Mutable daemon `Session` cold-locked immediately upon Distress PIN match.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file being unlocked or verified.
+/// * `active_data_dir` - Optional active Vault Data Folder protected from `.key` deletion sweeps.
+/// * `profile_id` - Optional active profile UUID used to locate default managed `.key` files.
+/// * `candidate` - Submitted passphrase or PIN screened in constant time before slot unlock.
+/// * `requested_keyfile_paths` - Explicit `.key` paths supplied with the unlock request.
+/// * `default_keyfile_path` - Optional profile default `.key` path configured on the server.
+/// * `now` - Monotonic timestamp passed to `Session::lock` and `Session::protected_paths`.
 ///
-/// The caller always receives the same opaque error so an observer cannot tell what happened.
+/// # Returns
+/// `Ok(false)` when no Distress PIN is enrolled, the enrollment artifact is unreadable, or
+/// `candidate` does not match; `Err(VaultError::AuthenticationFailed)` whenever the Distress PIN
+/// matches and duress execution runs (or verifier derivation fails).
 #[allow(clippy::too_many_arguments)]
 pub fn check_and_execute_distress(
     runtime: &DistressRuntime<'_>,

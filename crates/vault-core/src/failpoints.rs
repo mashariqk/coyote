@@ -1,11 +1,19 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Deterministic Rust-API fault-injection hooks and KDF counters for adversarial tests.
+//! Deterministic Rust-API fault-injection hooks and Argon2id KDF counters for adversarial tests.
 //!
-//! These hooks are never wired to environment variables, CLI flags, config files, or IPC commands
-//! in production binaries; they can only be configured directly in Rust test code and are scoped
-//! to explicit target database paths so concurrent tests remain isolated.
+//! Provides programmatic failure boundaries ([`CoreFailpoint`]) around SQLite transaction commits
+//! and WAL truncation checkpoints so crash-durability tests can inject synthetic I/O errors or
+//! synchronization callbacks ([`FailpointAction`]) and verify atomic rollback and cache-index
+//! consistency. Each rule returns an RAII [`FailpointGuard`] and can be scoped to a specific
+//! canonicalized SQLite database path so concurrent test threads never interfere with one another.
+//!
+//! Also tracks per-thread and process-wide Argon2id evaluations ([`thread_argon2_evaluations`] and
+//! [`global_argon2_evaluations`]) so timing-parity and anti-enumeration tests can assert exact KDF
+//! invocation counts across normal unlock, Emergency Distress PIN verification, and invalid slot
+//! attempts. These hooks are strictly Rust-API constructs and are never wired to CLI flags,
+//! configuration files, environment state, or IPC messages.
 
 use std::{
     cell::Cell,
@@ -41,6 +49,7 @@ pub enum FailpointAction {
     Custom(Arc<dyn Fn() -> Result<(), VaultError> + Send + Sync>),
 }
 
+/// Internal registry entry pairing a unique rule identifier with its path filter and fault action.
 struct FailpointRule {
     id: u64,
     target_path: Option<PathBuf>,
@@ -57,10 +66,32 @@ thread_local! {
     static THREAD_ARGON2_EVALS: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Lazily initializes and returns a reference to the process-wide failpoint rule registry mutex.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns a `'static` reference to the [`Mutex`] protecting the active `FailpointRule` list.
 fn rules_lock() -> &'static Mutex<Vec<FailpointRule>> {
     RULES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Compares a failpoint rule's target path against a candidate SQLite database path, falling back
+/// to filesystem canonicalization so symlinked temporary directories (such as `/var` vs
+/// `/private/var` on macOS) match reliably.
+///
+/// # Arguments
+///
+/// * `rule_target` - Target database path configured when the failpoint rule was installed.
+/// * `candidate` - Database path currently reaching a [`CoreFailpoint`] boundary.
+///
+/// # Returns
+///
+/// Returns `true` if `rule_target` equals `candidate` verbatim or after `std::fs::canonicalize`,
+/// and `false` otherwise.
 fn paths_match(rule_target: &Path, candidate: &Path) -> bool {
     if rule_target == candidate {
         return true;
@@ -80,6 +111,16 @@ pub struct FailpointGuard {
 }
 
 impl Drop for FailpointGuard {
+    /// Removes the associated failpoint rule from the global registry when the guard goes out of
+    /// scope, recovering gracefully even if another test thread panicked while holding the mutex.
+    ///
+    /// # Arguments
+    ///
+    /// * `&mut self` - The [`FailpointGuard`] whose rule ID is being unregistered.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()` after pruning any remaining rule matching `self.id`.
     fn drop(&mut self) {
         let mut guard = rules_lock()
             .lock()
@@ -88,7 +129,20 @@ impl Drop for FailpointGuard {
     }
 }
 
-/// Installs a deterministic failpoint rule scoped to `target_path` (or process-wide when `None`).
+/// Installs a deterministic failpoint rule scoped to `target_path` (or process-wide when `None`)
+/// and returns an RAII [`FailpointGuard`] that automatically removes the rule when dropped.
+///
+/// # Arguments
+///
+/// * `target_path` - Optional SQLite `.vault` path restricting the rule to one database file, or
+///   `None` to match every vault database in the current process.
+/// * `point` - Storage lifecycle boundary ([`CoreFailpoint`]) at which `action` should fire.
+/// * `action` - Fault behavior ([`FailpointAction`]) executed when the boundary is reached.
+///
+/// # Returns
+///
+/// Returns a [`FailpointGuard`] keeping the rule active until dropped (or consumed by
+/// [`FailpointAction::IoErrorOnce`]).
 pub fn install_failpoint(
     target_path: Option<PathBuf>,
     point: CoreFailpoint,
@@ -109,7 +163,18 @@ pub fn install_failpoint(
     FailpointGuard { id }
 }
 
-/// Returns `true` without consuming any one-shot rule if a failpoint is armed for `(db_path, point)`.
+/// Checks non-destructively whether at least one active failpoint rule currently matches
+/// `(db_path, point)` without firing or disarming one-shot rules.
+///
+/// # Arguments
+///
+/// * `db_path` - Path to the SQLite `.vault` database querying failpoint state.
+/// * `point` - Storage lifecycle boundary ([`CoreFailpoint`]) to probe.
+///
+/// # Returns
+///
+/// Returns `true` if a matching failpoint rule is currently armed for `(db_path, point)`, or
+/// `false` when no rule matches.
 pub fn is_armed(db_path: &Path, point: CoreFailpoint) -> bool {
     let guard = rules_lock()
         .lock()
@@ -123,7 +188,18 @@ pub fn is_armed(db_path: &Path, point: CoreFailpoint) -> bool {
     })
 }
 
-/// Evaluates any installed failpoint rule matching `(db_path, point)`.
+/// Evaluates the first installed failpoint rule matching `(db_path, point)`, atomically removing
+/// [`FailpointAction::IoErrorOnce`] rules before executing the configured fault outside the lock.
+///
+/// # Arguments
+///
+/// * `db_path` - Path to the SQLite `.vault` database reaching the lifecycle boundary.
+/// * `point` - Storage lifecycle boundary ([`CoreFailpoint`]) currently being crossed.
+///
+/// # Returns
+///
+/// Returns `Ok(())` when no rule matches or when a custom callback returns `Ok(())`, or returns
+/// the injected [`VaultError`] (such as [`VaultError::Io`]) when a fault fires.
 pub fn check(db_path: &Path, point: CoreFailpoint) -> Result<(), VaultError> {
     let matched_action = {
         let mut guard = rules_lock()
@@ -155,7 +231,16 @@ pub fn check(db_path: &Path, point: CoreFailpoint) -> Result<(), VaultError> {
     }
 }
 
-/// Records one Argon2id invocation on both the current thread and the global counter.
+/// Increments both the process-global atomic Argon2id evaluation counter and the calling OS
+/// thread's saturating thread-local Argon2id evaluation counter.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns `()` after recording the KDF invocation.
 pub fn record_argon2_evaluation() {
     GLOBAL_ARGON2_EVALS.fetch_add(1, Ordering::Relaxed);
     THREAD_ARGON2_EVALS.with(|count| {
@@ -163,12 +248,29 @@ pub fn record_argon2_evaluation() {
     });
 }
 
-/// Returns the cumulative number of Argon2id evaluations executed on the current OS thread.
+/// Reads the cumulative number of Argon2id KDF derivations executed on the calling OS thread.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns the saturating `usize` count of Argon2id evaluations recorded on the current thread.
 pub fn thread_argon2_evaluations() -> usize {
     THREAD_ARGON2_EVALS.with(Cell::get)
 }
 
-/// Returns the cumulative number of Argon2id evaluations executed across the process.
+/// Reads the cumulative number of Argon2id KDF derivations executed across all threads in the
+/// current process.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns the `usize` count of Argon2id evaluations recorded globally since process startup.
 pub fn global_argon2_evaluations() -> usize {
     GLOBAL_ARGON2_EVALS.load(Ordering::Relaxed)
 }

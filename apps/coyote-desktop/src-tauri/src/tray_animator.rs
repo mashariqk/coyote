@@ -1,8 +1,21 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Procedural `64x64` RGBA system-tray Coyote emblem and `2s` `#F59E0B` amber activity ring
-//! animator driven by `coyoted`'s `WatchVaultActivity` long-poll stream.
+//! Procedural `64x64` RGBA Menu Bar / System Tray Coyote emblem renderer and `2s` `#F59E0B` amber
+//! activity ring animator driven by `coyoted`'s `WatchVaultActivity` long-poll IPC stream.
+//!
+//! Architecture and zero-idle-CPU guarantees:
+//! - Pre-renders all platform-specific `64x64` RGBA frames once at startup (`MacOs` monochrome
+//!   `NSImage` template idle frame + `12`-frame rotating amber sweep, `Windows` `#1E293B` slate
+//!   badge + `8`-frame sweep, and `Linux` `3`-frame pulsing amber beacon with private `0700`
+//!   `$XDG_RUNTIME_DIR/coyote-tray` staging outside world-readable `/tmp`).
+//! - Parks the `coyote-tray-anim` worker on a `Condvar` at `0%` CPU while idle and yields `35 ms`
+//!   before the first main-thread `set_icon` update so secret decryption and concealed pasteboard
+//!   writes never contend with AppKit, Win32, or StatusNotifierItem tray updates.
+//! - Maintains a dedicated `coyote-tray-watch` AEAD IPC channel issuing `WatchVaultActivity`
+//!   long-polls to trigger the `2s` amber ring, play rate-limited OS system chimes on secret
+//!   access, and scrub active clipboards and auxiliary windows immediately on daemon lock or
+//!   Anti-Harvesting Velocity Guard cold-lock transitions.
 
 #[cfg(any(target_os = "linux", test))]
 use std::path::{Path, PathBuf};
@@ -18,11 +31,17 @@ use tauri::Emitter;
 
 use crate::{DesktopState, hide_auxiliary_windows, set_active_keyfile};
 
+/// Width and height in pixels of every procedurally rendered square system-tray icon frame.
 pub const TRAY_ICON_DIM: u32 = 64;
+/// Total RGBA byte length (`16,384` bytes) of a single `64x64` tray icon buffer.
 pub const TRAY_RGBA_BYTES: usize = (TRAY_ICON_DIM as usize) * (TRAY_ICON_DIM as usize) * 4;
+/// Warm `#F59E0B` amber RGB triplet rendered along the active secret-access ring sweep.
 const AMBER_RGB: [u8; 3] = [245, 158, 11]; // #F59E0B
+/// Deep `#1E293B` slate RGB triplet filling the circular badge background on non-templated frames.
 const SLATE_BADGE_RGB: [u8; 3] = [30, 41, 59]; // #1E293B
+/// Muted `#475569` slate RGB triplet drawn along the outer ring track beneath active sweeps.
 const SLATE_TRACK_RGB: [u8; 3] = [71, 85, 105]; // #475569
+/// High-contrast `#F8FAFC` off-white RGB triplet used for the Coyote emblem on slate badges.
 const LIGHT_MARK_RGB: [u8; 3] = [248, 250, 252]; // #F8FAFC
 
 /// Platform-tuned frame cadence, hold duration, and template behavior for the tray activity cue.
@@ -41,6 +60,17 @@ pub enum TrayPlatformProfile {
 }
 
 impl TrayPlatformProfile {
+    /// Selects the compile-time `TrayPlatformProfile` matching the host operating system.
+    ///
+    /// Maps `macos` to [`Self::MacOs`], `windows` to [`Self::Windows`], and all other Unix/Linux
+    /// targets to [`Self::Linux`].
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * The [`TrayPlatformProfile`] governing frame count, interval, hold duration, and template
+    ///   rendering for the current target OS.
     pub const fn current() -> Self {
         if cfg!(target_os = "macos") {
             Self::MacOs
@@ -54,18 +84,45 @@ impl TrayPlatformProfile {
 
 /// Startup-cached `64x64` RGBA tray icon frames (`16,384` bytes per frame).
 pub struct PreRenderedTrayFrames {
+    /// RGBA pixel buffer (`16,384` bytes) displayed whenever the tray activity cue is idle.
     pub idle: Vec<u8>,
+    /// Ordered sequence of RGBA pixel buffers cycled while the `#F59E0B` amber cue is active.
     pub active: Vec<Vec<u8>>,
+    /// Delay between consecutive active animation frames.
     pub frame_interval: Duration,
+    /// Total duration the `#F59E0B` amber activity cue stays visible after a secret access event.
     pub hold_duration: Duration,
+    /// Whether `idle` should be registered with `set_icon_templated(true)` for macOS menu bar tinting.
     pub idle_templated: bool,
 }
 
 impl PreRenderedTrayFrames {
+    /// Pre-renders the idle and active `64x64` RGBA tray frames for the current target platform.
+    ///
+    /// Delegates to [`Self::for_profile`] using [`TrayPlatformProfile::current`] so all pixel
+    /// synthesis completes once during application startup.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * A populated [`PreRenderedTrayFrames`] cache tuned for the host OS.
     pub fn for_current_platform() -> Self {
         Self::for_profile(TrayPlatformProfile::current())
     }
 
+    /// Pre-renders the idle frame and all `#F59E0B` amber activity frames for `profile`.
+    ///
+    /// Synthesizes anti-aliased signed-distance-field buffers for the Coyote geometric head-and-keyhole
+    /// emblem, optional `#1E293B` slate badge, and either a rotating `120°` sweep + `90°` fade
+    /// (`MacOs`/`Windows`) or a `3`-step pulsing full-ring beacon (`Linux`).
+    ///
+    /// # Arguments
+    /// * `profile` - Target [`TrayPlatformProfile`] specifying frame count, cadence, and badge style.
+    ///
+    /// # Returns
+    /// * A [`PreRenderedTrayFrames`] bundle containing the `16,384`-byte idle buffer, active frame
+    ///   ring, frame cadence, hold window, and template flag.
     pub fn for_profile(profile: TrayPlatformProfile) -> Self {
         match profile {
             TrayPlatformProfile::MacOs => {
@@ -129,19 +186,47 @@ impl PreRenderedTrayFrames {
     }
 }
 
+/// Outer ring rendering style applied around the `64x64` Coyote tray emblem.
 #[derive(Clone, Copy)]
 enum RingMode {
+    /// Omits the outer ring entirely (used for the macOS monochrome `NSImage` template idle icon).
     None,
+    /// Draws a subtle `#475569` slate outer ring track while idle on Windows and Linux.
     IdleTrack,
+    /// Draws a clockwise `#F59E0B` amber arc with leading edge at `head_angle` radians.
     RotatingSweep { head_angle: f32 },
+    /// Draws a uniform full-circle `#F59E0B` amber ring at `alpha` opacity (`0..=255`).
     PulsingBeacon { alpha: u8 },
 }
 
+/// Converts a pixel-space signed distance into linear `[0.0, 1.0]` anti-aliased edge coverage.
+///
+/// Maps negative interior distances (`<= -0.5`) to `1.0`, boundary distances in `(-0.5, 0.5)` to a
+/// smooth `1 px` ramp, and exterior distances (`>= 0.5`) to `0.0`.
+///
+/// # Arguments
+/// * `signed_distance` - Signed Euclidean distance in pixels from the shape boundary (negative inside).
+///
+/// # Returns
+/// * Clamped `[0.0, 1.0]` fractional alpha coverage for the sampled pixel center.
 fn smooth_coverage(signed_distance: f32) -> f32 {
     (0.5 - signed_distance).clamp(0.0, 1.0)
 }
 
-/// Signed distance to a 2D triangle `(a, b, c)` (negative inside, positive outside).
+/// Computes the exact 2D signed Euclidean distance from point `p` to triangle `(a, b, c)`.
+///
+/// Projects `p` onto each of the three triangle edges and applies a winding-independent sign test
+/// so interior points yield negative distances and exterior points yield positive distances.
+///
+/// # Arguments
+/// * `p` - Sampled `(x, y)` pixel center coordinate.
+/// * `a` - First `(x, y)` vertex of the triangle.
+/// * `b` - Second `(x, y)` vertex of the triangle.
+/// * `c` - Third `(x, y)` vertex of the triangle.
+///
+/// # Returns
+/// * Negative distance in pixels when `p` lies inside or on the triangle, or positive distance
+///   outside.
 fn sd_triangle(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     let e0 = (b.0 - a.0, b.1 - a.1);
     let e1 = (c.0 - b.0, c.1 - b.1);
@@ -179,8 +264,18 @@ fn sd_triangle(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f3
     if min_c >= 0.0 { -min_d } else { min_d }
 }
 
-/// Evaluates anti-aliased `[0.0, 1.0]` coverage of Coyote's geometric head + pointed ears + keyhole
-/// mark centered on a `64x64` canvas.
+/// Evaluates anti-aliased `[0.0, 1.0]` coverage of Coyote's geometric head, pointed ears, and
+/// center keyhole cutout on a `64x64` canvas.
+///
+/// Mirrors the pixel coordinate across `cx = 31.5` to union symmetrical ear, cheek, and tapered
+/// muzzle signed-distance triangles, then subtracts a crisp circular-plus-slot keyhole cutout.
+///
+/// # Arguments
+/// * `x` - Horizontal pixel-center coordinate (`0.5..=63.5`).
+/// * `y` - Vertical pixel-center coordinate (`0.5..=63.5`).
+///
+/// # Returns
+/// * Fractional `[0.0, 1.0]` foreground opacity of the Coyote mark at `(x, y)`.
 fn coyote_emblem_coverage(x: f32, y: f32) -> f32 {
     let cx = 31.5f32;
     let ax = (x - cx).abs();
@@ -201,6 +296,18 @@ fn coyote_emblem_coverage(x: f32, y: f32) -> f32 {
     (head_cov * (1.0 - cutout_cov)).clamp(0.0, 1.0)
 }
 
+/// Computes the normalized `[0.16, 1.0]` `#F59E0B` amber ring intensity at polar angle `px_angle`.
+///
+/// Produces full `1.0` brightness across the `120°` (`2π/3`) arc trailing clockwise behind
+/// `head_angle`, linearly fades across the next `90°` (`π/2`), and retains a warm `0.16` ambient
+/// glow along the remaining arc.
+///
+/// # Arguments
+/// * `px_angle` - Polar angle `atan2(dy, dx)` in radians of the sampled ring pixel.
+/// * `head_angle` - Leading clockwise sweep angle in radians for the current animation frame.
+///
+/// # Returns
+/// * Normalized `[0.16, 1.0]` amber alpha multiplier at `px_angle`.
 fn ring_sweep_intensity(px_angle: f32, head_angle: f32) -> f32 {
     // Clockwise sweep head at `head_angle`: full opacity across `120°` (`2π/3`) behind head,
     // followed by a smooth `90°` (`π/2`) warm fade tail.
@@ -219,6 +326,18 @@ fn ring_sweep_intensity(px_angle: f32, head_angle: f32) -> f32 {
     }
 }
 
+/// Composites a straight-alpha RGB color over an existing `[R, G, B, A]` pixel using Porter-Duff `over`.
+///
+/// Preserves straight (unpremultiplied) RGB channels in `dst` so `tauri::image::Image` receives
+/// standard unpremultiplied `RGBA8` bytes across AppKit, Win32, and StatusNotifierItem backends.
+///
+/// # Arguments
+/// * `dst` - Mutable `[R, G, B, A]` destination pixel updated in place.
+/// * `src_rgb` - Straight-alpha `[R, G, B]` source color channels (`0..=255`).
+/// * `src_alpha` - Source opacity in `[0.0, 1.0]` (clamped internally).
+///
+/// # Returns
+/// * `()` after updating `dst` in place.
 fn blend_over(dst: &mut [u8; 4], src_rgb: [u8; 3], src_alpha: f32) {
     let sa = src_alpha.clamp(0.0, 1.0);
     if sa <= 0.0 {
@@ -246,6 +365,20 @@ fn blend_over(dst: &mut [u8; 4], src_rgb: [u8; 3], src_alpha: f32) {
     ];
 }
 
+/// Rasterizes a complete `64x64` (`16,384`-byte) straight-alpha RGBA tray icon frame.
+///
+/// Layers the optional `#1E293B` circular slate badge, the outer `RingMode` track or `#F59E0B`
+/// amber indicator, and the anti-aliased Coyote head-and-keyhole emblem in either monochrome black
+/// (for macOS `NSImage` templates) or `#F8FAFC` light slate.
+///
+/// # Arguments
+/// * `monochrome_template` - When `true`, renders the Coyote mark in `#000000` alpha mask form for
+///   macOS menu bar template tinting; otherwise renders `#F8FAFC`.
+/// * `draw_slate_badge` - When `true`, fills the interior `r = 25.4 px` disc with `#1E293B`.
+/// * `ring` - Outer ring rendering mode (`None`, `IdleTrack`, `RotatingSweep`, or `PulsingBeacon`).
+///
+/// # Returns
+/// * A `Vec<u8>` of exact length [`TRAY_RGBA_BYTES`] (`16,384` bytes) containing row-major RGBA8 pixels.
 fn render_tray_rgba(monochrome_template: bool, draw_slate_badge: bool, ring: RingMode) -> Vec<u8> {
     let dim = TRAY_ICON_DIM as usize;
     let mut buf = vec![0u8; TRAY_RGBA_BYTES];
@@ -308,8 +441,18 @@ fn render_tray_rgba(monochrome_template: bool, draw_slate_badge: bool, ring: Rin
     buf
 }
 
-/// Resolves a private `0700` `$XDG_RUNTIME_DIR/coyote-tray` staging directory for Linux
-/// `libappindicator` so temporary tray icon files never land in world-readable `/tmp`.
+/// Resolves and hardens a private `0700` `$XDG_RUNTIME_DIR/coyote-tray` staging directory for
+/// Linux `libappindicator` so temporary tray icon files never land in world-readable `/tmp`.
+///
+/// Rejects empty, relative, or symlinked runtime roots and verifies via `symlink_metadata` that
+/// the resulting `coyote-tray` directory is a real directory with zero group/other permission bits.
+///
+/// # Arguments
+/// * `xdg_runtime_dir` - Optional path from `$XDG_RUNTIME_DIR` to validate and subdivide.
+///
+/// # Returns
+/// * `Some(PathBuf)` pointing to the verified `0700` `coyote-tray` directory, or `None` if
+///   `xdg_runtime_dir` is absent, relative, symlinked, or cannot be locked down to `0700`.
 #[cfg(any(target_os = "linux", test))]
 pub fn prepare_private_tray_temp_dir(xdg_runtime_dir: Option<&Path>) -> Option<PathBuf> {
     let base = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty() && p.is_absolute())?;
@@ -339,20 +482,40 @@ pub fn prepare_private_tray_temp_dir(xdg_runtime_dir: Option<&Path>) -> Option<P
     Some(dir)
 }
 
+/// Shared condition-variable coordinator waking `coyote-tray-anim` only during active `2s` amber cues.
 #[derive(Default)]
 struct TrayAnimationControl {
     state: Mutex<AnimationState>,
     cv: Condvar,
 }
 
+/// Mutable deadline and shutdown state guarded by [`TrayAnimationControl`].
 #[derive(Default)]
 struct AnimationState {
     active_until: Option<Instant>,
     stop: bool,
 }
 
-/// Spawns the `0%`-idle-CPU tray animator thread and the background `WatchVaultActivity` IPC
-/// listener thread driving the `2s` `#F59E0B` amber ring sweep.
+/// Spawns the `0%`-idle-CPU tray animator thread (`coyote-tray-anim`) and the background
+/// `WatchVaultActivity` IPC listener thread (`coyote-tray-watch`).
+///
+/// Whenever `coyoted` reports a new secret-bearing read on an unlocked session, `coyote-tray-watch`
+/// extends the `#F59E0B` amber ring deadline by `frames.hold_duration` (when
+/// `secret_access_amber_cue` is enabled) and triggers the configured OS system chime (when
+/// `secret_access_sound_cue` is enabled). When `coyoted` transitions to locked—including via the
+/// Anti-Harvesting Velocity Guard—it cancels any active animation, scrubs the OS clipboard and
+/// remembered `.key` path, hides auxiliary windows, and emits `coyote-harvest-locked` or
+/// `coyote-tray-locked` to the WebView.
+///
+/// # Arguments
+/// * `app_handle` - Tauri [`tauri::AppHandle`] used to dispatch main-thread tray icon updates and
+///   emit lock events to WebView windows.
+/// * `state` - Shared [`DesktopState`] providing authenticated `coyoted` IPC channels, user
+///   preferences, and clipboard scrubbing hooks.
+/// * `frames` - Startup-cached [`PreRenderedTrayFrames`] shared across animation cycles.
+///
+/// # Returns
+/// * `()` after detaching the background animator and activity-watcher threads.
 pub fn spawn_tray_activity_monitor(
     app_handle: tauri::AppHandle,
     state: DesktopState,

@@ -4,12 +4,20 @@
 //! Encrypted record schemas, ISO/IEC 7816-4 length-hiding padding, and `vault_items`
 //! `XChaCha20-Poly1305` framing.
 //!
-//! Every row in `vault_items`—whether a real credential, encrypted file descriptor, personal or
-//! shared folder header, CRDT tombstone, synced integration settings, or decoy chaff row—uses
-//! [`VaultRecord`] padded to a 512-byte multiple (`0x80` followed by `0x00` bytes) prior to
-//! in-place `XChaCha20-Poly1305` encryption with a fresh 24-byte CSPRNG `XNonce` and anti-swap
-//! row-bound AAD (`b"coyote.record.v2\0" || [cipher_suite, record_kind] || b"\0" || row_id`).
-//! No plaintext titles, usernames, URLs, timestamps, or record kinds ever appear in SQLite columns.
+//! Every row in SQLite's `vault_items` table—whether a real credential ([`RecordKind::Real`]),
+//! encrypted file descriptor ([`RecordKind::File`]), personal or shared folder header, CRDT
+//! tombstone ([`RecordKind::Tombstone`]), synced integration configuration
+//! ([`RecordKind::IntegrationSettings`]), or multi-tier decoy chaff row ([`RecordKind::Chaff`])—is
+//! serialized as a [`VaultRecord`] and padded to a `512`-byte multiple (`0x80` followed by `0x00`
+//! bytes) prior to in-place `XChaCha20-Poly1305` encryption under the session's pinned
+//! `coyote.v2.record-xchacha20` [`LockedKey`].
+//!
+//! Each row uses a fresh 24-byte CSPRNG `XNonce` and anti-swap row- and class-bound Associated Data
+//! (`b"coyote.record.v2\0" || [cipher_suite, record_kind] || b"\0" || row_id`) so an attacker with
+//! local SQLite write access cannot swap item rows or transplant [`INTEGRATION_SETTINGS_ROW_KEY`]
+//! ciphertext into ordinary credential rows. No plaintext titles, usernames, URLs, timestamps, or
+//! record kinds ever appear in SQLite columns, and [`decrypt_record_with_scratch`] enables
+//! zero-heap-churn bulk viewport scans with deterministic memory scrubbing.
 
 use std::borrow::Cow;
 
@@ -80,10 +88,28 @@ pub enum ProviderMode {
     ManagedRelay,
 }
 
+/// Serde default helper returning the conservative HIBP account-breach rate limit (`10` RPM).
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns `10` requests per minute.
 fn default_hibp_rpm_limit() -> u16 {
     10
 }
 
+/// Serde default helper returning [`ProviderMode::PublicDefault`] for HIBP account mode.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns [`ProviderMode::PublicDefault`].
 fn default_hibp_account_mode() -> ProviderMode {
     ProviderMode::PublicDefault
 }
@@ -126,6 +152,16 @@ pub struct IntegrationSettingsRecord {
 }
 
 impl Default for IntegrationSettingsRecord {
+    /// Constructs default integration settings with SimpleLogin disabled, public HIBP `k`-anonymity
+    /// mode enabled (`10` RPM), and no API keys or relay tokens configured.
+    ///
+    /// # Arguments
+    ///
+    /// * None.
+    ///
+    /// # Returns
+    ///
+    /// Returns a clean default [`IntegrationSettingsRecord`].
     fn default() -> Self {
         Self {
             simplelogin_mode: ProviderMode::Disabled,
@@ -143,6 +179,17 @@ impl Default for IntegrationSettingsRecord {
 }
 
 impl std::fmt::Debug for IntegrationSettingsRecord {
+    /// Formats [`IntegrationSettingsRecord`] with `simplelogin_api_key`, `hibp_api_key`, and
+    /// `managed_relay_token` redacted as `Some("[REDACTED]")` when present.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`IntegrationSettingsRecord`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("IntegrationSettingsRecord")
@@ -176,6 +223,17 @@ impl std::fmt::Debug for IntegrationSettingsRecord {
 }
 
 impl IntegrationSettingsRecord {
+    /// Validates `hibp_rpm_limit` (`1..=6000`), mailbox ID list length (`<= 64`), non-empty bounded
+    /// secret tokens (`<= 4096` chars, free of control/BiDi characters), and non-empty base URLs
+    /// (`<= 2048` chars).
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - [`IntegrationSettingsRecord`] to validate prior to encryption or sync apply.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` when all bounds hold, or [`VaultError::Crypto`] otherwise.
     pub fn validate(&self) -> Result<(), VaultError> {
         let valid_secret = |opt: Option<&Zeroizing<String>>| -> bool {
             opt.is_none_or(|secret| valid_text(secret.as_str(), 4096, false, false))
@@ -202,30 +260,57 @@ impl IntegrationSettingsRecord {
     }
 }
 
+/// Serde default helper returning initial record revision `1`.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns `1u64`.
 fn default_revision() -> u64 {
     1
 }
 
+/// User-facing vault item category stored inside [`VaultRecord::item_type`].
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Zeroize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ItemType {
+    /// Website, application, or service login credential.
     #[default]
     Login,
+    /// Free-form encrypted Markdown/plain-text secure note.
     SecureNote,
+    /// Credit, debit, or virtual payment card.
     PaymentCard,
+    /// Personal identity and address profile.
     Identity,
+    /// OpenSSH keypair (`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`).
     SshKey,
+    /// Programmatic API token or cloud access key with optional scope and expiry.
     ApiCredential,
 }
 
 impl ItemType {
+    /// Reports whether this [`ItemType`] is the default [`ItemType::Login`] variant (used by serde
+    /// `skip_serializing_if` to keep standard login records compact).
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - [`ItemType`] variant to test.
+    ///
+    /// # Returns
+    ///
+    /// Returns `true` for [`ItemType::Login`], and `false` for all other item categories.
     pub fn is_login(&self) -> bool {
         matches!(self, Self::Login)
     }
 }
 
+/// Zeroizing payment-card attributes stored in [`ItemDetails::PaymentCard`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct CardDetails {
@@ -240,6 +325,17 @@ pub struct CardDetails {
 }
 
 impl std::fmt::Debug for CardDetails {
+    /// Formats [`CardDetails`] with all PAN, CVV, PIN, expiry, cardholder, and ZIP fields redacted
+    /// as `"[REDACTED]"`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`CardDetails`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CardDetails")
@@ -255,6 +351,8 @@ impl std::fmt::Debug for CardDetails {
     }
 }
 
+/// Zeroizing personal identity, contact, address, and government ID fields stored in
+/// [`ItemDetails::Identity`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityDetails {
@@ -272,6 +370,16 @@ pub struct IdentityDetails {
 }
 
 impl std::fmt::Debug for IdentityDetails {
+    /// Formats [`IdentityDetails`] with every PII field redacted as `"[REDACTED]"`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`IdentityDetails`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("IdentityDetails")
@@ -302,6 +410,8 @@ impl std::fmt::Debug for IdentityDetails {
     }
 }
 
+/// Zeroizing OpenSSH public/private keypair and `SHA256` fingerprint fields stored in
+/// [`ItemDetails::SshKey`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SshKeyDetails {
@@ -312,6 +422,17 @@ pub struct SshKeyDetails {
 }
 
 impl std::fmt::Debug for SshKeyDetails {
+    /// Formats [`SshKeyDetails`] redacting `private_key` as `"[REDACTED]"` while preserving
+    /// non-secret public key, fingerprint, and key-type diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`SshKeyDetails`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SshKeyDetails")
@@ -323,6 +444,7 @@ impl std::fmt::Debug for SshKeyDetails {
     }
 }
 
+/// Zeroizing programmatic API credential fields stored in [`ItemDetails::ApiCredential`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ApiCredentialDetails {
@@ -332,6 +454,16 @@ pub struct ApiCredentialDetails {
 }
 
 impl std::fmt::Debug for ApiCredentialDetails {
+    /// Formats [`ApiCredentialDetails`] redacting `access_key_id` and `scope` as `"[REDACTED]"`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`ApiCredentialDetails`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ApiCredentialDetails")
@@ -342,6 +474,8 @@ impl std::fmt::Debug for ApiCredentialDetails {
     }
 }
 
+/// Type-specific structured detail payload paired with rich [`ItemType`] variants inside
+/// [`VaultRecord::details`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ItemDetails {
@@ -351,16 +485,23 @@ pub enum ItemDetails {
     ApiCredential(ApiCredentialDetails),
 }
 
+/// Presentation and validation class for user-defined [`CustomField`] entries on a vault item.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomFieldKind {
+    /// Visible single-line text attribute.
     #[default]
     Text,
+    /// Concealed secret attribute gated by Velocity Guard on reveal/copy.
     Hidden,
+    /// Secondary launchable website or endpoint URL.
     Url,
+    /// Canonical lowercase UUID link referencing a related item in the same vault.
     ItemLink,
 }
 
+/// User-defined labeled custom attribute (`Text`, `Hidden`, `Url`, or `ItemLink`) attached to a
+/// [`VaultRecord`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct CustomField {
@@ -370,6 +511,16 @@ pub struct CustomField {
 }
 
 impl std::fmt::Debug for CustomField {
+    /// Formats [`CustomField`] redacting both `label` and `value` as `"[REDACTED]"`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`CustomField`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CustomField")
@@ -380,6 +531,7 @@ impl std::fmt::Debug for CustomField {
     }
 }
 
+/// Zeroizing historical password entry retained when rotating an item's primary secret.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordHistoryEntry {
@@ -390,6 +542,17 @@ pub struct PasswordHistoryEntry {
 }
 
 impl std::fmt::Debug for PasswordHistoryEntry {
+    /// Formats [`PasswordHistoryEntry`] redacting `password` as `"[REDACTED]"` while displaying
+    /// rotation timestamps.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`PasswordHistoryEntry`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PasswordHistoryEntry")
@@ -400,9 +563,13 @@ impl std::fmt::Debug for PasswordHistoryEntry {
     }
 }
 
+/// Maximum number of user-defined [`CustomField`] entries permitted per [`VaultRecord`] (`32`).
 pub const MAX_CUSTOM_FIELDS: usize = 32;
+/// Maximum number of historical [`PasswordHistoryEntry`] entries retained per item (`20`).
 pub const MAX_PASSWORD_HISTORY: usize = 20;
 
+/// Unified encrypted JSON payload stored inside every `vault_items` row across real items, files,
+/// personal/shared folders, tombstones, integration settings, and decoy chaff rows.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct VaultRecord {
@@ -452,6 +619,17 @@ pub struct VaultRecord {
 }
 
 impl std::fmt::Debug for VaultRecord {
+    /// Formats [`VaultRecord`] redacting `title`, `username`, `password`, `totp`, `url`, `notes`,
+    /// and `updated_at_unix` while delegating nested structs to their own redacted formatters.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`VaultRecord`] being formatted.
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    ///
+    /// Returns [`std::fmt::Result`] indicating whether formatting succeeded.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("VaultRecord")
@@ -479,18 +657,45 @@ impl std::fmt::Debug for VaultRecord {
     }
 }
 
+/// Maximum Unicode scalar count permitted in [`VaultRecord::title`] (`4,096`).
 pub const MAX_ITEM_TITLE_CHARS: usize = 4096;
+/// Maximum Unicode scalar count permitted in [`VaultRecord::username`] (`4,096`).
 pub const MAX_ITEM_USERNAME_CHARS: usize = 4096;
+/// Maximum Unicode scalar count permitted in [`VaultRecord::url`] (`65,536`).
 pub const MAX_ITEM_URL_CHARS: usize = 65_536;
+/// Maximum Unicode scalar count permitted in [`VaultRecord::notes`] (`65,536`).
 pub const MAX_ITEM_NOTES_CHARS: usize = 65_536;
+/// Maximum UTF-8 byte length permitted in [`VaultRecord::password`] (`1 MiB`).
 pub const MAX_ITEM_PASSWORD_BYTES: usize = 1024 * 1024;
+/// Maximum Unicode scalar count permitted in a `RecordKind::PersonalFolder` title (`128`).
 pub const MAX_PERSONAL_FOLDER_NAME_CHARS: usize = 128;
+/// Maximum number of organizational tags permitted per [`VaultRecord`] (`16`).
 pub const MAX_TAGS_PER_ITEM: usize = 16;
 
+/// Serde `skip_serializing_if` predicate returning `true` when a boolean field is `false`.
+///
+/// # Arguments
+///
+/// * `value` - Borrowed boolean field value.
+///
+/// # Returns
+///
+/// Returns `true` when `*value == false`, or `false` when `*value == true`.
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Detects Unicode bidirectional (`BiDi`) override, embedding, mark, and isolate control characters
+/// (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`) to prevent Trojan-Source UI
+/// and terminal text-reordering spoofing.
+///
+/// # Arguments
+///
+/// * `character` - Unicode scalar value to test.
+///
+/// # Returns
+///
+/// Returns `true` if `character` is a Unicode BiDi control character, or `false` otherwise.
 pub fn is_bidi_control(character: char) -> bool {
     matches!(
         character,
@@ -498,6 +703,20 @@ pub fn is_bidi_control(character: char) -> bool {
     )
 }
 
+/// Checks whether `value` respects emptiness policy, does not exceed `maximum` Unicode scalars, and
+/// contains zero BiDi overrides or disallowed control characters (permitting `'\n'` only when
+/// `multiline` is `true`).
+///
+/// # Arguments
+///
+/// * `value` - Candidate text field to validate.
+/// * `maximum` - Maximum allowed Unicode scalar (`char`) count.
+/// * `allow_empty` - Whether an empty `""` string is accepted.
+/// * `multiline` - Whether `'\n'` line-feed characters are allowed.
+///
+/// # Returns
+///
+/// Returns `true` when `value` satisfies all bounds and character hygiene checks, else `false`.
 fn valid_text(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -> bool {
     (allow_empty || !value.is_empty())
         && value.chars().count() <= maximum
@@ -507,6 +726,17 @@ fn valid_text(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -
         })
 }
 
+/// Validates an optional free-form `notes` string up to `maximum` Unicode scalars, rejecting BiDi
+/// overrides and control characters except newline (`'\n'`) and horizontal tab (`'\t'`).
+///
+/// # Arguments
+///
+/// * `value` - Optional item or file notes string reference.
+/// * `maximum` - Maximum allowed Unicode scalar count ([`MAX_ITEM_NOTES_CHARS`]).
+///
+/// # Returns
+///
+/// Returns `true` if `value` is `None` or satisfies multiline notes character hygiene, else `false`.
 pub(crate) fn valid_notes_text(value: Option<&String>, maximum: usize) -> bool {
     value.is_none_or(|value| {
         value.chars().count() <= maximum
@@ -517,14 +747,46 @@ pub(crate) fn valid_notes_text(value: Option<&String>, maximum: usize) -> bool {
     })
 }
 
+/// Validates an optional text field using `valid_text` with `allow_empty = true` when `Some`.
+///
+/// # Arguments
+///
+/// * `value` - Optional `String` reference to validate.
+/// * `maximum` - Maximum allowed Unicode scalar count.
+/// * `multiline` - Whether `'\n'` line feeds are permitted.
+///
+/// # Returns
+///
+/// Returns `true` when `value` is `None` or passes `valid_text`, and `false` otherwise.
 fn valid_optional_text(value: Option<&String>, maximum: usize, multiline: bool) -> bool {
     value.is_none_or(|value| valid_text(value, maximum, true, multiline))
 }
 
+/// Constructs the canonical [`VaultError::Crypto`] error returned when a [`VaultRecord`] violates
+/// rich-item schema invariants.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns `VaultError::Crypto("invalid rich item payload")`.
 fn invalid_real_payload() -> VaultError {
     VaultError::Crypto("invalid rich item payload")
 }
 
+/// Sorts password history entries newest-first (`replaced_hlc`, then `replaced_at_unix`, then
+/// deterministic lexicographic tie-breaking), deduplicates `(password, replaced_hlc)` pairs using
+/// zeroized comparison keys, and truncates to [`MAX_PASSWORD_HISTORY`] (`20`).
+///
+/// # Arguments
+///
+/// * `history` - Unordered or merged vector of [`PasswordHistoryEntry`] items.
+///
+/// # Returns
+///
+/// Returns the normalized, deduplicated, and length-capped `Vec<PasswordHistoryEntry>`.
 pub fn normalize_password_history(
     mut history: Vec<PasswordHistoryEntry>,
 ) -> Vec<PasswordHistoryEntry> {
@@ -549,6 +811,17 @@ pub fn normalize_password_history(
     history
 }
 
+/// Extracts the trailing 4 ASCII decimal digits from a formatted or unformatted payment card
+/// number (`card_number`) without retaining intermediate digit buffers if fewer than 4 digits exist.
+///
+/// # Arguments
+///
+/// * `card_number` - Raw or space/hyphen-separated payment card PAN string.
+///
+/// # Returns
+///
+/// Returns `Some(String)` containing the final 4 ASCII digits when at least 4 digits are present,
+/// or `None` otherwise.
 pub fn card_last4(card_number: &str) -> Option<String> {
     let mut last4 = [0u8; 4];
     let mut count = 0usize;
@@ -567,6 +840,17 @@ pub fn card_last4(card_number: &str) -> Option<String> {
 }
 
 impl VaultRecord {
+    /// Computes the causal high-water [`HlcTimestamp`] across `self.hlc`, per-field CRDT
+    /// [`FieldClocks`], `history_cleared_hlc`, every [`PasswordHistoryEntry::replaced_hlc`], and
+    /// optional [`FileMeta`] parent/content HLC clocks.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`VaultRecord`] whose causal timestamp ceiling is queried.
+    ///
+    /// # Returns
+    ///
+    /// Returns the maximum [`HlcTimestamp`] observed across all fields of this record.
     pub fn max_hlc(&self) -> HlcTimestamp {
         let mut latest = self.clocks.as_ref().map_or(self.hlc, |clocks| {
             self.hlc
@@ -592,6 +876,17 @@ impl VaultRecord {
         latest
     }
 
+    /// Derives the non-secret summary subtitle displayed in item listings (username for logins,
+    /// `"Secure note"`, masked brand + last-4 digits for cards, full name or email for identities,
+    /// key type or fingerprint for SSH keys, and access-key ID for API credentials).
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Decrypted [`VaultRecord`] to summarize.
+    ///
+    /// # Returns
+    ///
+    /// Returns a display-safe `String` subtitle appropriate for `self.item_type`.
     pub fn subtitle(&self) -> String {
         match self.item_type {
             ItemType::Login => self.username.clone(),
@@ -633,6 +928,19 @@ impl VaultRecord {
         }
     }
 
+    /// Enforces cross-field schema invariants, `RecordKind` isolation, mutual exclusion between
+    /// `folder_id` (shared) and `personal_folder_id`, BiDi/control hygiene, field length ceilings,
+    /// TOTP URI validity, canonical `ItemLink` UUID formatting, and type-specific [`ItemDetails`]
+    /// bounds.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Candidate [`VaultRecord`] to validate prior to storage or sync ingestion.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` when all structural and cryptographic field bounds hold, or
+    /// [`VaultError::Crypto`] otherwise.
     pub fn validate_real_payload(&self) -> Result<(), VaultError> {
         if !matches!(self.kind, RecordKind::Real | RecordKind::File)
             && self.trashed_at_unix.is_some()
@@ -765,6 +1073,18 @@ impl VaultRecord {
         Ok(())
     }
 
+    /// Produces a [`RecordKind::Tombstone`] replacement stripped of all secret credentials, titles,
+    /// history, custom fields, and file/folder payloads while preserving `revision`, `folder_id`
+    /// routing scope, `updated_at_unix`, and the deletion `hlc` for CRDT convergence.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Existing [`VaultRecord`] being permanently deleted.
+    /// * `hlc` - Monotonic [`HlcTimestamp`] stamping the deletion event.
+    ///
+    /// # Returns
+    ///
+    /// Returns a zero-secret [`VaultRecord`] of kind [`RecordKind::Tombstone`].
     pub fn scrubbed_tombstone(&self, hlc: HlcTimestamp) -> Self {
         Self {
             kind: RecordKind::Tombstone,
@@ -795,6 +1115,19 @@ impl VaultRecord {
     }
 }
 
+/// Generates an indistinguishable [`RecordKind::Chaff`] decoy record populated with Base64-encoded
+/// CSPRNG fields and a randomized multi-tier `notes` payload (`None`, `336` bytes, or `1,800`
+/// bytes) so decoy rows span the same `512`-byte padded size distribution as real credentials and
+/// rich notes.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns a randomized [`VaultRecord`] with `kind == RecordKind::Chaff`, or [`VaultError::Rng`] if
+/// OS CSPRNG generation fails.
 pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
     let mut random = Zeroizing::new([0u8; 79]);
     getrandom::fill(random.as_mut_slice()).map_err(|_| VaultError::Rng)?;
@@ -841,10 +1174,34 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
     })
 }
 
+/// Applies ISO/IEC 7816-4 `512`-byte block padding (`0x80` followed by `0x00` bytes) to `plaintext`
+/// with [`MAX_RECORD_PLAINTEXT_BYTES`] (`4 MiB`) as the pre-padding ceiling.
+///
+/// # Arguments
+///
+/// * `plaintext` - Unpadded record JSON bytes (`<= 4 MiB`).
+///
+/// # Returns
+///
+/// Returns a `Zeroizing<Vec<u8>>` whose length is a non-zero multiple of [`PAD_BLOCK_SIZE`], or
+/// [`VaultError::Serialization`] if `plaintext.len() > MAX_RECORD_PLAINTEXT_BYTES`.
 pub fn pad_payload(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     pad_payload_bounded(plaintext, MAX_RECORD_PLAINTEXT_BYTES)
 }
 
+/// Enforces `plaintext.len() <= max_plaintext_bytes` and applies unambiguous ISO/IEC 7816-4 block
+/// padding (`plaintext || 0x80 || 0x00*`) up to the next multiple of [`PAD_BLOCK_SIZE`] (`512` B),
+/// always adding a full `512`-byte block when `plaintext.len()` is already block-aligned.
+///
+/// # Arguments
+///
+/// * `plaintext` - Unpadded serialized payload slice.
+/// * `max_plaintext_bytes` - Hard upper bound permitted for `plaintext.len()`.
+///
+/// # Returns
+///
+/// Returns the `512`-byte-aligned `Zeroizing<Vec<u8>>`, or [`VaultError::Serialization`] if
+/// `plaintext` exceeds `max_plaintext_bytes` or arithmetic overflows.
 pub fn pad_payload_bounded(
     plaintext: &[u8],
     max_plaintext_bytes: usize,
@@ -869,6 +1226,19 @@ pub fn pad_payload_bounded(
     Ok(padded)
 }
 
+/// Strips and validates ISO/IEC 7816-4 `512`-byte block padding (`0x80` delimiter followed by at
+/// most `PAD_BLOCK_SIZE - 1` trailing `0x00` bytes), collapsing any padding anomaly into
+/// [`VaultError::AuthenticationFailed`].
+///
+/// # Arguments
+///
+/// * `padded` - Decrypted block-aligned payload slice.
+///
+/// # Returns
+///
+/// Returns the unpadded borrowed `&[u8]` prefix preceding `0x80`, or
+/// [`VaultError::AuthenticationFailed`] if `padded` is empty, misaligned, lacks `0x80`, or has
+/// `>= PAD_BLOCK_SIZE` trailing zero bytes.
 pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], VaultError> {
     if padded.is_empty() || !padded.len().is_multiple_of(PAD_BLOCK_SIZE) {
         return Err(VaultError::AuthenticationFailed);
@@ -893,7 +1263,18 @@ pub const RECORD_AAD_KIND_VAULT_ITEM: u8 = 0x01;
 /// AAD record-kind discriminator reserved strictly for [`INTEGRATION_SETTINGS_ROW_KEY`] (`0x02`).
 pub const RECORD_AAD_KIND_INTEGRATION_SETTINGS: u8 = 0x02;
 
-/// Maps a logical record `Uuid` to its canonical SQLite `vault_items.id` text key and AAD `row_id`.
+/// Maps a logical record [`Uuid`] to its canonical SQLite `vault_items.id` primary-key string and
+/// `XChaCha20-Poly1305` AAD `row_id` (returning [`INTEGRATION_SETTINGS_ROW_KEY`] for the singleton
+/// integration settings UUID and lowercase hyphenated UUID text for all other rows).
+///
+/// # Arguments
+///
+/// * `id` - Logical record [`Uuid`].
+///
+/// # Returns
+///
+/// Returns a `Cow<'static, str>` borrowing [`INTEGRATION_SETTINGS_ROW_KEY`] or owning the canonical
+/// 36-character UUID string.
 pub fn canonical_record_row_id(id: &Uuid) -> Cow<'static, str> {
     if id == &INTEGRATION_SETTINGS_RECORD_ID {
         Cow::Borrowed(INTEGRATION_SETTINGS_ROW_KEY)
@@ -902,8 +1283,19 @@ pub fn canonical_record_row_id(id: &Uuid) -> Cow<'static, str> {
     }
 }
 
-/// Builds the mandatory v2 anti-swap record AAD:
+/// Builds the mandatory v2 anti-swap record Associated Data on the heap:
 /// `b"coyote.record.v2\0" || [cipher_suite_u8, record_kind_u8] || b"\0" || row_id.as_bytes()`.
+///
+/// # Arguments
+///
+/// * `cipher_suite` - Header cipher-suite identifier ([`CIPHER_SUITE_XCHACHA20_POLY1305`]).
+/// * `record_kind_u8` - Row-class AAD byte ([`RECORD_AAD_KIND_VAULT_ITEM`] or
+///   [`RECORD_AAD_KIND_INTEGRATION_SETTINGS`]).
+/// * `row_id` - Canonical SQLite primary-key string from [`canonical_record_row_id`].
+///
+/// # Returns
+///
+/// Returns the assembled Associated Data `Vec<u8>`.
 pub fn record_xchacha_aad(cipher_suite: u8, record_kind_u8: u8, row_id: &str) -> Vec<u8> {
     let mut aad = Vec::with_capacity(17 + 2 + 1 + row_id.len());
     aad.extend_from_slice(b"coyote.record.v2\0");
@@ -914,6 +1306,20 @@ pub fn record_xchacha_aad(cipher_suite: u8, record_kind_u8: u8, row_id: &str) ->
     aad
 }
 
+/// Formats the exact [`record_xchacha_aad`] layout into a fixed 64-byte stack buffer without heap
+/// allocation for hot-path [`decrypt_record_with_scratch`] scans.
+///
+/// # Arguments
+///
+/// * `buf` - Caller-owned 64-byte stack buffer receiving the formatted AAD bytes.
+/// * `cipher_suite` - Header cipher-suite identifier byte.
+/// * `record_kind_u8` - Row-class AAD discriminator byte (`0x01` or `0x02`).
+/// * `row_id` - Canonical primary-key string (`<= 44` bytes).
+///
+/// # Returns
+///
+/// Returns the populated borrowed `&[u8]` prefix of `buf`, or [`VaultError::AuthenticationFailed`]
+/// if `row_id` exceeds the 64-byte stack buffer capacity.
 fn build_stack_record_aad<'a>(
     buf: &'a mut [u8; 64],
     cipher_suite: u8,
@@ -940,8 +1346,22 @@ fn build_stack_record_aad<'a>(
     Ok(out)
 }
 
-/// Pads `record` to a 512-byte multiple and encrypts it in-place with `XChaCha20-Poly1305` under
-/// `record_subkey` (`coyote.v2.record-xchacha20`) and anti-swap row-bound AAD.
+/// Verifies non-zero revision and singleton [`INTEGRATION_SETTINGS_RECORD_ID`] class alignment,
+/// serializes `record` into a zeroizing buffer, pads it to a `512`-byte multiple, and seals it
+/// in-place with `XChaCha20-Poly1305` under `record_subkey` (`coyote.v2.record-xchacha20`) and
+/// anti-swap row-bound AAD.
+///
+/// # Arguments
+///
+/// * `record_subkey` - Session `coyote.v2.record-xchacha20` page-pinned [`LockedKey`] (or folder
+///   `FEK` record subkey).
+/// * `id` - Logical record [`Uuid`] bound into `vault_items` AAD.
+/// * `record` - [`VaultRecord`] to serialize, pad, and encrypt.
+///
+/// # Returns
+///
+/// Returns [`XChaChaEnvelope`] containing the 24-byte `XNonce` and block-quantized ciphertext, or
+/// [`VaultError::Serialization`] / [`VaultError::Rng`] / [`VaultError::Crypto`] on failure.
 pub fn encrypt_record(
     record_subkey: &LockedKey,
     id: &Uuid,
@@ -980,9 +1400,23 @@ pub fn encrypt_record(
     )
 }
 
-/// Decrypts a `vault_items` row under explicit row-kind AAD (`expect_integration`), ensuring an
-/// attacker with SQLite write access cannot swap [`RecordKind::IntegrationSettings`] ciphertext
-/// into an ordinary item row (or swap two item rows) without failing `Poly1305` tag verification.
+/// Decrypts and authenticates a `vault_items` row under explicit row-class AAD
+/// (`expect_integration`), ensuring an attacker with SQLite write access cannot swap
+/// [`RecordKind::IntegrationSettings`] ciphertext into an ordinary item row (or swap two item rows)
+/// without failing `Poly1305` tag or inner `RecordKind` verification.
+///
+/// # Arguments
+///
+/// * `record_subkey` - Session `coyote.v2.record-xchacha20` page-pinned [`LockedKey`].
+/// * `id` - Expected logical record [`Uuid`].
+/// * `expect_integration` - `true` iff opening [`INTEGRATION_SETTINGS_RECORD_ID`], `false` for all
+///   ordinary vault item/folder/file/chaff rows.
+/// * `envelope` - [`XChaChaEnvelope`] loaded from `vault_items` or a sync bundle.
+///
+/// # Returns
+///
+/// Returns the authenticated [`VaultRecord`], or [`VaultError::AuthenticationFailed`] if bounds,
+/// `Poly1305` tag, ISO/IEC 7816-4 padding, JSON schema, or class alignment fail.
 pub fn decrypt_record_for_class(
     record_subkey: &LockedKey,
     id: &Uuid,
@@ -1027,6 +1461,20 @@ pub fn decrypt_record_for_class(
     Ok(record)
 }
 
+/// Decrypts a `vault_items` or sync [`XChaChaEnvelope`] by automatically inferring the expected
+/// row class (`id == &INTEGRATION_SETTINGS_RECORD_ID`) and delegating to
+/// [`decrypt_record_for_class`].
+///
+/// # Arguments
+///
+/// * `record_subkey` - Session `coyote.v2.record-xchacha20` page-pinned [`LockedKey`].
+/// * `id` - Logical record [`Uuid`] bound into the envelope's AAD.
+/// * `envelope` - [`XChaChaEnvelope`] containing the 24-byte `XNonce` and padded ciphertext.
+///
+/// # Returns
+///
+/// Returns the decrypted [`VaultRecord`], or [`VaultError::AuthenticationFailed`] on any length,
+/// tag, padding, or JSON failure.
 pub fn decrypt_record(
     record_subkey: &LockedKey,
     id: &Uuid,
@@ -1040,8 +1488,23 @@ pub fn decrypt_record(
     )
 }
 
-/// Decrypts a `vault_items` row using a stack-formatted anti-swap AAD buffer and caller-owned
-/// [`Zeroizing`] `scratch` memory, scrubbing `scratch` unconditionally before returning.
+/// Decrypts a `vault_items` row using stack-formatted anti-swap AAD (`build_stack_record_aad`) and
+/// a caller-reused `Zeroizing<Vec<u8>>` `scratch` buffer, unconditionally zeroizing and clearing
+/// `scratch` on both success and failure before returning.
+///
+/// # Arguments
+///
+/// * `record_subkey` - Session `coyote.v2.record-xchacha20` page-pinned [`LockedKey`].
+/// * `id` - Logical record [`Uuid`] identifying the row.
+/// * `nonce` - 24-byte `XNonce` read from `vault_items.nonce`.
+/// * `ciphertext` - Block-quantized `XChaCha20-Poly1305` ciphertext read from
+///   `vault_items.ciphertext`.
+/// * `scratch` - Reusable zeroizing work buffer avoiding per-row heap allocations during scans.
+///
+/// # Returns
+///
+/// Returns the authenticated [`VaultRecord`] (with `scratch` scrubbed and cleared), or
+/// [`VaultError::AuthenticationFailed`] if bounds, `Poly1305` tag, unpadding, or JSON checks fail.
 pub fn decrypt_record_with_scratch(
     record_subkey: &LockedKey,
     id: &Uuid,
