@@ -195,15 +195,25 @@ pub fn seal_recovery_seed(recovery_seed: &LockedKey) -> Result<RecoveryQrBundle,
         &checksum.to_le_bytes(),
     )?;
     let encoded = base32_encode(packet.as_slice())?;
-    let compact_code = format!("CYQ1{}", encoded.as_str());
-    let mut grouped_code = String::from("CYQ1-");
+    let mut compact_code = String::with_capacity(4 + RECOVERY_QR_CODE_CHARS);
+    compact_code.push_str("CYQ1");
+    compact_code.push_str(encoded.as_str());
+    let mut grouped_code = String::with_capacity(5 + RECOVERY_QR_CODE_CHARS + 12);
+    grouped_code.push_str("CYQ1-");
     for (index, character) in encoded.chars().enumerate() {
         if index > 0 && index.is_multiple_of(5) {
             grouped_code.push('-');
         }
         grouped_code.push(character);
     }
-    let qr_modules = encode_qr_v6_m(&compact_code)?;
+    let qr_modules = match encode_qr_v6_m(&compact_code) {
+        Ok(modules) => modules,
+        Err(error) => {
+            compact_code.zeroize();
+            grouped_code.zeroize();
+            return Err(error);
+        }
+    };
     Ok(RecoveryQrBundle {
         compact_code,
         grouped_code,
@@ -301,11 +311,11 @@ fn gf_multiply(mut left: u8, mut right: u8) -> u8 {
     product
 }
 
-fn rs_generator() -> Vec<u8> {
-    let mut generator = vec![1u8];
+fn rs_generator() -> Zeroizing<Vec<u8>> {
+    let mut generator = Zeroizing::new(vec![1u8]);
     let mut root = 1u8;
     for _ in 0..QR_BLOCK_ECC {
-        let mut next = vec![0u8; generator.len() + 1];
+        let mut next = Zeroizing::new(vec![0u8; generator.len() + 1]);
         for (index, coefficient) in generator.iter().enumerate() {
             if let Some(slot) = next.get_mut(index) {
                 *slot ^= *coefficient;
@@ -320,8 +330,8 @@ fn rs_generator() -> Vec<u8> {
     generator
 }
 
-fn rs_remainder(data: &[u8], generator: &[u8]) -> Result<Vec<u8>, VaultError> {
-    let mut remainder = vec![0u8; QR_BLOCK_ECC];
+fn rs_remainder(data: &[u8], generator: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let mut remainder = Zeroizing::new(vec![0u8; QR_BLOCK_ECC]);
     for byte in data {
         let factor = *byte ^ remainder.first().copied().unwrap_or_default();
         for index in 0..QR_BLOCK_ECC {
@@ -339,7 +349,7 @@ fn rs_remainder(data: &[u8], generator: &[u8]) -> Result<Vec<u8>, VaultError> {
     Ok(remainder)
 }
 
-fn rs_codewords(data: &[u8]) -> Result<Vec<u8>, VaultError> {
+fn rs_codewords(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     if data.len() != QR_DATA_CODEWORDS {
         return Err(VaultError::Serialization);
     }
@@ -350,7 +360,7 @@ fn rs_codewords(data: &[u8]) -> Result<Vec<u8>, VaultError> {
         corrections.push(rs_remainder(block, &generator)?);
         blocks.push(block);
     }
-    let mut result = Vec::with_capacity(QR_TOTAL_CODEWORDS * 2);
+    let mut result = Zeroizing::new(Vec::with_capacity(QR_TOTAL_CODEWORDS * 2));
     for index in 0..QR_BLOCK_DATA {
         for block in &blocks {
             result.push(*block.get(index).ok_or(VaultError::Serialization)?);
@@ -364,7 +374,7 @@ fn rs_codewords(data: &[u8]) -> Result<Vec<u8>, VaultError> {
     Ok(result)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct QrMatrix {
     modules: Vec<bool>,
     function: Vec<bool>,
@@ -478,10 +488,12 @@ fn base_qr_matrix(data: &[u8]) -> Result<QrMatrix, VaultError> {
     }
     reserve_format(&mut matrix);
     matrix.set(33, 8, true, true);
-    let bits = codewords
-        .iter()
-        .flat_map(|byte| (0..8).rev().map(move |shift| (byte >> shift) & 1 != 0))
-        .collect::<Vec<_>>();
+    let bits = Zeroizing::new(
+        codewords
+            .iter()
+            .flat_map(|byte| (0..8).rev().map(move |shift| (byte >> shift) & 1 != 0))
+            .collect::<Vec<_>>(),
+    );
     let mut bit_index = 0usize;
     let mut right = QR_V6_MODULES - 1;
     let mut upward = true;
@@ -640,7 +652,7 @@ fn penalty(matrix: &QrMatrix) -> usize {
 pub fn encode_qr_v6_m(compact_code: &str) -> Result<Vec<bool>, VaultError> {
     let data = alphanumeric_data(compact_code)?;
     let base = base_qr_matrix(&data)?;
-    let mut best = None;
+    let mut best: Option<Vec<bool>> = None;
     let mut best_penalty = usize::MAX;
     for mask in 0..=7 {
         let mut candidate = base.clone();
@@ -656,7 +668,10 @@ pub fn encode_qr_v6_m(compact_code: &str) -> Result<Vec<bool>, VaultError> {
         let score = penalty(&candidate);
         if score < best_penalty {
             best_penalty = score;
-            best = Some(candidate.modules);
+            if let Some(mut previous) = best.take() {
+                previous.zeroize();
+            }
+            best = Some(std::mem::take(&mut candidate.modules));
         }
     }
     best.ok_or(VaultError::Serialization)
@@ -787,7 +802,7 @@ mod tests {
             if score < best_score {
                 best_score = score;
                 best = Some(mask);
-                best_modules = Some(candidate.modules);
+                best_modules = Some(std::mem::take(&mut candidate.modules));
             }
         }
         assert_eq!(best, Some(2));
@@ -849,7 +864,7 @@ mod tests {
                         .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit))
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(actual, expected, "mask {mask}");
+            assert_eq!(actual.as_slice(), expected.as_slice(), "mask {mask}");
         }
     }
 }

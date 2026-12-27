@@ -179,11 +179,11 @@ pub fn validate_mime_type(mime: &str) -> Result<(), VaultError> {
 }
 
 pub fn encode_block_ids(ids: &[Uuid]) -> String {
-    let mut bytes = Vec::with_capacity(ids.len().saturating_mul(16));
+    let mut bytes = Zeroizing::new(Vec::with_capacity(ids.len().saturating_mul(16)));
     for id in ids {
         bytes.extend_from_slice(id.as_bytes());
     }
-    STANDARD_NO_PAD.encode(bytes)
+    STANDARD_NO_PAD.encode(bytes.as_slice())
 }
 
 fn decode_packed_ids_slice(decoded: &[u8]) -> Result<Vec<Uuid>, VaultError> {

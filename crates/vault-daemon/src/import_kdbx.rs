@@ -249,7 +249,7 @@ mod imp {
         let existing = vault
             .list_personal_folders()?
             .into_iter()
-            .map(|folder| (folder.folder_id, folder.name))
+            .map(|folder| (folder.folder_id, folder.name.clone()))
             .collect::<Vec<_>>();
         let (created_folders, entries, report) =
             prepare_import(&existing, kdbx_path, kdbx_password, kdbx_keyfile, options)?;

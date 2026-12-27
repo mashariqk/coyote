@@ -623,6 +623,71 @@ pub fn clear_distress_pin(
     Ok(())
 }
 
+/// Best-effort appends newly enrolled unlock slot IDs and external `.key` file paths to an
+/// existing Distress PIN enrollment so subsequent Distress executions wipe slots and keyfiles
+/// added after initial Distress PIN setup.
+pub fn register_enrolled_slot_and_paths(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    vault_path: &Path,
+    new_slot_id: Option<Uuid>,
+    new_keyfile_paths: &[PathBuf],
+) {
+    let Ok(identity_commitment) = Vault::inspect_preauth_identity_commitment(vault_path) else {
+        return;
+    };
+    let Ok(Some((locator_id, mut enrollment, pepper))) =
+        read_enrollment(state_dir, keychain, &identity_commitment)
+    else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(slot_id) = new_slot_id
+        && !enrollment.known_slot_ids.contains(&slot_id)
+    {
+        enrollment.known_slot_ids.push(slot_id);
+        changed = true;
+    }
+    for path in new_keyfile_paths {
+        if !enrollment.known_keyfile_paths.contains(path) {
+            enrollment.known_keyfile_paths.push(path.clone());
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    if let Ok((temporary, destination)) =
+        stage_enrollment_temp_file(state_dir, &locator_id, &pepper, &enrollment)
+        && crate::atomic_fs::replace_file(&temporary, &destination).is_err()
+    {
+        let _ = remove_secret_file(&temporary);
+    }
+}
+
+/// Best-effort purges orphaned OS keychain slot keys, biometric secrets/files, and Distress PIN
+/// verifier artifacts belonging to a superseded `.vault` cache before its file is unlinked during
+/// local `ConnectVaultDataFolder` / `coyote connect` re-pairing.
+pub fn cleanup_superseded_cache_artifacts(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    biometric: &dyn BiometricProvider,
+    old_vault_path: &Path,
+    keep_slot_id: Option<Uuid>,
+) {
+    if let Ok(old_slots) = Vault::inspect_preauth_slots(old_vault_path) {
+        for slot in old_slots {
+            if Some(slot.slot_id) == keep_slot_id {
+                continue;
+            }
+            let _ = keychain.delete_slot_key(&slot.slot_id);
+            let _ = biometric.delete_biometric_secret(&slot.slot_id);
+            let _ = remove_secret_file(&biometric_file(state_dir, &slot.slot_id));
+        }
+    }
+    let _ = clear_distress_pin(state_dir, keychain, old_vault_path);
+}
+
 /// Returns `true` when an Emergency Distress PIN is configured and readable for `vault_path`.
 pub fn configuration_status(
     state_dir: &Path,
@@ -892,8 +957,7 @@ pub fn check_and_execute_distress(
         .external_runtime_dir
         .is_none_or(neutralize_external_daemon);
 
-    // 2. Wipe all OS Keychain slot keys and biometric split-secrets/files, verifying each.
-    let mut credentials_survive = false;
+    // 2. Wipe all OS Keychain slot keys and biometric split-secrets/files.
     let mut slot_ids = enrollment
         .known_slot_ids
         .iter()
@@ -903,21 +967,12 @@ pub fn check_and_execute_distress(
         slot_ids.extend(slots.into_iter().map(|slot| slot.slot_id));
     }
     for slot_id in slot_ids {
-        let keychain_deleted = runtime.keychain.delete_slot_key(&slot_id).is_ok();
-        let keychain_absent_verified = if runtime.keychain.is_available() {
-            matches!(runtime.keychain.try_has_slot_key(&slot_id), Ok(false))
-        } else {
-            true
-        };
-        let keychain_survives = !keychain_deleted || !keychain_absent_verified;
-        credentials_survive |= keychain_survives;
-        // The OS-held biometric secret is useless without the device `.bio` half, so the `.bio`
-        // file is the half we must provably destroy; the OS secret is deleted best-effort
-        // (providers report "not found" as an error for slots that never had one).
+        if runtime.keychain.is_available() {
+            let _ = runtime.keychain.delete_slot_key(&slot_id);
+        }
         let _ = runtime.biometric.delete_biometric_secret(&slot_id);
         let bio_path = biometric_file(runtime.state_dir, &slot_id);
         let _ = remove_secret_file(&bio_path);
-        credentials_survive |= secret_file_survives(&bio_path);
     }
 
     // 3. Zero-wipe and unlink local .key files while strictly protecting all Vault Data Folders.
@@ -949,23 +1004,29 @@ pub fn check_and_execute_distress(
         }
     }
     for path in paths {
-        credentials_survive |= wipe_distress_keyfile_candidate(&path, active_data_dir, &registry);
+        let _ = wipe_distress_keyfile_candidate(&path, active_data_dir, &registry);
     }
 
     // 4. Clear local relay bearer tokens.
     let _ = clear_relay_token(runtime.keychain);
 
-    // 5. Unconditionally shred local SQLite cache unlock headers in-place (`vault_header` +
-    //    `vault_key_slots.wrapped_dek` overwrite + `PRAGMA secure_delete = ON` + WAL truncation)
-    //    so neither surviving credentials nor an off-machine physical `.key` backup copy can unlock
-    //    this machine's disposable SQLite cache.
-    let _ = credentials_survive;
-    let shredded = Vault::shred_unlock_headers_at_path(vault_path).is_ok();
-    let bricked = shredded && daemon_neutralized;
+    // 5. Two-stage SQLite cache header shredding (`PRAGMA secure_delete = ON` + WAL truncation):
+    //    - Stage 1 (`shred_slot_keys_and_manifests_at_path`) unconditionally destroys every
+    //      `vault_key_slots.wrapped_dek` and both header manifests on disk immediately, while
+    //      preserving `identity_commitment` so retry attempts can still locate `<locator_id>.bin`
+    //      if an external `coyoted` instance on `external_runtime_dir` was temporarily unreachable.
+    //    - Stage 2 (`shred_unlock_headers_at_path`) randomizes `dek_commitment`,
+    //      `wrapped_identity_seed`, and `identity_commitment` and self-destructs `distress_pepper`
+    //      + `<locator_id>.bin` strictly once `stage1_shredded && daemon_neutralized` are proven
+    //      (so an undeletable MDM keychain item cannot leave forensic proof of Distress enrollment
+    //      after the local SQLite cache and live daemon are provably bricked).
+    let stage1_shredded = Vault::shred_slot_keys_and_manifests_at_path(vault_path).is_ok();
+    let ready_to_finalize = stage1_shredded && daemon_neutralized;
 
-    // 6. Self-destruct distress pepper and verifier only once the device is provably bricked;
-    //    otherwise keep them so the next Distress PIN entry retries the remaining cleanup.
-    if bricked {
+    // 6. Finalize full header shred and self-destruct distress pepper + verifier only once both
+    //    the local SQLite cache and any live external daemon session are provably neutralized;
+    //    otherwise retain `<locator_id>.bin` + `pepper` so the next Distress PIN entry retries.
+    if ready_to_finalize && Vault::shred_unlock_headers_at_path(vault_path).is_ok() {
         let _ = delete_pepper(runtime.state_dir, runtime.keychain, &locator_id);
         let _ = remove_secret_file(&enrollment_path(runtime.state_dir, &locator_id)?);
     }

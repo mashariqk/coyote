@@ -1638,6 +1638,13 @@ fn process_request_inner(
             Ok(DaemonResponse::Items { items })
         }
         DaemonRequest::QueryItems { ref query } => {
+            if query.search_query.len() > crate::summary_index::MAX_SEARCH_QUERY_BYTES
+                || query.sort_by.len() > crate::summary_index::MAX_SORT_BY_BYTES
+            {
+                return Err(
+                    VaultError::Crypto("item search query exceeds maximum allowed length").into(),
+                );
+            }
             let page = lock_session(inner)?
                 .with_summary_index(now, |_vault, index| Ok(index.query(query)))?;
             Ok(DaemonResponse::QueriedItems {
@@ -1645,7 +1652,7 @@ fn process_request_inner(
             })
         }
         DaemonRequest::GetItemSummaries { ref ids } => {
-            if ids.len() > 4096 {
+            if ids.len() > crate::summary_index::MAX_GET_ITEM_SUMMARIES_IDS {
                 return Err(VaultError::Crypto("too many item summary IDs requested").into());
             }
             let items = lock_session(inner)?
@@ -1653,20 +1660,8 @@ fn process_request_inner(
             Ok(DaemonResponse::Items { items })
         }
         DaemonRequest::GetLinkedItems { id } => {
-            let links = lock_session(inner)?.with_summary_index(now, |vault, index| {
-                let record = vault.get_item(&id)?;
-                let outgoing = record
-                    .custom_fields
-                    .iter()
-                    .filter(|field| field.kind == CustomFieldKind::ItemLink)
-                    .filter_map(|field| {
-                        Uuid::parse_str(&field.value)
-                            .ok()
-                            .map(|target_id| (target_id, field.label.clone()))
-                    })
-                    .collect::<Vec<_>>();
-                Ok(index.get_linked_items(&id, &outgoing))
-            })?;
+            let links = lock_session(inner)?
+                .with_summary_index(now, |_vault, index| index.get_linked_items(&id))?;
             Ok(DaemonResponse::LinkedItems { links })
         }
         DaemonRequest::GetItemSummary { id } => {
@@ -2111,7 +2106,7 @@ fn process_request_inner(
                     .into_iter()
                     .map(|slot| KeySlotView {
                         slot_id: slot.slot_id,
-                        label: slot.label,
+                        label: slot.label.clone(),
                         requires_keyfile: slot.requires_keyfile,
                         keychain_backed: inner.keychain.has_slot_key(&slot.slot_id),
                         has_yubikey: slot.yubikey_config.is_some(),
@@ -2320,7 +2315,7 @@ fn process_request_inner(
                     .map(|folder| crate::protocol::PersonalFolderView {
                         folder_id: folder.folder_id,
                         revision: folder.revision,
-                        name: folder.name,
+                        name: folder.name.clone(),
                         updated_at_unix: folder.updated_at_unix,
                     })
                     .collect())
@@ -2347,10 +2342,10 @@ fn process_request_inner(
             Ok(DaemonResponse::PersonalFolderUpdated { revision })
         }
         DaemonRequest::DeletePersonalFolder { folder_id } => {
-            lock_session(inner)?
+            let unfiled_ids = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.delete_personal_folder(&folder_id))?;
             if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_folders(Some(folder_id));
+                session.sync_summary_index_folders_and_items(Some(folder_id), &unfiled_ids);
             }
             Ok(DaemonResponse::Ack)
         }
@@ -2571,7 +2566,7 @@ fn process_request_inner(
                 Ok(vault
                     .list_personal_folders()?
                     .into_iter()
-                    .map(|folder| (folder.folder_id, folder.name))
+                    .map(|folder| (folder.folder_id, folder.name.clone()))
                     .collect::<Vec<_>>())
             })?;
             let input_path = validate_1pux_input(inner, input_path, now)?;
@@ -2605,7 +2600,7 @@ fn process_request_inner(
                 Ok(vault
                     .list_personal_folders()?
                     .into_iter()
-                    .map(|folder| (folder.folder_id, folder.name))
+                    .map(|folder| (folder.folder_id, folder.name.clone()))
                     .collect::<Vec<_>>())
             })?;
             let input_path = validate_kdbx_input(inner, input_path, now)?;
@@ -3701,6 +3696,10 @@ fn create_vault(
             "system keychain is unavailable; choose a separate disk keyfile".into(),
         ));
     }
+    // Flush any currently unlocked profile (including re-connecting the same profile_id) to its
+    // Vault Data Folder BEFORE reading frames so unsynced local mutations are exported first.
+    flush_profile_before_switch(inner, None, now)?;
+
     let mut registry = VaultProfileRegistry::load(&inner.state_dir)?;
     let profile_id = random_uuid()?;
     create_private_directory(&vaults_directory(&inner.state_dir))?;
@@ -4196,6 +4195,15 @@ fn add_unlock_slot(
     {
         inner.keychain.store_slot_key(&slot_id, material.as_str())?;
     }
+    drop(session);
+    let added_paths: Vec<PathBuf> = new_keyfile_path.iter().cloned().collect();
+    distress::register_enrolled_slot_and_paths(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        &vault_path,
+        Some(slot_id),
+        &added_paths,
+    );
     Ok(DaemonResponse::SlotAdded {
         slot_id,
         keyfile_path: new_keyfile_path.clone(),
@@ -4237,7 +4245,7 @@ fn rotate_master_password(
                 target_slot_id: Some(slot.slot_id),
             },
             NewSlotEnrollment {
-                label: slot.label,
+                label: slot.label.clone(),
                 master_password: &password,
                 keyfile_factor: current_keyfile,
                 yubikey: slot
@@ -4493,8 +4501,9 @@ fn enroll_biometric(
     let human_slot_id = verified.slot.slot_id;
     let human_slot_requires_yubikey = verified.slot.yubikey_config.is_some();
     let post_prompt_now = Instant::now().max(now);
-    let slot_id = {
+    let (slot_id, enrolled_vault_path) = {
         let mut session = lock_session(inner)?;
+        let vpath = session.current_vault_path(post_prompt_now).ok();
         let created = session.with_vault_mut(post_prompt_now, |vault| {
             let factors = prepared.factors(Some(human_slot_id))?;
             enroll_biometric_slot_preverified(
@@ -4520,8 +4529,17 @@ fn enroll_biometric(
             current.yubikey_serial,
             human_slot_requires_yubikey,
         );
-        created
+        (created, vpath)
     };
+    if let Some(vpath) = enrolled_vault_path {
+        distress::register_enrolled_slot_and_paths(
+            &inner.state_dir,
+            inner.keychain.as_ref(),
+            &vpath,
+            Some(slot_id),
+            &[],
+        );
+    }
     Ok(DaemonResponse::BiometricEnrolled { slot_id })
 }
 
@@ -5498,6 +5516,10 @@ fn connect_vault_data_folder(
         &inner.runtime_dir,
     )?;
 
+    // Flush any currently unlocked profile (including re-connecting the same profile_id) to its
+    // Vault Data Folder BEFORE reading frames so unsynced local mutations are exported first.
+    flush_profile_before_switch(inner, None, now)?;
+
     let mut registry = VaultProfileRegistry::load(&inner.state_dir)?;
     let existing_profile = registry
         .find_by_data_dir_and_channel(&canonical_data_dir, &channel_hex)
@@ -5694,7 +5716,7 @@ fn connect_vault_data_folder(
         return Err(error);
     }
 
-    flush_profile_before_switch(inner, Some(profile_id), now)?;
+    flush_profile_before_switch(inner, None, now)?;
     if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
         lock_session(inner)?.lock(true, now);
     }
@@ -5717,6 +5739,13 @@ fn connect_vault_data_folder(
     if let Some(previous) = existing_profile
         && !paths_equal(&previous.cache_vault_path, &target_cache_path)
     {
+        distress::cleanup_superseded_cache_artifacts(
+            &inner.state_dir,
+            inner.keychain.as_ref(),
+            inner.biometric.as_ref(),
+            &previous.cache_vault_path,
+            Some(slot_id),
+        );
         cleanup_vault_cache_and_sidecars(&previous.cache_vault_path);
     }
 

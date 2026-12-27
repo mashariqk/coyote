@@ -2771,6 +2771,19 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
     let existing = registry
         .find_by_data_dir_and_channel(&canonical_data_dir, &channel_hex)
         .cloned();
+    if let Some(ref prev) = existing
+        && let Ok((_client, status)) =
+            DaemonClient::probe_status(&runtime_dir, Duration::from_secs(2))
+        && status.active_profile_id == Some(prev.profile_id)
+    {
+        if status.state == coyote_vault_daemon::protocol::SessionState::Unlocked {
+            bail!(
+                "coyoted currently has profile '{}' unlocked; lock coyoted first ('coyote daemon lock') or use 'coyote daemon connect'",
+                sanitize_terminal_line(&prev.display_name)
+            );
+        }
+        cold_lock_soft_locked_daemon_for_cli_profile(cli, prev.profile_id)?;
+    }
     let profile_id = existing
         .as_ref()
         .map(|entry| entry.profile_id)
@@ -2978,11 +2991,20 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
         master_password_due_at_unix: Some(due_at),
         force_master_password_unlock: false,
     };
+    let new_slot_id = vault.unlocked_via_slot_id();
     registry.upsert(entry);
     registry.save(&state_dir)?;
     if let Some(prev) = existing
         && !paths_equal(&prev.cache_vault_path, &target_cache_path)
     {
+        let biometric_provider = SystemBiometricProvider::new(state_dir.clone());
+        coyote_vault_daemon::distress::cleanup_superseded_cache_artifacts(
+            &state_dir,
+            &keychain_provider,
+            &biometric_provider,
+            &prev.cache_vault_path,
+            Some(new_slot_id),
+        );
         cleanup_cache_and_sidecars(&prev.cache_vault_path);
     }
 
@@ -4024,6 +4046,23 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
     {
         system_keychain(cli)?.store_slot_key(&slot_id, material.as_str())?;
     }
+    let mut added_key_paths: Vec<PathBuf> = options
+        .new_key_files
+        .iter()
+        .map(|path| absolute_path(path))
+        .collect();
+    if let Some(generated) = options.generate_key_file {
+        added_key_paths.push(absolute_path(generated));
+    }
+    if let Ok(keychain) = system_keychain(cli) {
+        coyote_vault_daemon::distress::register_enrolled_slot_and_paths(
+            &state_dir,
+            &keychain,
+            &session.profile.cache_vault_path,
+            Some(slot_id),
+            &added_key_paths,
+        );
+    }
     println!("Added unlock slot {slot_id}");
     Ok(())
 }
@@ -4277,16 +4316,17 @@ fn export_recovery_qr(
             .map(|provider| provider as &dyn HardwareKeyProvider),
         target_slot_id: Some(session.vault.unlocked_via_slot_id()),
     })?;
-    let qr = render_qr_unicode(&bundle.qr_modules, bundle.qr_size)?;
+    let qr = Zeroizing::new(render_qr_unicode(&bundle.qr_modules, bundle.qr_size)?);
     if let Some(path) = out {
         let sheet = Zeroizing::new(format!(
-            "Coyote Immutable Recovery Kit (CYQ1)\n\n{qr}\n{}\n\nContains the recovery seed and no password-derived material. Use with your current Master Password. Store separately from your device and Vault Data Folder.\n",
+            "Coyote Immutable Recovery Kit (CYQ1)\n\n{}\n{}\n\nContains the recovery seed and no password-derived material. Use with your current Master Password. Store separately from your device and Vault Data Folder.\n",
+            qr.as_str(),
             bundle.grouped_code,
         ));
         write_bytes_new(path, sheet.as_bytes())?;
         println!("Recovery sheet: {}", path.display());
     } else {
-        print!("{qr}");
+        print!("{}", qr.as_str());
         println!("{}", bundle.grouped_code);
     }
     Ok(())

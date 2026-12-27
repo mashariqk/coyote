@@ -35,10 +35,51 @@ use crate::protocol::{
 
 /// Maximum page size returned by a single [`ItemQueryParams`] request.
 pub const MAX_QUERY_ITEMS_LIMIT: usize = 500;
+/// Maximum UTF-8 byte length accepted for [`ItemQueryParams::search_query`].
+pub const MAX_SEARCH_QUERY_BYTES: usize = 1024;
+/// Maximum UTF-8 byte length accepted for [`ItemQueryParams::sort_by`].
+pub const MAX_SORT_BY_BYTES: usize = 64;
+/// Maximum conjunctive search tokens/filters evaluated per [`ItemQueryParams`] request.
+pub const MAX_SEARCH_QUERY_TOKENS: usize = 24;
+/// Maximum item UUIDs accepted in a single `DaemonRequest::GetItemSummaries` request.
+pub const MAX_GET_ITEM_SUMMARIES_IDS: usize = 512;
+/// Maximum combined outgoing + incoming linked items returned by `DaemonRequest::GetLinkedItems`.
+pub const MAX_LINKED_ITEMS_RETURNED: usize = 256;
 const DEFAULT_QUERY_ITEMS_LIMIT: usize = 160;
 
-pub(crate) fn item_summary_to_view(mut summary: ItemSummary) -> ItemSummaryView {
-    ItemSummaryView {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortMode {
+    TitleAsc,
+    TitleDesc,
+    UpdatedDesc,
+    UpdatedAsc,
+    TypeAsc,
+    SizeDesc,
+    SizeAsc,
+    TrashDesc,
+}
+
+impl SortMode {
+    fn parse(raw: &str, want_trash: bool) -> Self {
+        if want_trash {
+            return Self::TrashDesc;
+        }
+        match raw {
+            "title_desc" => Self::TitleDesc,
+            "updated_desc" => Self::UpdatedDesc,
+            "updated_asc" => Self::UpdatedAsc,
+            "type_asc" => Self::TypeAsc,
+            "size_desc" => Self::SizeDesc,
+            "size_asc" => Self::SizeAsc,
+            "trash_desc" => Self::TrashDesc,
+            _ => Self::TitleAsc,
+        }
+    }
+}
+
+fn item_summary_to_view_with_labels(mut summary: ItemSummary) -> (ItemSummaryView, Vec<String>) {
+    let labels = std::mem::take(&mut summary.linked_item_labels);
+    let view = ItemSummaryView {
         id: summary.id,
         revision: summary.revision,
         title: std::mem::take(&mut summary.title),
@@ -60,7 +101,8 @@ pub(crate) fn item_summary_to_view(mut summary: ItemSummary) -> ItemSummaryView 
         custom_field_labels: std::mem::take(&mut summary.custom_field_labels),
         trashed_at_unix: summary.trashed_at_unix,
         linked_item_ids: std::mem::take(&mut summary.linked_item_ids),
-    }
+    };
+    (view, labels)
 }
 
 fn item_type_ui_label(item_type: ItemType) -> &'static str {
@@ -272,6 +314,7 @@ fn compare_uuid_hyphenated_ascii(left: &Uuid, right: &Uuid) -> Ordering {
 
 struct IndexedEntry {
     summary: ItemSummaryView,
+    outgoing_link_labels: Vec<String>,
     title_lower: String,
     title_words: Vec<String>,
     url_lower: String,
@@ -287,6 +330,9 @@ struct IndexedEntry {
 
 impl Drop for IndexedEntry {
     fn drop(&mut self) {
+        for label in &mut self.outgoing_link_labels {
+            label.zeroize();
+        }
         self.title_lower.zeroize();
         for word in &mut self.title_words {
             word.zeroize();
@@ -310,6 +356,7 @@ impl Drop for IndexedEntry {
 impl IndexedEntry {
     fn build(
         summary: ItemSummaryView,
+        outgoing_link_labels: Vec<String>,
         personal_folders: &BTreeMap<Uuid, String>,
         shared_folders: &BTreeMap<Uuid, String>,
     ) -> Self {
@@ -358,6 +405,7 @@ impl IndexedEntry {
         );
         Self {
             summary,
+            outgoing_link_labels,
             title_lower,
             title_words,
             url_lower,
@@ -416,13 +464,21 @@ impl Drop for ParsedQuery {
     }
 }
 
+fn push_unique_token(target: &mut Vec<String>, candidate: String) {
+    if !target.contains(&candidate) {
+        target.push(candidate);
+    } else {
+        let mut dropped = candidate;
+        dropped.zeroize();
+    }
+}
+
 fn parse_search_query(raw_query: &str) -> ParsedQuery {
     let tokens = raw_query
-        .trim()
-        .to_lowercase()
         .split_whitespace()
         .filter(|tok| !tok.is_empty())
-        .map(str::to_owned)
+        .take(MAX_SEARCH_QUERY_TOKENS)
+        .map(str::to_lowercase)
         .collect::<Vec<_>>();
     let has_query = !tokens.is_empty();
     let raw_lower = tokens.join(" ");
@@ -435,42 +491,52 @@ fn parse_search_query(raw_query: &str) -> ParsedQuery {
     let mut require_favorite = false;
     let mut expiry_filter = None;
 
-    for token in tokens {
+    for mut token in tokens {
         if token == "has:2fa" || token == "has:totp" {
             require_totp = true;
+            token.zeroize();
         } else if matches!(token.as_str(), "has:file" | "has:files" | "has:attachment") {
             require_files = true;
+            token.zeroize();
         } else if matches!(token.as_str(), "is:fav" | "is:favorite" | "is:starred") {
             require_favorite = true;
+            token.zeroize();
         } else if token == "is:expired" {
             expiry_filter = Some(ExpiryFilter::Expired);
+            token.zeroize();
         } else if token == "is:active" || token == "-is:expired" {
             expiry_filter = Some(ExpiryFilter::Active);
+            token.zeroize();
         } else if let Some(tag_rest) = token.strip_prefix("tag:")
             && !tag_rest.is_empty()
         {
             let cleaned = tag_rest.trim_start_matches('#');
             if !cleaned.is_empty() {
-                tag_filters.push(cleaned.to_owned());
+                push_unique_token(&mut tag_filters, cleaned.to_owned());
             }
+            token.zeroize();
         } else if let Some(hash_rest) = token.strip_prefix('#')
             && !hash_rest.is_empty()
         {
-            tag_filters.push(hash_rest.to_owned());
+            push_unique_token(&mut tag_filters, hash_rest.to_owned());
+            token.zeroize();
         } else if let Some(type_rest) = token.strip_prefix("type:")
             && !type_rest.is_empty()
         {
-            type_filters.push(type_rest.to_owned());
+            push_unique_token(&mut type_filters, type_rest.to_owned());
+            token.zeroize();
         } else if let Some(in_rest) = token.strip_prefix("in:")
             && !in_rest.is_empty()
         {
-            folder_filters.push(in_rest.to_owned());
+            push_unique_token(&mut folder_filters, in_rest.to_owned());
+            token.zeroize();
         } else if let Some(folder_rest) = token.strip_prefix("folder:")
             && !folder_rest.is_empty()
         {
-            folder_filters.push(folder_rest.to_owned());
+            push_unique_token(&mut folder_filters, folder_rest.to_owned());
+            token.zeroize();
         } else {
-            terms.push(token);
+            push_unique_token(&mut terms, token);
         }
     }
 
@@ -618,7 +684,7 @@ fn score_entry(
     Some(score)
 }
 
-fn compare_entries_for_sort(left: &IndexedEntry, right: &IndexedEntry, mode: &str) -> Ordering {
+fn compare_entries_for_sort(left: &IndexedEntry, right: &IndexedEntry, mode: SortMode) -> Ordering {
     let a = &left.summary;
     let b = &right.summary;
     let title_order = || {
@@ -626,35 +692,35 @@ fn compare_entries_for_sort(left: &IndexedEntry, right: &IndexedEntry, mode: &st
             .then_with(|| compare_uuid_hyphenated_ascii(&a.id, &b.id))
     };
     match mode {
-        "trash_desc" => b
+        SortMode::TrashDesc => b
             .trashed_at_unix
             .unwrap_or(0)
             .cmp(&a.trashed_at_unix.unwrap_or(0))
             .then_with(title_order),
-        "title_desc" => natural_case_insensitive_cmp(&b.title, &a.title)
+        SortMode::TitleDesc => natural_case_insensitive_cmp(&b.title, &a.title)
             .then_with(|| compare_uuid_hyphenated_ascii(&a.id, &b.id)),
-        "updated_desc" => b
+        SortMode::UpdatedDesc => b
             .updated_at_unix
             .cmp(&a.updated_at_unix)
             .then_with(title_order),
-        "updated_asc" => a
+        SortMode::UpdatedAsc => a
             .updated_at_unix
             .cmp(&b.updated_at_unix)
             .then_with(title_order),
-        "type_asc" => natural_case_insensitive_cmp(
+        SortMode::TypeAsc => natural_case_insensitive_cmp(
             item_type_ui_label(a.item_type),
             item_type_ui_label(b.item_type),
         )
         .then_with(title_order),
-        "size_desc" => b
+        SortMode::SizeDesc => b
             .total_size_bytes
             .cmp(&a.total_size_bytes)
             .then_with(title_order),
-        "size_asc" => a
+        SortMode::SizeAsc => a
             .total_size_bytes
             .cmp(&b.total_size_bytes)
             .then_with(title_order),
-        _ => title_order(),
+        SortMode::TitleAsc => title_order(),
     }
 }
 
@@ -674,7 +740,7 @@ pub(crate) struct VaultSummaryIndex {
     by_personal_folder: BTreeMap<Uuid, usize>,
     tag_counts: BTreeMap<String, usize>,
     sorted_tags_cache: Option<Vec<TagCountView>>,
-    cached_sort: Option<(String, Vec<usize>)>,
+    cached_sort: Option<(SortMode, Vec<usize>)>,
 }
 
 impl Drop for VaultSummaryIndex {
@@ -750,11 +816,12 @@ impl VaultSummaryIndex {
             cached_sort: None,
         };
         for (idx, raw_summary) in summaries.into_iter().enumerate() {
-            let view = item_summary_to_view(raw_summary);
+            let (view, labels) = item_summary_to_view_with_labels(raw_summary);
             out.index_by_id.insert(view.id, idx);
             out.adjust_metrics(&view, true);
             out.register_links(&view);
-            let entry = IndexedEntry::build(view, &out.personal_folders, &out.shared_folders);
+            let entry =
+                IndexedEntry::build(view, labels, &out.personal_folders, &out.shared_folders);
             out.entries.push(entry);
         }
         out
@@ -861,7 +928,7 @@ impl VaultSummaryIndex {
         next_mutation_epoch: u64,
         sqlite_data_version: i64,
     ) {
-        let view = item_summary_to_view(summary);
+        let (view, labels) = item_summary_to_view_with_labels(summary);
         let id = view.id;
         let mut preserve_title_sort = false;
         if let Some(&existing_idx) = self.index_by_id.get(&id)
@@ -873,7 +940,8 @@ impl VaultSummaryIndex {
             self.unregister_links(&prev);
             self.adjust_metrics(&view, true);
             self.register_links(&view);
-            let rebuilt = IndexedEntry::build(view, &self.personal_folders, &self.shared_folders);
+            let rebuilt =
+                IndexedEntry::build(view, labels, &self.personal_folders, &self.shared_folders);
             if let Some(slot) = self.entries.get_mut(existing_idx) {
                 *slot = rebuilt;
             }
@@ -882,14 +950,15 @@ impl VaultSummaryIndex {
             self.index_by_id.insert(id, next_idx);
             self.adjust_metrics(&view, true);
             self.register_links(&view);
-            let rebuilt = IndexedEntry::build(view, &self.personal_folders, &self.shared_folders);
+            let rebuilt =
+                IndexedEntry::build(view, labels, &self.personal_folders, &self.shared_folders);
             self.entries.push(rebuilt);
         }
         if !preserve_title_sort
             || !self
                 .cached_sort
                 .as_ref()
-                .is_some_and(|(mode, _)| mode == "title_asc" || mode == "title_desc")
+                .is_some_and(|(mode, _)| matches!(mode, SortMode::TitleAsc | SortMode::TitleDesc))
         {
             self.cached_sort = None;
         }
@@ -936,42 +1005,59 @@ impl VaultSummaryIndex {
         next_mutation_epoch: u64,
         sqlite_data_version: i64,
     ) {
-        for name in self.personal_folders.values_mut() {
-            name.zeroize();
-        }
-        self.personal_folders = personal_list
+        let next_personal: BTreeMap<Uuid, String> = personal_list
             .iter()
             .map(|pf| (pf.folder_id, pf.name.clone()))
             .collect();
-        for name in self.shared_folders.values_mut() {
-            name.zeroize();
-        }
-        self.shared_folders = shared_list
+        let next_shared: BTreeMap<Uuid, String> = shared_list
             .iter()
             .map(|sf| (sf.folder_id, sf.name.clone()))
             .collect();
+        let mut old_personal = std::mem::replace(&mut self.personal_folders, next_personal);
+        let mut old_shared = std::mem::replace(&mut self.shared_folders, next_shared);
 
         if let Some(deleted_pfid) = deleted_personal_folder_id {
             self.by_personal_folder.remove(&deleted_pfid);
         }
+        self.by_personal_folder
+            .retain(|pfid, _| self.personal_folders.contains_key(pfid));
 
         for entry in &mut self.entries {
-            if let Some(pfid) = entry.summary.personal_folder_id
+            let prev_pfid = entry.summary.personal_folder_id;
+            if let Some(pfid) = prev_pfid
                 && !self.personal_folders.contains_key(&pfid)
             {
                 entry.summary.personal_folder_id = None;
             }
-            let needs_rebuild = entry.summary.personal_folder_id.is_some()
-                || entry.summary.folder_id.is_some()
-                || deleted_personal_folder_id.is_some();
+            let prev_personal_name = prev_pfid.and_then(|pfid| old_personal.get(&pfid));
+            let next_personal_name = entry
+                .summary
+                .personal_folder_id
+                .and_then(|pfid| self.personal_folders.get(&pfid));
+            let prev_shared_name = entry.summary.folder_id.and_then(|fid| old_shared.get(&fid));
+            let next_shared_name = entry
+                .summary
+                .folder_id
+                .and_then(|fid| self.shared_folders.get(&fid));
+            let needs_rebuild = entry.summary.personal_folder_id != prev_pfid
+                || prev_personal_name != next_personal_name
+                || prev_shared_name != next_shared_name;
             if needs_rebuild {
                 let summary_clone = entry.summary.clone();
+                let labels = entry.outgoing_link_labels.clone();
                 *entry = IndexedEntry::build(
                     summary_clone,
+                    labels,
                     &self.personal_folders,
                     &self.shared_folders,
                 );
             }
+        }
+        for name in old_personal.values_mut() {
+            name.zeroize();
+        }
+        for name in old_shared.values_mut() {
+            name.zeroize();
         }
         self.mutation_epoch = next_mutation_epoch;
         self.sqlite_data_version = sqlite_data_version;
@@ -986,8 +1072,12 @@ impl VaultSummaryIndex {
     }
 
     pub(crate) fn get_summaries(&self, ids: &[Uuid]) -> Vec<ItemSummaryView> {
+        let mut seen = BTreeSet::new();
         let mut out = Vec::with_capacity(ids.len().min(self.entries.len()));
         for id in ids {
+            if !seen.insert(*id) {
+                continue;
+            }
             if let Some(&idx) = self.index_by_id.get(id)
                 && let Some(entry) = self.entries.get(idx)
             {
@@ -1000,22 +1090,43 @@ impl VaultSummaryIndex {
     pub(crate) fn get_linked_items(
         &self,
         item_id: &Uuid,
-        outgoing_targets: &[(Uuid, String)],
-    ) -> Vec<LinkedItemEdgeView> {
+    ) -> Result<Vec<LinkedItemEdgeView>, VaultError> {
+        let &source_idx = self
+            .index_by_id
+            .get(item_id)
+            .ok_or(VaultError::ItemNotFound(*item_id))?;
+        let source_entry = self
+            .entries
+            .get(source_idx)
+            .ok_or(VaultError::ItemNotFound(*item_id))?;
         let mut links = Vec::new();
-        for (target_id, label) in outgoing_targets {
+        for (pos, target_id) in source_entry.summary.linked_item_ids.iter().enumerate() {
+            if links.len() >= MAX_LINKED_ITEMS_RETURNED {
+                break;
+            }
             if let Some(&idx) = self.index_by_id.get(target_id)
                 && let Some(entry) = self.entries.get(idx)
             {
+                let label = source_entry
+                    .outgoing_link_labels
+                    .get(pos)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "Linked item".to_owned());
                 links.push(LinkedItemEdgeView {
-                    label: label.clone(),
+                    label,
                     incoming: false,
                     item: entry.summary.clone(),
                 });
             }
         }
-        if let Some(sources) = self.incoming_links.get(item_id) {
+        if links.len() < MAX_LINKED_ITEMS_RETURNED
+            && let Some(sources) = self.incoming_links.get(item_id)
+        {
             for source_id in sources {
+                if links.len() >= MAX_LINKED_ITEMS_RETURNED {
+                    break;
+                }
                 if let Some(&idx) = self.index_by_id.get(source_id)
                     && let Some(entry) = self.entries.get(idx)
                 {
@@ -1027,25 +1138,26 @@ impl VaultSummaryIndex {
                 }
             }
         }
-        links
+        Ok(links)
     }
 
-    fn ensure_sorted_indices(&mut self, sort_mode_key: &str) -> &[usize] {
-        let cache_matches = self.cached_sort.as_ref().is_some_and(|(key, indices)| {
-            key == sort_mode_key && indices.len() == self.entries.len()
-        });
+    fn ensure_sorted_indices(&mut self, sort_mode: SortMode) -> &[usize] {
+        let cache_matches = self
+            .cached_sort
+            .as_ref()
+            .is_some_and(|(cached_mode, indices)| {
+                *cached_mode == sort_mode && indices.len() == self.entries.len()
+            });
         if !cache_matches {
             let mut indices: Vec<usize> = (0..self.entries.len()).collect();
             let entries = &self.entries;
             indices.sort_by(
                 |&l_idx, &r_idx| match (entries.get(l_idx), entries.get(r_idx)) {
-                    (Some(left), Some(right)) => {
-                        compare_entries_for_sort(left, right, sort_mode_key)
-                    }
+                    (Some(left), Some(right)) => compare_entries_for_sort(left, right, sort_mode),
                     _ => l_idx.cmp(&r_idx),
                 },
             );
-            self.cached_sort = Some((sort_mode_key.to_owned(), indices));
+            self.cached_sort = Some((sort_mode, indices));
         }
         self.cached_sort
             .as_ref()
@@ -1086,13 +1198,7 @@ impl VaultSummaryIndex {
 
     pub(crate) fn query(&mut self, params: &ItemQueryParams) -> ItemQueryPageView {
         let want_trash = matches!(params.scope, ItemQueryScope::Trash);
-        let sort_mode_key = if want_trash {
-            "trash_desc".to_owned()
-        } else if params.sort_by.is_empty() {
-            "title_asc".to_owned()
-        } else {
-            params.sort_by.clone()
-        };
+        let sort_mode = SortMode::parse(&params.sort_by, want_trash);
         let sidebar_metrics = params
             .include_sidebar_metrics
             .then(|| self.build_sidebar_metrics());
@@ -1119,7 +1225,7 @@ impl VaultSummaryIndex {
             params.limit.min(MAX_QUERY_ITEMS_LIMIT)
         };
 
-        let ordered_len = self.ensure_sorted_indices(&sort_mode_key).len();
+        let ordered_len = self.ensure_sorted_indices(sort_mode).len();
         let ordered_copy = self
             .cached_sort
             .as_ref()
@@ -1278,6 +1384,7 @@ mod tests {
             updated_at_unix: 1_700_000_000 + i64::try_from(id_num).unwrap_or(0),
             trashed_at_unix: None,
             linked_item_ids: Vec::new(),
+            linked_item_labels: Vec::new(),
             folder_id: None,
             attachment_count: 0,
             attachment_bytes: 0,

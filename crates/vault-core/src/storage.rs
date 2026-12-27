@@ -166,14 +166,28 @@ pub struct ItemSummary {
     pub trashed_at_unix: Option<i64>,
     #[zeroize(skip)]
     pub linked_item_ids: Vec<Uuid>,
+    pub linked_item_labels: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct PersonalFolderSummary {
+    #[zeroize(skip)]
     pub folder_id: Uuid,
     pub revision: u64,
     pub name: String,
     pub updated_at_unix: i64,
+}
+
+impl std::fmt::Debug for PersonalFolderSummary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PersonalFolderSummary")
+            .field("folder_id", &self.folder_id)
+            .field("revision", &self.revision)
+            .field("name", &"[REDACTED]")
+            .field("updated_at_unix", &self.updated_at_unix)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -200,13 +214,28 @@ pub struct OwnedSlotEnrollment<'a> {
     pub kdf_params: KdfParams,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct KeySlotSummary {
+    #[zeroize(skip)]
     pub slot_id: Uuid,
     pub label: String,
     pub requires_keyfile: bool,
+    #[zeroize(skip)]
     pub yubikey_config: Option<YubiKeyConfig>,
     pub created_at_unix: i64,
+}
+
+impl std::fmt::Debug for KeySlotSummary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KeySlotSummary")
+            .field("slot_id", &self.slot_id)
+            .field("label", &"[REDACTED]")
+            .field("requires_keyfile", &self.requires_keyfile)
+            .field("yubikey_config", &self.yubikey_config)
+            .field("created_at_unix", &self.created_at_unix)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,14 +283,6 @@ pub type ImportedBatchIds = (Vec<Uuid>, Vec<Uuid>, Vec<Uuid>);
 
 pub struct CredentialRotation {
     pub slot_id: Uuid,
-}
-
-/// Output of rotating a vault's `CYQ1` Recovery Kit onto a brand-new blind sync channel.
-pub struct RecoveryKitRotation {
-    pub recovery_qr: RecoveryQrBundle,
-    pub old_channel_id_hex: String,
-    pub new_channel_id_hex: String,
-    pub capsule: crate::sync::CloudSyncFrame,
 }
 
 /// Staged two-phase `CYQ1` Recovery Kit rotation prepared purely in memory without modifying SQLite.
@@ -836,9 +857,65 @@ impl Vault {
         Ok(read_header(&conn)?.identity_commitment())
     }
 
-    /// Overwrites all wrapped key material, salts, and nonces in `vault_header` and
-    /// `vault_key_slots` in-place with equal-length CSPRNG bytes under `BEGIN IMMEDIATE` and
-    /// `PRAGMA secure_delete = ON`, followed by `PRAGMA wal_checkpoint(TRUNCATE)`.
+    /// Stage 1 Distress PIN cache shredder: overwrites all `vault_key_slots` `dek_salt`,
+    /// `dek_nonce`, and `wrapped_dek` columns plus `vault_header` `slots_manifest_*` and
+    /// `blocks_manifest_*` envelopes in-place with equal-length CSPRNG bytes under
+    /// `BEGIN IMMEDIATE`, `PRAGMA secure_delete = ON`, and `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
+    /// Immediately makes `DEK` unrecoverable from disk while preserving `identity_commitment` so
+    /// subsequent Distress PIN retries can still locate `<locator_id>.bin` if an external daemon
+    /// or surviving credential store has not yet been verified destroyed.
+    pub fn shred_slot_keys_and_manifests_at_path(path: &Path) -> Result<(), VaultError> {
+        let mut conn = open_connection(path, false)?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let header_lengths = transaction.query_row(
+            "SELECT length(wrapped_slots_manifest), length(wrapped_blocks_manifest)
+             FROM vault_header WHERE id = 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        let mut slots_salt = random_header_bytes(32)?;
+        let mut slots_nonce = random_header_bytes(12)?;
+        let mut slots = random_header_bytes(
+            usize::try_from(header_lengths.0).map_err(|_| VaultError::AuthenticationFailed)?,
+        )?;
+        let mut blocks_salt = random_header_bytes(32)?;
+        let mut blocks_nonce = random_header_bytes(12)?;
+        let mut blocks = random_header_bytes(
+            usize::try_from(header_lengths.1).map_err(|_| VaultError::AuthenticationFailed)?,
+        )?;
+        let changed = transaction.execute(
+            "UPDATE vault_header
+             SET slots_manifest_salt = ?1, slots_manifest_nonce = ?2, wrapped_slots_manifest = ?3,
+                 blocks_manifest_salt = ?4, blocks_manifest_nonce = ?5, wrapped_blocks_manifest = ?6
+             WHERE id = 1",
+            params![
+                slots_salt.as_slice(),
+                slots_nonce.as_slice(),
+                slots.as_slice(),
+                blocks_salt.as_slice(),
+                blocks_nonce.as_slice(),
+                blocks.as_slice()
+            ],
+        )?;
+        slots_salt.zeroize();
+        slots_nonce.zeroize();
+        slots.zeroize();
+        blocks_salt.zeroize();
+        blocks_nonce.zeroize();
+        blocks.zeroize();
+        if changed != 1 {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        shred_key_slot_deks(&transaction)?;
+        commit_tx(transaction, path)?;
+        checkpoint(&conn, path)
+    }
+
+    /// Overwrites all wrapped key material, salts, and nonces in `vault_header` (including
+    /// `dek_commitment` and `wrapped_identity_seed`) and `vault_key_slots` in-place with
+    /// equal-length CSPRNG bytes under `BEGIN IMMEDIATE` and `PRAGMA secure_delete = ON`,
+    /// followed by `PRAGMA wal_checkpoint(TRUNCATE)`.
     pub fn shred_unlock_headers_at_path(path: &Path) -> Result<(), VaultError> {
         let mut conn = open_connection(path, false)?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -904,37 +981,7 @@ impl Vault {
         if changed != 1 {
             return Err(VaultError::AuthenticationFailed);
         }
-        let mut statement =
-            transaction.prepare("SELECT slot_id, length(wrapped_dek) FROM vault_key_slots")?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        let mut slot_lengths = Vec::new();
-        for row in rows {
-            slot_lengths.push(row?);
-        }
-        drop(statement);
-        for (slot_id, length) in slot_lengths {
-            let mut dek_salt = random_header_bytes(32)?;
-            let mut dek_nonce = random_header_bytes(12)?;
-            let mut random = random_header_bytes(
-                usize::try_from(length).map_err(|_| VaultError::AuthenticationFailed)?,
-            )?;
-            transaction.execute(
-                "UPDATE vault_key_slots
-                 SET dek_salt = ?1, dek_nonce = ?2, wrapped_dek = ?3
-                 WHERE slot_id = ?4",
-                params![
-                    dek_salt.as_slice(),
-                    dek_nonce.as_slice(),
-                    random.as_slice(),
-                    slot_id
-                ],
-            )?;
-            dek_salt.zeroize();
-            dek_nonce.zeroize();
-            random.zeroize();
-        }
+        shred_key_slot_deks(&transaction)?;
         commit_tx(transaction, path)?;
         checkpoint(&conn, path)
     }
@@ -1191,6 +1238,7 @@ impl Vault {
         )?;
         commit_tx(transaction, &self.db_path)?;
         self.checkpoint_post_commit();
+        self.flush_deferred_wal_checkpoint();
         Ok(prepared.recovery_qr)
     }
 
@@ -1286,87 +1334,6 @@ impl Vault {
         commit_tx(transaction, &self.db_path)?;
         self.checkpoint_post_commit();
         Ok(())
-    }
-
-    /// Mints a fresh 32-byte `recovery_seed`, derives a new blind sync channel, seals a fresh
-    /// Setup Capsule under the verified Master Password, and marks all live records dirty for
-    /// initial pool materialization in the new `<data_dir>/<new_channel_id_hex>/` folder.
-    pub fn rotate_recovery_kit(
-        &mut self,
-        current_slot_verification: UnlockFactors<'_>,
-        profile: crate::sync::BootstrapKdfProfile,
-    ) -> Result<RecoveryKitRotation, VaultError> {
-        let master_password = SecretString::from(
-            current_slot_verification
-                .master_password
-                .expose_secret()
-                .to_owned(),
-        );
-        self.reverify_current_slot(current_slot_verification)?;
-        let old_channel_id_hex = self.sync_channel_id_hex()?;
-        let recovery_seed = LockedKey::generate()?;
-        let header = read_header(&self.conn)?;
-        let slots = read_slots(&self.conn)?;
-        let mut manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
-        manifest.recovery_seed = *recovery_seed.expose();
-        let mut state = sync_engine::initial_sync_state(
-            &recovery_seed,
-            &self.hybrid_seed,
-            &master_password,
-            profile,
-        )?;
-        let new_channel_id_hex = state.channel.blind_channel_id_hex()?;
-        let scanned = scan_items_filtered_inner(&self.conn, self.key_ring(), true)?;
-        for (id, mut record) in scanned.records {
-            state.dirty_record_ids.insert(id);
-            if record.kind == RecordKind::File
-                && let Some(meta) = record.file.as_ref()
-                && meta.local_storage.is_some()
-            {
-                let bytes = local_file_blocks(&self.conn, &self.subkeys.attachment_key, &id, meta)?;
-                let blobs = sync_engine::cas_blob_ids_for_bytes(&state.channel, &bytes)?;
-                state.file_cas_blobs.insert(id, blobs);
-            }
-            record.zeroize();
-        }
-        let pending = state
-            .pending_capsule
-            .as_ref()
-            .ok_or(VaultError::AuthenticationFailed)?;
-        let capsule = crate::sync::CloudSyncFrame {
-            id: pending.object_id,
-            bytes: pending.bytes.clone(),
-        };
-        *manifest.sync_state = state;
-        let slots_manifest = wrap_slots_manifest(
-            &self.dek,
-            FORMAT_VERSION,
-            &manifest,
-            &header.identity_commitment(),
-            &slots_sha384(&slots),
-        )?;
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE vault_header
-             SET slots_manifest_salt = ?1, slots_manifest_nonce = ?2, wrapped_slots_manifest = ?3
-             WHERE id = 1",
-            params![
-                slots_manifest.salt.as_slice(),
-                slots_manifest.nonce.as_slice(),
-                slots_manifest.ciphertext.as_slice()
-            ],
-        )?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        let recovery_qr = seal_recovery_seed(&recovery_seed)?;
-        Ok(RecoveryKitRotation {
-            recovery_qr,
-            old_channel_id_hex,
-            new_channel_id_hex,
-            capsule,
-        })
     }
 
     pub fn add_item(&mut self, record: &VaultRecord) -> Result<Uuid, VaultError> {
@@ -1547,6 +1514,9 @@ impl Vault {
         )?;
         commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
+        if rotated {
+            self.flush_deferred_wal_checkpoint();
+        }
         Ok(next_revision)
     }
 
@@ -1738,9 +1708,17 @@ impl Vault {
     ) -> Result<crate::lookout::LookoutReport, VaultError> {
         use crate::lookout::{LookoutIssue, LookoutItem, LookoutReport};
 
+        self.ensure_pool_verified()?;
+        let (expected_non_chaff, expected_chaff) = {
+            let index = self.runtime_index.borrow();
+            (index.non_chaff_rows as usize, index.chaff_entries.len())
+        };
         let mut reused = std::collections::BTreeMap::<[u8; 32], Vec<Uuid>>::new();
-        let mut metadata = std::collections::BTreeMap::<Uuid, (String, ItemType)>::new();
+        let mut metadata = std::collections::BTreeMap::<Uuid, (Zeroizing<String>, ItemType)>::new();
         let mut report = LookoutReport::default();
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut chaff_count = 0usize;
+        let mut non_chaff_count = 0usize;
         let mut statement = self
             .conn
             .prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
@@ -1754,7 +1732,10 @@ impl Vault {
         for row in rows {
             let (raw_id, nonce, ciphertext) = row?;
             let item_id = parse_record_row_id(&raw_id)?;
-            let record = decrypt_record(
+            if !seen_ids.insert(item_id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let mut record = decrypt_record(
                 &self.subkeys.record_key,
                 &item_id,
                 &XChaChaEnvelope {
@@ -1762,10 +1743,24 @@ impl Vault {
                     ciphertext,
                 },
             )?;
-            if record.kind != RecordKind::Real || record.trashed_at_unix.is_some() {
+            if record.kind == RecordKind::Chaff {
+                chaff_count += 1;
+                record.zeroize();
                 continue;
             }
-            metadata.insert(item_id, (record.title.clone(), record.item_type));
+            if let Err(error) = validate_wire_record(&item_id, &record) {
+                record.zeroize();
+                return Err(error);
+            }
+            non_chaff_count += 1;
+            if record.kind != RecordKind::Real || record.trashed_at_unix.is_some() {
+                record.zeroize();
+                continue;
+            }
+            metadata.insert(
+                item_id,
+                (Zeroizing::new(record.title.clone()), record.item_type),
+            );
             if matches!(record.item_type, ItemType::Login | ItemType::ApiCredential)
                 && !record.password.is_empty()
             {
@@ -1840,22 +1835,39 @@ impl Vault {
                 }
                 _ => {}
             }
+            record.zeroize();
         }
-        for item_ids in reused.into_values().filter(|items| items.len() > 1) {
-            report.reused_passwords = report.reused_passwords.saturating_add(item_ids.len());
-            for item_id in item_ids {
-                if let Some(item) = report.items.iter_mut().find(|item| item.item_id == item_id) {
-                    item.issues.push(LookoutIssue::ReusedPassword);
-                } else {
-                    let (title, item_type) = metadata.get(&item_id).cloned().unwrap_or_default();
-                    report.items.push(LookoutItem {
-                        item_id,
-                        title,
-                        item_type,
-                        issues: vec![LookoutIssue::ReusedPassword],
-                    });
+        let total = non_chaff_count.saturating_add(chaff_count);
+        if total == 0
+            || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM)
+            || chaff_count < MIN_CHAFF_RESERVE
+            || non_chaff_count != expected_non_chaff
+            || chaff_count != expected_chaff
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        for (mut tag, item_ids) in reused {
+            if item_ids.len() > 1 {
+                report.reused_passwords = report.reused_passwords.saturating_add(item_ids.len());
+                for item_id in item_ids {
+                    if let Some(item) = report.items.iter_mut().find(|item| item.item_id == item_id)
+                    {
+                        item.issues.push(LookoutIssue::ReusedPassword);
+                    } else {
+                        let (title, item_type) = metadata
+                            .get(&item_id)
+                            .map(|(t, kind)| (t.as_str().to_owned(), *kind))
+                            .unwrap_or_default();
+                        report.items.push(LookoutItem {
+                            item_id,
+                            title,
+                            item_type,
+                            issues: vec![LookoutIssue::ReusedPassword],
+                        });
+                    }
                 }
             }
+            tag.zeroize();
         }
         report.items.sort_by(|left, right| {
             left.title
@@ -2066,7 +2078,14 @@ impl Vault {
         use sha1::Sha1;
 
         self.ensure_pool_verified()?;
+        let (expected_non_chaff, expected_chaff) = {
+            let index = self.runtime_index.borrow();
+            (index.non_chaff_rows as usize, index.chaff_entries.len())
+        };
         let mut candidates = Vec::new();
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut chaff_count = 0usize;
+        let mut non_chaff_count = 0usize;
         let mut statement = self
             .conn
             .prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
@@ -2080,7 +2099,10 @@ impl Vault {
         for row in rows {
             let (raw_id, nonce, ciphertext) = row?;
             let item_id = parse_record_row_id(&raw_id)?;
-            let record = decrypt_record(
+            if !seen_ids.insert(item_id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let mut record = decrypt_record(
                 &self.subkeys.record_key,
                 &item_id,
                 &XChaChaEnvelope {
@@ -2088,7 +2110,18 @@ impl Vault {
                     ciphertext,
                 },
             )?;
+            if record.kind == RecordKind::Chaff {
+                chaff_count += 1;
+                record.zeroize();
+                continue;
+            }
+            if let Err(error) = validate_wire_record(&item_id, &record) {
+                record.zeroize();
+                return Err(error);
+            }
+            non_chaff_count += 1;
             if record.kind != RecordKind::Real || record.trashed_at_unix.is_some() {
+                record.zeroize();
                 continue;
             }
             let password_updated_at_unix = record
@@ -2138,7 +2171,16 @@ impl Vault {
                 password_hmac_tag,
                 email_hmac_tag,
             });
-            drop(record);
+            record.zeroize();
+        }
+        let total = non_chaff_count.saturating_add(chaff_count);
+        if total == 0
+            || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM)
+            || chaff_count < MIN_CHAFF_RESERVE
+            || non_chaff_count != expected_non_chaff
+            || chaff_count != expected_chaff
+        {
+            return Err(VaultError::AuthenticationFailed);
         }
         Ok(candidates)
     }
@@ -2489,9 +2531,6 @@ impl Vault {
         if existing.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
         }
-        if existing.trashed_at_unix.is_some() {
-            return Err(VaultError::Crypto("restore item from Trash before editing"));
-        }
         let tick =
             next_hlc_tick_from_clocks(&mut personal_clock, &mut folder_clocks, existing.folder_id)?;
         let attachment_ids = next_index
@@ -2590,6 +2629,7 @@ impl Vault {
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation(next_index)?;
+        self.flush_deferred_wal_checkpoint();
         Ok(())
     }
 
@@ -2823,6 +2863,7 @@ impl Vault {
         )?;
         commit_tx(transaction, &self.db_path)?;
         self.checkpoint_post_commit();
+        self.flush_deferred_wal_checkpoint();
         Ok(())
     }
 
@@ -2956,6 +2997,7 @@ impl Vault {
             self.unlocked_slot_requires_keyfile = new_requires_keyfile;
         }
         self.checkpoint_post_commit();
+        self.flush_deferred_wal_checkpoint();
         Ok(CredentialRotation { slot_id })
     }
 
@@ -3333,9 +3375,9 @@ impl Vault {
                 MergeOutcome::Unchanged => report.unchanged += 1,
             }
         }
-        let mut unfiled_dirty_ids = Vec::new();
+        let mut post_merge_dirty_ids = Vec::new();
         if folder_scope.is_none() {
-            reconcile_post_merge_attachments_targeted(
+            let reconciled_file_ids = reconcile_post_merge_attachments_targeted(
                 &transaction,
                 keys,
                 &mut next_index,
@@ -3343,7 +3385,7 @@ impl Vault {
                 &mut candidate_personal_clock,
                 &mut candidate_folder_clocks,
             )?;
-            unfiled_dirty_ids = reconcile_post_merge_personal_folders_targeted(
+            let unfiled_dirty_ids = reconcile_post_merge_personal_folders_targeted(
                 &transaction,
                 keys,
                 &mut next_index,
@@ -3351,6 +3393,8 @@ impl Vault {
                 &potential_folder_tombstones,
                 &mut candidate_personal_clock,
             )?;
+            post_merge_dirty_ids.extend(reconciled_file_ids);
+            post_merge_dirty_ids.extend(unfiled_dirty_ids);
         }
         let new_non_chaff = next_index.non_chaff_rows as usize;
         let target_total = quantized_total(new_non_chaff, current_total)?;
@@ -3381,7 +3425,7 @@ impl Vault {
             (&header, &slots),
             &mut manifest,
             &next_index,
-            (&unfiled_dirty_ids, &[]),
+            (&post_merge_dirty_ids, &[]),
         )?;
         commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = candidate_personal_clock;
@@ -3449,6 +3493,9 @@ impl Vault {
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation(next_index)?;
+        if compacted > 0 {
+            self.flush_deferred_wal_checkpoint();
+        }
         Ok(compacted)
     }
 
@@ -3800,6 +3847,7 @@ impl Vault {
         )?;
         commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
+        self.flush_deferred_wal_checkpoint();
         Ok(record.revision)
     }
 
@@ -3875,6 +3923,7 @@ impl Vault {
         )?;
         commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
+        self.flush_deferred_wal_checkpoint();
         Ok(())
     }
 
@@ -4336,7 +4385,7 @@ impl Vault {
         Ok(updated.revision)
     }
 
-    pub fn delete_personal_folder(&mut self, folder_id: &Uuid) -> Result<(), VaultError> {
+    pub fn delete_personal_folder(&mut self, folder_id: &Uuid) -> Result<Vec<Uuid>, VaultError> {
         self.ensure_blocks_verified_if_needed()?;
         let tick = self.next_hlc_tick_scoped(None)?;
         self.invalidate_verified_versions();
@@ -4356,6 +4405,7 @@ impl Vault {
         let now = current_unix_time()?;
         let mut found = false;
         let mut dirty_ids = Vec::new();
+        let mut unfiled_item_ids = Vec::new();
         let mut personal_clock = self.clock.borrow().clone();
         let mut folder_clocks = self.folder_clocks.borrow().clone();
         observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
@@ -4396,6 +4446,7 @@ impl Vault {
                 write_record_row(&transaction, keys, &record_id, &updated, true)?;
                 next_index.apply_record_transition(record_id, Some(&record), Some(&updated))?;
                 dirty_ids.push(record_id);
+                unfiled_item_ids.push(record_id);
             }
         }
         if !found {
@@ -4423,7 +4474,7 @@ impl Vault {
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation(next_index)?;
-        Ok(())
+        Ok(unfiled_item_ids)
     }
 
     pub fn create_shared_folder(&mut self, name: &str) -> Result<Uuid, VaultError> {
@@ -5288,7 +5339,6 @@ struct MetadataScan {
     personal_folders: Vec<PersonalFolderSummary>,
     tombstones: Vec<(Uuid, i64, u64)>,
     index: Vec<(Uuid, RecordKind, Option<Uuid>, Option<Uuid>)>,
-    attachment_parents: Vec<(Option<Uuid>, bool, u64)>,
     chaff: Vec<(Uuid, u64)>,
 }
 
@@ -5472,6 +5522,40 @@ fn verify_scan_matches_index(
     {
         return Err(VaultError::AuthenticationFailed);
     }
+    let expected_chaff: std::collections::HashMap<Uuid, u64> =
+        index.chaff_entries.iter().copied().collect();
+    if expected_chaff.len() != index.chaff_entries.len()
+        || !scanned
+            .chaff
+            .iter()
+            .all(|(id, rev)| expected_chaff.get(id) == Some(rev))
+        || !scanned
+            .personal_folders
+            .iter()
+            .all(|pf| index.personal_folder_ids.contains(&pf.folder_id))
+        || !scanned
+            .folders
+            .iter()
+            .all(|sf| index.shared_folder_ids.contains(&sf.folder_id))
+        || !scanned
+            .files
+            .iter()
+            .all(|file| index.file_parents.get(&file.id) == Some(&file.parent_id))
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut scanned_shared_members =
+        std::collections::BTreeMap::<Uuid, std::collections::BTreeSet<Uuid>>::new();
+    for &(id, kind, folder_id, _) in &scanned.index {
+        if kind != RecordKind::SharedFolder
+            && let Some(fid) = folder_id
+        {
+            scanned_shared_members.entry(fid).or_default().insert(id);
+        }
+    }
+    if scanned_shared_members != index.shared_folder_members {
+        return Err(VaultError::AuthenticationFailed);
+    }
     Ok(())
 }
 
@@ -5646,6 +5730,21 @@ fn build_item_summary(
     attachment_bytes: u64,
 ) -> ItemSummary {
     let record_bytes = record_logical_size_bytes(record);
+    let mut linked_item_ids = Vec::new();
+    let mut linked_item_labels = Vec::new();
+    for field in &record.custom_fields {
+        if field.kind == CustomFieldKind::ItemLink
+            && let Ok(target_id) = Uuid::parse_str(&field.value)
+        {
+            linked_item_ids.push(target_id);
+            let label = field.label.trim();
+            linked_item_labels.push(if label.is_empty() {
+                "Linked item".to_owned()
+            } else {
+                label.to_owned()
+            });
+        }
+    }
     ItemSummary {
         id,
         revision: record.revision,
@@ -5661,12 +5760,8 @@ fn build_item_summary(
         url: record.url.clone(),
         updated_at_unix: record.updated_at_unix,
         trashed_at_unix: record.trashed_at_unix,
-        linked_item_ids: record
-            .custom_fields
-            .iter()
-            .filter(|field| field.kind == CustomFieldKind::ItemLink)
-            .filter_map(|field| Uuid::parse_str(&field.value).ok())
-            .collect(),
+        linked_item_ids,
+        linked_item_labels,
         folder_id: record.folder_id,
         attachment_count,
         attachment_bytes,
@@ -5702,6 +5797,34 @@ struct ProjectedScanRow {
     file_summary: Option<FileSummary>,
     personal_folder: Option<PersonalFolderSummary>,
     shared_folder: Option<SharedFolderSummary>,
+}
+
+impl Drop for ProjectedScanRow {
+    fn drop(&mut self) {
+        self.max_hlc.zeroize();
+        self.chaff_revision.zeroize();
+        self.file_bytes.zeroize();
+        self.file_trashed.zeroize();
+        if let Some((mut updated_at, mut wall_ms)) = self.tombstone.take() {
+            updated_at.zeroize();
+            wall_ms.zeroize();
+        }
+        if let Some(mut summary) = self.real_summary.take() {
+            summary.zeroize();
+        }
+        if let Some(mut summary) = self.file_summary.take() {
+            summary.zeroize();
+        }
+        if let Some(mut folder) = self.personal_folder.take() {
+            folder.zeroize();
+        }
+        if let Some(mut folder) = self.shared_folder.take() {
+            folder.name.zeroize();
+            folder.key_epoch.zeroize();
+            folder.member_count.zeroize();
+            folder.is_owner.zeroize();
+        }
+    }
 }
 
 fn collect_live_file_blocks_vec(record: &VaultRecord) -> Result<Vec<Uuid>, VaultError> {
@@ -5884,7 +6007,7 @@ fn fold_projected_scan_rows(
     personal_folder_ids: &mut std::collections::HashSet<Uuid>,
     attachment_totals: &mut std::collections::HashMap<Uuid, (usize, u64, u64)>,
 ) -> Result<(), VaultError> {
-    for row in projected {
+    for mut row in projected {
         if let Some((personal_clock, folder_clocks)) = clocks.as_mut() {
             if let Some(fid) = row.folder_id {
                 let base = personal_clock.fork_with_same_node_id();
@@ -5900,7 +6023,8 @@ fn fold_projected_scan_rows(
             output.chaff.push((row.id, row.chaff_revision));
             continue;
         }
-        for block_id in row.file_blocks {
+        let file_blocks = std::mem::take(&mut row.file_blocks);
+        for block_id in file_blocks {
             if !live_file_blocks.insert(block_id) {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -5908,34 +6032,31 @@ fn fold_projected_scan_rows(
         output
             .index
             .push((row.id, row.kind, row.folder_id, row.parent_id));
-        if row.kind == RecordKind::File {
-            output
-                .attachment_parents
-                .push((row.parent_id, row.file_trashed, row.file_bytes));
-            if let Some(pid) = row.parent_id {
-                let totals = attachment_totals.entry(pid).or_insert((0, 0, 0));
-                if !row.file_trashed {
-                    totals.0 = totals.0.saturating_add(1);
-                    totals.1 = totals.1.saturating_add(row.file_bytes);
-                } else {
-                    totals.2 = totals.2.saturating_add(row.file_bytes);
-                }
+        if row.kind == RecordKind::File
+            && let Some(pid) = row.parent_id
+        {
+            let totals = attachment_totals.entry(pid).or_insert((0, 0, 0));
+            if !row.file_trashed {
+                totals.0 = totals.0.saturating_add(1);
+                totals.1 = totals.1.saturating_add(row.file_bytes);
+            } else {
+                totals.2 = totals.2.saturating_add(row.file_bytes);
             }
         }
-        if let Some((updated_at_unix, wall_ms)) = row.tombstone {
+        if let Some((updated_at_unix, wall_ms)) = row.tombstone.take() {
             output.tombstones.push((row.id, updated_at_unix, wall_ms));
         }
-        if let Some(summary) = row.real_summary {
+        if let Some(summary) = row.real_summary.take() {
             output.real.push(summary);
         }
-        if let Some(summary) = row.file_summary {
+        if let Some(summary) = row.file_summary.take() {
             output.files.push(summary);
         }
-        if let Some(pf) = row.personal_folder {
+        if let Some(pf) = row.personal_folder.take() {
             personal_folder_ids.insert(row.id);
             output.personal_folders.push(pf);
         }
-        if let Some(sf) = row.shared_folder {
+        if let Some(sf) = row.shared_folder.take() {
             output.folders.push(sf);
         }
     }
@@ -5959,7 +6080,6 @@ fn scan_metadata(
         personal_folders: Vec::new(),
         tombstones: Vec::new(),
         index: Vec::new(),
-        attachment_parents: Vec::new(),
         chaff: Vec::new(),
     };
     let mut ids = std::collections::HashSet::with_capacity(CHAFF_BUCKET_QUANTUM);
@@ -6662,6 +6782,41 @@ fn cleanup_vault_files(path: &Path) {
 fn sqlite_data_version(conn: &Connection) -> Result<i64, VaultError> {
     conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
         .map_err(VaultError::from)
+}
+
+fn shred_key_slot_deks(transaction: &Transaction<'_>) -> Result<(), VaultError> {
+    let mut statement =
+        transaction.prepare("SELECT slot_id, length(wrapped_dek) FROM vault_key_slots")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut slot_lengths = Vec::new();
+    for row in rows {
+        slot_lengths.push(row?);
+    }
+    drop(statement);
+    for (slot_id, length) in slot_lengths {
+        let mut dek_salt = random_header_bytes(32)?;
+        let mut dek_nonce = random_header_bytes(12)?;
+        let mut random = random_header_bytes(
+            usize::try_from(length).map_err(|_| VaultError::AuthenticationFailed)?,
+        )?;
+        transaction.execute(
+            "UPDATE vault_key_slots
+             SET dek_salt = ?1, dek_nonce = ?2, wrapped_dek = ?3
+             WHERE slot_id = ?4",
+            params![
+                dek_salt.as_slice(),
+                dek_nonce.as_slice(),
+                random.as_slice(),
+                slot_id
+            ],
+        )?;
+        dek_salt.zeroize();
+        dek_nonce.zeroize();
+        random.zeroize();
+    }
+    Ok(())
 }
 
 fn random_header_bytes(length: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -8274,9 +8429,9 @@ fn reconcile_post_merge_attachments_targeted(
     incoming_ids: &std::collections::BTreeSet<Uuid>,
     personal_clock: &mut HlcClock,
     folder_clocks: &mut std::collections::BTreeMap<Uuid, HlcClock>,
-) -> Result<(), VaultError> {
+) -> Result<Vec<Uuid>, VaultError> {
     if index.file_parents.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let candidate_files = index
         .file_parents
@@ -8291,9 +8446,10 @@ fn reconcile_post_merge_attachments_targeted(
         })
         .collect::<Vec<_>>();
     if candidate_files.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let now = current_wall_ms()?;
+    let mut mutated_file_ids = Vec::new();
     let mut parent_cache = std::collections::BTreeMap::<Uuid, Option<Option<Uuid>>>::new();
     for (file_id, parent_id) in candidate_files {
         let parent_folder = if let Some(cached) = parent_cache.get(&parent_id) {
@@ -8350,8 +8506,9 @@ fn reconcile_post_merge_attachments_targeted(
             clocks.into_normalized_option_for_record(&file_record, file_record.hlc);
         insert_or_update_remote_record_row(conn, keys, &file_id, &file_record, true)?;
         index.apply_record_transition(file_id, Some(&before), Some(&file_record))?;
+        mutated_file_ids.push(file_id);
     }
-    Ok(())
+    Ok(mutated_file_ids)
 }
 
 fn validate_folder_record_scope_single(

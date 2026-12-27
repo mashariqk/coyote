@@ -10900,3 +10900,346 @@ fn archive_worker_rejects_world_writable_parent_over_ipc() {
         server.stop();
     }
 }
+
+#[test]
+fn query_items_get_item_summaries_and_get_linked_items_enforce_bounds_without_secret_reads() {
+    use coyote_vault_core::envelope::{CustomFieldKind, ItemType};
+    use coyote_vault_daemon::protocol::{CustomFieldInput, ItemQueryParams, ItemQueryScope};
+
+    let dir = TempDir::new().unwrap();
+    let mut server = DaemonServer::start(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = client(dir.path());
+    initialize(&client, dir.path());
+
+    let target_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Bastion SSH Key".into(),
+            username: "ops".into(),
+            password: SensitiveString::new("bastion-secret-value-0001"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: Some("https://bastion.acme.internal".into()),
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: vec!["infra".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let source_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Prod Database".into(),
+            username: "dbadmin".into(),
+            password: SensitiveString::new("prod-db-secret-value-0002"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: vec![CustomFieldInput {
+                label: "Jump Host".into(),
+                kind: CustomFieldKind::ItemLink,
+                value: Some(SensitiveString::new(target_id.to_string().as_str())),
+                existing_index: None,
+            }],
+            url: Some("https://db.acme.internal".into()),
+            notes: None,
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: None,
+            tags: vec!["prod".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    // 1. Oversized `search_query` (> 1,024 B) and oversized `sort_by` (> 64 B) are rejected cleanly.
+    let mut oversized_search = ItemQueryParams::default();
+    oversized_search.scope = ItemQueryScope::All;
+    oversized_search.search_query = "a".repeat(1_025);
+    assert!(
+        client
+            .request(&DaemonRequest::QueryItems {
+                query: Box::new(oversized_search),
+            })
+            .is_err()
+    );
+    let mut oversized_sort = ItemQueryParams::default();
+    oversized_sort.scope = ItemQueryScope::All;
+    oversized_sort.sort_by = "s".repeat(65);
+    assert!(
+        client
+            .request(&DaemonRequest::QueryItems {
+                query: Box::new(oversized_sort),
+            })
+            .is_err()
+    );
+
+    // 2. High-token queries (> 24 tokens) are capped/deduplicated safely without error.
+    let mut many_tokens = ItemQueryParams::default();
+    many_tokens.scope = ItemQueryScope::All;
+    many_tokens.search_query = (0..40).map(|_| "prod").collect::<Vec<_>>().join(" ");
+    match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(many_tokens),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => {
+            assert_eq!(page.total_matched, 1);
+            assert_eq!(page.items[0].id, source_id);
+        }
+        _ => unreachable!(),
+    }
+
+    // 3. `GetItemSummaries` rejects > 512 IDs and deduplicates repeated IDs.
+    let too_many_ids: Vec<uuid::Uuid> = (0..513)
+        .map(|i| uuid::Uuid::from_u128(i as u128 + 1))
+        .collect();
+    assert!(
+        client
+            .request(&DaemonRequest::GetItemSummaries { ids: too_many_ids })
+            .is_err()
+    );
+    match client
+        .request(&DaemonRequest::GetItemSummaries {
+            ids: vec![source_id, source_id, target_id],
+        })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => assert_eq!(items.len(), 2),
+        _ => unreachable!(),
+    }
+
+    // 4. `GetLinkedItems` resolves custom-field outgoing label ("Jump Host") and incoming backlink
+    //    purely from `VaultSummaryIndex` without consuming any `HarvestMonitor` secret-read budget.
+    for _ in 0..20 {
+        match client
+            .request(&DaemonRequest::GetLinkedItems { id: source_id })
+            .unwrap()
+        {
+            DaemonResponse::LinkedItems { ref links } => {
+                assert_eq!(links.len(), 1);
+                assert!(!links[0].incoming);
+                assert_eq!(links[0].label, "Jump Host");
+                assert_eq!(links[0].item.id, target_id);
+            }
+            _ => unreachable!(),
+        }
+        match client
+            .request(&DaemonRequest::GetLinkedItems { id: target_id })
+            .unwrap()
+        {
+            DaemonResponse::LinkedItems { ref links } => {
+                assert_eq!(links.len(), 1);
+                assert!(links[0].incoming);
+                assert_eq!(links[0].label, "Linked from");
+                assert_eq!(links[0].item.id, source_id);
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(
+        match client.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => status.state,
+            _ => unreachable!(),
+        },
+        SessionState::Unlocked
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn two_stage_distress_wipes_post_enrollment_slot_keyfiles_and_retries_unneutralized_daemon() {
+    use coyote_vault_daemon::{
+        distress::{DistressRuntime, check_and_execute_distress},
+        session::Session,
+    };
+    use std::time::Instant;
+
+    let dir = TempDir::new().unwrap();
+    let cfg = config(dir.path());
+    let state_dir = dir.path().join("state");
+    let keychain = Arc::new(coyote_vault_daemon::keychain::SimulatedKeychainProvider::new());
+    keychain.set_available(false);
+    let bio = Arc::new(SimulatedBiometricProvider::new());
+    let mut server = DaemonServer::start_with_all_providers(
+        cfg,
+        bio.clone(),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(dir.path());
+    let data_dir = dir.path().join("vault-data-two-stage-distress");
+    let created = client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Two-Stage Distress".into(),
+            data_dir: data_dir.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let (profile_id, primary_key_path) = match created {
+        DaemonResponse::VaultCreated {
+            ref profile,
+            ref keyfile_path,
+            ..
+        } => (profile.profile_id, keyfile_path.clone().unwrap()),
+        _ => unreachable!(),
+    };
+    let vault_path = state_dir.join("vaults").join(format!("{profile_id}.vault"));
+
+    let human_creds = |key_path: &std::path::Path| FactorCredentials {
+        master_password: SensitiveString::new(HUMAN_PASSWORD),
+        keyfile_paths: vec![key_path.to_path_buf()],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+
+    // Enroll Distress PIN BEFORE adding a second external `.key` unlock slot so we verify
+    // `AddUnlockSlot` registers the new external `.key` path into the existing enrollment!
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: human_creds(&primary_key_path),
+            distress_pin: SensitiveString::new("duress-stage-9182"),
+        })
+        .unwrap();
+
+    let ext_key_dir = dir.path().join("usb-backup-slot");
+    fs::create_dir_all(&ext_key_dir).unwrap();
+    let ext_key_path = ext_key_dir.join("secondary-backup.key");
+    client
+        .request(&DaemonRequest::AddUnlockSlot {
+            label: "usb-backup".into(),
+            current: human_creds(&primary_key_path),
+            new_keyfile_path: Some(ext_key_path.clone()),
+            generate_keyfile: true,
+            reuse_current_keyfiles: false,
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+    assert!(ext_key_path.is_file());
+    let ext_key_saved_copy = dir.path().join("offsite-copy.blob");
+    fs::copy(&ext_key_path, &ext_key_saved_copy).unwrap();
+    server.stop();
+
+    let distress_dir = state_dir.join("distress");
+    let count_verifiers = || -> usize {
+        fs::read_dir(&distress_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("bin"))
+            .count()
+    };
+    assert_eq!(count_verifiers(), 1);
+
+    // Simulate a standalone CLI Distress run while `external_runtime_dir` holds an unconnectable
+    // stale `coyoted.auth` (`!daemon_neutralized`).
+    let stuck_runtime = dir.path().join("stuck-external-runtime");
+    fs::create_dir_all(&stuck_runtime).unwrap();
+    fs::write(stuck_runtime.join("coyoted.auth"), b"stuck-daemon").unwrap();
+
+    let mut cli_session = Session::new(
+        state_dir.clone(),
+        bio.clone(),
+        Duration::from_secs(60),
+        Duration::ZERO,
+        false,
+    );
+    let res1 = check_and_execute_distress(
+        &DistressRuntime {
+            state_dir: &state_dir,
+            keychain: keychain.as_ref(),
+            biometric: bio.as_ref(),
+            watcher_paused: None,
+            external_runtime_dir: Some(&stuck_runtime),
+        },
+        &mut cli_session,
+        &vault_path,
+        Some(&data_dir),
+        Some(profile_id),
+        "duress-stage-9182",
+        &[],
+        None,
+        Instant::now(),
+    );
+    assert!(matches!(
+        res1,
+        Err(coyote_vault_core::VaultError::AuthenticationFailed)
+    ));
+
+    // Both `primary_key_path` AND post-enrollment `ext_key_path` were wiped without being passed
+    // in `requested_keyfile_paths`, Stage 1 immediately bricked SQLite slot unlock, AND
+    // `identity_commitment` + `<locator_id>.bin` were preserved so retry can still locate the verifier!
+    assert!(!primary_key_path.exists());
+    assert!(!ext_key_path.exists());
+    assert_eq!(
+        count_verifiers(),
+        1,
+        "verifier must be retained when external daemon cold-lock is not yet confirmed"
+    );
+
+    // Even if an attacker restores the off-site `.key` copy, Stage 1 already shredded `wrapped_dek`!
+    let restored_key = dir.path().join("restored.key");
+    fs::copy(&ext_key_saved_copy, &restored_key).unwrap();
+    let kf = coyote_vault_core::keyfile::derive_keyfiles_factor(&[restored_key.as_path()]).unwrap();
+    assert!(matches!(
+        coyote_vault_core::storage::Vault::open_with_factors(
+            &vault_path,
+            coyote_vault_core::storage::UnlockFactors {
+                master_password: &secrecy::SecretString::from(HUMAN_PASSWORD),
+                keyfile_factor: &kf,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        ),
+        Err(coyote_vault_core::VaultError::AuthenticationFailed)
+    ));
+
+    // Clear the stuck external runtime artifact and retry Distress: preserved `identity_commitment`
+    // locates `<locator_id>.bin`, runs Stage 2 header randomization, and self-destructs the verifier!
+    fs::remove_file(stuck_runtime.join("coyoted.auth")).unwrap();
+    let res2 = check_and_execute_distress(
+        &DistressRuntime {
+            state_dir: &state_dir,
+            keychain: keychain.as_ref(),
+            biometric: bio.as_ref(),
+            watcher_paused: None,
+            external_runtime_dir: Some(&stuck_runtime),
+        },
+        &mut cli_session,
+        &vault_path,
+        Some(&data_dir),
+        Some(profile_id),
+        "duress-stage-9182",
+        &[],
+        None,
+        Instant::now(),
+    );
+    assert!(matches!(
+        res2,
+        Err(coyote_vault_core::VaultError::AuthenticationFailed)
+    ));
+    assert_eq!(count_verifiers(), 0);
+}

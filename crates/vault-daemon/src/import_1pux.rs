@@ -1750,7 +1750,7 @@ pub fn import_1pux_from_path(
     let existing = vault
         .list_personal_folders()?
         .into_iter()
-        .map(|folder| (folder.folder_id, folder.name))
+        .map(|folder| (folder.folder_id, folder.name.clone()))
         .collect::<Vec<_>>();
     let (created_folders, entries, report) = prepare_1pux_from_path(&existing, path, options)?;
     if !options.dry_run {

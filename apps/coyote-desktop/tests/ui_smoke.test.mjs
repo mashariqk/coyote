@@ -5042,7 +5042,92 @@ test("https_default_prefix_all_site_icons_regenerate_sl_blur_autosave_advanced_a
       listItemsBefore50k,
       "Zero list_items calls allowed throughout entire 50k workflow"
     );
+
+    // Lookout in pagedVaultMode caches missing/deleted item IDs negatively (`missingSummaryIds`)
+    // so deleted findings are excluded and never trigger an infinite `get_item_summaries` loop.
+    const uncached50kItem = harness.state.items[15000];
+    const deletedGhostId = "deadbeef-dead-4eef-8eef-deadbeef9999";
+    harness.state.breachAuditStatus = {
+      running: false,
+      phase: "completed",
+      completed_steps: 2,
+      total_steps: 2,
+      checked_at_unix: 1700003000,
+      compromised_passwords: 2,
+      breached_sites: 0,
+      breached_accounts: 0,
+      error_message: null,
+      findings: [
+        {
+          item_id: uncached50kItem.id,
+          pwned_password_count: 12,
+          site_breach_names: [],
+          account_breach_names: [],
+          checked_at_unix: 1700003000,
+        },
+        {
+          item_id: deletedGhostId,
+          pwned_password_count: 99,
+          site_breach_names: [],
+          account_breach_names: [],
+          checked_at_unix: 1700003000,
+        },
+      ],
+    };
+    document.querySelector('[data-view="lookout"]').click();
+    await harness.flushAsync();
+    const summariesBeforeLookout = harness.calls.filter((c) => c.cmd === "get_item_summaries").length;
+    byId("run-lookout").click();
+    if (!byId("lookout-use-password").closest("[hidden]")) {
+      byId("lookout-use-password").click();
+    }
+    byId("current-password").value = "correct horse battery staple";
+    byId("step-up-lookout-form").querySelector("button[type=submit]").click();
+    await harness.flushAsync();
+    await harness.flushAsync();
+    const summariesCallsInLookout =
+      harness.calls.filter((c) => c.cmd === "get_item_summaries").length - summariesBeforeLookout;
+    assert.ok(
+      summariesCallsInLookout >= 1 && summariesCallsInLookout <= 2,
+      `Deleted item ID in paged Lookout must converge in <= 2 get_item_summaries batches, got ${summariesCallsInLookout}`
+    );
+    const settledSummaryCalls = harness.calls.filter((c) => c.cmd === "get_item_summaries").length;
+    document.querySelector('[data-view="lookout"]').click();
+    await harness.flushAsync();
+    await harness.flushAsync();
+    assert.equal(
+      harness.calls.filter((c) => c.cmd === "get_item_summaries").length,
+      settledSummaryCalls,
+      "Re-rendering paged Lookout must issue 0 additional get_item_summaries calls for negatively cached deleted IDs"
+    );
+    assert.ok(byId("lookout-results").textContent.includes(uncached50kItem.title));
+    assert.equal(byId("lookout-results").textContent.includes(deletedGhostId), false);
+
+    // Selecting a trashed item in Trash and switching back to All Items immediately scrubs the Inspector!
+    const trashProbe = harness.state.items[10];
+    trashProbe.trashed_at_unix = 1700009999;
+    document.querySelector('[data-view="vault"][data-scope="trash"]').click();
+    await harness.flushAsync();
+    const trashedRow = [...listEl.children].find((row) => row.textContent.includes(trashProbe.title));
+    assert.ok(trashedRow, "Expected trashed probe row inside Trash view");
+    trashedRow.click();
+    await harness.flushAsync();
+    assert.equal(byId("inspector-content").hidden, false);
+    assert.equal(byId("inspector-title").textContent, trashProbe.title);
+
+    document.querySelector('[data-view="vault"][data-scope="all"]').click();
+    assert.equal(
+      byId("inspector-content").hidden,
+      true,
+      "Crossing from Trash back to All Items must synchronously scrub the read-only Inspector"
+    );
+    assert.equal(byId("empty-detail").hidden, false);
+    await harness.flushAsync();
+    assert.notEqual(byId("inspector-title").textContent, trashProbe.title);
+    assert.equal(byId("inspector-trash-banner").hidden, true);
+    trashProbe.trashed_at_unix = null;
   } finally {
+    harness.state.breachAuditStatus = null;
     harness.state.items = savedSmallItems;
     document.querySelector('[data-view="vault"][data-scope="all"]').click();
     harness.state.vaultGeneration += 1;

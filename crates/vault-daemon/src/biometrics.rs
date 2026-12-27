@@ -1113,20 +1113,48 @@ mod platform {
 
     const SERVICE: &str = "coyote.vault.biometric.v1";
 
+    const SECRET_TOOL_CANDIDATES: &[&str] = &[
+        "/usr/bin/secret-tool",
+        "/bin/secret-tool",
+        "/run/current-system/sw/bin/secret-tool",
+    ];
+    const PKCHECK_CANDIDATES: &[&str] = &[
+        "/usr/bin/pkcheck",
+        "/bin/pkcheck",
+        "/run/current-system/sw/bin/pkcheck",
+    ];
+    const FPRINTD_VERIFY_CANDIDATES: &[&str] = &[
+        "/usr/bin/fprintd-verify",
+        "/bin/fprintd-verify",
+        "/run/current-system/sw/bin/fprintd-verify",
+    ];
+
     fn trusted_linux_tool(candidates: &[&'static str]) -> Option<&'static str> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         candidates.iter().copied().find(|path| {
             fs::symlink_metadata(path).is_ok_and(|meta| {
-                meta.is_file()
-                    && !meta.file_type().is_symlink()
-                    && meta.permissions().mode() & 0o022 == 0
+                if meta.is_file() && !meta.file_type().is_symlink() {
+                    return meta.uid() == 0 && meta.permissions().mode() & 0o022 == 0;
+                }
+                if meta.file_type().is_symlink() && path.starts_with("/run/current-system/sw/bin/")
+                {
+                    return fs::canonicalize(path).is_ok_and(|resolved| {
+                        resolved.starts_with("/nix/store/")
+                            && fs::symlink_metadata(&resolved).is_ok_and(|target_meta| {
+                                target_meta.is_file()
+                                    && !target_meta.file_type().is_symlink()
+                                    && target_meta.uid() == 0
+                                    && target_meta.permissions().mode() & 0o022 == 0
+                            })
+                    });
+                }
+                false
             })
         })
     }
 
     fn secret_tool_bin() -> Result<&'static str, VaultError> {
-        trusted_linux_tool(&["/usr/bin/secret-tool", "/bin/secret-tool"])
-            .ok_or(VaultError::AuthenticationFailed)
+        trusted_linux_tool(SECRET_TOOL_CANDIDATES).ok_or(VaultError::AuthenticationFailed)
     }
 
     pub fn backend_name() -> &'static str {
@@ -1134,8 +1162,7 @@ mod platform {
     }
 
     pub fn is_available() -> bool {
-        let Some(secret_tool) = trusted_linux_tool(&["/usr/bin/secret-tool", "/bin/secret-tool"])
-        else {
+        let Some(secret_tool) = trusted_linux_tool(SECRET_TOOL_CANDIDATES) else {
             return false;
         };
         let secret_service = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
@@ -1149,28 +1176,25 @@ mod platform {
         if !secret_service {
             return false;
         }
-        let polkit = trusted_linux_tool(&["/usr/bin/pkcheck", "/bin/pkcheck"]).is_some_and(|bin| {
+        let polkit = trusted_linux_tool(PKCHECK_CANDIDATES).is_some_and(|bin| {
             let mut cmd = Command::new(bin);
             cmd.arg("--version");
             run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT)
                 .is_ok_and(|output| output.status.success())
         });
-        let fingerprint = trusted_linux_tool(&["/usr/bin/fprintd-verify", "/bin/fprintd-verify"])
-            .is_some_and(|bin| {
-                let mut cmd = Command::new(bin);
-                cmd.arg("--help");
-                match run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT) {
-                    Ok(_) => true,
-                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-                }
-            });
+        let fingerprint = trusted_linux_tool(FPRINTD_VERIFY_CANDIDATES).is_some_and(|bin| {
+            let mut cmd = Command::new(bin);
+            cmd.arg("--help");
+            match run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT) {
+                Ok(_) => true,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
+        });
         polkit || fingerprint
     }
 
     pub fn verify_presence(_reason: &str) -> Result<(), VaultError> {
-        if let Some(fprintd) =
-            trusted_linux_tool(&["/usr/bin/fprintd-verify", "/bin/fprintd-verify"])
-        {
+        if let Some(fprintd) = trusted_linux_tool(FPRINTD_VERIFY_CANDIDATES) {
             let mut cmd = Command::new(fprintd);
             cmd.env("LC_ALL", "C");
             match run_command_with_timeout(&mut cmd, None, INTERACTIVE_TIMEOUT) {
@@ -1187,8 +1211,8 @@ mod platform {
                 Err(_) => return Err(VaultError::AuthenticationFailed),
             }
         }
-        let pkcheck = trusted_linux_tool(&["/usr/bin/pkcheck", "/bin/pkcheck"])
-            .ok_or(VaultError::AuthenticationFailed)?;
+        let pkcheck =
+            trusted_linux_tool(PKCHECK_CANDIDATES).ok_or(VaultError::AuthenticationFailed)?;
         let stat = fs::read_to_string("/proc/self/stat")?;
         let closing = stat.rfind(')').ok_or(VaultError::AuthenticationFailed)?;
         let remainder = stat

@@ -971,6 +971,20 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     let desktop_config =
         fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/tauri.conf.json")).unwrap();
     assert!(desktop_config.contains(&format!("\"version\": \"{workspace_version}\"")));
+    assert!(
+        desktop_config.contains("\"contentProtected\": true")
+            && !desktop_config.contains("\"contentProtected\": false"),
+        "main desktop window must ship with contentProtected: true"
+    );
+    let desktop_capabilities =
+        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/capabilities/default.json"))
+            .unwrap();
+    for required_window in ["\"main\"", "\"quick-access\"", "\"mini-item\""] {
+        assert!(
+            desktop_capabilities.contains(required_window),
+            "Tauri capability ACL missing window label {required_window}"
+        );
+    }
     for csp_directive in [
         "base-uri 'none'",
         "form-action 'none'",

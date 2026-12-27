@@ -2732,6 +2732,16 @@ impl Session {
 
     /// Incrementally synchronizes personal and shared folder names in the unlocked summary index.
     pub(crate) fn sync_summary_index_folders(&mut self, deleted_personal_folder_id: Option<Uuid>) {
+        self.sync_summary_index_folders_and_items(deleted_personal_folder_id, &[]);
+    }
+
+    /// Incrementally synchronizes personal/shared folder names and refreshes `updated_item_ids`
+    /// (for example items unfiled during `DeletePersonalFolder`) in `O(|updated_item_ids|)`.
+    pub(crate) fn sync_summary_index_folders_and_items(
+        &mut self,
+        deleted_personal_folder_id: Option<Uuid>,
+        updated_item_ids: &[Uuid],
+    ) {
         let State::Unlocked {
             vault,
             summary_index,
@@ -2758,6 +2768,16 @@ impl Session {
             *summary_index = None;
             return;
         };
+        for id in updated_item_ids {
+            match vault.get_item_summary(id) {
+                Ok(summary) => index.upsert_item(summary, epoch, dv),
+                Err(VaultError::ItemNotFound(_)) => index.remove_item(id, epoch, dv),
+                Err(_) => {
+                    *summary_index = None;
+                    return;
+                }
+            }
+        }
         index.sync_folders(&personal, &shared, deleted_personal_folder_id, epoch, dv);
     }
 

@@ -207,29 +207,48 @@ fn check_single_path_policy(
 fn paths_overlap_case_aware(a: &Path, b: &Path) -> bool {
     let fold = cfg!(any(target_os = "macos", target_os = "windows"));
     let norm = |p: &Path| -> Vec<String> {
-        p.components()
-            .filter_map(|comp| match comp {
+        let mut stack: Vec<String> = Vec::new();
+        let mut root_floor = 0usize;
+        for comp in p.components() {
+            match comp {
                 Component::Prefix(prefix) => {
                     let raw = prefix.as_os_str().to_string_lossy();
-                    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-                    Some(if fold {
-                        stripped.to_ascii_lowercase()
+                    let normalized = if let Some(unc_rest) = raw
+                        .strip_prefix(r"\\?\UNC\")
+                        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+                    {
+                        format!(r"\\{unc_rest}")
                     } else {
-                        stripped.to_owned()
-                    })
+                        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+                    };
+                    stack.push(if fold {
+                        normalized.to_lowercase()
+                    } else {
+                        normalized
+                    });
+                    root_floor = stack.len();
                 }
-                Component::RootDir => Some("/".into()),
+                Component::RootDir => {
+                    stack.push("/".into());
+                    root_floor = stack.len();
+                }
                 Component::Normal(part) => {
                     let s = part.to_string_lossy();
-                    Some(if fold {
-                        s.to_ascii_lowercase()
+                    stack.push(if fold {
+                        s.to_lowercase()
                     } else {
                         s.into_owned()
-                    })
+                    });
                 }
-                Component::CurDir | Component::ParentDir => None,
-            })
-            .collect()
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if stack.len() > root_floor {
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        stack
     };
     let ca = norm(a);
     let cb = norm(b);
@@ -238,6 +257,26 @@ fn paths_overlap_case_aware(a: &Path, b: &Path) -> bool {
     }
     let prefix_len = ca.len().min(cb.len());
     ca.get(..prefix_len) == cb.get(..prefix_len)
+}
+
+fn verify_same_opened_file(
+    link_meta: &fs::Metadata,
+    fd_meta: &fs::Metadata,
+) -> Result<(), IntegrationError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() != fd_meta.dev() || link_meta.ino() != fd_meta.ino() {
+            return Err(IntegrationError::RawDump(
+                "raw dump file changed during open".into(),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (link_meta, fd_meta);
+    }
+    Ok(())
 }
 
 fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> Result<usize, IntegrationError> {
@@ -289,6 +328,7 @@ fn search_monolithic_file(path: &Path, digests: &[[u8; 20]]) -> Result<Vec<u64>,
     let meta = file
         .metadata()
         .map_err(|_| IntegrationError::RawDump("failed reading raw dump metadata".into()))?;
+    verify_same_opened_file(&link_meta, &meta)?;
     if !meta.is_file() || meta.len() < MIN_MONOLITHIC_DUMP_BYTES {
         return Err(IntegrationError::RawDump(
             "monolithic raw dump descriptor is not a valid regular file".into(),
@@ -349,12 +389,21 @@ fn search_split_directory(
                     IntegrationError::RawDump("cannot canonicalize split range file".into())
                 })?;
                 check_single_path_policy(&canonical_child, forbidden_roots)?;
+                let canonical_link_meta = fs::symlink_metadata(&canonical_child).map_err(|_| {
+                    IntegrationError::RawDump("failed inspecting canonical split range file".into())
+                })?;
+                if canonical_link_meta.file_type().is_symlink() {
+                    return Err(IntegrationError::RawDump(
+                        "symlinked split range file rejected".into(),
+                    ));
+                }
                 let file = File::open(&canonical_child).map_err(|_| {
                     IntegrationError::RawDump("failed opening split range file".into())
                 })?;
                 let meta = file.metadata().map_err(|_| {
                     IntegrationError::RawDump("failed reading split range metadata".into())
                 })?;
+                verify_same_opened_file(&canonical_link_meta, &meta)?;
                 if !meta.is_file() || meta.len() < MIN_SPLIT_RANGE_FILE_BYTES {
                     return Err(IntegrationError::RawDump(
                         "split range descriptor is not a valid regular file".into(),
@@ -814,5 +863,21 @@ mod tests {
         let garbage_provider =
             RawDumpPasswordProvider::open(&garbage_path, &forbidden_roots).unwrap();
         assert!(garbage_provider.check_sorted_sha1(&[first.0]).is_err());
+
+        // Lexical `..` parent traversal into a protected root must be rejected at `open`.
+        let protected = dir.path().join("protected-vault-data");
+        fs::create_dir_all(&protected).unwrap();
+        let inside_protected = protected.join("leaked.txt");
+        fs::write(&inside_protected, lf_body.as_bytes()).unwrap();
+        let sibling = dir.path().join("innocent-sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        let traversal = sibling
+            .join("..")
+            .join("protected-vault-data")
+            .join("leaked.txt");
+        assert!(matches!(
+            RawDumpPasswordProvider::open(&traversal, std::slice::from_ref(&protected)),
+            Err(crate::IntegrationError::InvalidConfig(_) | crate::IntegrationError::RawDump(_))
+        ));
     }
 }

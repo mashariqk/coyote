@@ -238,6 +238,7 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
                 IntegrationError::MalformedResponse("invalid SimpleLogin options JSON".into())
             })?;
 
+        parsed.mailboxes.retain(|mailbox| mailbox.verified);
         if parsed.mailboxes.is_empty() {
             parsed.mailboxes = self.fetch_mailboxes_fallback().unwrap_or_default();
         }
@@ -272,15 +273,19 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
             kind.as_query_str()
         );
         let clean_note = sanitize_optional_note(note)?;
-        let body = serde_json::to_vec(&NoteBody {
-            note: clean_note.as_deref(),
-        })
-        .map_err(|_| IntegrationError::InvalidConfig("failed encoding random alias body".into()))?;
+        let body = Zeroizing::new(
+            serde_json::to_vec(&NoteBody {
+                note: clean_note.as_deref(),
+            })
+            .map_err(|_| {
+                IntegrationError::InvalidConfig("failed encoding random alias body".into())
+            })?,
+        );
         let (h_name, h_val) = self.auth.to_header_pair();
         let response = self.client.post_json(
             &url,
             &[(h_name, h_val.as_str()), ("Accept", "application/json")],
-            Some(&body),
+            Some(body.as_slice()),
         )?;
         parse_created_alias_response(
             &response.content_type,
@@ -325,20 +330,24 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
         }
         let clean_note = sanitize_optional_note(req.note.as_deref())?;
         let clean_name = sanitize_optional_sender_name(req.name.as_deref())?;
-        let payload = serde_json::to_vec(&CustomCreateBody {
-            alias_prefix: &clean_prefix,
-            signed_suffix: req.signed_suffix.trim(),
-            mailbox_ids: &mailbox_ids,
-            note: clean_note.as_deref(),
-            name: clean_name.as_deref(),
-        })
-        .map_err(|_| IntegrationError::InvalidConfig("failed encoding custom alias body".into()))?;
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&CustomCreateBody {
+                alias_prefix: &clean_prefix,
+                signed_suffix: req.signed_suffix.trim(),
+                mailbox_ids: &mailbox_ids,
+                note: clean_note.as_deref(),
+                name: clean_name.as_deref(),
+            })
+            .map_err(|_| {
+                IntegrationError::InvalidConfig("failed encoding custom alias body".into())
+            })?,
+        );
         let url = format!("{}/api/v3/alias/custom/new", self.base_url);
         let (h_name, h_val) = self.auth.to_header_pair();
         let response = self.client.post_json(
             &url,
             &[(h_name, h_val.as_str()), ("Accept", "application/json")],
-            Some(&payload),
+            Some(payload.as_slice()),
         )?;
         parse_created_alias_response(
             &response.content_type,
@@ -579,5 +588,51 @@ mod tests {
         assert!(logs[2].contains("\"name\":\"Mashariq Ops\""));
         assert!(logs[3].contains("/api/v5/alias/options?hostname=github.com "));
         assert!(!logs[3].contains("secret-path"));
+    }
+
+    #[test]
+    fn fetch_options_filters_unverified_mailboxes_before_default_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let Some(mut stream) = crate::http_client::accept_test_stream(
+                &listener,
+                std::time::Duration::from_secs(5),
+            ) else {
+                return;
+            };
+            let _ = read_test_http_request(&mut stream);
+            let body = r#"{
+                "can_create": true,
+                "prefix_suggestion": "coyote",
+                "suffixes": [{"suffix": ".abc@simplelogin.co", "signed_suffix": "tok_verified"}],
+                "mailboxes": [
+                    {"id": 5, "email": "unverified@example.org", "is_default": true, "verified": false},
+                    {"id": 9, "email": "verified@example.org", "is_default": false, "verified": true}
+                ]
+            }"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let client = Arc::new(HardenedHttpClient::new_loopback_for_test(addr));
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let provider = SimpleLoginAliasProvider::with_test_origin(
+            client,
+            Zeroizing::new("sl-test-key".into()),
+            base,
+            false,
+            vec![5],
+        );
+        let options = provider.fetch_options(None).unwrap();
+        let _ = server.join();
+        assert_eq!(options.mailboxes.len(), 1);
+        assert_eq!(options.mailboxes[0].id, 9);
+        assert!(options.mailboxes[0].verified);
     }
 }

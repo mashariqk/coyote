@@ -19,7 +19,7 @@
         "visible": true,
         "center": true,
         "focus": true,
-        "contentProtected": false
+        "contentProtected": true
       }
     ],
     "security": {

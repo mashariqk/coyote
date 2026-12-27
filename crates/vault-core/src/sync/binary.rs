@@ -2392,12 +2392,26 @@ pub struct SharedBatchOpenOutput {
     pub budget_deferred_object_ids: Vec<[u8; 16]>,
 }
 
+/// Maximum candidate combinations evaluated for a multi-shard `(kind, group_id, shard_count, whole_sha384)`
+/// bucket when duplicate `shard_index` slices collide on disk.
+const MAX_DUPLICATE_INDEX_COMBINATIONS: usize = 32;
+
 struct AdmittedGroupPlan<'a> {
     kind: u8,
     group_id: [u8; 16],
+    shard_count: u16,
     whole_sha384: [u8; 48],
     total_bytes: usize,
-    shards: Vec<OpenShardMeta<'a>>,
+    candidates_by_index: Vec<Vec<OpenShardMeta<'a>>>,
+}
+
+impl<'a> AdmittedGroupPlan<'a> {
+    fn all_frame_ids(&self) -> Vec<[u8; 16]> {
+        self.candidates_by_index
+            .iter()
+            .flat_map(|bucket| bucket.iter().map(|meta| meta.frame.id))
+            .collect()
+    }
 }
 
 struct PlannedIsolatedGroups<'a> {
@@ -2407,96 +2421,125 @@ struct PlannedIsolatedGroups<'a> {
     budget_deferred_object_ids: Vec<[u8; 16]>,
 }
 
+fn is_checkpoint_kind(kind: u8) -> bool {
+    matches!(kind, 0x03 | 0x06)
+}
+
+type GroupBucketKey = (std::cmp::Reverse<u8>, [u8; 16], u16, [u8; 48]);
+
 /// Plans complete shard groups within `max_batch_bytes` using lightweight shard headers so neither
 /// incomplete/poisoned multi-shard groups nor large backlogs of complete groups can retain
-/// unbounded payload bytes in memory at once. Checkpoints (`0x03`, `0x06`) are ordered before
-/// deltas (`0x02`, `0x05`) so snapshots supersede older operations in the earliest pass.
+/// unbounded payload bytes in memory at once.
+///
+/// Buckets are keyed by `(Reverse(kind), group_id, shard_count, whole_sha384)` so forged shards
+/// carrying a colliding `group_id` with an altered `shard_count` or `whole_sha384` land in an
+/// isolated bucket and can never cause valid peer checkpoints or deltas to be rejected. Once any
+/// checkpoint (`0x03`, `0x06`) is deferred by `max_batch_bytes`, lower-priority deltas (`0x02`,
+/// `0x05`) are also budget-deferred so checkpoints always apply in passes before deltas.
 fn plan_isolated_groups<'a>(
     shards: Vec<OpenShardMeta<'a>>,
     max_batch_bytes: usize,
 ) -> PlannedIsolatedGroups<'a> {
     let effective_budget = max_batch_bytes.max(1);
-    let mut by_group = BTreeMap::<(std::cmp::Reverse<u8>, [u8; 16]), Vec<OpenShardMeta<'a>>>::new();
+    let mut by_group = BTreeMap::<GroupBucketKey, Vec<OpenShardMeta<'a>>>::new();
+    let mut rejected_object_ids = Vec::new();
     for shard in shards {
+        if shard.shard_count == 0
+            || shard.shard_count > MAX_SYNC_SHARDS
+            || shard.shard_index >= shard.shard_count
+        {
+            rejected_object_ids.push(shard.frame.id);
+            continue;
+        }
         by_group
-            .entry((std::cmp::Reverse(shard.kind), shard.group_id))
+            .entry((
+                std::cmp::Reverse(shard.kind),
+                shard.group_id,
+                shard.shard_count,
+                shard.whole_sha384,
+            ))
             .or_default()
             .push(shard);
     }
     let mut admitted = Vec::new();
-    let mut rejected_object_ids = Vec::new();
     let mut deferred_object_ids = Vec::new();
     let mut budget_deferred_object_ids = Vec::new();
     let mut planned_bytes = 0usize;
-    for ((std::cmp::Reverse(kind), group_id), mut group_shards) in by_group {
-        let Some(first) = group_shards.first() else {
-            continue;
-        };
-        let shard_count = first.shard_count;
-        let whole_sha384 = first.whole_sha384;
-        let mut seen_indices = BTreeSet::new();
+    let mut checkpoint_budget_deferred = false;
+
+    for ((std::cmp::Reverse(kind), group_id, shard_count, whole_sha384), group_shards) in by_group {
+        let count_usize = usize::from(shard_count);
+        let mut candidates_by_index: Vec<Vec<OpenShardMeta<'a>>> =
+            (0..count_usize).map(|_| Vec::new()).collect();
         let mut seen_frames = BTreeSet::new();
-        let mut conflicted = false;
-        for shard in &group_shards {
-            if shard.shard_count != shard_count
-                || !bool::from(shard.whole_sha384.ct_eq(&whole_sha384))
-                || !seen_indices.insert(shard.shard_index)
-                || !seen_frames.insert(shard.frame.id)
-            {
-                conflicted = true;
-                break;
+        for shard in group_shards {
+            if !seen_frames.insert(shard.frame.id) {
+                continue;
+            }
+            if let Some(slot) = candidates_by_index.get_mut(usize::from(shard.shard_index)) {
+                slot.push(shard);
+            } else {
+                rejected_object_ids.push(shard.frame.id);
             }
         }
-        if conflicted {
-            rejected_object_ids.extend(group_shards.into_iter().map(|shard| shard.frame.id));
+        if candidates_by_index.iter().any(Vec::is_empty) {
+            deferred_object_ids.extend(
+                candidates_by_index
+                    .into_iter()
+                    .flat_map(|bucket| bucket.into_iter().map(|shard| shard.frame.id)),
+            );
             continue;
         }
-        if group_shards.len() < usize::from(shard_count) {
-            deferred_object_ids.extend(group_shards.into_iter().map(|shard| shard.frame.id));
-            continue;
-        }
-        if group_shards.len() > usize::from(shard_count) {
-            rejected_object_ids.extend(group_shards.into_iter().map(|shard| shard.frame.id));
-            continue;
-        }
-        group_shards.sort_by_key(|shard| shard.shard_index);
-        let mut total_bytes = 0usize;
-        let mut invalid = false;
-        for (index, shard) in group_shards.iter().enumerate() {
-            if usize::from(shard.shard_index) != index {
-                invalid = true;
-                break;
-            }
-            let Some(next) = total_bytes.checked_add(shard.slice_len) else {
-                invalid = true;
+        let mut min_total_bytes = 0usize;
+        let mut max_total_bytes = 0usize;
+        let mut impossible = false;
+        for bucket in &candidates_by_index {
+            let min_slice = bucket.iter().map(|meta| meta.slice_len).min().unwrap_or(0);
+            let max_slice = bucket.iter().map(|meta| meta.slice_len).max().unwrap_or(0);
+            let Some(next_min) = min_total_bytes.checked_add(min_slice) else {
+                impossible = true;
                 break;
             };
-            if next > MAX_CHECKPOINT_BYTES {
-                invalid = true;
+            if next_min > MAX_CHECKPOINT_BYTES {
+                impossible = true;
                 break;
             }
-            total_bytes = next;
+            min_total_bytes = next_min;
+            max_total_bytes = max_total_bytes
+                .saturating_add(max_slice)
+                .min(MAX_CHECKPOINT_BYTES);
         }
-        if invalid {
-            rejected_object_ids.extend(group_shards.into_iter().map(|shard| shard.frame.id));
+        if impossible {
+            rejected_object_ids.extend(
+                candidates_by_index
+                    .into_iter()
+                    .flat_map(|bucket| bucket.into_iter().map(|shard| shard.frame.id)),
+            );
             continue;
         }
-        if planned_bytes > 0 && planned_bytes.saturating_add(total_bytes) > effective_budget {
-            let ids = group_shards
+        let must_defer_for_checkpoint = !is_checkpoint_kind(kind) && checkpoint_budget_deferred;
+        let exceeds_budget =
+            planned_bytes > 0 && planned_bytes.saturating_add(max_total_bytes) > effective_budget;
+        if must_defer_for_checkpoint || exceeds_budget {
+            if is_checkpoint_kind(kind) {
+                checkpoint_budget_deferred = true;
+            }
+            let ids: Vec<[u8; 16]> = candidates_by_index
                 .into_iter()
-                .map(|shard| shard.frame.id)
-                .collect::<Vec<_>>();
+                .flat_map(|bucket| bucket.into_iter().map(|shard| shard.frame.id))
+                .collect();
             deferred_object_ids.extend_from_slice(&ids);
             budget_deferred_object_ids.extend(ids);
             continue;
         }
-        planned_bytes = planned_bytes.saturating_add(total_bytes);
+        planned_bytes = planned_bytes.saturating_add(max_total_bytes);
         admitted.push(AdmittedGroupPlan {
             kind,
             group_id,
+            shard_count,
             whole_sha384,
-            total_bytes,
-            shards: group_shards,
+            total_bytes: max_total_bytes,
+            candidates_by_index,
         });
     }
     PlannedIsolatedGroups {
@@ -2507,46 +2550,208 @@ fn plan_isolated_groups<'a>(
     }
 }
 
+struct MaterializedGroupOutcome {
+    group: Option<ReassembledGroup>,
+    rejected_object_ids: Vec<[u8; 16]>,
+    deferred_object_ids: Vec<[u8; 16]>,
+}
+
 fn materialize_admitted_group<'a>(
     plan: AdmittedGroupPlan<'a>,
     mut open_fn: impl FnMut(&'a CloudSyncFrame) -> Result<OpenShard<'a>, VaultError>,
-) -> Result<ReassembledGroup, Vec<[u8; 16]>> {
-    let mut payload = Zeroizing::new(Vec::with_capacity(plan.total_bytes));
-    let object_ids = plan
-        .shards
-        .iter()
-        .map(|shard| shard.frame.id)
-        .collect::<Vec<_>>();
-    for (index, meta) in plan.shards.into_iter().enumerate() {
-        let Ok(shard) = open_fn(meta.frame) else {
-            return Err(object_ids);
-        };
-        if shard.kind != plan.kind
-            || shard.group_id != plan.group_id
-            || usize::from(shard.shard_index) != index
-            || shard.slice.len() != meta.slice_len
-            || !bool::from(shard.whole_sha384.ct_eq(&plan.whole_sha384))
-        {
-            return Err(object_ids);
+) -> MaterializedGroupOutcome {
+    let count_usize = usize::from(plan.shard_count);
+    let mut rejected_object_ids = Vec::new();
+    let mut valid_by_index: Vec<Vec<OpenShard<'a>>> =
+        Vec::with_capacity(plan.candidates_by_index.len());
+
+    for (index, bucket) in plan.candidates_by_index.into_iter().enumerate() {
+        let mut valid_bucket = Vec::with_capacity(bucket.len());
+        for meta in bucket {
+            let Ok(shard) = open_fn(meta.frame) else {
+                rejected_object_ids.push(meta.frame.id);
+                continue;
+            };
+            if shard.kind != plan.kind
+                || shard.group_id != plan.group_id
+                || shard.shard_count != plan.shard_count
+                || usize::from(shard.shard_index) != index
+                || shard.slice.len() != meta.slice_len
+                || !bool::from(shard.whole_sha384.ct_eq(&plan.whole_sha384))
+            {
+                rejected_object_ids.push(meta.frame.id);
+                continue;
+            }
+            valid_bucket.push(shard);
         }
-        let Some(next) = payload.len().checked_add(shard.slice.len()) else {
-            return Err(object_ids);
+        valid_by_index.push(valid_bucket);
+    }
+
+    if valid_by_index.iter().any(Vec::is_empty) {
+        let deferred_object_ids = valid_by_index
+            .into_iter()
+            .flat_map(|bucket| bucket.into_iter().map(|shard| shard.frame.id))
+            .collect();
+        return MaterializedGroupOutcome {
+            group: None,
+            rejected_object_ids,
+            deferred_object_ids,
         };
-        if next > plan.total_bytes || next > MAX_CHECKPOINT_BYTES {
-            return Err(object_ids);
+    }
+
+    if count_usize == 1 {
+        let Some(bucket) = valid_by_index.into_iter().next() else {
+            return MaterializedGroupOutcome {
+                group: None,
+                rejected_object_ids,
+                deferred_object_ids: Vec::new(),
+            };
+        };
+        let mut matched: Option<ReassembledGroup> = None;
+        for shard in bucket {
+            if shard.slice.len() > MAX_CHECKPOINT_BYTES {
+                rejected_object_ids.push(shard.frame.id);
+                continue;
+            }
+            let digest = Sha384::digest(shard.slice.as_slice());
+            if bool::from(digest.as_slice().ct_eq(&plan.whole_sha384)) {
+                if matched.is_none() {
+                    matched = Some(ReassembledGroup {
+                        kind: plan.kind,
+                        group_id: plan.group_id,
+                        object_ids: vec![shard.frame.id],
+                        payload: shard.slice,
+                    });
+                } else {
+                    rejected_object_ids.push(shard.frame.id);
+                }
+            } else {
+                rejected_object_ids.push(shard.frame.id);
+            }
         }
-        payload.extend_from_slice(&shard.slice);
+        return MaterializedGroupOutcome {
+            group: matched,
+            rejected_object_ids,
+            deferred_object_ids: Vec::new(),
+        };
     }
-    let digest = Sha384::digest(payload.as_slice());
-    if !bool::from(digest.as_slice().ct_eq(&plan.whole_sha384)) {
-        return Err(object_ids);
+
+    let mut total_combinations = 1usize;
+    let mut exhausted_search_space = true;
+    for bucket in &valid_by_index {
+        match total_combinations.checked_mul(bucket.len()) {
+            Some(product) if product <= MAX_DUPLICATE_INDEX_COMBINATIONS => {
+                total_combinations = product;
+            }
+            _ => {
+                exhausted_search_space = false;
+                break;
+            }
+        }
     }
-    Ok(ReassembledGroup {
-        kind: plan.kind,
-        group_id: plan.group_id,
-        object_ids,
-        payload,
-    })
+
+    let mut cursor = vec![0usize; count_usize];
+    let mut attempts = 0usize;
+    while attempts < MAX_DUPLICATE_INDEX_COMBINATIONS {
+        attempts += 1;
+        let mut payload = Zeroizing::new(Vec::with_capacity(plan.total_bytes));
+        let mut object_ids = Vec::with_capacity(count_usize);
+        let mut length_valid = true;
+        for (idx, bucket) in valid_by_index.iter().enumerate() {
+            let choice = cursor.get(idx).copied().unwrap_or(0);
+            let Some(shard) = bucket.get(choice) else {
+                length_valid = false;
+                break;
+            };
+            let Some(next_len) = payload.len().checked_add(shard.slice.len()) else {
+                length_valid = false;
+                break;
+            };
+            if next_len > MAX_CHECKPOINT_BYTES {
+                length_valid = false;
+                break;
+            }
+            payload.extend_from_slice(&shard.slice);
+            object_ids.push(shard.frame.id);
+        }
+        if length_valid {
+            let digest = Sha384::digest(payload.as_slice());
+            if bool::from(digest.as_slice().ct_eq(&plan.whole_sha384)) {
+                for (idx, bucket) in valid_by_index.into_iter().enumerate() {
+                    let chosen = cursor.get(idx).copied().unwrap_or(0);
+                    for (cand_idx, shard) in bucket.into_iter().enumerate() {
+                        if cand_idx != chosen {
+                            rejected_object_ids.push(shard.frame.id);
+                        }
+                    }
+                }
+                return MaterializedGroupOutcome {
+                    group: Some(ReassembledGroup {
+                        kind: plan.kind,
+                        group_id: plan.group_id,
+                        object_ids,
+                        payload,
+                    }),
+                    rejected_object_ids,
+                    deferred_object_ids: Vec::new(),
+                };
+            }
+        }
+
+        let mut advanced = false;
+        for pos in (0..count_usize).rev() {
+            let bucket_len = valid_by_index.get(pos).map_or(0, Vec::len);
+            if let Some(slot) = cursor.get_mut(pos) {
+                if *slot + 1 < bucket_len {
+                    *slot += 1;
+                    advanced = true;
+                    break;
+                }
+                *slot = 0;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+
+    if exhausted_search_space {
+        rejected_object_ids.extend(
+            valid_by_index
+                .into_iter()
+                .flat_map(|bucket| bucket.into_iter().map(|shard| shard.frame.id)),
+        );
+    }
+    MaterializedGroupOutcome {
+        group: None,
+        rejected_object_ids,
+        deferred_object_ids: Vec::new(),
+    }
+}
+
+fn personal_object_in_memory_bytes(raw_bytes: usize, object: &PersonalSyncObject) -> usize {
+    let (record_count, file_count) = match object {
+        PersonalSyncObject::Delta { payload, .. } => (payload.records.len(), payload.files.len()),
+        PersonalSyncObject::Checkpoint { payload, .. } => {
+            (payload.records.len(), payload.files.len())
+        }
+    };
+    let struct_bytes = record_count
+        .saturating_mul(std::mem::size_of::<SyncRecord>())
+        .saturating_add(file_count.saturating_mul(std::mem::size_of::<FileSyncManifest>()));
+    raw_bytes.saturating_add(struct_bytes)
+}
+
+fn shared_object_in_memory_bytes(raw_bytes: usize, object: &SharedSyncObject) -> usize {
+    let grant_bytes = object
+        .bundle
+        .recipient_grants
+        .len()
+        .saturating_mul(std::mem::size_of::<crate::pqc::SealedShareEnvelope>());
+    raw_bytes
+        .max(object.bundle.encrypted_items.ciphertext.len())
+        .saturating_add(grant_bytes)
+        .saturating_add(std::mem::size_of::<SharedSyncObject>())
 }
 
 fn decode_personal_group(
@@ -2662,6 +2867,7 @@ pub fn open_personal_objects_isolated_with_budget(
     max_batch_bytes: usize,
 ) -> Result<PersonalBatchOpenOutput, VaultError> {
     ensure_supported_object_bytes(channel.object_bytes)?;
+    let effective_budget = max_batch_bytes.max(1);
     let mut shards = Vec::new();
     let mut rejected_object_ids = Vec::new();
     for frame in frames {
@@ -2670,14 +2876,49 @@ pub fn open_personal_objects_isolated_with_budget(
             Err(_) => rejected_object_ids.push(frame.id),
         }
     }
-    let planned = plan_isolated_groups(shards, max_batch_bytes);
+    let mut planned = plan_isolated_groups(shards, effective_budget);
     rejected_object_ids.extend(planned.rejected_object_ids);
     let mut objects = Vec::new();
+    let mut live_memory_bytes = 0usize;
+    let mut budget_saturated = false;
     for plan in planned.admitted {
-        match materialize_admitted_group(plan, |frame| open_personal_shard(channel, frame))
-            .and_then(|group| decode_personal_group(channel, group))
-        {
-            Ok(object) => objects.push(object),
+        if budget_saturated {
+            let ids = plan.all_frame_ids();
+            planned.deferred_object_ids.extend_from_slice(&ids);
+            planned.budget_deferred_object_ids.extend(ids);
+            continue;
+        }
+        let raw_bytes = plan.total_bytes;
+        let outcome = materialize_admitted_group(plan, |frame| open_personal_shard(channel, frame));
+        rejected_object_ids.extend(outcome.rejected_object_ids);
+        planned
+            .deferred_object_ids
+            .extend(outcome.deferred_object_ids);
+        let Some(group) = outcome.group else {
+            continue;
+        };
+        match decode_personal_group(channel, group) {
+            Ok(object) => {
+                let footprint = personal_object_in_memory_bytes(raw_bytes, &object);
+                if !objects.is_empty()
+                    && live_memory_bytes.saturating_add(footprint) > effective_budget
+                {
+                    let ids = match &object {
+                        PersonalSyncObject::Delta { object_ids, .. }
+                        | PersonalSyncObject::Checkpoint { object_ids, .. } => object_ids.clone(),
+                    };
+                    drop(object);
+                    planned.deferred_object_ids.extend_from_slice(&ids);
+                    planned.budget_deferred_object_ids.extend(ids);
+                    budget_saturated = true;
+                    continue;
+                }
+                live_memory_bytes = live_memory_bytes.saturating_add(footprint);
+                if live_memory_bytes >= effective_budget {
+                    budget_saturated = true;
+                }
+                objects.push(object);
+            }
             Err(failed_ids) => rejected_object_ids.extend(failed_ids),
         }
     }
@@ -2700,14 +2941,16 @@ pub fn open_personal_objects(
         shards.push(open_personal_shard(channel, frame)?);
     }
     let mut output = Vec::new();
+    let mut live_memory_bytes = 0usize;
     for group in reassemble(shards)? {
         let kind = group.kind;
         let group_id = group.group_id;
         let object_ids = group.object_ids;
         let serialized = group.payload;
-        match kind {
+        let raw_len = serialized.len();
+        let decoded = match kind {
             0x02 => {
-                if serialized.len() > MAX_DELTA_OP_BYTES {
+                if raw_len > MAX_DELTA_OP_BYTES {
                     return Err(VaultError::AuthenticationFailed);
                 }
                 let payload: SyncDeltaPayload = serde_json::from_slice(&serialized)
@@ -2725,10 +2968,10 @@ pub fn open_personal_objects(
                     &payload.files,
                     MAX_SYNC_RECORDS_PER_FRAME,
                 )?;
-                output.push(PersonalSyncObject::Delta {
+                PersonalSyncObject::Delta {
                     object_ids,
                     payload,
-                });
+                }
             }
             0x03 => {
                 let payload: SyncCheckpointPayload = serde_json::from_slice(&serialized)
@@ -2747,13 +2990,24 @@ pub fn open_personal_objects(
                     &payload.files,
                     MAX_CHECKPOINT_RECORDS,
                 )?;
-                output.push(PersonalSyncObject::Checkpoint {
+                PersonalSyncObject::Checkpoint {
                     object_ids,
                     payload,
-                });
+                }
             }
             _ => return Err(VaultError::AuthenticationFailed),
+        };
+        drop(serialized);
+        let footprint = personal_object_in_memory_bytes(raw_len, &decoded);
+        if !output.is_empty()
+            && live_memory_bytes.saturating_add(footprint) > MAX_BATCH_REASSEMBLED_BYTES
+        {
+            return Err(VaultError::Crypto(
+                "sync batch exceeds aggregate reassembly memory budget",
+            ));
         }
+        live_memory_bytes = live_memory_bytes.saturating_add(footprint);
+        output.push(decoded);
     }
     Ok(output)
 }
@@ -3088,6 +3342,7 @@ pub fn open_shared_folder_objects_isolated_with_budget(
     max_batch_bytes: usize,
 ) -> Result<SharedBatchOpenOutput, VaultError> {
     ensure_supported_object_bytes(object_bytes)?;
+    let effective_budget = max_batch_bytes.max(1);
     let mut shards = Vec::new();
     let mut rejected_object_ids = Vec::new();
     for frame in frames {
@@ -3096,16 +3351,48 @@ pub fn open_shared_folder_objects_isolated_with_budget(
             Err(_) => rejected_object_ids.push(frame.id),
         }
     }
-    let planned = plan_isolated_groups(shards, max_batch_bytes);
+    let mut planned = plan_isolated_groups(shards, effective_budget);
     rejected_object_ids.extend(planned.rejected_object_ids);
     let mut objects = Vec::new();
+    let mut live_memory_bytes = 0usize;
+    let mut budget_saturated = false;
     for plan in planned.admitted {
-        match materialize_admitted_group(plan, |frame| {
+        if budget_saturated {
+            let ids = plan.all_frame_ids();
+            planned.deferred_object_ids.extend_from_slice(&ids);
+            planned.budget_deferred_object_ids.extend(ids);
+            continue;
+        }
+        let raw_bytes = plan.total_bytes;
+        let outcome = materialize_admitted_group(plan, |frame| {
             open_shared_shard(discovery_key, folder_id, object_bytes, frame)
-        })
-        .and_then(|group| decode_shared_group(folder_id, object_bytes, group))
-        {
-            Ok(object) => objects.push(object),
+        });
+        rejected_object_ids.extend(outcome.rejected_object_ids);
+        planned
+            .deferred_object_ids
+            .extend(outcome.deferred_object_ids);
+        let Some(group) = outcome.group else {
+            continue;
+        };
+        match decode_shared_group(folder_id, object_bytes, group) {
+            Ok(object) => {
+                let footprint = shared_object_in_memory_bytes(raw_bytes, &object);
+                if !objects.is_empty()
+                    && live_memory_bytes.saturating_add(footprint) > effective_budget
+                {
+                    let ids = object.object_ids.clone();
+                    drop(object);
+                    planned.deferred_object_ids.extend_from_slice(&ids);
+                    planned.budget_deferred_object_ids.extend(ids);
+                    budget_saturated = true;
+                    continue;
+                }
+                live_memory_bytes = live_memory_bytes.saturating_add(footprint);
+                if live_memory_bytes >= effective_budget {
+                    budget_saturated = true;
+                }
+                objects.push(object);
+            }
             Err(failed_ids) => rejected_object_ids.extend(failed_ids),
         }
     }
@@ -3161,4 +3448,231 @@ pub fn open_shared_folder_objects(
         });
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{crypto::XChaChaEnvelope, sharing::SharedFolderSyncBundle};
+
+    fn forge_shared_shard(
+        discovery_key: &[u8; 32],
+        folder_id: &Uuid,
+        group_id: &[u8; 16],
+        shard_index: u16,
+        shard_count: u16,
+        whole_sha384: &[u8; 48],
+        slice: &[u8],
+    ) -> Result<CloudSyncFrame, VaultError> {
+        let object_id = random_object_id()?;
+        let mut salt = [0u8; 32];
+        getrandom::fill(&mut salt).map_err(|_| VaultError::Rng)?;
+        let descriptor = descriptor_bytes(0x06, shard_index, shard_count);
+        let (locator_info, locator_aad) =
+            shared_locator_parts(folder_id, &object_id, &salt, SYNC_OBJECT_BYTES_V1);
+        let locator = locator_seal(
+            discovery_key,
+            &salt,
+            &locator_info,
+            &locator_aad,
+            &descriptor,
+        )?;
+        let mut inner = Zeroizing::new(vec![0u8; sync_inner_bytes(SYNC_OBJECT_BYTES_V1)]);
+        fill_shard_inner(
+            &mut inner,
+            SYNC_OBJECT_BYTES_V1,
+            ShardHeader {
+                kind: 0x06,
+                group_id,
+                shard_index,
+                shard_count,
+            },
+            slice,
+            whole_sha384,
+        )?;
+        let size_bytes = SYNC_OBJECT_BYTES_V1.to_le_bytes();
+        let mut body_info = Vec::new();
+        append_parts(
+            &mut body_info,
+            &[
+                SHARED_BODY_INFO,
+                folder_id.as_bytes(),
+                &object_id,
+                &size_bytes,
+            ],
+        );
+        seal_body(
+            BodyContext {
+                parent_key: discovery_key,
+                info: &body_info,
+                aad_prefix: SHARED_BODY_AAD,
+                aad_context: &[folder_id.as_bytes()],
+                object_id: &object_id,
+                object_bytes: SYNC_OBJECT_BYTES_V1,
+            },
+            &salt,
+            &locator,
+            &inner,
+        )
+    }
+
+    #[test]
+    fn isolated_shared_revocation_checkpoint_survives_forged_group_id_and_duplicate_shard_index()
+    -> Result<(), VaultError> {
+        let folder_id = Uuid::from_u128(0x0195_1234_5678_7000_8000_0000_0000_0042);
+        let discovery_key = [0x5Au8; 32];
+        let group_id = [0xC6u8; 16];
+        let valid_bundle = SharedFolderSyncBundle {
+            version: crate::storage::FORMAT_VERSION,
+            object_bytes: SYNC_OBJECT_BYTES_V1,
+            folder_id,
+            key_epoch: 2,
+            fek_commitment: [0x33u8; 32],
+            recipient_grants: Vec::new(),
+            encrypted_items: XChaChaEnvelope {
+                nonce: [0x11u8; 24],
+                ciphertext: vec![0x22u8; 32],
+            },
+        };
+        let serialized =
+            serde_json::to_vec(&valid_bundle).map_err(|_| VaultError::Serialization)?;
+        let mut legit_sha384 = [0u8; 48];
+        legit_sha384.copy_from_slice(&Sha384::digest(&serialized));
+
+        let legit_frames =
+            seal_shared_folder_objects(&discovery_key, &group_id, &valid_bundle, true)?;
+        let legit_frame = legit_frames
+            .first()
+            .cloned()
+            .ok_or(VaultError::Crypto("missing sealed shared checkpoint shard"))?;
+
+        // Forged shard A: colliding `(0x06, group_id)` with altered `(shard_count = 2, whole_sha384)`.
+        let forged_altered_header = forge_shared_shard(
+            &discovery_key,
+            &folder_id,
+            &group_id,
+            0,
+            2,
+            &[0x99u8; 48],
+            b"{\"forged\":\"incomplete-bucket\"}",
+        )?;
+        // Forged shard B: colliding `(0x06, group_id, shard_count = 1, shard_index = 0, whole_sha384)`
+        // with corrupted slice bytes so `whole_sha384` fails on this candidate while succeeding on `legit_frame`.
+        let forged_duplicate_index = forge_shared_shard(
+            &discovery_key,
+            &folder_id,
+            &group_id,
+            0,
+            1,
+            &legit_sha384,
+            b"{\"forged\":\"duplicate-index-corrupt-slice\"}",
+        )?;
+
+        let frames = vec![
+            forged_altered_header.clone(),
+            forged_duplicate_index.clone(),
+            legit_frame.clone(),
+        ];
+        let output = open_shared_folder_objects_isolated_with_budget(
+            &discovery_key,
+            &folder_id,
+            SYNC_OBJECT_BYTES_V1,
+            &frames,
+            MAX_BATCH_REASSEMBLED_BYTES,
+        )?;
+        if output.objects.len() != 1
+            || output.objects.first().map(|o| o.bundle.key_epoch) != Some(2)
+            || !output.objects.first().is_some_and(|o| o.checkpoint)
+        {
+            return Err(VaultError::Crypto(
+                "authentic 0x06 revocation checkpoint was suppressed by forged shards",
+            ));
+        }
+        if output.rejected_object_ids != vec![forged_duplicate_index.id] {
+            return Err(VaultError::Crypto(
+                "expected only forged duplicate-index shard in rejected_object_ids",
+            ));
+        }
+        if output.deferred_object_ids != vec![forged_altered_header.id] {
+            return Err(VaultError::Crypto(
+                "expected incomplete altered-header bucket in deferred_object_ids",
+            ));
+        }
+        if output.rejected_object_ids.contains(&legit_frame.id) {
+            return Err(VaultError::Crypto(
+                "authentic checkpoint shard must never be rejected",
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn personal_isolated_budget_defers_deltas_behind_deferred_checkpoint() -> Result<(), VaultError>
+    {
+        let channel = SyncChannelSecrets::from_recovery_seed(&[0x77u8; 32])?;
+        let device_metadata = SyncDeviceMetadata::default();
+        let cp1 = SyncCheckpointPayload {
+            checkpoint_id: [0x11u8; 16],
+            sync_epoch: 1,
+            covered_up_to_hlc: HlcTimestamp::default(),
+            superseded_group_ids: Vec::new(),
+            records: Vec::new(),
+            files: Vec::new(),
+            notices: Vec::new(),
+            device_metadata,
+        };
+        let cp2 = SyncCheckpointPayload {
+            checkpoint_id: [0x22u8; 16],
+            sync_epoch: 1,
+            covered_up_to_hlc: HlcTimestamp::default(),
+            superseded_group_ids: Vec::new(),
+            records: Vec::new(),
+            files: Vec::new(),
+            notices: Vec::new(),
+            device_metadata,
+        };
+        let delta = SyncDeltaPayload {
+            op_id: [0x33u8; 16],
+            sync_epoch: 1,
+            emitted_hlc: HlcTimestamp::default(),
+            records: Vec::new(),
+            files: Vec::new(),
+            notices: Vec::new(),
+            device_metadata,
+        };
+
+        let mut frames = Vec::new();
+        let cp1_frames = seal_checkpoint(&channel, &cp1)?;
+        let cp2_frames = seal_checkpoint(&channel, &cp2)?;
+        let delta_frames = seal_delta_op(&channel, &delta)?;
+        let cp2_id = cp2_frames
+            .first()
+            .map(|f| f.id)
+            .ok_or(VaultError::Crypto("missing cp2 frame"))?;
+        let delta_id = delta_frames
+            .first()
+            .map(|f| f.id)
+            .ok_or(VaultError::Crypto("missing delta frame"))?;
+        frames.extend(cp1_frames);
+        frames.extend(cp2_frames);
+        frames.extend(delta_frames);
+
+        // `max_reassembled_bytes = 1` admits the first `0x03` checkpoint (`!objects.is_empty()`
+        // guarantees forward progress), budget-defers `cp2`, and MUST also budget-defer `delta`
+        // rather than letting a `0x02` delta jump ahead of a deferred `0x03` checkpoint.
+        let output = open_personal_objects_isolated_with_budget(&channel, &frames, 1)?;
+        if output.objects.len() != 1 {
+            return Err(VaultError::Crypto(
+                "expected exactly one admitted checkpoint under 1-byte budget",
+            ));
+        }
+        if !output.budget_deferred_object_ids.contains(&cp2_id)
+            || !output.budget_deferred_object_ids.contains(&delta_id)
+        {
+            return Err(VaultError::Crypto(
+                "expected both second checkpoint and trailing delta in budget_deferred_object_ids",
+            ));
+        }
+        Ok(())
+    }
 }

@@ -4061,9 +4061,9 @@ fn test_immutable_cyq1_roundtrip_password_change_survival_and_kit_rotation() {
             .all(|slot| slot.requires_keyfile)
     );
 
-    // RotateRecoveryKit invalidates CYQ1_initial while CYQ1_rotated + P2 succeeds.
-    let kit_rotation = vault
-        .rotate_recovery_kit(
+    // Two-phase RotateRecoveryKit invalidates CYQ1_initial while CYQ1_rotated + P2 succeeds.
+    let prepared_rotation = vault
+        .prepare_recovery_kit_rotation(
             UnlockFactors {
                 master_password: &password(NEW_PASSWORD),
                 keyfile_factor: &key_factor,
@@ -4073,17 +4073,20 @@ fn test_immutable_cyq1_roundtrip_password_change_survival_and_kit_rotation() {
             BootstrapKdfProfile::Testing,
         )
         .unwrap();
-    assert_ne!(
-        kit_rotation.new_channel_id_hex,
-        kit_rotation.old_channel_id_hex
-    );
-    let rotated_seed = open_recovery_qr(&kit_rotation.recovery_qr.grouped_code).unwrap();
+    let old_channel_id_hex = prepared_rotation.old_channel_id_hex.clone();
+    let new_channel_id_hex = prepared_rotation.new_channel_id_hex.clone();
+    let rotated_capsule = prepared_rotation.capsule.clone();
+    assert_ne!(new_channel_id_hex, old_channel_id_hex);
+    let recovery_qr = vault
+        .commit_recovery_kit_rotation(prepared_rotation, &[])
+        .unwrap();
+    let rotated_seed = open_recovery_qr(&recovery_qr.grouped_code).unwrap();
     assert_ne!(rotated_seed.expose(), restored_seed.expose());
     assert_authentication_failed(Vault::create_from_bootstrap_capsule_with_profile(
         &directory.path().join("stale-kit.vault"),
         NEW_PASSWORD.as_bytes(),
         &restored_seed,
-        &kit_rotation.capsule,
+        &rotated_capsule,
         coyote_vault_core::storage::BootstrapOptions {
             kdf_params: fast_params(),
             keyfile_factor: &fresh_key,
@@ -4094,7 +4097,7 @@ fn test_immutable_cyq1_roundtrip_password_change_survival_and_kit_rotation() {
         &directory.path().join("post-kit-rotation.vault"),
         NEW_PASSWORD.as_bytes(),
         &rotated_seed,
-        &kit_rotation.capsule,
+        &rotated_capsule,
         coyote_vault_core::storage::BootstrapOptions {
             kdf_params: fast_params(),
             keyfile_factor: &fresh_key,
@@ -7698,5 +7701,153 @@ fn single_item_crud_and_sync_delta_scale_o1_at_50k_items() -> Result<(), VaultEr
         peer.list_summaries(),
         Err(VaultError::AuthenticationFailed)
     ));
+    Ok(())
+}
+
+#[test]
+fn test_deferred_wal_mode_immediately_truncates_wal_on_secret_and_credential_rotations_and_deletions()
+-> Result<(), VaultError> {
+    let directory = TempDir::new().map_err(|_| VaultError::Crypto("tempdir failed"))?;
+    let path = directory.path().join("deferred-wal-scrub.vault");
+    let wal_path = directory.path().join("deferred-wal-scrub.vault-wal");
+    let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+    let primary_key = derive_keyfile_slices_factor(&[raw_key.as_bytes()])?;
+    let second_slot = vault.add_slot(
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: &primary_key,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+        NewSlotEnrollment {
+            label: "secondary-slot".into(),
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: &primary_key,
+            yubikey: None,
+            kdf_params: fast_params(),
+        },
+    )?;
+
+    vault.set_defer_wal_checkpoint(true);
+
+    // 1. Plain `add_item` defers WAL truncation so fast single-item additions stay O(1).
+    let retired_secret = "Retired-Secret-Sentinel-Value-88776655!";
+    let item_id = vault.add_item(&record("wal-target", "alice", retired_secret))?;
+    let wal_after_add = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        wal_after_add > 0,
+        "expected non-empty .vault-wal after deferred add_item"
+    );
+
+    // 2. Secret-rotating `update_item` immediately flushes and truncates `.vault-wal` to 0 bytes.
+    let mut updated = vault.get_item(&item_id)?;
+    updated.password = "Fresh-Replacement-Secret-Value-99887766!".into();
+    vault.update_item(&item_id, &updated)?;
+    let wal_after_secret_rotate = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_after_secret_rotate, 0,
+        "secret-rotating update_item must truncate .vault-wal immediately even when defer_wal_checkpoint is active"
+    );
+    let raw_db = fs::read(&path).map_err(|_| VaultError::Crypto("read db failed"))?;
+    assert_no_raw_leak(&raw_db, retired_secret.as_bytes());
+
+    // 3. Metadata-only `update_item` (`rotated == false`) leaves WAL deferred, then `delete_item`
+    //    immediately truncates `.vault-wal` to 0 bytes.
+    updated.title = "wal-target-renamed".into();
+    vault.update_item(&item_id, &updated)?;
+    assert!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0);
+    vault.trash_item(&item_id)?;
+    vault.delete_item(&item_id)?;
+    assert_eq!(
+        fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+        0,
+        "delete_item must truncate .vault-wal immediately"
+    );
+
+    // 4. `rotate_slot_credentials` and `revoke_slot` each truncate `.vault-wal` immediately.
+    let _ = vault.add_item(&record(
+        "wal-slot-probe",
+        "bob",
+        "Another-Strong-Secret-44332211!",
+    ))?;
+    assert!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0);
+    let primary_slot = vault
+        .list_slots()?
+        .into_iter()
+        .find(|s| s.slot_id != second_slot)
+        .map(|s| s.slot_id)
+        .ok_or(VaultError::Crypto("missing primary slot"))?;
+    let _ = vault.rotate_slot_credentials(
+        UnlockFactors {
+            master_password: &password(OLD_PASSWORD),
+            keyfile_factor: &primary_key,
+            hardware_provider: None,
+            target_slot_id: Some(primary_slot),
+        },
+        NewSlotEnrollment {
+            label: "primary-slot-sentinel".into(),
+            master_password: &password(NEW_PASSWORD),
+            keyfile_factor: &primary_key,
+            yubikey: None,
+            kdf_params: fast_params(),
+        },
+    )?;
+    assert_eq!(
+        fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+        0,
+        "rotate_slot_credentials must truncate .vault-wal immediately"
+    );
+
+    let _ = vault.add_item(&record(
+        "wal-revoke-probe",
+        "carol",
+        "Revoke-Slot-Secret-33221100!",
+    ))?;
+    assert!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0);
+    vault.revoke_slot(
+        UnlockFactors {
+            master_password: &password(NEW_PASSWORD),
+            keyfile_factor: &primary_key,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+        &second_slot,
+    )?;
+    assert_eq!(
+        fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+        0,
+        "revoke_slot must truncate .vault-wal immediately"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_stage1_distress_shred_bricks_slot_unlock_while_preserving_preauth_identity_commitment()
+-> Result<(), VaultError> {
+    let directory = TempDir::new().map_err(|_| VaultError::Crypto("tempdir failed"))?;
+    let path = directory.path().join("two-stage-distress.vault");
+    let (vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+    drop(vault);
+
+    let commitment_before = Vault::inspect_preauth_identity_commitment(&path)?;
+
+    // Stage 1 destroys all slot wrapped_dek/nonces/salts and header manifests while keeping
+    // `identity_commitment` intact so retry locator lookup still finds `<locator_id>.bin`.
+    Vault::shred_slot_keys_and_manifests_at_path(&path)?;
+    assert_eq!(
+        Vault::inspect_preauth_identity_commitment(&path)?,
+        commitment_before
+    );
+    assert!(matches!(
+        open_vault(&path, OLD_PASSWORD, &raw_key),
+        Err(VaultError::AuthenticationFailed)
+    ));
+
+    // Stage 2 randomizes `identity_commitment` as well once cleanup is verified complete.
+    Vault::shred_unlock_headers_at_path(&path)?;
+    assert_ne!(
+        Vault::inspect_preauth_identity_commitment(&path)?,
+        commitment_before
+    );
     Ok(())
 }
