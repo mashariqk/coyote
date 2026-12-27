@@ -1106,6 +1106,7 @@ enum State {
         soft_capsule: Option<SoftCapsule>,
         harvest_monitor: HarvestMonitor,
         lookout_step_up_verified: bool,
+        summary_index: Option<Box<crate::summary_index::VaultSummaryIndex>>,
     },
 }
 
@@ -1937,6 +1938,7 @@ impl Session {
             };
         let master_password_due_at_unix = vault.security_state()?.master_password_due_at_unix();
         profile.master_password_due_at_unix = Some(master_password_due_at_unix);
+        vault.set_defer_wal_checkpoint(true);
         let stamp = SessionStamp::capture_fresh(now);
         self.last_lock_reason = None;
         self.state = State::Unlocked {
@@ -1952,6 +1954,7 @@ impl Session {
             soft_capsule,
             harvest_monitor: HarvestMonitor::default(),
             lookout_step_up_verified: false,
+            summary_index: None,
         };
         self.activity_notifier.on_unlock();
         Ok((slot_id, item_count))
@@ -2206,6 +2209,7 @@ impl Session {
                 None
             };
             let item_count = vault.item_count()?;
+            vault.set_defer_wal_checkpoint(true);
             let fresh_stamp = SessionStamp::capture_fresh(now);
             self.last_lock_reason = None;
             self.state = State::Unlocked {
@@ -2221,6 +2225,7 @@ impl Session {
                 soft_capsule: new_capsule,
                 harvest_monitor: HarvestMonitor::default(),
                 lookout_step_up_verified: false,
+                summary_index: None,
             };
             Ok((slot_id, item_count))
         })();
@@ -2621,6 +2626,139 @@ impl Session {
             return Err(VaultError::AuthenticationFailed);
         };
         operation(vault)
+    }
+
+    /// Accesses the unlocked non-secret [`crate::summary_index::VaultSummaryIndex`], hydrating or
+    /// refreshing it automatically whenever `(items_mutation_epoch, sqlite_data_version)` changes.
+    pub(crate) fn with_summary_index<T>(
+        &mut self,
+        now: Instant,
+        operation: impl FnOnce(
+            &Vault,
+            &mut crate::summary_index::VaultSummaryIndex,
+        ) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            vault,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        let epoch = vault.items_mutation_epoch();
+        let dv = vault.current_sqlite_data_version()?;
+        let fresh = summary_index
+            .as_ref()
+            .is_some_and(|index| index.is_fresh(epoch, dv));
+        if !fresh {
+            *summary_index = Some(Box::new(crate::summary_index::VaultSummaryIndex::hydrate(
+                vault, epoch,
+            )?));
+        }
+        let Some(index) = summary_index.as_deref_mut() else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        let result = operation(vault, index)?;
+        self.touch(now);
+        Ok(result)
+    }
+
+    /// Incrementally updates `item_ids` in the unlocked summary index in `O(|item_ids|)` after a
+    /// single-record mutation without rescanning `vault_items`.
+    pub(crate) fn sync_summary_index_items(&mut self, item_ids: &[Uuid]) {
+        let State::Unlocked {
+            vault,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let Some(index) = summary_index.as_deref_mut() else {
+            return;
+        };
+        let epoch = vault.items_mutation_epoch();
+        let Ok(dv) = vault.current_sqlite_data_version() else {
+            *summary_index = None;
+            return;
+        };
+        if !index.can_advance_single_step(epoch, dv) {
+            *summary_index = None;
+            return;
+        }
+        if item_ids.is_empty() {
+            // Mutation touched no Real item summaries (e.g. standalone unattached file); advance epoch.
+            index.advance_epoch(epoch, dv);
+            return;
+        }
+        for id in item_ids {
+            match vault.get_item_summary(id) {
+                Ok(summary) => index.upsert_item(summary, epoch, dv),
+                Err(VaultError::ItemNotFound(_)) => index.remove_item(id, epoch, dv),
+                Err(_) => {
+                    *summary_index = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Incrementally removes `item_id` from the unlocked summary index in `O(1)`.
+    pub(crate) fn sync_summary_index_removed_item(&mut self, item_id: Uuid) {
+        let State::Unlocked {
+            vault,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let Some(index) = summary_index.as_deref_mut() else {
+            return;
+        };
+        let epoch = vault.items_mutation_epoch();
+        let Ok(dv) = vault.current_sqlite_data_version() else {
+            *summary_index = None;
+            return;
+        };
+        if !index.can_advance_single_step(epoch, dv) {
+            *summary_index = None;
+            return;
+        }
+        index.remove_item(&item_id, epoch, dv);
+    }
+
+    /// Incrementally synchronizes personal and shared folder names in the unlocked summary index.
+    pub(crate) fn sync_summary_index_folders(&mut self, deleted_personal_folder_id: Option<Uuid>) {
+        let State::Unlocked {
+            vault,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let Some(index) = summary_index.as_deref_mut() else {
+            return;
+        };
+        let epoch = vault.items_mutation_epoch();
+        let Ok(dv) = vault.current_sqlite_data_version() else {
+            *summary_index = None;
+            return;
+        };
+        if !index.can_advance_single_step(epoch, dv) {
+            *summary_index = None;
+            return;
+        }
+        let (Ok(personal), Ok(shared)) =
+            (vault.list_personal_folders(), vault.list_shared_folders())
+        else {
+            *summary_index = None;
+            return;
+        };
+        index.sync_folders(&personal, &shared, deleted_personal_folder_id, epoch, dv);
     }
 
     pub fn protected_paths(&mut self, now: Instant) -> Result<(PathBuf, Vec<PathBuf>), VaultError> {

@@ -25,6 +25,8 @@ const HTTPS_PREFIX = ["https", "://"].join("");
 const HTTP_PREFIX = ["http", "://"].join("");
 const TITLE_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 const MAX_SELECT_ITEM_OPTIONS = 200;
+const PAGED_VAULT_THRESHOLD = 2000;
+const PAGED_QUERY_WINDOW_SIZE = 200;
 const VIRTUAL_LIST_THRESHOLD = 1000;
 const VIRTUAL_ROW_PITCH_PX = 60;
 const VIRTUAL_OVERSCAN_ROWS = 24;
@@ -143,6 +145,21 @@ let activeFolderMenuTrigger = null;
 let activeFolderMenuRow = null;
 let activeFolderMenuTarget = null;
 let lastAutoSavedSimpleLoginSignature = "";
+let pagedVaultMode = false;
+let pagedTotalMatched = 0;
+let pagedScopeTotal = 0;
+let pagedTotalItems = 0;
+let pagedSelectedIndex = null;
+let pagedPrevItemId = null;
+let pagedNextItemId = null;
+let pagedFirstActiveItemId = null;
+let pagedQuerySeq = 0;
+let pagedScrollFetchInFlight = false;
+let pagedFileParentSeq = 0;
+let pagedItemLinkSeq = 0;
+let pagedQuickAccessSeq = 0;
+let pagedLookoutHydrateSeq = 0;
+const pagedWindowItems = new Map();
 const ITEM_RENDER_BATCH_SIZE = 200;
 const itemsById = new Map();
 const itemArrayIndexById = new Map();
@@ -660,7 +677,7 @@ function addCustomField(field = null, existingIndex = null) {
       value.className = "borderless-select";
       value.setAttribute("aria-label", "Linked vault item");
       populateItemLinkSelect(value, previousValue, "");
-      if (allItems.length > MAX_SELECT_ITEM_OPTIONS) {
+      if ((pagedVaultMode ? sidebarMetrics.activeCount : allItems.length) > MAX_SELECT_ITEM_OPTIONS) {
         linkFilterInput = document.createElement("input");
         linkFilterInput.type = "search";
         linkFilterInput.className = "item-link-filter-input";
@@ -1079,6 +1096,21 @@ function scrubAllSecrets() {
   itemsById.clear();
   itemArrayIndexById.clear();
   incomingLinksById.clear();
+  pagedVaultMode = false;
+  pagedTotalMatched = 0;
+  pagedScopeTotal = 0;
+  pagedTotalItems = 0;
+  pagedSelectedIndex = null;
+  pagedPrevItemId = null;
+  pagedNextItemId = null;
+  pagedFirstActiveItemId = null;
+  pagedQuerySeq += 1;
+  pagedScrollFetchInFlight = false;
+  pagedFileParentSeq += 1;
+  pagedItemLinkSeq += 1;
+  pagedQuickAccessSeq += 1;
+  pagedLookoutHydrateSeq += 1;
+  pagedWindowItems.clear();
   indexedEntries = [];
   cachedSortOrder = { sortBy: "", indices: [] };
   sidebarMetrics = {
@@ -1543,6 +1575,71 @@ function syncFileFolderLock() {
   byId("file-folder").disabled = parentId !== "";
 }
 
+async function populateFileParentSelectPaged(query, currentSelected) {
+  const select = byId("file-parent");
+  if (!select || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const seq = ++pagedFileParentSeq;
+  try {
+    const response = await invoke("query_items", {
+      query: {
+        scope: { kind: "all" },
+        search_query: query,
+        sort_by: desktopPreferences.sort_by || "title_asc",
+        require_favorites: false,
+        require_totp: false,
+        require_files: false,
+        exclude_expired: false,
+        now_unix: Math.floor(Date.now() / 1000),
+        offset: 0,
+        limit: MAX_SELECT_ITEM_OPTIONS,
+        selected_id: null,
+        include_sidebar_metrics: false
+      }
+    });
+    if (epoch !== workspaceEpoch || seq !== pagedFileParentSeq || sessionState !== "unlocked") return;
+    const page = response?.page;
+    const pageItems = Array.isArray(page?.items) ? page.items : [];
+    const totalMatches = Number(page?.total_matched || pageItems.length);
+    const entries = [{ value: "", label: "Standalone file (not attached)" }];
+    let includedSelected = !currentSelected;
+    for (const item of pageItems) {
+      itemsById.set(item.id, item);
+      entries.push({
+        value: item.id,
+        label: `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}`
+      });
+      if (item.id === currentSelected) includedSelected = true;
+    }
+    if (!includedSelected && currentSelected) {
+      let selItem = itemsById.get(currentSelected) || null;
+      if (!selItem) {
+        const sumResp = await invoke("get_item_summary", { id: currentSelected }).catch(() => null);
+        if (epoch !== workspaceEpoch || seq !== pagedFileParentSeq || sessionState !== "unlocked") return;
+        selItem = sumResp?.item || null;
+        if (selItem) itemsById.set(selItem.id, selItem);
+      }
+      if (selItem && selItem.trashed_at_unix == null) {
+        entries.splice(1, 0, {
+          value: selItem.id,
+          label: `${selItem.title}${selItem.subtitle ? ` (${selItem.subtitle})` : ""}`
+        });
+      }
+    }
+    fillSelect("file-parent", entries, currentSelected);
+    if (totalMatches > MAX_SELECT_ITEM_OPTIONS) {
+      const hint = document.createElement("option");
+      hint.value = "";
+      hint.disabled = true;
+      hint.textContent = `Showing ${MAX_SELECT_ITEM_OPTIONS} of ${totalMatches} items — type above to filter`;
+      select.append(hint);
+    }
+    syncFileFolderLock();
+  } catch (_error) {
+    // Keep existing options on transient error.
+  }
+}
+
 function populateFileParentSelect() {
   const select = byId("file-parent");
   if (!select) return;
@@ -1552,6 +1649,10 @@ function populateFileParentSelect() {
   }
   const query = (filterEl?.value || "").trim().toLocaleLowerCase();
   const currentSelected = select.value;
+  if (pagedVaultMode) {
+    populateFileParentSelectPaged(query, currentSelected);
+    return;
+  }
   const entries = [{ value: "", label: "Standalone file (not attached)" }];
   ensureCachedSortOrder();
   let matched = 0;
@@ -1599,7 +1700,7 @@ function populateLocationSelects() {
   for (const id of ["item-folder", "file-folder"]) fillSelect(id, [{ value: "", label: "Personal · Not shared" }, ...folders]);
   for (const id of ["invite-folder", "folder-sync-id", "revoke-member-folder"]) fillSelect(id, folders);
   fillSelect("item-personal-folder", [{ value: "", label: "All Items · Unfiled" }, ...allPersonalFolders.map((folder) => ({ value: folder.folder_id, label: folder.name }))]);
-  if (currentView === "files" || allItems.length <= MAX_SELECT_ITEM_OPTIONS) {
+  if (currentView === "files" || (!pagedVaultMode && allItems.length <= MAX_SELECT_ITEM_OPTIONS)) {
     populateFileParentSelect();
   }
 }
@@ -1621,9 +1722,229 @@ async function syncGenerationAfterLocalMutation() {
   }
 }
 
+function buildDaemonItemScope() {
+  switch (activeScope.kind) {
+    case "favorites":
+      return { kind: "favorites" };
+    case "trash":
+      return { kind: "trash" };
+    case "category":
+      return { kind: "category", item_type: activeScope.id || "login" };
+    case "personal":
+      return activeScope.id ? { kind: "personal", folder_id: activeScope.id } : { kind: "all" };
+    case "shared":
+      return activeScope.id ? { kind: "shared", folder_id: activeScope.id } : { kind: "all" };
+    case "tag":
+      return activeScope.id ? { kind: "tag", tag: String(activeScope.id) } : { kind: "all" };
+    default:
+      return { kind: "all" };
+  }
+}
+
+function applyDaemonSidebarMetrics(metrics) {
+  if (!metrics) return;
+  const byCategory = new Map();
+  for (const entry of metrics.by_category || []) {
+    byCategory.set(entry.item_type, Number(entry.count || 0));
+  }
+  const byPersonalFolder = new Map();
+  for (const entry of metrics.by_personal_folder || []) {
+    byPersonalFolder.set(entry.folder_id, Number(entry.count || 0));
+  }
+  const tagCounts = new Map();
+  const sortedTags = [];
+  for (const entry of metrics.sorted_tags || []) {
+    const count = Number(entry.count || 0);
+    tagCounts.set(entry.tag, count);
+    sortedTags.push([entry.tag, count]);
+  }
+  sidebarMetrics = {
+    activeCount: Number(metrics.active_count || 0),
+    favoriteCount: Number(metrics.favorite_count || 0),
+    trashCount: Number(metrics.trash_count || 0),
+    byCategory,
+    byPersonalFolder,
+    tagCounts,
+    sortedTags
+  };
+}
+
+function applyPagedQueryPage(page, replaceWindow = true) {
+  if (!page) return;
+  if (page.sidebar_metrics) {
+    applyDaemonSidebarMetrics(page.sidebar_metrics);
+  }
+  if (replaceWindow || pagedWindowItems.size > PAGED_QUERY_WINDOW_SIZE * 4) {
+    pagedWindowItems.clear();
+  }
+  const offset = Number(page.offset || 0);
+  const items = Array.isArray(page.items) ? page.items : [];
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const summary = items[idx];
+    pagedWindowItems.set(offset + idx, summary);
+    itemsById.set(summary.id, summary);
+  }
+  if (itemsById.size > PAGED_QUERY_WINDOW_SIZE * 5) {
+    const keepSelected = currentItem?.id ? itemsById.get(currentItem.id) : null;
+    itemsById.clear();
+    if (keepSelected) itemsById.set(keepSelected.id, keepSelected);
+    for (const summary of pagedWindowItems.values()) {
+      itemsById.set(summary.id, summary);
+    }
+  }
+  pagedTotalMatched = Number(page.total_matched || 0);
+  pagedScopeTotal = Number(page.scope_total || 0);
+  pagedTotalItems = Number(page.total_items || 0);
+  pagedSelectedIndex = typeof page.selected_index === "number" ? page.selected_index : null;
+  pagedPrevItemId = page.prev_item_id || null;
+  pagedNextItemId = page.next_item_id || null;
+  pagedFirstActiveItemId = page.first_active_item_id || null;
+}
+
+function updatePagedSelectionNeighborsFromCache(selectedId) {
+  if (!pagedVaultMode || !selectedId) return;
+  for (const [idx, summary] of pagedWindowItems.entries()) {
+    if (summary.id === selectedId) {
+      pagedSelectedIndex = idx;
+      pagedPrevItemId = pagedWindowItems.get(idx - 1)?.id || null;
+      pagedNextItemId = pagedWindowItems.get(idx + 1)?.id || null;
+      return;
+    }
+  }
+}
+
+function renderPagedVaultDom(forceVirtual = false) {
+  const searchValue = byId("item-search").value;
+  byId("clear-search").hidden = searchValue.length === 0;
+  const list = byId("item-list");
+  if (forceVirtual) {
+    renderedItemCount = 0;
+    virtualStartIndex = 0;
+    virtualEndIndex = 0;
+  }
+  const useVirtual = pagedTotalMatched > 0;
+  list.classList.toggle("virtualized-list", useVirtual);
+  if (useVirtual) {
+    renderVirtualItemWindow(true);
+  } else {
+    clearChildren(list);
+    list.style.paddingTop = "";
+    list.style.paddingBottom = "";
+  }
+  const showEmpty = pagedTotalItems === 0 && activeScope.kind === "all" && byId("item-form").hidden;
+  byId("vault-empty").hidden = !showEmpty;
+  byId("vault-content").hidden = showEmpty;
+  byId("filtered-empty").hidden = !(pagedTotalItems > 0 && pagedTotalMatched === 0);
+  byId("item-list").hidden = pagedTotalMatched === 0;
+  const filtering = Boolean(searchValue.trim()) || quickFilters.size > 0 || !["all", "trash"].includes(activeScope.kind);
+  byId("item-count").textContent = filtering && pagedTotalMatched !== pagedScopeTotal
+    ? `${pagedTotalMatched} of ${pagedScopeTotal} items`
+    : `${pagedTotalMatched} item${pagedTotalMatched === 1 ? "" : "s"}`;
+  byId("active-scope-label").textContent = scopeLabel();
+  byId("reset-filters").hidden = !searchValue && activeScope.kind === "all" && quickFilters.size === 0;
+  byId("empty-trash").hidden = activeScope.kind !== "trash" || pagedTotalMatched === 0;
+  document.querySelectorAll("[data-quick-filter]").forEach((button) => {
+    button.classList.toggle("active", quickFilters.has(button.dataset.quickFilter));
+  });
+}
+
+async function queryPagedVaultViewport(options = {}) {
+  if (sessionState !== "unlocked") return false;
+  const epoch = workspaceEpoch;
+  const seq = ++pagedQuerySeq;
+  const list = byId("item-list");
+  if (options.resetScroll && list) {
+    list.scrollTop = 0;
+  }
+  const scrollTop = Math.max(0, Number(list?.scrollTop) || 0);
+  const approxFirstVisible = Math.floor(scrollTop / VIRTUAL_ROW_PITCH_PX);
+  const requestedOffset = typeof options.offset === "number"
+    ? Math.max(0, options.offset)
+    : Math.max(0, approxFirstVisible - 48);
+  const response = await invoke("query_items", {
+    query: {
+      scope: buildDaemonItemScope(),
+      search_query: byId("item-search")?.value || "",
+      sort_by: desktopPreferences.sort_by || "title_asc",
+      require_favorites: quickFilters.has("favorites"),
+      require_totp: quickFilters.has("totp"),
+      require_files: quickFilters.has("files"),
+      exclude_expired: quickFilters.has("active_only"),
+      now_unix: Math.floor(Date.now() / 1000),
+      offset: requestedOffset,
+      limit: PAGED_QUERY_WINDOW_SIZE,
+      selected_id: currentItem?.id || null,
+      include_sidebar_metrics: Boolean(options.includeSidebarMetrics)
+    }
+  });
+  if (epoch !== workspaceEpoch || seq !== pagedQuerySeq || sessionState !== "unlocked") {
+    return false;
+  }
+  applyPagedQueryPage(response?.page, options.replaceWindow !== false);
+  if (!options.deferDom) {
+    if (options.includeSidebarMetrics) {
+      renderSidebar();
+    }
+    renderPagedVaultDom(true);
+  }
+  return true;
+}
+
+function fetchPagedScrollWindow(targetOffset) {
+  if (!pagedVaultMode || sessionState !== "unlocked") return;
+  pagedScrollFetchInFlight = true;
+  queryPagedVaultViewport({
+    offset: Math.max(0, targetOffset),
+    replaceWindow: false,
+    includeSidebarMetrics: false
+  })
+    .catch(() => {})
+    .finally(() => {
+      pagedScrollFetchInFlight = false;
+    });
+}
+
+async function ensureSummariesCachedForIds(ids) {
+  if (!pagedVaultMode || sessionState !== "unlocked" || !Array.isArray(ids) || ids.length === 0) return;
+  const missing = [];
+  const seen = new Set();
+  for (const id of ids) {
+    if (id && !itemsById.has(id) && !seen.has(id)) {
+      seen.add(id);
+      missing.push(id);
+      if (missing.length >= 512) break;
+    }
+  }
+  if (missing.length === 0) return;
+  const epoch = workspaceEpoch;
+  try {
+    const response = await invoke("get_item_summaries", { ids: missing });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    for (const item of response?.items || []) {
+      itemsById.set(item.id, item);
+    }
+  } catch (_error) {
+    // Non-fatal fallback; caller uses available titles.
+  }
+}
+
 async function refreshSingleItemSummary(id) {
   if (!id || sessionState !== "unlocked") return;
   const epoch = workspaceEpoch;
+  if (pagedVaultMode) {
+    try {
+      const sumResp = await invoke("get_item_summary", { id }).catch(() => null);
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      if (sumResp?.item) {
+        itemsById.set(sumResp.item.id, sumResp.item);
+      }
+      await queryPagedVaultViewport({ includeSidebarMetrics: true, resetScroll: false });
+      if (currentView === "files") populateFileParentSelect();
+      return;
+    } catch (_pagedErr) {
+      // Fall back to full refreshItems below.
+    }
+  }
   try {
     const response = await invoke("get_item_summary", { id });
     if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
@@ -1640,15 +1961,45 @@ async function refreshSingleItemSummary(id) {
   await refreshItems();
 }
 
-async function refreshItems() {
+async function refreshItems(options = {}) {
   const epoch = workspaceEpoch;
   const seq = ++itemsRefreshSeq;
+  const usePaged = Number(currentStatus?.item_count || 0) > PAGED_VAULT_THRESHOLD;
+  if (usePaged) {
+    if (!pagedVaultMode) {
+      pagedVaultMode = true;
+      allItems = [];
+      indexedEntries = [];
+      itemArrayIndexById.clear();
+      incomingLinksById.clear();
+      cachedSortOrder = { sortBy: "", indices: [] };
+    }
+    const ok = await queryPagedVaultViewport({
+      includeSidebarMetrics: true,
+      resetScroll: false,
+      deferDom: Boolean(options.deferRender)
+    });
+    if (!ok || epoch !== workspaceEpoch || seq !== itemsRefreshSeq || sessionState !== "unlocked") return;
+    if (!options.deferRender) {
+      populateLocationSelects();
+    }
+    return;
+  }
+  if (pagedVaultMode) {
+    pagedVaultMode = false;
+    pagedWindowItems.clear();
+    pagedTotalMatched = 0;
+    pagedScopeTotal = 0;
+    pagedTotalItems = 0;
+  }
   const response = await invoke("list_items", { folderId: null });
   if (epoch !== workspaceEpoch || seq !== itemsRefreshSeq || sessionState !== "unlocked") return;
   allItems = Array.isArray(response.items) ? response.items : [];
-  rebuildSearchIndex();
-  populateLocationSelects();
-  renderItems();
+  if (!options.deferRender) {
+    rebuildSearchIndex();
+    populateLocationSelects();
+    renderItems();
+  }
 }
 
 function syncSelectedItemRowHighlight(selectedId) {
@@ -1723,7 +2074,60 @@ function buildItemRowElement(item, nowUnix, sortBySize) {
 
 function renderVirtualItemWindow(force = false) {
   const list = byId("item-list");
-  if (!list || filteredItems.length <= VIRTUAL_LIST_THRESHOLD) return;
+  if (!list) return;
+  if (pagedVaultMode) {
+    if (pagedTotalMatched <= 0) return;
+    const scrollTop = Math.max(0, Number(list.scrollTop) || 0);
+    const viewportPx = Math.max(360, Number(list.clientHeight) || 720);
+    const firstVisible = Math.floor(scrollTop / VIRTUAL_ROW_PITCH_PX);
+    const visibleCount = Math.ceil(viewportPx / VIRTUAL_ROW_PITCH_PX);
+    const nextStart = Math.max(0, firstVisible - VIRTUAL_OVERSCAN_ROWS);
+    const nextEnd = Math.min(pagedTotalMatched, firstVisible + visibleCount + VIRTUAL_OVERSCAN_ROWS);
+    let missingAny = false;
+    for (let idx = nextStart; idx < nextEnd; idx += 1) {
+      if (!pagedWindowItems.has(idx)) {
+        missingAny = true;
+        break;
+      }
+    }
+    if (missingAny && !pagedScrollFetchInFlight) {
+      fetchPagedScrollWindow(Math.max(0, firstVisible - 60));
+    }
+    if (!force && !missingAny && Math.abs(nextStart - virtualStartIndex) < 8 && nextEnd <= virtualEndIndex && nextStart >= virtualStartIndex) {
+      return;
+    }
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const sortBySize = desktopPreferences.sort_by === "size_desc" || desktopPreferences.sort_by === "size_asc";
+    const nodes = [];
+    let firstPresent = -1;
+    let lastPresent = -1;
+    for (let idx = nextStart; idx < nextEnd; idx += 1) {
+      const item = pagedWindowItems.get(idx);
+      if (!item) {
+        if (firstPresent >= 0) break;
+        continue;
+      }
+      if (firstPresent < 0) firstPresent = idx;
+      lastPresent = idx;
+      nodes.push(buildItemRowElement(item, nowUnix, sortBySize));
+    }
+    if (firstPresent >= 0) {
+      virtualStartIndex = firstPresent;
+      virtualEndIndex = lastPresent + 1;
+      renderedItemCount = virtualEndIndex;
+      list.style.paddingTop = `${4 + firstPresent * VIRTUAL_ROW_PITCH_PX}px`;
+      list.style.paddingBottom = `${18 + (pagedTotalMatched - (lastPresent + 1)) * VIRTUAL_ROW_PITCH_PX}px`;
+      list.replaceChildren(...nodes);
+    } else {
+      virtualStartIndex = nextStart;
+      virtualEndIndex = nextStart;
+      list.style.paddingTop = `${4 + nextStart * VIRTUAL_ROW_PITCH_PX}px`;
+      list.style.paddingBottom = `${18 + Math.max(0, pagedTotalMatched - nextStart) * VIRTUAL_ROW_PITCH_PX}px`;
+      clearChildren(list);
+    }
+    return;
+  }
+  if (filteredItems.length <= VIRTUAL_LIST_THRESHOLD) return;
   const scrollTop = Math.max(0, Number(list.scrollTop) || 0);
   const viewportPx = Math.max(360, Number(list.clientHeight) || 720);
   const firstVisible = Math.floor(scrollTop / VIRTUAL_ROW_PITCH_PX);
@@ -1767,6 +2171,18 @@ function appendNextItemBatch(minTargetCount = null) {
 function renderItems() {
   const searchValue = byId("item-search").value;
   byId("clear-search").hidden = searchValue.length === 0;
+  if (pagedVaultMode) {
+    byId("active-scope-label").textContent = scopeLabel();
+    byId("reset-filters").hidden = !searchValue && activeScope.kind === "all" && quickFilters.size === 0;
+    document.querySelectorAll("[data-quick-filter]").forEach((button) => {
+      button.classList.toggle("active", quickFilters.has(button.dataset.quickFilter));
+    });
+    queryPagedVaultViewport({
+      resetScroll: true,
+      includeSidebarMetrics: false
+    }).catch((error) => notify(friendlyError(error), true));
+    return;
+  }
   filteredItems = filteredVaultItems();
   const list = byId("item-list");
   clearChildren(list);
@@ -1896,6 +2312,7 @@ async function selectItem(id, skipUnsavedGuard = false) {
     const response = await invoke("get_item", { id, reveal: false });
     if (generation !== detailGeneration || sessionState !== "unlocked" || currentView !== "vault") return;
     currentItem = response.item;
+    updatePagedSelectionNeighborsFromCache(currentItem.id);
     startTotp();
     renderInspector();
     syncSelectedItemRowHighlight(currentItem.id);
@@ -2200,13 +2617,16 @@ async function refreshFiles() {
   renderFilesTable();
 }
 
-async function refreshFolders() {
+async function refreshFolders(options = {}) {
   const epoch = workspaceEpoch;
   const seq = ++foldersRefreshSeq;
   const response = await invoke("list_folders");
   if (epoch !== workspaceEpoch || seq !== foldersRefreshSeq || sessionState !== "unlocked") return;
   allFolders = Array.isArray(response.folders) ? response.folders : [];
-  rebuildSearchIndex();
+  syncFolderNameCaches();
+  if (!options.deferRender && !pagedVaultMode) {
+    rebuildSearchIndex();
+  }
   const list = byId("folder-list");
   clearChildren(list);
   for (const folder of allFolders) {
@@ -2225,7 +2645,9 @@ async function refreshFolders() {
     }));
     list.append(card);
   }
-  populateLocationSelects();
+  if (!options.deferRender) {
+    populateLocationSelects();
+  }
 }
 
 function slotDisplayName(slot) {
@@ -2294,17 +2716,25 @@ async function refreshSlots() {
 async function refreshAll() {
   await Promise.all([
     refreshProfiles(),
-    refreshItems(),
+    refreshItems({ deferRender: true }),
     refreshFiles(),
-    refreshFolders(),
-    refreshPersonalFolders(),
+    refreshFolders({ deferRender: true }),
+    refreshPersonalFolders({ deferRender: true }),
     refreshSlots(),
     refreshIntegrationCapabilities(),
     pollBreachAuditOnce()
   ]);
+  syncFolderNameCaches();
+  if (!pagedVaultMode) {
+    rebuildSearchIndex();
+  }
   populateLocationSelects();
   renderSidebar();
-  renderItems();
+  if (pagedVaultMode) {
+    renderPagedVaultDom(true);
+  } else {
+    renderItems();
+  }
   byId("active-vault-name").textContent = activeProfileTitle();
   renderDataFolderStatus();
   renderHomeAdvisories();
@@ -3280,9 +3710,14 @@ byId("delete-item").addEventListener("click", () => {
     try {
       await invoke("delete_item", { id: deletedId });
       scrubDetail();
-      removeLocalItemSummary(deletedId);
-      renderSidebar();
-      renderItems();
+      if (pagedVaultMode) {
+        itemsById.delete(deletedId);
+        await queryPagedVaultViewport({ includeSidebarMetrics: true, resetScroll: false });
+      } else {
+        removeLocalItemSummary(deletedId);
+        renderSidebar();
+        renderItems();
+      }
       await syncGenerationAfterLocalMutation();
     } catch (error) { notify(friendlyError(error), true); }
   });
@@ -4668,8 +5103,10 @@ function openFolderContextMenu(folder, anchorPoint = null, triggerBtn = null, ro
 }
 
 function renderSidebar() {
-  if (itemsById.size !== allItems.length) {
+  if (!pagedVaultMode && itemsById.size !== allItems.length) {
     rebuildSearchIndex();
+  } else {
+    syncFolderNameCaches();
   }
   closeFolderContextMenu();
   byId("all-count").textContent = String(sidebarMetrics.activeCount);
@@ -4904,14 +5341,19 @@ function resetSearchAndFilters() {
   renderItems();
 }
 
-async function refreshPersonalFolders() {
+async function refreshPersonalFolders(options = {}) {
   const epoch = workspaceEpoch;
   const seq = ++personalFoldersRefreshSeq;
   const response = await invoke("list_personal_folders");
   if (epoch !== workspaceEpoch || seq !== personalFoldersRefreshSeq || sessionState !== "unlocked") return;
   allPersonalFolders = Array.isArray(response.folders) ? response.folders : [];
-  rebuildSearchIndex();
-  renderSidebar();
+  syncFolderNameCaches();
+  if (!options.deferRender) {
+    if (!pagedVaultMode) {
+      rebuildSearchIndex();
+    }
+    renderSidebar();
+  }
 }
 
 function apiExpiryInput() {
@@ -5491,20 +5933,44 @@ function renderLookout() {
     results.append(gate);
     return;
   }
-  const activeById = new Map(
-    allItems
-      .filter((entry) => entry.trashed_at_unix == null)
-      .map((entry) => [entry.id, entry])
-  );
+  if (pagedVaultMode) {
+    const neededIds = [
+      ...(lookoutReport.items || []).map((entry) => entry.item_id),
+      ...(Array.isArray(breachAuditStatus?.findings) ? breachAuditStatus.findings : []).map((f) => f.item_id)
+    ].filter((id) => id && !itemsById.has(id));
+    if (neededIds.length > 0) {
+      const seq = ++pagedLookoutHydrateSeq;
+      const epoch = workspaceEpoch;
+      ensureSummariesCachedForIds(neededIds).then(() => {
+        if (seq === pagedLookoutHydrateSeq && epoch === workspaceEpoch && sessionState === "unlocked" && currentView === "lookout") {
+          renderLookout();
+        }
+      });
+    }
+  }
+  const activeById = pagedVaultMode
+    ? new Map(
+        [...itemsById.values()]
+          .filter((entry) => entry.trashed_at_unix == null)
+          .map((entry) => [entry.id, entry])
+      )
+    : new Map(
+        allItems
+          .filter((entry) => entry.trashed_at_unix == null)
+          .map((entry) => [entry.id, entry])
+      );
+  const isKnownTrashed = (id) => Boolean(itemsById.get(id)?.trashed_at_unix != null);
   const findingsById = new Map(
     (Array.isArray(breachAuditStatus?.findings) ? breachAuditStatus.findings : [])
-      .filter((finding) => allItems.length === 0 || activeById.has(finding.item_id))
+      .filter((finding) => pagedVaultMode ? !isKnownTrashed(finding.item_id) : (allItems.length === 0 || activeById.has(finding.item_id)))
       .map((finding) => [finding.item_id, finding])
   );
   const mergedMap = new Map();
-  const baseItems = allItems.length > 0
-    ? lookoutReport.items.filter((item) => activeById.has(item.item_id))
-    : lookoutReport.items;
+  const baseItems = pagedVaultMode
+    ? lookoutReport.items.filter((item) => !isKnownTrashed(item.item_id))
+    : (allItems.length > 0
+        ? lookoutReport.items.filter((item) => activeById.has(item.item_id))
+        : lookoutReport.items);
   for (const item of baseItems) {
     const live = activeById.get(item.item_id);
     mergedMap.set(item.item_id, {
@@ -5956,7 +6422,9 @@ function renderHarvestIncidentDetail(incident) {
         badge.classList.toggle("warning-badge", !item.rotated_since_incident);
         right.append(badge);
         if (fileEntry.trashed_at_unix != null) right.append(makeBadge("In Trash"));
-        const parentItem = fileEntry.parent_id ? allItems.find((entry) => entry.id === fileEntry.parent_id) : null;
+        const parentItem = fileEntry.parent_id
+          ? (itemsById.get(fileEntry.parent_id) || allItems.find((entry) => entry.id === fileEntry.parent_id))
+          : null;
         if (parentItem) {
           right.append(makeButton("Open Item", async () => {
             closeModal();
@@ -5971,7 +6439,7 @@ function renderHarvestIncidentDetail(incident) {
         }
       }
     } else {
-      const vaultItem = allItems.find((entry) => entry.id === item.id);
+      const vaultItem = itemsById.get(item.id) || allItems.find((entry) => entry.id === item.id);
       if (!vaultItem) {
         right.append(makeBadge("Deleted"));
       } else {
@@ -6000,6 +6468,22 @@ function renderHarvestIncidentDetail(incident) {
 function openHarvestIncidentModal(incident) {
   if (!incident) return;
   openModal("harvest-incident-modal", "harvest-incident-form");
+  if (pagedVaultMode) {
+    const ids = [];
+    for (const entry of incident.exposed_items || []) {
+      if (entry.is_file) {
+        const f = allVaultFiles.find((candidate) => candidate.id === entry.id);
+        if (f?.parent_id) ids.push(f.parent_id);
+      } else {
+        ids.push(entry.id);
+      }
+    }
+    ensureSummariesCachedForIds(ids).then(() => {
+      if (activeModal === "harvest-incident-modal" && activeIncidentId === incident.incident_id && sessionState === "unlocked") {
+        renderHarvestIncidentDetail(incident);
+      }
+    });
+  }
   renderHarvestIncidentDetail(incident);
 }
 
@@ -6287,42 +6771,7 @@ function quickAccessCommands(query) {
   ].filter((entry) => entry[1].toLocaleLowerCase().includes(query)).map(([command, title, subtitle, symbol]) => ({ command, title, subtitle, symbol }));
 }
 
-function renderQuickAccess() {
-  const raw = byId("quick-access-search").value;
-  const query = (raw.startsWith(">") ? raw.slice(1) : raw).trim().toLocaleLowerCase();
-  const nowUnix = Math.floor(Date.now() / 1000);
-  if (raw.startsWith(">")) quickAccessResults = quickAccessCommands(query);
-  else {
-    const orderedIndices = ensureCachedSortOrder();
-    const parsed = parseSearchQuery(query);
-    const items = [];
-    for (let pos = 0; pos < orderedIndices.length; pos += 1) {
-      const idx = orderedIndices[pos];
-      const item = allItems[idx];
-      if (item.trashed_at_unix != null) continue;
-      const expired = isItemExpired(item, nowUnix);
-      const score = parsed.hasQuery
-        ? scoreIndexedEntry(item, indexedEntries[idx], parsed, nowUnix, true)
-        : expired
-          ? -1
-          : (item.favorite ? 20 : 0);
-      if (score < 0) continue;
-      items.push({
-        item,
-        score,
-        expired,
-        title: item.title,
-        subtitle: item.subtitle || item.username || item.url || itemTypeLabel(item.item_type),
-        symbol: "item"
-      });
-      if (!parsed.hasQuery && items.length >= 60) break;
-    }
-    items.sort((left, right) => right.score - left.score);
-    const folders = windowRole === "main" ? allPersonalFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ folder, title: folder.name, subtitle: "Personal Folder", symbol: "folder-symbol" })) : [];
-    const shared = windowRole === "main" ? allFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ shared: folder, title: folder.name, subtitle: "Shared Folder", symbol: "shield-symbol" })) : [];
-    const tags = windowRole === "main" ? sidebarMetrics.sortedTags.map(([tag]) => tag).filter((tag) => !query || tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: formatTag(tag), subtitle: "Tag", symbol: "tag-symbol" })) : [];
-    quickAccessResults = [...items.slice(0, 30), ...folders, ...shared, ...tags].slice(0, 30);
-  }
+function renderQuickAccessResultsList() {
   quickAccessIndex = Math.min(quickAccessIndex, Math.max(0, quickAccessResults.length - 1));
   const list = byId("quick-access-results");
   clearChildren(list);
@@ -6367,6 +6816,94 @@ function renderQuickAccess() {
     row.addEventListener("click", () => { quickAccessIndex = index; executeQuickAccess("inspect"); });
     list.append(row);
   });
+}
+
+async function renderQuickAccessPaged(query, nowUnix) {
+  const epoch = workspaceEpoch;
+  const seq = ++pagedQuickAccessSeq;
+  const parsed = parseSearchQuery(query);
+  try {
+    const response = await invoke("query_items", {
+      query: {
+        scope: { kind: "all" },
+        search_query: query,
+        sort_by: desktopPreferences.sort_by || "title_asc",
+        require_favorites: false,
+        require_totp: false,
+        require_files: false,
+        exclude_expired: parsed.expiryFilter !== "expired",
+        now_unix: nowUnix,
+        offset: 0,
+        limit: 30,
+        selected_id: null,
+        include_sidebar_metrics: false
+      }
+    });
+    if (epoch !== workspaceEpoch || seq !== pagedQuickAccessSeq || sessionState !== "unlocked" || activeModal !== "quick-access-modal") return;
+    const pageItems = Array.isArray(response?.page?.items) ? response.page.items : [];
+    const items = pageItems.map((item) => {
+      itemsById.set(item.id, item);
+      return {
+        item,
+        expired: isItemExpired(item, nowUnix),
+        title: item.title,
+        subtitle: item.subtitle || item.username || item.url || itemTypeLabel(item.item_type),
+        symbol: "item"
+      };
+    });
+    const folders = windowRole === "main" ? allPersonalFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ folder, title: folder.name, subtitle: "Personal Folder", symbol: "folder-symbol" })) : [];
+    const shared = windowRole === "main" ? allFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ shared: folder, title: folder.name, subtitle: "Shared Folder", symbol: "shield-symbol" })) : [];
+    const tags = windowRole === "main" ? sidebarMetrics.sortedTags.map(([tag]) => tag).filter((tag) => !query || tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: formatTag(tag), subtitle: "Tag", symbol: "tag-symbol" })) : [];
+    quickAccessResults = [...items, ...folders, ...shared, ...tags].slice(0, 30);
+    renderQuickAccessResultsList();
+  } catch (_error) {
+    // Preserve previous results on transient IPC failure.
+  }
+}
+
+function renderQuickAccess() {
+  const raw = byId("quick-access-search").value;
+  const query = (raw.startsWith(">") ? raw.slice(1) : raw).trim().toLocaleLowerCase();
+  const nowUnix = Math.floor(Date.now() / 1000);
+  if (raw.startsWith(">")) {
+    quickAccessResults = quickAccessCommands(query);
+    renderQuickAccessResultsList();
+    return;
+  }
+  if (pagedVaultMode) {
+    renderQuickAccessPaged(query, nowUnix);
+    return;
+  }
+  const orderedIndices = ensureCachedSortOrder();
+  const parsed = parseSearchQuery(query);
+  const items = [];
+  for (let pos = 0; pos < orderedIndices.length; pos += 1) {
+    const idx = orderedIndices[pos];
+    const item = allItems[idx];
+    if (item.trashed_at_unix != null) continue;
+    const expired = isItemExpired(item, nowUnix);
+    const score = parsed.hasQuery
+      ? scoreIndexedEntry(item, indexedEntries[idx], parsed, nowUnix, true)
+      : expired
+        ? -1
+        : (item.favorite ? 20 : 0);
+    if (score < 0) continue;
+    items.push({
+      item,
+      score,
+      expired,
+      title: item.title,
+      subtitle: item.subtitle || item.username || item.url || itemTypeLabel(item.item_type),
+      symbol: "item"
+    });
+    if (!parsed.hasQuery && items.length >= 60) break;
+  }
+  items.sort((left, right) => right.score - left.score);
+  const folders = windowRole === "main" ? allPersonalFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ folder, title: folder.name, subtitle: "Personal Folder", symbol: "folder-symbol" })) : [];
+  const shared = windowRole === "main" ? allFolders.filter((folder) => !query || folder.name.toLocaleLowerCase().includes(query)).map((folder) => ({ shared: folder, title: folder.name, subtitle: "Shared Folder", symbol: "shield-symbol" })) : [];
+  const tags = windowRole === "main" ? sidebarMetrics.sortedTags.map(([tag]) => tag).filter((tag) => !query || tag.toLocaleLowerCase().includes(query)).map((tag) => ({ tag, title: formatTag(tag), subtitle: "Tag", symbol: "tag-symbol" })) : [];
+  quickAccessResults = [...items.slice(0, 30), ...folders, ...shared, ...tags].slice(0, 30);
+  renderQuickAccessResultsList();
 }
 
 function openQuickAccess() {
@@ -6563,7 +7100,9 @@ async function dismissQuickAccessSurface() {
 async function syncAuxiliaryWindowSurface() {
   if (windowRole === "main" || sessionState !== "unlocked") return;
   if (windowRole === "mini-item") {
-    const targetId = miniItemTargetId || allItems.find((entry) => entry.trashed_at_unix == null)?.id || null;
+    const targetId = miniItemTargetId
+      || (pagedVaultMode ? pagedFirstActiveItemId : allItems.find((entry) => entry.trashed_at_unix == null)?.id)
+      || null;
     if (targetId) await openQuickAccessItemDetail(targetId);
     else openQuickAccess();
   } else if (windowRole === "quick-access") {
@@ -6735,7 +7274,9 @@ async function executeQuickAccess(action) {
     if (result.command === "lock_password") await lockWorkspace(true);
     return;
   }
-  const item = allItems.find((candidate) => candidate.id === result.item?.id && candidate.trashed_at_unix == null);
+  const item = pagedVaultMode
+    ? ((itemsById.get(result.item?.id) || result.item)?.trashed_at_unix == null ? (itemsById.get(result.item?.id) || result.item) : null)
+    : allItems.find((candidate) => candidate.id === result.item?.id && candidate.trashed_at_unix == null);
   if (!item) {
     renderQuickAccess();
     notify("That item is no longer active.", true);
@@ -7925,7 +8466,9 @@ byId("alias-custom-note").addEventListener("input", () => {
 });
 byId("item-list").addEventListener("scroll", () => {
   const list = byId("item-list");
-  if (filteredItems.length > VIRTUAL_LIST_THRESHOLD) {
+  if (pagedVaultMode) {
+    renderVirtualItemWindow(false);
+  } else if (filteredItems.length > VIRTUAL_LIST_THRESHOLD) {
     renderVirtualItemWindow(false);
   } else if (renderedItemCount < filteredItems.length && list.scrollTop + list.clientHeight >= list.scrollHeight - 360) {
     appendNextItemBatch();
@@ -8043,18 +8586,22 @@ byId("inspector-favorite").addEventListener("click", async () => {
     if (generation !== detailGeneration || currentItem?.id !== id || sessionState !== "unlocked") return;
     currentItem.favorite = favorite;
     if (response.revision) currentItem.revision = response.revision;
-    const existing = itemsById.get(id);
-    if (existing) {
-      upsertLocalItemSummary({
-        ...existing,
-        favorite,
-        revision: currentItem.revision
-      });
-    }
     byId("inspector-favorite").setAttribute("aria-pressed", String(favorite));
     byId("inspector-favorite").title = favorite ? "Remove from Favorites" : "Add to Favorites";
-    renderSidebar();
-    renderItems();
+    if (pagedVaultMode) {
+      await queryPagedVaultViewport({ includeSidebarMetrics: true, resetScroll: false });
+    } else {
+      const existing = itemsById.get(id);
+      if (existing) {
+        upsertLocalItemSummary({
+          ...existing,
+          favorite,
+          revision: currentItem.revision
+        });
+      }
+      renderSidebar();
+      renderItems();
+    }
     await syncGenerationAfterLocalMutation();
   } catch (error) { notify(friendlyError(error), true); }
 });
@@ -8381,7 +8928,7 @@ document.addEventListener("keydown", async (event) => {
   }
   if (mod && event.key.toLocaleLowerCase() === "k") { event.preventDefault(); activeModal === "quick-access-modal" ? closeModal() : openQuickAccess(); }
   else if (mod && event.key.toLocaleLowerCase() === "f") { event.preventDefault(); if (currentView !== "vault") setActiveScope("all"); byId("item-search").focus(); }
-  else if (event.key === "/" && !event.target.closest("input, textarea, select") && !activeModal) { event.preventDefault(); byId("item-search").focus(); }
+  else if (event.key === "/" && !event.target?.closest?.("input, textarea, select") && !activeModal) { event.preventDefault(); byId("item-search").focus(); }
   else if (mod && event.key.toLocaleLowerCase() === "n") { event.preventDefault(); newItem(); }
   else if (mod && event.key.toLocaleLowerCase() === "g") { event.preventDefault(); openGenerator(); }
   else if (mod && event.key.toLocaleLowerCase() === "e") { event.preventDefault(); editCurrentItem(); }
@@ -8399,12 +8946,47 @@ document.addEventListener("keydown", async (event) => {
     currentView === "vault" &&
     byId("item-form").hidden &&
     !activeModal &&
-    (!event.target.closest("input, textarea, select") || event.target === byId("item-search"))
+    (!event.target?.closest?.("input, textarea, select") || event.target === byId("item-search"))
   ) {
     event.preventDefault();
-    const selected = filteredItems.findIndex((item) => item.id === currentItem?.id);
-    const next = Math.max(0, Math.min(filteredItems.length - 1, selected + (event.key === "ArrowDown" ? 1 : -1)));
+    const delta = event.key === "ArrowDown" ? 1 : -1;
     const list = byId("item-list");
+    if (pagedVaultMode) {
+      if (pagedTotalMatched <= 0) return;
+      const baseIdx = typeof pagedSelectedIndex === "number" ? pagedSelectedIndex : -1;
+      const next = Math.max(0, Math.min(pagedTotalMatched - 1, baseIdx + delta));
+      if (list) {
+        const rowTop = next * VIRTUAL_ROW_PITCH_PX;
+        const rowBottom = rowTop + VIRTUAL_ROW_PITCH_PX;
+        const viewport = Math.max(360, Number(list.clientHeight) || 720);
+        const currentScroll = Math.max(0, Number(list.scrollTop) || 0);
+        if (rowTop < currentScroll) {
+          list.scrollTop = rowTop;
+        } else if (rowBottom > currentScroll + viewport) {
+          list.scrollTop = rowBottom - viewport;
+        }
+      }
+      if (!pagedWindowItems.has(next)) {
+        await queryPagedVaultViewport({
+          offset: Math.max(0, next - 40),
+          replaceWindow: false,
+          includeSidebarMetrics: false
+        });
+      } else {
+        renderVirtualItemWindow(true);
+      }
+      const targetId = pagedWindowItems.get(next)?.id
+        || (delta > 0 ? pagedNextItemId : pagedPrevItemId);
+      if (targetId) {
+        pagedSelectedIndex = next;
+        await selectItem(targetId);
+        document.querySelector(`[data-item-id="${targetId}"]`)?.focus({ preventScroll: true });
+        document.querySelector(`[data-item-id="${targetId}"]`)?.scrollIntoView?.({ block: "nearest" });
+      }
+      return;
+    }
+    const selected = filteredItems.findIndex((item) => item.id === currentItem?.id);
+    const next = Math.max(0, Math.min(filteredItems.length - 1, selected + delta));
     if (filteredItems.length > VIRTUAL_LIST_THRESHOLD && list) {
       const rowTop = next * VIRTUAL_ROW_PITCH_PX;
       const rowBottom = rowTop + VIRTUAL_ROW_PITCH_PX;
@@ -8489,12 +9071,99 @@ function commitTagInput() {
   renderTagChips(added);
 }
 
+async function populateItemLinkSelectPaged(select, selected, filterQuery) {
+  if (!select || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const seq = ++pagedItemLinkSeq;
+  try {
+    const response = await invoke("query_items", {
+      query: {
+        scope: { kind: "all" },
+        search_query: String(filterQuery || "").trim(),
+        sort_by: desktopPreferences.sort_by || "title_asc",
+        require_favorites: false,
+        require_totp: false,
+        require_files: false,
+        exclude_expired: false,
+        now_unix: Math.floor(Date.now() / 1000),
+        offset: 0,
+        limit: MAX_SELECT_ITEM_OPTIONS + 1,
+        selected_id: null,
+        include_sidebar_metrics: false
+      }
+    });
+    if (epoch !== workspaceEpoch || seq !== pagedItemLinkSeq || sessionState !== "unlocked" || select.isConnected === false) return;
+    clearChildren(select);
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "Select an item";
+    select.append(placeholder);
+    const page = response?.page;
+    const pageItems = Array.isArray(page?.items) ? page.items : [];
+    let totalMatches = Number(page?.total_matched || pageItems.length);
+    let matched = 0;
+    let includedSelected = !selected;
+    for (const item of pageItems) {
+      if (item.id === currentItem?.id) {
+        totalMatches = Math.max(0, totalMatches - 1);
+        continue;
+      }
+      itemsById.set(item.id, item);
+      if (matched < MAX_SELECT_ITEM_OPTIONS) {
+        const option = document.createElement("option");
+        option.value = item.id;
+        option.textContent = `${item.title}${item.subtitle ? ` (${item.subtitle})` : ""}`;
+        select.append(option);
+        matched += 1;
+        if (item.id === selected) includedSelected = true;
+      }
+    }
+    if (!includedSelected && selected) {
+      let selectedItem = itemsById.get(selected) || null;
+      if (!selectedItem) {
+        const sumResp = await invoke("get_item_summary", { id: selected }).catch(() => null);
+        if (epoch !== workspaceEpoch || seq !== pagedItemLinkSeq || sessionState !== "unlocked") return;
+        selectedItem = sumResp?.item || null;
+        if (selectedItem) itemsById.set(selectedItem.id, selectedItem);
+      }
+      const option = document.createElement("option");
+      option.value = selected;
+      option.textContent = selectedItem
+        ? `${selectedItem.title}${selectedItem.subtitle ? ` (${selectedItem.subtitle})` : ""}`
+        : "Previously linked item (unavailable)";
+      select.append(option);
+    }
+    if (totalMatches > MAX_SELECT_ITEM_OPTIONS) {
+      const hint = document.createElement("option");
+      hint.value = "";
+      hint.disabled = true;
+      hint.textContent = `Showing ${MAX_SELECT_ITEM_OPTIONS} of ${totalMatches} items — type to filter`;
+      select.append(hint);
+    }
+    select.value = selected;
+  } catch (_error) {
+    // Keep current options on transient error.
+  }
+}
+
 function populateItemLinkSelect(select, selected = "", filterQuery = "") {
   clearChildren(select);
   const placeholder = document.createElement("option");
   placeholder.value = "";
   placeholder.textContent = "Select an item";
   select.append(placeholder);
+  if (pagedVaultMode) {
+    if (selected) {
+      const existing = itemsById.get(selected);
+      const opt = document.createElement("option");
+      opt.value = selected;
+      opt.textContent = existing ? `${existing.title}${existing.subtitle ? ` (${existing.subtitle})` : ""}` : "Loading linked item…";
+      select.append(opt);
+      select.value = selected;
+    }
+    populateItemLinkSelectPaged(select, selected, filterQuery);
+    return;
+  }
   const orderedIndices = ensureCachedSortOrder();
   const query = String(filterQuery || "").trim().toLocaleLowerCase();
   let matched = 0;
@@ -8538,10 +9207,51 @@ function populateItemLinkSelect(select, selected = "", filterQuery = "") {
 }
 
 async function openLinkedItem(targetId) {
-  const target = itemsById.get(targetId) || allItems.find((item) => item.id === targetId);
+  let target = itemsById.get(targetId) || allItems.find((item) => item.id === targetId) || null;
+  if (!target && pagedVaultMode) {
+    const resp = await invoke("get_item_summary", { id: targetId }).catch(() => null);
+    target = resp?.item || null;
+    if (target) itemsById.set(target.id, target);
+  }
   if (!target) { notify("The linked item is no longer in this vault.", true); return; }
   setActiveScope(target.trashed_at_unix != null ? "trash" : "all");
   await selectItem(targetId);
+}
+
+function appendLinkedItemRow(list, target, linkLabel) {
+  const row = makeButton("", () => openLinkedItem(target.id), "linked-item-row");
+  row.append(itemAvatar(target.item_type, false, target));
+  const text = document.createElement("span");
+  const title = document.createElement("strong");
+  title.textContent = target.title;
+  const subtitle = document.createElement("small");
+  subtitle.textContent = target.subtitle || target.username || itemTypeLabel(target.item_type);
+  text.append(title, subtitle);
+  const label = document.createElement("span");
+  label.className = "link-label";
+  label.textContent = linkLabel;
+  row.append(text, label);
+  list.append(row);
+}
+
+async function renderLinkedItemsPaged(itemId, generation) {
+  const epoch = workspaceEpoch;
+  try {
+    const response = await invoke("get_linked_items", { id: itemId });
+    if (epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || currentItem?.id !== itemId) return;
+    const section = byId("linked-items-section");
+    const list = byId("linked-items-list");
+    clearChildren(list);
+    const links = Array.isArray(response?.links) ? response.links : [];
+    for (const edge of links) {
+      if (!edge?.item) continue;
+      itemsById.set(edge.item.id, edge.item);
+      appendLinkedItemRow(list, edge.item, edge.label);
+    }
+    section.hidden = list.children.length === 0;
+  } catch (_error) {
+    // Keep linked items section hidden on transient failure.
+  }
 }
 
 function renderLinkedItems() {
@@ -8549,6 +9259,11 @@ function renderLinkedItems() {
   const list = byId("linked-items-list");
   clearChildren(list);
   if (!currentItem) { section.hidden = true; return; }
+  if (pagedVaultMode) {
+    section.hidden = true;
+    renderLinkedItemsPaged(currentItem.id, detailGeneration);
+    return;
+  }
   const links = [];
   for (const field of currentItem.custom_fields || []) {
     if (field.kind === "item_link" && field.value) links.push({ targetId: field.value, label: field.label });
@@ -8556,24 +9271,12 @@ function renderLinkedItems() {
   for (const sourceId of incomingLinksById.get(currentItem.id) || []) {
     links.push({ targetId: sourceId, label: "Linked from" });
   }
-  section.hidden = links.length === 0;
   for (const link of links) {
     const target = itemsById.get(link.targetId);
     if (!target) continue;
-    const row = makeButton("", () => openLinkedItem(target.id), "linked-item-row");
-    row.append(itemAvatar(target.item_type, false, target));
-    const text = document.createElement("span");
-    const title = document.createElement("strong");
-    title.textContent = target.title;
-    const subtitle = document.createElement("small");
-    subtitle.textContent = target.subtitle || target.username || itemTypeLabel(target.item_type);
-    text.append(title, subtitle);
-    const label = document.createElement("span");
-    label.className = "link-label";
-    label.textContent = link.label;
-    row.append(text, label);
-    list.append(row);
+    appendLinkedItemRow(list, target, link.label);
   }
+  section.hidden = list.children.length === 0;
 }
 
 function closeInspectorMenu() {
@@ -8766,6 +9469,7 @@ async function run1PuxImport(dryRun) {
       notify("Dry run complete. Nothing has been written to your vault.");
     } else {
       closeModal();
+      await syncGenerationAfterLocalMutation();
       await refreshAll();
       notify(`Imported ${response.report.imported_items} item(s). Securely delete the plaintext .1pux export from Downloads and your system Trash.`);
     }
@@ -8847,6 +9551,7 @@ async function runKdbxImport(dryRun) {
       notify("Preview complete. Nothing has been written to your vault yet.");
     } else {
       closeModal();
+      await syncGenerationAfterLocalMutation();
       await refreshAll();
       notify(`Imported ${response.report.imported_items} item(s) from KeePassXC.`);
     }
@@ -8953,10 +9658,10 @@ async function refreshWorkspaceFromBackground() {
   const selectedId = currentItem?.id;
   try {
     await Promise.all([
-      refreshItems(),
+      refreshItems({ deferRender: true }),
       refreshFiles(),
-      refreshFolders(),
-      refreshPersonalFolders(),
+      refreshFolders({ deferRender: true }),
+      refreshPersonalFolders({ deferRender: true }),
       refreshIntegrationCapabilities()
     ]);
   } catch (error) {
@@ -8966,8 +9671,19 @@ async function refreshWorkspaceFromBackground() {
     return;
   }
   if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+  syncFolderNameCaches();
+  if (!pagedVaultMode) {
+    rebuildSearchIndex();
+  }
+  populateLocationSelects();
   if (!editing && selectedId && !byId("inspector-content").hidden) {
-    const summary = itemsById.get(selectedId) || allItems.find((entry) => entry.id === selectedId);
+    let summary = itemsById.get(selectedId) || allItems.find((entry) => entry.id === selectedId) || null;
+    if (!summary && pagedVaultMode) {
+      const sumResp = await invoke("get_item_summary", { id: selectedId }).catch(() => null);
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      summary = sumResp?.item || null;
+      if (summary) itemsById.set(summary.id, summary);
+    }
     const inMatchingScope = summary && ((activeScope.kind === "trash") === (summary.trashed_at_unix != null));
     if (!inMatchingScope) {
       scrubDetail();
@@ -8995,7 +9711,11 @@ async function refreshWorkspaceFromBackground() {
     }
   }
   renderSidebar();
-  renderItems();
+  if (pagedVaultMode) {
+    renderPagedVaultDom(true);
+  } else {
+    renderItems();
+  }
   if (currentView === "lookout") renderLookout();
 }
 

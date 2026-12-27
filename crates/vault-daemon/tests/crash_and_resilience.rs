@@ -32,8 +32,8 @@ use coyote_vault_daemon::{
     hardware::SystemHardwareProviderFactory,
     keychain::SimulatedKeychainProvider,
     protocol::{
-        BreachAuditPhase, CopySecretField, DaemonErrorKind, FactorCredentials, SensitiveString,
-        SessionState,
+        BreachAuditPhase, CopySecretField, CustomFieldInput, DaemonErrorKind, FactorCredentials,
+        ItemQueryParams, ItemQueryScope, SensitiveString, SessionState,
     },
     session::{ScreenLockState, SystemIdleProvider},
     sync_transport::{
@@ -2100,4 +2100,158 @@ fn capsule_rotation_abort_after_each_write_leaves_zero_untracked_orphans() {
         }
         peer_server.stop();
     }
+}
+
+#[test]
+fn paged_query_items_linked_edges_incremental_mutations_and_lock_scrub() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let mut server = DaemonServer::start(
+        fast_server_config(root),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = daemon_client(root);
+    let data_dir = root.join("data");
+    let keyfile = root.join("device.key");
+    let (_profile_id, _channel, _kit) = create_test_vault(&client, &data_dir, &keyfile, TEST_PASS);
+
+    let ssh_id = add_login_item(&client, "Bastion Key #2", "ops", "secret-2");
+    let app_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "Bastion Key #10".into(),
+            username: "deploy@github.com".into(),
+            password: SensitiveString::new("secret-10"),
+            item_type: ItemType::Login,
+            totp: Some(SensitiveString::new("JBSWY3DPEHPK3PXP")),
+            details: None,
+            custom_fields: vec![CustomFieldInput {
+                label: "Deploy Key".into(),
+                kind: coyote_vault_core::envelope::CustomFieldKind::ItemLink,
+                value: Some(SensitiveString::new(ssh_id.to_string())),
+                existing_index: None,
+            }],
+            url: Some("https://github.com/coyote".into()),
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: vec!["prod".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => panic!("expected ItemAdded"),
+    };
+
+    // 1. Natural title sorting ("#2" before "#10") + sidebar metrics + pagination
+    let mut q = ItemQueryParams::default();
+    q.scope = ItemQueryScope::All;
+    q.sort_by = "title_asc".into();
+    q.limit = 1;
+    q.offset = 0;
+    q.selected_id = Some(app_id);
+    q.include_sidebar_metrics = true;
+    match client
+        .request(&DaemonRequest::QueryItems { query: Box::new(q) })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => {
+            assert_eq!(page.total_matched, 2);
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].id, ssh_id);
+            assert_eq!(page.selected_index, Some(1));
+            assert_eq!(page.prev_item_id, Some(ssh_id));
+            let metrics = page.sidebar_metrics.as_ref().unwrap();
+            assert_eq!(metrics.active_count, 2);
+            assert_eq!(metrics.favorite_count, 0);
+        }
+        _ => panic!("expected QueriedItems"),
+    }
+
+    // 2. Bidirectional linked-item resolution (`GetLinkedItems`) + batch `GetItemSummaries`
+    match client
+        .request(&DaemonRequest::GetLinkedItems { id: ssh_id })
+        .unwrap()
+    {
+        DaemonResponse::LinkedItems { ref links } => {
+            assert_eq!(links.len(), 1);
+            assert!(links[0].incoming);
+            assert_eq!(links[0].item.id, app_id);
+        }
+        _ => panic!("expected LinkedItems"),
+    }
+    match client
+        .request(&DaemonRequest::GetItemSummaries {
+            ids: vec![app_id, ssh_id],
+        })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => assert_eq!(items.len(), 2),
+        _ => panic!("expected Items"),
+    }
+
+    // 3. Incremental O(1) favorite + trash + permanent delete update summary index immediately
+    client
+        .request(&DaemonRequest::SetItemFavorite {
+            id: app_id,
+            favorite: true,
+        })
+        .unwrap();
+    let mut fav_q = ItemQueryParams::default();
+    fav_q.scope = ItemQueryScope::Favorites;
+    fav_q.include_sidebar_metrics = true;
+    match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(fav_q),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => {
+            assert_eq!(page.total_matched, 1);
+            assert_eq!(page.items[0].id, app_id);
+            assert_eq!(page.sidebar_metrics.as_ref().unwrap().favorite_count, 1);
+        }
+        _ => panic!("expected QueriedItems"),
+    }
+
+    client
+        .request(&DaemonRequest::TrashItem { id: app_id })
+        .unwrap();
+    client
+        .request(&DaemonRequest::DeleteItem { id: ssh_id })
+        .unwrap();
+    let mut trash_q = ItemQueryParams::default();
+    trash_q.scope = ItemQueryScope::Trash;
+    trash_q.include_sidebar_metrics = true;
+    match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(trash_q),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => {
+            assert_eq!(page.total_matched, 1);
+            assert_eq!(page.items[0].id, app_id);
+            let metrics = page.sidebar_metrics.as_ref().unwrap();
+            assert_eq!(metrics.active_count, 0);
+            assert_eq!(metrics.trash_count, 1);
+        }
+        _ => panic!("expected QueriedItems"),
+    }
+
+    // 4. Locking drops and zeroizes `VaultSummaryIndex`; paged endpoints reject while locked
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    let locked_err = client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(ItemQueryParams::default()),
+        })
+        .err()
+        .expect("QueryItems must fail while locked");
+    assert!(matches!(
+        locked_err,
+        coyote_vault_core::VaultError::AuthenticationFailed
+    ));
+
+    server.stop();
 }

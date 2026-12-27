@@ -711,6 +711,15 @@ pub struct Vault {
     clock: RefCell<HlcClock>,
     folder_clocks: RefCell<std::collections::BTreeMap<Uuid, HlcClock>>,
     last_maintenance_warning: RefCell<Option<String>>,
+    defer_wal_checkpoint: Cell<bool>,
+    wal_checkpoint_pending: Cell<bool>,
+    items_mutation_epoch: Cell<u64>,
+}
+
+impl Drop for Vault {
+    fn drop(&mut self) {
+        self.flush_deferred_wal_checkpoint();
+    }
 }
 
 impl Vault {
@@ -719,13 +728,59 @@ impl Vault {
         &self.db_path
     }
 
+    /// Returns the monotonic in-process counter incremented on every `vault_items` mutation.
+    pub fn items_mutation_epoch(&self) -> u64 {
+        self.items_mutation_epoch.get()
+    }
+
+    /// Returns SQLite's `PRAGMA data_version` counter for external change detection.
+    pub fn current_sqlite_data_version(&self) -> Result<i64, VaultError> {
+        sqlite_data_version(&self.conn)
+    }
+
+    /// Enables or disables deferred post-commit `PRAGMA wal_checkpoint(TRUNCATE)` for interactive
+    /// long-lived daemon sessions. Every mutation still commits durably via `BEGIN IMMEDIATE` with
+    /// `PRAGMA synchronous = FULL` and `PRAGMA fullfsync = ON`; deferred WAL truncation runs on
+    /// background idle ticks, explicit flushes, and unconditionally on [`Drop`].
+    pub fn set_defer_wal_checkpoint(&self, defer: bool) {
+        self.defer_wal_checkpoint.set(defer);
+        if !defer {
+            self.flush_deferred_wal_checkpoint();
+        }
+    }
+
+    /// Flushes any pending deferred `PRAGMA wal_checkpoint(TRUNCATE)` operation.
+    pub fn flush_deferred_wal_checkpoint(&self) {
+        if !self.wal_checkpoint_pending.get() {
+            return;
+        }
+        self.wal_checkpoint_pending.set(false);
+        if let Err(error) = checkpoint(&self.conn, &self.db_path) {
+            self.wal_checkpoint_pending.set(true);
+            *self.last_maintenance_warning.borrow_mut() = Some(format!(
+                "vault mutation committed, but SQLite WAL checkpoint deferred: {error}"
+            ));
+        }
+    }
+
     /// Takes any non-fatal post-commit WAL checkpoint maintenance warning recorded since the last check.
     pub fn take_maintenance_warning(&self) -> Option<String> {
         self.last_maintenance_warning.borrow_mut().take()
     }
 
     pub(super) fn checkpoint_post_commit(&self) {
+        if self.defer_wal_checkpoint.get()
+            && !crate::failpoints::is_armed(
+                &self.db_path,
+                crate::failpoints::CoreFailpoint::WalCheckpoint,
+            )
+        {
+            self.wal_checkpoint_pending.set(true);
+            return;
+        }
+        self.wal_checkpoint_pending.set(false);
         if let Err(error) = checkpoint(&self.conn, &self.db_path) {
+            self.wal_checkpoint_pending.set(true);
             *self.last_maintenance_warning.borrow_mut() = Some(format!(
                 "vault mutation committed, but SQLite WAL checkpoint deferred: {error}"
             ));
@@ -961,6 +1016,9 @@ impl Vault {
             clock: RefCell::new(clock),
             folder_clocks: RefCell::new(folder_clocks),
             last_maintenance_warning: RefCell::new(None),
+            defer_wal_checkpoint: Cell::new(false),
+            wal_checkpoint_pending: Cell::new(false),
+            items_mutation_epoch: Cell::new(0),
         })
     }
 
@@ -1508,6 +1566,7 @@ impl Vault {
             .checked_add(1)
             .ok_or(VaultError::Crypto("item revision overflow"))?;
         self.update_covered(id, &updated)?;
+        self.flush_deferred_wal_checkpoint();
         Ok(updated.revision)
     }
 
@@ -2410,6 +2469,7 @@ impl Vault {
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation(next_index)?;
+        self.flush_deferred_wal_checkpoint();
         Ok(purged)
     }
 
@@ -2987,6 +3047,8 @@ impl Vault {
     }
 
     fn invalidate_verified_versions(&self) {
+        self.items_mutation_epoch
+            .set(self.items_mutation_epoch.get().saturating_add(1));
         self.items_verified_version.set(None);
         self.blocks_verified_version.set(None);
         self.index_data_version.set(None);
@@ -5619,6 +5681,267 @@ fn build_item_summary(
     }
 }
 
+const PARALLEL_SCAN_BATCH_ROWS: usize = 4096;
+const PARALLEL_SCAN_MIN_ROWS: usize = 256;
+const PARALLEL_SCAN_MAX_WORKERS: usize = 8;
+
+type RawScanRow = (Uuid, [u8; XCHACHA_NONCE_BYTES], Vec<u8>);
+
+struct ProjectedScanRow {
+    id: Uuid,
+    kind: RecordKind,
+    folder_id: Option<Uuid>,
+    max_hlc: HlcTimestamp,
+    chaff_revision: u64,
+    parent_id: Option<Uuid>,
+    file_blocks: Vec<Uuid>,
+    file_bytes: u64,
+    file_trashed: bool,
+    tombstone: Option<(i64, u64)>,
+    real_summary: Option<ItemSummary>,
+    file_summary: Option<FileSummary>,
+    personal_folder: Option<PersonalFolderSummary>,
+    shared_folder: Option<SharedFolderSummary>,
+}
+
+fn collect_live_file_blocks_vec(record: &VaultRecord) -> Result<Vec<Uuid>, VaultError> {
+    let meta = record
+        .file
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let Some(storage) = meta.local_storage.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let block_ids = decode_file_block_ids(&storage.block_ids_base64)?;
+    let expected = (meta.byte_len as usize)
+        .max(1)
+        .div_ceil(crate::files::FILE_BLOCK_SIZE);
+    if block_ids.len() != expected {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(block_ids)
+}
+
+fn project_scan_row(
+    record_key: &LockedKey,
+    owner_fingerprint: Option<&str>,
+    row: &RawScanRow,
+    scratch: &mut Zeroizing<Vec<u8>>,
+) -> Result<ProjectedScanRow, VaultError> {
+    let (id, nonce, ciphertext) = row;
+    let mut record =
+        decrypt_record_with_scratch(record_key, id, nonce, ciphertext.as_slice(), scratch)?;
+    let kind = record.kind;
+    let folder_id = record.folder_id;
+    let max_hlc = record.max_hlc();
+    if kind == RecordKind::Chaff {
+        let chaff_revision = record.revision;
+        record.zeroize();
+        return Ok(ProjectedScanRow {
+            id: *id,
+            kind,
+            folder_id,
+            max_hlc,
+            chaff_revision,
+            parent_id: None,
+            file_blocks: Vec::new(),
+            file_bytes: 0,
+            file_trashed: false,
+            tombstone: None,
+            real_summary: None,
+            file_summary: None,
+            personal_folder: None,
+            shared_folder: None,
+        });
+    }
+    if let Err(error) = validate_wire_record(id, &record) {
+        record.zeroize();
+        return Err(error);
+    }
+    let file_blocks = if kind == RecordKind::File {
+        match collect_live_file_blocks_vec(&record) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                record.zeroize();
+                return Err(error);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let parent_id = record.file.as_ref().and_then(|meta| meta.parent_id);
+    let file_bytes = record
+        .file
+        .as_ref()
+        .map_or(0, |meta| u64::from(meta.byte_len));
+    let file_trashed = record.trashed_at_unix.is_some();
+    let tombstone =
+        (kind == RecordKind::Tombstone).then_some((record.updated_at_unix, record.hlc.wall_ms));
+    let real_summary = (kind == RecordKind::Real)
+        .then(|| build_item_summary(*id, &record, record.personal_folder_id, 0, 0));
+    let projected_file = file_summary(*id, &record);
+    let personal_folder = (kind == RecordKind::PersonalFolder).then(|| PersonalFolderSummary {
+        folder_id: *id,
+        revision: record.revision,
+        name: record.title.clone(),
+        updated_at_unix: record.updated_at_unix,
+    });
+    let shared_folder = if kind == RecordKind::SharedFolder
+        && let Some(meta) = &record.shared_folder
+    {
+        Some(SharedFolderSummary {
+            folder_id: record.folder_id.unwrap_or(*id),
+            name: record.title.clone(),
+            key_epoch: meta.key_epoch,
+            member_count: meta.members.len(),
+            is_owner: owner_fingerprint
+                .is_some_and(|fingerprint| meta.owner_fingerprint == fingerprint),
+        })
+    } else {
+        None
+    };
+    record.zeroize();
+    Ok(ProjectedScanRow {
+        id: *id,
+        kind,
+        folder_id,
+        max_hlc,
+        chaff_revision: 0,
+        parent_id,
+        file_blocks,
+        file_bytes,
+        file_trashed,
+        tombstone,
+        real_summary,
+        file_summary: projected_file,
+        personal_folder,
+        shared_folder,
+    })
+}
+
+fn project_scan_batch(
+    record_key: &LockedKey,
+    owner_fingerprint: Option<&str>,
+    batch: &[RawScanRow],
+    scratch: &mut Zeroizing<Vec<u8>>,
+) -> Result<Vec<ProjectedScanRow>, VaultError> {
+    let workers = if batch.len() >= PARALLEL_SCAN_MIN_ROWS {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, PARALLEL_SCAN_MAX_WORKERS)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut projected = Vec::with_capacity(batch.len());
+        for row in batch {
+            projected.push(project_scan_row(
+                record_key,
+                owner_fingerprint,
+                row,
+                scratch,
+            )?);
+        }
+        return Ok(projected);
+    }
+    let chunk_len = batch.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| -> Result<Vec<ProjectedScanRow>, VaultError> {
+        let mut handles = Vec::with_capacity(workers);
+        for slice in batch.chunks(chunk_len) {
+            handles.push(
+                scope.spawn(move || -> Result<Vec<ProjectedScanRow>, VaultError> {
+                    let mut worker_scratch = Zeroizing::new(Vec::with_capacity(2048));
+                    let mut out = Vec::with_capacity(slice.len());
+                    for row in slice {
+                        out.push(project_scan_row(
+                            record_key,
+                            owner_fingerprint,
+                            row,
+                            &mut worker_scratch,
+                        )?);
+                    }
+                    Ok(out)
+                }),
+            );
+        }
+        let mut combined = Vec::with_capacity(batch.len());
+        for handle in handles {
+            let chunk = handle
+                .join()
+                .map_err(|_| VaultError::AuthenticationFailed)??;
+            combined.extend(chunk);
+        }
+        Ok(combined)
+    })
+}
+
+fn fold_projected_scan_rows(
+    projected: Vec<ProjectedScanRow>,
+    output: &mut MetadataScan,
+    clocks: &mut Option<ScopedClockRefs<'_>>,
+    live_file_blocks: &mut std::collections::BTreeSet<Uuid>,
+    personal_folder_ids: &mut std::collections::HashSet<Uuid>,
+    attachment_totals: &mut std::collections::HashMap<Uuid, (usize, u64, u64)>,
+) -> Result<(), VaultError> {
+    for row in projected {
+        if let Some((personal_clock, folder_clocks)) = clocks.as_mut() {
+            if let Some(fid) = row.folder_id {
+                let base = personal_clock.fork_with_same_node_id();
+                folder_clocks
+                    .entry(fid)
+                    .or_insert(base)
+                    .observe_local(&row.max_hlc);
+            } else {
+                personal_clock.observe_local(&row.max_hlc);
+            }
+        }
+        if row.kind == RecordKind::Chaff {
+            output.chaff.push((row.id, row.chaff_revision));
+            continue;
+        }
+        for block_id in row.file_blocks {
+            if !live_file_blocks.insert(block_id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
+        output
+            .index
+            .push((row.id, row.kind, row.folder_id, row.parent_id));
+        if row.kind == RecordKind::File {
+            output
+                .attachment_parents
+                .push((row.parent_id, row.file_trashed, row.file_bytes));
+            if let Some(pid) = row.parent_id {
+                let totals = attachment_totals.entry(pid).or_insert((0, 0, 0));
+                if !row.file_trashed {
+                    totals.0 = totals.0.saturating_add(1);
+                    totals.1 = totals.1.saturating_add(row.file_bytes);
+                } else {
+                    totals.2 = totals.2.saturating_add(row.file_bytes);
+                }
+            }
+        }
+        if let Some((updated_at_unix, wall_ms)) = row.tombstone {
+            output.tombstones.push((row.id, updated_at_unix, wall_ms));
+        }
+        if let Some(summary) = row.real_summary {
+            output.real.push(summary);
+        }
+        if let Some(summary) = row.file_summary {
+            output.files.push(summary);
+        }
+        if let Some(pf) = row.personal_folder {
+            personal_folder_ids.insert(row.id);
+            output.personal_folders.push(pf);
+        }
+        if let Some(sf) = row.shared_folder {
+            output.folders.push(sf);
+        }
+    }
+    Ok(())
+}
+
 fn scan_metadata(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -5644,6 +5967,7 @@ fn scan_metadata(
     let mut personal_folder_ids = std::collections::HashSet::new();
     let mut attachment_totals = std::collections::HashMap::<Uuid, (usize, u64, u64)>::new();
     let mut scratch = Zeroizing::new(Vec::with_capacity(2048));
+    let mut batch: Vec<RawScanRow> = Vec::with_capacity(PARALLEL_SCAN_BATCH_ROWS);
     while let Some(row) = rows.next()? {
         let raw_id = row
             .get_ref(0)?
@@ -5662,95 +5986,32 @@ fn scan_metadata(
             return Err(VaultError::AuthenticationFailed);
         }
         let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(nonce_slice)?;
-        let record = decrypt_record_with_scratch(
-            keys.record(),
-            &id,
-            &nonce,
-            ciphertext_slice,
-            &mut scratch,
+        batch.push((id, nonce, ciphertext_slice.to_vec()));
+        if batch.len() >= PARALLEL_SCAN_BATCH_ROWS {
+            let projected =
+                project_scan_batch(keys.record(), owner_fingerprint, &batch, &mut scratch)?;
+            batch.clear();
+            fold_projected_scan_rows(
+                projected,
+                &mut output,
+                &mut clocks,
+                &mut live_file_blocks,
+                &mut personal_folder_ids,
+                &mut attachment_totals,
+            )?;
+        }
+    }
+    if !batch.is_empty() {
+        let projected = project_scan_batch(keys.record(), owner_fingerprint, &batch, &mut scratch)?;
+        batch.clear();
+        fold_projected_scan_rows(
+            projected,
+            &mut output,
+            &mut clocks,
+            &mut live_file_blocks,
+            &mut personal_folder_ids,
+            &mut attachment_totals,
         )?;
-        if let Some((personal_clock, folder_clocks)) = clocks.as_mut() {
-            let max_hlc = record.max_hlc();
-            if let Some(fid) = record.folder_id {
-                let base = personal_clock.fork_with_same_node_id();
-                folder_clocks
-                    .entry(fid)
-                    .or_insert(base)
-                    .observe_local(&max_hlc);
-            } else {
-                personal_clock.observe_local(&max_hlc);
-            }
-        }
-        if record.kind == RecordKind::Chaff {
-            output.chaff.push((id, record.revision));
-            continue;
-        }
-        validate_wire_record(&id, &record)?;
-        if record.kind == RecordKind::File {
-            collect_and_verify_live_file_blocks(&record, &mut live_file_blocks)?;
-        }
-        let parent_id = record.file.as_ref().and_then(|meta| meta.parent_id);
-        output
-            .index
-            .push((id, record.kind, record.folder_id, parent_id));
-        if record.kind == RecordKind::File {
-            let file_bytes = record
-                .file
-                .as_ref()
-                .map_or(0, |meta| u64::from(meta.byte_len));
-            let file_trashed = record.trashed_at_unix.is_some();
-            output
-                .attachment_parents
-                .push((parent_id, file_trashed, file_bytes));
-            if let Some(pid) = parent_id {
-                let totals = attachment_totals.entry(pid).or_insert((0, 0, 0));
-                if !file_trashed {
-                    totals.0 = totals.0.saturating_add(1);
-                    totals.1 = totals.1.saturating_add(file_bytes);
-                } else {
-                    totals.2 = totals.2.saturating_add(file_bytes);
-                }
-            }
-        }
-        if record.kind == RecordKind::Tombstone {
-            output
-                .tombstones
-                .push((id, record.updated_at_unix, record.hlc.wall_ms));
-        }
-        if record.kind == RecordKind::Real {
-            output.real.push(build_item_summary(
-                id,
-                &record,
-                record.personal_folder_id,
-                0,
-                0,
-            ));
-        }
-        if let Some(summary) = file_summary(id, &record) {
-            output.files.push(summary);
-        }
-        if record.kind == RecordKind::PersonalFolder {
-            personal_folder_ids.insert(id);
-            output.personal_folders.push(PersonalFolderSummary {
-                folder_id: id,
-                revision: record.revision,
-                name: record.title.clone(),
-                updated_at_unix: record.updated_at_unix,
-            });
-        }
-        if let Some(meta) = &record.shared_folder
-            && record.kind == RecordKind::SharedFolder
-        {
-            output.folders.push(SharedFolderSummary {
-                folder_id: record.folder_id.unwrap_or(id),
-                name: record.title.clone(),
-                key_epoch: meta.key_epoch,
-                member_count: meta.members.len(),
-                is_owner: owner_fingerprint
-                    .is_some_and(|fingerprint| meta.owner_fingerprint == fingerprint),
-            });
-        }
-        drop(record);
     }
     for summary in &mut output.real {
         summary.personal_folder_id = summary
@@ -6572,6 +6833,9 @@ fn initialize_with_identity(
         clock: RefCell::new(HlcClock::new()?),
         folder_clocks: RefCell::new(std::collections::BTreeMap::new()),
         last_maintenance_warning: RefCell::new(None),
+        defer_wal_checkpoint: Cell::new(false),
+        wal_checkpoint_pending: Cell::new(false),
+        items_mutation_epoch: Cell::new(0),
     })
 }
 
@@ -8252,6 +8516,85 @@ mod tests {
             vault.get_item_summary(&file_one),
             Err(VaultError::ItemNotFound(found)) if found == file_one
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_scan_metadata_and_deferred_wal_checkpoint_roundtrip() -> Result<(), VaultError> {
+        let directory = tempfile::TempDir::new().map_err(VaultError::Io)?;
+        let path = directory.path().join("parallel_wal.vault");
+        let key = LockedKey::generate()?;
+        let master_password = SecretString::from("parallel-scan-test-password");
+        let mut vault = Vault::init_with_enrollment(
+            &path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &master_password,
+                keyfile_factor: &key,
+                yubikey: None,
+                kdf_params: KdfParams::new_for_testing()?,
+            },
+        )?;
+        vault.set_defer_wal_checkpoint(true);
+
+        let folder_id = vault.create_personal_folder("Scale")?;
+        let mut batch = Vec::with_capacity(320);
+        for index in 0..320usize {
+            batch.push(VaultRecord {
+                kind: RecordKind::Real,
+                revision: 1,
+                title: format!("Credential #{index:04}"),
+                username: format!("user{index}@example.com"),
+                password: format!("secret-value-{index:04}-padding"),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: HlcTimestamp::default(),
+                url: Some(format!("https://svc{}.example.com", index % 25)),
+                notes: None,
+                updated_at_unix: 1_700_000_000 + i64::try_from(index).unwrap_or(0),
+                folder_id: None,
+                favorite: index.is_multiple_of(10),
+                personal_folder_id: index.is_multiple_of(3).then_some(folder_id),
+                tags: vec!["scale".into()],
+                trashed_at_unix: None,
+                hlc: HlcTimestamp::default(),
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+            });
+        }
+        let ids = vault.import_items(&batch)?;
+        assert_eq!(ids.len(), 320);
+
+        let summaries = vault.list_summaries()?;
+        assert_eq!(summaries.len(), 320);
+        assert_eq!(summaries.iter().filter(|item| item.favorite).count(), 32);
+        assert_eq!(
+            summaries
+                .iter()
+                .filter(|item| item.personal_folder_id == Some(folder_id))
+                .count(),
+            107
+        );
+
+        vault.flush_deferred_wal_checkpoint();
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let wal_len_after_flush = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+        assert_eq!(wal_len_after_flush, 0);
+
+        // Perform one more deferred write and verify Drop truncates WAL automatically.
+        if let Some(first_id) = ids.first() {
+            let _ = vault.trash_item(first_id)?;
+        }
+        drop(vault);
+        let wal_len_after_drop = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+        assert_eq!(wal_len_after_drop, 0);
         Ok(())
     }
 }

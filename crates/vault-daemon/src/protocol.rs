@@ -482,6 +482,126 @@ pub struct ItemSummaryView {
     pub linked_item_ids: Vec<Uuid>,
 }
 
+/// Scope discriminator for paged [`DaemonRequest::QueryItems`] requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ItemQueryScope {
+    #[default]
+    All,
+    Favorites,
+    Trash,
+    Category {
+        #[zeroize(skip)]
+        item_type: ItemType,
+    },
+    Personal {
+        #[zeroize(skip)]
+        folder_id: Uuid,
+    },
+    Shared {
+        #[zeroize(skip)]
+        folder_id: Uuid,
+    },
+    Tag {
+        tag: String,
+    },
+}
+
+/// Parameters for a paged, pre-indexed search/filter/sort query executed inside `coyoted`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ItemQueryParams {
+    #[serde(default)]
+    pub scope: ItemQueryScope,
+    #[serde(default)]
+    pub search_query: String,
+    #[serde(default)]
+    pub sort_by: String,
+    #[serde(default)]
+    pub require_favorites: bool,
+    #[serde(default)]
+    pub require_totp: bool,
+    #[serde(default)]
+    pub require_files: bool,
+    #[serde(default)]
+    pub exclude_expired: bool,
+    #[serde(default)]
+    pub now_unix: i64,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub limit: usize,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub selected_id: Option<Uuid>,
+    #[serde(default)]
+    pub include_sidebar_metrics: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct CategoryCountView {
+    #[zeroize(skip)]
+    pub item_type: ItemType,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalFolderCountView {
+    #[zeroize(skip)]
+    pub folder_id: Uuid,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct TagCountView {
+    pub tag: String,
+    pub count: usize,
+}
+
+/// Pre-aggregated active/favorite/trash, category, personal-folder, and sorted-tag counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SidebarMetricsView {
+    pub active_count: usize,
+    pub favorite_count: usize,
+    pub trash_count: usize,
+    pub by_category: Vec<CategoryCountView>,
+    pub by_personal_folder: Vec<PersonalFolderCountView>,
+    pub sorted_tags: Vec<TagCountView>,
+}
+
+/// Paged viewport response from [`DaemonRequest::QueryItems`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ItemQueryPageView {
+    pub items: Vec<ItemSummaryView>,
+    pub offset: usize,
+    pub total_matched: usize,
+    pub scope_total: usize,
+    pub total_items: usize,
+    #[zeroize(skip)]
+    pub selected_index: Option<usize>,
+    #[zeroize(skip)]
+    pub prev_item_id: Option<Uuid>,
+    #[zeroize(skip)]
+    pub next_item_id: Option<Uuid>,
+    #[zeroize(skip)]
+    pub first_active_item_id: Option<Uuid>,
+    pub sidebar_metrics: Option<SidebarMetricsView>,
+}
+
+/// Resolved outgoing or incoming `CustomFieldKind::ItemLink` edge for the Detail Inspector.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedItemEdgeView {
+    pub label: String,
+    pub incoming: bool,
+    pub item: ItemSummaryView,
+}
+
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ItemView {
@@ -848,6 +968,15 @@ pub enum DaemonRequest {
     ListItems {
         folder_id: Option<Uuid>,
     },
+    QueryItems {
+        query: Box<ItemQueryParams>,
+    },
+    GetItemSummaries {
+        ids: Vec<Uuid>,
+    },
+    GetLinkedItems {
+        id: Uuid,
+    },
     GetItemSummary {
         id: Uuid,
     },
@@ -1198,6 +1327,12 @@ pub enum DaemonResponse {
     },
     Items {
         items: Vec<ItemSummaryView>,
+    },
+    QueriedItems {
+        page: Box<ItemQueryPageView>,
+    },
+    LinkedItems {
+        links: Vec<LinkedItemEdgeView>,
     },
     ItemSummary {
         item: Box<ItemSummaryView>,
@@ -1620,6 +1755,9 @@ impl Drop for DaemonRequest {
             Self::ImportKdbxFromPath { kdbx_password, .. } => {
                 kdbx_password.zeroize();
             }
+            Self::QueryItems { query } => {
+                query.zeroize();
+            }
             Self::Ping
             | Self::Status
             | Self::ListProfiles
@@ -1630,6 +1768,8 @@ impl Drop for DaemonRequest {
             | Self::SetSessionTimeouts { .. }
             | Self::Shutdown
             | Self::ListItems { .. }
+            | Self::GetItemSummaries { .. }
+            | Self::GetLinkedItems { .. }
             | Self::GetItemSummary { .. }
             | Self::GetItem { .. }
             | Self::DeleteItem { .. }
@@ -1715,6 +1855,8 @@ impl Drop for DaemonResponse {
                 zeroize_recipient(public_key);
             }
             Self::Items { items } => items.zeroize(),
+            Self::QueriedItems { page } => page.zeroize(),
+            Self::LinkedItems { links } => links.zeroize(),
             Self::ItemSummary { item } => item.zeroize(),
             Self::Item { item } => item.zeroize(),
             Self::Files { files } => files.zeroize(),

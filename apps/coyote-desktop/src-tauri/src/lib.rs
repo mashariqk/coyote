@@ -48,7 +48,8 @@ use coyote_vault_daemon::{
     profiles::{VaultProfileRegistry, path_overlaps_root, paths_equal},
     protocol::{
         CustomFieldInput, DaemonErrorKind, FactorCredentials, ItemDetailsInput, ItemDetailsView,
-        ItemType, ProviderMode, RandomAliasKind, RecipientKeyBundle, SensitiveString,
+        ItemQueryParams, ItemType, ProviderMode, RandomAliasKind, RecipientKeyBundle,
+        SensitiveString,
     },
 };
 #[cfg(target_os = "macos")]
@@ -1537,6 +1538,7 @@ if (!data.isNil() && data.length > 0) {
 const MACOS_WARM_PASTEBOARD_WORKER_SCRIPT: &str = r#"
 ObjC.import('Foundation');
 ObjC.import('AppKit');
+ObjC.import('stdlib');
 const stdin = $.NSFileHandle.fileHandleWithStandardInput;
 const stdout = $.NSFileHandle.fileHandleWithStandardOutput;
 const env = $.NSProcessInfo.processInfo.environment;
@@ -1553,12 +1555,16 @@ function readLineAscii() {
             pendingAscii = pendingAscii.slice(nl + 1);
             return line;
         }
-        const chunk = stdin.availableData;
-        if (chunk.isNil() || chunk.length === 0) {
-            if (pendingAscii.length === 0) return null;
-            const tail = pendingAscii;
+        let chunk;
+        try {
+            chunk = stdin.availableData;
+        } catch (_readErr) {
             pendingAscii = '';
-            return tail;
+            return null;
+        }
+        if (!chunk || chunk.isNil() || chunk.length === 0) {
+            pendingAscii = '';
+            return null;
         }
         const mutChunk = $.NSMutableData.dataWithData(chunk);
         const piece = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(mutChunk, $.NSISOLatin1StringEncoding));
@@ -1607,9 +1613,13 @@ while (true) {
     } catch (_err) {
         ok = false;
     }
-    stdout.writeData(ok ? okReply : errReply);
+    try {
+        stdout.writeData(ok ? okReply : errReply);
+    } catch (_writeErr) {
+        break;
+    }
 }
-'';
+$.exit(0);
 "#;
 
 #[cfg(target_os = "macos")]
@@ -1716,10 +1726,13 @@ impl MacosPasteboardWorker {
         self.execute(bytes, true)
     }
 
-    fn shutdown(mut self) {
+    fn terminate(&mut self) {
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.write_all(b"Q:\n");
             let _ = stdin.flush();
+        }
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
         }
         let deadline = std::time::Instant::now() + Duration::from_millis(150);
         loop {
@@ -1733,6 +1746,17 @@ impl MacosPasteboardWorker {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    fn shutdown(mut self) {
+        self.terminate();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosPasteboardWorker {
+    fn drop(&mut self) {
+        self.terminate();
     }
 }
 
@@ -3819,6 +3843,49 @@ fn list_items_impl(
     folder_id: Option<Uuid>,
 ) -> Result<DaemonResponse, String> {
     send(state, DaemonRequest::ListItems { folder_id })
+}
+
+#[tauri::command]
+async fn query_items(
+    state: State<'_, DesktopState>,
+    mut query: ItemQueryParams,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let raw_search = std::mem::take(&mut query.search_query);
+        query.search_query = single_line_text(raw_search, "search query", 4096, true)?;
+        if query.limit > 500 {
+            query.limit = 500;
+        }
+        send(
+            &state,
+            DaemonRequest::QueryItems {
+                query: Box::new(query),
+            },
+        )
+    })
+}
+
+#[tauri::command]
+async fn get_item_summaries(
+    state: State<'_, DesktopState>,
+    ids: Vec<Uuid>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        if ids.len() > 512 {
+            return Err("item summary batch exceeds 512 IDs".into());
+        }
+        send(&state, DaemonRequest::GetItemSummaries { ids })
+    })
+}
+
+#[tauri::command]
+async fn get_linked_items(
+    state: State<'_, DesktopState>,
+    id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::GetLinkedItems { id })
+    })
 }
 
 #[tauri::command]
@@ -6347,6 +6414,9 @@ pub fn run() -> Result<(), tauri::Error> {
             reverify_master_password,
             set_master_password_cadence,
             list_items,
+            query_items,
+            get_item_summaries,
+            get_linked_items,
             get_item_summary,
             get_item,
             add_item,
@@ -7299,6 +7369,19 @@ const transient = pb.dataForType('org.nspasteboard.TransientType');
         warm.execute_concealed(b"").unwrap();
         let warm_cleared = inspect();
         warm.shutdown();
+
+        // Verify implicit Drop without explicit `.shutdown()` reaps the osascript child cleanly.
+        let dropped_worker = super::MacosPasteboardWorker::spawn(Some(&name)).unwrap();
+        let dropped_pid = dropped_worker.child.id();
+        drop(dropped_worker);
+        let ps_check = std::process::Command::new("/bin/ps")
+            .args(["-p", &dropped_pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(
+            !ps_check.success(),
+            "dropped pasteboard worker must be reaped immediately"
+        );
 
         let release = r#"
 ObjC.import('AppKit');

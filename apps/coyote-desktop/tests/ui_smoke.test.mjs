@@ -1281,6 +1281,75 @@ function createTauriHarness(doc) {
   let clipboardGeneration = 0;
   let addedItemSeq = 0;
   const tauriEvents = new Map();
+  const mockTitleCollator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+  let mockIndexCache = { itemsRef: null, len: -1, firstTitle: "", sortedByMode: new Map(), metrics: null };
+
+  function ensureMockSummaryCache() {
+    if (
+      mockIndexCache.itemsRef === state.items &&
+      mockIndexCache.len === state.items.length &&
+      mockIndexCache.firstTitle === (state.items[0]?.title || "")
+    ) {
+      return mockIndexCache;
+    }
+    let activeCount = 0;
+    let favoriteCount = 0;
+    let trashCount = 0;
+    const byCat = new Map();
+    const byPf = new Map();
+    const tagMap = new Map();
+    for (const item of state.items) {
+      if (item.trashed_at_unix != null) {
+        trashCount += 1;
+        continue;
+      }
+      activeCount += 1;
+      if (item.favorite) favoriteCount += 1;
+      byCat.set(item.item_type, (byCat.get(item.item_type) || 0) + 1);
+      if (item.personal_folder_id) {
+        byPf.set(item.personal_folder_id, (byPf.get(item.personal_folder_id) || 0) + 1);
+      }
+      for (const tag of item.tags || []) {
+        tagMap.set(tag, (tagMap.get(tag) || 0) + 1);
+      }
+    }
+    const sortedTags = [...tagMap.entries()]
+      .sort(([a], [b]) => mockTitleCollator.compare(a, b))
+      .map(([tag, count]) => ({ tag, count }));
+    mockIndexCache = {
+      itemsRef: state.items,
+      len: state.items.length,
+      firstTitle: state.items[0]?.title || "",
+      sortedByMode: new Map(),
+      metrics: {
+        active_count: activeCount,
+        favorite_count: favoriteCount,
+        trash_count: trashCount,
+        by_category: [...byCat.entries()].map(([item_type, count]) => ({ item_type, count })),
+        by_personal_folder: [...byPf.entries()].map(([folder_id, count]) => ({ folder_id, count })),
+        sorted_tags: sortedTags,
+      },
+    };
+    return mockIndexCache;
+  }
+
+  function mockOrderedItems(sortMode) {
+    const cache = ensureMockSummaryCache();
+    const key = sortMode || "title_asc";
+    if (cache.sortedByMode.has(key)) return cache.sortedByMode.get(key);
+    const ordered = [...state.items].sort((a, b) => {
+      const titleCmp = () => mockTitleCollator.compare(a.title || "", b.title || "") || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      if (key === "trash_desc") return (b.trashed_at_unix || 0) - (a.trashed_at_unix || 0) || titleCmp();
+      if (key === "title_desc") return mockTitleCollator.compare(b.title || "", a.title || "") || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      if (key === "updated_desc") return (b.updated_at_unix || 0) - (a.updated_at_unix || 0) || titleCmp();
+      if (key === "updated_asc") return (a.updated_at_unix || 0) - (b.updated_at_unix || 0) || titleCmp();
+      if (key === "size_desc") return (b.total_size_bytes || 0) - (a.total_size_bytes || 0) || titleCmp();
+      if (key === "size_asc") return (a.total_size_bytes || 0) - (b.total_size_bytes || 0) || titleCmp();
+      return titleCmp();
+    });
+    cache.sortedByMode.set(key, ordered);
+    return ordered;
+  }
 
   async function invoke(cmd, args = {}) {
     calls.push({ cmd, args });
@@ -1480,6 +1549,114 @@ function createTauriHarness(doc) {
           return hook();
         }
         return { items: state.items.map((item) => ({ ...item })) };
+      case "query_items": {
+        if (state.pendingQueryItemsHook) {
+          const hook = state.pendingQueryItemsHook;
+          state.pendingQueryItemsHook = null;
+          return hook(args.query);
+        }
+        const q = args.query || {};
+        const scope = q.scope || { kind: "all" };
+        const wantTrash = scope.kind === "trash";
+        const sortMode = wantTrash ? "trash_desc" : q.sort_by || "title_asc";
+        const cache = ensureMockSummaryCache();
+        const ordered = mockOrderedItems(sortMode);
+        const firstActive = ordered.find((item) => item.trashed_at_unix == null)?.id || null;
+        const rawTokens = String(q.search_query || "")
+          .trim()
+          .toLowerCase()
+          .split(/\s+/)
+          .filter(Boolean);
+        const nowUnix = Number(q.now_unix || Math.floor(Date.now() / 1000));
+        const terms = [];
+        let reqTotp = Boolean(q.require_totp);
+        let reqFiles = Boolean(q.require_files);
+        let reqFav = Boolean(q.require_favorites);
+        let onlyExpired = false;
+        const tagFilters = [];
+        for (const tok of rawTokens) {
+          if (tok === "has:2fa" || tok === "has:totp") reqTotp = true;
+          else if (tok === "has:file" || tok === "has:files" || tok === "has:attachment") reqFiles = true;
+          else if (tok === "is:fav" || tok === "is:favorite" || tok === "is:starred") reqFav = true;
+          else if (tok === "is:expired") onlyExpired = true;
+          else if (tok.startsWith("tag:") && tok.length > 4) tagFilters.push(tok.slice(4).replace(/^#+/, ""));
+          else if (tok.startsWith("#") && tok.length > 1) tagFilters.push(tok.slice(1));
+          else terms.push(tok);
+        }
+        const matched = [];
+        for (const item of ordered) {
+          if (wantTrash !== (item.trashed_at_unix != null)) continue;
+          if (scope.kind === "favorites" && !item.favorite) continue;
+          if (scope.kind === "category" && item.item_type !== scope.item_type) continue;
+          if (scope.kind === "personal" && item.personal_folder_id !== scope.folder_id) continue;
+          if (scope.kind === "shared" && item.folder_id !== scope.folder_id) continue;
+          if (scope.kind === "tag" && !(item.tags || []).includes(scope.tag)) continue;
+          if (reqFav && !item.favorite) continue;
+          if (reqTotp && !item.has_totp) continue;
+          if (reqFiles && !(item.attachment_count > 0)) continue;
+          const expired = typeof item.expires_at_unix === "number" && item.expires_at_unix <= nowUnix;
+          if (onlyExpired && !expired) continue;
+          if (q.exclude_expired && !onlyExpired && expired) continue;
+          if (tagFilters.length > 0 && !tagFilters.every((tf) => (item.tags || []).some((t) => t.toLowerCase().includes(tf)))) {
+            continue;
+          }
+          if (terms.length > 0) {
+            const blob = `${item.title || ""} ${item.url || ""} ${item.username || ""} ${item.subtitle || ""} ${(item.tags || []).join(" ")} ${item.item_type || ""}`.toLowerCase();
+            if (!terms.every((term) => blob.includes(term))) continue;
+          }
+          matched.push(item);
+        }
+        const limit = Math.min(500, Math.max(1, Number(q.limit || 200)));
+        const offset = Math.min(matched.length, Math.max(0, Number(q.offset || 0)));
+        const slice = matched.slice(offset, offset + limit).map((item) => ({ ...item }));
+        let selectedIndex = null;
+        let prevItemId = null;
+        let nextItemId = null;
+        if (q.selected_id) {
+          const pos = matched.findIndex((item) => item.id === q.selected_id);
+          if (pos >= 0) {
+            selectedIndex = pos;
+            prevItemId = pos > 0 ? matched[pos - 1].id : null;
+            nextItemId = pos + 1 < matched.length ? matched[pos + 1].id : null;
+          }
+        }
+        return {
+          page: {
+            items: slice,
+            offset,
+            total_matched: matched.length,
+            scope_total: wantTrash ? cache.metrics.trash_count : cache.metrics.active_count,
+            total_items: state.items.length,
+            selected_index: selectedIndex,
+            prev_item_id: prevItemId,
+            next_item_id: nextItemId,
+            first_active_item_id: firstActive,
+            sidebar_metrics: q.include_sidebar_metrics ? cache.metrics : null,
+          },
+        };
+      }
+      case "get_item_summaries": {
+        const wanted = new Set(args.ids || []);
+        return {
+          items: state.items.filter((entry) => wanted.has(entry.id)).map((entry) => ({ ...entry })),
+        };
+      }
+      case "get_linked_items": {
+        const source = state.items.find((entry) => entry.id === args.id);
+        const links = [];
+        for (const field of source?.custom_fields || []) {
+          if (field.kind === "item_link" && field.value) {
+            const target = state.items.find((entry) => entry.id === field.value);
+            if (target) links.push({ label: field.label, incoming: false, item: { ...target } });
+          }
+        }
+        for (const candidate of state.items) {
+          if (candidate.id !== args.id && (candidate.linked_item_ids || []).includes(args.id)) {
+            links.push({ label: "Linked from", incoming: true, item: { ...candidate } });
+          }
+        }
+        return { links };
+      }
       case "get_item_summary": {
         const summary = state.items.find((entry) => entry.id === args.id);
         if (!summary) throw new Error("item not found");
@@ -4767,9 +4944,21 @@ test("https_default_prefix_all_site_icons_regenerate_sl_blur_autosave_advanced_a
   }
   harness.state.items = largeVaultItems;
   try {
+    const listItemsBefore50k = harness.calls.filter((c) => c.cmd === "list_items").length;
+    const queryItemsBefore50k = harness.calls.filter((c) => c.cmd === "query_items").length;
     harness.state.vaultGeneration += 1;
     window.dispatchEvent(new DomEvent("focus"));
     await harness.flushAsync();
+
+    // Verify 50k vault NEVER calls monolithic `list_items` — strictly paged `query_items` (<= 200 items/page)!
+    assert.equal(
+      harness.calls.filter((c) => c.cmd === "list_items").length,
+      listItemsBefore50k,
+      "50k vault must use paged query_items instead of transferring 50,000 items via list_items"
+    );
+    const initialQueryCalls = harness.calls.slice(queryItemsBefore50k).filter((c) => c.cmd === "query_items");
+    assert.ok(initialQueryCalls.length >= 1, "Expected paged query_items call on 50k vault refresh");
+    assert.ok(initialQueryCalls[0].args.query.limit <= 200);
 
     const listEl = byId("item-list");
     assert.equal(byId("all-count").textContent, "50000");
@@ -4779,11 +4968,12 @@ test("https_default_prefix_all_site_icons_regenerate_sl_blur_autosave_advanced_a
       `Virtualized 50k list must mount a small sliding window of DOM nodes, got ${listEl.children.length}`
     );
 
-    // Mid-vault virtualized scroll to item ~25,000 executes in < 50 ms with constant DOM size
+    // Mid-vault virtualized scroll to item ~25,000 fetches 200-item page and mounts <= 90 DOM nodes
     listEl.clientHeight = 720;
     listEl.scrollTop = 25000 * 60;
     const tScrollStart = performance.now();
     listEl.dispatchEvent(new DomEvent("scroll"));
+    await harness.flushAsync();
     const scrollElapsedMs = performance.now() - tScrollStart;
     assert.ok(scrollElapsedMs < 80, `50k virtual scroll took ${scrollElapsedMs.toFixed(1)} ms`);
     assert.ok(listEl.children.length <= 90);
@@ -4792,8 +4982,9 @@ test("https_default_prefix_all_site_icons_regenerate_sl_blur_autosave_advanced_a
       "Virtual window at scrollTop = 25000*60 must include Scale Credential 25000"
     );
 
-    // Selecting an item at 50k is O(1): zero list_items re-fetch and zero full-list DOM rebuild
+    // Selecting an item at 50k is O(1): zero list_items or query_items re-fetch and zero full-list DOM rebuild
     const listItemsBeforeSelect = harness.calls.filter((c) => c.cmd === "list_items").length;
+    const queryItemsBeforeSelect = harness.calls.filter((c) => c.cmd === "query_items").length;
     const targetRow = [...listEl.children].find((row) => row.textContent.includes("Scale Credential 25000"));
     const tSelectStart = performance.now();
     targetRow.click();
@@ -4801,21 +4992,41 @@ test("https_default_prefix_all_site_icons_regenerate_sl_blur_autosave_advanced_a
     const selectElapsedMs = performance.now() - tSelectStart;
     assert.ok(selectElapsedMs < 80, `50k selectItem took ${selectElapsedMs.toFixed(1)} ms`);
     assert.equal(harness.calls.filter((c) => c.cmd === "list_items").length, listItemsBeforeSelect);
+    assert.equal(harness.calls.filter((c) => c.cmd === "query_items").length, queryItemsBeforeSelect);
     assert.equal(byId("inspector-title").textContent, "Scale Credential 25000");
 
-    // Multi-term search across 50,000 items executes rapidly and accurately
+    // ArrowDown keyboard navigation advances smoothly to Scale Credential 25001 in paged mode
+    document.dispatchEvent(new DomEvent("keydown", { key: "ArrowDown" }));
+    await harness.flushAsync();
+    assert.equal(byId("inspector-title").textContent, "Scale Credential 25001");
+
+    // Multi-term search across 50,000 items executes rapidly and accurately via query_items
     const tSearchStart = performance.now();
     byId("item-search").value = "42424 acme-corp.io";
     byId("item-search").dispatchEvent(new DomEvent("input"));
+    await harness.flushAsync();
     const searchElapsedMs = performance.now() - tSearchStart;
     assert.ok(searchElapsedMs < 200, `50k multi-term search took ${searchElapsedMs.toFixed(1)} ms`);
     assert.equal(listEl.children.length, 1);
     assert.ok(listEl.children[0].textContent.includes("Scale Credential 42424"));
 
+    // Quick Access (`Mod+K`) searches 50k vault via paged `query_items` (`limit: 30`)
+    document.dispatchEvent(new DomEvent("keydown", { key: "k", metaKey: true }));
+    await harness.flushAsync();
+    assert.equal(byId("quick-access-modal").hidden, false);
+    byId("quick-access-search").value = "42424";
+    byId("quick-access-search").dispatchEvent(new DomEvent("input"));
+    await harness.flushAsync();
+    assert.ok(byId("quick-access-results").textContent.includes("Scale Credential 42424"));
+    byId("quick-access-close").click();
+    await harness.flushAsync();
+
     byId("clear-search").click();
+    await harness.flushAsync();
 
     // Files view #file-parent dropdown stays bounded to <= 202 options even with 50,000 active items!
     document.querySelector('[data-category="files"]').click();
+    await harness.flushAsync();
     assert.equal(byId("files-view").hidden, false);
     assert.equal(byId("file-parent-filter").hidden, false);
     assert.ok(
@@ -4824,7 +5035,13 @@ test("https_default_prefix_all_site_icons_regenerate_sl_blur_autosave_advanced_a
     );
     byId("file-parent-filter").value = "42424";
     byId("file-parent-filter").dispatchEvent(new DomEvent("input"));
+    await harness.flushAsync();
     assert.equal(byId("file-parent").options.length, 2);
+    assert.equal(
+      harness.calls.filter((c) => c.cmd === "list_items").length,
+      listItemsBefore50k,
+      "Zero list_items calls allowed throughout entire 50k workflow"
+    );
   } finally {
     harness.state.items = savedSmallItems;
     document.querySelector('[data-view="vault"][data-scope="all"]').click();

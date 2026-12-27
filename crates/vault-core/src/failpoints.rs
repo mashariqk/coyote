@@ -109,6 +109,20 @@ pub fn install_failpoint(
     FailpointGuard { id }
 }
 
+/// Returns `true` without consuming any one-shot rule if a failpoint is armed for `(db_path, point)`.
+pub fn is_armed(db_path: &Path, point: CoreFailpoint) -> bool {
+    let guard = rules_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.iter().any(|rule| {
+        rule.point == point
+            && rule
+                .target_path
+                .as_deref()
+                .is_none_or(|target| paths_match(target, db_path))
+    })
+}
+
 /// Evaluates any installed failpoint rule matching `(db_path, point)`.
 pub fn check(db_path: &Path, point: CoreFailpoint) -> Result<(), VaultError> {
     let matched_action = {

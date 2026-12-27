@@ -1633,17 +1633,41 @@ fn process_request_inner(
             Ok(DaemonResponse::Shutdown)
         }
         DaemonRequest::ListItems { folder_id } => {
-            let items = lock_session(inner)?.with_vault(now, |vault| {
-                Ok(vault
-                    .list_summaries()?
-                    .into_iter()
-                    .filter(|summary| {
-                        folder_id.is_none_or(|folder| summary.folder_id == Some(folder))
-                    })
-                    .map(item_summary_to_view)
-                    .collect())
-            })?;
+            let items = lock_session(inner)?
+                .with_summary_index(now, |_vault, index| Ok(index.list_all(folder_id)))?;
             Ok(DaemonResponse::Items { items })
+        }
+        DaemonRequest::QueryItems { ref query } => {
+            let page = lock_session(inner)?
+                .with_summary_index(now, |_vault, index| Ok(index.query(query)))?;
+            Ok(DaemonResponse::QueriedItems {
+                page: Box::new(page),
+            })
+        }
+        DaemonRequest::GetItemSummaries { ref ids } => {
+            if ids.len() > 4096 {
+                return Err(VaultError::Crypto("too many item summary IDs requested").into());
+            }
+            let items = lock_session(inner)?
+                .with_summary_index(now, |_vault, index| Ok(index.get_summaries(ids)))?;
+            Ok(DaemonResponse::Items { items })
+        }
+        DaemonRequest::GetLinkedItems { id } => {
+            let links = lock_session(inner)?.with_summary_index(now, |vault, index| {
+                let record = vault.get_item(&id)?;
+                let outgoing = record
+                    .custom_fields
+                    .iter()
+                    .filter(|field| field.kind == CustomFieldKind::ItemLink)
+                    .filter_map(|field| {
+                        Uuid::parse_str(&field.value)
+                            .ok()
+                            .map(|target_id| (target_id, field.label.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                Ok(index.get_linked_items(&id, &outgoing))
+            })?;
+            Ok(DaemonResponse::LinkedItems { links })
         }
         DaemonRequest::GetItemSummary { id } => {
             let item = lock_session(inner)?.with_vault(now, |vault| {
@@ -1755,6 +1779,9 @@ fn process_request_inner(
             record.personal_folder_id = personal_folder_id;
             record.tags = tags.clone();
             let id = lock_session(inner)?.with_vault_mut(now, |vault| vault.add_item(&record))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_items(&[id]);
+            }
             Ok(DaemonResponse::ItemAdded { id })
         }
         DaemonRequest::UpdateItem {
@@ -1830,10 +1857,16 @@ fn process_request_inner(
                 record.trashed_at_unix = existing.trashed_at_unix;
                 vault.update_item(&id, &record)
             })?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_items(&[id]);
+            }
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::DeleteItem { id } => {
             lock_session(inner)?.with_vault_mut(now, |vault| vault.delete_item(&id))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_removed_item(id);
+            }
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::GenerateTotp { id } => {
@@ -1883,6 +1916,9 @@ fn process_request_inner(
         DaemonRequest::ClearPasswordHistory { id } => {
             let revision = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.clear_password_history(&id))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_items(&[id]);
+            }
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::ListFiles {
@@ -1932,6 +1968,10 @@ fn process_request_inner(
                     bytes: &bytes,
                 })
             })?;
+            if let Ok(mut session) = lock_session(inner) {
+                let parents: Vec<Uuid> = parent_id.into_iter().collect();
+                session.sync_summary_index_items(&parents);
+            }
             Ok(DaemonResponse::FileAdded { id })
         }
         DaemonRequest::SaveFileToPath {
@@ -1975,8 +2015,8 @@ fn process_request_inner(
         } => {
             validate_filename(filename)?;
             validate_mime_type(mime_type)?;
-            let (existing_folder, effective_folder_id) =
-                lock_session(inner)?.with_vault(now, |vault| {
+            let (existing_folder, previous_parent, effective_folder_id) = lock_session(inner)?
+                .with_vault(now, |vault| {
                     let existing_file = vault.get_file_summary(&file_id)?;
                     let effective = if folder_id.is_none()
                         && let Some(parent) = parent_id
@@ -1985,7 +2025,7 @@ fn process_request_inner(
                     } else {
                         folder_id
                     };
-                    Ok((existing_file.folder_id, effective))
+                    Ok((existing_file.folder_id, existing_file.parent_id, effective))
                 })?;
             if existing_folder.is_none() && effective_folder_id.is_some() {
                 require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
@@ -2003,6 +2043,18 @@ fn process_request_inner(
                     },
                 )
             })?;
+            if let Ok(mut session) = lock_session(inner) {
+                let mut affected = Vec::new();
+                if let Some(prev) = previous_parent {
+                    affected.push(prev);
+                }
+                if let Some(curr) = parent_id
+                    && !affected.contains(&curr)
+                {
+                    affected.push(curr);
+                }
+                session.sync_summary_index_items(&affected);
+            }
             Ok(DaemonResponse::FileUpdated { revision })
         }
         DaemonRequest::ReplaceFileFromPath {
@@ -2019,19 +2071,36 @@ fn process_request_inner(
             }
             let input_path = validate_input(inner, input_path, now)?;
             let bytes = read_file_bounded(&input_path, MAX_FILE_BYTES as u64)?;
-            let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
-                vault.replace_file(
+            let (revision, parent_id) = lock_session(inner)?.with_vault_mut(now, |vault| {
+                let parent = vault.get_file_summary(&file_id)?.parent_id;
+                let rev = vault.replace_file(
                     &file_id,
                     &bytes,
                     filename.clone(),
                     mime_type.clone(),
                     current_unix_seconds()?,
-                )
+                )?;
+                Ok((rev, parent))
             })?;
+            if let Ok(mut session) = lock_session(inner) {
+                let parents: Vec<Uuid> = parent_id.into_iter().collect();
+                session.sync_summary_index_items(&parents);
+            }
             Ok(DaemonResponse::FileUpdated { revision })
         }
         DaemonRequest::DeleteFile { file_id } => {
-            lock_session(inner)?.with_vault_mut(now, |vault| vault.delete_file(&file_id))?;
+            let parent_id = lock_session(inner)?.with_vault_mut(now, |vault| {
+                let parent = vault
+                    .get_file_summary(&file_id)
+                    .ok()
+                    .and_then(|f| f.parent_id);
+                vault.delete_file(&file_id)?;
+                Ok(parent)
+            })?;
+            if let Ok(mut session) = lock_session(inner) {
+                let parents: Vec<Uuid> = parent_id.into_iter().collect();
+                session.sync_summary_index_items(&parents);
+            }
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::ListSlots => {
@@ -2139,6 +2208,9 @@ fn process_request_inner(
             validate_folder_name(name)?;
             let folder_id = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.create_shared_folder(name))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_folders(None);
+            }
             Ok(DaemonResponse::FolderCreated { folder_id })
         }
         DaemonRequest::InviteFolderMemberToPath {
@@ -2163,6 +2235,9 @@ fn process_request_inner(
             let invite: FolderInviteEnvelope = read_json_bounded(&input_path)?;
             let folder_id = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.accept_folder_invite(&invite))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_folders(None);
+            }
             Ok(DaemonResponse::FolderAccepted { folder_id })
         }
         DaemonRequest::RevokeFolderMemberToPath {
@@ -2255,6 +2330,9 @@ fn process_request_inner(
         DaemonRequest::CreatePersonalFolder { ref name } => {
             let folder_id = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.create_personal_folder(name))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_folders(None);
+            }
             Ok(DaemonResponse::PersonalFolderCreated { folder_id })
         }
         DaemonRequest::RenamePersonalFolder {
@@ -2263,11 +2341,17 @@ fn process_request_inner(
         } => {
             let revision = lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.rename_personal_folder(&folder_id, name))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_folders(None);
+            }
             Ok(DaemonResponse::PersonalFolderUpdated { revision })
         }
         DaemonRequest::DeletePersonalFolder { folder_id } => {
             lock_session(inner)?
                 .with_vault_mut(now, |vault| vault.delete_personal_folder(&folder_id))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_folders(Some(folder_id));
+            }
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::GenerateSshKey {
@@ -2415,21 +2499,47 @@ fn process_request_inner(
         DaemonRequest::TrashItem { id } => {
             let revision =
                 lock_session(inner)?.with_vault_mut(now, |vault| vault.trash_item(&id))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_items(&[id]);
+            }
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::RestoreItem { id } => {
             let revision =
                 lock_session(inner)?.with_vault_mut(now, |vault| vault.restore_item(&id))?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_items(&[id]);
+            }
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::TrashFile { file_id } => {
-            let revision =
-                lock_session(inner)?.with_vault_mut(now, |vault| vault.trash_file(&file_id))?;
+            let (revision, parent_id) = lock_session(inner)?.with_vault_mut(now, |vault| {
+                let parent = vault
+                    .get_file_summary(&file_id)
+                    .ok()
+                    .and_then(|f| f.parent_id);
+                let rev = vault.trash_file(&file_id)?;
+                Ok((rev, parent))
+            })?;
+            if let Ok(mut session) = lock_session(inner) {
+                let parents: Vec<Uuid> = parent_id.into_iter().collect();
+                session.sync_summary_index_items(&parents);
+            }
             Ok(DaemonResponse::FileUpdated { revision })
         }
         DaemonRequest::RestoreFile { file_id } => {
-            let revision =
-                lock_session(inner)?.with_vault_mut(now, |vault| vault.restore_file(&file_id))?;
+            let (revision, parent_id) = lock_session(inner)?.with_vault_mut(now, |vault| {
+                let parent = vault
+                    .get_file_summary(&file_id)
+                    .ok()
+                    .and_then(|f| f.parent_id);
+                let rev = vault.restore_file(&file_id)?;
+                Ok((rev, parent))
+            })?;
+            if let Ok(mut session) = lock_session(inner) {
+                let parents: Vec<Uuid> = parent_id.into_iter().collect();
+                session.sync_summary_index_items(&parents);
+            }
             Ok(DaemonResponse::FileUpdated { revision })
         }
         DaemonRequest::EmptyTrash => {
@@ -2445,6 +2555,9 @@ fn process_request_inner(
                 record.favorite = favorite;
                 vault.update_item(&id, &record)
             })?;
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_items(&[id]);
+            }
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::Import1PuxFromPath {
@@ -6506,6 +6619,14 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
     )?;
     retry_acknowledged_recovery_purge(inner, &data_dir);
     let _report = sync_pool(inner, &data_dir, true, Some(observed))?;
+    if !inner.outbound_dirty.load(Ordering::SeqCst)
+        && let Ok(mut session) = lock_session(inner)
+    {
+        let _ = session.with_vault_background(Instant::now(), |vault| {
+            vault.flush_deferred_wal_checkpoint();
+            Ok(())
+        });
+    }
 
     let applied_deltas = lock_session(inner)?
         .with_vault_background(Instant::now(), Vault::sync_applied_delta_count)?;
