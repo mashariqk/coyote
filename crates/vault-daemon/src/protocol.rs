@@ -586,6 +586,8 @@ pub enum ItemQueryScope {
     },
 }
 
+pub use crate::summary_index::MAX_QUERY_ITEMS_LIMIT;
+
 /// Parameters for a paged, pre-indexed search/filter/sort query executed inside `coyoted`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]

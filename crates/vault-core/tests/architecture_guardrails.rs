@@ -563,8 +563,19 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         "CYQ1 recovery code copies must use concealed copy_secret"
     );
     assert_eq!(
+        coyote_vault_core::sync::MAX_CHECKPOINT_BYTES,
+        384 * 1024 * 1024
+    );
+    assert_eq!(
         coyote_vault_core::sync::MAX_BATCH_REASSEMBLED_BYTES,
-        256 * 1024 * 1024
+        448 * 1024 * 1024
+    );
+    let envelope_source =
+        fs::read_to_string(root.join("crates/vault-core/src/envelope.rs")).unwrap();
+    assert!(
+        envelope_source.contains("impl Drop for VaultRecord")
+            && envelope_source.contains("self.zeroize();"),
+        "VaultRecord must implement Drop calling self.zeroize() so filtered or unwound plaintexts never linger on heap"
     );
     let profiles_source =
         fs::read_to_string(root.join("crates/vault-daemon/src/profiles.rs")).unwrap();

@@ -58,7 +58,7 @@ use crate::{
         is_valid_object_bytes_shape, max_cas_chunk_bytes,
         open_bootstrap_capsule_at_channel_with_bytes, open_cas_blob, open_personal_objects,
         random_object_id, seal_capsule_box, seal_capsule_object_with_bytes, seal_cas_blob,
-        seal_cas_chunks, seal_checkpoint, seal_delta_op, validate_and_observe_record_hlcs,
+        seal_cas_chunks, seal_checkpoint_owned, seal_delta_op, validate_and_observe_record_hlcs,
         verify_cas_file_hmac,
     },
 };
@@ -76,6 +76,142 @@ pub struct CloudSyncIsolatedMergeReport {
     pub report: CloudSyncMergeReport,
     pub rejected_object_ids: Vec<[u8; 16]>,
     pub deferred_object_ids: Vec<[u8; 16]>,
+}
+
+/// Snapshot of dirty personal vault records and CAS slices extracted quickly under `Session`'s
+/// mutex so CPU-heavy JSON serialization, `SHA-384` hashing, and `512 KiB` AEAD shard sealing can
+/// execute outside `Session`'s mutex under `sync_lock`.
+pub struct PreparedSyncDelta {
+    channel: SyncChannelSecrets,
+    op_id: [u8; 16],
+    emitted_hlc: crate::sync::HlcTimestamp,
+    candidate_ids: BTreeSet<Uuid>,
+    records: Vec<SyncRecord>,
+    files: Vec<FileSyncManifest>,
+    blobs: Vec<SealedCasBlob>,
+    record_hlcs: BTreeMap<Uuid, crate::sync::HlcTimestamp>,
+}
+
+impl Drop for PreparedSyncDelta {
+    /// Zeroizes channel secrets, operation identifiers, and all decrypted [`SyncRecord`] and
+    /// [`FileSyncManifest`] payloads if a prepared delta batch is dropped before sealing.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable [`PreparedSyncDelta`] leaving scope.
+    ///
+    /// # Returns
+    /// `()` after scrubbing all secret-bearing fields.
+    fn drop(&mut self) {
+        self.channel.zeroize();
+        self.op_id.zeroize();
+        self.emitted_hlc.zeroize();
+        for entry in &mut self.records {
+            entry.record.zeroize();
+        }
+        for entry in &mut self.files {
+            entry.record.zeroize();
+        }
+    }
+}
+
+impl PreparedSyncDelta {
+    /// Serializes, hashes, and seals this prepared delta snapshot into `<= 32 MiB` `0x02`
+    /// [`CloudSyncFrame`]s (adaptively halving the batch if serialized JSON exceeds
+    /// [`crate::sync::MAX_DELTA_OP_BYTES`]) without holding `Vault` or `Session` locks.
+    ///
+    /// # Arguments
+    /// * `self` - Owned [`PreparedSyncDelta`] snapshot captured by [`Vault::prepare_sync_delta_batch`].
+    ///
+    /// # Returns
+    /// [`SyncDeltaExport`] ready to write to `<data_dir>/<blind_channel_id>/` and commit via
+    /// [`Vault::commit_sync_delta`], or [`VaultError`] if sealing a single record still exceeds frame limits.
+    pub fn seal(mut self) -> Result<SyncDeltaExport, VaultError> {
+        let mut records = std::mem::take(&mut self.records);
+        let mut files = std::mem::take(&mut self.files);
+        let mut blobs = std::mem::take(&mut self.blobs);
+        let all_hlcs = std::mem::take(&mut self.record_hlcs);
+        let mut candidate_vec: Vec<Uuid> = self.candidate_ids.iter().copied().collect();
+        let mut batch_len = candidate_vec.len().max(1);
+        loop {
+            let active_ids: BTreeSet<Uuid> = candidate_vec
+                .get(..batch_len)
+                .ok_or(VaultError::Serialization)?
+                .iter()
+                .copied()
+                .collect();
+            let sub_records: Vec<SyncRecord> = if batch_len == candidate_vec.len() {
+                records.clone()
+            } else {
+                records
+                    .iter()
+                    .filter(|entry| active_ids.contains(&entry.id))
+                    .cloned()
+                    .collect()
+            };
+            let sub_files: Vec<FileSyncManifest> = if batch_len == candidate_vec.len() {
+                files.clone()
+            } else {
+                files
+                    .iter()
+                    .filter(|entry| active_ids.contains(&entry.file_id))
+                    .cloned()
+                    .collect()
+            };
+            let payload = SyncDeltaPayload {
+                op_id: self.op_id,
+                sync_epoch: self.channel.sync_epoch,
+                emitted_hlc: self.emitted_hlc,
+                device_metadata: SyncDeviceMetadata::default(),
+                notices: Vec::new(),
+                records: sub_records,
+                files: sub_files,
+            };
+            match seal_delta_op(&self.channel, &payload) {
+                Ok(frames) => {
+                    for entry in &mut records {
+                        entry.record.zeroize();
+                    }
+                    for entry in &mut files {
+                        entry.record.zeroize();
+                    }
+                    let referenced_blobs: BTreeSet<[u8; 16]> = payload
+                        .files
+                        .iter()
+                        .flat_map(|manifest| manifest.blob_ids.iter().copied())
+                        .collect();
+                    blobs.retain(|blob| referenced_blobs.contains(&blob.frame.id));
+                    let object_ids = frames.iter().map(|frame| frame.id).collect();
+                    let mut token_hlcs = BTreeMap::new();
+                    for id in &active_ids {
+                        let hlc = all_hlcs.get(id).copied().unwrap_or_default();
+                        token_hlcs.insert(*id, hlc);
+                    }
+                    candidate_vec.clear();
+                    return Ok(SyncDeltaExport {
+                        token: SyncCommitToken {
+                            frame_id: payload.op_id,
+                            object_ids,
+                            record_hlcs: token_hlcs,
+                        },
+                        frames,
+                        blobs,
+                    });
+                }
+                Err(_) if batch_len > 1 => {
+                    batch_len /= 2;
+                }
+                Err(error) => {
+                    for entry in &mut records {
+                        entry.record.zeroize();
+                    }
+                    for entry in &mut files {
+                        entry.record.zeroize();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
 }
 
 struct BootstrapContext<'a> {
@@ -1169,7 +1305,7 @@ impl Vault {
             }
             rows
         } else {
-            super::scan_items_filtered_inner(&self.conn, self.key_ring(), true)?.records
+            super::scan_items_filtered_inner(&self.conn, self.key_ring(), true)?.into_records()
         };
         let cutoff = current_unix_time()?.saturating_sub(TOMBSTONE_RETENTION_SECS);
         let mut records = Vec::new();
@@ -1212,16 +1348,17 @@ impl Vault {
         Ok((records, files, blobs, token_records))
     }
 
-    /// Exports pending dirty records and attachments into a bounded `0x02` delta group,
-    /// adaptively splitting oversized imports across multiple valid delta batches when needed.
+    /// Prepares a dirty record snapshot for outbound `0x02` delta sealing while holding `Vault`
+    /// only for fast primary-key SQLite reads (cleaning up vanished dirty IDs if needed), allowing
+    /// [`PreparedSyncDelta::seal`] and disk writes to run outside `Session`'s mutex.
     ///
     /// # Arguments
-    /// * `self` - Mutable unlocked [`Vault`] handle advancing its personal HLC clock for the emitted delta.
+    /// * `self` - Mutable unlocked [`Vault`] session handle.
     ///
     /// # Returns
-    /// `Ok(Some(SyncDeltaExport))` when dirty records remain to flush, `Ok(None)` when `dirty_record_ids`
-    /// is empty (or only referenced vanished records), or [`VaultError::UpdateRequired`] / [`VaultError`].
-    pub fn export_sync_delta(&mut self) -> Result<Option<SyncDeltaExport>, VaultError> {
+    /// `Ok(Some(PreparedSyncDelta))` when dirty records remain to flush, `Ok(None)` when clean,
+    /// or [`VaultError::UpdateRequired`] / [`VaultError`].
+    pub fn prepare_sync_delta_batch(&mut self) -> Result<Option<PreparedSyncDelta>, VaultError> {
         let state = self.sync_state()?;
         check_outbound_channel_writable(&state)?;
         if state.dirty_record_ids.is_empty() {
@@ -1236,7 +1373,7 @@ impl Vault {
                 .iter()
                 .copied()
                 .collect::<BTreeSet<_>>();
-            let (records, files, blobs, record_hlcs) =
+            let (mut records, mut files, blobs, record_hlcs) =
                 self.collect_export_records(Some(&candidate_ids), false, None)?;
             if record_hlcs.is_empty() {
                 if batch_len == dirty_vec.len() {
@@ -1258,42 +1395,41 @@ impl Vault {
             if records.len().saturating_add(files.len()) > crate::sync::MAX_SYNC_RECORDS_PER_FRAME
                 && batch_len > 1
             {
+                for entry in &mut records {
+                    entry.record.zeroize();
+                }
+                for entry in &mut files {
+                    entry.record.zeroize();
+                }
                 batch_len /= 2;
                 continue;
             }
-            let payload = SyncDeltaPayload {
+            return Ok(Some(PreparedSyncDelta {
+                channel: state.channel.clone(),
                 op_id: random_frame_id()?,
-                sync_epoch: state.channel.sync_epoch,
                 emitted_hlc: self.next_hlc_tick_scoped(None)?,
-                device_metadata: SyncDeviceMetadata::default(),
-                notices: Vec::new(),
+                candidate_ids,
                 records,
                 files,
-            };
-            match seal_delta_op(&state.channel, &payload) {
-                Ok(frames) => {
-                    let object_ids = frames.iter().map(|frame| frame.id).collect();
-                    let mut token_hlcs = record_hlcs;
-                    for candidate in &candidate_ids {
-                        token_hlcs.entry(*candidate).or_default();
-                    }
-                    return Ok(Some(SyncDeltaExport {
-                        token: SyncCommitToken {
-                            frame_id: payload.op_id,
-                            object_ids,
-                            record_hlcs: token_hlcs,
-                        },
-                        frames,
-                        blobs,
-                    }));
-                }
-                Err(_) if batch_len > 1 => {
-                    batch_len /= 2;
-                }
-                Err(error) => return Err(error),
-            }
+                blobs,
+                record_hlcs,
+            }));
         }
         Ok(None)
+    }
+
+    /// Collects and seals the next outbound `0x02` delta batch from `dirty_record_ids`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked [`Vault`] session handle.
+    ///
+    /// # Returns
+    /// `Ok(Some(SyncDeltaExport))` when dirty records remain to flush, `Ok(None)` when `dirty_record_ids`
+    /// is empty (or only referenced vanished records), or [`VaultError::UpdateRequired`] / [`VaultError`].
+    pub fn export_sync_delta(&mut self) -> Result<Option<SyncDeltaExport>, VaultError> {
+        self.prepare_sync_delta_batch()?
+            .map(PreparedSyncDelta::seal)
+            .transpose()
     }
 
     /// Exports a full-state `0x03` checkpoint recording `superseded_group_ids`.
@@ -1340,8 +1476,9 @@ impl Vault {
             .max()
             .unwrap_or_default()
             .max(state.last_checkpoint_hlc);
+        let checkpoint_id = random_frame_id()?;
         let payload = SyncCheckpointPayload {
-            checkpoint_id: random_frame_id()?,
+            checkpoint_id,
             sync_epoch: state.channel.sync_epoch,
             covered_up_to_hlc: covered,
             superseded_group_ids: superseded_group_ids.to_vec(),
@@ -1350,15 +1487,15 @@ impl Vault {
             records,
             files,
         };
-        let frames = seal_checkpoint(&state.channel, &payload)?;
+        let frames = seal_checkpoint_owned(&state.channel, payload)?;
         let object_ids = frames.iter().map(|frame| frame.id).collect();
         let export = SyncCheckpointExport {
             token: SyncCommitToken {
-                frame_id: payload.checkpoint_id,
+                frame_id: checkpoint_id,
                 object_ids,
                 record_hlcs,
             },
-            covered_up_to_hlc: payload.covered_up_to_hlc,
+            covered_up_to_hlc: covered,
             frames,
             blobs,
             superseded_group_ids: superseded_group_ids.to_vec(),

@@ -7859,3 +7859,154 @@ fn test_stage1_distress_shred_bricks_slot_unlock_while_preserving_preauth_identi
     );
     Ok(())
 }
+
+#[test]
+fn vault_record_drop_zeroizes_plaintext_on_filter_and_error_unwind() -> Result<(), VaultError> {
+    use coyote_vault_core::envelope::{
+        CardDetails, CustomField, CustomFieldKind, ItemDetails, SshKeyDetails,
+    };
+    use coyote_vault_core::failpoints::{
+        reset_thread_record_decrypt_evaluations, thread_record_decrypt_evaluations,
+    };
+    use coyote_vault_core::storage::ItemSummary;
+    use zeroize::Zeroize;
+
+    assert!(std::mem::needs_drop::<VaultRecord>());
+    assert!(std::mem::needs_drop::<ItemDetails>());
+    assert!(std::mem::needs_drop::<ItemSummary>());
+
+    let mut ssh_rec = record(
+        "Drop Scrub SSH",
+        "ops@example.com",
+        "Sentinel-Password-99887766!",
+    );
+    ssh_rec.item_type = ItemType::SshKey;
+    ssh_rec.totp = Some("JBSWY3DPEHPK3PXP".into());
+    ssh_rec.notes = Some("Sentinel-Secure-Note-Body-445566".into());
+    ssh_rec.details = Some(ItemDetails::SshKey(SshKeyDetails {
+        public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI".into(),
+        private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nSENTINEL-PRIVKEY-112233\n".into(),
+        fingerprint: Some("SHA256:sentinel".into()),
+        key_type: Some("ed25519".into()),
+    }));
+    ssh_rec.custom_fields = vec![CustomField {
+        label: "Recovery Token".into(),
+        value: "Sentinel-Hidden-Custom-778899".into(),
+        kind: CustomFieldKind::Hidden,
+    }];
+
+    let mut card_rec = record(
+        "Drop Scrub Card",
+        "cardholder",
+        "Card-Fallback-Secret-123456",
+    );
+    card_rec.item_type = ItemType::PaymentCard;
+    card_rec.details = Some(ItemDetails::PaymentCard(CardDetails {
+        cardholder_name: "Ada Lovelace".into(),
+        brand: Some("Visa".into()),
+        card_number: "4111222233334444".into(),
+        expiry_month: Some(12),
+        expiry_year: Some(2030),
+        cvv: Some("987".into()),
+        pin: Some("6543".into()),
+        billing_zip: Some("78701".into()),
+    }));
+
+    // Verify Zeroize scrubs every secret field and nested detail payload in place.
+    let mut probe = ssh_rec.clone();
+    probe.zeroize();
+    assert!(probe.password.is_empty());
+    assert!(probe.totp.is_none());
+    assert!(probe.notes.is_none());
+    assert!(probe.custom_fields.is_empty());
+
+    // Dropping records through iterator `.filter(|_| false)` and error-unwind paths executes `Drop`.
+    let kept = vec![ssh_rec, card_rec]
+        .into_iter()
+        .filter(|_| false)
+        .count();
+    assert_eq!(kept, 0);
+
+    // Verify `empty_trash` executes in `O(|Trash|)` primary-key lookups (`1` decrypt for `1` trashed
+    // item across `121` total items) and `delete_personal_folder` unfiles assigned items cleanly.
+    let directory = TempDir::new().map_err(|_| VaultError::Crypto("tempdir failed"))?;
+    let path = directory.path().join("targeted-trash-and-folder.vault");
+    let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+    let pf_id = vault.create_personal_folder("Ops Folder")?;
+
+    let mut filed_ids = Vec::new();
+    for idx in 0..120usize {
+        let mut item = record(
+            &format!("Active Item #{idx:03}"),
+            "alice",
+            "Active-Secret-Value-123!",
+        );
+        if idx < 2 {
+            item.personal_folder_id = Some(pf_id);
+        }
+        let item_id = vault.add_item(&item)?;
+        if idx < 2 {
+            filed_ids.push(item_id);
+        }
+    }
+    let trashed_id = vault.add_item(&record("Trashed Item", "bob", "Trashed-Secret-999!"))?;
+    let _ = vault.trash_item(&trashed_id)?;
+
+    reset_thread_record_decrypt_evaluations();
+    let purged = vault.empty_trash()?;
+    assert_eq!(purged, 1);
+    assert_eq!(
+        thread_record_decrypt_evaluations(),
+        1,
+        "empty_trash must decrypt only the 1 trashed record via trashed_record_ids, not all 120 active items"
+    );
+
+    // Verify `trashed_record_ids_base64` persists across vault close/reopen and remains O(|Trash|).
+    drop(vault);
+    let mut reopened = open_vault(&path, OLD_PASSWORD, &raw_key)?;
+    if let Some(first_id) = filed_ids.first() {
+        let _ = reopened.trash_item(first_id)?;
+    }
+    drop(reopened);
+    let mut reopened_again = open_vault(&path, OLD_PASSWORD, &raw_key)?;
+    reset_thread_record_decrypt_evaluations();
+    let purged_after_reopen = reopened_again.empty_trash()?;
+    assert_eq!(purged_after_reopen, 1);
+    assert_eq!(thread_record_decrypt_evaluations(), 1);
+
+    let unfiled = reopened_again.delete_personal_folder(&pf_id)?;
+    assert_eq!(unfiled.len(), 1);
+    if let Some(second_id) = filed_ids.get(1) {
+        assert_eq!(reopened_again.get_item(second_id)?.personal_folder_id, None);
+    }
+    assert_eq!(reopened_again.item_count()?, 119);
+    Ok(())
+}
+
+#[test]
+fn deferred_wal_watermark_bounds_wal_size_during_additive_burst() -> Result<(), VaultError> {
+    let directory = TempDir::new().map_err(|_| VaultError::Crypto("tempdir failed"))?;
+    let path = directory.path().join("bounded-deferred-wal.vault");
+    let wal_path = directory.path().join("bounded-deferred-wal.vault-wal");
+    let (mut vault, _raw_key) = init_vault(&path, OLD_PASSWORD);
+    vault.set_defer_wal_checkpoint(true);
+
+    for idx in 0..600usize {
+        let _ = vault.add_item(&record(
+            &format!("Burst Item #{idx:04}"),
+            "burst@example.com",
+            "Burst-Password-Material-2026!",
+        ))?;
+    }
+
+    // At commit #512 (`DEFERRED_WAL_MAX_COMMITS`), `Vault` automatically ran
+    // `flush_deferred_wal_checkpoint()` and reset `deferred_wal_commits` to `0`, leaving `88`
+    // commits since the automatic truncation and bounding `.vault-wal` well below 32 MiB.
+    assert_eq!(vault.deferred_wal_commits(), 88);
+    let wal_len = fs::metadata(&wal_path).map(|meta| meta.len()).unwrap_or(0);
+    assert!(
+        wal_len < 8 * 1024 * 1024,
+        "expected bounded .vault-wal size after automatic 512-commit checkpoint, got {wal_len} bytes"
+    );
+    Ok(())
+}

@@ -129,7 +129,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod sync_engine;
 
-pub use sync_engine::BootstrapOptions;
+pub use sync_engine::{BootstrapOptions, PreparedSyncDelta};
 
 use crate::{
     VaultError,
@@ -187,6 +187,10 @@ pub const MAX_UNLOCK_SLOTS: usize = 16;
 pub const CHAFF_BUCKET_QUANTUM: usize = 64;
 /// Minimum number of encrypted `RecordKind::Chaff` decoy rows maintained in `vault_items` (`16`).
 pub const MIN_CHAFF_RESERVE: usize = 16;
+/// Maximum consecutive deferred WAL commits permitted before automatic `wal_checkpoint(TRUNCATE)` (`512`).
+pub const DEFERRED_WAL_MAX_COMMITS: usize = 512;
+/// Byte ceiling (`32 MiB`) on `.vault-wal` size before deferred mode forces automatic WAL truncation.
+const DEFERRED_WAL_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// SQLite connection hardening and durability pragmas applied to every writable cache handle.
 const HARDENING_PRAGMAS: &str = "
@@ -569,9 +573,11 @@ const MAX_INDEX_PERSONAL_FOLDERS: usize = 16_384;
 const MAX_INDEX_FILES: usize = 65_536;
 /// Maximum aggregate number of shared-folder member record references tracked across all shared folders.
 const MAX_INDEX_SHARED_MEMBERS: usize = 262_144;
+/// Maximum number of trashed item and file UUIDs tracked in `InMemoryRuntimeIndex`.
+const MAX_INDEX_TRASHED_RECORDS: usize = crate::sync::MAX_CHECKPOINT_RECORDS;
 
 /// Hydrated in-memory structural index mirrored inside `DEK`-encrypted `SlotsManifest.runtime_index`
-/// for `O(1)` counts, point lookups, chaff selection, and HLC floor enforcement.
+/// for `O(1)` counts, point lookups, chaff selection, trash purging, and HLC floor enforcement.
 #[derive(Clone, Default)]
 pub(super) struct InMemoryRuntimeIndex {
     pub(super) non_chaff_rows: u32,
@@ -585,10 +591,11 @@ pub(super) struct InMemoryRuntimeIndex {
     pub(super) file_parents: std::collections::BTreeMap<Uuid, Option<Uuid>>,
     pub(super) shared_folder_members:
         std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
+    pub(super) trashed_record_ids: std::collections::BTreeSet<Uuid>,
 }
 
 impl Zeroize for InMemoryRuntimeIndex {
-    /// Scrubs all structural counters, HLC timestamps, chaff revisions, and folder/file maps in RAM.
+    /// Scrubs all structural counters, HLC timestamps, chaff revisions, and folder/file/trash maps in RAM.
     ///
     /// # Arguments
     /// * `self` - Mutable runtime index whose counters, clocks, and collections will be cleared.
@@ -611,6 +618,7 @@ impl Zeroize for InMemoryRuntimeIndex {
         self.personal_folder_ids.clear();
         self.file_parents.clear();
         self.shared_folder_members.clear();
+        self.trashed_record_ids.clear();
     }
 }
 
@@ -805,6 +813,10 @@ impl InMemoryRuntimeIndex {
             }
             shared_folder_members.insert(*folder_id, members);
         }
+        let trashed_record_ids = decode_uuid_set_base64(
+            &persisted.trashed_record_ids_base64,
+            MAX_INDEX_TRASHED_RECORDS,
+        )?;
         let index = Self {
             non_chaff_rows: persisted.non_chaff_rows,
             total_real_items: persisted.total_real_items,
@@ -816,6 +828,7 @@ impl InMemoryRuntimeIndex {
             personal_folder_ids,
             file_parents,
             shared_folder_members,
+            trashed_record_ids,
         };
         let total = index.total_rows()? as usize;
         let min_structural = index
@@ -824,10 +837,28 @@ impl InMemoryRuntimeIndex {
             .saturating_add(index.personal_folder_ids.len())
             .saturating_add(index.file_parents.len())
             .saturating_add(index.total_real_items as usize);
+        let trashed_real = index
+            .total_real_items
+            .saturating_sub(index.active_real_items) as usize;
+        let trashed_non_files = index
+            .trashed_record_ids
+            .iter()
+            .filter(|id| !index.file_parents.contains_key(id))
+            .count();
+        let trashed_valid = if persisted.trashed_record_ids_base64.is_empty() && trashed_real > 0 {
+            // Unpopulated trash set on a pre-existing vault before first trash refresh.
+            true
+        } else {
+            trashed_non_files == trashed_real
+                && !index.trashed_record_ids.iter().any(|id| {
+                    index.shared_folder_ids.contains(id) || index.personal_folder_ids.contains(id)
+                })
+        };
         if total == 0
             || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM)
             || index.active_real_items > index.total_real_items
             || (index.non_chaff_rows as usize) < min_structural
+            || !trashed_valid
             || index
                 .shared_folder_ids
                 .iter()
@@ -837,6 +868,10 @@ impl InMemoryRuntimeIndex {
                 .iter()
                 .any(|id| seen_chaff.contains(id))
             || index.file_parents.keys().any(|id| seen_chaff.contains(id))
+            || index
+                .trashed_record_ids
+                .iter()
+                .any(|id| seen_chaff.contains(id))
         {
             return Err(VaultError::AuthenticationFailed);
         }
@@ -902,6 +937,7 @@ impl InMemoryRuntimeIndex {
             personal_folder_ids_base64: encode_uuid_set_base64(&self.personal_folder_ids),
             file_parents_base64: STANDARD_NO_PAD.encode(files_raw.as_slice()),
             shared_folder_members_base64,
+            trashed_record_ids_base64: encode_uuid_set_base64(&self.trashed_record_ids),
         })
     }
 
@@ -942,6 +978,8 @@ impl InMemoryRuntimeIndex {
                             .active_real_items
                             .checked_sub(1)
                             .ok_or(VaultError::AuthenticationFailed)?;
+                    } else {
+                        self.trashed_record_ids.remove(&id);
                     }
                 }
                 RecordKind::SharedFolder => {
@@ -952,6 +990,9 @@ impl InMemoryRuntimeIndex {
                 }
                 RecordKind::File => {
                     self.file_parents.remove(&id);
+                    if prev.trashed_at_unix.is_some() {
+                        self.trashed_record_ids.remove(&id);
+                    }
                 }
                 RecordKind::Tombstone | RecordKind::IntegrationSettings => {}
                 RecordKind::Chaff => return Err(VaultError::AuthenticationFailed),
@@ -994,6 +1035,8 @@ impl InMemoryRuntimeIndex {
                             .active_real_items
                             .checked_add(1)
                             .ok_or(VaultError::Crypto("item count overflow"))?;
+                    } else {
+                        self.trashed_record_ids.insert(id);
                     }
                 }
                 RecordKind::SharedFolder => {
@@ -1005,6 +1048,9 @@ impl InMemoryRuntimeIndex {
                 RecordKind::File => {
                     let parent_id = curr.file.as_ref().and_then(|meta| meta.parent_id);
                     self.file_parents.insert(id, parent_id);
+                    if curr.trashed_at_unix.is_some() {
+                        self.trashed_record_ids.insert(id);
+                    }
                 }
                 RecordKind::Tombstone | RecordKind::IntegrationSettings => {}
                 RecordKind::Chaff => return Err(VaultError::AuthenticationFailed),
@@ -1022,6 +1068,22 @@ impl InMemoryRuntimeIndex {
     }
 }
 
+/// Nonce- and `data_version`-bound cached [`SlotsManifest`] state avoiding redundant AEAD
+/// decryption, JSON deserialization, and `SELECT COUNT(*) FROM vault_items` scans across
+/// consecutive same-connection mutations, zeroized automatically when dropped or invalidated.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+struct CachedManifestState {
+    #[zeroize(skip)]
+    data_version: i64,
+    #[zeroize(skip)]
+    manifest_salt: [u8; 32],
+    #[zeroize(skip)]
+    manifest_nonce: [u8; 12],
+    #[zeroize(skip)]
+    slots_hash: [u8; 48],
+    manifest: SlotsManifest,
+}
+
 /// Authenticated handle to an unlocked local `.vault` SQLite cache holding page-locked `DEK`,
 /// `BLAKE3` `SessionSubkeys`, hybrid `X25519` + `ML-KEM-1024` identity keys, `O(1)` runtime index,
 /// and scoped HLC clocks.
@@ -1035,6 +1097,7 @@ pub struct Vault {
     unlocked_via_slot_id: Uuid,
     unlocked_slot_requires_keyfile: bool,
     runtime_index: RefCell<InMemoryRuntimeIndex>,
+    manifest_cache: RefCell<Option<CachedManifestState>>,
     index_data_version: Cell<Option<i64>>,
     items_verified_version: Cell<Option<i64>>,
     blocks_verified_version: Cell<Option<i64>>,
@@ -1043,6 +1106,7 @@ pub struct Vault {
     last_maintenance_warning: RefCell<Option<String>>,
     defer_wal_checkpoint: Cell<bool>,
     wal_checkpoint_pending: Cell<bool>,
+    deferred_wal_commits: Cell<usize>,
     items_mutation_epoch: Cell<u64>,
 }
 
@@ -1112,8 +1176,9 @@ impl Vault {
         }
     }
 
-    /// Flushes any pending deferred `PRAGMA wal_checkpoint(TRUNCATE)` operation, recording a
-    /// non-fatal maintenance warning if an external reader temporarily blocks WAL truncation.
+    /// Flushes any pending deferred `PRAGMA wal_checkpoint(TRUNCATE)` operation, resetting
+    /// `deferred_wal_commits` on success or recording a non-fatal maintenance warning if an
+    /// external reader temporarily blocks WAL truncation.
     ///
     /// # Arguments
     /// * `self` - Unlocked `Vault` session handle.
@@ -1121,16 +1186,48 @@ impl Vault {
     /// # Returns
     /// `()` after running `PRAGMA wal_checkpoint(TRUNCATE)` if a deferred checkpoint was pending.
     pub fn flush_deferred_wal_checkpoint(&self) {
-        if !self.wal_checkpoint_pending.get() {
+        if !self.wal_checkpoint_pending.get() && self.deferred_wal_commits.get() == 0 {
             return;
         }
         self.wal_checkpoint_pending.set(false);
-        if let Err(error) = checkpoint(&self.conn, &self.db_path) {
-            self.wal_checkpoint_pending.set(true);
-            *self.last_maintenance_warning.borrow_mut() = Some(format!(
-                "vault mutation committed, but SQLite WAL checkpoint deferred: {error}"
-            ));
+        match checkpoint(&self.conn, &self.db_path) {
+            Ok(()) => {
+                self.deferred_wal_commits.set(0);
+            }
+            Err(error) => {
+                self.wal_checkpoint_pending.set(true);
+                *self.last_maintenance_warning.borrow_mut() = Some(format!(
+                    "vault mutation committed, but SQLite WAL checkpoint deferred: {error}"
+                ));
+            }
         }
+    }
+
+    /// Returns the number of consecutive local SQLite commits accumulated since the last completed
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` while deferred WAL checkpoint mode is enabled.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Current `usize` count of deferred WAL commits (`0` immediately after a successful checkpoint).
+    pub fn deferred_wal_commits(&self) -> usize {
+        self.deferred_wal_commits.get()
+    }
+
+    /// Checks whether the companion `<db_path>-wal` write-ahead log on disk has reached or exceeded
+    /// `DEFERRED_WAL_MAX_BYTES` (`32 MiB`).
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `true` if `<db_path>-wal` exists and its length is `>= 32 MiB`; `false` otherwise.
+    fn wal_exceeds_byte_budget(&self) -> bool {
+        let mut wal_os = self.db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        std::fs::metadata(PathBuf::from(wal_os))
+            .is_ok_and(|meta| meta.len() >= DEFERRED_WAL_MAX_BYTES)
     }
 
     /// Takes any non-fatal post-commit WAL checkpoint maintenance warning recorded since the last check.
@@ -1144,9 +1241,9 @@ impl Vault {
         self.last_maintenance_warning.borrow_mut().take()
     }
 
-    /// Executes post-commit WAL maintenance, either marking `wal_checkpoint_pending` when deferred
-    /// mode is active (and no `WalCheckpoint` failpoint is armed) or running
-    /// `PRAGMA wal_checkpoint(TRUNCATE)` immediately.
+    /// Executes post-commit WAL maintenance, either incrementing `deferred_wal_commits` when
+    /// deferred mode is active (automatically flushing at `DEFERRED_WAL_MAX_COMMITS` or `32 MiB`
+    /// `.vault-wal`) or running `PRAGMA wal_checkpoint(TRUNCATE)` immediately.
     ///
     /// # Arguments
     /// * `self` - Unlocked `Vault` session handle following a committed SQLite transaction.
@@ -1160,15 +1257,27 @@ impl Vault {
                 crate::failpoints::CoreFailpoint::WalCheckpoint,
             )
         {
+            let next_commits = self.deferred_wal_commits.get().saturating_add(1);
+            self.deferred_wal_commits.set(next_commits);
             self.wal_checkpoint_pending.set(true);
+            if next_commits >= DEFERRED_WAL_MAX_COMMITS
+                || (next_commits.is_multiple_of(16) && self.wal_exceeds_byte_budget())
+            {
+                self.flush_deferred_wal_checkpoint();
+            }
             return;
         }
         self.wal_checkpoint_pending.set(false);
-        if let Err(error) = checkpoint(&self.conn, &self.db_path) {
-            self.wal_checkpoint_pending.set(true);
-            *self.last_maintenance_warning.borrow_mut() = Some(format!(
-                "vault mutation committed, but SQLite WAL checkpoint deferred: {error}"
-            ));
+        match checkpoint(&self.conn, &self.db_path) {
+            Ok(()) => {
+                self.deferred_wal_commits.set(0);
+            }
+            Err(error) => {
+                self.wal_checkpoint_pending.set(true);
+                *self.last_maintenance_warning.borrow_mut() = Some(format!(
+                    "vault mutation committed, but SQLite WAL checkpoint deferred: {error}"
+                ));
+            }
         }
     }
 
@@ -1503,6 +1612,14 @@ impl Vault {
             fc.observe_local(floor);
             folder_clocks.insert(*fid, fc);
         }
+        let initial_slots_hash = slots_sha384(&slots);
+        let initial_cache = CachedManifestState {
+            data_version,
+            manifest_salt: header.slots_manifest.salt,
+            manifest_nonce: header.slots_manifest.nonce,
+            slots_hash: initial_slots_hash,
+            manifest,
+        };
         Ok(Self {
             db_path: path.to_path_buf(),
             conn,
@@ -1513,6 +1630,7 @@ impl Vault {
             unlocked_via_slot_id: slot_id,
             unlocked_slot_requires_keyfile,
             runtime_index: RefCell::new(runtime_index),
+            manifest_cache: RefCell::new(Some(initial_cache)),
             index_data_version: Cell::new(Some(data_version)),
             items_verified_version: Cell::new(None),
             blocks_verified_version: Cell::new(Some(data_version)),
@@ -1521,6 +1639,7 @@ impl Vault {
             last_maintenance_warning: RefCell::new(None),
             defer_wal_checkpoint: Cell::new(false),
             wal_checkpoint_pending: Cell::new(false),
+            deferred_wal_commits: Cell::new(0),
             items_mutation_epoch: Cell::new(0),
         })
     }
@@ -1639,7 +1758,7 @@ impl Vault {
             records,
             files,
         };
-        let frames = crate::sync::seal_checkpoint(&state.channel, &payload)?;
+        let frames = crate::sync::seal_checkpoint_owned(&state.channel, payload)?;
         let object_ids: Vec<[u8; 16]> = frames.iter().map(|frame| frame.id).collect();
         state.applied_op_ids.insert(checkpoint_id);
         state.applied_op_ids.extend(object_ids.iter().copied());
@@ -1902,13 +2021,17 @@ impl Vault {
         self.validate_personal_folder_id(record.personal_folder_id)?;
         self.ensure_blocks_verified_if_needed()?;
         let tick = self.next_hlc_tick_scoped(record.folder_id)?;
-        self.invalidate_verified_versions();
+        let mutation_probe = self.take_mutation_cache_probe();
+        let keys = VaultKeyRing::new(&self.dek, &self.subkeys);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let keys = VaultKeyRing::new(&self.dek, &self.subkeys);
-        let (header, slots, mut manifest, mut next_index) =
-            load_transaction_state(&transaction, &self.dek)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
         let existing = read_record_row(&transaction, keys.record(), id)?;
         if existing.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
@@ -2045,7 +2168,7 @@ impl Vault {
             existing_chaff_count,
             1,
         )?;
-        commit_transaction_manifest(
+        let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
             (&header, &slots),
@@ -2054,11 +2177,111 @@ impl Vault {
             (&dirty_ids, rotated_slice),
         )?;
         commit_tx(transaction, &self.db_path)?;
-        self.finish_local_mutation(next_index)?;
+        self.finish_local_mutation_with_manifest(next_index, stamp, manifest)?;
         if rotated {
             self.flush_deferred_wal_checkpoint();
         }
         Ok(next_revision)
+    }
+
+    /// Sets or clears the `favorite` flag on an active `RecordKind::Real` item in a single atomic
+    /// `BEGIN IMMEDIATE` transaction (decrypting the item row once) and returns both the new
+    /// `revision` and the projected [`ItemSummary`].
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - Primary-key UUID of the active `RecordKind::Real` item to update.
+    /// * `favorite` - Desired `favorite` boolean state.
+    ///
+    /// # Returns
+    /// `(next_revision, ItemSummary)` after committing under symmetric chaff cover, or
+    /// [`VaultError::ItemNotFound`] / [`VaultError::Crypto`] if missing or in Trash.
+    pub fn set_item_favorite_with_summary(
+        &mut self,
+        id: &Uuid,
+        favorite: bool,
+    ) -> Result<(u64, ItemSummary), VaultError> {
+        self.ensure_blocks_verified_if_needed()?;
+        let mutation_probe = self.take_mutation_cache_probe();
+        let keys = VaultKeyRing::new(&self.dek, &self.subkeys);
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
+        let mut personal_clock = self.clock.borrow().clone();
+        let mut folder_clocks = self.folder_clocks.borrow().clone();
+        observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
+        let existing = read_record_row(&transaction, keys.record(), id)?;
+        if existing.kind != RecordKind::Real {
+            return Err(VaultError::ItemNotFound(*id));
+        }
+        if existing.trashed_at_unix.is_some() {
+            return Err(VaultError::Crypto("restore item from Trash before editing"));
+        }
+        let tick =
+            next_hlc_tick_from_clocks(&mut personal_clock, &mut folder_clocks, existing.folder_id)?;
+        let next_revision = existing
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("item revision overflow"))?;
+        let mut clocks = FieldClocks::for_record(&existing);
+        if existing.favorite != favorite {
+            clocks.organization = tick;
+        }
+        let mut updated = existing.clone();
+        updated.favorite = favorite;
+        updated.revision = next_revision;
+        updated.hlc = tick.max(existing.max_hlc());
+        updated.updated_at_unix = current_unix_time()?.max(existing.updated_at_unix);
+        updated.clocks = clocks.into_normalized_option_for_record(&updated, updated.hlc);
+
+        remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+        let existing_chaff_count = next_index.chaff_entries.len();
+        insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
+        write_record_row(&transaction, keys, id, &updated, true)?;
+        next_index.apply_record_transition(*id, Some(&existing), Some(&updated))?;
+        churn_existing_chaff(
+            &transaction,
+            keys,
+            &mut next_index.chaff_entries,
+            existing_chaff_count,
+            1,
+        )?;
+        let summary =
+            summarize_item_in_tx(&transaction, keys.record(), &next_index, *id, &updated)?;
+        let stamp = commit_transaction_manifest_stamped(
+            &transaction,
+            &self.dek,
+            (&header, &slots),
+            &mut manifest,
+            &next_index,
+            (&[*id], &[]),
+        )?;
+        commit_tx(transaction, &self.db_path)?;
+        *self.clock.borrow_mut() = personal_clock;
+        *self.folder_clocks.borrow_mut() = folder_clocks;
+        self.finish_local_mutation_with_manifest(next_index, stamp, manifest)?;
+        Ok((next_revision, summary))
+    }
+
+    /// Sets or clears the `favorite` flag on an active `RecordKind::Real` item in a single atomic
+    /// transaction and returns the updated `u64` revision counter.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - Primary-key UUID of the active `RecordKind::Real` item to update.
+    /// * `favorite` - Desired `favorite` boolean state.
+    ///
+    /// # Returns
+    /// Incremented `u64` item revision counter, or [`VaultError`] if missing or in Trash.
+    pub fn set_item_favorite(&mut self, id: &Uuid, favorite: bool) -> Result<u64, VaultError> {
+        self.set_item_favorite_with_summary(id, favorite)
+            .map(|(revision, _)| revision)
     }
 
     /// Scrubs all historical `password_history` entries on an active `RecordKind::Real` item,
@@ -2305,10 +2528,26 @@ impl Vault {
     /// `object_bytes` upgrade notices, and `VaultSecurityState`, or [`VaultError`] on manifest tampering.
     pub fn status_posture(&self) -> Result<VaultStatusPosture, VaultError> {
         self.ensure_pool_verified()?;
+        let current = sqlite_data_version(&self.conn)?;
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
-        let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
-        let index = InMemoryRuntimeIndex::from_persisted(&manifest.runtime_index)?;
+        let slots_hash = slots_sha384(&slots);
+        let cached_manifest = self
+            .manifest_cache
+            .borrow()
+            .as_ref()
+            .filter(|cached| {
+                cached.data_version == current
+                    && cached.manifest_salt == header.slots_manifest.salt
+                    && cached.manifest_nonce == header.slots_manifest.nonce
+                    && cached.slots_hash == slots_hash
+            })
+            .map(|cached| cached.manifest.clone());
+        let manifest = match cached_manifest {
+            Some(cached) => cached,
+            None => verify_slots_manifest(&self.dek, &header, &slots)?,
+        };
+        let index = self.runtime_index.borrow().clone();
         let mut upgrade = manifest.sync_state.required_upgrade_object_bytes;
         for folder_id in &index.shared_folder_ids {
             if let Err(VaultError::UpdateRequired {
@@ -2376,6 +2615,7 @@ impl Vault {
             if !seen_ids.insert(item_id) {
                 return Err(VaultError::AuthenticationFailed);
             }
+            crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), 1);
             let mut record = decrypt_record(
                 &self.subkeys.record_key,
                 &item_id,
@@ -2814,6 +3054,7 @@ impl Vault {
             if !seen_ids.insert(item_id) {
                 return Err(VaultError::AuthenticationFailed);
             }
+            crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), 1);
             let mut record = decrypt_record(
                 &self.subkeys.record_key,
                 &item_id,
@@ -3030,6 +3271,21 @@ impl Vault {
     /// [`VaultError::ItemNotFound`] if `id` is not a `RecordKind::Real` row.
     pub fn trash_item(&mut self, id: &Uuid) -> Result<u64, VaultError> {
         self.change_trash_state(id, RecordKind::Real, true, true)
+            .map(|(revision, _)| revision)
+    }
+
+    /// Moves an active `RecordKind::Real` item (and attached files) to Trash in a single atomic
+    /// transaction and returns `(revision, ItemSummary)` without a second SQLite read.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - UUID of the `RecordKind::Real` item to move to Trash.
+    ///
+    /// # Returns
+    /// `(revision, ItemSummary)` reflecting the trashed item state, or [`VaultError::ItemNotFound`].
+    pub fn trash_item_with_summary(&mut self, id: &Uuid) -> Result<(u64, ItemSummary), VaultError> {
+        let (revision, summary) = self.change_trash_state(id, RecordKind::Real, true, true)?;
+        Ok((revision, summary.ok_or(VaultError::ItemNotFound(*id))?))
     }
 
     /// Restores a trashed `RecordKind::Real` item (and its attached files) back to active vault
@@ -3044,6 +3300,24 @@ impl Vault {
     /// [`VaultError::ItemNotFound`] if `id` is not a `RecordKind::Real` row.
     pub fn restore_item(&mut self, id: &Uuid) -> Result<u64, VaultError> {
         self.change_trash_state(id, RecordKind::Real, true, false)
+            .map(|(revision, _)| revision)
+    }
+
+    /// Restores a trashed `RecordKind::Real` item (and attached files) in a single atomic
+    /// transaction and returns `(revision, ItemSummary)` without a second SQLite read.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - UUID of the `RecordKind::Real` item to restore from Trash.
+    ///
+    /// # Returns
+    /// `(revision, ItemSummary)` reflecting the restored item state, or [`VaultError::ItemNotFound`].
+    pub fn restore_item_with_summary(
+        &mut self,
+        id: &Uuid,
+    ) -> Result<(u64, ItemSummary), VaultError> {
+        let (revision, summary) = self.change_trash_state(id, RecordKind::Real, true, false)?;
+        Ok((revision, summary.ok_or(VaultError::ItemNotFound(*id))?))
     }
 
     /// Soft-deletes a standalone or attached `RecordKind::File` record into encrypted Trash without
@@ -3057,6 +3331,7 @@ impl Vault {
     /// Resulting `u64` revision counter of the file record, or [`VaultError::FileNotFound`] if absent.
     pub fn trash_file(&mut self, file_id: &Uuid) -> Result<u64, VaultError> {
         self.change_trash_state(file_id, RecordKind::File, false, true)
+            .map(|(revision, _)| revision)
     }
 
     /// Restores a trashed `RecordKind::File` record back to active state inside `BEGIN IMMEDIATE`.
@@ -3069,11 +3344,13 @@ impl Vault {
     /// Resulting `u64` revision counter of the file record, or [`VaultError::FileNotFound`] if absent.
     pub fn restore_file(&mut self, file_id: &Uuid) -> Result<u64, VaultError> {
         self.change_trash_state(file_id, RecordKind::File, false, false)
+            .map(|(revision, _)| revision)
     }
 
     /// Shared transactional implementation for `trash_item`, `restore_item`, `trash_file`, and
     /// `restore_file`, updating `FieldClocks.trash`, optionally cascading to child file records via
-    /// `runtime_index.file_parents`, rotating chaff, and updating `SlotsManifest`.
+    /// `runtime_index.file_parents`, rotating chaff, updating `SlotsManifest`, and projecting an
+    /// optional [`ItemSummary`] for `RecordKind::Real` items without re-reading SQLite.
     ///
     /// # Arguments
     /// * `self` - Mutable unlocked `Vault` session handle.
@@ -3083,23 +3360,27 @@ impl Vault {
     /// * `trashed` - `true` to stamp `trashed_at_unix = Some(now)`; `false` to clear `trashed_at_unix = None`.
     ///
     /// # Returns
-    /// Updated `u64` revision of the primary target record, or [`VaultError::ItemNotFound`] /
-    /// [`VaultError::FileNotFound`] if the target row is missing or of a different `RecordKind`.
+    /// `(updated_revision, Option<ItemSummary>)` for the primary target record, or
+    /// [`VaultError::ItemNotFound`] / [`VaultError::FileNotFound`] if missing or wrong kind.
     fn change_trash_state(
         &mut self,
         id: &Uuid,
         expected_kind: RecordKind,
         cascade: bool,
         trashed: bool,
-    ) -> Result<u64, VaultError> {
+    ) -> Result<(u64, Option<ItemSummary>), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
-        self.invalidate_verified_versions();
+        let mutation_probe = self.take_mutation_cache_probe();
         let keys = VaultKeyRing::new(&self.dek, &self.subkeys);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (header, slots, mut manifest, mut next_index) =
-            load_transaction_state(&transaction, &self.dek)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
         let mut personal_clock = self.clock.borrow().clone();
         let mut folder_clocks = self.folder_clocks.borrow().clone();
         observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
@@ -3126,6 +3407,8 @@ impl Vault {
         if existing.trashed_at_unix.is_some() != trashed {
             affected.push((*id, existing.clone()));
         }
+        let mut total_attachment_count = 0usize;
+        let mut total_attachment_bytes = 0u64;
         if cascade {
             let attachment_ids = next_index
                 .file_parents
@@ -3138,22 +3421,63 @@ impl Vault {
                 if attachment.kind != RecordKind::File {
                     return Err(VaultError::AuthenticationFailed);
                 }
+                let byte_len = attachment
+                    .file
+                    .as_ref()
+                    .map_or(0, |meta| u64::from(meta.byte_len));
+                total_attachment_count = total_attachment_count.saturating_add(1);
+                total_attachment_bytes = total_attachment_bytes.saturating_add(byte_len);
                 if attachment.trashed_at_unix.is_some() != trashed {
                     affected.push((attachment_id, attachment));
                 }
             }
         }
+        let build_target_summary =
+            |rec: &VaultRecord, idx: &InMemoryRuntimeIndex| -> Option<ItemSummary> {
+                if expected_kind != RecordKind::Real {
+                    return None;
+                }
+                let effective_folder = rec
+                    .personal_folder_id
+                    .filter(|fid| idx.personal_folder_ids.contains(fid));
+                let (att_count, att_bytes) = if rec.trashed_at_unix.is_some() {
+                    (0, total_attachment_bytes)
+                } else {
+                    (total_attachment_count, total_attachment_bytes)
+                };
+                Some(build_item_summary(
+                    *id,
+                    rec,
+                    effective_folder,
+                    att_count,
+                    att_bytes,
+                ))
+            };
         if affected.is_empty() {
             let rev = existing.revision;
+            let summary = build_target_summary(&existing, &next_index);
+            let slots_hash = slots_sha384(&slots);
+            let stamp = (
+                header.slots_manifest.salt,
+                header.slots_manifest.nonce,
+                slots_hash,
+            );
             drop(transaction);
             let dv = sqlite_data_version(&self.conn)?;
             *self.clock.borrow_mut() = personal_clock;
             *self.folder_clocks.borrow_mut() = folder_clocks;
             *self.runtime_index.borrow_mut() = next_index;
+            *self.manifest_cache.borrow_mut() = Some(CachedManifestState {
+                data_version: dv,
+                manifest_salt: stamp.0,
+                manifest_nonce: stamp.1,
+                slots_hash: stamp.2,
+                manifest,
+            });
             self.index_data_version.set(Some(dv));
             self.items_verified_version.set(Some(dv));
             self.blocks_verified_version.set(Some(dv));
-            return Ok(rev);
+            return Ok((rev, summary));
         }
         let target_revision = existing
             .revision
@@ -3164,6 +3488,7 @@ impl Vault {
         insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
         let mut dirty_ids = Vec::with_capacity(affected.len());
         let now_unix = current_unix_time()?;
+        let mut updated_primary: Option<VaultRecord> = None;
         for (record_id, old_record) in affected {
             let mut record = old_record.clone();
             let tick = next_hlc_tick_from_clocks(
@@ -3183,8 +3508,13 @@ impl Vault {
             record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
             write_record_row(&transaction, keys, &record_id, &record, true)?;
             next_index.apply_record_transition(record_id, Some(&old_record), Some(&record))?;
+            if &record_id == id {
+                updated_primary = Some(record);
+            }
             dirty_ids.push(record_id);
         }
+        let summary =
+            build_target_summary(updated_primary.as_ref().unwrap_or(&existing), &next_index);
         churn_existing_chaff(
             &transaction,
             keys,
@@ -3192,7 +3522,7 @@ impl Vault {
             existing_chaff_count,
             1,
         )?;
-        commit_transaction_manifest(
+        let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
             (&header, &slots),
@@ -3203,11 +3533,12 @@ impl Vault {
         commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
-        self.finish_local_mutation(next_index)?;
-        Ok(target_revision)
+        self.finish_local_mutation_with_manifest(next_index, stamp, manifest)?;
+        Ok((target_revision, summary))
     }
 
-    /// Permanently purges all trashed `RecordKind::Real` and `RecordKind::File` records by
+    /// Permanently purges all trashed `RecordKind::Real` and `RecordKind::File` records in
+    /// `O(|Trash|)` time using `runtime_index.trashed_record_ids` primary-key lookups (`WHERE id = ?1`),
     /// replacing them in-place with scrubbed CRDT `RecordKind::Tombstone` rows, deleting freed
     /// `vault_blocks` chunks, re-quantizing `BlocksManifest` decoy blocks, rotating item chaff, and
     /// unconditionally flushing `PRAGMA wal_checkpoint(TRUNCATE)`.
@@ -3219,38 +3550,81 @@ impl Vault {
     /// Count (`usize`) of trashed item and file records converted into scrubbed tombstones, or
     /// [`VaultError`] on pool verification or SQLite commit failure.
     pub fn empty_trash(&mut self) -> Result<usize, VaultError> {
+        self.empty_trash_entries().map(|entries| entries.len())
+    }
+
+    /// Permanently purges all trashed `RecordKind::Real` and `RecordKind::File` records in
+    /// `O(|Trash|)` time via primary-key lookups on `runtime_index.trashed_record_ids` and returns
+    /// `(record_id, folder_id)` pairs so callers (such as `coyoted`) can update in-memory summary
+    /// indices and route shared-folder tombstone deltas without scanning active items or shared folders.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Vec<(Uuid, Option<Uuid>)>` of all purged `(record_id, shared_folder_id)` entries, or [`VaultError`] on failure.
+    pub fn empty_trash_entries(&mut self) -> Result<Vec<(Uuid, Option<Uuid>)>, VaultError> {
         self.ensure_blocks_verified_if_needed()?;
-        self.invalidate_verified_versions();
+        let mutation_probe = self.take_mutation_cache_probe();
         let keys = VaultKeyRing::new(&self.dek, &self.subkeys);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (header, slots, mut manifest, mut next_index) =
-            load_transaction_state(&transaction, &self.dek)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
         let mut personal_clock = self.clock.borrow().clone();
         let mut folder_clocks = self.folder_clocks.borrow().clone();
         observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
-        let scanned = scan_items_filtered_inner(&transaction, keys, false)?;
-        let records = scanned
-            .records
-            .into_iter()
-            .filter(|(_, record)| {
+        let unpopulated_legacy_trash = next_index.trashed_record_ids.is_empty()
+            && next_index.total_real_items > next_index.active_real_items;
+        let records = if unpopulated_legacy_trash {
+            scan_items_matching_inner(&transaction, keys, false, |_id, record| {
                 matches!(record.kind, RecordKind::Real | RecordKind::File)
                     && record.trashed_at_unix.is_some()
-            })
-            .collect::<Vec<_>>();
+            })?
+            .into_records()
+        } else {
+            let candidate_ids: Vec<Uuid> = next_index.trashed_record_ids.iter().copied().collect();
+            let mut loaded = Vec::with_capacity(candidate_ids.len());
+            for id in candidate_ids {
+                let record = read_record_row(&transaction, keys.record(), &id)?;
+                if !matches!(record.kind, RecordKind::Real | RecordKind::File)
+                    || record.trashed_at_unix.is_none()
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                loaded.push((id, record));
+            }
+            loaded
+        };
         if records.is_empty() {
+            let slots_hash = slots_sha384(&slots);
+            let stamp = (
+                header.slots_manifest.salt,
+                header.slots_manifest.nonce,
+                slots_hash,
+            );
             drop(transaction);
             let dv = sqlite_data_version(&self.conn)?;
             *self.clock.borrow_mut() = personal_clock;
             *self.folder_clocks.borrow_mut() = folder_clocks;
             *self.runtime_index.borrow_mut() = next_index;
+            *self.manifest_cache.borrow_mut() = Some(CachedManifestState {
+                data_version: dv,
+                manifest_salt: stamp.0,
+                manifest_nonce: stamp.1,
+                slots_hash: stamp.2,
+                manifest,
+            });
             self.index_data_version.set(Some(dv));
             self.items_verified_version.set(Some(dv));
             self.blocks_verified_version.set(Some(dv));
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        let purged = records.len();
         let now = current_unix_time()?;
         let block_snapshot = records
             .iter()
@@ -3261,12 +3635,14 @@ impl Vault {
         let existing_chaff_count = next_index.chaff_entries.len();
         insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
         let mut dirty_ids = Vec::with_capacity(records.len());
+        let mut purged_entries = Vec::with_capacity(records.len());
         for (id, record) in records {
-            let tick = next_hlc_tick_from_clocks(
-                &mut personal_clock,
-                &mut folder_clocks,
-                record.folder_id,
-            )?;
+            if unpopulated_legacy_trash {
+                next_index.trashed_record_ids.insert(id);
+            }
+            let folder_id = record.folder_id;
+            let tick =
+                next_hlc_tick_from_clocks(&mut personal_clock, &mut folder_clocks, folder_id)?;
             if record.kind == RecordKind::File {
                 manifest.sync_state.file_cas_blobs.remove(&id);
             }
@@ -3288,6 +3664,7 @@ impl Vault {
             write_record_row(&transaction, keys, &id, &tombstone, true)?;
             next_index.apply_record_transition(id, Some(&record), Some(&tombstone))?;
             dirty_ids.push(id);
+            purged_entries.push((id, folder_id));
         }
         churn_existing_chaff(
             &transaction,
@@ -3306,7 +3683,7 @@ impl Vault {
                 true,
             )?;
         }
-        commit_transaction_manifest(
+        let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
             (&header, &slots),
@@ -3317,9 +3694,9 @@ impl Vault {
         commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
-        self.finish_local_mutation(next_index)?;
+        self.finish_local_mutation_with_manifest(next_index, stamp, manifest)?;
         self.flush_deferred_wal_checkpoint();
-        Ok(purged)
+        Ok(purged_entries)
     }
 
     /// Permanently deletes a single `RecordKind::Real` item (and cascades deletion to all files
@@ -3336,13 +3713,17 @@ impl Vault {
     /// [`VaultError::ItemNotFound`] if `id` is missing or not a `RecordKind::Real` row.
     pub fn delete_item(&mut self, id: &Uuid) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
-        self.invalidate_verified_versions();
+        let mutation_probe = self.take_mutation_cache_probe();
         let keys = VaultKeyRing::new(&self.dek, &self.subkeys);
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (header, slots, mut manifest, mut next_index) =
-            load_transaction_state(&transaction, &self.dek)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
         let mut personal_clock = self.clock.borrow().clone();
         let mut folder_clocks = self.folder_clocks.borrow().clone();
         observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
@@ -3436,7 +3817,7 @@ impl Vault {
                 true,
             )?;
         }
-        commit_transaction_manifest(
+        let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
             (&header, &slots),
@@ -3447,7 +3828,7 @@ impl Vault {
         commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
-        self.finish_local_mutation(next_index)?;
+        self.finish_local_mutation_with_manifest(next_index, stamp, manifest)?;
         self.flush_deferred_wal_checkpoint();
         Ok(())
     }
@@ -4076,6 +4457,22 @@ impl Vault {
         self.items_verified_version.set(None);
         self.blocks_verified_version.set(None);
         self.index_data_version.set(None);
+        *self.manifest_cache.borrow_mut() = None;
+    }
+
+    /// Extracts the prior verified `items_verified_version` watermark and `CachedManifestState`
+    /// snapshot while invalidating in-memory verification stamps before starting a write transaction.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle preparing a write transaction.
+    ///
+    /// # Returns
+    /// `(was_items_verified, prior_cache)` tuple consumed by [`load_cached_transaction_state`].
+    fn take_mutation_cache_probe(&self) -> (Option<i64>, Option<CachedManifestState>) {
+        let was_items_verified = self.items_verified_version.get();
+        let prior_cache = self.manifest_cache.borrow_mut().take();
+        self.invalidate_verified_versions();
+        (was_items_verified, prior_cache)
     }
 
     /// Verifies `BlocksManifest` against the sorted `SHA-384` digest of `vault_blocks` whenever
@@ -4112,10 +4509,18 @@ impl Vault {
         if self.index_data_version.get() != Some(current) {
             let header = read_header(&self.conn)?;
             let slots = read_slots(&self.conn)?;
+            let slots_hash = slots_sha384(&slots);
             let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
             let loaded = InMemoryRuntimeIndex::from_persisted(&manifest.runtime_index)?;
             self.observe_index_hlc_floors(&loaded);
             *self.runtime_index.borrow_mut() = loaded;
+            *self.manifest_cache.borrow_mut() = Some(CachedManifestState {
+                data_version: current,
+                manifest_salt: header.slots_manifest.salt,
+                manifest_nonce: header.slots_manifest.nonce,
+                slots_hash,
+                manifest,
+            });
             self.index_data_version.set(Some(current));
         }
         if self.items_verified_version.get() != Some(current) {
@@ -4143,11 +4548,50 @@ impl Vault {
     fn finish_local_mutation(&self, next_index: InMemoryRuntimeIndex) -> Result<(), VaultError> {
         self.observe_index_hlc_floors(&next_index);
         *self.runtime_index.borrow_mut() = next_index;
+        *self.manifest_cache.borrow_mut() = None;
         self.checkpoint_post_commit();
         if let Ok(dv) = sqlite_data_version(&self.conn) {
             self.index_data_version.set(Some(dv));
             self.items_verified_version.set(Some(dv));
             self.blocks_verified_version.set(Some(dv));
+        }
+        Ok(())
+    }
+
+    /// Installs `next_index` and the newly sealed `(salt, nonce, slots_hash, SlotsManifest)` cache
+    /// entry after a committed local transaction, triggers post-commit WAL checkpoint policy, and
+    /// stamps `PRAGMA data_version` verification watermarks so the next write runs in `O(1)`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle after `commit_tx` succeeds.
+    /// * `next_index` - Committed `InMemoryRuntimeIndex` matching `manifest.runtime_index`.
+    /// * `stamp` - Newly persisted `(slots_manifest_salt, slots_manifest_nonce, slots_sha384)`.
+    /// * `manifest` - Committed `SlotsManifest` to retain in `manifest_cache`.
+    ///
+    /// # Returns
+    /// `Ok(())` after updating `runtime_index`, `manifest_cache`, WAL status, and `data_version` stamps.
+    fn finish_local_mutation_with_manifest(
+        &self,
+        next_index: InMemoryRuntimeIndex,
+        stamp: ManifestCacheStamp,
+        manifest: SlotsManifest,
+    ) -> Result<(), VaultError> {
+        self.observe_index_hlc_floors(&next_index);
+        *self.runtime_index.borrow_mut() = next_index;
+        self.checkpoint_post_commit();
+        if let Ok(dv) = sqlite_data_version(&self.conn) {
+            *self.manifest_cache.borrow_mut() = Some(CachedManifestState {
+                data_version: dv,
+                manifest_salt: stamp.0,
+                manifest_nonce: stamp.1,
+                slots_hash: stamp.2,
+                manifest,
+            });
+            self.index_data_version.set(Some(dv));
+            self.items_verified_version.set(Some(dv));
+            self.blocks_verified_version.set(Some(dv));
+        } else {
+            *self.manifest_cache.borrow_mut() = None;
         }
         Ok(())
     }
@@ -4235,7 +4679,7 @@ impl Vault {
     /// `Ok(())` once the covered insert and `SlotsManifest` update commit, or [`VaultError`] on failure.
     fn insert_covered(&mut self, id: Uuid, record: &VaultRecord) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
-        self.invalidate_verified_versions();
+        let mutation_probe = self.take_mutation_cache_probe();
         let keys = VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
@@ -4243,8 +4687,12 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (header, slots, mut manifest, mut next_index) =
-            load_transaction_state(&transaction, &self.dek)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
         let need_expand = next_index.chaff_entries.len() <= MIN_CHAFF_RESERVE;
         remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
         let existing_chaff_count = next_index.chaff_entries.len();
@@ -4266,7 +4714,7 @@ impl Vault {
             existing_chaff_count,
             2,
         )?;
-        commit_transaction_manifest(
+        let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
             (&header, &slots),
@@ -4275,7 +4723,7 @@ impl Vault {
             (&[id], &[]),
         )?;
         commit_tx(transaction, &self.db_path)?;
-        self.finish_local_mutation(next_index)
+        self.finish_local_mutation_with_manifest(next_index, stamp, manifest)
     }
 
     /// Updates an existing non-chaff `VaultRecord` in-place under symmetric chaff cover inside
@@ -4292,7 +4740,7 @@ impl Vault {
     /// `id` is missing, points to a chaff row, or fails validation.
     fn update_covered(&mut self, id: &Uuid, record: &VaultRecord) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
-        self.invalidate_verified_versions();
+        let mutation_probe = self.take_mutation_cache_probe();
         let keys = VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
@@ -4300,8 +4748,12 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (header, slots, mut manifest, mut next_index) =
-            load_transaction_state(&transaction, &self.dek)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
         let existing = read_record_row(&transaction, keys.record(), id)?;
         if existing.kind == RecordKind::Chaff {
             return Err(VaultError::AuthenticationFailed);
@@ -4318,7 +4770,7 @@ impl Vault {
             existing_chaff_count,
             1,
         )?;
-        commit_transaction_manifest(
+        let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
             (&header, &slots),
@@ -4327,7 +4779,7 @@ impl Vault {
             (&[*id], &[]),
         )?;
         commit_tx(transaction, &self.db_path)?;
-        self.finish_local_mutation(next_index)
+        self.finish_local_mutation_with_manifest(next_index, stamp, manifest)
     }
 
     /// Assembles a transport-ready [`SyncWirePayload`] from a zeroizing list of `(id, VaultRecord)`
@@ -5713,7 +6165,7 @@ impl Vault {
     pub fn delete_personal_folder(&mut self, folder_id: &Uuid) -> Result<Vec<Uuid>, VaultError> {
         self.ensure_blocks_verified_if_needed()?;
         let tick = self.next_hlc_tick_scoped(None)?;
-        self.invalidate_verified_versions();
+        let mutation_probe = self.take_mutation_cache_probe();
         let keys = VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
@@ -5721,12 +6173,21 @@ impl Vault {
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (header, slots, mut manifest, mut next_index) =
-            load_transaction_state(&transaction, &self.dek)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
         if !next_index.personal_folder_ids.contains(folder_id) {
             return Err(VaultError::FolderNotFound(*folder_id));
         }
-        let scanned = scan_items_filtered_inner(&transaction, keys, true)?;
+        let target_folder = *folder_id;
+        let scanned = scan_items_matching_inner(&transaction, keys, true, |record_id, record| {
+            *record_id == target_folder
+                || (record.kind == RecordKind::Real
+                    && record.personal_folder_id == Some(target_folder))
+        })?;
         let now = current_unix_time()?;
         let mut found = false;
         let mut dirty_ids = Vec::new();
@@ -5734,7 +6195,7 @@ impl Vault {
         let mut personal_clock = self.clock.borrow().clone();
         let mut folder_clocks = self.folder_clocks.borrow().clone();
         observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
-        for (record_id, record) in scanned.records {
+        for (record_id, record) in scanned.into_records() {
             if &record_id == folder_id {
                 if record.kind != RecordKind::PersonalFolder {
                     return Err(VaultError::AuthenticationFailed);
@@ -5787,7 +6248,7 @@ impl Vault {
             existing_chaff_count,
             1,
         )?;
-        commit_transaction_manifest(
+        let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
             (&header, &slots),
@@ -5798,7 +6259,7 @@ impl Vault {
         commit_tx(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
-        self.finish_local_mutation(next_index)?;
+        self.finish_local_mutation_with_manifest(next_index, stamp, manifest)?;
         Ok(unfiled_item_ids)
     }
 
@@ -7095,7 +7556,118 @@ fn verify_scan_matches_index(
     if scanned_shared_members != index.shared_folder_members {
         return Err(VaultError::AuthenticationFailed);
     }
+    let mut scanned_trashed = std::collections::BTreeSet::new();
+    for summary in &scanned.real {
+        if summary.trashed_at_unix.is_some() {
+            scanned_trashed.insert(summary.id);
+        }
+    }
+    for file in &scanned.files {
+        if file.trashed_at_unix.is_some() {
+            scanned_trashed.insert(file.id);
+        }
+    }
+    let unpopulated_legacy_trash =
+        index.trashed_record_ids.is_empty() && index.total_real_items > index.active_real_items;
+    if !unpopulated_legacy_trash && scanned_trashed != index.trashed_record_ids {
+        return Err(VaultError::AuthenticationFailed);
+    }
     Ok(())
+}
+
+/// Projects an [`ItemSummary`] for `record` inside an active SQLite transaction, reading attached
+/// file records only when `index.file_parents` contains entries referencing `id`.
+///
+/// # Arguments
+/// * `conn` - Active SQLite transaction connection.
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `index` - Current `InMemoryRuntimeIndex` supplying `personal_folder_ids` and `file_parents`.
+/// * `id` - UUID of the `RecordKind::Real` item being summarized.
+/// * `record` - Decrypted `VaultRecord` for `id`.
+///
+/// # Returns
+/// Projected [`ItemSummary`] matching [`Vault::get_item_summary`], or [`VaultError`] on file read failure.
+fn summarize_item_in_tx(
+    conn: &Connection,
+    record_key: &LockedKey,
+    index: &InMemoryRuntimeIndex,
+    id: Uuid,
+    record: &VaultRecord,
+) -> Result<ItemSummary, VaultError> {
+    let effective_personal_folder_id = record
+        .personal_folder_id
+        .filter(|folder_id| index.personal_folder_ids.contains(folder_id));
+    let item_is_trashed = record.trashed_at_unix.is_some();
+    let mut attached_count = 0usize;
+    let mut attached_bytes = 0u64;
+    for (file_id, parent_id) in &index.file_parents {
+        if *parent_id != Some(id) {
+            continue;
+        }
+        if let Some(file_record) = read_record_optional(conn, record_key, file_id)?
+            && file_record.kind == RecordKind::File
+        {
+            let byte_len = file_record
+                .file
+                .as_ref()
+                .map_or(0, |meta| u64::from(meta.byte_len));
+            let file_trashed = file_record.trashed_at_unix.is_some();
+            if !item_is_trashed && !file_trashed {
+                attached_count = attached_count.saturating_add(1);
+                attached_bytes = attached_bytes.saturating_add(byte_len);
+            } else if item_is_trashed {
+                attached_bytes = attached_bytes.saturating_add(byte_len);
+            }
+        }
+    }
+    Ok(build_item_summary(
+        id,
+        record,
+        effective_personal_folder_id,
+        attached_count,
+        attached_bytes,
+    ))
+}
+
+/// Loads `(Header, Vec<KeySlot>, SlotsManifest, InMemoryRuntimeIndex)` inside an active
+/// `BEGIN IMMEDIATE` transaction, reusing the nonce-, `slots_sha384`-, and `data_version`-verified
+/// cached [`SlotsManifest`] and [`InMemoryRuntimeIndex`] when no external connection or uncached
+/// internal write altered `vault_header`, `vault_key_slots`, or `vault_items`.
+///
+/// # Arguments
+/// * `transaction` - Active `BEGIN IMMEDIATE` SQLite transaction.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `runtime_index` - Cached in-memory runtime index cell matching the prior `SlotsManifest`.
+/// * `probe` - Prior `(was_items_verified, prior_cache)` snapshot from [`Vault::take_mutation_cache_probe`].
+///
+/// # Returns
+/// Authenticated tuple `(Header, Vec<KeySlot>, SlotsManifest, InMemoryRuntimeIndex)`, or
+/// [`VaultError::AuthenticationFailed`] if any header, slot, manifest, or row-count check fails.
+fn load_cached_transaction_state(
+    transaction: &Transaction<'_>,
+    dek: &LockedKey,
+    runtime_index: &RefCell<InMemoryRuntimeIndex>,
+    probe: (Option<i64>, Option<CachedManifestState>),
+) -> Result<(Header, Vec<KeySlot>, SlotsManifest, InMemoryRuntimeIndex), VaultError> {
+    let (was_items_verified, prior_cache) = probe;
+    let tx_dv = sqlite_data_version(transaction)?;
+    let header = read_header(transaction)?;
+    let slots = read_slots(transaction)?;
+    let slots_hash = slots_sha384(&slots);
+    if was_items_verified == Some(tx_dv)
+        && let Some(cached) = prior_cache
+        && cached.data_version == tx_dv
+        && cached.manifest_salt == header.slots_manifest.salt
+        && cached.manifest_nonce == header.slots_manifest.nonce
+        && cached.slots_hash == slots_hash
+    {
+        let next_index = runtime_index.borrow().clone();
+        return Ok((header, slots, cached.manifest.clone(), next_index));
+    }
+    let manifest = verify_slots_manifest(dek, &header, &slots)?;
+    let index = InMemoryRuntimeIndex::from_persisted(&manifest.runtime_index)?;
+    verify_item_pool_counts(transaction, &index)?;
+    Ok((header, slots, manifest, index))
 }
 
 /// Loads and authenticates `(Header, Vec<KeySlot>, SlotsManifest, InMemoryRuntimeIndex)` inside an
@@ -7145,6 +7717,44 @@ fn commit_transaction_manifest(
     index: &InMemoryRuntimeIndex,
     dirty_and_rotated: (&[Uuid], &[Uuid]),
 ) -> Result<(), VaultError> {
+    commit_transaction_manifest_stamped(
+        transaction,
+        dek,
+        header_slots,
+        manifest,
+        index,
+        dirty_and_rotated,
+    )
+    .map(|_| ())
+}
+
+/// Tuple `(slots_manifest_salt, slots_manifest_nonce, slots_sha384)` authenticating a cached [`SlotsManifest`].
+type ManifestCacheStamp = ([u8; 32], [u8; 12], [u8; 48]);
+
+/// Serializes `index` into `manifest.runtime_index`, records `dirty_ids`, marks rotated Velocity
+/// Guard exposure targets remediated, validates sync and security state, seals `manifest` under a
+/// fresh single-use subkey, updates `vault_header`, and returns `(salt, nonce, slots_sha384)` for
+/// `manifest_cache` stamping.
+///
+/// # Arguments
+/// * `transaction` - Active `BEGIN IMMEDIATE` SQLite transaction.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `header_slots` - Tuple `(&Header, &[KeySlot])` supplying `identity_commitment` and `slots_sha384` AAD.
+/// * `manifest` - Mutable `SlotsManifest` to update and re-encrypt.
+/// * `index` - Updated `InMemoryRuntimeIndex` reflecting all row transitions in `transaction`.
+/// * `dirty_and_rotated` - Tuple `(dirty_ids, rotated_targets)` tracking blind-sync dirty records and remediated secrets.
+///
+/// # Returns
+/// [`ManifestCacheStamp`] once `vault_header` is updated, or [`VaultError`] on dirty-set overflow,
+/// validation error, or SQLite failure.
+fn commit_transaction_manifest_stamped(
+    transaction: &Transaction<'_>,
+    dek: &LockedKey,
+    header_slots: (&Header, &[KeySlot]),
+    manifest: &mut SlotsManifest,
+    index: &InMemoryRuntimeIndex,
+    dirty_and_rotated: (&[Uuid], &[Uuid]),
+) -> Result<ManifestCacheStamp, VaultError> {
     let (header, slots) = header_slots;
     let (dirty_ids, rotated_targets) = dirty_and_rotated;
     manifest.runtime_index = index.to_persisted()?;
@@ -7188,7 +7798,7 @@ fn commit_transaction_manifest(
     if updated != 1 {
         return Err(VaultError::AuthenticationFailed);
     }
-    Ok(())
+    Ok((wrapped.salt, wrapped.nonce, hash))
 }
 
 /// Advances and returns a monotonic [`HlcTimestamp`] from either `personal_clock` (`folder_id == None`)
@@ -7814,6 +8424,7 @@ fn scan_metadata(
         let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(nonce_slice)?;
         batch.push((id, nonce, ciphertext_slice.to_vec()));
         if batch.len() >= PARALLEL_SCAN_BATCH_ROWS {
+            crate::failpoints::record_db_decrypt_evaluations(conn.path(), batch.len());
             let projected =
                 project_scan_batch(keys.record(), owner_fingerprint, &batch, &mut scratch)?;
             batch.clear();
@@ -7828,6 +8439,7 @@ fn scan_metadata(
         }
     }
     if !batch.is_empty() {
+        crate::failpoints::record_db_decrypt_evaluations(conn.path(), batch.len());
         let projected = project_scan_batch(keys.record(), owner_fingerprint, &batch, &mut scratch)?;
         batch.clear();
         fold_projected_scan_rows(
@@ -7888,14 +8500,313 @@ impl Zeroize for ExportRecords {
     }
 }
 
+impl ZeroizeOnDrop for ExportRecords {}
+
+impl Drop for ExportRecords {
+    /// Automatically scrubs every staged `VaultRecord` when an `ExportRecords` buffer is dropped.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable `ExportRecords` wrapper leaving scope.
+    ///
+    /// # Returns
+    /// `()` after invoking [`Zeroize::zeroize`].
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// Decrypted non-chaff `(Uuid, VaultRecord)` list returned by `scan_items_filtered_inner`.
 struct ScannedItems {
     records: Vec<(Uuid, VaultRecord)>,
 }
 
-/// Decrypts all rows in `vault_items ORDER BY id`, filters out `RecordKind::Chaff` decoys while
-/// verifying `64`-row bucket quantization and `MIN_CHAFF_RESERVE`, validates non-chaff wire
-/// records, and optionally verifies the `vault_blocks` partition against `BlocksManifest`.
+impl ScannedItems {
+    /// Transfers ownership of the decrypted `(Uuid, VaultRecord)` vector without cloning while
+    /// leaving an empty `ScannedItems` shell (each moved [`VaultRecord`] zeroizes via its own `Drop`).
+    ///
+    /// # Arguments
+    /// * `self` - Owned `ScannedItems` container to consume.
+    ///
+    /// # Returns
+    /// Extracted `Vec<(Uuid, VaultRecord)>`.
+    pub(super) fn into_records(mut self) -> Vec<(Uuid, VaultRecord)> {
+        std::mem::take(&mut self.records)
+    }
+}
+
+impl Zeroize for ScannedItems {
+    /// Scrubs every `(Uuid, VaultRecord)` entry in `self.records` and clears the vector.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable `ScannedItems` container to zeroize.
+    ///
+    /// # Returns
+    /// `()` after zeroizing all decrypted records in place.
+    fn zeroize(&mut self) {
+        for (_, record) in &mut self.records {
+            record.zeroize();
+        }
+        self.records.clear();
+    }
+}
+
+impl ZeroizeOnDrop for ScannedItems {}
+
+impl Drop for ScannedItems {
+    /// Automatically scrubs all remaining `VaultRecord`s when `ScannedItems` is dropped.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable `ScannedItems` container leaving scope.
+    ///
+    /// # Returns
+    /// `()` after invoking [`Zeroize::zeroize`].
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Per-row outcome produced by parallel worker threads during `scan_items_matching_inner`.
+struct DecryptedFilteredRow {
+    is_chaff: bool,
+    file_blocks: Vec<Uuid>,
+    retained: Option<(Uuid, VaultRecord)>,
+}
+
+/// Decrypts and wire-validates a single raw `(id, nonce, ciphertext)` row using `scratch`,
+/// extracting live file block IDs when `verify_blocks` is `true` and retaining `(id, record)`
+/// strictly when `predicate` matches (dropping and zeroizing unmatched `VaultRecord`s immediately).
+///
+/// # Arguments
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `row` - Borrowed `(Uuid, [u8; 24], Vec<u8>)` SQLite cursor row.
+/// * `verify_blocks` - Whether live `RecordKind::File` block IDs should be extracted for pool verification.
+/// * `predicate` - Filter deciding whether to retain a validated non-chaff `(id, VaultRecord)`.
+/// * `scratch` - Per-worker reusable `Zeroizing<Vec<u8>>` decryption buffer.
+///
+/// # Returns
+/// `DecryptedFilteredRow` for batch folding, or [`VaultError::AuthenticationFailed`] on tampering.
+fn decrypt_filtered_scan_row<F>(
+    record_key: &LockedKey,
+    row: &RawScanRow,
+    verify_blocks: bool,
+    predicate: &F,
+    scratch: &mut Zeroizing<Vec<u8>>,
+) -> Result<DecryptedFilteredRow, VaultError>
+where
+    F: Fn(&Uuid, &VaultRecord) -> bool + Sync,
+{
+    let (id, nonce, ciphertext) = row;
+    let record = decrypt_record_with_scratch(record_key, id, nonce, ciphertext, scratch)?;
+    if record.kind == RecordKind::Chaff {
+        return Ok(DecryptedFilteredRow {
+            is_chaff: true,
+            file_blocks: Vec::new(),
+            retained: None,
+        });
+    }
+    validate_wire_record(id, &record)?;
+    let mut file_blocks = Vec::new();
+    if verify_blocks && record.kind == RecordKind::File {
+        let mut local_set = std::collections::BTreeSet::new();
+        collect_and_verify_live_file_blocks(&record, &mut local_set)?;
+        file_blocks.extend(local_set);
+    }
+    let retained = predicate(id, &record).then_some((*id, record));
+    Ok(DecryptedFilteredRow {
+        is_chaff: false,
+        file_blocks,
+        retained,
+    })
+}
+
+/// Decrypts a `<= 4,096`-row SQLite batch across `1..=8` scoped worker threads using per-worker
+/// reusable `Zeroizing<Vec<u8>>` scratch buffers and stack AAD.
+///
+/// # Arguments
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `batch` - Slice of raw `(id, nonce, ciphertext)` rows read from `vault_items`.
+/// * `verify_blocks` - Whether to collect `RecordKind::File` block IDs for partition verification.
+/// * `predicate` - Filter selecting which validated non-chaff records are retained in `ScannedItems`.
+/// * `scratch` - Reusable `Zeroizing<Vec<u8>>` buffer used on single-threaded small batches.
+///
+/// # Returns
+/// Ordered `Vec<DecryptedFilteredRow>` matching `batch`, or [`VaultError::AuthenticationFailed`].
+fn decrypt_filtered_scan_batch<F>(
+    record_key: &LockedKey,
+    batch: &[RawScanRow],
+    verify_blocks: bool,
+    predicate: &F,
+    scratch: &mut Zeroizing<Vec<u8>>,
+) -> Result<Vec<DecryptedFilteredRow>, VaultError>
+where
+    F: Fn(&Uuid, &VaultRecord) -> bool + Sync,
+{
+    let workers = if batch.len() >= PARALLEL_SCAN_MIN_ROWS {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, PARALLEL_SCAN_MAX_WORKERS)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(batch.len());
+        for row in batch {
+            out.push(decrypt_filtered_scan_row(
+                record_key,
+                row,
+                verify_blocks,
+                predicate,
+                scratch,
+            )?);
+        }
+        return Ok(out);
+    }
+    let chunk_len = batch.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| -> Result<Vec<DecryptedFilteredRow>, VaultError> {
+        let mut handles = Vec::with_capacity(workers);
+        for slice in batch.chunks(chunk_len) {
+            handles.push(
+                scope.spawn(move || -> Result<Vec<DecryptedFilteredRow>, VaultError> {
+                    let mut worker_scratch = Zeroizing::new(Vec::with_capacity(2048));
+                    let mut out = Vec::with_capacity(slice.len());
+                    for row in slice {
+                        out.push(decrypt_filtered_scan_row(
+                            record_key,
+                            row,
+                            verify_blocks,
+                            predicate,
+                            &mut worker_scratch,
+                        )?);
+                    }
+                    Ok(out)
+                }),
+            );
+        }
+        let mut combined = Vec::with_capacity(batch.len());
+        for handle in handles {
+            let chunk = handle
+                .join()
+                .map_err(|_| VaultError::AuthenticationFailed)??;
+            combined.extend(chunk);
+        }
+        Ok(combined)
+    })
+}
+
+/// Streams `vault_items ORDER BY id` in `4,096`-row batches decrypted across multi-core worker
+/// threads, verifies `64`-row bucket quantization, `MIN_CHAFF_RESERVE`, wire validity, and optional
+/// `BlocksManifest` partition integrity, and retains only non-chaff records matching `predicate`.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `keys` - Borrowed `VaultKeyRing` providing `DEK` and `record_key`.
+/// * `verify_blocks` - When `true`, verifies `BlocksManifest` against all discovered file block IDs.
+/// * `predicate` - Thread-safe filter retaining only matching `(id, VaultRecord)` pairs.
+///
+/// # Returns
+/// `ScannedItems` containing all authenticated non-chaff records matching `predicate`, or
+/// [`VaultError::AuthenticationFailed`] on AEAD, schema, chaff-count, or block-pool tampering.
+fn scan_items_matching_inner<F>(
+    conn: &Connection,
+    keys: VaultKeyRing<'_>,
+    verify_blocks: bool,
+    predicate: F,
+) -> Result<ScannedItems, VaultError>
+where
+    F: Fn(&Uuid, &VaultRecord) -> bool + Sync,
+{
+    let mut statement =
+        conn.prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
+    let mut rows = statement.query([])?;
+    let mut chaff_count = 0usize;
+    let mut non_chaff_count = 0usize;
+    let mut records = Vec::new();
+    let mut ids = std::collections::HashSet::with_capacity(CHAFF_BUCKET_QUANTUM);
+    let mut live_file_blocks = std::collections::BTreeSet::new();
+    let mut scratch = Zeroizing::new(Vec::with_capacity(2048));
+    let mut batch: Vec<RawScanRow> = Vec::with_capacity(PARALLEL_SCAN_BATCH_ROWS);
+
+    let mut fold_batch = |decoded: Vec<DecryptedFilteredRow>| -> Result<(), VaultError> {
+        for item in decoded {
+            if item.is_chaff {
+                chaff_count = chaff_count.saturating_add(1);
+                continue;
+            }
+            non_chaff_count = non_chaff_count.saturating_add(1);
+            if verify_blocks {
+                for block_id in item.file_blocks {
+                    if !live_file_blocks.insert(block_id) {
+                        return Err(VaultError::AuthenticationFailed);
+                    }
+                }
+            }
+            if let Some(pair) = item.retained {
+                records.push(pair);
+            }
+        }
+        Ok(())
+    };
+
+    while let Some(row) = rows.next()? {
+        let raw_id = row
+            .get_ref(0)?
+            .as_str()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let nonce_slice = row
+            .get_ref(1)?
+            .as_bytes()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let ciphertext_slice = row
+            .get_ref(2)?
+            .as_bytes()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let id = parse_record_row_id(raw_id)?;
+        if !ids.insert(id) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(nonce_slice)?;
+        batch.push((id, nonce, ciphertext_slice.to_vec()));
+        if batch.len() >= PARALLEL_SCAN_BATCH_ROWS {
+            crate::failpoints::record_db_decrypt_evaluations(conn.path(), batch.len());
+            let decoded = decrypt_filtered_scan_batch(
+                keys.record(),
+                &batch,
+                verify_blocks,
+                &predicate,
+                &mut scratch,
+            )?;
+            batch.clear();
+            fold_batch(decoded)?;
+        }
+    }
+    if !batch.is_empty() {
+        crate::failpoints::record_db_decrypt_evaluations(conn.path(), batch.len());
+        let decoded = decrypt_filtered_scan_batch(
+            keys.record(),
+            &batch,
+            verify_blocks,
+            &predicate,
+            &mut scratch,
+        )?;
+        batch.clear();
+        fold_batch(decoded)?;
+    }
+
+    let total = non_chaff_count.saturating_add(chaff_count);
+    if total == 0 || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM) || chaff_count < MIN_CHAFF_RESERVE
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    if verify_blocks {
+        verify_block_pool_partition(conn, keys.dek, &live_file_blocks)?;
+    }
+    Ok(ScannedItems { records })
+}
+
+/// Decrypts all rows in `vault_items ORDER BY id` across multi-core `4,096`-row batches, filters
+/// out `RecordKind::Chaff` decoys while verifying `64`-row bucket quantization and
+/// `MIN_CHAFF_RESERVE`, validates non-chaff wire records, and optionally verifies `vault_blocks`.
 ///
 /// # Arguments
 /// * `conn` - Open SQLite connection or active transaction.
@@ -7910,51 +8821,7 @@ fn scan_items_filtered_inner(
     keys: VaultKeyRing<'_>,
     verify_blocks: bool,
 ) -> Result<ScannedItems, VaultError> {
-    let mut statement =
-        conn.prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-        ))
-    })?;
-    let mut chaff_count = 0usize;
-    let mut non_chaff_count = 0usize;
-    let mut records = Vec::new();
-    let mut ids = std::collections::BTreeSet::new();
-    let mut live_file_blocks = std::collections::BTreeSet::new();
-    for row in rows {
-        let (raw_id, nonce, ciphertext) = row?;
-        let id = parse_record_row_id(&raw_id)?;
-        if !ids.insert(id) {
-            return Err(VaultError::AuthenticationFailed);
-        }
-        let envelope = XChaChaEnvelope {
-            nonce: bytes_to_array(&nonce)?,
-            ciphertext,
-        };
-        let record = decrypt_record(keys.record(), &id, &envelope)?;
-        if record.kind == RecordKind::Chaff {
-            chaff_count += 1;
-            continue;
-        }
-        validate_wire_record(&id, &record)?;
-        non_chaff_count += 1;
-        if record.kind == RecordKind::File {
-            collect_and_verify_live_file_blocks(&record, &mut live_file_blocks)?;
-        }
-        records.push((id, record));
-    }
-    let total = non_chaff_count.saturating_add(chaff_count);
-    if total == 0 || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM) || chaff_count < MIN_CHAFF_RESERVE
-    {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    if verify_blocks {
-        verify_block_pool_partition(conn, keys.dek, &live_file_blocks)?;
-    }
-    Ok(ScannedItems { records })
+    scan_items_matching_inner(conn, keys, verify_blocks, |_, _| true)
 }
 
 /// Performs a primary-key SQLite point lookup in `vault_items` for `id` and decrypts its
@@ -7988,6 +8855,7 @@ fn read_record_optional(
         nonce: bytes_to_array(&nonce)?,
         ciphertext,
     };
+    crate::failpoints::record_db_decrypt_evaluations(conn.path(), 1);
     Ok(Some(decrypt_record(record_key, id, &envelope)?))
 }
 
@@ -8945,6 +9813,7 @@ fn initialize_with_identity(
         personal_folder_ids: std::collections::BTreeSet::new(),
         file_parents: std::collections::BTreeMap::new(),
         shared_folder_members: std::collections::BTreeMap::new(),
+        trashed_record_ids: std::collections::BTreeSet::new(),
     };
     let manifest = SlotsManifest {
         version: FORMAT_VERSION,
@@ -9006,6 +9875,13 @@ fn initialize_with_identity(
     commit_tx(transaction, path)?;
     checkpoint(&conn, path)?;
     let data_version = sqlite_data_version(&conn)?;
+    let initial_cache = CachedManifestState {
+        data_version,
+        manifest_salt: slots_manifest.salt,
+        manifest_nonce: slots_manifest.nonce,
+        slots_hash: hash,
+        manifest,
+    };
     Ok(Vault {
         db_path: path.to_path_buf(),
         conn,
@@ -9016,6 +9892,7 @@ fn initialize_with_identity(
         unlocked_via_slot_id: slot_id,
         unlocked_slot_requires_keyfile,
         runtime_index: RefCell::new(runtime_index),
+        manifest_cache: RefCell::new(Some(initial_cache)),
         index_data_version: Cell::new(Some(data_version)),
         items_verified_version: Cell::new(Some(data_version)),
         blocks_verified_version: Cell::new(Some(data_version)),
@@ -9024,6 +9901,7 @@ fn initialize_with_identity(
         last_maintenance_warning: RefCell::new(None),
         defer_wal_checkpoint: Cell::new(false),
         wal_checkpoint_pending: Cell::new(false),
+        deferred_wal_commits: Cell::new(0),
         items_mutation_epoch: Cell::new(0),
     })
 }

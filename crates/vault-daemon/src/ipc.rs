@@ -3130,18 +3130,18 @@ fn process_request_inner(
             })
         }
         DaemonRequest::TrashItem { id } => {
-            let revision =
-                lock_session(inner)?.with_vault_mut(now, |vault| vault.trash_item(&id))?;
+            let (revision, summary) = lock_session(inner)?
+                .with_vault_mut(now, |vault| vault.trash_item_with_summary(&id))?;
             if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_items(&[id]);
+                session.sync_summary_index_upserted_summary(summary);
             }
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::RestoreItem { id } => {
-            let revision =
-                lock_session(inner)?.with_vault_mut(now, |vault| vault.restore_item(&id))?;
+            let (revision, summary) = lock_session(inner)?
+                .with_vault_mut(now, |vault| vault.restore_item_with_summary(&id))?;
             if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_items(&[id]);
+                session.sync_summary_index_upserted_summary(summary);
             }
             Ok(DaemonResponse::ItemUpdated { revision })
         }
@@ -3176,20 +3176,32 @@ fn process_request_inner(
             Ok(DaemonResponse::FileUpdated { revision })
         }
         DaemonRequest::EmptyTrash => {
-            let purged = lock_session(inner)?.with_vault_mut(now, Vault::empty_trash)?;
+            let purged_entries =
+                lock_session(inner)?.with_vault_mut(now, Vault::empty_trash_entries)?;
+            let purged = purged_entries.len();
+            let mut purged_ids = Vec::with_capacity(purged);
+            for (record_id, folder_id) in purged_entries {
+                purged_ids.push(record_id);
+                if let Some(fid) = folder_id {
+                    if let Ok(mut dirty) = inner.dirty_shared_folders.lock() {
+                        dirty.insert(fid);
+                    }
+                    if let Ok(mut records) = inner.dirty_shared_records.lock() {
+                        records.entry(fid).or_default().insert(record_id);
+                    }
+                }
+            }
+            if let Ok(mut session) = lock_session(inner) {
+                session.sync_summary_index_removed_items(&purged_ids);
+            }
             Ok(DaemonResponse::TrashEmptied { purged })
         }
         DaemonRequest::SetItemFavorite { id, favorite } => {
-            let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
-                let mut record = vault.get_item(&id)?;
-                if record.trashed_at_unix.is_some() {
-                    return Err(VaultError::Crypto("restore item from Trash before editing"));
-                }
-                record.favorite = favorite;
-                vault.update_item(&id, &record)
+            let (revision, summary) = lock_session(inner)?.with_vault_mut(now, |vault| {
+                vault.set_item_favorite_with_summary(&id, favorite)
             })?;
             if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_items(&[id]);
+                session.sync_summary_index_upserted_summary(summary);
             }
             Ok(DaemonResponse::ItemUpdated { revision })
         }
@@ -6104,8 +6116,7 @@ fn shared_folder_mutation(
 ) -> Result<SharedFolderMutation, VaultError> {
     if matches!(
         request,
-        DaemonRequest::EmptyTrash
-            | DaemonRequest::CompactTombstones { .. }
+        DaemonRequest::CompactTombstones { .. }
             | DaemonRequest::Import1PuxFromPath { dry_run: false, .. }
             | DaemonRequest::ImportKdbxFromPath { dry_run: false, .. }
     ) {
@@ -6138,9 +6149,7 @@ fn shared_folder_mutation(
         _ => None,
     };
     if let Some(id) = item_id {
-        let previous = lock_session(inner)?.with_vault(now, |vault| {
-            Ok(vault.get_item(&id).ok().and_then(|record| record.folder_id))
-        })?;
+        let previous = lock_session(inner)?.lookup_item_folder_id(now, &id)?;
         folders.extend(previous);
         if let DaemonRequest::UpdateItem { folder_id, .. } = request
             && let Some(fid) = *folder_id
@@ -6154,12 +6163,7 @@ fn shared_folder_mutation(
         _ => None,
     };
     if let Some(parent_id) = parent_id {
-        let folder_id = lock_session(inner)?.with_vault(now, |vault| {
-            Ok(vault
-                .get_item(&parent_id)
-                .ok()
-                .and_then(|record| record.folder_id))
-        })?;
+        let folder_id = lock_session(inner)?.lookup_item_folder_id(now, &parent_id)?;
         folders.extend(folder_id);
     }
     let file_id = match request {
@@ -7612,9 +7616,12 @@ fn sync_pool(
     if !background || inner.outbound_dirty.load(Ordering::SeqCst) {
         let mut batches = 0usize;
         while batches < 256 && !inner.shutdown.load(Ordering::SeqCst) {
-            let Some(export) = sync_write(inner, now, background, Vault::export_sync_delta)? else {
+            let Some(prepared) =
+                sync_write(inner, now, background, Vault::prepare_sync_delta_batch)?
+            else {
                 break;
             };
+            let export = prepared.seal()?;
             batches = batches.saturating_add(1);
             for blob in &export.blobs {
                 transport.write_cas_object_for_bytes(

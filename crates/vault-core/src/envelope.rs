@@ -476,7 +476,7 @@ impl std::fmt::Debug for ApiCredentialDetails {
 
 /// Type-specific structured detail payload paired with rich [`ItemType`] variants inside
 /// [`VaultRecord::details`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ItemDetails {
     PaymentCard(CardDetails),
@@ -570,7 +570,7 @@ pub const MAX_PASSWORD_HISTORY: usize = 20;
 
 /// Unified encrypted JSON payload stored inside every `vault_items` row across real items, files,
 /// personal/shared folders, tombstones, integration settings, and decoy chaff rows.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultRecord {
     pub kind: RecordKind,
@@ -616,6 +616,25 @@ pub struct VaultRecord {
     pub file: Option<FileMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_settings: Option<IntegrationSettingsRecord>,
+}
+
+impl ZeroizeOnDrop for VaultRecord {}
+
+impl Drop for VaultRecord {
+    /// Unconditionally zeroizes all secret and metadata fields of [`VaultRecord`] (passwords, TOTP
+    /// seeds, notes, card PAN/CVV/PINs, SSH private keys, custom fields, password history, and
+    /// integration API tokens) whenever a record leaves scope via move, filter discard, or error unwind.
+    ///
+    /// # Arguments
+    ///
+    /// * `&mut self` - The [`VaultRecord`] instance being dropped.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()` after scrubbing all record buffers in place.
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl std::fmt::Debug for VaultRecord {
@@ -1423,6 +1442,7 @@ pub fn decrypt_record_for_class(
     expect_integration: bool,
     envelope: &XChaChaEnvelope,
 ) -> Result<VaultRecord, VaultError> {
+    crate::failpoints::record_item_decrypt_evaluation();
     if (id == &INTEGRATION_SETTINGS_RECORD_ID) != expect_integration {
         return Err(VaultError::AuthenticationFailed);
     }
@@ -1512,6 +1532,7 @@ pub fn decrypt_record_with_scratch(
     ciphertext: &[u8],
     scratch: &mut Zeroizing<Vec<u8>>,
 ) -> Result<VaultRecord, VaultError> {
+    crate::failpoints::record_item_decrypt_evaluation();
     let expect_integration = id == &INTEGRATION_SETTINGS_RECORD_ID;
     let valid_len = ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES
         && ciphertext

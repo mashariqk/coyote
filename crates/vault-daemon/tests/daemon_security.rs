@@ -11250,3 +11250,178 @@ fn two_stage_distress_wipes_post_enrollment_slot_keyfiles_and_retries_unneutrali
     ));
     assert_eq!(count_verifiers(), 0);
 }
+
+#[test]
+fn shared_folder_mutation_uses_summary_without_full_record_decrypt() {
+    use coyote_vault_core::envelope::ItemType;
+    use coyote_vault_core::failpoints::install_db_decrypt_counter;
+    use coyote_vault_daemon::protocol::{ItemQueryParams, ItemQueryScope, MAX_QUERY_ITEMS_LIMIT};
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.auto_sync_interval = Duration::from_secs(3600);
+    let state_dir = dir.path().join("state");
+    let _server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = DaemonClient::connect(&dir.path().join("runtime")).unwrap();
+    let data_dir = dir.path().join("deamp-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let keyfile = dir.path().join("deamp.key");
+    let profile_id = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "De-Amplified Mutations".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(keyfile),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => panic!("expected VaultCreated"),
+    };
+    let cache_db = VaultProfileRegistry::load(&state_dir)
+        .unwrap()
+        .get(&profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    let db_decrypts = install_db_decrypt_counter(cache_db);
+
+    let shared_folder_id = match client
+        .request(&DaemonRequest::CreateSharedFolder {
+            name: "Ops Shared".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FolderCreated { folder_id } => folder_id,
+        _ => panic!("expected FolderCreated"),
+    };
+
+    let mut target_id = uuid::Uuid::nil();
+    let mut second_id = uuid::Uuid::nil();
+    for idx in 0..12usize {
+        let id = match client
+            .request(&DaemonRequest::AddItem {
+                title: format!("Service #{idx:02}"),
+                username: format!("user{idx}@example.org"),
+                password: SensitiveString::new("Service-Secret-998877!"),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: Some("https://service.example.org".into()),
+                notes: None,
+                folder_id: (idx == 0).then_some(shared_folder_id),
+                favorite: false,
+                personal_folder_id: None,
+                tags: vec!["prod".into()],
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => panic!("expected ItemAdded"),
+        };
+        if idx == 0 {
+            target_id = id;
+        } else if idx == 1 {
+            second_id = id;
+        }
+    }
+
+    // Hydrate `VaultSummaryIndex` via `QueryItems`.
+    let mut query = ItemQueryParams::default();
+    query.scope = ItemQueryScope::All;
+    query.limit = MAX_QUERY_ITEMS_LIMIT;
+    match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(query.clone()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => {
+            assert_eq!(page.total_matched, 12);
+        }
+        _ => panic!("expected QueriedItems"),
+    }
+
+    // 1. `SetItemFavorite` on a shared-folder item must decrypt the row strictly ONCE
+    // (`0` SQLite decrypts in `shared_folder_mutation` + `1` in `set_item_favorite_with_summary` + `0` in `sync_summary_index_upserted_summary`).
+    db_decrypts.reset();
+    match client
+        .request(&DaemonRequest::SetItemFavorite {
+            id: target_id,
+            favorite: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemUpdated { revision } => assert_eq!(revision, 2),
+        _ => panic!("expected ItemUpdated"),
+    }
+    assert_eq!(
+        db_decrypts.evaluations(),
+        1,
+        "SetItemFavorite must perform exactly 1 record decryption when VaultSummaryIndex is warm"
+    );
+
+    // 2. `TrashItem` and `RestoreItem` must likewise perform strictly 1 record decryption each.
+    db_decrypts.reset();
+    match client
+        .request(&DaemonRequest::TrashItem { id: target_id })
+        .unwrap()
+    {
+        DaemonResponse::ItemUpdated { revision } => assert_eq!(revision, 3),
+        _ => panic!("expected ItemUpdated"),
+    }
+    assert_eq!(db_decrypts.evaluations(), 1);
+
+    db_decrypts.reset();
+    match client
+        .request(&DaemonRequest::RestoreItem { id: target_id })
+        .unwrap()
+    {
+        DaemonResponse::ItemUpdated { revision } => assert_eq!(revision, 4),
+        _ => panic!("expected ItemUpdated"),
+    }
+    assert_eq!(db_decrypts.evaluations(), 1);
+
+    // 3. Trash `second_id` and run `EmptyTrash`: must decrypt only the 1 trashed row and keep
+    // `VaultSummaryIndex` warm (`0` decrypts on the subsequent `QueryItems` call!).
+    let _ = client
+        .request(&DaemonRequest::TrashItem { id: second_id })
+        .unwrap();
+    db_decrypts.reset();
+    match client.request(&DaemonRequest::EmptyTrash).unwrap() {
+        DaemonResponse::TrashEmptied { purged } => assert_eq!(purged, 1),
+        _ => panic!("expected TrashEmptied"),
+    }
+    assert_eq!(
+        db_decrypts.evaluations(),
+        1,
+        "EmptyTrash must decrypt only the 1 trashed item, not the 11 active items"
+    );
+
+    db_decrypts.reset();
+    match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(query),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => {
+            assert_eq!(page.total_matched, 11);
+            assert!(
+                page.items
+                    .iter()
+                    .any(|item| item.id == target_id && item.favorite)
+            );
+        }
+        _ => panic!("expected QueriedItems"),
+    }
+    assert_eq!(
+        db_decrypts.evaluations(),
+        0,
+        "QueryItems after EmptyTrash must hit the incrementally updated VaultSummaryIndex with 0 SQLite decrypts"
+    );
+}

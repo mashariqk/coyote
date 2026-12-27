@@ -3513,6 +3513,120 @@ impl Session {
         }
     }
 
+    /// Resolves an item's shared-folder UUID (`Option<Uuid>`) without decrypting full secret
+    /// fields: checks a fresh [`crate::summary_index::VaultSummaryIndex`] in `O(1)` RAM first
+    /// (`0` SQLite decrypts), falling back to `Vault::get_item_summary` when the index is cold.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `id` - Target item UUID whose `folder_id` is needed for shared-folder routing.
+    ///
+    /// # Returns
+    /// * `Ok(Option<Uuid>)` with the item's `folder_id` (or `None` if personal/missing), or `Err(VaultError::AuthenticationFailed)` when locked.
+    pub(crate) fn lookup_item_folder_id(
+        &mut self,
+        now: Instant,
+        id: &Uuid,
+    ) -> Result<Option<Uuid>, VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            vault,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        let epoch = vault.items_mutation_epoch();
+        let dv = vault.current_sqlite_data_version()?;
+        let folder_id = if let Some(index) = summary_index
+            .as_deref()
+            .filter(|index| index.is_fresh(epoch, dv))
+        {
+            index.get_folder_id(id).flatten()
+        } else {
+            vault
+                .get_item_summary(id)
+                .ok()
+                .and_then(|summary| summary.folder_id)
+        };
+        self.touch(now);
+        Ok(folder_id)
+    }
+
+    /// Incrementally upserts a pre-projected [`coyote_vault_core::storage::ItemSummary`] into the
+    /// unlocked summary index without re-reading or re-decrypting the item row from SQLite.
+    ///
+    /// # Arguments
+    /// * `summary` - Fresh [`coyote_vault_core::storage::ItemSummary`] produced by the committed mutation.
+    ///
+    /// # Returns
+    /// * `()` after updating the summary index in `O(log N)` (or invalidating it if multi-step).
+    pub(crate) fn sync_summary_index_upserted_summary(
+        &mut self,
+        summary: coyote_vault_core::storage::ItemSummary,
+    ) {
+        let State::Unlocked {
+            vault,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let Some(index) = summary_index.as_deref_mut() else {
+            return;
+        };
+        let epoch = vault.items_mutation_epoch();
+        let Ok(dv) = vault.current_sqlite_data_version() else {
+            *summary_index = None;
+            return;
+        };
+        if !index.can_advance_single_step(epoch, dv) {
+            *summary_index = None;
+            return;
+        }
+        index.upsert_item(summary, epoch, dv);
+    }
+
+    /// Incrementally removes a batch of purged record UUIDs (such as `EmptyTrash` targets) from the
+    /// unlocked summary index in `O(|item_ids| log N)` without rescanning active items.
+    ///
+    /// # Arguments
+    /// * `item_ids` - Slice of purged record UUIDs returned by `Vault::empty_trash_ids`.
+    ///
+    /// # Returns
+    /// * `()` after pruning removed items and advancing the index freshness epoch.
+    pub(crate) fn sync_summary_index_removed_items(&mut self, item_ids: &[Uuid]) {
+        let State::Unlocked {
+            vault,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let Some(index) = summary_index.as_deref_mut() else {
+            return;
+        };
+        let epoch = vault.items_mutation_epoch();
+        let Ok(dv) = vault.current_sqlite_data_version() else {
+            *summary_index = None;
+            return;
+        };
+        if !index.can_advance_single_step(epoch, dv) {
+            *summary_index = None;
+            return;
+        }
+        if item_ids.is_empty() {
+            index.advance_epoch(epoch, dv);
+            return;
+        }
+        for id in item_ids {
+            index.remove_item(id, epoch, dv);
+        }
+    }
+
     /// Incrementally removes `item_id` from the unlocked summary index in `O(1)`.
     ///
     /// # Arguments

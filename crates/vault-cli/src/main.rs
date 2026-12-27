@@ -100,7 +100,9 @@ use coyote_vault_daemon::{
         reject_key_path_inside_data_dirs, resolve_connect_data_dir, resolve_with_existing_ancestor,
         validate_data_dir_isolation, validate_profile_display_name, vaults_directory,
     },
-    protocol::FactorCredentials,
+    protocol::{
+        FactorCredentials, ItemQueryParams, ItemQueryScope, ItemSummaryView, MAX_QUERY_ITEMS_LIMIT,
+    },
     sync_transport::{BlindSyncPool, is_invalid_peer_bundle_error, read_sync_object_for_bytes},
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -1189,6 +1191,15 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             link_fields,
         ),
         Command::List { folder, item_type } => {
+            if cli.key_file.is_empty()
+                && !cli.yubikey
+                && cli.yubikey_serial.is_none()
+                && !cli.fido2_pin_stdin
+                && cli.target_slot_id.is_none()
+                && let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)?
+            {
+                return print_daemon_paged_item_list(&client, *folder, *item_type);
+            }
             let session = unlock_session(cli)?;
             for summary in session
                 .vault
@@ -1909,29 +1920,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
             Ok(())
         }
         DaemonCommand::List { folder, item_type } => {
-            if let DaemonResponse::Items { ref items } =
-                client.request_detailed(&DaemonRequest::ListItems { folder_id: *folder })?
-            {
-                for item in items.iter().filter(|item| {
-                    item_type.is_none_or(|item_type| item.item_type == item_type.core())
-                }) {
-                    println!(
-                        "{} | rev {} | {}{}{} ({}){}",
-                        item.id,
-                        item.revision,
-                        sanitize_terminal_line(&item.title),
-                        item_type_tag(item.item_type),
-                        if item.has_totp { " [2fa]" } else { "" },
-                        sanitize_terminal_line(&item.subtitle),
-                        if item.attachment_count > 0 {
-                            format!(" [files: {}]", item.attachment_count)
-                        } else {
-                            String::new()
-                        }
-                    );
-                }
-            }
-            Ok(())
+            print_daemon_paged_item_list(&client, *folder, *item_type)
         }
         DaemonCommand::Get {
             id,
@@ -6512,6 +6501,95 @@ fn parse_link_fields(inputs: &[String]) -> anyhow::Result<Vec<CustomField>> {
         .collect()
 }
 
+/// Streams item summaries from an unlocked `coyoted` session in bounded `500`-item
+/// [`DaemonRequest::QueryItems`] pages so 100,000+-item vaults never serialize or buffer a
+/// monolithic `ListItems` IPC payload.
+///
+/// # Arguments
+/// * `client` - Authenticated local [`DaemonClient`] connected to `coyoted`.
+/// * `scope` - [`ItemQueryScope`] selecting active, shared-folder, category, or trashed items.
+/// * `sort_by` - Wire sort order token (`"title_asc"` for active listings or `"trash_desc"` for Trash).
+/// * `on_item` - Callback invoked sequentially for each [`ItemSummaryView`] in the paged stream.
+///
+/// # Returns
+/// `Ok(())` once all pages have been streamed, or an `anyhow::Error` on IPC or authentication failure.
+fn stream_daemon_query_items(
+    client: &DaemonClient,
+    scope: ItemQueryScope,
+    sort_by: &str,
+    mut on_item: impl FnMut(&ItemSummaryView),
+) -> anyhow::Result<()> {
+    let mut offset = 0usize;
+    loop {
+        let mut params = ItemQueryParams::default();
+        params.scope = scope.clone();
+        params.sort_by = sort_by.to_owned();
+        params.offset = offset;
+        params.limit = MAX_QUERY_ITEMS_LIMIT;
+        let query = Box::new(params);
+        match client.request_detailed(&DaemonRequest::QueryItems { query })? {
+            DaemonResponse::QueriedItems { ref page } => {
+                let count = page.items.len();
+                for item in &page.items {
+                    on_item(item);
+                }
+                offset = offset.saturating_add(count);
+                if count == 0 || offset >= page.total_matched {
+                    break;
+                }
+            }
+            _ => bail!("unexpected coyoted QueryItems response"),
+        }
+    }
+    Ok(())
+}
+
+/// Prints active vault item summaries streamed via paged [`DaemonRequest::QueryItems`] calls,
+/// applying optional shared-folder and item-category filters without transferring trashed rows.
+///
+/// # Arguments
+/// * `client` - Authenticated local [`DaemonClient`] connected to an unlocked `coyoted` session.
+/// * `folder` - Optional shared-folder UUID filter.
+/// * `item_type` - Optional CLI item category filter.
+///
+/// # Returns
+/// `Ok(())` once every matching active item summary has been printed to `stdout`, or an `anyhow::Error` on IPC failure.
+fn print_daemon_paged_item_list(
+    client: &DaemonClient,
+    folder: Option<Uuid>,
+    item_type: Option<ItemTypeArg>,
+) -> anyhow::Result<()> {
+    let scope = match (folder, item_type) {
+        (Some(folder_id), _) => ItemQueryScope::Shared { folder_id },
+        (None, Some(kind)) => ItemQueryScope::Category {
+            item_type: kind.core(),
+        },
+        (None, None) => ItemQueryScope::All,
+    };
+    stream_daemon_query_items(client, scope, "title_asc", |item| {
+        if folder.is_some()
+            && let Some(kind) = item_type
+            && item.item_type != kind.core()
+        {
+            return;
+        }
+        println!(
+            "{} | rev {} | {}{}{} ({}){}",
+            item.id,
+            item.revision,
+            sanitize_terminal_line(&item.title),
+            item_type_tag(item.item_type),
+            if item.has_totp { " [2fa]" } else { "" },
+            sanitize_terminal_line(&item.subtitle),
+            if item.attachment_count > 0 {
+                format!(" [files: {}]", item.attachment_count)
+            } else {
+                String::new()
+            }
+        );
+    })
+}
+
 /// Executes `coyote trash` subcommands (`list`, `item`, `restore`, `empty`) via an unlocked
 /// `coyoted` session over IPC or directly against a standalone `.vault` session flushed to the
 /// Vault Data Folder.
@@ -6527,19 +6605,15 @@ fn trash_cli_command(cli: &Cli, command: &TrashCommand) -> anyhow::Result<()> {
     if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
         match command {
             TrashCommand::List => {
-                if let DaemonResponse::Items { ref items } =
-                    client.request_detailed(&DaemonRequest::ListItems { folder_id: None })?
-                {
-                    for item in items.iter().filter(|item| item.trashed_at_unix.is_some()) {
-                        println!(
-                            "{} | rev {} | {} | trashed {}",
-                            item.id,
-                            item.revision,
-                            sanitize_terminal_line(&item.title),
-                            item.trashed_at_unix.unwrap_or_default()
-                        );
-                    }
-                }
+                stream_daemon_query_items(&client, ItemQueryScope::Trash, "trash_desc", |item| {
+                    println!(
+                        "{} | rev {} | {} | trashed {}",
+                        item.id,
+                        item.revision,
+                        sanitize_terminal_line(&item.title),
+                        item.trashed_at_unix.unwrap_or_default()
+                    );
+                })?;
                 if let DaemonResponse::Files { ref files } =
                     client.request_detailed(&DaemonRequest::ListFiles {
                         folder_id: None,

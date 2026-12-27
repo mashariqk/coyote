@@ -27,7 +27,7 @@ use coyote_vault_core::{
     storage::{ItemSummary, PersonalFolderSummary, Vault},
 };
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::protocol::{
     CategoryCountView, ItemQueryPageView, ItemQueryParams, ItemQueryScope, ItemSummaryView,
@@ -48,6 +48,13 @@ pub const MAX_GET_ITEM_SUMMARIES_IDS: usize = 512;
 pub const MAX_LINKED_ITEMS_RETURNED: usize = 256;
 /// Default page size applied when [`ItemQueryParams::limit`] is `0`.
 const DEFAULT_QUERY_ITEMS_LIMIT: usize = 160;
+/// Minimum item count at which [`VaultSummaryIndex::from_parts`] parallelizes [`IndexedEntry::build`] across worker threads.
+const PARALLEL_SUMMARY_BUILD_THRESHOLD: usize = 2_048;
+/// Maximum worker threads spawned during parallel summary index construction.
+const MAX_SUMMARY_BUILD_WORKERS: usize = 8;
+
+/// Byte-offset `(start, end)` slice into [`IndexedEntry::norm_blob`].
+type ByteSpan = (u32, u32);
 
 /// Canonical sort ordering modes supported by [`VaultSummaryIndex::query`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,20 +210,18 @@ fn is_bare_url_scheme_only(lower: &str) -> bool {
     )
 }
 
-/// Extracts and lowercases the host component (stripping scheme, userinfo, port, IPv6 brackets, path, and query) from `raw_url`.
+/// Extracts the host component (stripping scheme, userinfo, port, IPv6 brackets, path, and query)
+/// from an already-lowercased URL slice without allocating intermediate heap strings.
 ///
 /// # Arguments
-/// * `raw_url` - Optional item URL string.
+/// * `url_lower` - Lowercased URL string slice.
 ///
 /// # Returns
-/// * Lowercase host `String`, or an empty `String` when absent or scheme-only.
-fn extract_url_host(raw_url: Option<&str>) -> String {
-    let Some(raw) = raw_url else {
-        return String::new();
-    };
-    let trimmed = raw.trim().to_lowercase();
-    if is_bare_url_scheme_only(&trimmed) {
-        return String::new();
+/// * Borrowed lowercase host `&str`, or `""` when `url_lower` is empty or scheme-only.
+fn extract_host_from_lowercased_url(url_lower: &str) -> &str {
+    let trimmed = url_lower.trim();
+    if is_bare_url_scheme_only(trimmed) {
+        return "";
     }
     let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
         let valid_scheme = !scheme.is_empty()
@@ -224,9 +229,9 @@ fn extract_url_host(raw_url: Option<&str>) -> String {
                 b.is_ascii_lowercase()
                     || (idx > 0 && (b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'-')))
             });
-        if valid_scheme { rest } else { trimmed.as_str() }
+        if valid_scheme { rest } else { trimmed }
     } else {
-        trimmed.as_str()
+        trimmed
     };
     let authority = without_scheme
         .split(['/', '?', '#'])
@@ -236,44 +241,77 @@ fn extract_url_host(raw_url: Option<&str>) -> String {
         .rsplit_once('@')
         .map_or(authority, |(_, right)| right);
     if host_port.is_empty() {
-        return String::new();
+        return "";
     }
     if let Some(after_open) = host_port.strip_prefix('[') {
         if let Some((inside, _)) = after_open.split_once(']') {
-            return inside.to_owned();
+            return inside;
         }
-        return after_open.trim_end_matches(']').to_owned();
+        return after_open.trim_end_matches(']');
     }
     if let Some((host, port)) = host_port.rsplit_once(':')
         && !port.is_empty()
         && port.bytes().all(|b| b.is_ascii_digit())
     {
-        return host.to_owned();
+        return host;
     }
-    host_port.to_owned()
+    host_port
 }
 
-/// Splits a lowercased string into contiguous alphanumeric / `.` / `_` / `-` word tokens for prefix ranking.
+/// Checks whether any contiguous alphanumeric / `.` / `_` / `-` word token in `lower` begins with `prefix`.
 ///
 /// # Arguments
-/// * `lower` - Lowercased text (such as an item title) to tokenize.
+/// * `lower` - Lowercased text slice (such as an item title) to scan.
+/// * `prefix` - Lowercased query term prefix to test.
 ///
 /// # Returns
-/// * `Vec<String>` of extracted word tokens.
-fn tokenize_words(lower: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    for ch in lower.chars() {
-        if ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-            current.push(ch);
-        } else if !current.is_empty() {
-            words.push(std::mem::take(&mut current));
+/// * `true` if at least one non-empty word token in `lower` starts with `prefix`; `false` otherwise.
+fn has_word_prefix(lower: &str, prefix: &str) -> bool {
+    lower
+        .split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-')))
+        .any(|word| !word.is_empty() && word.starts_with(prefix))
+}
+
+/// Appends a space separator (when `blob` is non-empty) followed by the lowercase expansion of
+/// `raw` into `blob`, returning its `(start, end)` UTF-8 byte span.
+///
+/// # Arguments
+/// * `blob` - Destination normalized search buffer.
+/// * `raw` - Source UTF-8 string to lowercase into `blob`.
+///
+/// # Returns
+/// * [`ByteSpan`] marking the appended lowercase text inside `blob`.
+fn push_lower_span(blob: &mut String, raw: &str) -> ByteSpan {
+    if !blob.is_empty() {
+        blob.push(' ');
+    }
+    let start = u32::try_from(blob.len()).unwrap_or(u32::MAX);
+    for ch in raw.chars() {
+        for lower_ch in ch.to_lowercase() {
+            blob.push(lower_ch);
         }
     }
-    if !current.is_empty() {
-        words.push(current);
+    let end = u32::try_from(blob.len()).unwrap_or(start);
+    (start, end)
+}
+
+/// Appends a space separator (when `blob` is non-empty) followed by an already-lowercased slice
+/// `already_lower` into `blob`, returning its `(start, end)` UTF-8 byte span.
+///
+/// # Arguments
+/// * `blob` - Destination normalized search buffer.
+/// * `already_lower` - Lowercased UTF-8 slice to append verbatim.
+///
+/// # Returns
+/// * [`ByteSpan`] marking the appended slice inside `blob`.
+fn push_verbatim_span(blob: &mut String, already_lower: &str) -> ByteSpan {
+    if !blob.is_empty() {
+        blob.push(' ');
     }
-    words
+    let start = u32::try_from(blob.len()).unwrap_or(u32::MAX);
+    blob.push_str(already_lower);
+    let end = u32::try_from(blob.len()).unwrap_or(start);
+    (start, end)
 }
 
 /// Case-insensitive natural numeric string comparison matching `{ sensitivity: "base", numeric: true }`.
@@ -387,25 +425,23 @@ fn compare_uuid_hyphenated_ascii(left: &Uuid, right: &Uuid) -> Ordering {
     left.as_bytes().cmp(right.as_bytes())
 }
 
-/// Pre-tokenized, zeroize-on-drop non-secret search entry paired with its [`ItemSummaryView`].
+/// Pre-normalized, single-buffer zeroize-on-drop non-secret search entry paired with its [`ItemSummaryView`].
 struct IndexedEntry {
     summary: ItemSummaryView,
     outgoing_link_labels: Vec<String>,
-    title_lower: String,
-    title_words: Vec<String>,
-    url_lower: String,
-    host_lower: String,
-    host_parts: Vec<String>,
-    username_lower: String,
-    subtitle_lower: String,
-    tags_lower: Vec<String>,
-    folder_lower: String,
-    custom_labels_lower: String,
-    search_blob: String,
+    norm_blob: Zeroizing<String>,
+    title_span: ByteSpan,
+    host_span: ByteSpan,
+    url_span: ByteSpan,
+    username_span: ByteSpan,
+    subtitle_span: ByteSpan,
+    tags_span: ByteSpan,
+    folder_span: ByteSpan,
+    custom_span: ByteSpan,
 }
 
 impl Drop for IndexedEntry {
-    /// Zeroizes all pre-lowercased search tokens, link labels, and composite search strings on drop.
+    /// Zeroizes outgoing link labels and the packed `norm_blob` search buffer on drop.
     ///
     /// # Arguments
     /// * None.
@@ -416,29 +452,14 @@ impl Drop for IndexedEntry {
         for label in &mut self.outgoing_link_labels {
             label.zeroize();
         }
-        self.title_lower.zeroize();
-        for word in &mut self.title_words {
-            word.zeroize();
-        }
-        self.url_lower.zeroize();
-        self.host_lower.zeroize();
-        for part in &mut self.host_parts {
-            part.zeroize();
-        }
-        self.username_lower.zeroize();
-        self.subtitle_lower.zeroize();
-        for tag in &mut self.tags_lower {
-            tag.zeroize();
-        }
-        self.folder_lower.zeroize();
-        self.custom_labels_lower.zeroize();
-        self.search_blob.zeroize();
+        self.norm_blob.zeroize();
     }
 }
 
 impl IndexedEntry {
-    /// Precomputes lowercased title, URL/host, username, subtitle, tag, folder, and custom-label tokens
-    /// for fast conjunctive matching and relevance scoring.
+    /// Packs lowercased title, URL/host, username, subtitle, newline-delimited tags, folder names,
+    /// custom-field labels, and category synonyms into a single [`Zeroizing<String>`] buffer with
+    /// `(u32, u32)` byte spans to avoid per-field heap allocations at 100,000+ items.
     ///
     /// # Arguments
     /// * `summary` - Non-secret [`ItemSummaryView`] for the item.
@@ -447,71 +468,143 @@ impl IndexedEntry {
     /// * `shared_folders` - Map from Shared Folder UUID to current folder display name.
     ///
     /// # Returns
-    /// * Constructed [`IndexedEntry`] ready for search scoring and natural sorting.
+    /// * Constructed [`IndexedEntry`] ready for zero-allocation search scoring and natural sorting.
     fn build(
         summary: ItemSummaryView,
         outgoing_link_labels: Vec<String>,
         personal_folders: &BTreeMap<Uuid, String>,
         shared_folders: &BTreeMap<Uuid, String>,
     ) -> Self {
-        let title_lower = summary.title.to_lowercase();
-        let title_words = tokenize_words(&title_lower);
-        let url_lower = summary
-            .url
-            .as_deref()
-            .map(str::to_lowercase)
-            .unwrap_or_default();
-        let host_lower = extract_url_host(summary.url.as_deref());
-        let host_parts = host_lower
-            .split('.')
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let username_lower = summary.username.to_lowercase();
-        let subtitle_lower = summary.subtitle.to_lowercase();
-        let tags_lower = summary
-            .tags
-            .iter()
-            .map(|tag| tag.to_lowercase())
-            .collect::<Vec<_>>();
-        let personal_lower = summary
+        let url_raw = summary.url.as_deref().unwrap_or_default();
+        let personal_raw = summary
             .personal_folder_id
             .and_then(|fid| personal_folders.get(&fid))
-            .map(|name| name.to_lowercase())
-            .unwrap_or_default();
-        let shared_lower = summary
+            .map_or("", String::as_str);
+        let shared_raw = summary
             .folder_id
             .and_then(|fid| shared_folders.get(&fid))
-            .map(|name| name.to_lowercase())
-            .unwrap_or_default();
-        let folder_lower = match (personal_lower.is_empty(), shared_lower.is_empty()) {
-            (true, true) => String::new(),
-            (false, true) => personal_lower,
-            (true, false) => shared_lower,
-            (false, false) => format!("{personal_lower} {shared_lower}"),
+            .map_or("", String::as_str);
+        let approx_cap = summary
+            .title
+            .len()
+            .saturating_add(url_raw.len().saturating_mul(2))
+            .saturating_add(summary.username.len())
+            .saturating_add(summary.subtitle.len())
+            .saturating_add(personal_raw.len())
+            .saturating_add(shared_raw.len())
+            .saturating_add(96);
+        let mut blob = String::with_capacity(approx_cap);
+
+        let title_span = push_lower_span(&mut blob, &summary.title);
+        let url_span = push_lower_span(&mut blob, url_raw);
+        let host_span = {
+            let url_start = usize::try_from(url_span.0).unwrap_or(0);
+            let url_end = usize::try_from(url_span.1).unwrap_or(url_start);
+            let host_start_and_len = blob.get(url_start..url_end).map(|url_slice| {
+                let host_slice = extract_host_from_lowercased_url(url_slice);
+                let offset = host_slice.as_ptr() as usize - url_slice.as_ptr() as usize;
+                (url_start.saturating_add(offset), host_slice.len())
+            });
+            if !blob.is_empty() {
+                blob.push(' ');
+            }
+            let h_start = u32::try_from(blob.len()).unwrap_or(u32::MAX);
+            if let Some((src_start, src_len)) = host_start_and_len
+                && src_len > 0
+            {
+                blob.extend_from_within(src_start..src_start.saturating_add(src_len));
+            }
+            let h_end = u32::try_from(blob.len()).unwrap_or(h_start);
+            (h_start, h_end)
         };
-        let custom_labels_lower = summary.custom_field_labels.join(" ").to_lowercase();
-        let type_aliases = item_type_alias_tokens(summary.item_type).join(" ");
-        let ui_type_lower = item_type_ui_label(summary.item_type).to_lowercase();
-        let tags_joined = tags_lower.join(" ");
-        let search_blob = format!(
-            "{title_lower} {host_lower} {url_lower} {username_lower} {subtitle_lower} {tags_joined} {folder_lower} {custom_labels_lower} {ui_type_lower} {type_aliases}"
-        );
+        let username_span = push_lower_span(&mut blob, &summary.username);
+        let subtitle_span = push_lower_span(&mut blob, &summary.subtitle);
+
+        if !blob.is_empty() {
+            blob.push(' ');
+        }
+        let tags_start = u32::try_from(blob.len()).unwrap_or(u32::MAX);
+        for (idx, tag) in summary.tags.iter().enumerate() {
+            if idx > 0 {
+                blob.push('\n');
+            }
+            for ch in tag.chars() {
+                for lower_ch in ch.to_lowercase() {
+                    blob.push(lower_ch);
+                }
+            }
+        }
+        let tags_end = u32::try_from(blob.len()).unwrap_or(tags_start);
+        let tags_span = (tags_start, tags_end);
+
+        if !blob.is_empty() {
+            blob.push(' ');
+        }
+        let folder_start = u32::try_from(blob.len()).unwrap_or(u32::MAX);
+        for ch in personal_raw.chars() {
+            for lower_ch in ch.to_lowercase() {
+                blob.push(lower_ch);
+            }
+        }
+        if !personal_raw.is_empty() && !shared_raw.is_empty() {
+            blob.push(' ');
+        }
+        for ch in shared_raw.chars() {
+            for lower_ch in ch.to_lowercase() {
+                blob.push(lower_ch);
+            }
+        }
+        let folder_end = u32::try_from(blob.len()).unwrap_or(folder_start);
+        let folder_span = (folder_start, folder_end);
+
+        if !blob.is_empty() {
+            blob.push(' ');
+        }
+        let custom_start = u32::try_from(blob.len()).unwrap_or(u32::MAX);
+        for (idx, label) in summary.custom_field_labels.iter().enumerate() {
+            if idx > 0 {
+                blob.push(' ');
+            }
+            for ch in label.chars() {
+                for lower_ch in ch.to_lowercase() {
+                    blob.push(lower_ch);
+                }
+            }
+        }
+        let custom_end = u32::try_from(blob.len()).unwrap_or(custom_start);
+        let custom_span = (custom_start, custom_end);
+
+        let _ = push_lower_span(&mut blob, item_type_ui_label(summary.item_type));
+        for alias in item_type_alias_tokens(summary.item_type) {
+            let _ = push_verbatim_span(&mut blob, alias);
+        }
+
         Self {
             summary,
             outgoing_link_labels,
-            title_lower,
-            title_words,
-            url_lower,
-            host_lower,
-            host_parts,
-            username_lower,
-            subtitle_lower,
-            tags_lower,
-            folder_lower,
-            custom_labels_lower,
-            search_blob,
+            norm_blob: Zeroizing::new(blob),
+            title_span,
+            host_span,
+            url_span,
+            username_span,
+            subtitle_span,
+            tags_span,
+            folder_span,
+            custom_span,
         }
+    }
+
+    /// Resolves a `(start, end)` [`ByteSpan`] against `self.norm_blob` without unchecked indexing.
+    ///
+    /// # Arguments
+    /// * `span` - UTF-8 byte range recorded during [`Self::build`].
+    ///
+    /// # Returns
+    /// * Borrowed `&str` slice for `span`, or `""` if out of bounds.
+    fn span_str(&self, span: ByteSpan) -> &str {
+        let start = usize::try_from(span.0).unwrap_or(0);
+        let end = usize::try_from(span.1).unwrap_or(start);
+        self.norm_blob.get(start..end).unwrap_or_default()
     }
 
     /// Checks whether the item carries an `expires_at_unix` deadline at or before `now_unix`.
@@ -718,11 +811,11 @@ fn score_entry(
     if parsed.require_favorite && !item.favorite {
         return None;
     }
+    let tags_lower = entry.span_str(entry.tags_span);
     for tag in &parsed.tag_filters {
-        if !entry
-            .tags_lower
-            .iter()
-            .any(|candidate| candidate.contains(tag))
+        if !tags_lower
+            .split('\n')
+            .any(|candidate| !candidate.is_empty() && candidate.contains(tag.as_str()))
         {
             return None;
         }
@@ -742,74 +835,79 @@ fn score_entry(
             return None;
         }
     }
+    let folder_lower = entry.span_str(entry.folder_span);
     for folder_term in &parsed.folder_filters {
-        if !entry.folder_lower.contains(folder_term.as_str()) {
+        if !folder_lower.contains(folder_term.as_str()) {
             return None;
         }
     }
 
+    let title_lower = entry.span_str(entry.title_span);
+    let host_lower = entry.span_str(entry.host_span);
+    let url_lower = entry.span_str(entry.url_span);
+    let username_lower = entry.span_str(entry.username_span);
+    let subtitle_lower = entry.span_str(entry.subtitle_span);
+    let custom_labels_lower = entry.span_str(entry.custom_span);
+    let search_blob = entry.norm_blob.as_str();
+
     let mut score = 0i32;
     for term in &parsed.terms {
-        if !entry.search_blob.contains(term.as_str()) {
+        let term_str = term.as_str();
+        if !search_blob.contains(term_str) {
             return None;
         }
-        if entry.title_lower == *term {
+        if title_lower == term_str {
             score = score.saturating_add(240);
-        } else if entry.title_lower.starts_with(term.as_str()) {
+        } else if title_lower.starts_with(term_str) {
             score = score.saturating_add(160);
-        } else if entry
-            .title_words
-            .iter()
-            .any(|word| word.starts_with(term.as_str()))
-        {
+        } else if has_word_prefix(title_lower, term_str) {
             score = score.saturating_add(125);
-        } else if entry.title_lower.contains(term.as_str()) {
+        } else if title_lower.contains(term_str) {
             score = score.saturating_add(85);
         }
 
-        if entry.host_lower == *term || entry.host_parts.iter().any(|part| part == term) {
+        if host_lower == term_str
+            || host_lower
+                .split('.')
+                .any(|part| !part.is_empty() && part == term_str)
+        {
             score = score.saturating_add(170);
-        } else if entry.host_lower.starts_with(term.as_str())
-            || entry
-                .host_parts
-                .iter()
-                .any(|part| part.starts_with(term.as_str()))
+        } else if host_lower.starts_with(term_str)
+            || host_lower
+                .split('.')
+                .any(|part| !part.is_empty() && part.starts_with(term_str))
         {
             score = score.saturating_add(130);
-        } else if entry.url_lower.contains(term.as_str()) {
+        } else if url_lower.contains(term_str) {
             score = score.saturating_add(65);
         }
 
-        if entry.username_lower == *term {
+        if username_lower == term_str {
             score = score.saturating_add(110);
-        } else if entry.username_lower.starts_with(term.as_str()) {
+        } else if username_lower.starts_with(term_str) {
             score = score.saturating_add(80);
-        } else if entry.username_lower.contains(term.as_str())
-            || entry.subtitle_lower.contains(term.as_str())
-        {
+        } else if username_lower.contains(term_str) || subtitle_lower.contains(term_str) {
             score = score.saturating_add(45);
         }
 
-        if entry
-            .tags_lower
-            .iter()
-            .any(|tag| tag == term || tag.starts_with(term.as_str()))
+        if tags_lower
+            .split('\n')
+            .any(|tag| !tag.is_empty() && (tag == term_str || tag.starts_with(term_str)))
         {
             score = score.saturating_add(75);
         }
-        if entry.folder_lower.contains(term.as_str()) {
+        if folder_lower.contains(term_str) {
             score = score.saturating_add(40);
         }
-        if entry.custom_labels_lower.contains(term.as_str()) {
+        if custom_labels_lower.contains(term_str) {
             score = score.saturating_add(35);
         }
-        if ui_lower.starts_with(term.as_str())
-            || aliases.iter().any(|alias| alias.starts_with(term.as_str()))
+        if ui_lower.starts_with(term_str) || aliases.iter().any(|alias| alias.starts_with(term_str))
         {
             score = score.saturating_add(25);
         }
     }
-    if parsed.terms.len() > 1 && entry.title_lower.starts_with(parsed.raw_lower.as_str()) {
+    if parsed.terms.len() > 1 && title_lower.starts_with(parsed.raw_lower.as_str()) {
         score = score.saturating_add(90);
     }
     if item.favorite {
@@ -870,6 +968,102 @@ fn compare_entries_for_sort(left: &IndexedEntry, right: &IndexedEntry, mode: Sor
     }
 }
 
+/// Compares two `(entry_idx, score, order_rank)` search matches in descending relevance `score`
+/// order, breaking score ties deterministically by ascending `order_rank` from `cached_sort`.
+///
+/// # Arguments
+/// * `left` - First `(entry_idx, score, order_rank)` candidate tuple.
+/// * `right` - Second `(entry_idx, score, order_rank)` candidate tuple.
+///
+/// # Returns
+/// * Strict total [`Ordering`] placing higher scores and lower `order_rank` values first.
+fn compare_scored_tuples(left: &(usize, i32, usize), right: &(usize, i32, usize)) -> Ordering {
+    right.1.cmp(&left.1).then_with(|| left.2.cmp(&right.2))
+}
+
+/// Locates `target` inside `indices` in `O(log N)` comparisons using `compare_entries_for_sort`.
+///
+/// # Arguments
+/// * `entries` - Backing [`IndexedEntry`] slice referenced by `indices`.
+/// * `indices` - Entry-index permutation sorted under `mode`.
+/// * `target_idx` - Expected entry index at the matching binary-search slot.
+/// * `target_entry` - Reference [`IndexedEntry`] supplying the sort key and tie-breaker UUID.
+/// * `mode` - Active [`SortMode`] governing `indices`.
+///
+/// # Returns
+/// * `Some(pos)` when `indices[pos] == target_idx`, or `None` if invariant checks fail.
+fn find_sorted_position(
+    entries: &[IndexedEntry],
+    indices: &[usize],
+    target_idx: usize,
+    target_entry: &IndexedEntry,
+    mode: SortMode,
+) -> Option<usize> {
+    let pos = indices
+        .binary_search_by(|&probe_idx| match entries.get(probe_idx) {
+            Some(probe) => compare_entries_for_sort(probe, target_entry, mode),
+            None => Ordering::Less,
+        })
+        .ok()?;
+    (indices.get(pos) == Some(&target_idx)).then_some(pos)
+}
+
+/// Cached non-query filtered entry permutation enabling `O(limit)` (`< 0.1 ms`) virtual scroll
+/// slicing and `O(1)` adjacent-item selection lookup across 100,000+ items.
+struct FilteredOrderCache {
+    scope: ItemQueryScope,
+    sort_mode: SortMode,
+    require_favorites: bool,
+    require_totp: bool,
+    require_files: bool,
+    exclude_expired: bool,
+    max_expired_at: Option<i64>,
+    min_future_expiry: Option<i64>,
+    first_active_item_id: Option<Uuid>,
+    matched_indices: Vec<usize>,
+    pos_by_entry_idx: Vec<u32>,
+}
+
+impl FilteredOrderCache {
+    /// Checks whether this cached filter permutation is exact for `params`, `sort_mode`, and `now_unix`,
+    /// automatically invalidating the instant `now_unix` crosses an item expiration boundary.
+    ///
+    /// # Arguments
+    /// * `params` - Incoming [`ItemQueryParams`] for a query without search text.
+    /// * `sort_mode` - Resolved [`SortMode`] for `params`.
+    /// * `now_unix` - Effective Unix timestamp for expiry evaluation.
+    /// * `entries_len` - Current length of `VaultSummaryIndex::entries`.
+    ///
+    /// # Returns
+    /// * `true` if `matched_indices` is guaranteed identical to a fresh scan; `false` otherwise.
+    fn matches(
+        &self,
+        params: &ItemQueryParams,
+        sort_mode: SortMode,
+        now_unix: i64,
+        entries_len: usize,
+    ) -> bool {
+        if self.pos_by_entry_idx.len() != entries_len
+            || self.sort_mode != sort_mode
+            || self.scope != params.scope
+            || self.require_favorites != params.require_favorites
+            || self.require_totp != params.require_totp
+            || self.require_files != params.require_files
+            || self.exclude_expired != params.exclude_expired
+        {
+            return false;
+        }
+        if self.exclude_expired {
+            let after_last_expired = self.max_expired_at.is_none_or(|ts| ts <= now_unix);
+            let before_next_expiry = self.min_future_expiry.is_none_or(|ts| now_unix < ts);
+            if !after_last_expired || !before_next_expiry {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Unlocked-only in-memory non-secret item summary and search/sort index.
 pub(crate) struct VaultSummaryIndex {
     mutation_epoch: u64,
@@ -887,6 +1081,7 @@ pub(crate) struct VaultSummaryIndex {
     tag_counts: BTreeMap<String, usize>,
     sorted_tags_cache: Option<Vec<TagCountView>>,
     cached_sort: Option<(SortMode, Vec<usize>)>,
+    filtered_cache: Option<FilteredOrderCache>,
 }
 
 impl Drop for VaultSummaryIndex {
@@ -917,6 +1112,7 @@ impl Drop for VaultSummaryIndex {
         self.incoming_links.clear();
         self.index_by_id.clear();
         self.cached_sort = None;
+        self.filtered_cache = None;
     }
 }
 
@@ -955,7 +1151,7 @@ impl VaultSummaryIndex {
     /// # Returns
     /// * Fully populated [`VaultSummaryIndex`] with sidebar facet counts and backlink graph.
     pub(crate) fn from_parts(
-        summaries: Vec<ItemSummary>,
+        mut summaries: Vec<ItemSummary>,
         personal_list: &[PersonalFolderSummary],
         shared_list: &[SharedFolderSummary],
         mutation_epoch: u64,
@@ -970,11 +1166,69 @@ impl VaultSummaryIndex {
             .map(|sf| (sf.folder_id, sf.name.clone()))
             .collect::<BTreeMap<_, _>>();
 
+        let total_len = summaries.len();
+        let worker_count = if total_len >= PARALLEL_SUMMARY_BUILD_THRESHOLD {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .clamp(1, MAX_SUMMARY_BUILD_WORKERS)
+        } else {
+            1
+        };
+
+        let built_entries = if worker_count > 1 {
+            let chunk_size = total_len.div_ceil(worker_count);
+            let mut input_chunks = Vec::with_capacity(worker_count);
+            while !summaries.is_empty() {
+                let take_len = chunk_size.min(summaries.len());
+                input_chunks.push(summaries.drain(..take_len).collect::<Vec<_>>());
+            }
+            let personal_ref = &personal_folders;
+            let shared_ref = &shared_folders;
+            let chunk_outputs = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(input_chunks.len());
+                for chunk in input_chunks {
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for raw_summary in chunk {
+                            let (view, labels) = item_summary_to_view_with_labels(raw_summary);
+                            local.push(IndexedEntry::build(view, labels, personal_ref, shared_ref));
+                        }
+                        local
+                    }));
+                }
+                let mut outputs = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    if let Ok(built) = handle.join() {
+                        outputs.push(built);
+                    }
+                }
+                outputs
+            });
+            let mut flat = Vec::with_capacity(total_len);
+            for mut part in chunk_outputs {
+                flat.append(&mut part);
+            }
+            flat
+        } else {
+            let mut flat = Vec::with_capacity(total_len);
+            for raw_summary in summaries {
+                let (view, labels) = item_summary_to_view_with_labels(raw_summary);
+                flat.push(IndexedEntry::build(
+                    view,
+                    labels,
+                    &personal_folders,
+                    &shared_folders,
+                ));
+            }
+            flat
+        };
+
         let mut out = Self {
             mutation_epoch,
             sqlite_data_version,
-            entries: Vec::with_capacity(summaries.len()),
-            index_by_id: HashMap::with_capacity(summaries.len()),
+            entries: Vec::with_capacity(built_entries.len()),
+            index_by_id: HashMap::with_capacity(built_entries.len()),
             personal_folders,
             shared_folders,
             incoming_links: HashMap::new(),
@@ -986,17 +1240,40 @@ impl VaultSummaryIndex {
             tag_counts: BTreeMap::new(),
             sorted_tags_cache: None,
             cached_sort: None,
+            filtered_cache: None,
         };
-        for (idx, raw_summary) in summaries.into_iter().enumerate() {
-            let (view, labels) = item_summary_to_view_with_labels(raw_summary);
-            out.index_by_id.insert(view.id, idx);
-            out.adjust_metrics(&view, true);
-            out.register_links(&view);
-            let entry =
-                IndexedEntry::build(view, labels, &out.personal_folders, &out.shared_folders);
+        for (idx, entry) in built_entries.into_iter().enumerate() {
+            out.index_by_id.insert(entry.summary.id, idx);
+            out.adjust_metrics(&entry.summary, true);
+            out.register_links(&entry.summary);
             out.entries.push(entry);
         }
         out
+    }
+
+    /// Looks up the shared-folder UUID (`Option<Uuid>`) for `id` in `O(1)` without touching SQLite.
+    ///
+    /// # Arguments
+    /// * `id` - Target item UUID to inspect.
+    ///
+    /// # Returns
+    /// * `Some(folder_id)` when `id` is present in the hydrated index, or `None` if `id` is absent.
+    pub(crate) fn get_folder_id(&self, id: &Uuid) -> Option<Option<Uuid>> {
+        let &idx = self.index_by_id.get(id)?;
+        let entry = self.entries.get(idx)?;
+        Some(entry.summary.folder_id)
+    }
+
+    /// Reports whether an incremental sort permutation cache is currently populated.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` if `self.cached_sort` holds a live sorted index vector; `false` otherwise.
+    #[cfg(test)]
+    pub(crate) fn has_cached_sort(&self) -> bool {
+        self.cached_sort.is_some()
     }
 
     /// Checks whether this index matches both `mutation_epoch` and `sqlite_data_version`.
@@ -1134,38 +1411,90 @@ impl VaultSummaryIndex {
         }
     }
 
-    /// Inserts or replaces a single item summary in `O(1)` while preserving cached title sort order
-    /// whenever an existing item's `title` is unchanged.
+    /// Inserts or replaces a single item summary while maintaining `cached_sort` incrementally in
+    /// `O(log N)` binary-search comparisons so consecutive mutations never trigger `O(N log N)` resorts.
     ///
     /// # Arguments
-    /// * `summary` - Updated [`ItemSummary`] read from `Vault::get_item_summary`.
+    /// * `summary` - Updated [`ItemSummary`] projected from the committed record.
     /// * `next_mutation_epoch` - Post-mutation `Vault::items_mutation_epoch()`.
     /// * `sqlite_data_version` - Current SQLite `PRAGMA data_version`.
     ///
     /// # Returns
-    /// * `()` after updating entries, facet metrics, backlink graph, and epoch stamps.
+    /// * `()` after updating entries, facet metrics, backlink graph, incremental sort order, and epoch stamps.
     pub(crate) fn upsert_item(
         &mut self,
         summary: ItemSummary,
         next_mutation_epoch: u64,
         sqlite_data_version: i64,
     ) {
+        self.filtered_cache = None;
         let (view, labels) = item_summary_to_view_with_labels(summary);
         let id = view.id;
-        let mut preserve_title_sort = false;
         if let Some(&existing_idx) = self.index_by_id.get(&id)
-            && let Some(existing_entry) = self.entries.get(existing_idx)
+            && self.entries.get(existing_idx).is_some()
         {
-            let prev = existing_entry.summary.clone();
-            preserve_title_sort = prev.title == view.title;
-            self.adjust_metrics(&prev, false);
-            self.unregister_links(&prev);
+            let prev = self
+                .entries
+                .get(existing_idx)
+                .map(|entry| entry.summary.clone());
+            if let Some(prev_summary) = prev {
+                self.adjust_metrics(&prev_summary, false);
+                self.unregister_links(&prev_summary);
+            }
             self.adjust_metrics(&view, true);
             self.register_links(&view);
             let rebuilt =
                 IndexedEntry::build(view, labels, &self.personal_folders, &self.shared_folders);
-            if let Some(slot) = self.entries.get_mut(existing_idx) {
-                *slot = rebuilt;
+            enum ExistingSortAction {
+                InPlace,
+                Relocate(SortMode, usize),
+                Invalidate,
+            }
+            let sort_action = match (self.cached_sort.as_ref(), self.entries.get(existing_idx)) {
+                (Some((mode, indices)), Some(old_entry)) => {
+                    if compare_entries_for_sort(old_entry, &rebuilt, *mode) == Ordering::Equal {
+                        ExistingSortAction::InPlace
+                    } else {
+                        find_sorted_position(&self.entries, indices, existing_idx, old_entry, *mode)
+                            .map_or(ExistingSortAction::Invalidate, |old_pos| {
+                                ExistingSortAction::Relocate(*mode, old_pos)
+                            })
+                    }
+                }
+                (None, _) => ExistingSortAction::InPlace,
+                _ => ExistingSortAction::Invalidate,
+            };
+            match sort_action {
+                ExistingSortAction::InPlace => {
+                    if let Some(slot) = self.entries.get_mut(existing_idx) {
+                        *slot = rebuilt;
+                    }
+                }
+                ExistingSortAction::Relocate(mode, old_pos) => {
+                    if let Some((_, indices)) = self.cached_sort.as_mut() {
+                        indices.remove(old_pos);
+                    }
+                    if let Some(slot) = self.entries.get_mut(existing_idx) {
+                        *slot = rebuilt;
+                    }
+                    if let (Some((_, indices)), Some(target_entry)) =
+                        (self.cached_sort.as_mut(), self.entries.get(existing_idx))
+                    {
+                        let insert_pos = indices.partition_point(|&probe_idx| {
+                            self.entries.get(probe_idx).is_some_and(|probe| {
+                                compare_entries_for_sort(probe, target_entry, mode)
+                                    == Ordering::Less
+                            })
+                        });
+                        indices.insert(insert_pos, existing_idx);
+                    }
+                }
+                ExistingSortAction::Invalidate => {
+                    if let Some(slot) = self.entries.get_mut(existing_idx) {
+                        *slot = rebuilt;
+                    }
+                    self.cached_sort = None;
+                }
             }
         } else {
             let next_idx = self.entries.len();
@@ -1175,20 +1504,23 @@ impl VaultSummaryIndex {
             let rebuilt =
                 IndexedEntry::build(view, labels, &self.personal_folders, &self.shared_folders);
             self.entries.push(rebuilt);
-        }
-        if !preserve_title_sort
-            || !self
-                .cached_sort
-                .as_ref()
-                .is_some_and(|(mode, _)| matches!(mode, SortMode::TitleAsc | SortMode::TitleDesc))
-        {
-            self.cached_sort = None;
+            if let (Some((mode, indices)), Some(new_entry)) =
+                (self.cached_sort.as_mut(), self.entries.get(next_idx))
+            {
+                let insert_pos = indices.partition_point(|&probe_idx| {
+                    self.entries.get(probe_idx).is_some_and(|probe| {
+                        compare_entries_for_sort(probe, new_entry, *mode) == Ordering::Less
+                    })
+                });
+                indices.insert(insert_pos, next_idx);
+            }
         }
         self.mutation_epoch = next_mutation_epoch;
         self.sqlite_data_version = sqlite_data_version;
     }
 
-    /// Removes `id` from the summary index in `O(1)` via `swap_remove`, updating metrics, backlinks, and ID lookup slots.
+    /// Removes `id` from the summary index via `swap_remove`, updating metrics, backlinks, ID lookup
+    /// slots, and `cached_sort` in `O(log N)` binary-search comparisons without invalidating sort order.
     ///
     /// # Arguments
     /// * `id` - UUID of the deleted or purged item.
@@ -1196,13 +1528,14 @@ impl VaultSummaryIndex {
     /// * `sqlite_data_version` - Current SQLite `PRAGMA data_version`.
     ///
     /// # Returns
-    /// * `()` after removing the entry (if present), invalidating cached sort indices, and advancing epoch stamps.
+    /// * `()` after removing the entry (if present), updating `cached_sort`, and advancing epoch stamps.
     pub(crate) fn remove_item(
         &mut self,
         id: &Uuid,
         next_mutation_epoch: u64,
         sqlite_data_version: i64,
     ) {
+        self.filtered_cache = None;
         if let Some(removed_idx) = self.index_by_id.remove(id) {
             let last_idx = self.entries.len().saturating_sub(1);
             if let Some(removed_entry) = self.entries.get(removed_idx) {
@@ -1210,14 +1543,38 @@ impl VaultSummaryIndex {
                 self.adjust_metrics(&prev, false);
                 self.unregister_links(&prev);
             }
+            if let Some((mode, indices)) = self.cached_sort.as_mut() {
+                let removed_pos = self.entries.get(removed_idx).and_then(|removed_entry| {
+                    find_sorted_position(&self.entries, indices, removed_idx, removed_entry, *mode)
+                });
+                let moved_pos = if removed_idx < last_idx {
+                    self.entries.get(last_idx).and_then(|moved_entry| {
+                        find_sorted_position(&self.entries, indices, last_idx, moved_entry, *mode)
+                    })
+                } else {
+                    None
+                };
+                match (removed_pos, removed_idx < last_idx, moved_pos) {
+                    (Some(r_pos), false, _) => {
+                        indices.remove(r_pos);
+                    }
+                    (Some(r_pos), true, Some(m_pos)) => {
+                        if let Some(slot) = indices.get_mut(m_pos) {
+                            *slot = removed_idx;
+                        }
+                        indices.remove(r_pos);
+                    }
+                    _ => {
+                        self.cached_sort = None;
+                    }
+                }
+            }
             self.entries.swap_remove(removed_idx);
             if removed_idx < self.entries.len()
                 && let Some(moved) = self.entries.get(removed_idx)
             {
                 self.index_by_id.insert(moved.summary.id, removed_idx);
             }
-            let _ = last_idx;
-            self.cached_sort = None;
         }
         self.mutation_epoch = next_mutation_epoch;
         self.sqlite_data_version = sqlite_data_version;
@@ -1256,6 +1613,7 @@ impl VaultSummaryIndex {
         next_mutation_epoch: u64,
         sqlite_data_version: i64,
     ) {
+        self.filtered_cache = None;
         let next_personal: BTreeMap<Uuid, String> = personal_list
             .iter()
             .map(|pf| (pf.folder_id, pf.name.clone()))
@@ -1518,13 +1876,157 @@ impl VaultSummaryIndex {
             params.limit.min(MAX_QUERY_ITEMS_LIMIT)
         };
 
-        let ordered_len = self.ensure_sorted_indices(sort_mode).len();
+        if !parsed.has_query {
+            let cache_hit = self
+                .filtered_cache
+                .as_ref()
+                .is_some_and(|cache| cache.matches(params, sort_mode, now_unix, total_items));
+            if !cache_hit {
+                let _ = self.ensure_sorted_indices(sort_mode);
+                let ordered_copy = self
+                    .cached_sort
+                    .as_ref()
+                    .map(|(_, v)| v.as_slice())
+                    .unwrap_or(&[]);
+                let first_active_item_id = ordered_copy.iter().find_map(|&idx| {
+                    let entry = self.entries.get(idx)?;
+                    entry
+                        .summary
+                        .trashed_at_unix
+                        .is_none()
+                        .then_some(entry.summary.id)
+                });
+                let mut matched = Vec::new();
+                let mut pos_by_entry_idx = vec![u32::MAX; total_items];
+                let mut max_expired_at: Option<i64> = None;
+                let mut min_future_expiry: Option<i64> = None;
+
+                for &idx in ordered_copy {
+                    let Some(entry) = self.entries.get(idx) else {
+                        continue;
+                    };
+                    let item = &entry.summary;
+                    if want_trash != item.trashed_at_unix.is_some() {
+                        continue;
+                    }
+                    let in_scope = match &params.scope {
+                        ItemQueryScope::All | ItemQueryScope::Trash => true,
+                        ItemQueryScope::Favorites => item.favorite,
+                        ItemQueryScope::Category { item_type } => item.item_type == *item_type,
+                        ItemQueryScope::Personal { folder_id } => {
+                            item.personal_folder_id == Some(*folder_id)
+                        }
+                        ItemQueryScope::Shared { folder_id } => item.folder_id == Some(*folder_id),
+                        ItemQueryScope::Tag { tag } => {
+                            item.tags.iter().any(|candidate| candidate == tag)
+                        }
+                    };
+                    if !in_scope {
+                        continue;
+                    }
+                    if params.require_favorites && !item.favorite {
+                        continue;
+                    }
+                    if params.require_totp && !item.has_totp {
+                        continue;
+                    }
+                    if params.require_files && item.attachment_count == 0 {
+                        continue;
+                    }
+                    if params.exclude_expired
+                        && let Some(expires_at) = item.expires_at_unix
+                    {
+                        if expires_at <= now_unix {
+                            max_expired_at =
+                                Some(max_expired_at.map_or(expires_at, |cur| cur.max(expires_at)));
+                            continue;
+                        }
+                        min_future_expiry =
+                            Some(min_future_expiry.map_or(expires_at, |cur| cur.min(expires_at)));
+                    }
+                    let pos = matched.len();
+                    if let Some(slot) = pos_by_entry_idx.get_mut(idx) {
+                        *slot = u32::try_from(pos).unwrap_or(u32::MAX);
+                    }
+                    matched.push(idx);
+                }
+
+                self.filtered_cache = Some(FilteredOrderCache {
+                    scope: params.scope.clone(),
+                    sort_mode,
+                    require_favorites: params.require_favorites,
+                    require_totp: params.require_totp,
+                    require_files: params.require_files,
+                    exclude_expired: params.exclude_expired,
+                    max_expired_at,
+                    min_future_expiry,
+                    first_active_item_id,
+                    matched_indices: matched,
+                    pos_by_entry_idx,
+                });
+            }
+
+            let Some(cache) = self.filtered_cache.as_ref() else {
+                return ItemQueryPageView::default();
+            };
+            let total_matched = cache.matched_indices.len();
+            let first_active_item_id = cache.first_active_item_id;
+            let mut selected_index = None;
+            let mut prev_item_id = None;
+            let mut next_item_id = None;
+            if let Some(target_id) = params.selected_id
+                && let Some(&target_entry_idx) = self.index_by_id.get(&target_id)
+                && let Some(&raw_pos) = cache.pos_by_entry_idx.get(target_entry_idx)
+                && raw_pos != u32::MAX
+            {
+                let pos = usize::try_from(raw_pos).unwrap_or(0);
+                selected_index = Some(pos);
+                if let Some(prev_pos) = pos.checked_sub(1)
+                    && let Some(&prev_entry_idx) = cache.matched_indices.get(prev_pos)
+                    && let Some(prev_entry) = self.entries.get(prev_entry_idx)
+                {
+                    prev_item_id = Some(prev_entry.summary.id);
+                }
+                if let Some(&next_entry_idx) = cache.matched_indices.get(pos.saturating_add(1))
+                    && let Some(next_entry) = self.entries.get(next_entry_idx)
+                {
+                    next_item_id = Some(next_entry.summary.id);
+                }
+            }
+
+            let clamped_offset = params.offset.min(total_matched);
+            let end = clamped_offset.saturating_add(limit).min(total_matched);
+            let slice = cache
+                .matched_indices
+                .get(clamped_offset..end)
+                .unwrap_or_default();
+            let mut page_items = Vec::with_capacity(slice.len());
+            for &entry_idx in slice {
+                if let Some(entry) = self.entries.get(entry_idx) {
+                    page_items.push(entry.summary.clone());
+                }
+            }
+
+            return ItemQueryPageView {
+                items: page_items,
+                offset: clamped_offset,
+                total_matched,
+                scope_total,
+                total_items,
+                selected_index,
+                prev_item_id,
+                next_item_id,
+                first_active_item_id,
+                sidebar_metrics,
+            };
+        }
+
+        let _ = self.ensure_sorted_indices(sort_mode);
         let ordered_copy = self
             .cached_sort
             .as_ref()
             .map(|(_, v)| v.as_slice())
             .unwrap_or(&[]);
-        let _ = ordered_len;
 
         let first_active_item_id = ordered_copy.iter().find_map(|&idx| {
             let entry = self.entries.get(idx)?;
@@ -1535,11 +2037,17 @@ impl VaultSummaryIndex {
                 .then_some(entry.summary.id)
         });
 
-        let scope_matches = |item: &ItemSummaryView| -> bool {
+        let mut scored: Vec<(usize, i32, usize)> = Vec::new();
+        let mut selected_tuple: Option<(usize, i32, usize)> = None;
+        for (order_rank, &idx) in ordered_copy.iter().enumerate() {
+            let Some(entry) = self.entries.get(idx) else {
+                continue;
+            };
+            let item = &entry.summary;
             if want_trash != item.trashed_at_unix.is_some() {
-                return false;
+                continue;
             }
-            match &params.scope {
+            let in_scope = match &params.scope {
                 ItemQueryScope::All | ItemQueryScope::Trash => true,
                 ItemQueryScope::Favorites => item.favorite,
                 ItemQueryScope::Category { item_type } => item.item_type == *item_type,
@@ -1548,94 +2056,78 @@ impl VaultSummaryIndex {
                 }
                 ItemQueryScope::Shared { folder_id } => item.folder_id == Some(*folder_id),
                 ItemQueryScope::Tag { tag } => item.tags.iter().any(|candidate| candidate == tag),
+            };
+            if !in_scope {
+                continue;
             }
-        };
+            if params.require_favorites && !item.favorite {
+                continue;
+            }
+            if params.require_totp && !item.has_totp {
+                continue;
+            }
+            if params.require_files && item.attachment_count == 0 {
+                continue;
+            }
+            if let Some(score) = score_entry(entry, &parsed, now_unix, params.exclude_expired) {
+                let tuple = (idx, score, order_rank);
+                if params.selected_id == Some(item.id) {
+                    selected_tuple = Some(tuple);
+                }
+                scored.push(tuple);
+            }
+        }
 
-        let matched_indices: Vec<usize> = if !parsed.has_query {
-            let mut matched = Vec::new();
-            for &idx in ordered_copy {
-                let Some(entry) = self.entries.get(idx) else {
-                    continue;
-                };
-                let item = &entry.summary;
-                if !scope_matches(item) {
-                    continue;
-                }
-                if params.require_favorites && !item.favorite {
-                    continue;
-                }
-                if params.require_totp && !item.has_totp {
-                    continue;
-                }
-                if params.require_files && item.attachment_count == 0 {
-                    continue;
-                }
-                if params.exclude_expired && entry.is_expired(now_unix) {
-                    continue;
-                }
-                matched.push(idx);
-            }
-            matched
-        } else {
-            let mut scored: Vec<(usize, i32)> = Vec::new();
-            for &idx in ordered_copy {
-                let Some(entry) = self.entries.get(idx) else {
-                    continue;
-                };
-                let item = &entry.summary;
-                if !scope_matches(item) {
-                    continue;
-                }
-                if params.require_favorites && !item.favorite {
-                    continue;
-                }
-                if params.require_totp && !item.has_totp {
-                    continue;
-                }
-                if params.require_files && item.attachment_count == 0 {
-                    continue;
-                }
-                if let Some(score) = score_entry(entry, &parsed, now_unix, params.exclude_expired) {
-                    scored.push((idx, score));
-                }
-            }
-            scored.sort_by_key(|left| std::cmp::Reverse(left.1));
-            scored.into_iter().map(|(idx, _)| idx).collect()
-        };
-
-        let total_matched = matched_indices.len();
+        let total_matched = scored.len();
         let mut selected_index = None;
         let mut prev_item_id = None;
         let mut next_item_id = None;
-        if let Some(target_id) = params.selected_id {
-            for (pos, &entry_idx) in matched_indices.iter().enumerate() {
-                if self
-                    .entries
-                    .get(entry_idx)
-                    .is_some_and(|entry| entry.summary.id == target_id)
-                {
-                    selected_index = Some(pos);
-                    if let Some(prev_pos) = pos.checked_sub(1)
-                        && let Some(&prev_entry_idx) = matched_indices.get(prev_pos)
-                        && let Some(prev_entry) = self.entries.get(prev_entry_idx)
-                    {
-                        prev_item_id = Some(prev_entry.summary.id);
+        if let Some(sel) = selected_tuple {
+            let mut rank = 0usize;
+            let mut best_prev: Option<(usize, i32, usize)> = None;
+            let mut best_next: Option<(usize, i32, usize)> = None;
+            for candidate in &scored {
+                match compare_scored_tuples(candidate, &sel) {
+                    Ordering::Less => {
+                        rank = rank.saturating_add(1);
+                        if best_prev.is_none_or(|prev| {
+                            compare_scored_tuples(candidate, &prev) == Ordering::Greater
+                        }) {
+                            best_prev = Some(*candidate);
+                        }
                     }
-                    if let Some(&next_entry_idx) = matched_indices.get(pos.saturating_add(1))
-                        && let Some(next_entry) = self.entries.get(next_entry_idx)
-                    {
-                        next_item_id = Some(next_entry.summary.id);
+                    Ordering::Greater => {
+                        if best_next.is_none_or(|next| {
+                            compare_scored_tuples(candidate, &next) == Ordering::Less
+                        }) {
+                            best_next = Some(*candidate);
+                        }
                     }
-                    break;
+                    Ordering::Equal => {}
                 }
             }
+            selected_index = Some(rank);
+            prev_item_id = best_prev
+                .and_then(|(e_idx, _, _)| self.entries.get(e_idx))
+                .map(|entry| entry.summary.id);
+            next_item_id = best_next
+                .and_then(|(e_idx, _, _)| self.entries.get(e_idx))
+                .map(|entry| entry.summary.id);
         }
 
         let clamped_offset = params.offset.min(total_matched);
         let end = clamped_offset.saturating_add(limit).min(total_matched);
-        let slice = matched_indices.get(clamped_offset..end).unwrap_or_default();
+        if end > 0 {
+            if scored.len() > end {
+                let _ = scored.select_nth_unstable_by(end - 1, compare_scored_tuples);
+            }
+            if let Some(top_slice) = scored.get_mut(..end) {
+                top_slice.sort_unstable_by(compare_scored_tuples);
+            }
+        }
+        let slice = scored.get(clamped_offset..end).unwrap_or_default();
         let mut page_items = Vec::with_capacity(slice.len());
-        for &entry_idx in slice {
+        for &(entry_idx, _, _) in slice {
             if let Some(entry) = self.entries.get(entry_idx) {
                 page_items.push(entry.summary.clone());
             }
@@ -1811,7 +2303,156 @@ mod tests {
         let t_upsert = std::time::Instant::now();
         index.upsert_item(updated, 2, 42);
         let upsert_ms = t_upsert.elapsed().as_secs_f64() * 1000.0;
+        assert!(index.has_cached_sort());
 
         let _ = (build_ms, cold_q_ms, scroll_ms, search_ms, upsert_ms);
+    }
+
+    #[test]
+    fn hundred_thousand_item_query_scroll_insert_and_cli_paged_list() {
+        let mut items = Vec::with_capacity(100_005);
+        let domains = [
+            "https://github.com/org",
+            "https://stripe.com/dashboard",
+            "https://cloudflare.com",
+            "https://acme-corp.io",
+            "https://proton.me",
+        ];
+        for i in 0..100_000u128 {
+            let domain = domains[(i as usize) % domains.len()];
+            items.push(sample_summary(
+                i + 1,
+                &format!("HundredK Credential #{i:06}"),
+                Some(domain),
+                i.is_multiple_of(50),
+            ));
+        }
+        for t in 0..5u128 {
+            let mut trashed = sample_summary(
+                200_000 + t,
+                &format!("Trashed Credential #{t:02}"),
+                Some("https://trash.example.org"),
+                false,
+            );
+            trashed.trashed_at_unix = Some(1_700_500_000 + i64::try_from(t).unwrap_or(0));
+            items.push(trashed);
+        }
+
+        let mut index = VaultSummaryIndex::from_parts(items, &[], &[], 1, 99);
+
+        // 1. Cold query builds cached sort + FilteredOrderCache across 100,000 active items.
+        let mut q = ItemQueryParams::default();
+        q.scope = ItemQueryScope::All;
+        q.sort_by = "title_asc".into();
+        q.limit = 200;
+        q.offset = 0;
+        q.include_sidebar_metrics = true;
+        let first_page = index.query(&q);
+        assert_eq!(first_page.total_matched, 100_000);
+        assert_eq!(first_page.total_items, 100_005);
+        assert_eq!(first_page.items.len(), 200);
+        assert!(index.has_cached_sort());
+        let metrics = first_page.sidebar_metrics.as_ref().unwrap();
+        assert_eq!(metrics.active_count, 100_000);
+        assert_eq!(metrics.trash_count, 5);
+
+        // 2. O(limit) FilteredOrderCache virtual scroll at offset 50,000 + O(1) selected_id lookup.
+        q.offset = 50_000;
+        q.include_sidebar_metrics = false;
+        q.selected_id = Some(Uuid::from_u128(50_001));
+        let mid_page = index.query(&q);
+        assert_eq!(mid_page.items.len(), 200);
+        assert_eq!(mid_page.items[0].title, "HundredK Credential #050000");
+        assert_eq!(mid_page.selected_index, Some(50_000));
+        assert_eq!(mid_page.prev_item_id, Some(Uuid::from_u128(50_000)));
+        assert_eq!(mid_page.next_item_id, Some(Uuid::from_u128(50_002)));
+
+        // 3. Broad prefix search ("https") matching all 100,000 active items via partial top-K sort.
+        let mut broad = ItemQueryParams::default();
+        broad.scope = ItemQueryScope::All;
+        broad.search_query = "https".into();
+        broad.limit = 200;
+        broad.selected_id = Some(Uuid::from_u128(50_001));
+        let broad_page = index.query(&broad);
+        assert_eq!(broad_page.total_matched, 100_000);
+        assert_eq!(broad_page.items.len(), 200);
+        assert!(broad_page.selected_index.is_some());
+
+        // 4. Incremental O(log N) new-item insert, title-relocating update, and removal keep cached_sort!
+        let inserted_id = 300_001u128;
+        index.upsert_item(
+            sample_summary(
+                inserted_id,
+                "AAA First Credential",
+                Some("https://first.example.org"),
+                true,
+            ),
+            2,
+            99,
+        );
+        assert!(
+            index.has_cached_sort(),
+            "inserting a new item must maintain cached_sort incrementally in O(log N)"
+        );
+        q.offset = 0;
+        q.selected_id = None;
+        let top_after_insert = index.query(&q);
+        assert_eq!(top_after_insert.total_matched, 100_001);
+        assert_eq!(top_after_insert.items[0].title, "AAA First Credential");
+
+        index.upsert_item(
+            sample_summary(
+                inserted_id,
+                "ZZZ Last Credential",
+                Some("https://last.example.org"),
+                true,
+            ),
+            3,
+            99,
+        );
+        assert!(
+            index.has_cached_sort(),
+            "relocating an updated item's title must maintain cached_sort incrementally"
+        );
+        q.offset = 100_000;
+        let tail_after_rename = index.query(&q);
+        assert_eq!(tail_after_rename.items.len(), 1);
+        assert_eq!(tail_after_rename.items[0].title, "ZZZ Last Credential");
+
+        index.remove_item(&Uuid::from_u128(inserted_id), 4, 99);
+        assert!(
+            index.has_cached_sort(),
+            "removing an item via swap_remove must maintain cached_sort incrementally"
+        );
+
+        // 5. CLI-equivalent 500-item paged streaming yields all 100,000 active items and 0 trashed items.
+        let mut streamed_active = 0usize;
+        let mut offset = 0usize;
+        loop {
+            let mut page_req = ItemQueryParams::default();
+            page_req.scope = ItemQueryScope::All;
+            page_req.sort_by = "title_asc".into();
+            page_req.offset = offset;
+            page_req.limit = MAX_QUERY_ITEMS_LIMIT;
+            let page = index.query(&page_req);
+            assert!(
+                page.items.iter().all(|item| item.trashed_at_unix.is_none()),
+                "active paged CLI stream must never include trashed items"
+            );
+            let n = page.items.len();
+            streamed_active += n;
+            offset += n;
+            if n == 0 || offset >= page.total_matched {
+                break;
+            }
+        }
+        assert_eq!(streamed_active, 100_000);
+
+        let mut trash_req = ItemQueryParams::default();
+        trash_req.scope = ItemQueryScope::Trash;
+        trash_req.limit = MAX_QUERY_ITEMS_LIMIT;
+        let trash_page = index.query(&trash_req);
+        assert_eq!(trash_page.total_matched, 5);
+        assert_eq!(trash_page.items.len(), 5);
     }
 }

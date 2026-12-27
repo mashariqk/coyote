@@ -141,10 +141,10 @@ pub const SYNC_SHARD_PAYLOAD_BYTES: usize = max_shard_slice_bytes(SYNC_OBJECT_BY
 
 /// Maximum serialized delta payload size (`32 MiB`).
 pub const MAX_DELTA_OP_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum serialized checkpoint or shared-folder bundle payload size (`192 MiB`).
-pub const MAX_CHECKPOINT_BYTES: usize = 192 * 1024 * 1024;
-/// Aggregate decoded payload byte budget retained across reassembled groups in a single batch (`256 MiB`).
-pub const MAX_BATCH_REASSEMBLED_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum serialized checkpoint or shared-folder bundle payload size (`384 MiB`).
+pub const MAX_CHECKPOINT_BYTES: usize = 384 * 1024 * 1024;
+/// Aggregate decoded payload byte budget retained across reassembled groups in a single batch (`448 MiB`).
+pub const MAX_BATCH_REASSEMBLED_BYTES: usize = 448 * 1024 * 1024;
 /// Maximum record or file manifest entries permitted inside a single `0x02` delta payload.
 pub const MAX_SYNC_RECORDS_PER_FRAME: usize = 32_768;
 /// Maximum record or file manifest entries permitted inside a full-state `0x03` checkpoint payload.
@@ -2807,6 +2807,41 @@ pub fn seal_checkpoint(
         channel,
         0x03,
         &payload.checkpoint_id,
+        &serialized,
+        MAX_CHECKPOINT_BYTES,
+    )
+}
+
+/// Seals an owned full-state personal checkpoint (`0x03`) into `512 KiB` sharded frames, dropping
+/// and zeroizing the input `Vec<SyncRecord>` and `Vec<FileSyncManifest>` immediately after JSON
+/// serialization so 100,000+-item compactions and recovery rotations avoid holding both struct and
+/// shard representations simultaneously in RAM.
+///
+/// # Arguments
+/// * `channel` - Active personal [`SyncChannelSecrets`] (`payload.sync_epoch` must match `channel.sync_epoch`).
+/// * `payload` - Owned [`SyncCheckpointPayload`] consumed and zeroized immediately after serialization.
+///
+/// # Returns
+/// Vector of sharded `0x03` [`CloudSyncFrame`]s (`<= MAX_CHECKPOINT_BYTES` total JSON), or [`VaultError`].
+pub fn seal_checkpoint_owned(
+    channel: &SyncChannelSecrets,
+    payload: SyncCheckpointPayload,
+) -> Result<Vec<CloudSyncFrame>, VaultError> {
+    if payload.sync_epoch != channel.sync_epoch
+        || payload.records.len() > MAX_CHECKPOINT_RECORDS
+        || payload.files.len() > MAX_CHECKPOINT_RECORDS
+        || payload.superseded_group_ids.len() > MAX_APPLIED_OP_IDS
+    {
+        return Err(VaultError::Serialization);
+    }
+    let checkpoint_id = payload.checkpoint_id;
+    let serialized =
+        Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| VaultError::Serialization)?);
+    drop(payload);
+    seal_sharded_payload(
+        channel,
+        0x03,
+        &checkpoint_id,
         &serialized,
         MAX_CHECKPOINT_BYTES,
     )

@@ -58,12 +58,19 @@ struct FailpointRule {
     remaining_once: bool,
 }
 
+/// Registry entry binding a unique guard ID and `.vault` database path to an atomic decrypt counter.
+type DbDecryptCounterEntry = (u64, PathBuf, Arc<AtomicUsize>);
+
 static NEXT_RULE_ID: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_ARGON2_EVALS: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_RECORD_DECRYPTS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_DB_DECRYPT_COUNTERS: AtomicUsize = AtomicUsize::new(0);
 static RULES: OnceLock<Mutex<Vec<FailpointRule>>> = OnceLock::new();
+static DB_DECRYPT_COUNTERS: OnceLock<Mutex<Vec<DbDecryptCounterEntry>>> = OnceLock::new();
 
 thread_local! {
     static THREAD_ARGON2_EVALS: Cell<usize> = const { Cell::new(0) };
+    static THREAD_RECORD_DECRYPTS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Lazily initializes and returns a reference to the process-wide failpoint rule registry mutex.
@@ -273,4 +280,195 @@ pub fn thread_argon2_evaluations() -> usize {
 /// Returns the `usize` count of Argon2id evaluations recorded globally since process startup.
 pub fn global_argon2_evaluations() -> usize {
     GLOBAL_ARGON2_EVALS.load(Ordering::Relaxed)
+}
+
+/// Increments both the process-global and thread-local `vault_items` record AEAD decryption
+/// counters so scale and single-decrypt regression tests can assert exact row decryption counts.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns `()` after recording the record decryption attempt.
+pub fn record_item_decrypt_evaluation() {
+    GLOBAL_RECORD_DECRYPTS.fetch_add(1, Ordering::Relaxed);
+    THREAD_RECORD_DECRYPTS.with(|count| {
+        count.set(count.get().saturating_add(1));
+    });
+}
+
+/// Reads the cumulative number of `vault_items` record AEAD decryptions executed on the calling OS
+/// thread since startup or the last [`reset_thread_record_decrypt_evaluations`] call.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns the saturating `usize` count of record decryptions recorded on the current thread.
+pub fn thread_record_decrypt_evaluations() -> usize {
+    THREAD_RECORD_DECRYPTS.with(Cell::get)
+}
+
+/// Resets the calling OS thread's `vault_items` record decryption counter back to `0`.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns `()` after zeroing the thread-local record decryption counter.
+pub fn reset_thread_record_decrypt_evaluations() {
+    THREAD_RECORD_DECRYPTS.with(|count| count.set(0));
+}
+
+/// Reads the cumulative number of `vault_items` record AEAD decryptions executed across all threads
+/// in the current process since startup or the last [`reset_global_record_decrypt_evaluations`] call.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns the `usize` count of record decryptions recorded globally.
+pub fn global_record_decrypt_evaluations() -> usize {
+    GLOBAL_RECORD_DECRYPTS.load(Ordering::Relaxed)
+}
+
+/// Resets the process-global `vault_items` record decryption counter back to `0`.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns `()` after resetting the global atomic record decryption counter.
+pub fn reset_global_record_decrypt_evaluations() {
+    GLOBAL_RECORD_DECRYPTS.store(0, Ordering::Relaxed);
+}
+
+/// Lazily initializes and returns the process-wide mutex guarding per-database decrypt counters.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns a `'static` reference to the [`Mutex`] protecting active [`DbDecryptCounterEntry`] items.
+fn db_decrypt_counters_lock() -> &'static Mutex<Vec<DbDecryptCounterEntry>> {
+    DB_DECRYPT_COUNTERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// RAII handle tracking `vault_items` record decryptions scoped strictly to one SQLite `.vault` file
+/// so parallel integration tests never contaminate each other's decryption counts.
+pub struct DbDecryptCounterGuard {
+    id: u64,
+    counter: Arc<AtomicUsize>,
+}
+
+impl DbDecryptCounterGuard {
+    /// Reads the number of `vault_items` decryptions recorded against this database since installation or reset.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Active per-database decrypt counter guard.
+    ///
+    /// # Returns
+    ///
+    /// Returns the `usize` count of `vault_items` decryptions recorded for the target `.vault` path.
+    pub fn evaluations(&self) -> usize {
+        self.counter.load(Ordering::SeqCst)
+    }
+
+    /// Resets this database's `vault_items` decryption counter back to `0`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Active per-database decrypt counter guard.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()` after resetting the atomic counter.
+    pub fn reset(&self) {
+        self.counter.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Drop for DbDecryptCounterGuard {
+    /// Unregisters the per-database decrypt counter when the guard leaves scope.
+    ///
+    /// # Arguments
+    ///
+    /// * `&mut self` - Guard being dropped.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()` after pruning `self.id` and decrementing `ACTIVE_DB_DECRYPT_COUNTERS`.
+    fn drop(&mut self) {
+        let mut guard = db_decrypt_counters_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = guard.len();
+        guard.retain(|(id, _, _)| *id != self.id);
+        let removed = before.saturating_sub(guard.len());
+        if removed > 0 {
+            ACTIVE_DB_DECRYPT_COUNTERS.fetch_sub(removed, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Installs an isolated `vault_items` decryption counter scoped strictly to `target_path`.
+///
+/// # Arguments
+///
+/// * `target_path` - Path to the `.vault` SQLite database file to monitor.
+///
+/// # Returns
+///
+/// Returns an RAII [`DbDecryptCounterGuard`] whose counter increments only for decryptions on `target_path`.
+pub fn install_db_decrypt_counter(target_path: PathBuf) -> DbDecryptCounterGuard {
+    let id = NEXT_RULE_ID.fetch_add(1, Ordering::Relaxed);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut guard = db_decrypt_counters_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.push((id, target_path, Arc::clone(&counter)));
+    ACTIVE_DB_DECRYPT_COUNTERS.fetch_add(1, Ordering::SeqCst);
+    DbDecryptCounterGuard { id, counter }
+}
+
+/// Adds `count` `vault_items` decryption evaluations to any active [`DbDecryptCounterGuard`]
+/// matching `conn_path`, compiling down to a single relaxed atomic zero check in production.
+///
+/// # Arguments
+///
+/// * `conn_path` - Optional SQLite connection filename (`Connection::path()`).
+/// * `count` - Number of `vault_items` rows decrypted in the operation or batch.
+///
+/// # Returns
+///
+/// Returns `()` after updating any matching per-database counter.
+pub fn record_db_decrypt_evaluations(conn_path: Option<&str>, count: usize) {
+    if count == 0 || ACTIVE_DB_DECRYPT_COUNTERS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(raw_path) = conn_path.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let candidate = Path::new(raw_path);
+    let guard = db_decrypt_counters_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (_, target, counter) in guard.iter() {
+        if paths_match(target, candidate) {
+            counter.fetch_add(count, Ordering::SeqCst);
+        }
+    }
 }
