@@ -256,8 +256,25 @@ pub struct CreatedAlias {
 /// Checks sorted, deduplicated 20-byte SHA-1 password digests and returns exact pwned occurrence
 /// counts aligned 1:1 with `digests`.
 pub trait PasswordBreachProvider: Send + Sync {
+    /// Looks up each ascending-sorted 20-byte SHA-1 password digest while invoking `on_step`
+    /// cooperatively before prefix or batch I/O so callers can report live progress and abort
+    /// mid-flight on cancellation or vault lock.
+    ///
+    /// # Arguments
+    /// * `digests` - Slice of 20-byte raw SHA-1 password digests sorted in ascending lexicographical order.
+    /// * `on_step` - Cooperative progress and cancellation callback invoked with `(completed_units, total_units)`.
+    ///
+    /// # Returns
+    /// A vector of pwned occurrence counts (`0` when unbreached) aligned 1:1 with `digests`, or an
+    /// [`IntegrationError`] (including [`IntegrationError::Cancelled`]) on cancellation, unsorted input, or lookup failure.
+    fn check_sorted_sha1_cancellable(
+        &self,
+        digests: &[[u8; 20]],
+        on_step: &mut dyn FnMut(usize, usize) -> Result<(), IntegrationError>,
+    ) -> Result<Vec<u64>, IntegrationError>;
+
     /// Looks up each ascending-sorted 20-byte SHA-1 password digest against an online `k`-anonymity
-    /// range service or an offline raw HIBP dump.
+    /// range service or an offline raw HIBP dump without an external cancellation hook.
     ///
     /// # Arguments
     /// * `digests` - Slice of 20-byte raw SHA-1 password digests sorted in ascending lexicographical order.
@@ -265,7 +282,9 @@ pub trait PasswordBreachProvider: Send + Sync {
     /// # Returns
     /// A vector of pwned occurrence counts (`0` when unbreached) aligned 1:1 with `digests`, or an
     /// [`IntegrationError`] if `digests` is unsorted or the underlying lookup fails.
-    fn check_sorted_sha1(&self, digests: &[[u8; 20]]) -> Result<Vec<u64>, IntegrationError>;
+    fn check_sorted_sha1(&self, digests: &[[u8; 20]]) -> Result<Vec<u64>, IntegrationError> {
+        self.check_sorted_sha1_cancellable(digests, &mut |_, _| Ok(()))
+    }
 }
 
 /// Checks login domains against a public breach catalog and (when configured) checks email

@@ -46,12 +46,64 @@ pub const MAX_SEARCH_QUERY_TOKENS: usize = 24;
 pub const MAX_GET_ITEM_SUMMARIES_IDS: usize = 512;
 /// Maximum combined outgoing + incoming linked items returned by `DaemonRequest::GetLinkedItems`.
 pub const MAX_LINKED_ITEMS_RETURNED: usize = 256;
+/// Maximum item count returned in a single unpaged `DaemonRequest::ListItems` IPC response (`131,072`).
+pub const MAX_LIST_ITEMS_SINGLE_FRAME_COUNT: usize = 131_072;
+/// Maximum estimated raw JSON payload bytes (`90 MiB`) allowed for unpaged `DaemonRequest::ListItems`
+/// so Base64-AEAD framing stays safely within the `128 MiB` `MAX_IPC_FRAME_BYTES` ceiling.
+pub const MAX_LIST_ITEMS_ESTIMATED_JSON_BYTES: usize = 90 * 1024 * 1024;
 /// Default page size applied when [`ItemQueryParams::limit`] is `0`.
 const DEFAULT_QUERY_ITEMS_LIMIT: usize = 160;
 /// Minimum item count at which [`VaultSummaryIndex::from_parts`] parallelizes [`IndexedEntry::build`] across worker threads.
 const PARALLEL_SUMMARY_BUILD_THRESHOLD: usize = 2_048;
 /// Maximum worker threads spawned during parallel summary index construction.
 const MAX_SUMMARY_BUILD_WORKERS: usize = 8;
+
+/// Estimates the serialized UTF-8 JSON byte footprint of a single [`ItemSummaryView`] without allocating.
+///
+/// # Arguments
+/// * `summary` - Borrowed item summary view whose JSON field lengths are summed.
+///
+/// # Returns
+/// * Conservative `usize` upper-bound byte estimate for framing `summary` in `DaemonResponse::Items`.
+fn estimate_summary_json_bytes(summary: &ItemSummaryView) -> usize {
+    let base = 420usize
+        .saturating_add(summary.title.len())
+        .saturating_add(summary.username.len())
+        .saturating_add(summary.subtitle.len())
+        .saturating_add(summary.url.as_deref().map_or(0, str::len))
+        .saturating_add(summary.linked_item_ids.len().saturating_mul(40));
+    let tags_bytes = summary.tags.iter().fold(0usize, |acc, tag| {
+        acc.saturating_add(tag.len()).saturating_add(4)
+    });
+    let labels_bytes = summary
+        .custom_field_labels
+        .iter()
+        .fold(0usize, |acc, label| {
+            acc.saturating_add(label.len()).saturating_add(4)
+        });
+    base.saturating_add(tags_bytes).saturating_add(labels_bytes)
+}
+
+/// Checks whether two [`ItemSummaryView`] versions have identical scope, quick-filter, trash, and
+/// expiry predicate fields so [`VaultSummaryIndex::upsert_item`] can safely retain `filtered_cache`.
+///
+/// # Arguments
+/// * `left` - Previous [`ItemSummaryView`] before mutation.
+/// * `right` - Rebuilt [`ItemSummaryView`] after mutation.
+///
+/// # Returns
+/// * `true` when every predicate input used by `FilteredOrderCache` is unchanged; `false` otherwise.
+fn entry_filter_predicates_equal(left: &ItemSummaryView, right: &ItemSummaryView) -> bool {
+    left.trashed_at_unix.is_some() == right.trashed_at_unix.is_some()
+        && left.favorite == right.favorite
+        && left.item_type == right.item_type
+        && left.personal_folder_id == right.personal_folder_id
+        && left.folder_id == right.folder_id
+        && left.has_totp == right.has_totp
+        && (left.attachment_count == 0) == (right.attachment_count == 0)
+        && left.expires_at_unix == right.expires_at_unix
+        && left.tags == right.tags
+}
 
 /// Byte-offset `(start, end)` slice into [`IndexedEntry::norm_blob`].
 type ByteSpan = (u32, u32);
@@ -1412,7 +1464,8 @@ impl VaultSummaryIndex {
     }
 
     /// Inserts or replaces a single item summary while maintaining `cached_sort` incrementally in
-    /// `O(log N)` binary-search comparisons so consecutive mutations never trigger `O(N log N)` resorts.
+    /// `O(log N)` binary-search comparisons and preserving `filtered_cache` when neither sort position
+    /// nor filter-predicate fields changed.
     ///
     /// # Arguments
     /// * `summary` - Updated [`ItemSummary`] projected from the committed record.
@@ -1427,7 +1480,6 @@ impl VaultSummaryIndex {
         next_mutation_epoch: u64,
         sqlite_data_version: i64,
     ) {
-        self.filtered_cache = None;
         let (view, labels) = item_summary_to_view_with_labels(summary);
         let id = view.id;
         if let Some(&existing_idx) = self.index_by_id.get(&id)
@@ -1437,9 +1489,9 @@ impl VaultSummaryIndex {
                 .entries
                 .get(existing_idx)
                 .map(|entry| entry.summary.clone());
-            if let Some(prev_summary) = prev {
-                self.adjust_metrics(&prev_summary, false);
-                self.unregister_links(&prev_summary);
+            if let Some(ref prev_summary) = prev {
+                self.adjust_metrics(prev_summary, false);
+                self.unregister_links(prev_summary);
             }
             self.adjust_metrics(&view, true);
             self.register_links(&view);
@@ -1464,6 +1516,19 @@ impl VaultSummaryIndex {
                 (None, _) => ExistingSortAction::InPlace,
                 _ => ExistingSortAction::Invalidate,
             };
+            let preserve_filtered_cache = matches!(sort_action, ExistingSortAction::InPlace)
+                && self
+                    .entries
+                    .get(existing_idx)
+                    .zip(self.filtered_cache.as_ref())
+                    .is_some_and(|(old_entry, fc)| {
+                        compare_entries_for_sort(old_entry, &rebuilt, fc.sort_mode)
+                            == Ordering::Equal
+                            && entry_filter_predicates_equal(&old_entry.summary, &rebuilt.summary)
+                    });
+            if !preserve_filtered_cache {
+                self.filtered_cache = None;
+            }
             match sort_action {
                 ExistingSortAction::InPlace => {
                     if let Some(slot) = self.entries.get_mut(existing_idx) {
@@ -1497,6 +1562,7 @@ impl VaultSummaryIndex {
                 }
             }
         } else {
+            self.filtered_cache = None;
             let next_idx = self.entries.len();
             self.index_by_id.insert(id, next_idx);
             self.adjust_metrics(&view, true);
@@ -1672,19 +1738,56 @@ impl VaultSummaryIndex {
         self.sqlite_data_version = sqlite_data_version;
     }
 
-    /// Clones all indexed item summaries, optionally filtered to a specific Shared Folder UUID.
+    /// Clones all indexed item summaries matching `folder_id` after verifying in `O(N)` without
+    /// allocations that the result count (`<= 131_072`) and estimated JSON footprint (`<= 90 MiB`)
+    /// fit safely inside a single `128 MiB` Base64-AEAD IPC frame.
     ///
     /// # Arguments
     /// * `folder_id` - Optional Shared Folder UUID (`None` returns summaries across all folders).
     ///
     /// # Returns
-    /// * `Vec<ItemSummaryView>` matching the optional `folder_id` filter.
-    pub(crate) fn list_all(&self, folder_id: Option<Uuid>) -> Vec<ItemSummaryView> {
-        self.entries
-            .iter()
-            .filter(|entry| folder_id.is_none_or(|target| entry.summary.folder_id == Some(target)))
-            .map(|entry| entry.summary.clone())
-            .collect()
+    /// * `Ok(Vec<ItemSummaryView>)` matching `folder_id`, or `Err(VaultError::Crypto)` directing
+    ///   callers to paged `QueryItems` when single-frame capacity would be exceeded.
+    pub(crate) fn list_all_bounded(
+        &self,
+        folder_id: Option<Uuid>,
+    ) -> Result<Vec<ItemSummaryView>, VaultError> {
+        let mut matched_count = 0usize;
+        let mut estimated_bytes = 64usize;
+        for entry in &self.entries {
+            if !folder_id.is_none_or(|target| entry.summary.folder_id == Some(target)) {
+                continue;
+            }
+            matched_count = matched_count.saturating_add(1);
+            estimated_bytes =
+                estimated_bytes.saturating_add(estimate_summary_json_bytes(&entry.summary));
+            if matched_count > MAX_LIST_ITEMS_SINGLE_FRAME_COUNT
+                || estimated_bytes > MAX_LIST_ITEMS_ESTIMATED_JSON_BYTES
+            {
+                return Err(VaultError::Crypto(
+                    "vault item count exceeds single-frame ListItems IPC limit; use paged QueryItems",
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(matched_count);
+        for entry in &self.entries {
+            if folder_id.is_none_or(|target| entry.summary.folder_id == Some(target)) {
+                out.push(entry.summary.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reports in unit tests whether `self.filtered_cache` currently holds a live filtered permutation.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` if `self.filtered_cache` is populated; `false` otherwise.
+    #[cfg(test)]
+    pub(crate) fn has_filtered_cache(&self) -> bool {
+        self.filtered_cache.is_some()
     }
 
     /// Resolves a batch of deduplicated item UUIDs into [`ItemSummaryView`]s in request order, silently skipping missing IDs.
@@ -2121,8 +2224,14 @@ impl VaultSummaryIndex {
             if scored.len() > end {
                 let _ = scored.select_nth_unstable_by(end - 1, compare_scored_tuples);
             }
-            if let Some(top_slice) = scored.get_mut(..end) {
-                top_slice.sort_unstable_by(compare_scored_tuples);
+            if let Some(prefix_slice) = scored.get_mut(..end) {
+                if clamped_offset > 0 && clamped_offset < prefix_slice.len() {
+                    let _ =
+                        prefix_slice.select_nth_unstable_by(clamped_offset, compare_scored_tuples);
+                }
+                if let Some(window_slice) = prefix_slice.get_mut(clamped_offset..) {
+                    window_slice.sort_unstable_by(compare_scored_tuples);
+                }
             }
         }
         let slice = scored.get(clamped_offset..end).unwrap_or_default();
@@ -2454,5 +2563,162 @@ mod tests {
         let trash_page = index.query(&trash_req);
         assert_eq!(trash_page.total_matched, 5);
         assert_eq!(trash_page.items.len(), 5);
+    }
+
+    #[test]
+    fn hundred_k_deep_offset_search_sorts_only_visible_window_and_matches_exact_order() {
+        // 1. Exact rank equivalence against a full reference sort on a 10,000-item multi-score corpus.
+        let mut ref_items = Vec::with_capacity(10_000);
+        for i in 0..10_000u128 {
+            let title = match i % 5 {
+                0 => "corp".to_owned(),
+                1 => format!("corp portal #{i:05}"),
+                2 => format!("Service #{i:05} corp"),
+                3 => format!("Internal #{i:05}"),
+                _ => format!("Archive #{i:05}"),
+            };
+            let url = if i % 5 == 3 {
+                Some("https://corp.example.org/login")
+            } else {
+                Some("https://corp-cloud.example.net")
+            };
+            ref_items.push(sample_summary(i + 1, &title, url, i.is_multiple_of(7)));
+        }
+        let mut ref_index = VaultSummaryIndex::from_parts(ref_items, &[], &[], 1, 7);
+
+        let mut all_matched_ids = Vec::with_capacity(10_000);
+        let mut cursor = 0usize;
+        while cursor < 10_000 {
+            let mut page_q = ItemQueryParams::default();
+            page_q.scope = ItemQueryScope::All;
+            page_q.search_query = "corp".into();
+            page_q.offset = cursor;
+            page_q.limit = MAX_QUERY_ITEMS_LIMIT;
+            let page = ref_index.query(&page_q);
+            assert_eq!(page.total_matched, 10_000);
+            for item in &page.items {
+                all_matched_ids.push(item.id);
+            }
+            cursor += page.items.len();
+        }
+        assert_eq!(all_matched_ids.len(), 10_000);
+        let unique_ids: BTreeSet<Uuid> = all_matched_ids.iter().copied().collect();
+        assert_eq!(
+            unique_ids.len(),
+            10_000,
+            "adjacent dual-partitioned deep-offset windows must partition all 10,000 items with zero duplicates or drops"
+        );
+
+        // Probe arbitrary deep overlapping windows and verify exact 1:1 ID & order parity.
+        for (deep_offset, window_len) in
+            [(0usize, 120usize), (4_321, 137), (7_500, 120), (9_910, 120)]
+        {
+            let mut probe = ItemQueryParams::default();
+            probe.scope = ItemQueryScope::All;
+            probe.search_query = "corp".into();
+            probe.offset = deep_offset;
+            probe.limit = window_len;
+            let res = ref_index.query(&probe);
+            let expected_end = (deep_offset + window_len).min(10_000);
+            let actual_ids: Vec<Uuid> = res.items.iter().map(|it| it.id).collect();
+            assert_eq!(
+                actual_ids.as_slice(),
+                &all_matched_ids[deep_offset..expected_end],
+                "deep-offset window mismatch at offset={deep_offset}, limit={window_len}"
+            );
+        }
+
+        // 2. 100,000-item deep-offset search (`offset = 75_000, limit = 120`) + predicate-invariant
+        //    `FilteredOrderCache` preservation + pre-clone `list_all_bounded` capacity guard.
+        let mut items_100k = Vec::with_capacity(100_000);
+        for i in 0..100_000u128 {
+            let title = if i.is_multiple_of(10) {
+                format!(" https gateway #{i:06}")
+            } else {
+                format!("Node #{i:06}")
+            };
+            items_100k.push(sample_summary(
+                i + 1,
+                title.trim(),
+                Some("https://mesh.example.org"),
+                i.is_multiple_of(25),
+            ));
+        }
+        let mut index_100k = VaultSummaryIndex::from_parts(items_100k, &[], &[], 1, 101);
+
+        let mut deep_q = ItemQueryParams::default();
+        deep_q.scope = ItemQueryScope::All;
+        deep_q.search_query = "https".into();
+        deep_q.offset = 75_000;
+        deep_q.limit = 120;
+        let deep_page = index_100k.query(&deep_q);
+        assert_eq!(deep_page.total_matched, 100_000);
+        assert_eq!(deep_page.items.len(), 120);
+
+        let mut overlap_q = deep_q.clone();
+        overlap_q.offset = 75_060;
+        overlap_q.limit = 120;
+        let overlap_page = index_100k.query(&overlap_q);
+        assert_eq!(
+            deep_page.items[60..120]
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            overlap_page.items[0..60]
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            "100k deep-offset overlapping search slices must align identically"
+        );
+
+        // Populate `FilteredOrderCache` on an unsearched Favorites scope, then update a non-predicate
+        // field (`url` / `username`) with unchanged title & predicates -> `filtered_cache` MUST survive!
+        let mut fav_q = ItemQueryParams::default();
+        fav_q.scope = ItemQueryScope::Favorites;
+        fav_q.sort_by = "title_asc".into();
+        fav_q.limit = 50;
+        let _ = index_100k.query(&fav_q);
+        assert!(index_100k.has_filtered_cache());
+
+        let mut non_pred_edit = sample_summary(
+            26, // i = 25 -> favorite == true, title == "Node #000025"
+            "Node #000025",
+            Some("https://rotated-endpoint.example.org"),
+            true,
+        );
+        non_pred_edit.username = "rotated-user@example.org".into();
+        index_100k.upsert_item(non_pred_edit, 2, 101);
+        assert!(
+            index_100k.has_cached_sort() && index_100k.has_filtered_cache(),
+            "predicate-invariant InPlace upsert must preserve both cached_sort and filtered_cache"
+        );
+
+        // Flipping `favorite` (`true -> false`) changes scope predicate -> invalidates `filtered_cache`
+        // while keeping `cached_sort` intact!
+        let pred_edit = sample_summary(
+            26,
+            "Node #000025",
+            Some("https://rotated-endpoint.example.org"),
+            false,
+        );
+        index_100k.upsert_item(pred_edit, 3, 101);
+        assert!(index_100k.has_cached_sort());
+        assert!(!index_100k.has_filtered_cache());
+
+        // `list_all_bounded` succeeds at 100,000 items (`< 131,072` & `< 90 MiB`) and fails fast
+        // before cloning once item count exceeds `MAX_LIST_ITEMS_SINGLE_FRAME_COUNT` (`131,072`).
+        assert_eq!(index_100k.list_all_bounded(None).unwrap().len(), 100_000);
+        for extra in 100_000..=MAX_LIST_ITEMS_SINGLE_FRAME_COUNT {
+            let id_num = (extra + 1) as u128;
+            index_100k.upsert_item(
+                sample_summary(id_num, "Overflow Entry", None, false),
+                4 + extra as u64,
+                101,
+            );
+        }
+        let over_err = index_100k
+            .list_all_bounded(None)
+            .expect_err("131,073 items must reject single-frame ListItems before cloning");
+        assert!(over_err.to_string().contains("QueryItems"));
     }
 }

@@ -5042,10 +5042,19 @@ test("https_default_prefix_all_site_icons_regenerate_sl_blur_autosave_advanced_a
       byId("file-parent").options.length <= 203,
       `#file-parent select must cap options at ~200 on 50k vaults, got ${byId("file-parent").options.length}`
     );
-    byId("file-parent-filter").value = "42424";
-    byId("file-parent-filter").dispatchEvent(new DomEvent("input"));
+    const queryCallsBeforeParentFilter = harness.calls.filter((c) => c.cmd === "query_items").length;
+    for (const partial of ["4", "42", "424", "4242", "42424"]) {
+      byId("file-parent-filter").value = partial;
+      byId("file-parent-filter").dispatchEvent(new DomEvent("input"));
+    }
+    await new Promise((resolve) => realSetTimeout(resolve, 145));
     await harness.flushAsync();
     assert.equal(byId("file-parent").options.length, 2);
+    assert.equal(
+      harness.calls.filter((c) => c.cmd === "query_items").length - queryCallsBeforeParentFilter,
+      1,
+      "120 ms #file-parent-filter debounce must coalesce rapid keystrokes into one query_items call"
+    );
     assert.equal(
       harness.calls.filter((c) => c.cmd === "list_items").length,
       listItemsBefore50k,

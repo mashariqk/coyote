@@ -564,17 +564,17 @@ pub struct VaultStatusPosture {
 }
 
 /// Upper bound (`8 MiB`) on decoded chaff `(Uuid, revision)` index bytes inside `VaultRuntimeIndex`.
-const MAX_INDEX_CHAFF_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_INDEX_CHAFF_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of shared folders tracked in `InMemoryRuntimeIndex`.
-const MAX_INDEX_SHARED_FOLDERS: usize = 4_096;
+pub const MAX_INDEX_SHARED_FOLDERS: usize = 4_096;
 /// Maximum number of personal folders tracked in `InMemoryRuntimeIndex`.
-const MAX_INDEX_PERSONAL_FOLDERS: usize = 16_384;
+pub const MAX_INDEX_PERSONAL_FOLDERS: usize = 16_384;
 /// Maximum number of file records tracked in `InMemoryRuntimeIndex`.
-const MAX_INDEX_FILES: usize = 65_536;
+pub const MAX_INDEX_FILES: usize = 65_536;
 /// Maximum aggregate number of shared-folder member record references tracked across all shared folders.
-const MAX_INDEX_SHARED_MEMBERS: usize = 262_144;
+pub const MAX_INDEX_SHARED_MEMBERS: usize = 262_144;
 /// Maximum number of trashed item and file UUIDs tracked in `InMemoryRuntimeIndex`.
-const MAX_INDEX_TRASHED_RECORDS: usize = crate::sync::MAX_CHECKPOINT_RECORDS;
+pub const MAX_INDEX_TRASHED_RECORDS: usize = crate::sync::MAX_CHECKPOINT_RECORDS + MAX_INDEX_FILES;
 
 /// Hydrated in-memory structural index mirrored inside `DEK`-encrypted `SlotsManifest.runtime_index`
 /// for `O(1)` counts, point lookups, chaff selection, trash purging, and HLC floor enforcement.
@@ -830,73 +830,141 @@ impl InMemoryRuntimeIndex {
             shared_folder_members,
             trashed_record_ids,
         };
-        let total = index.total_rows()? as usize;
-        let min_structural = index
+        index.validate_structural_invariants(false)?;
+        Ok(index)
+    }
+
+    /// Enforces symmetric read/write capacity ceilings, 64-row quantization, `MIN_CHAFF_RESERVE`,
+    /// strict greenfield trash parity (`trashed_non_files == trashed_real`), reserved-singleton
+    /// exclusions, and full UUID disjointness across chaff, folders, files, and trash sets.
+    ///
+    /// # Arguments
+    /// * `self` - Candidate runtime index being hydrated (`is_write == false`) or serialized (`is_write == true`).
+    /// * `is_write` - When `true`, returns `VaultError::Crypto` on capacity-limit overflow so a
+    ///   mutating transaction rolls back cleanly before committing an unreadable manifest.
+    ///
+    /// # Returns
+    /// `Ok(())` when every structural and capacity invariant holds, or `Err(VaultError)` otherwise.
+    fn validate_structural_invariants(&self, is_write: bool) -> Result<(), VaultError> {
+        let capacity_err = || {
+            if is_write {
+                VaultError::Crypto("vault structural index capacity limit reached")
+            } else {
+                VaultError::AuthenticationFailed
+            }
+        };
+        if self
+            .chaff_entries
+            .len()
+            .checked_mul(24)
+            .is_none_or(|bytes| bytes > MAX_INDEX_CHAFF_BYTES)
+            || self.shared_folder_ids.len() > MAX_INDEX_SHARED_FOLDERS
+            || self.folder_hlc_floors.len() > MAX_INDEX_SHARED_FOLDERS
+            || self.personal_folder_ids.len() > MAX_INDEX_PERSONAL_FOLDERS
+            || self.file_parents.len() > MAX_INDEX_FILES
+            || self.shared_folder_members.len() > MAX_INDEX_SHARED_FOLDERS
+            || self.trashed_record_ids.len() > MAX_INDEX_TRASHED_RECORDS
+        {
+            return Err(capacity_err());
+        }
+        let mut total_members = 0usize;
+        for members in self.shared_folder_members.values() {
+            if members.is_empty() {
+                continue;
+            }
+            total_members = total_members
+                .checked_add(members.len())
+                .ok_or_else(capacity_err)?;
+            if total_members > MAX_INDEX_SHARED_MEMBERS {
+                return Err(capacity_err());
+            }
+            if members.contains(&INTEGRATION_SETTINGS_RECORD_ID) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
+        if self.chaff_entries.len() < MIN_CHAFF_RESERVE {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let mut seen_chaff = std::collections::BTreeSet::new();
+        for (id, revision) in &self.chaff_entries {
+            if *revision == 0 || *id == INTEGRATION_SETTINGS_RECORD_ID || !seen_chaff.insert(*id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
+        if self
+            .shared_folder_ids
+            .contains(&INTEGRATION_SETTINGS_RECORD_ID)
+            || self
+                .personal_folder_ids
+                .contains(&INTEGRATION_SETTINGS_RECORD_ID)
+            || self
+                .trashed_record_ids
+                .contains(&INTEGRATION_SETTINGS_RECORD_ID)
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        for (file_id, parent_id) in &self.file_parents {
+            if *file_id == INTEGRATION_SETTINGS_RECORD_ID
+                || *parent_id == Some(INTEGRATION_SETTINGS_RECORD_ID)
+                || *parent_id == Some(*file_id)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
+        let total = self.total_rows()? as usize;
+        let min_structural = self
             .shared_folder_ids
             .len()
-            .saturating_add(index.personal_folder_ids.len())
-            .saturating_add(index.file_parents.len())
-            .saturating_add(index.total_real_items as usize);
-        let trashed_real = index
-            .total_real_items
-            .saturating_sub(index.active_real_items) as usize;
-        let trashed_non_files = index
+            .saturating_add(self.personal_folder_ids.len())
+            .saturating_add(self.file_parents.len())
+            .saturating_add(self.total_real_items as usize);
+        let trashed_real = self.total_real_items.saturating_sub(self.active_real_items) as usize;
+        let trashed_non_files = self
             .trashed_record_ids
             .iter()
-            .filter(|id| !index.file_parents.contains_key(id))
+            .filter(|id| !self.file_parents.contains_key(id))
             .count();
-        let trashed_valid = if persisted.trashed_record_ids_base64.is_empty() && trashed_real > 0 {
-            // Unpopulated trash set on a pre-existing vault before first trash refresh.
-            true
-        } else {
-            trashed_non_files == trashed_real
-                && !index.trashed_record_ids.iter().any(|id| {
-                    index.shared_folder_ids.contains(id) || index.personal_folder_ids.contains(id)
-                })
-        };
+        let trashed_valid = trashed_non_files == trashed_real
+            && !self.trashed_record_ids.iter().any(|id| {
+                self.shared_folder_ids.contains(id) || self.personal_folder_ids.contains(id)
+            });
         if total == 0
             || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM)
-            || index.active_real_items > index.total_real_items
-            || (index.non_chaff_rows as usize) < min_structural
+            || self.active_real_items > self.total_real_items
+            || (self.non_chaff_rows as usize) < min_structural
             || !trashed_valid
-            || index
-                .shared_folder_ids
-                .iter()
-                .any(|id| seen_chaff.contains(id))
-            || index
+            || self.shared_folder_ids.iter().any(|id| {
+                seen_chaff.contains(id)
+                    || self.personal_folder_ids.contains(id)
+                    || self.file_parents.contains_key(id)
+            })
+            || self
                 .personal_folder_ids
                 .iter()
-                .any(|id| seen_chaff.contains(id))
-            || index.file_parents.keys().any(|id| seen_chaff.contains(id))
-            || index
+                .any(|id| seen_chaff.contains(id) || self.file_parents.contains_key(id))
+            || self.file_parents.keys().any(|id| seen_chaff.contains(id))
+            || self
                 .trashed_record_ids
                 .iter()
                 .any(|id| seen_chaff.contains(id))
         {
             return Err(VaultError::AuthenticationFailed);
         }
-        Ok(index)
+        Ok(())
     }
 
     /// Serializes this `InMemoryRuntimeIndex` back into a `VaultRuntimeIndex` ready to be sealed
-    /// inside `SlotsManifest`, re-verifying 64-row quantization and `MIN_CHAFF_RESERVE` first.
+    /// inside `SlotsManifest`, running [`Self::validate_structural_invariants`] so every read-side
+    /// capacity bound and structural rule is enforced symmetrically before commit.
     ///
     /// # Arguments
     /// * `self` - Validated in-memory runtime index to serialize.
     ///
     /// # Returns
-    /// `VaultRuntimeIndex` with Base64-packed chaff, folder, file-parent, and member tables, or
-    /// `Err(VaultError::AuthenticationFailed)` if any structural count invariant is violated.
+    /// `VaultRuntimeIndex` with Base64-packed chaff, folder, file-parent, member, and trash tables,
+    /// or `Err(VaultError)` if any capacity ceiling or structural invariant is violated.
     fn to_persisted(&self) -> Result<VaultRuntimeIndex, VaultError> {
-        let total = self.total_rows()? as usize;
-        if total == 0
-            || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM)
-            || self.chaff_entries.len() < MIN_CHAFF_RESERVE
-            || self.active_real_items > self.total_real_items
-            || self.total_real_items > self.non_chaff_rows
-        {
-            return Err(VaultError::AuthenticationFailed);
-        }
+        self.validate_structural_invariants(true)?;
         let mut chaff_raw = Zeroizing::new(Vec::with_capacity(
             self.chaff_entries.len().saturating_mul(24),
         ));
@@ -1066,6 +1134,23 @@ impl InMemoryRuntimeIndex {
         }
         Ok(())
     }
+}
+
+/// Validates a persisted [`VaultRuntimeIndex`] through both hydration (`from_persisted`) and
+/// pre-commit serialization (`to_persisted`) so callers and adversarial tests can verify symmetric
+/// read/write capacity ceilings and strict greenfield trash parity.
+///
+/// # Arguments
+/// * `persisted` - Candidate [`VaultRuntimeIndex`] payload to validate and round-trip.
+///
+/// # Returns
+/// Canonicalized [`VaultRuntimeIndex`] when all read and write structural invariants hold, or
+/// [`VaultError`] on any capacity or integrity violation.
+pub fn validate_runtime_index_roundtrip(
+    persisted: &VaultRuntimeIndex,
+) -> Result<VaultRuntimeIndex, VaultError> {
+    let hydrated = InMemoryRuntimeIndex::from_persisted(persisted)?;
+    hydrated.to_persisted()
 }
 
 /// Nonce- and `data_version`-bound cached [`SlotsManifest`] state avoiding redundant AEAD
@@ -1654,6 +1739,10 @@ impl Vault {
     /// Page-locked [`LockedKey`] holding the 32-byte `recovery_seed`, or [`VaultError`] if manifest
     /// authentication or page locking fails.
     pub fn recovery_seed(&self) -> Result<LockedKey, VaultError> {
+        crate::failpoints::check(
+            &self.db_path,
+            crate::failpoints::CoreFailpoint::BeforeRecoverySeedUnwrap,
+        )?;
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
         let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
@@ -1661,8 +1750,8 @@ impl Vault {
         LockedKey::from_mut_array(&mut seed)
     }
 
-    /// Re-verifies an enrolled unlock slot against `current_slot_verification` and encodes the
-    /// vault's current 32-byte `recovery_seed` into an immutable 37-byte `CYQ1` [`RecoveryQrBundle`].
+    /// Re-verifies an enrolled unlock slot against `current_slot_verification` before unwrapping and
+    /// encoding the vault's 32-byte `recovery_seed` into an immutable 37-byte `CYQ1` [`RecoveryQrBundle`].
     ///
     /// # Arguments
     /// * `self` - Unlocked `Vault` session handle.
@@ -1675,8 +1764,8 @@ impl Vault {
         &self,
         current_slot_verification: UnlockFactors<'_>,
     ) -> Result<RecoveryQrBundle, VaultError> {
-        let recovery_seed = self.recovery_seed()?;
         self.reverify_current_slot(current_slot_verification)?;
+        let recovery_seed = self.recovery_seed()?;
         seal_recovery_seed(&recovery_seed)
     }
 
@@ -3579,28 +3668,17 @@ impl Vault {
         let mut personal_clock = self.clock.borrow().clone();
         let mut folder_clocks = self.folder_clocks.borrow().clone();
         observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
-        let unpopulated_legacy_trash = next_index.trashed_record_ids.is_empty()
-            && next_index.total_real_items > next_index.active_real_items;
-        let records = if unpopulated_legacy_trash {
-            scan_items_matching_inner(&transaction, keys, false, |_id, record| {
-                matches!(record.kind, RecordKind::Real | RecordKind::File)
-                    && record.trashed_at_unix.is_some()
-            })?
-            .into_records()
-        } else {
-            let candidate_ids: Vec<Uuid> = next_index.trashed_record_ids.iter().copied().collect();
-            let mut loaded = Vec::with_capacity(candidate_ids.len());
-            for id in candidate_ids {
-                let record = read_record_row(&transaction, keys.record(), &id)?;
-                if !matches!(record.kind, RecordKind::Real | RecordKind::File)
-                    || record.trashed_at_unix.is_none()
-                {
-                    return Err(VaultError::AuthenticationFailed);
-                }
-                loaded.push((id, record));
+        let candidate_ids: Vec<Uuid> = next_index.trashed_record_ids.iter().copied().collect();
+        let mut records = Vec::with_capacity(candidate_ids.len());
+        for id in candidate_ids {
+            let record = read_record_row(&transaction, keys.record(), &id)?;
+            if !matches!(record.kind, RecordKind::Real | RecordKind::File)
+                || record.trashed_at_unix.is_none()
+            {
+                return Err(VaultError::AuthenticationFailed);
             }
-            loaded
-        };
+            records.push((id, record));
+        }
         if records.is_empty() {
             let slots_hash = slots_sha384(&slots);
             let stamp = (
@@ -3637,9 +3715,6 @@ impl Vault {
         let mut dirty_ids = Vec::with_capacity(records.len());
         let mut purged_entries = Vec::with_capacity(records.len());
         for (id, record) in records {
-            if unpopulated_legacy_trash {
-                next_index.trashed_record_ids.insert(id);
-            }
             let folder_id = record.folder_id;
             let tick =
                 next_hlc_tick_from_clocks(&mut personal_clock, &mut folder_clocks, folder_id)?;
@@ -7567,9 +7642,7 @@ fn verify_scan_matches_index(
             scanned_trashed.insert(file.id);
         }
     }
-    let unpopulated_legacy_trash =
-        index.trashed_record_ids.is_empty() && index.total_real_items > index.active_real_items;
-    if !unpopulated_legacy_trash && scanned_trashed != index.trashed_record_ids {
+    if scanned_trashed != index.trashed_record_ids {
         return Err(VaultError::AuthenticationFailed);
     }
     Ok(())

@@ -1238,6 +1238,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
 
     let skills_directory = root.join(".agents/skills");
     for skill_name in [
+        "adversarial-implementation",
         "verify-and-commit",
         "update-architecture-state",
         "security-audit",
@@ -1283,6 +1284,69 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         assert!(path.is_file(), "missing architecture document: {path:?}");
         assert!(!fs::read_to_string(path).unwrap().trim().is_empty());
     }
+
+    // Enforce ADR-026 greenfield symmetry, epoch-bound background workers, Step-Up ordering, and UI epoch guards.
+    let core_storage = fs::read_to_string(root.join("crates/vault-core/src/storage.rs")).unwrap();
+    assert!(
+        !core_storage.contains("unpopulated_legacy_trash")
+            && !core_storage.contains("Unpopulated trash set"),
+        "storage.rs must not contain legacy empty-trash fallback branches"
+    );
+    assert!(
+        core_storage.contains("index.validate_structural_invariants(false)?")
+            && core_storage.contains("self.validate_structural_invariants(true)?"),
+        "InMemoryRuntimeIndex must enforce symmetric validate_structural_invariants on both read and write"
+    );
+    let export_qr_fn = core_storage
+        .split("pub fn export_recovery_qr(")
+        .nth(1)
+        .and_then(|rest| rest.split("pub fn prepare_recovery_kit_rotation(").next())
+        .expect("locate export_recovery_qr");
+    let reverify_pos = export_qr_fn
+        .find("self.reverify_current_slot(")
+        .expect("export_recovery_qr must call reverify_current_slot");
+    let seed_pos = export_qr_fn
+        .find("self.recovery_seed()")
+        .expect("export_recovery_qr must unwrap recovery_seed");
+    assert!(
+        reverify_pos < seed_pos,
+        "export_recovery_qr must verify current slot before unwrapping recovery_seed"
+    );
+
+    let daemon_ipc = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
+    assert!(
+        daemon_ipc.contains("struct SyncSessionBinding")
+            && daemon_ipc.contains("ensure_sync_write_allowed")
+            && daemon_ipc.contains("set_on_lock_hook")
+            && daemon_ipc.contains("list_all_bounded"),
+        "daemon ipc.rs must bind sync/breach passes to (profile_id, unlock_epoch), hook lock cancellation, and bound ListItems"
+    );
+    let daemon_integrations =
+        fs::read_to_string(root.join("crates/vault-daemon/src/integrations.rs")).unwrap();
+    assert!(
+        daemon_integrations.contains("fn ct_opt_tag_eq(")
+            && daemon_integrations.contains("check_sorted_sha1_cancellable("),
+        "daemon integrations.rs must use constant-time HMAC tag checks and cancellable password breach providers"
+    );
+    let export_vault =
+        fs::read_to_string(root.join("crates/vault-daemon/src/export_vault.rs")).unwrap();
+    assert!(
+        export_vault.contains("zero_wipe_and_remove_file(dest_path)")
+            && export_vault.contains("impl Drop for CollectedStructure"),
+        "export_vault.rs must zero-wipe failed non-hardlink destinations and zeroize CollectedStructure on drop"
+    );
+    let app_js = fs::read_to_string(root.join("apps/coyote-desktop/ui/app.js")).unwrap();
+    assert!(
+        app_js.contains("pending.epoch === workspaceEpoch")
+            && app_js.contains("LINK_FILTER_DEBOUNCE_MS"),
+        "ui/app.js must bind unsaved-draft continuations to workspaceEpoch and debounce link filter inputs"
+    );
+    let tauri_lib =
+        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
+    assert!(
+        tauri_lib.contains("CHIME_PREVIEW_ACTIVE"),
+        "src-tauri/src/lib.rs must coalesce overlapping preview_system_chime requests"
+    );
 }
 
 #[test]

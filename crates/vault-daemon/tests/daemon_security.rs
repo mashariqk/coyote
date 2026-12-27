@@ -11425,3 +11425,238 @@ fn shared_folder_mutation_uses_summary_without_full_record_decrypt() {
         "QueryItems after EmptyTrash must hit the incrementally updated VaultSummaryIndex with 0 SQLite decrypts"
     );
 }
+
+#[test]
+fn breach_audit_cancels_mid_password_prefix_loop_immediately_on_lock() {
+    use coyote_vault_daemon::{
+        StepUpAuth, keychain::SimulatedKeychainProvider, protocol::BreachAuditPhase,
+        session::SimulatedIdleProvider,
+    };
+    use coyote_vault_integrations::{
+        IntegrationError, ProviderRegistry,
+        http_client::{BoundedHttpResponse, HardenedHttpClient},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let range_calls = Arc::new(AtomicUsize::new(0));
+    let simulate_long_429 = Arc::new(AtomicBool::new(true));
+    let retried_once = Arc::new(AtomicBool::new(false));
+    let (saw_first_range_tx, saw_first_range_rx) = std::sync::mpsc::channel();
+    let saw_tx_mutex = std::sync::Mutex::new(Some(saw_first_range_tx));
+
+    let range_calls_hook = Arc::clone(&range_calls);
+    let simulate_long_429_hook = Arc::clone(&simulate_long_429);
+    let retried_once_hook = Arc::clone(&retried_once);
+    let http_client = HardenedHttpClient::with_transport_hook(Arc::new(move |_method, url| {
+        if url.contains("api.pwnedpasswords.com/range/") {
+            range_calls_hook.fetch_add(1, Ordering::SeqCst);
+            if simulate_long_429_hook.load(Ordering::SeqCst) {
+                if let Ok(mut slot) = saw_tx_mutex.lock()
+                    && let Some(tx) = slot.take()
+                {
+                    let _ = tx.send(());
+                }
+                // Return a 25-second `Retry-After` on prefix #1 so we prove auto-lock wakes and
+                // aborts `sleep_with_step_cancellation` within milliseconds instead of waiting 25s!
+                return Ok(BoundedHttpResponse {
+                    status: 429,
+                    content_type: Some("text/plain".into()),
+                    retry_after_secs: Some(25),
+                    body: Zeroizing::new(Vec::new()),
+                });
+            }
+            if !retried_once_hook.swap(true, Ordering::SeqCst) {
+                // Exercise healthy single-retry `429` (`Retry-After: 0` -> clamped to `250 ms` floor).
+                return Ok(BoundedHttpResponse {
+                    status: 429,
+                    content_type: Some("text/plain".into()),
+                    retry_after_secs: Some(0),
+                    body: Zeroizing::new(Vec::new()),
+                });
+            }
+            return Ok(BoundedHttpResponse {
+                status: 200,
+                content_type: Some("text/plain".into()),
+                retry_after_secs: None,
+                body: Zeroizing::new(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:0\r\n".to_vec()),
+            });
+        }
+        if url.contains("/api/v3/breaches") {
+            return Ok(BoundedHttpResponse {
+                status: 200,
+                content_type: Some("application/json".into()),
+                retry_after_secs: None,
+                body: Zeroizing::new(b"[]".to_vec()),
+            });
+        }
+        Err(IntegrationError::Transport(
+            "unexpected test endpoint".into(),
+        ))
+    }));
+
+    let idle_provider = Arc::new(SimulatedIdleProvider::new());
+    idle_provider.set_idle_duration(Some(Duration::from_secs(0)));
+    let mut cfg = config(dir.path());
+    cfg.idle_probe_interval = Duration::from_millis(30);
+    cfg.autolock_check_interval = Duration::from_millis(30);
+    cfg.provider_registry = ProviderRegistry::with_http_client(Arc::new(http_client));
+
+    let mut server = DaemonServer::start_with_idle_provider(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedKeychainProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+        Arc::clone(&idle_provider) as Arc<dyn coyote_vault_daemon::session::SystemIdleProvider>,
+    )
+    .unwrap();
+    let client = client(dir.path());
+    let (profile, _, _) = initialize_full(&client, dir.path());
+
+    // Add 10 distinct login passwords so `HibpOnlinePasswordProvider` has multiple 5-hex prefixes.
+    for idx in 0..10usize {
+        client
+            .request(&DaemonRequest::AddItem {
+                title: format!("Prefix Cancel Login #{idx}"),
+                username: format!("user{idx}@example.org"),
+                password: SensitiveString::new(format!("Unique-Prefix-Candidate-{idx:04}-Alpha!")),
+                item_type: coyote_vault_core::envelope::ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: Some("https://example.org".into()),
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    // Configure 60-second inactivity auto-lock while `idle_provider` currently reports `0s` idle.
+    client
+        .request(&DaemonRequest::SetSessionTimeouts {
+            idle_timeout_secs: 60,
+            max_lifetime_secs: 0,
+            lock_on_screen_lock: true,
+        })
+        .unwrap();
+
+    // Start breach audit with human Step-Up and wait until prefix #1 hits the 25s `429` backoff.
+    client
+        .request(&DaemonRequest::StartBreachAudit {
+            auth: Some(StepUpAuth::HumanCredentials {
+                credentials: credentials(dir.path()),
+            }),
+            force_refresh: true,
+        })
+        .unwrap();
+    saw_first_range_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("breach worker should issue prefix #1 range query");
+
+    // Trigger an AUTOMATIC OS screen-lock transition (no manual `CancelBreachAudit` or `Lock` IPC!)
+    // to prove `VaultActivityNotifier`'s `on_lock_hook` cancels `BreachAuditCoordinator` mid-backoff!
+    let cancel_timer = std::time::Instant::now();
+    idle_provider.set_screen_locked(true);
+    let lock_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = match client.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => status.state,
+            _ => unreachable!(),
+        };
+        if st != SessionState::Unlocked {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < lock_deadline,
+            "simulated idle timeout should lock session promptly"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Clear simulated screen lock, re-unlock immediately, and verify the 25s backoff aborted
+    // in `< 2.5s` with `range_calls == 1` (zero post-lock prefix requests!) and `Cancelled` status.
+    idle_provider.set_screen_locked(false);
+    std::thread::sleep(Duration::from_millis(80));
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile.profile_id),
+            credentials: credentials(dir.path()),
+            target_slot_id: None,
+        })
+        .unwrap();
+    client
+        .request(&DaemonRequest::SetSessionTimeouts {
+            idle_timeout_secs: 600,
+            max_lifetime_secs: 0,
+            lock_on_screen_lock: true,
+        })
+        .unwrap();
+
+    let mut cancelled_status = None;
+    for _ in 0..40 {
+        let st = match client
+            .request(&DaemonRequest::GetBreachAuditStatus)
+            .unwrap()
+        {
+            DaemonResponse::BreachAuditStatus { ref status } => status.clone(),
+            _ => unreachable!(),
+        };
+        if !st.running {
+            cancelled_status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let cancelled = cancelled_status.expect("breach audit must abort promptly on auto-lock");
+    assert!(
+        cancel_timer.elapsed() < Duration::from_secs(3),
+        "auto-lock must abort 25s Retry-After sleep within milliseconds, took {:?}",
+        cancel_timer.elapsed()
+    );
+    assert_eq!(cancelled.phase, BreachAuditPhase::Cancelled);
+    assert_eq!(
+        cancelled.checked_at_unix, None,
+        "cancelled breach audit must not persist partial cache state"
+    );
+    assert_eq!(
+        range_calls.load(Ordering::SeqCst),
+        1,
+        "zero subsequent HIBP prefix requests may fire after session auto-lock"
+    );
+
+    // Switch transport hook to healthy single-retry `429 -> 200` mode and verify full completion
+    // with live `completed_steps == total_steps`.
+    simulate_long_429.store(false, Ordering::SeqCst);
+    client
+        .request(&DaemonRequest::StartBreachAudit {
+            auth: Some(StepUpAuth::HumanCredentials {
+                credentials: credentials(dir.path()),
+            }),
+            force_refresh: true,
+        })
+        .unwrap();
+    let mut completed_status = None;
+    for _ in 0..120 {
+        let st = match client
+            .request(&DaemonRequest::GetBreachAuditStatus)
+            .unwrap()
+        {
+            DaemonResponse::BreachAuditStatus { ref status } => status.clone(),
+            _ => unreachable!(),
+        };
+        if !st.running {
+            completed_status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let done = completed_status.expect("healthy 429 single-retry breach audit must complete");
+    assert_eq!(done.phase, BreachAuditPhase::Completed);
+    assert!(done.total_steps >= 2);
+    assert_eq!(done.completed_steps, done.total_steps);
+    assert!(retried_once.load(Ordering::SeqCst));
+    server.stop();
+}

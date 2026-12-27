@@ -8010,3 +8010,515 @@ fn deferred_wal_watermark_bounds_wal_size_during_additive_burst() -> Result<(), 
     );
     Ok(())
 }
+
+#[test]
+fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_parity()
+-> Result<(), VaultError> {
+    use coyote_vault_core::crypto::{
+        VaultRuntimeIndex, derive_composite_pepper, derive_slot_kek, identity_envelope_commitment,
+        unwrap_slots_manifest, wrap_slots_manifest,
+    };
+    use coyote_vault_core::storage::{
+        CHAFF_BUCKET_QUANTUM, MAX_INDEX_FILES, MAX_INDEX_PERSONAL_FOLDERS,
+        MAX_INDEX_SHARED_FOLDERS, MAX_INDEX_SHARED_MEMBERS, MAX_INDEX_TRASHED_RECORDS,
+        MIN_CHAFF_RESERVE, validate_runtime_index_roundtrip,
+    };
+
+    // 1. Composite trash ceiling accommodates MAX_CHECKPOINT_RECORDS items + MAX_INDEX_FILES files.
+    assert_eq!(
+        MAX_INDEX_TRASHED_RECORDS,
+        coyote_vault_core::sync::MAX_CHECKPOINT_RECORDS + MAX_INDEX_FILES
+    );
+
+    let encode_uuids = |count: usize, offset: u128| -> String {
+        let mut raw = Vec::with_capacity(count.saturating_mul(16));
+        for idx in 0..count {
+            let id = Uuid::from_u128(offset.saturating_add(idx as u128).saturating_add(1));
+            raw.extend_from_slice(id.as_bytes());
+        }
+        STANDARD_NO_PAD.encode(&raw)
+    };
+    let encode_chaff = |count: usize, offset: u128| -> String {
+        let mut raw = Vec::with_capacity(count.saturating_mul(24));
+        for idx in 0..count {
+            let id = Uuid::from_u128(offset.saturating_add(idx as u128).saturating_add(1));
+            raw.extend_from_slice(id.as_bytes());
+            raw.extend_from_slice(&1u64.to_le_bytes());
+        }
+        STANDARD_NO_PAD.encode(&raw)
+    };
+    let quantized_chaff_for = |non_chaff: usize| -> usize {
+        let min_total = non_chaff.saturating_add(MIN_CHAFF_RESERVE);
+        let rem = min_total % CHAFF_BUCKET_QUANTUM;
+        let total = if rem == 0 {
+            min_total
+        } else {
+            min_total.saturating_add(CHAFF_BUCKET_QUANTUM - rem)
+        };
+        total.saturating_sub(non_chaff)
+    };
+
+    // 327,680 trashed records (262,144 items + 65,536 files) passes symmetric read/write validation;
+    // 327,681 trashed records is rejected!
+    let mut max_files_raw = Vec::with_capacity(MAX_INDEX_FILES * 33);
+    for idx in 0..MAX_INDEX_FILES {
+        let fid = Uuid::from_u128(5_000_000u128.saturating_add(idx as u128));
+        max_files_raw.extend_from_slice(fid.as_bytes());
+        max_files_raw.push(0);
+        max_files_raw.extend_from_slice(&[0u8; 16]);
+    }
+    let mut all_trashed_raw = Vec::with_capacity(MAX_INDEX_TRASHED_RECORDS * 16);
+    for idx in 0..coyote_vault_core::sync::MAX_CHECKPOINT_RECORDS {
+        let id = Uuid::from_u128(1_000_000u128.saturating_add(idx as u128));
+        all_trashed_raw.extend_from_slice(id.as_bytes());
+    }
+    for idx in 0..MAX_INDEX_FILES {
+        let fid = Uuid::from_u128(5_000_000u128.saturating_add(idx as u128));
+        all_trashed_raw.extend_from_slice(fid.as_bytes());
+    }
+    let full_non_chaff = MAX_INDEX_TRASHED_RECORDS;
+    let full_chaff = quantized_chaff_for(full_non_chaff);
+    let valid_max_trash = VaultRuntimeIndex {
+        non_chaff_rows: u32::try_from(full_non_chaff).map_err(|_| VaultError::Serialization)?,
+        total_real_items: u32::try_from(coyote_vault_core::sync::MAX_CHECKPOINT_RECORDS)
+            .map_err(|_| VaultError::Serialization)?,
+        active_real_items: 0,
+        max_personal_hlc: HlcTimestamp::default(),
+        folder_hlc_floors: Default::default(),
+        chaff_entries_base64: encode_chaff(full_chaff, 9_000_000),
+        shared_folder_ids_base64: String::new(),
+        personal_folder_ids_base64: String::new(),
+        file_parents_base64: STANDARD_NO_PAD.encode(&max_files_raw),
+        shared_folder_members_base64: Default::default(),
+        trashed_record_ids_base64: STANDARD_NO_PAD.encode(&all_trashed_raw),
+    };
+    let roundtripped = validate_runtime_index_roundtrip(&valid_max_trash)?;
+    assert!(roundtripped == valid_max_trash);
+
+    let mut overflow_trashed = valid_max_trash.clone();
+    all_trashed_raw.extend_from_slice(Uuid::from_u128(8_888_888).as_bytes());
+    overflow_trashed.trashed_record_ids_base64 = STANDARD_NO_PAD.encode(&all_trashed_raw);
+    assert_authentication_failed(validate_runtime_index_roundtrip(&overflow_trashed));
+
+    // Also verify shared-folder and shared-member ceilings fail closed above limit.
+    let over_shared_non_chaff = MAX_INDEX_SHARED_FOLDERS + 1;
+    let over_shared = VaultRuntimeIndex {
+        non_chaff_rows: u32::try_from(over_shared_non_chaff)
+            .map_err(|_| VaultError::Serialization)?,
+        total_real_items: 0,
+        active_real_items: 0,
+        max_personal_hlc: HlcTimestamp::default(),
+        folder_hlc_floors: Default::default(),
+        chaff_entries_base64: encode_chaff(quantized_chaff_for(over_shared_non_chaff), 9_000_000),
+        shared_folder_ids_base64: encode_uuids(over_shared_non_chaff, 100_000),
+        personal_folder_ids_base64: String::new(),
+        file_parents_base64: String::new(),
+        shared_folder_members_base64: Default::default(),
+        trashed_record_ids_base64: String::new(),
+    };
+    assert_authentication_failed(validate_runtime_index_roundtrip(&over_shared));
+    const {
+        assert!(MAX_INDEX_SHARED_MEMBERS >= MAX_INDEX_PERSONAL_FOLDERS);
+    }
+
+    // 2. End-to-end SQLite `.vault` proof:
+    //    (a) Tampering an authenticated `SlotsManifest` to clear `trashed_record_ids_base64` while
+    //        `total_real_items > active_real_items` MUST fail closed (`AuthenticationFailed`) rather
+    //        than triggering any legacy empty-trash fallback.
+    //    (b) Hitting `MAX_INDEX_PERSONAL_FOLDERS` (`16,384`) on `Vault::create_personal_folder` MUST
+    //        reject the write BEFORE committing (`VaultError::Crypto`) so the vault remains 100% openable!
+    let directory = TempDir::new().map_err(|_| VaultError::Crypto("tempdir failed"))?;
+    let path = directory.path().join("greenfield-index-bounds.vault");
+    let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+    let _active_id = vault.add_item(&record("Active Login", "alice", "Secret-Alpha-2026!"))?;
+    let trashed_id = vault.add_item(&record("Trashed Login", "bob", "Secret-Beta-2026!"))?;
+    let _ = vault.trash_item(&trashed_id)?;
+    drop(vault);
+
+    // Helper to unwrap, mutate, and re-wrap `SlotsManifest` under the real unlocked slot's `DEK`.
+    let mutate_manifest_on_disk = |db_path: &Path,
+                                   mutator: &dyn Fn(
+        &Connection,
+        &LockedKey,
+        &mut coyote_vault_core::crypto::SlotsManifest,
+    ) -> Result<(), VaultError>|
+     -> Result<(), VaultError> {
+        type RawHeaderRow = (
+            i64,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+        );
+        let conn = Connection::open(db_path)?;
+        let (
+            cipher_suite,
+            dek_commit_vec,
+            id_salt_vec,
+            id_nonce_vec,
+            wrapped_id,
+            sm_salt_vec,
+            sm_nonce_vec,
+            wrapped_sm,
+        ): RawHeaderRow = conn.query_row(
+            "SELECT cipher_suite, dek_commitment, identity_salt, identity_nonce,
+                            wrapped_identity_seed, slots_manifest_salt, slots_manifest_nonce,
+                            wrapped_slots_manifest
+                     FROM vault_header WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )?;
+        let dek_commitment: [u8; 32] = dek_commit_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let wrapped_identity = DerivedAeadEnvelope {
+            salt: id_salt_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+            nonce: id_nonce_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+            ciphertext: wrapped_id,
+        };
+        let identity_commitment = identity_envelope_commitment(
+            FORMAT_VERSION,
+            u8::try_from(cipher_suite).map_err(|_| VaultError::AuthenticationFailed)?,
+            &dek_commitment,
+            &wrapped_identity,
+        );
+
+        let (slot_id_text, factor_mask_i64, kdf_blob, ds_vec, dn_vec, wd_vec): (
+            String,
+            i64,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+        ) = conn.query_row(
+            "SELECT slot_id, factor_mask, kdf_params, dek_salt, dek_nonce, wrapped_dek
+                 FROM vault_key_slots ORDER BY slot_id ASC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
+        let slot_id =
+            Uuid::parse_str(&slot_id_text).map_err(|_| VaultError::AuthenticationFailed)?;
+        let factor_mask =
+            u8::try_from(factor_mask_i64).map_err(|_| VaultError::AuthenticationFailed)?;
+        let params = KdfParams::from_canonical_bytes(&kdf_blob)?;
+        let wrapped_dek = DerivedAeadEnvelope {
+            salt: ds_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+            nonce: dn_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+            ciphertext: wd_vec,
+        };
+        let keyfile_factor = derive_keyfile_slices_factor(&[raw_key.as_bytes()])?;
+        let pw = password(OLD_PASSWORD);
+        let (_mask, pepper) = derive_composite_pepper(&params.salt, &keyfile_factor, None)?;
+        let kek = derive_slot_kek(&pw, &pepper, &params)?;
+        let dek = unwrap_slot_dek(
+            &kek,
+            &wrapped_dek,
+            &SlotBinding {
+                version: FORMAT_VERSION,
+                slot_id: &slot_id,
+                factor_mask,
+                params: &params,
+                yubikey: None,
+                identity_commitment: &identity_commitment,
+            },
+        )?;
+
+        let mut hasher = Sha384::new();
+        let push_field = |h: &mut Sha384, bytes: &[u8]| {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        push_field(&mut hasher, slot_id_text.as_bytes());
+        push_field(&mut hasher, &i64::from(factor_mask).to_le_bytes());
+        push_field(&mut hasher, &kdf_blob);
+        hasher.update([0]);
+        hasher.update([0]);
+        push_field(&mut hasher, &wrapped_dek.salt);
+        push_field(&mut hasher, &wrapped_dek.nonce);
+        push_field(&mut hasher, &wrapped_dek.ciphertext);
+        let mut slots_hash = [0u8; 48];
+        slots_hash.copy_from_slice(&hasher.finalize());
+
+        let sm_env = DerivedAeadEnvelope {
+            salt: sm_salt_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+            nonce: sm_nonce_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+            ciphertext: wrapped_sm,
+        };
+        let mut manifest = unwrap_slots_manifest(
+            &dek,
+            &sm_env,
+            FORMAT_VERSION,
+            &identity_commitment,
+            &slots_hash,
+        )?;
+        mutator(&conn, &dek, &mut manifest)?;
+        let rewrapped = wrap_slots_manifest(
+            &dek,
+            FORMAT_VERSION,
+            &manifest,
+            &identity_commitment,
+            &slots_hash,
+        )?;
+        conn.execute(
+                "UPDATE vault_header
+                 SET slots_manifest_salt = ?1, slots_manifest_nonce = ?2, wrapped_slots_manifest = ?3
+                 WHERE id = 1",
+                params![
+                    rewrapped.salt.as_slice(),
+                    rewrapped.nonce.as_slice(),
+                    rewrapped.ciphertext
+                ],
+            )?;
+        Ok(())
+    };
+
+    // Save a clean backup before testing the tampered empty-trash bypass rejection.
+    let backup_path = directory.path().join("clean-backup.vault");
+    fs::copy(&path, &backup_path)?;
+    mutate_manifest_on_disk(&path, &|_conn, _dek, manifest| {
+        manifest.runtime_index.trashed_record_ids_base64.clear();
+        Ok(())
+    })?;
+    assert!(matches!(
+        open_vault(&path, OLD_PASSWORD, &raw_key),
+        Err(VaultError::AuthenticationFailed)
+    ));
+
+    // Restore clean vault, seed exactly `MAX_INDEX_PERSONAL_FOLDERS` (`16,384`) personal folders in
+    // one transaction, verify `open_vault` succeeds at the exact limit, and verify folder #16,385
+    // rolls back cleanly BEFORE committing without bricking the vault!
+    fs::copy(&backup_path, &path)?;
+    mutate_manifest_on_disk(&path, &|conn, dek, manifest| {
+        let record_key = derive_blake3_locked_subkey(DOMAIN_RECORD_XCHACHA20, dek)?;
+        let tx = conn.unchecked_transaction()?;
+        let mut pf_raw = Vec::with_capacity(MAX_INDEX_PERSONAL_FOLDERS * 16);
+        // Sample one encrypted PersonalFolder template payload and clone/re-AAD or encrypt light rows.
+        // Even simpler: `Vault::open_with_factors` validates `SlotsManifest` + `SELECT COUNT(*) FROM vault_items`,
+        // while `create_personal_folder` calls `list_personal_folders()` (`scan_metadata`), so each
+        // seeded row must be a genuine `XChaCha20-Poly1305`-authenticated `PersonalFolder` row!
+        let mut stmt =
+            tx.prepare("INSERT INTO vault_items (id, nonce, ciphertext) VALUES (?1, ?2, ?3)")?;
+        for idx in 0..MAX_INDEX_PERSONAL_FOLDERS {
+            let folder_id = Uuid::from_u128(70_000_000u128.saturating_add(idx as u128));
+            pf_raw.extend_from_slice(folder_id.as_bytes());
+            let pf_rec = VaultRecord {
+                kind: RecordKind::PersonalFolder,
+                revision: 1,
+                title: format!("PF-{idx:05}"),
+                username: String::new(),
+                password: String::new(),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: HlcTimestamp::default(),
+                url: None,
+                notes: None,
+                updated_at_unix: 1_700_000_000,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+                hlc: HlcTimestamp {
+                    wall_ms: 1_700_000_000_000,
+                    logical: u32::try_from(idx + 1).unwrap_or(1),
+                    node_id: 1,
+                },
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+            };
+            let env = encrypt_record(&record_key, &folder_id, &pf_rec)?;
+            stmt.execute(params![
+                folder_id.to_string(),
+                env.nonce.as_slice(),
+                env.ciphertext
+            ])?;
+        }
+        drop(stmt);
+        tx.commit()?;
+        manifest.runtime_index.non_chaff_rows = manifest
+            .runtime_index
+            .non_chaff_rows
+            .saturating_add(u32::try_from(MAX_INDEX_PERSONAL_FOLDERS).unwrap_or(0));
+        manifest.runtime_index.personal_folder_ids_base64 = STANDARD_NO_PAD.encode(&pf_raw);
+        Ok(())
+    })?;
+
+    let mut capped_vault = open_vault(&path, OLD_PASSWORD, &raw_key)?;
+    assert_eq!(
+        capped_vault.list_personal_folders()?.len(),
+        MAX_INDEX_PERSONAL_FOLDERS
+    );
+    let overflow_res = capped_vault.create_personal_folder("PF-Overflow-16385");
+    assert!(
+        matches!(overflow_res, Err(VaultError::Crypto(_))),
+        "expected clean pre-commit Crypto capacity error, got {overflow_res:?}"
+    );
+    drop(capped_vault);
+
+    // Reopen from disk to prove the rejected 16,385th folder rolled back cleanly and NEVER bricked `Vault::open`!
+    let survived = open_vault(&path, OLD_PASSWORD, &raw_key)?;
+    assert_eq!(survived.item_count()?, 2);
+    assert_eq!(survived.status_posture()?.active_real_items, 1);
+    assert_eq!(
+        survived.list_personal_folders()?.len(),
+        MAX_INDEX_PERSONAL_FOLDERS
+    );
+    Ok(())
+}
+
+#[test]
+fn export_recovery_qr_verifies_step_up_before_unwrapping_recovery_seed() -> Result<(), VaultError> {
+    use coyote_vault_core::failpoints::{CoreFailpoint, FailpointAction, install_failpoint};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let directory = TempDir::new().map_err(|_| VaultError::Crypto("tempdir failed"))?;
+    let path = directory.path().join("step-up-before-recovery-seed.vault");
+    let (mut vault, raw_key) = init_vault(&path, OLD_PASSWORD);
+    let valid_pw = password(OLD_PASSWORD);
+    let wrong_pw = password("wrong-step-up-password-2026!");
+    let valid_key_factor = derive_keyfile_slices_factor(&[raw_key.as_bytes()])?;
+    let wrong_key_factor = test_device_key(b"wrong-step-up-device-key");
+
+    // Also add a 3-factor YubiKey slot so we verify missing hardware presence aborts pre-unwrap too.
+    let yk = SimulatedYubiKey::new([0x51; 20], [0x52; 32], Some(777), vec![0x53; 32])?;
+    let yk_cfg = YubiKeyConfig::OtpHmacSha1 {
+        slot: YubiKeyOtpSlot::Slot2,
+        serial: Some(777),
+    };
+    let yk_slot_id = vault.add_slot_with(
+        UnlockFactors {
+            master_password: &valid_pw,
+            keyfile_factor: &valid_key_factor,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+        || {
+            Ok::<OwnedSlotEnrollment<'_>, VaultError>(OwnedSlotEnrollment {
+                label: "yubikey-slot".into(),
+                master_password: password(OLD_PASSWORD),
+                keyfile_factor: derive_keyfile_slices_factor(&[raw_key.as_bytes()])?,
+                yubikey: Some((yk_cfg, &yk)),
+                kdf_params: fast_params(),
+            })
+        },
+    )?;
+
+    let seed_unwrap_calls = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&seed_unwrap_calls);
+    let _fp = install_failpoint(
+        Some(path.clone()),
+        CoreFailpoint::BeforeRecoverySeedUnwrap,
+        FailpointAction::Custom(Arc::new(move || {
+            counter_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })),
+    );
+
+    // 1. Wrong password -> `AuthenticationFailed` with ZERO `recovery_seed()` unwraps.
+    assert!(matches!(
+        vault.export_recovery_qr(UnlockFactors {
+            master_password: &wrong_pw,
+            keyfile_factor: &valid_key_factor,
+            hardware_provider: None,
+            target_slot_id: None,
+        }),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    assert_eq!(seed_unwrap_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Wrong 512-bit Device Key -> `AuthenticationFailed` with ZERO `recovery_seed()` unwraps.
+    assert!(matches!(
+        vault.export_recovery_qr(UnlockFactors {
+            master_password: &valid_pw,
+            keyfile_factor: &wrong_key_factor,
+            hardware_provider: None,
+            target_slot_id: None,
+        }),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    assert_eq!(seed_unwrap_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Reopen via the 3-factor YubiKey slot: missing hardware provider fails BEFORE any unwrap!
+    drop(vault);
+    let yk_vault = Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &valid_pw,
+            keyfile_factor: &valid_key_factor,
+            hardware_provider: Some(&yk),
+            target_slot_id: Some(yk_slot_id),
+        },
+    )?;
+    assert!(
+        yk_vault
+            .export_recovery_qr(UnlockFactors {
+                master_password: &valid_pw,
+                keyfile_factor: &valid_key_factor,
+                hardware_provider: None,
+                target_slot_id: Some(yk_slot_id),
+            })
+            .is_err()
+    );
+    assert_eq!(seed_unwrap_calls.load(Ordering::SeqCst), 0);
+
+    // 4. Valid Step-Up factors succeed and unwrap `recovery_seed()` exactly once.
+    let exported = yk_vault.export_recovery_qr(UnlockFactors {
+        master_password: &valid_pw,
+        keyfile_factor: &valid_key_factor,
+        hardware_provider: Some(&yk),
+        target_slot_id: Some(yk_slot_id),
+    })?;
+    assert_eq!(seed_unwrap_calls.load(Ordering::SeqCst), 1);
+    assert!(exported.compact_code.starts_with("CYQ1"));
+    Ok(())
+}

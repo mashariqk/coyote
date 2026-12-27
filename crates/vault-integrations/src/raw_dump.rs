@@ -126,15 +126,21 @@ impl RawDumpPasswordProvider {
 
 impl PasswordBreachProvider for RawDumpPasswordProvider {
     /// Searches an ascending-sorted slice of 20-byte SHA-1 digests against the configured
-    /// monolithic raw dump file or split 5-hex range directory using positioned binary search.
+    /// monolithic raw dump file or split 5-hex range directory using positioned binary search,
+    /// polling `on_step` cooperatively before each split file and every 64 binary-search lookups.
     ///
     /// # Arguments
     /// * `digests` - Ascending-sorted slice of 20-byte SHA-1 password digests.
+    /// * `on_step` - Cooperative progress and cancellation callback invoked with `(completed_digests, total_digests)`.
     ///
     /// # Returns
     /// Vector of breach occurrence counts (`0` when absent) aligned 1:1 with `digests`, or
-    /// [`IntegrationError`] if `digests` is unsorted or the dump file is inaccessible, symlinked, or corrupted.
-    fn check_sorted_sha1(&self, digests: &[[u8; 20]]) -> Result<Vec<u64>, IntegrationError> {
+    /// [`IntegrationError`] on cancellation, unsorted input, or inaccessible/symlinked/corrupted dump files.
+    fn check_sorted_sha1_cancellable(
+        &self,
+        digests: &[[u8; 20]],
+        on_step: &mut dyn FnMut(usize, usize) -> Result<(), IntegrationError>,
+    ) -> Result<Vec<u64>, IntegrationError> {
         for pair in digests.windows(2) {
             if let [left, right] = pair
                 && left > right
@@ -145,9 +151,9 @@ impl PasswordBreachProvider for RawDumpPasswordProvider {
             }
         }
         match &self.layout {
-            RawDumpLayout::MonolithicFile(path) => search_monolithic_file(path, digests),
+            RawDumpLayout::MonolithicFile(path) => search_monolithic_file(path, digests, on_step),
             RawDumpLayout::SplitRangeDirectory(dir) => {
-                search_split_directory(dir, &self.forbidden_roots, digests)
+                search_split_directory(dir, &self.forbidden_roots, digests, on_step)
             }
         }
     }
@@ -397,19 +403,27 @@ fn upper_hex_40(digest: &[u8; 20]) -> Zeroizing<[u8; 40]> {
 }
 
 /// Binary-searches a monolithic `<40-HEX>:<COUNT>` dump file across ascending `digests`, carrying
-/// forward each probe's lower-bound byte offset to narrow subsequent searches.
+/// forward each probe's lower-bound byte offset and polling `on_step` every 64 lookups.
 ///
 /// # Arguments
 /// * `path` - Canonicalized path to the monolithic SHA-1 dump file.
 /// * `digests` - Ascending-sorted slice of 20-byte SHA-1 digests.
+/// * `on_step` - Cooperative progress and cancellation callback invoked with `(completed_digests, total_digests)`.
 ///
 /// # Returns
-/// Vector of occurrence counts aligned 1:1 with `digests`, or [`IntegrationError::RawDump`] on
+/// Vector of occurrence counts aligned 1:1 with `digests`, or [`IntegrationError`] on cancellation,
 /// symlink/inode TOCTOU failure, I/O error, or malformed/unsorted lines.
-fn search_monolithic_file(path: &Path, digests: &[[u8; 20]]) -> Result<Vec<u64>, IntegrationError> {
+fn search_monolithic_file(
+    path: &Path,
+    digests: &[[u8; 20]],
+    on_step: &mut dyn FnMut(usize, usize) -> Result<(), IntegrationError>,
+) -> Result<Vec<u64>, IntegrationError> {
     if digests.is_empty() {
+        on_step(0, 0)?;
         return Ok(Vec::new());
     }
+    let total_digests = digests.len();
+    on_step(0, total_digests)?;
     let link_meta = fs::symlink_metadata(path)
         .map_err(|_| IntegrationError::RawDump("raw dump file disappeared".into()))?;
     if link_meta.file_type().is_symlink() {
@@ -430,36 +444,49 @@ fn search_monolithic_file(path: &Path, digests: &[[u8; 20]]) -> Result<Vec<u64>,
     }
     let file_len = meta.len();
     let mut lower_bound_offset = 0u64;
-    let mut results = Vec::with_capacity(digests.len());
-    for digest in digests {
+    let mut results = Vec::with_capacity(total_digests);
+    for (idx, digest) in digests.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(64) {
+            on_step(idx, total_digests)?;
+        }
         let hex40 = upper_hex_40(digest);
         let (count, next_lower_bound) =
             binary_search_sorted_lines(&file, file_len, lower_bound_offset, hex40.as_slice())?;
         lower_bound_offset = next_lower_bound;
         results.push(count);
     }
+    on_step(total_digests, total_digests)?;
     Ok(results)
 }
 
 /// Groups ascending `digests` by 5-hex prefix, opens each `<5-HEX>.txt` split range file at most
-/// once with full symlink/forbidden-root/inode verification, and binary-searches 35-hex suffixes.
+/// once with full symlink/forbidden-root/inode verification, polls `on_step` before each prefix
+/// file and every 64 lookups, and binary-searches 35-hex suffixes.
 ///
 /// # Arguments
 /// * `dir` - Canonicalized directory containing `<5-HEX>.txt` HIBP range files.
 /// * `forbidden_roots` - Expanded raw and canonical forbidden roots re-checked on every child file.
 /// * `digests` - Ascending-sorted slice of 20-byte SHA-1 digests.
+/// * `on_step` - Cooperative progress and cancellation callback invoked with `(completed_digests, total_digests)`.
 ///
 /// # Returns
 /// Vector of occurrence counts (`0` when a `<5-HEX>.txt` file or 35-hex suffix is absent) aligned
-/// 1:1 with `digests`, or [`IntegrationError::RawDump`] on policy or format violations.
+/// 1:1 with `digests`, or [`IntegrationError`] on cancellation, policy, or format violations.
 fn search_split_directory(
     dir: &Path,
     forbidden_roots: &[PathBuf],
     digests: &[[u8; 20]],
+    on_step: &mut dyn FnMut(usize, usize) -> Result<(), IntegrationError>,
 ) -> Result<Vec<u64>, IntegrationError> {
-    let mut results = vec![0u64; digests.len()];
+    if digests.is_empty() {
+        on_step(0, 0)?;
+        return Ok(Vec::new());
+    }
+    let total_digests = digests.len();
+    let mut results = vec![0u64; total_digests];
     let mut idx = 0usize;
-    while idx < digests.len() {
+    while idx < total_digests {
+        on_step(idx, total_digests)?;
         let Some(first_digest) = digests.get(idx) else {
             break;
         };
@@ -517,6 +544,9 @@ fn search_split_directory(
                 let file_len = meta.len();
                 let mut lower_bound_offset = 0u64;
                 for item_idx in idx..group_end {
+                    if item_idx > idx && (item_idx - idx).is_multiple_of(64) {
+                        on_step(item_idx, total_digests)?;
+                    }
                     let Some(digest) = digests.get(item_idx) else {
                         break;
                     };
@@ -541,6 +571,7 @@ fn search_split_directory(
         }
         idx = group_end;
     }
+    on_step(total_digests, total_digests)?;
     Ok(results)
 }
 

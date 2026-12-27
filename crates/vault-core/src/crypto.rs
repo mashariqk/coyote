@@ -1436,12 +1436,18 @@ pub fn wrap_slots_manifest(
     let serialized =
         Zeroizing::new(serde_json::to_vec(manifest).map_err(|_| VaultError::Serialization)?);
     let padded = pad_payload_bounded(&serialized, MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES)?;
-    aead_seal_with_subkey(
+    let envelope = aead_seal_with_subkey(
         dek.expose(),
         b"coyote:v1:cnsa2:slots-manifest-subkey",
         &padded,
         &slots_manifest_aad(version, identity_commitment, all_slots_sha384),
-    )
+    )?;
+    if envelope.ciphertext.len() > MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES {
+        return Err(VaultError::Crypto(
+            "slots manifest ciphertext exceeds size ceiling",
+        ));
+    }
+    Ok(envelope)
 }
 
 /// Verifies pre-AEAD 512-byte padding and [`MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES`] bounds,

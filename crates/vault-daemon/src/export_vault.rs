@@ -324,7 +324,8 @@ pub fn validate_kdbx_export_password(password: &str) -> Result<(), VaultError> {
 
 /// Stages `bytes` into a private `0600` `.part` sibling file, `fsync`s it, and publishes it to
 /// `dest_path` via `fs::hard_link` (with an exclusive `create_new` fallback on filesystems without
-/// hard links) so an export never overwrites an existing file or exposes a half-written archive.
+/// hard links that zero-wipes and removes `dest_path` on mid-write I/O errors) so an export never
+/// overwrites an existing file or leaves partial plaintext on disk.
 ///
 /// # Arguments
 /// * `dest_path` - Final export file path that must not already exist.
@@ -334,6 +335,36 @@ pub fn validate_kdbx_export_password(password: &str) -> Result<(), VaultError> {
 /// `Ok(())` once `dest_path` is durably published, or a `VaultError` if `dest_path` exists, the
 /// parent directory is missing, CSPRNG fails, or disk I/O fails.
 fn write_atomic_export_file(dest_path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    write_atomic_export_file_with_hooks(
+        dest_path,
+        bytes,
+        |src, dst| fs::hard_link(src, dst),
+        |file, payload| file.write_all(payload).and_then(|()| file.sync_all()),
+    )
+}
+
+/// Internal atomic export publisher accepting injectable hard-link and fallback write closures so
+/// tests can exercise `EXDEV`/`ENOSPC` non-hardlink failure recovery deterministically.
+///
+/// # Arguments
+/// * `dest_path` - Final export file path that must not already exist.
+/// * `bytes` - Complete serialized archive or CSV byte slice to write.
+/// * `hard_link_fn` - Closure attempting atomic `link(2)` / `CreateHardLinkW` publication.
+/// * `fallback_write_fn` - Closure writing and flushing `bytes` into an exclusively created destination file when `hard_link_fn` is unsupported.
+///
+/// # Returns
+/// `Ok(())` once `dest_path` is durably published, or `Err(VaultError)` after zero-wiping and
+/// removing any temporary or failed fallback file created by this call.
+fn write_atomic_export_file_with_hooks<L, W>(
+    dest_path: &Path,
+    bytes: &[u8],
+    hard_link_fn: L,
+    fallback_write_fn: W,
+) -> Result<(), VaultError>
+where
+    L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    W: FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+{
     if dest_path.symlink_metadata().is_ok() {
         return Err(VaultError::Crypto("refusing to overwrite an existing path"));
     }
@@ -368,7 +399,7 @@ fn write_atomic_export_file(dest_path: &Path, bytes: &[u8]) -> Result<(), VaultE
     // that appeared after validation, so instead hard-link the finished temp file into place:
     // `link(2)` / `CreateHardLinkW` fail with `AlreadyExists`, making this an atomic
     // create-if-absent that also never exposes a half-written export.
-    match fs::hard_link(&temp_path, dest_path) {
+    match hard_link_fn(&temp_path, dest_path) {
         Ok(()) => {
             // Same inode as the published export: plain unlink, never a zero-wipe.
             let _ = fs::remove_file(&temp_path);
@@ -393,13 +424,12 @@ fn write_atomic_export_file(dest_path: &Path, bytes: &[u8]) -> Result<(), VaultE
                 }
                 Err(error) => return Err(error),
             };
-            let written = file
-                .write_all(bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(VaultError::Io);
+            let written = fallback_write_fn(&mut file, bytes).map_err(VaultError::Io);
             drop(file);
             if written.is_err() {
-                // We created this file exclusively above, so removing it cannot touch user data.
+                // We created this file exclusively above; zero-wipe any partially written
+                // plaintext bytes and unlink before returning the error.
+                let _ = zero_wipe_and_remove_file(dest_path);
                 let _ = fs::remove_file(dest_path);
             }
             written
@@ -434,6 +464,27 @@ struct CollectedStructure {
     summaries: Vec<ItemSummary>,
     attached_files: BTreeMap<Uuid, Vec<FileSummary>>,
     standalone_files: Vec<FileSummary>,
+}
+
+impl Drop for CollectedStructure {
+    /// Zeroizes decrypted personal/shared folder names and drops zeroizing item and file summaries.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable [`CollectedStructure`] being dropped.
+    ///
+    /// # Returns
+    /// `()` after scrubbing folder name buffers and clearing all summary collections.
+    fn drop(&mut self) {
+        for (_, mut name) in std::mem::take(&mut self.personal_folders) {
+            name.zeroize();
+        }
+        for (_, mut name) in std::mem::take(&mut self.shared_folders) {
+            name.zeroize();
+        }
+        self.summaries.clear();
+        self.attached_files.clear();
+        self.standalone_files.clear();
+    }
 }
 
 /// Collects and deterministically sorts personal folders, shared folders, item summaries, and
@@ -2307,4 +2358,103 @@ fn write_csv_field(out: &mut String, value: &str) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        io::{self, Write},
+    };
+
+    use tempfile::TempDir;
+
+    use super::{CollectedStructure, write_atomic_export_file_with_hooks};
+
+    #[test]
+    fn non_hardlink_export_io_failure_leaves_zero_partial_plaintext_files() {
+        let dir = TempDir::new().unwrap();
+        let dest_path = dir.path().join("failed-fallback-export.csv");
+        let payload =
+            b"folder,title,password\r\nPersonal,Bank,SUPER-SECRET-EXPORT-PLAINTEXT-998877!\r\n";
+
+        #[cfg(unix)]
+        let mut unlinked_inode_reader: Option<fs::File> = None;
+
+        let err = write_atomic_export_file_with_hooks(
+            &dest_path,
+            payload,
+            |_src, _dst| {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "simulated exFAT/network share without hard_link support",
+                ))
+            },
+            |file, bytes| {
+                // Flush the first half of the plaintext export to disk, then fail mid-write (`ENOSPC`).
+                let half = bytes.len() / 2;
+                file.write_all(&bytes[..half])?;
+                file.sync_all()?;
+                #[cfg(unix)]
+                {
+                    unlinked_inode_reader = Some(fs::File::open(&dest_path)?);
+                }
+                Err(io::Error::other("simulated ENOSPC mid-export write"))
+            },
+        )
+        .expect_err("mid-write fallback I/O error must propagate");
+        assert!(err.to_string().contains("ENOSPC") || err.to_string().contains("I/O"));
+
+        // Neither `dest_path` nor any `.coyote-export-*.part` staging file may remain on disk.
+        assert!(
+            !dest_path.exists(),
+            "failed export destination must be removed"
+        );
+        let remaining: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert!(
+            remaining.is_empty(),
+            "zero staging or partial files may remain in export directory: {remaining:?}"
+        );
+
+        // On Unix, inspect the underlying unlinked inode directly to prove `zero_wipe_and_remove_file`
+        // overwrote the flushed partial plaintext bytes with zeros before unlinking!
+        #[cfg(unix)]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut reader = unlinked_inode_reader.expect("opened reader before ENOSPC");
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            let mut wiped_bytes = Vec::new();
+            reader.read_to_end(&mut wiped_bytes).unwrap();
+            assert_eq!(wiped_bytes.len(), payload.len() / 2);
+            assert!(
+                wiped_bytes.iter().all(|&b| b == 0),
+                "unlinked fallback inode still contained non-zero plaintext bytes"
+            );
+        }
+
+        // Verify a concurrent file appearing at `dest_path` right after `hard_link` fails is NEVER
+        // overwritten or zero-wiped by the fallback `private_create_new` check.
+        let concurrent_path = dir.path().join("concurrent-existing.csv");
+        let bystander = b"PRE-EXISTING-USER-FILE-DO-NOT-TOUCH";
+        let race_err = write_atomic_export_file_with_hooks(
+            &concurrent_path,
+            payload,
+            |_src, dst| {
+                fs::write(dst, bystander).unwrap();
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "simulated hard_link unsupported with concurrent destination creation",
+                ))
+            },
+            |_file, _bytes| {
+                unreachable!("fallback write must not run when create_new sees existing file")
+            },
+        )
+        .expect_err("must refuse to overwrite concurrently created destination");
+        assert!(race_err.to_string().contains("refusing to overwrite"));
+        assert_eq!(fs::read(&concurrent_path).unwrap(), bystander);
+
+        // Confirm `CollectedStructure` implements `Drop` so folder names and summaries scrub on unwind.
+        assert!(std::mem::needs_drop::<CollectedStructure>());
+    }
 }

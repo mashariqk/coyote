@@ -75,17 +75,25 @@ impl HibpOnlinePasswordProvider {
 
 impl PasswordBreachProvider for HibpOnlinePasswordProvider {
     /// Queries unique 5-hex SHA-1 prefixes in CSPRNG-shuffled order with `Add-Padding: true`,
-    /// strips `:0` padded decoy entries, and matches 35-hex suffixes in constant time.
+    /// checks `on_step` before every prefix HTTP request (and every `<= 50 ms` during a bounded
+    /// HTTP `429` `Retry-After` backoff), strips `:0` padded decoy entries, and matches 35-hex
+    /// suffixes in constant time.
     ///
     /// # Arguments
     /// * `digests` - Ascending-sorted slice of 20-byte SHA-1 password digests to check.
+    /// * `on_step` - Cooperative progress and cancellation callback invoked with `(completed_prefixes, total_prefixes)`.
     ///
     /// # Returns
     /// Vector of breach occurrence counts (`0` when unbreached or only matched by `:0` padding)
-    /// aligned 1:1 with `digests`, or [`IntegrationError`] on unsorted input, HTTP `429` rate
-    /// limiting, transport failure, or malformed range lines.
-    fn check_sorted_sha1(&self, digests: &[[u8; 20]]) -> Result<Vec<u64>, IntegrationError> {
+    /// aligned 1:1 with `digests`, or [`IntegrationError`] on cancellation, unsorted input,
+    /// persistent HTTP `429` rate limiting, transport failure, or malformed range lines.
+    fn check_sorted_sha1_cancellable(
+        &self,
+        digests: &[[u8; 20]],
+        on_step: &mut dyn FnMut(usize, usize) -> Result<(), IntegrationError>,
+    ) -> Result<Vec<u64>, IntegrationError> {
         if digests.is_empty() {
+            on_step(0, 0)?;
             return Ok(Vec::new());
         }
         for pair in digests.windows(2) {
@@ -124,16 +132,31 @@ impl PasswordBreachProvider for HibpOnlinePasswordProvider {
         let mut prefixes: Vec<[u8; 5]> = prefix_groups.keys().copied().collect();
         csprng_fisher_yates_shuffle(&mut prefixes)?;
 
+        let total_prefixes = prefixes.len();
         let mut counts = vec![0u64; digests.len()];
-        for prefix in prefixes {
+        for (step_idx, prefix) in prefixes.into_iter().enumerate() {
+            on_step(step_idx, total_prefixes)?;
             let prefix_str = std::str::from_utf8(&prefix)
                 .map_err(|_| IntegrationError::MalformedResponse("invalid prefix UTF-8".into()))?;
             let url = format!("{}/range/{prefix_str}", self.base_url);
-            let response = self.client.get(&url, &[("Add-Padding", "true")])?;
+            let mut response = self.client.get(&url, &[("Add-Padding", "true")])?;
             if response.status == 429 {
-                return Err(IntegrationError::RateLimited {
-                    retry_after_ms: response.retry_after_secs.unwrap_or(2) * 1000,
-                });
+                let backoff_ms = response
+                    .retry_after_secs
+                    .unwrap_or(2)
+                    .saturating_mul(1000)
+                    .clamp(250, 30_000);
+                sleep_with_step_cancellation(backoff_ms, step_idx, total_prefixes, on_step)?;
+                response = self.client.get(&url, &[("Add-Padding", "true")])?;
+                if response.status == 429 {
+                    return Err(IntegrationError::RateLimited {
+                        retry_after_ms: response
+                            .retry_after_secs
+                            .unwrap_or(2)
+                            .saturating_mul(1000)
+                            .clamp(250, 30_000),
+                    });
+                }
             }
             if response.status != 200 {
                 return Err(IntegrationError::Transport(format!(
@@ -172,8 +195,35 @@ impl PasswordBreachProvider for HibpOnlinePasswordProvider {
                 }
             }
         }
+        on_step(total_prefixes, total_prefixes)?;
         Ok(counts)
     }
+}
+
+/// Sleeps for `total_ms` in bounded `<= 50 ms` slices while polling `on_step` so an HTTP `429`
+/// `Retry-After` pause aborts promptly if the caller cancels or the vault locks.
+///
+/// # Arguments
+/// * `total_ms` - Clamped backoff duration in milliseconds (`250..=30_000`).
+/// * `completed_prefixes` - Number of completed 5-hex prefix queries so far.
+/// * `total_prefixes` - Total unique 5-hex prefix queries in the current batch.
+/// * `on_step` - Cooperative cancellation and progress callback.
+///
+/// # Returns
+/// `Ok(())` when the backoff finishes without cancellation, or `Err(IntegrationError)` if `on_step` aborts.
+fn sleep_with_step_cancellation(
+    total_ms: u64,
+    completed_prefixes: usize,
+    total_prefixes: usize,
+    on_step: &mut dyn FnMut(usize, usize) -> Result<(), IntegrationError>,
+) -> Result<(), IntegrationError> {
+    let deadline = Instant::now() + Duration::from_millis(total_ms);
+    while Instant::now() < deadline {
+        on_step(completed_prefixes, total_prefixes)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    on_step(completed_prefixes, total_prefixes)
 }
 
 /// Encodes a 20-byte SHA-1 digest into a zeroizing 40-byte uppercase ASCII hexadecimal buffer.

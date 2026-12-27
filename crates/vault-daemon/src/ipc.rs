@@ -510,6 +510,10 @@ impl DaemonServer {
             provider_registry: config.provider_registry,
             breach_coordinator: Arc::new(BreachAuditCoordinator::new()),
         });
+        let cancel_breach = Arc::clone(&inner.breach_coordinator);
+        inner
+            .activity_notifier
+            .set_on_lock_hook(Arc::new(move || cancel_breach.request_cancel()));
         let probe_inner = Arc::clone(&inner);
         let probe_cache = Arc::clone(&idle_probe_cache);
         let probe_interval = config.idle_probe_interval.max(Duration::from_millis(10));
@@ -2034,7 +2038,22 @@ fn process_request_inner(
             protocol_revision: crate::protocol::DAEMON_PROTOCOL_REVISION,
         }),
         DaemonRequest::Status => {
-            let mut status = lock_session(inner)?.status_without_item_scan(now);
+            let now_unix = current_unix_seconds()?;
+            let (mut status, unlocked_snapshot) = {
+                let mut session = lock_session(inner)?;
+                let base_status = session.status_without_item_scan(now);
+                let snapshot = if base_status.state == SessionState::Unlocked {
+                    let (posture, actual_channel) = session
+                        .with_vault_background(now, |vault| {
+                            Ok((vault.status_posture()?, vault.sync_channel_id_hex()?))
+                        })?;
+                    let vault_path = session.current_vault_path(now)?;
+                    Some((posture, actual_channel, vault_path))
+                } else {
+                    None
+                };
+                (base_status, snapshot)
+            };
             status.relay_helper_available = crate::sync_transport::locate_verified_relay_helper(
                 inner.relay_helper_path.as_deref(),
             )
@@ -2042,17 +2061,12 @@ fn process_request_inner(
             status.vault_generation = inner.vault_generation.load(Ordering::SeqCst);
             let last_synced = inner.last_synced_unix.load(Ordering::SeqCst);
             status.last_synced_unix = (last_synced != 0).then_some(last_synced);
-            if status.state == SessionState::Unlocked {
+            if let Some((posture, actual_channel, vault_path)) = unlocked_snapshot {
                 status.last_sync_error = inner
                     .last_sync_error
                     .lock()
                     .ok()
                     .and_then(|value| value.clone());
-                let now_unix = current_unix_seconds()?;
-                let (posture, actual_channel) = lock_session(inner)?
-                    .with_vault_background(now, |vault| {
-                        Ok((vault.status_posture()?, vault.sync_channel_id_hex()?))
-                    })?;
                 if let Some(pid) = status.active_profile_id {
                     self_heal_profile_channel(inner, pid, &actual_channel);
                 }
@@ -2092,7 +2106,6 @@ fn process_request_inner(
                 status.distress_pin_configured = match cached_distress {
                     Some(configured) => configured,
                     None => {
-                        let vault_path = lock_session(inner)?.current_vault_path(now)?;
                         let configured = distress::configuration_status(
                             &inner.state_dir,
                             inner.keychain.as_ref(),
@@ -2188,9 +2201,11 @@ fn process_request_inner(
         )?),
         DaemonRequest::Lock { hard } => {
             inner.breach_coordinator.request_cancel();
-            Ok(DaemonResponse::Locked {
-                state: lock_session(inner)?.lock(hard, now),
-            })
+            let state = lock_session(inner)?.lock(hard, now);
+            if hard {
+                drop(lock_sync(inner));
+            }
+            Ok(DaemonResponse::Locked { state })
         }
         DaemonRequest::LockRequireMasterPassword => {
             inner.breach_coordinator.request_cancel();
@@ -2202,6 +2217,7 @@ fn process_request_inner(
             if let Some(pid) = locked_pid {
                 persist_forced_password_profiles(&inner.state_dir, &[pid]);
             }
+            drop(lock_sync(inner));
             Ok(DaemonResponse::Locked { state })
         }
         DaemonRequest::ReverifyMasterPassword { ref current } => {
@@ -2272,7 +2288,7 @@ fn process_request_inner(
         }
         DaemonRequest::ListItems { folder_id } => {
             let items = lock_session(inner)?
-                .with_summary_index(now, |_vault, index| Ok(index.list_all(folder_id)))?;
+                .with_summary_index(now, |_vault, index| index.list_all_bounded(folder_id))?;
             Ok(DaemonResponse::Items { items })
         }
         DaemonRequest::QueryItems { ref query } => {
@@ -2892,7 +2908,12 @@ fn process_request_inner(
             ref shared_dir,
         } => {
             let _sync_guard = lock_sync(inner)?;
-            let profile = lock_session(inner)?.active_profile(now)?;
+            let (profile, unlock_epoch) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
+            let binding = SyncSessionBinding {
+                profile_id: profile.profile_id,
+                unlock_epoch,
+                background: false,
+            };
             if let Some(folder_id) = folder_id {
                 let target_dir = shared_dir.as_ref().unwrap_or(&profile.data_dir);
                 let data_dir = validate_data_dir_isolation(
@@ -2905,7 +2926,7 @@ fn process_request_inner(
                     inner,
                     &data_dir,
                     folder_id,
-                    false,
+                    binding,
                     None,
                     SharedPushMode::FullCheckpoint,
                 )?;
@@ -2931,7 +2952,7 @@ fn process_request_inner(
                     &inner.runtime_dir,
                     false,
                 )?;
-                let report = sync_pool(inner, &data_dir, false, None)?;
+                let report = sync_pool(inner, &data_dir, binding, None)?;
                 Ok(DaemonResponse::SyncReport { report })
             }
         }
@@ -3746,18 +3767,16 @@ fn flush_profile_before_switch(
     now: Instant,
 ) -> Result<(), VaultError> {
     let _sync_guard = lock_sync(inner)?;
-    let previous = {
-        let mut session = lock_session(inner)?;
-        if session.status(now)?.state == SessionState::Unlocked {
-            session.active_profile(now).ok()
-        } else {
-            None
-        }
-    };
-    if let Some(previous) = previous
+    let previous = lock_session(inner)?.unlocked_profile_with_epoch_background(now);
+    if let Some((previous, prev_epoch)) = previous
         && target_profile_id != Some(previous.profile_id)
     {
-        let _ = sync_pool(inner, &previous.data_dir, false, None);
+        let binding = SyncSessionBinding {
+            profile_id: previous.profile_id,
+            unlock_epoch: prev_epoch,
+            background: false,
+        };
+        let _ = sync_pool(inner, &previous.data_dir, binding, None);
     }
     Ok(())
 }
@@ -3833,9 +3852,9 @@ fn unlock_with_factors(
             watcher_paused: Some(&inner.watcher_paused),
             external_runtime_dir: None,
         };
-        {
+        let distress_res = {
             let mut session = lock_session(inner)?;
-            let _ = distress::check_and_execute_distress(
+            distress::check_and_execute_distress(
                 &runtime,
                 &mut session,
                 &profile.cache_vault_path,
@@ -3845,7 +3864,12 @@ fn unlock_with_factors(
                 &credentials.keyfile_paths,
                 effective_default_key.as_deref(),
                 now,
-            )?;
+            )
+        };
+        if let Err(err) = distress_res {
+            inner.breach_coordinator.request_cancel();
+            drop(lock_sync(inner));
+            return Err(err);
         }
         flush_profile_before_switch(inner, Some(profile.profile_id), now)?;
         let password = SecretString::from(candidate_pw.to_owned());
@@ -3853,17 +3877,20 @@ fn unlock_with_factors(
             .fido2_pin
             .as_ref()
             .map(|pin| SensitiveString::new(pin.as_str()));
-        let (slot_id, item_count, used_keychain) = lock_session(inner)?.unlock_with_factors(
-            profile.clone(),
-            password,
-            credentials.keyfile_paths.clone(),
-            effective_default_key,
-            credentials.use_yubikey,
-            credentials.yubikey_serial,
-            fido2_pin,
-            target_slot_id,
-            now,
-        )?;
+        let (slot_id, item_count, used_keychain) = {
+            let _sync_guard = lock_sync(inner)?;
+            lock_session(inner)?.unlock_with_factors(
+                profile.clone(),
+                password,
+                credentials.keyfile_paths.clone(),
+                effective_default_key,
+                credentials.use_yubikey,
+                credentials.yubikey_serial,
+                fido2_pin,
+                target_slot_id,
+                now,
+            )?
+        };
         let (actual_channel, has_pending_outbound) =
             lock_session(inner)?.with_vault_background(now, |vault| {
                 let state = vault.sync_state()?;
@@ -3947,6 +3974,7 @@ fn unlock_with_biometric(
     let (unlocked_slot, item_count) = if let Some(expected_slot) = resume_slot {
         // Interactive Touch ID / Windows Hello prompt runs OUTSIDE `Session`'s mutex.
         let presence_outcome = inner.biometric.verify_presence("unlock your vault");
+        let _sync_guard = lock_sync(inner)?;
         let mut session = lock_session(inner)?;
         let outcome = session.finish_soft_lock_resume(
             &profile.profile_id,
@@ -3978,6 +4006,7 @@ fn unlock_with_biometric(
             slot_id,
             Some(provider.as_ref()),
         );
+        let _sync_guard = lock_sync(inner)?;
         let mut session = lock_session(inner)?;
         let outcome = session.finish_cold_biometric_unlock(
             profile.clone(),
@@ -4233,18 +4262,25 @@ fn verify_human_credentials_for_security_op(
                 watcher_paused: Some(&inner.watcher_paused),
                 external_runtime_dir: None,
             };
-            let mut session = lock_session(inner)?;
-            let _ = distress::check_and_execute_distress(
-                &runtime,
-                &mut session,
-                &active_profile.cache_vault_path,
-                Some(active_profile.data_dir.as_path()),
-                Some(active_profile.profile_id),
-                candidate_pw,
-                &current.keyfile_paths,
-                effective_default_key.as_deref(),
-                now,
-            )?;
+            let distress_res = {
+                let mut session = lock_session(inner)?;
+                distress::check_and_execute_distress(
+                    &runtime,
+                    &mut session,
+                    &active_profile.cache_vault_path,
+                    Some(active_profile.data_dir.as_path()),
+                    Some(active_profile.profile_id),
+                    candidate_pw,
+                    &current.keyfile_paths,
+                    effective_default_key.as_deref(),
+                    now,
+                )
+            };
+            if let Err(err) = distress_res {
+                inner.breach_coordinator.request_cancel();
+                drop(lock_sync(inner));
+                return Err(err);
+            }
         }
         let (_vault_path, mut active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
         let profile_default_key =
@@ -4668,16 +4704,19 @@ fn create_vault(
         registry.save(&inner.state_dir)?;
 
         let active_keyfile_paths = disk_keyfile_path.iter().cloned().collect::<Vec<_>>();
-        let (slot_id, _) = lock_session(inner)?.adopt_vault(
-            vault,
-            entry.clone(),
-            password,
-            Some(keyfile_factor),
-            active_keyfile_paths,
-            None,
-            None,
-            now,
-        )?;
+        let (slot_id, _) = {
+            let _sync_guard = lock_sync(inner)?;
+            lock_session(inner)?.adopt_vault(
+                vault,
+                entry.clone(),
+                password,
+                Some(keyfile_factor),
+                active_keyfile_paths,
+                None,
+                None,
+                now,
+            )?
+        };
         inner.watcher_paused.store(false, Ordering::SeqCst);
         inner.outbound_dirty.store(false, Ordering::SeqCst);
         inner.last_synced_unix.store(now_unix, Ordering::SeqCst);
@@ -5218,11 +5257,22 @@ fn rotate_master_password(
         reg.set_master_password_schedule(&active_pid, Some(due_at), false);
         let _ = reg.save(&inner.state_dir);
     }
-    if let Ok(_sync_guard) = lock_sync(inner)
-        && let Err(error) = flush_sync_capsule(inner, now, false)
-        && let Ok(mut slot) = inner.last_sync_error.lock()
-    {
-        *slot = Some(error.to_string());
+    if let Ok(_sync_guard) = lock_sync(inner) {
+        let maybe_binding = lock_session(inner)
+            .ok()
+            .and_then(|mut s| s.unlocked_profile_with_epoch(now).ok())
+            .filter(|(p, _)| p.profile_id == active_pid)
+            .map(|(_, unlock_epoch)| SyncSessionBinding {
+                profile_id: active_pid,
+                unlock_epoch,
+                background: false,
+            });
+        if let Some(binding) = maybe_binding
+            && let Err(error) = flush_sync_capsule(inner, now, binding)
+            && let Ok(mut slot) = inner.last_sync_error.lock()
+        {
+            *slot = Some(error.to_string());
+        }
     }
     Ok(DaemonResponse::PasswordRotated { slot_id })
 }
@@ -7003,16 +7053,23 @@ fn connect_vault_data_folder(
 
     let active_paths = effective_disk_key_path.iter().cloned().collect::<Vec<_>>();
     let password = SecretString::from(options.master_password.as_str().to_owned());
-    lock_session(inner)?.adopt_vault(
-        vault,
-        entry.clone(),
-        password,
-        Some(generated_factor),
-        active_paths,
-        None,
-        None,
-        now,
-    )?;
+    let (slot_id_adopted, _) = {
+        let _sync_guard = lock_sync(inner)?;
+        if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
+            lock_session(inner)?.lock(true, now);
+        }
+        lock_session(inner)?.adopt_vault(
+            vault,
+            entry.clone(),
+            password,
+            Some(generated_factor),
+            active_paths,
+            None,
+            None,
+            now,
+        )?
+    };
+    let _ = slot_id_adopted;
     inner.watcher_paused.store(false, Ordering::SeqCst);
     inner.outbound_dirty.store(false, Ordering::SeqCst);
     inner.last_synced_unix.store(now_unix, Ordering::SeqCst);
@@ -7052,6 +7109,56 @@ fn connect_vault_data_folder(
     })
 }
 
+/// Profile UUID, monotonic `unlock_epoch`, and background/foreground mode binding a sync pass to
+/// a single unlocked session so profile switches, locks, or Distress PIN wipes abort immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SyncSessionBinding {
+    profile_id: Uuid,
+    unlock_epoch: u64,
+    background: bool,
+}
+
+/// Checks whether `Session` is still `State::Unlocked` for `(expected_profile_id, expected_unlock_epoch)`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `expected_profile_id` - Profile UUID bound when the sync pass began.
+/// * `expected_unlock_epoch` - Monotonic `unlock_epoch` bound when the sync pass began.
+///
+/// # Returns
+/// `true` when `Session` remains unlocked on the exact profile and epoch; `false` otherwise.
+fn session_matches_epoch(
+    inner: &Arc<ServerInner>,
+    expected_profile_id: Uuid,
+    expected_unlock_epoch: u64,
+) -> bool {
+    lock_session(inner).is_ok_and(|mut session| {
+        session.matches_unlocked_epoch(Instant::now(), expected_profile_id, expected_unlock_epoch)
+    })
+}
+
+/// Verifies before any blind-pool `.bin` write or rotation that `coyoted` is not shutting down,
+/// `watcher_paused` has not been armed by Distress execution, and `Session` still matches `binding`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `binding` - [`SyncSessionBinding`] captured when the sync pass started.
+///
+/// # Returns
+/// `Ok(())` when disk publication is still authorized, or `Err(VaultError::AuthenticationFailed)` to abort immediately.
+fn ensure_sync_write_allowed(
+    inner: &Arc<ServerInner>,
+    binding: SyncSessionBinding,
+) -> Result<(), VaultError> {
+    if inner.shutdown.load(Ordering::SeqCst)
+        || inner.watcher_paused.load(Ordering::SeqCst)
+        || !session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch)
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(())
+}
+
 /// Synchronizes a single shared folder's blind pool in `sync_dir`: scans settled or immediate peer
 /// frames, merges valid epoch-ordered bundles under memory-budgeted batches, optionally exports a
 /// targeted delta or full shared checkpoint according to `push_mode`, prunes superseded grantless
@@ -7061,7 +7168,7 @@ fn connect_vault_data_folder(
 /// * `inner` - Shared `ServerInner` state (caller must hold `sync_lock`).
 /// * `sync_dir` - Validated Vault Data Folder or explicit shared sync directory.
 /// * `folder_id` - UUID of the shared folder being synchronized.
-/// * `background` - `true` when invoked by `coyoted-autosync` so session reads/writes do not extend idle auto-lock.
+/// * `binding` - [`SyncSessionBinding`] pinning every read, write, and disk publication to one unlock epoch.
 /// * `observed` - Optional mutable `ObservedPeers` cache tracking settled and rejected peer files across watcher ticks.
 /// * `push_mode` - `SharedPushMode` controlling whether to pull only, push a delta, or push a full checkpoint.
 ///
@@ -7072,14 +7179,14 @@ fn sync_shared_pool(
     inner: &Arc<ServerInner>,
     sync_dir: &Path,
     folder_id: Uuid,
-    background: bool,
+    binding: SyncSessionBinding,
     mut observed: Option<&mut ObservedPeers>,
     push_mode: SharedPushMode,
 ) -> Result<SyncReportView, VaultError> {
     let now = Instant::now();
     let transport = BlindSyncPool::new(sync_dir.to_path_buf())?;
     let (channel, discovery, object_bytes, ignored_shared) =
-        sync_read(inner, now, background, |vault| {
+        sync_read(inner, now, binding, |vault| {
             let object_bytes = vault.shared_folder_object_bytes(&folder_id)?;
             let channel = vault.shared_folder_sync_channel_id(&folder_id)?.to_hex();
             let ignored = vault.sync_ignored_shared_object_ids(&channel)?;
@@ -7123,7 +7230,7 @@ fn sync_shared_pool(
         )
     };
     if !newly_ignored.is_empty() {
-        sync_write(inner, now, background, |vault| {
+        sync_write(inner, now, binding, |vault| {
             vault.record_sync_ignored_shared_object_ids(&channel, &newly_ignored)
         })?;
     }
@@ -7138,7 +7245,7 @@ fn sync_shared_pool(
         .map(|(frame, _)| frame)
         .collect::<Vec<_>>();
     let mut total = SyncReportView::default();
-    let mut local_epoch = sync_read(inner, now, background, |vault| {
+    let mut local_epoch = sync_read(inner, now, binding, |vault| {
         vault
             .shared_folder_record(&folder_id)?
             .shared_folder
@@ -7194,7 +7301,7 @@ fn sync_shared_pool(
                 }
                 continue;
             }
-            let result = sync_write(inner, now, background, |vault| {
+            let result = sync_write(inner, now, binding, |vault| {
                 Ok(vault.merge_shared_folder_bundle(&object.bundle))
             })?;
             match result {
@@ -7280,7 +7387,7 @@ fn sync_shared_pool(
                 &effective_ignored,
             )?;
             if !cp_ignored.is_empty() {
-                sync_write(inner, now, background, |vault| {
+                sync_write(inner, now, binding, |vault| {
                     vault.record_sync_ignored_shared_object_ids(&channel, &cp_ignored)
                 })?;
                 effective_ignored.extend(cp_ignored);
@@ -7289,13 +7396,13 @@ fn sync_shared_pool(
         }
         let (bundle, is_checkpoint) = match &push_mode {
             SharedPushMode::Delta(record_ids) if can_send_delta => {
-                let delta_bundle = sync_read(inner, now, background, |vault| {
+                let delta_bundle = sync_read(inner, now, binding, |vault| {
                     vault.export_shared_folder_delta(&folder_id, record_ids)
                 })?;
                 (delta_bundle, false)
             }
             _ => {
-                let full_bundle = sync_read(inner, now, background, |vault| {
+                let full_bundle = sync_read(inner, now, binding, |vault| {
                     vault.export_shared_folder_bundle(&folder_id)
                 })?;
                 (full_bundle, true)
@@ -7308,7 +7415,9 @@ fn sync_shared_pool(
             &bundle,
             is_checkpoint,
         )?;
+        ensure_sync_write_allowed(inner, binding)?;
         for frame in &frames {
+            ensure_sync_write_allowed(inner, binding)?;
             transport.write_object_for_bytes(&channel, frame, object_bytes)?;
         }
         if is_checkpoint {
@@ -7328,7 +7437,7 @@ fn sync_shared_pool(
             &effective_ignored,
         )?;
         if !post_push_ignored.is_empty() {
-            sync_write(inner, now, background, |vault| {
+            sync_write(inner, now, binding, |vault| {
                 vault.record_sync_ignored_shared_object_ids(&channel, &post_push_ignored)
             })?;
         }
@@ -7336,22 +7445,23 @@ fn sync_shared_pool(
             .into_iter()
             .map(|frame| frame.id)
             .collect::<BTreeSet<_>>();
-        let local_chaff = sync_read(inner, now, background, |vault| {
+        let local_chaff = sync_read(inner, now, binding, |vault| {
             vault.sync_local_chaff_ids(&channel)
         })?;
+        ensure_sync_write_allowed(inner, binding)?;
         let maintenance = transport.ensure_pool_quantized_with_hook(
             &channel,
             &remaining_shared,
             &local_chaff,
             object_bytes,
             |planned| {
-                sync_write(inner, now, background, |vault| {
+                sync_write(inner, now, binding, |vault| {
                     vault.record_sync_pool_maintenance(&channel, planned, &[])
                 })
             },
         )?;
         if !maintenance.created.is_empty() || !maintenance.removed.is_empty() {
-            sync_write(inner, now, background, |vault| {
+            sync_write(inner, now, binding, |vault| {
                 vault.record_sync_pool_maintenance(
                     &channel,
                     &maintenance.created,
@@ -7393,25 +7503,24 @@ fn sync_shared_pool(
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state (caller must hold `sync_lock`).
 /// * `now` - Monotonic timestamp for session access.
-/// * `background` - `true` when called from `coyoted-autosync` using non-activity-touching helpers.
+/// * `binding` - [`SyncSessionBinding`] verifying profile and unlock epoch across capsule writes.
 ///
 /// # Returns
 /// `Ok(true)` when a pending Setup Capsule was flushed and committed, `Ok(false)` when none was
-/// pending (or no profile was active in background mode), or a `VaultError` on I/O or SQLite error.
+/// pending, or a `VaultError` on epoch mismatch, I/O, or SQLite error.
 fn flush_sync_capsule(
     inner: &Arc<ServerInner>,
     now: Instant,
-    background: bool,
+    binding: SyncSessionBinding,
 ) -> Result<bool, VaultError> {
-    let profile = if background {
-        match lock_session(inner)?.active_profile(now) {
-            Ok(profile) => profile,
-            Err(_) => return Ok(false),
+    let profile = {
+        let mut session = lock_session(inner)?;
+        if !session.matches_unlocked_epoch(now, binding.profile_id, binding.unlock_epoch) {
+            return Err(VaultError::AuthenticationFailed);
         }
-    } else {
-        lock_session(inner)?.active_profile(now)?
+        session.active_profile(now)?
     };
-    let pending = sync_read(inner, now, background, Vault::pending_sync_capsule)?;
+    let pending = sync_read(inner, now, binding, Vault::pending_sync_capsule)?;
     let Some(capsule) = pending else {
         return Ok(false);
     };
@@ -7422,7 +7531,7 @@ fn flush_sync_capsule(
         false,
     )?;
     let (channel_hex, object_bytes, old_capsule_id, structured, local_chaff) =
-        sync_read(inner, now, background, |vault| {
+        sync_read(inner, now, binding, |vault| {
             let state = vault.sync_state()?;
             let channel_hex = state.channel.blind_channel_id_hex()?;
             let local_chaff = state
@@ -7440,6 +7549,7 @@ fn flush_sync_capsule(
         })?;
     let previous = capsule.previous_object_id.or(Some(old_capsule_id));
     let transport = BlindSyncPool::new(data_dir)?;
+    ensure_sync_write_allowed(inner, binding)?;
     let maintenance = transport
         .rotate_capsule_write_first_with_commit_hook(
             &channel_hex,
@@ -7449,18 +7559,18 @@ fn flush_sync_capsule(
             &local_chaff,
             object_bytes,
             |planned| {
-                sync_write(inner, now, background, |vault| {
+                sync_write(inner, now, binding, |vault| {
                     vault.record_sync_pool_maintenance(&channel_hex, planned, &[])
                 })
             },
             || {
-                sync_write(inner, now, background, |vault| {
+                sync_write(inner, now, binding, |vault| {
                     vault.commit_rotated_sync_capsule(&capsule, previous)
                 })
             },
         )
         .map_err(|error| sync_io_stage(error, "rotate sync capsule"))?;
-    sync_write(inner, now, background, |vault| {
+    sync_write(inner, now, binding, |vault| {
         vault.record_sync_pool_maintenance(&channel_hex, &[], &maintenance.removed)
     })?;
     inner
@@ -7512,23 +7622,25 @@ fn binary_report_view(report: &CloudSyncMergeReport) -> SyncReportView {
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state (caller must hold `sync_lock`).
 /// * `sync_dir` - Validated filesystem path to the active profile's Vault Data Folder.
-/// * `background` - `true` when executed by `coyoted-autosync` without extending idle auto-lock.
+/// * `binding` - [`SyncSessionBinding`] pinning every read, write, and disk publication to one unlock epoch.
 /// * `observed` - Optional mutable `ObservedPeers` tracker for background file-settle and corrupt-entry caching.
 ///
 /// # Returns
 /// `Ok(SyncReportView)` summarizing inserted, merged, unchanged, and skipped-invalid peer objects,
-/// or a `VaultError` on fatal storage or filesystem failure.
+/// or a `VaultError` on epoch mismatch, storage error, or filesystem failure.
 fn sync_pool(
     inner: &Arc<ServerInner>,
     sync_dir: &Path,
-    background: bool,
+    binding: SyncSessionBinding,
     mut observed: Option<&mut ObservedPeers>,
 ) -> Result<SyncReportView, VaultError> {
     let now = Instant::now();
-    flush_sync_capsule(inner, now, background)?;
+    let background = binding.background;
+    flush_sync_capsule(inner, now, binding)?;
     let transport = BlindSyncPool::new(sync_dir.to_path_buf())?;
     let generation_at_start = inner.vault_generation.load(Ordering::SeqCst);
-    let (channel_id, applied, ignored, channel) = sync_read(inner, now, background, |vault| {
+    let cache_vault_path = default_profile_cache_path(&inner.state_dir, &binding.profile_id);
+    let (channel_id, applied, ignored, channel) = sync_read(inner, now, binding, |vault| {
         let state = vault.sync_state()?;
         Ok((
             state.channel.blind_channel_id_hex()?,
@@ -7537,7 +7649,7 @@ fn sync_pool(
             state.channel.clone(),
         ))
     })?;
-    let pending = sync_read(inner, now, background, Vault::sync_pending_blob_ids)?;
+    let pending = sync_read(inner, now, binding, Vault::sync_pending_blob_ids)?;
     let blob_frames = transport.read_blobs(&channel_id, &pending)?;
     let mut skipped_invalid = 0usize;
     let (incoming, newly_ignored) = if let Some(observed) = observed.as_deref_mut() {
@@ -7565,7 +7677,7 @@ fn sync_pool(
         )
     };
     if !newly_ignored.is_empty() {
-        sync_write(inner, now, background, |vault| {
+        sync_write(inner, now, binding, |vault| {
             vault.record_sync_ignored_object_ids(&newly_ignored)
         })?;
     }
@@ -7578,7 +7690,7 @@ fn sync_pool(
         .map(|(frame, _)| frame)
         .collect::<Vec<_>>();
     let in_flight_peer_shard_ids = valid.iter().map(|frame| frame.id).collect::<Vec<_>>();
-    let isolated = sync_write(inner, now, background, |vault| {
+    let isolated = sync_write(inner, now, binding, |vault| {
         vault.merge_sync_frames_isolated(&valid, &blob_frames)
     })?;
     if !isolated.rejected_object_ids.is_empty() {
@@ -7595,9 +7707,9 @@ fn sync_pool(
         }
     }
     let mut total = isolated.report;
-    let pending = sync_read(inner, now, background, Vault::sync_pending_blob_ids)?;
+    let pending = sync_read(inner, now, binding, Vault::sync_pending_blob_ids)?;
     let blob_frames = transport.read_blobs(&channel_id, &pending)?;
-    let has_empty_pending = sync_read(inner, now, background, |vault| {
+    let has_empty_pending = sync_read(inner, now, binding, |vault| {
         Ok(vault
             .sync_state()?
             .pending_file_manifests
@@ -7605,7 +7717,7 @@ fn sync_pool(
             .any(|manifest| manifest.total_size == 0))
     })?;
     if !blob_frames.is_empty() || has_empty_pending {
-        let retried = sync_write(inner, now, background, |vault| {
+        let retried = sync_write(inner, now, binding, |vault| {
             vault.retry_pending_files(&blob_frames)
         })?;
         accumulate_binary_report(&mut total, retried);
@@ -7616,14 +7728,19 @@ fn sync_pool(
     if !background || inner.outbound_dirty.load(Ordering::SeqCst) {
         let mut batches = 0usize;
         while batches < 256 && !inner.shutdown.load(Ordering::SeqCst) {
-            let Some(prepared) =
-                sync_write(inner, now, background, Vault::prepare_sync_delta_batch)?
+            let Some(prepared) = sync_write(inner, now, binding, Vault::prepare_sync_delta_batch)?
             else {
                 break;
             };
             let export = prepared.seal()?;
+            coyote_vault_core::failpoints::check(
+                &cache_vault_path,
+                coyote_vault_core::failpoints::CoreFailpoint::BeforeSyncPoolWrite,
+            )?;
+            ensure_sync_write_allowed(inner, binding)?;
             batches = batches.saturating_add(1);
             for blob in &export.blobs {
+                ensure_sync_write_allowed(inner, binding)?;
                 transport.write_cas_object_for_bytes(
                     &channel_id,
                     &blob.frame,
@@ -7632,20 +7749,22 @@ fn sync_pool(
                 )?;
             }
             for frame in &export.frames {
+                ensure_sync_write_allowed(inner, binding)?;
                 transport.write_object_for_bytes(&channel_id, frame, channel.object_bytes)?;
             }
-            sync_write(inner, now, background, |vault| {
+            sync_write(inner, now, binding, |vault| {
                 vault.commit_sync_delta(&export.token)
             })?;
         }
     }
-    let (mut structured, local_chaff) = sync_read(inner, now, background, |vault| {
+    let (mut structured, local_chaff) = sync_read(inner, now, binding, |vault| {
         Ok((
             vault.sync_structured_object_ids()?,
             vault.sync_local_chaff_ids(&channel_id)?,
         ))
     })?;
     structured.extend(in_flight_peer_shard_ids);
+    ensure_sync_write_allowed(inner, binding)?;
     let maintenance = transport
         .ensure_pool_quantized_with_hook(
             &channel_id,
@@ -7653,14 +7772,14 @@ fn sync_pool(
             &local_chaff,
             channel.object_bytes,
             |planned| {
-                sync_write(inner, now, background, |vault| {
+                sync_write(inner, now, binding, |vault| {
                     vault.record_sync_pool_maintenance(&channel_id, planned, &[])
                 })
             },
         )
         .map_err(|error| sync_io_stage(error, "quantize personal sync pool"))?;
     if !maintenance.created.is_empty() || !maintenance.removed.is_empty() {
-        sync_write(inner, now, background, |vault| {
+        sync_write(inner, now, binding, |vault| {
             vault.record_sync_pool_maintenance(
                 &channel_id,
                 &maintenance.created,
@@ -7668,23 +7787,25 @@ fn sync_pool(
             )
         })?;
     }
-    if background {
-        if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+    if session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch) {
+        if background {
+            if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+                inner.outbound_dirty.store(false, Ordering::SeqCst);
+                inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
+            } else {
+                inner.first_dirty_mutation_ms.store(
+                    inner.last_local_mutation_ms.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+            }
+        } else if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
             inner.outbound_dirty.store(false, Ordering::SeqCst);
             inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
-        } else {
-            inner.first_dirty_mutation_ms.store(
-                inner.last_local_mutation_ms.load(Ordering::SeqCst),
-                Ordering::SeqCst,
-            );
         }
-    } else if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
-        inner.outbound_dirty.store(false, Ordering::SeqCst);
-        inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
+        inner
+            .last_synced_unix
+            .store(current_unix_seconds()?, Ordering::SeqCst);
     }
-    inner
-        .last_synced_unix
-        .store(current_unix_seconds()?, Ordering::SeqCst);
     let mut view = binary_report_view(&total);
     view.skipped_invalid = skipped_invalid;
     Ok(view)
@@ -7715,21 +7836,21 @@ fn sync_io_stage(error: VaultError, stage: &'static str) -> VaultError {
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state (caller must hold `sync_lock`).
 /// * `transport` - `BlindSyncPool` bound to the active Vault Data Folder.
-/// * `background` - `true` when run automatically by `coyoted-autosync` without resetting idle auto-lock.
+/// * `binding` - [`SyncSessionBinding`] pinning every read, write, and disk publication to one unlock epoch.
 /// * `prepared_capsule` - Optional pre-built `PendingSyncCapsule`; prepared on demand when `None`.
 ///
 /// # Returns
 /// `Ok((compacted_groups, reclaimed_blobs))` reporting unlinked shard and GC'd CAS blob counts, or
-/// a `VaultError` if checkpoint export, atomic writes, or SQLite commits fail.
+/// a `VaultError` if checkpoint export, atomic writes, epoch verification, or SQLite commits fail.
 fn compact_pool(
     inner: &Arc<ServerInner>,
     transport: &BlindSyncPool,
-    background: bool,
+    binding: SyncSessionBinding,
     prepared_capsule: Option<coyote_vault_core::sync::PendingSyncCapsule>,
 ) -> Result<(usize, usize), VaultError> {
     let now = Instant::now();
     let (channel_hex, channel_secrets, old_capsule_id, applied, existing_structured, local_chaff) =
-        sync_read(inner, now, background, |vault| {
+        sync_read(inner, now, binding, |vault| {
             let state = vault.sync_state()?;
             let channel_hex = state.channel.blind_channel_id_hex()?;
             let local_chaff = state
@@ -7766,19 +7887,14 @@ fn compact_pool(
     }
 
     let generation_at_start = inner.vault_generation.load(Ordering::SeqCst);
-    let (export, referenced_blobs) = sync_write(inner, now, background, |vault| {
+    let (export, referenced_blobs) = sync_write(inner, now, binding, |vault| {
         vault.export_sync_checkpoint_skipping_blobs(&superseded_for_payload, &on_disk_before)
     })?;
     let capsule = match prepared_capsule {
         Some(capsule) => capsule,
-        None => match sync_read(inner, now, background, Vault::pending_sync_capsule)? {
+        None => match sync_read(inner, now, binding, Vault::pending_sync_capsule)? {
             Some(pending) => pending,
-            None => sync_read(
-                inner,
-                now,
-                background,
-                Vault::prepare_sync_capsule_compaction,
-            )?,
+            None => sync_read(inner, now, binding, Vault::prepare_sync_capsule_compaction)?,
         },
     };
 
@@ -7797,7 +7913,9 @@ fn compact_pool(
 
     // Step 2: Write ALL new files (missing CAS slices, Checkpoint shards, renamed Setup Capsule,
     // and 2 fresh decoy chaff objects) BEFORE unlinking anything.
+    ensure_sync_write_allowed(inner, binding)?;
     for blob in &export.blobs {
+        ensure_sync_write_allowed(inner, binding)?;
         transport.write_cas_object_for_bytes(
             &channel_hex,
             &blob.frame,
@@ -7806,34 +7924,38 @@ fn compact_pool(
         )?;
     }
     for frame in &export.frames {
+        ensure_sync_write_allowed(inner, binding)?;
         transport.write_object_for_bytes(&channel_hex, frame, object_bytes)?;
     }
     let capsule_frame = CloudSyncFrame {
         id: capsule.object_id,
         bytes: capsule.bytes.clone(),
     };
+    ensure_sync_write_allowed(inner, binding)?;
     transport.write_object_for_bytes(&channel_hex, &capsule_frame, object_bytes)?;
     let mut planned_churn = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT);
     for _ in 0..SYNC_CHURN_CHAFF_COUNT {
         planned_churn.push(new_chaff_object_with_bytes(object_bytes)?);
     }
     let planned_churn_ids = planned_churn.iter().map(|c| c.id).collect::<Vec<_>>();
-    sync_write(inner, now, background, |vault| {
+    sync_write(inner, now, binding, |vault| {
         vault.record_sync_pool_maintenance(&channel_hex, &planned_churn_ids, &[])
     })?;
     let mut maintenance = PoolMaintenance::default();
     for chaff in planned_churn {
+        ensure_sync_write_allowed(inner, binding)?;
         if transport.write_object_for_bytes(&channel_hex, &chaff, object_bytes)? {
             maintenance.created.push(chaff.id);
         }
     }
 
-    sync_write(inner, now, background, |vault| {
+    sync_write(inner, now, binding, |vault| {
         vault.commit_sync_checkpoint(&export)?;
         vault.commit_pending_sync_capsule(&capsule)
     })?;
 
     // Step 3: Delete superseded shards, previous Setup Capsule .bin, 2 old decoys, and orphaned CAS blobs.
+    ensure_sync_write_allowed(inner, binding)?;
     let compacted_groups = transport.delete_objects(&channel_hex, &superseded_shards)?;
     if let Some(prev_capsule) = capsule.previous_object_id.or(Some(old_capsule_id))
         && prev_capsule != capsule.object_id
@@ -7890,6 +8012,7 @@ fn compact_pool(
     for id in &maintenance.removed {
         own_chaff.remove(id);
     }
+    ensure_sync_write_allowed(inner, binding)?;
     let requantized = transport
         .ensure_pool_quantized_with_hook(
             &channel_hex,
@@ -7897,24 +8020,26 @@ fn compact_pool(
             &own_chaff,
             object_bytes,
             |planned| {
-                sync_write(inner, now, background, |vault| {
+                sync_write(inner, now, binding, |vault| {
                     vault.record_sync_pool_maintenance(&channel_hex, planned, &[])
                 })
             },
         )
         .map_err(|error| sync_io_stage(error, "quantize compacted pool"))?;
     maintenance.absorb(requantized);
-    sync_write(inner, now, background, |vault| {
+    sync_write(inner, now, binding, |vault| {
         vault.record_sync_pool_maintenance(&channel_hex, &maintenance.created, &maintenance.removed)
     })?;
 
-    if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
-        inner.outbound_dirty.store(false, Ordering::SeqCst);
-        inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
+    if session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch) {
+        if inner.vault_generation.load(Ordering::SeqCst) == generation_at_start {
+            inner.outbound_dirty.store(false, Ordering::SeqCst);
+            inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
+        }
+        inner
+            .last_synced_unix
+            .store(current_unix_seconds()?, Ordering::SeqCst);
     }
-    inner
-        .last_synced_unix
-        .store(current_unix_seconds()?, Ordering::SeqCst);
     Ok((compacted_groups, reclaimed_blobs))
 }
 
@@ -7934,7 +8059,12 @@ fn compact_data_directory(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     let _sync_guard = lock_sync(inner)?;
-    let profile = lock_session(inner)?.active_profile(now)?;
+    let (profile, unlock_epoch) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
+    let binding = SyncSessionBinding {
+        profile_id: profile.profile_id,
+        unlock_epoch,
+        background: false,
+    };
     let root = validate_data_dir_isolation(
         &profile.data_dir,
         &inner.state_dir,
@@ -7942,12 +8072,11 @@ fn compact_data_directory(
         false,
     )?;
     // Step 1: Pull & merge any complete peer shards in <data_dir>/<blind_channel_id>/ first.
-    let _ = sync_pool(inner, &root, false, None)?;
+    let _ = sync_pool(inner, &root, binding, None)?;
     let transport = BlindSyncPool::new(root)?;
-    let capsule =
-        lock_session(inner)?.with_vault(now, |vault| vault.prepare_sync_capsule_compaction())?;
-    let (compacted_groups, reclaimed_blobs) = compact_pool(inner, &transport, false, Some(capsule))
-        .map_err(|error| match error {
+    let capsule = sync_read(inner, now, binding, Vault::prepare_sync_capsule_compaction)?;
+    let (compacted_groups, reclaimed_blobs) =
+        compact_pool(inner, &transport, binding, Some(capsule)).map_err(|error| match error {
             VaultError::Io(error) => VaultError::Io(std::io::Error::new(
                 error.kind(),
                 "compact pool operation failed",
@@ -7973,126 +8102,156 @@ fn compact_data_directory(
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
 /// * `observed` - Mutable `ObservedPeers` cache persisted across background watcher ticks.
+/// * `last_binding` - Mutable slot tracking the `(profile_id, unlock_epoch)` observed on the prior tick so profile/epoch switches clear `observed` cleanly.
 ///
 /// # Returns
-/// `Ok(())` when idle or after completing personal and shared sync passes, or a `VaultError` to be
-/// surfaced via `ServerInner::last_sync_error`.
-fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Result<(), VaultError> {
+/// `(Option<SyncSessionBinding>, Result<(), VaultError>)` pairing the bound session identity (if unlocked) with the sync outcome.
+fn run_auto_sync(
+    inner: &Arc<ServerInner>,
+    observed: &mut ObservedPeers,
+    last_binding: &mut Option<(Uuid, u64)>,
+) -> (Option<SyncSessionBinding>, Result<(), VaultError>) {
     if inner.watcher_paused.load(Ordering::SeqCst) {
-        return Ok(());
+        return (None, Ok(()));
     }
     let Ok(_sync_guard) = inner.sync_lock.try_lock() else {
-        return Ok(());
+        return (None, Ok(()));
     };
     if inner.outbound_dirty.load(Ordering::SeqCst) && outbound_debounce_remaining_ms(inner) > 0 {
-        return Ok(());
+        return (None, Ok(()));
     }
     let now = Instant::now();
-    let Some(profile) = lock_session(inner)?.unlocked_profile_background(now) else {
-        return Ok(());
+    let unlocked = match lock_session(inner) {
+        Ok(mut session) => session.unlocked_profile_with_epoch_background(now),
+        Err(err) => return (None, Err(err)),
     };
-    let data_dir = validate_data_dir_isolation(
-        &profile.data_dir,
-        &inner.state_dir,
-        &inner.runtime_dir,
-        false,
-    )?;
-    retry_acknowledged_recovery_purge(inner, &data_dir);
-    let _report = sync_pool(inner, &data_dir, true, Some(observed))?;
-    if !inner.outbound_dirty.load(Ordering::SeqCst)
-        && let Ok(mut session) = lock_session(inner)
-    {
-        let _ = session.with_vault_background(Instant::now(), |vault| {
-            vault.flush_deferred_wal_checkpoint();
-            Ok(())
-        });
+    let Some((profile, unlock_epoch)) = unlocked else {
+        *last_binding = None;
+        observed.clear();
+        return (None, Ok(()));
+    };
+    if *last_binding != Some((profile.profile_id, unlock_epoch)) {
+        observed.clear();
+        *last_binding = Some((profile.profile_id, unlock_epoch));
     }
-
-    let applied_deltas = lock_session(inner)?
-        .with_vault_background(Instant::now(), Vault::sync_applied_delta_count)?;
-    let quiet_ms =
-        current_millis().saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst));
-    if applied_deltas >= inner.auto_compact_threshold.load(Ordering::SeqCst)
-        && (quiet_ms >= AUTO_COMPACT_IDLE_QUIET_MS
-            || applied_deltas >= AUTO_COMPACT_HARD_CEILING_DELTAS)
-    {
-        let transport = BlindSyncPool::new(data_dir.clone())?;
-        let capsule = lock_session(inner)?
-            .with_vault_background(Instant::now(), Vault::prepare_sync_capsule_compaction)?;
-        let _ = compact_pool(inner, &transport, true, Some(capsule))?;
-        if let Ok(next_threshold) = random_auto_compact_threshold() {
-            inner
-                .auto_compact_threshold
-                .store(next_threshold, Ordering::SeqCst);
+    let binding = SyncSessionBinding {
+        profile_id: profile.profile_id,
+        unlock_epoch,
+        background: true,
+    };
+    let outcome = (|| -> Result<(), VaultError> {
+        let data_dir = validate_data_dir_isolation(
+            &profile.data_dir,
+            &inner.state_dir,
+            &inner.runtime_dir,
+            false,
+        )?;
+        retry_acknowledged_recovery_purge(inner, &data_dir, binding);
+        let _report = sync_pool(inner, &data_dir, binding, Some(observed))?;
+        if !inner.outbound_dirty.load(Ordering::SeqCst) {
+            let _ = sync_read(inner, Instant::now(), binding, |vault| {
+                vault.flush_deferred_wal_checkpoint();
+                Ok(())
+            });
         }
-    }
 
-    let has_shared_folders =
-        lock_session(inner)?.with_vault_background(Instant::now(), Vault::has_shared_folders)?;
-    if !has_shared_folders {
-        return Ok(());
-    }
-    let folders =
-        lock_session(inner)?.with_vault_background(Instant::now(), Vault::list_shared_folders)?;
-    for folder in folders {
-        let dirty = inner
-            .dirty_shared_folders
-            .lock()
-            .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
-            .remove(&folder.folder_id);
-        let needs_full = inner
-            .full_shared_checkpoint_folders
-            .lock()
-            .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
-            .remove(&folder.folder_id);
-        let delta_records = inner
-            .dirty_shared_records
-            .lock()
-            .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
-            .remove(&folder.folder_id)
-            .unwrap_or_default();
-        let push_mode = if !dirty && !needs_full && delta_records.is_empty() {
-            SharedPushMode::None
-        } else if needs_full || delta_records.is_empty() {
-            SharedPushMode::FullCheckpoint
-        } else {
-            SharedPushMode::Delta(delta_records.clone())
-        };
-        if let Err(error) = sync_shared_pool(
+        let applied_deltas = sync_read(
             inner,
-            &data_dir,
-            folder.folder_id,
-            true,
-            Some(observed),
-            push_mode,
-        ) {
-            if dirty && let Ok(mut pending) = inner.dirty_shared_folders.lock() {
-                pending.insert(folder.folder_id);
+            Instant::now(),
+            binding,
+            Vault::sync_applied_delta_count,
+        )?;
+        let quiet_ms =
+            current_millis().saturating_sub(inner.last_local_mutation_ms.load(Ordering::SeqCst));
+        if applied_deltas >= inner.auto_compact_threshold.load(Ordering::SeqCst)
+            && (quiet_ms >= AUTO_COMPACT_IDLE_QUIET_MS
+                || applied_deltas >= AUTO_COMPACT_HARD_CEILING_DELTAS)
+        {
+            let transport = BlindSyncPool::new(data_dir.clone())?;
+            let capsule = sync_read(
+                inner,
+                Instant::now(),
+                binding,
+                Vault::prepare_sync_capsule_compaction,
+            )?;
+            let _ = compact_pool(inner, &transport, binding, Some(capsule))?;
+            if let Ok(next_threshold) = random_auto_compact_threshold() {
+                inner
+                    .auto_compact_threshold
+                    .store(next_threshold, Ordering::SeqCst);
             }
-            if needs_full && let Ok(mut full) = inner.full_shared_checkpoint_folders.lock() {
-                full.insert(folder.folder_id);
-            }
-            if !delta_records.is_empty()
-                && let Ok(mut records) = inner.dirty_shared_records.lock()
-            {
-                records
-                    .entry(folder.folder_id)
-                    .or_default()
-                    .extend(delta_records);
-            }
-            if matches!(error, VaultError::UpdateRequired { .. }) {
-                continue;
-            }
-            return Err(error);
         }
-    }
-    Ok(())
+
+        let has_shared_folders =
+            sync_read(inner, Instant::now(), binding, Vault::has_shared_folders)?;
+        if !has_shared_folders {
+            return Ok(());
+        }
+        let folders = sync_read(inner, Instant::now(), binding, Vault::list_shared_folders)?;
+        for folder in folders {
+            let dirty = inner
+                .dirty_shared_folders
+                .lock()
+                .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
+                .remove(&folder.folder_id);
+            let needs_full = inner
+                .full_shared_checkpoint_folders
+                .lock()
+                .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
+                .remove(&folder.folder_id);
+            let delta_records = inner
+                .dirty_shared_records
+                .lock()
+                .map_err(|_| VaultError::Crypto("shared-folder sync state is unavailable"))?
+                .remove(&folder.folder_id)
+                .unwrap_or_default();
+            let push_mode = if !dirty && !needs_full && delta_records.is_empty() {
+                SharedPushMode::None
+            } else if needs_full || delta_records.is_empty() {
+                SharedPushMode::FullCheckpoint
+            } else {
+                SharedPushMode::Delta(delta_records.clone())
+            };
+            if let Err(error) = sync_shared_pool(
+                inner,
+                &data_dir,
+                folder.folder_id,
+                binding,
+                Some(observed),
+                push_mode,
+            ) {
+                if session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch) {
+                    if dirty && let Ok(mut pending) = inner.dirty_shared_folders.lock() {
+                        pending.insert(folder.folder_id);
+                    }
+                    if needs_full && let Ok(mut full) = inner.full_shared_checkpoint_folders.lock()
+                    {
+                        full.insert(folder.folder_id);
+                    }
+                    if !delta_records.is_empty()
+                        && let Ok(mut records) = inner.dirty_shared_records.lock()
+                    {
+                        records
+                            .entry(folder.folder_id)
+                            .or_default()
+                            .extend(delta_records);
+                    }
+                }
+                if matches!(error, VaultError::UpdateRequired { .. }) {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    })();
+    (Some(binding), outcome)
 }
 
 /// Main worker loop for the `coyoted-autosync` background thread: sleeps on `shutdown_signal`
 /// across `interval` and outbound debounce windows (`0%` idle CPU), runs `run_auto_sync`, clears
-/// `ObservedPeers` whenever the session locks, and publishes non-secret sync warnings or errors to
-/// `last_sync_error`.
+/// `ObservedPeers` whenever the session locks or switches profiles, and publishes non-secret sync
+/// warnings or errors to `last_sync_error`.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
@@ -8102,6 +8261,7 @@ fn run_auto_sync(inner: &Arc<ServerInner>, observed: &mut ObservedPeers) -> Resu
 /// `()` when `coyoted` signals shutdown.
 fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
     let mut observed = ObservedPeers::new();
+    let mut last_binding: Option<(Uuid, u64)> = None;
     let mut last_run = Instant::now();
     while !inner.shutdown.load(Ordering::SeqCst) {
         let elapsed = last_run.elapsed();
@@ -8121,24 +8281,32 @@ fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
             }
         }
         last_run = Instant::now();
-        let outcome = run_auto_sync(&inner, &mut observed);
+        let (started_binding, outcome) = run_auto_sync(&inner, &mut observed, &mut last_binding);
         let warning = inner
             .sync_warning
             .lock()
             .ok()
             .and_then(|mut warning| warning.take());
-        let unlocked =
+        let same_unlocked_epoch = started_binding.is_some_and(|b| {
+            !inner.watcher_paused.load(Ordering::SeqCst)
+                && session_matches_epoch(&inner, b.profile_id, b.unlock_epoch)
+        });
+        let still_unlocked_any =
             lock_session(&inner).is_ok_and(|session| session.state() == SessionState::Unlocked);
-        if !unlocked {
+        if !still_unlocked_any || (started_binding.is_some() && !same_unlocked_epoch) {
             observed.clear();
+            if !still_unlocked_any {
+                last_binding = None;
+            }
         }
         let message = match outcome {
             Ok(()) => warning.map(str::to_owned),
             // `UpdateRequired` pauses writes and is surfaced via `status.update_required_bytes`.
             Err(VaultError::UpdateRequired { .. }) => warning.map(str::to_owned),
-            // `AuthenticationFailed` while locked just means "no session"; while unlocked it means
-            // sync data failed verification and must not be hidden from the user.
-            Err(VaultError::AuthenticationFailed) if !unlocked => None,
+            // `AuthenticationFailed` after a lock, Distress wipe, or profile switch simply means
+            // the bound session ended cleanly mid-pass; while the exact same unlock epoch remains
+            // active, it means sync data failed verification and must be surfaced.
+            Err(VaultError::AuthenticationFailed) if !same_unlocked_epoch => None,
             Err(VaultError::AuthenticationFailed) => Some(SYNC_WARNING_AUTH.to_owned()),
             Err(error) => Some(error.to_string()),
         };
@@ -8166,16 +8334,24 @@ const SYNC_WARNING_PURGE_PENDING: &str = "Your new Recovery Kit is active, and c
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state (caller holds `sync_lock`).
 /// * `data_dir` - Validated active Vault Data Folder path.
+/// * `binding` - [`SyncSessionBinding`] verifying profile and unlock epoch before clearing state.
 ///
 /// # Returns
 /// `()` after best-effort superseded channel cleanup or warning recording.
-fn retry_acknowledged_recovery_purge(inner: &Arc<ServerInner>, data_dir: &Path) {
+fn retry_acknowledged_recovery_purge(
+    inner: &Arc<ServerInner>,
+    data_dir: &Path,
+    binding: SyncSessionBinding,
+) {
     let now = Instant::now();
-    let Ok(Some((pending, _qr))) = sync_read(inner, now, true, Vault::pending_recovery_rotation)
+    let Ok(Some((pending, _qr))) = sync_read(inner, now, binding, Vault::pending_recovery_rotation)
     else {
         return;
     };
     if !pending.acknowledged {
+        return;
+    }
+    if ensure_sync_write_allowed(inner, binding).is_err() {
         return;
     }
     if pending.previous_channel_id != pending.new_channel_id {
@@ -8191,7 +8367,7 @@ fn retry_acknowledged_recovery_purge(inner: &Arc<ServerInner>, data_dir: &Path) 
             return;
         }
     }
-    let _ = sync_write(inner, now, true, |vault| {
+    let _ = sync_write(inner, now, binding, |vault| {
         vault.clear_pending_recovery_rotation(Some(&pending.previous_channel_id))
     });
 }
@@ -8214,52 +8390,62 @@ fn record_sync_warning(inner: &ServerInner, warning: &'static str) {
     }
 }
 
-/// Executes a read-only `Vault` closure under `session`, choosing `with_vault_background` when
-/// `background` is `true` so background sync ticks never reset inactivity auto-lock timers.
+/// Executes a read-only `Vault` closure under `session` strictly while `Session` remains `Unlocked`
+/// for `binding.profile_id` and `binding.unlock_epoch`.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
 /// * `now` - Monotonic timestamp for timeout evaluation.
-/// * `background` - `true` for background worker reads; `false` for user-initiated foreground IPC reads.
+/// * `binding` - [`SyncSessionBinding`] specifying expected profile, unlock epoch, and background mode.
 /// * `operation` - Read-only closure invoked with `&Vault`.
 ///
 /// # Returns
-/// `Ok(T)` returned by `operation`, or a `VaultError` if the session is locked, shutting down, or `operation` fails.
+/// `Ok(T)` returned by `operation`, or `Err(VaultError::AuthenticationFailed)` if locked, paused, switched, or epoch-mismatched.
 fn sync_read<T>(
     inner: &Arc<ServerInner>,
     now: Instant,
-    background: bool,
+    binding: SyncSessionBinding,
     operation: impl FnOnce(&Vault) -> Result<T, VaultError>,
 ) -> Result<T, VaultError> {
-    if background {
-        lock_session(inner)?.with_vault_background(now, operation)
-    } else {
-        lock_session(inner)?.with_vault(now, operation)
+    if inner.watcher_paused.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
     }
+    lock_session(inner)?.with_vault_bound(
+        now,
+        binding.profile_id,
+        binding.unlock_epoch,
+        binding.background,
+        operation,
+    )
 }
 
-/// Executes a mutating `Vault` closure under `session`, choosing `with_vault_mut_background` when
-/// `background` is `true` so background sync merges and commits never extend idle auto-lock.
+/// Executes a mutating `Vault` closure under `session` strictly while `Session` remains `Unlocked`
+/// for `binding.profile_id` and `binding.unlock_epoch`.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
 /// * `now` - Monotonic timestamp for timeout evaluation.
-/// * `background` - `true` for background worker mutations; `false` for foreground IPC requests.
+/// * `binding` - [`SyncSessionBinding`] specifying expected profile, unlock epoch, and background mode.
 /// * `operation` - Mutating closure invoked with `&mut Vault`.
 ///
 /// # Returns
-/// `Ok(T)` returned by `operation`, or a `VaultError` if the session is locked, shutting down, or `operation` fails.
+/// `Ok(T)` returned by `operation`, or `Err(VaultError::AuthenticationFailed)` if locked, paused, switched, or epoch-mismatched.
 fn sync_write<T>(
     inner: &Arc<ServerInner>,
     now: Instant,
-    background: bool,
+    binding: SyncSessionBinding,
     operation: impl FnOnce(&mut Vault) -> Result<T, VaultError>,
 ) -> Result<T, VaultError> {
-    if background {
-        lock_session(inner)?.with_vault_mut_background(now, operation)
-    } else {
-        lock_session(inner)?.with_vault_mut(now, operation)
+    if inner.watcher_paused.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
     }
+    lock_session(inner)?.with_vault_mut_bound(
+        now,
+        binding.profile_id,
+        binding.unlock_epoch,
+        binding.background,
+        operation,
+    )
 }
 
 /// Folds incremental shared-folder `SyncMergeReport` counters (`inserted`, `merged`, `unchanged`)
@@ -9078,7 +9264,7 @@ fn get_breach_audit_status(
 
 /// Launches a cancellable background `coyoted-breach-audit` worker thread for the active unlocked
 /// profile (checking password k-anonymity / offline raw dumps and optional HIBP account breaches),
-/// persisting results only if the same profile remains unlocked upon completion.
+/// persisting results only if the exact same `(profile_id, unlock_epoch)` remains unlocked upon completion.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state (caller must already have verified Lookout `StepUpAuth`).
@@ -9093,13 +9279,22 @@ fn start_breach_audit(
     force_refresh: bool,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let profile = lock_session(inner)?
-        .active_profile_background(now)
+    let (profile, unlock_epoch) = lock_session(inner)?
+        .unlocked_profile_with_epoch_background(now)
         .ok_or(VaultError::AuthenticationFailed)?;
+    let binding = SyncSessionBinding {
+        profile_id: profile.profile_id,
+        unlock_epoch,
+        background: true,
+    };
     let host_prefs = load_host_preferences(&inner.state_dir);
     let forbidden_roots = collect_forbidden_raw_dump_roots(&inner.state_dir, &inner.runtime_dir);
-    let (settings, items, existing_cache) =
-        lock_session(inner)?.with_vault_background(now, |vault| {
+    let (settings, items, existing_cache) = lock_session(inner)?.with_vault_bound(
+        now,
+        binding.profile_id,
+        binding.unlock_epoch,
+        binding.background,
+        |vault| {
             let settings = vault.integration_settings()?;
             let candidates = vault.collect_breach_audit_candidates()?;
             let security_state = vault.security_state()?;
@@ -9111,10 +9306,11 @@ fn start_breach_audit(
                 .collect();
             let items = prepare_breach_items(candidates);
             Ok((settings, items, existing_cache))
-        })?;
-    let cancel_flag = inner.breach_coordinator.prepare_job(profile.profile_id)?;
+        },
+    )?;
+    let cancel_flag = inner.breach_coordinator.prepare_job(binding.profile_id)?;
     let job = PreparedBreachJob {
-        profile_id: profile.profile_id,
+        profile_id: binding.profile_id,
         settings,
         local_raw_dump_path: host_prefs.hibp_raw_dump_path,
         forbidden_roots,
@@ -9124,18 +9320,17 @@ fn start_breach_audit(
     };
     let worker_inner = Arc::clone(inner);
     let worker_flag = Arc::clone(&cancel_flag);
-    let profile_id = profile.profile_id;
+    let profile_id = binding.profile_id;
     let handle = thread::Builder::new()
         .name("coyoted-breach-audit".into())
         .spawn(move || {
             let still_unlocked = || -> bool {
                 !worker_inner.shutdown.load(Ordering::SeqCst)
-                    && worker_inner
-                        .session
-                        .lock()
-                        .ok()
-                        .and_then(|mut s| s.active_profile_background(Instant::now()))
-                        .is_some_and(|active| active.profile_id == profile_id)
+                    && session_matches_epoch(
+                        &worker_inner,
+                        binding.profile_id,
+                        binding.unlock_epoch,
+                    )
             };
             match run_breach_job_checks(
                 &worker_inner.provider_registry,
@@ -9157,13 +9352,13 @@ fn start_breach_audit(
                         return;
                     }
                     let saved = worker_inner.session.lock().ok().and_then(|mut s| {
-                        let active = s.active_profile_background(Instant::now())?;
-                        if active.profile_id != profile_id {
-                            return None;
-                        }
-                        s.with_vault_mut_background(Instant::now(), |vault| {
-                            vault.persist_breach_audit_cache(checked_at_unix, persisted)
-                        })
+                        s.with_vault_mut_bound(
+                            Instant::now(),
+                            binding.profile_id,
+                            binding.unlock_epoch,
+                            true,
+                            |vault| vault.persist_breach_audit_cache(checked_at_unix, persisted),
+                        )
                         .ok()
                     });
                     if saved.is_some() {

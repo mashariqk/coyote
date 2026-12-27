@@ -186,6 +186,9 @@ let pagedFileParentSeq = 0;
 let pagedItemLinkSeq = 0;
 let pagedQuickAccessSeq = 0;
 let pagedLookoutHydrateSeq = 0;
+const LINK_FILTER_DEBOUNCE_MS = 120;
+let fileParentFilterTimer = null;
+const activeItemLinkFilterTimers = new Set();
 const pagedWindowItems = new Map();
 const missingSummaryIds = new Set();
 const ITEM_RENDER_BATCH_SIZE = 200;
@@ -336,8 +339,26 @@ function hasDirtyOpenItemForm() {
 }
 
 /**
+ * Cancels any pending `120 ms` debounce timers for `#file-parent-filter` and `.item-link-filter-input`
+ * controls so stale filter queries cannot fire after closing an editor or locking the vault.
+ * Inputs: None.
+ * @returns {void} Clears active link and file-parent filter debounce timers.
+ */
+function clearPendingLinkFilterTimers() {
+  if (fileParentFilterTimer !== null) {
+    clearTimeout(fileParentFilterTimer);
+    fileParentFilterTimer = null;
+  }
+  for (const timerId of activeItemLinkFilterTimers) {
+    clearTimeout(timerId);
+  }
+  activeItemLinkFilterTimers.clear();
+}
+
+/**
  * Protects unsaved `#item-form` edits by either executing `action` immediately when clean or
- * deferring `action` behind the in-app `#unsaved-changes-modal` confirmation dialog.
+ * deferring `action` behind the in-app `#unsaved-changes-modal` confirmation dialog bound to the
+ * active `workspaceEpoch`.
  * @param {Function} action - Continuation callback to run immediately or upon confirmed discard.
  * @returns {*} Return value of `action()` when invoked immediately, or `undefined` when modal-gated.
  */
@@ -345,24 +366,30 @@ function guardUnsavedItemDraft(action) {
   if (!hasDirtyOpenItemForm()) {
     return action();
   }
-  pendingUnsavedDiscardAction = action;
+  pendingUnsavedDiscardAction = { action, epoch: workspaceEpoch };
   openModal("unsaved-changes-modal");
   return undefined;
 }
 
 /**
  * Clears the dirty-draft flag, closes `#unsaved-changes-modal`, and invokes the deferred
- * navigation continuation stored by `guardUnsavedItemDraft`.
+ * navigation continuation stored by `guardUnsavedItemDraft` only if the vault remains unlocked in
+ * the exact same `workspaceEpoch`.
  * Inputs: None.
- * @returns {Promise<void>} Resolves after the pending discard continuation finishes.
+ * @returns {Promise<void>} Resolves after the pending discard continuation finishes or is suppressed.
  */
 async function confirmDiscardUnsavedItemDraft() {
-  const continuation = pendingUnsavedDiscardAction;
+  const pending = pendingUnsavedDiscardAction;
   pendingUnsavedDiscardAction = null;
   itemFormDirty = false;
   closeModal();
-  if (typeof continuation === "function") {
-    await continuation();
+  if (
+    pending &&
+    typeof pending.action === "function" &&
+    sessionState === "unlocked" &&
+    pending.epoch === workspaceEpoch
+  ) {
+    await pending.action();
   }
 }
 
@@ -1015,8 +1042,22 @@ function addCustomField(field = null, existingIndex = null) {
         linkFilterInput.setAttribute("aria-label", "Filter linked vault items");
         setTechnicalFieldAttributes(linkFilterInput);
         const selectTarget = value;
+        let filterDebounceId = null;
         linkFilterInput.addEventListener("input", () => {
-          populateItemLinkSelect(selectTarget, selectTarget.value, linkFilterInput.value);
+          if (filterDebounceId !== null) {
+            clearTimeout(filterDebounceId);
+            activeItemLinkFilterTimers.delete(filterDebounceId);
+          }
+          const scheduledEpoch = workspaceEpoch;
+          filterDebounceId = setTimeout(() => {
+            activeItemLinkFilterTimers.delete(filterDebounceId);
+            filterDebounceId = null;
+            if (sessionState !== "unlocked" || scheduledEpoch !== workspaceEpoch || !selectTarget.isConnected) {
+              return;
+            }
+            populateItemLinkSelect(selectTarget, selectTarget.value, linkFilterInput.value);
+          }, LINK_FILTER_DEBOUNCE_MS);
+          activeItemLinkFilterTimers.add(filterDebounceId);
         });
       }
     } else {
@@ -1115,6 +1156,7 @@ function scrubDynamicFieldInputs(container) {
  */
 function scrubDetail() {
   detailGeneration += 1;
+  clearPendingLinkFilterTimers();
   stopTotp();
   resetDeleteButton(byId("delete-item"));
   resetDeleteButton(byId("clear-password-history"));
@@ -1533,6 +1575,7 @@ function scrubAllSecrets() {
   pendingClearRawDumpPath = false;
   lastAutoSavedSimpleLoginSignature = "";
   pendingUnsavedDiscardAction = null;
+  clearPendingLinkFilterTimers();
   if (byId("preferences-draft-return-bar")) byId("preferences-draft-return-bar").hidden = true;
   closeFolderContextMenu();
   closeAliasPopover(false);
@@ -4836,7 +4879,19 @@ byId("delete-item").addEventListener("click", () => {
   });
 });
 
-byId("file-parent-filter").addEventListener("input", populateFileParentSelect);
+byId("file-parent-filter").addEventListener("input", () => {
+  if (fileParentFilterTimer !== null) {
+    clearTimeout(fileParentFilterTimer);
+  }
+  const scheduledEpoch = workspaceEpoch;
+  fileParentFilterTimer = setTimeout(() => {
+    fileParentFilterTimer = null;
+    if (sessionState !== "unlocked" || scheduledEpoch !== workspaceEpoch) {
+      return;
+    }
+    populateFileParentSelect();
+  }, LINK_FILTER_DEBOUNCE_MS);
+});
 byId("file-parent").addEventListener("change", syncFileFolderLock);
 byId("file-form").addEventListener("submit", async (event) => {
   event.preventDefault();

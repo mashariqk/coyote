@@ -1011,10 +1011,15 @@ impl SessionStamp {
 /// Lock-free-of-`Session` condition-variable notifier waking long-polling `WatchVaultActivity`
 /// clients whenever a monitored secret read occurs or the session transitions between unlocked and
 /// locked states.
+/// Callback invoked outside `Session`'s mutex whenever the session transitions out of `Unlocked`.
+type LockCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Lock-free / dedicated-mutex activity notifier shared with long-polling `WatchVaultActivity` IPC clients.
 #[derive(Default)]
 pub struct VaultActivityNotifier {
     state: Mutex<ActivityState>,
     cv: Condvar,
+    on_lock_hook: Mutex<Option<LockCallback>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1123,14 +1128,28 @@ impl VaultActivityNotifier {
         }
     }
 
+    /// Registers a callback invoked automatically whenever [`Self::on_lock`] or [`Self::on_shutdown`] fires.
+    ///
+    /// # Arguments
+    /// * `hook` - Thread-safe closure (such as `BreachAuditCoordinator::request_cancel`) invoked on lock.
+    ///
+    /// # Returns
+    /// * `()` after storing `hook`.
+    pub fn set_on_lock_hook(&self, hook: LockCallback) {
+        if let Ok(mut slot) = self.on_lock_hook.lock() {
+            *slot = Some(hook);
+        }
+    }
+
     /// Marks the vault locked (`seq = 0`), records whether the Anti-Harvesting Velocity Guard caused the lock, and wakes watchers on state change.
     ///
     /// # Arguments
     /// * `by_harvest_guard` - `true` when cold-locked by the `10`-in-`10s` velocity guard.
     ///
     /// # Returns
-    /// * `()` after updating lock state and waking any parked watchers.
+    /// * `()` after updating lock state, waking any parked watchers, and firing `on_lock_hook`.
     pub fn on_lock(&self, by_harvest_guard: bool) {
+        let mut should_fire_hook = false;
         if let Ok(mut guard) = self.state.lock() {
             let changed = guard.unlocked
                 || guard.seq != 0
@@ -1141,8 +1160,14 @@ impl VaultActivityNotifier {
             guard.locked_by_harvest_guard = by_harvest_guard;
             guard.recent_secret_targets_in_window = 0;
             if changed {
+                should_fire_hook = true;
                 self.cv.notify_all();
             }
+        }
+        if should_fire_hook
+            && let Some(hook) = self.on_lock_hook.lock().ok().and_then(|g| g.clone())
+        {
+            hook();
         }
     }
 
@@ -1152,7 +1177,7 @@ impl VaultActivityNotifier {
     /// * None.
     ///
     /// # Returns
-    /// * `()` after broadcasting shutdown to all waiting threads.
+    /// * `()` after broadcasting shutdown to all waiting threads and firing `on_lock_hook`.
     pub fn on_shutdown(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.shutdown = true;
@@ -1160,6 +1185,9 @@ impl VaultActivityNotifier {
             guard.seq = 0;
             guard.recent_secret_targets_in_window = 0;
             self.cv.notify_all();
+        }
+        if let Some(hook) = self.on_lock_hook.lock().ok().and_then(|g| g.clone()) {
+            hook();
         }
     }
 
@@ -1506,6 +1534,7 @@ enum State {
     Unlocked {
         vault: Box<Vault>,
         profile: VaultProfileEntry,
+        unlock_epoch: u64,
         active_keyfile_paths: Vec<PathBuf>,
         unlocked_at: SessionStamp,
         last_activity: SessionStamp,
@@ -1523,6 +1552,7 @@ enum State {
 /// Thread-guarded daemon session state machine.
 pub struct Session {
     state: State,
+    unlock_epoch_counter: u64,
     biometric: Arc<dyn BiometricProvider>,
     state_dir: PathBuf,
     idle_timeout: Duration,
@@ -1627,6 +1657,7 @@ impl Session {
     ) -> Self {
         Self {
             state: State::ColdLocked,
+            unlock_epoch_counter: 0,
             biometric,
             state_dir,
             idle_timeout,
@@ -1702,8 +1733,9 @@ impl Session {
     ///
     /// # Returns
     /// * `()` after notifying watchers if locked.
-    fn sync_notifier_locked_if_needed(&self) {
+    fn sync_notifier_locked_if_needed(&mut self) {
         if !matches!(self.state, State::Unlocked { .. }) {
+            self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
             let by_harvest = matches!(
                 self.last_lock_reason,
                 Some(LockReasonView::HarvestGuard { .. })
@@ -2158,23 +2190,81 @@ impl Session {
         }
     }
 
-    /// Enforces session timeouts and returns the unlocked profile without probing OS providers or
-    /// scanning `vault_items` (used by `auto_sync_loop`).
+    /// Enforces session timeouts and returns `(VaultProfileEntry, unlock_epoch)` without touching
+    /// activity timestamps (used by `auto_sync_loop` to bind every pass to one unlock epoch).
     ///
     /// # Arguments
     /// * `now` - Current monotonic [`Instant`].
     ///
     /// # Returns
-    /// * `Some(VaultProfileEntry)` when the session remains `Unlocked`, or `None` when `SoftLocked` or `ColdLocked`.
-    pub(crate) fn unlocked_profile_background(
+    /// * `Some((VaultProfileEntry, u64))` when `Unlocked`, or `None` when `SoftLocked` or `ColdLocked`.
+    pub fn unlocked_profile_with_epoch_background(
         &mut self,
         now: Instant,
-    ) -> Option<VaultProfileEntry> {
+    ) -> Option<(VaultProfileEntry, u64)> {
         self.enforce_timeouts(now);
         match &self.state {
-            State::Unlocked { profile, .. } => Some(profile.clone()),
+            State::Unlocked {
+                profile,
+                unlock_epoch,
+                ..
+            } => Some((profile.clone(), *unlock_epoch)),
             State::ColdLocked | State::SoftLocked { .. } => None,
         }
+    }
+
+    /// Enforces session timeouts, refreshes foreground activity, and returns `(VaultProfileEntry, unlock_epoch)`
+    /// for foreground sync/compaction IPC handlers.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// * `Ok((VaultProfileEntry, u64))` when `Unlocked`, or `Err(VaultError::AuthenticationFailed)` when locked.
+    pub fn unlocked_profile_with_epoch(
+        &mut self,
+        now: Instant,
+    ) -> Result<(VaultProfileEntry, u64), VaultError> {
+        self.enforce_timeouts(now);
+        let (profile, epoch) = match &self.state {
+            State::Unlocked {
+                profile,
+                unlock_epoch,
+                ..
+            } => (profile.clone(), *unlock_epoch),
+            State::ColdLocked | State::SoftLocked { .. } => {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        };
+        self.touch(now);
+        Ok((profile, epoch))
+    }
+
+    /// Checks whether the session is still `State::Unlocked` for the exact `(expected_profile_id, expected_unlock_epoch)`
+    /// pair without extending idle auto-lock timers.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`] used to enforce timeouts first.
+    /// * `expected_profile_id` - Profile UUID that initiated the operation.
+    /// * `expected_unlock_epoch` - Monotonic `unlock_epoch` captured when the operation began.
+    ///
+    /// # Returns
+    /// * `true` if `State::Unlocked` still holds the exact same profile and unlock epoch; `false` otherwise.
+    pub fn matches_unlocked_epoch(
+        &mut self,
+        now: Instant,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+    ) -> bool {
+        self.enforce_timeouts(now);
+        matches!(
+            &self.state,
+            State::Unlocked {
+                profile,
+                unlock_epoch,
+                ..
+            } if profile.profile_id == expected_profile_id && *unlock_epoch == expected_unlock_epoch
+        )
     }
 
     /// Builds a baseline [`DaemonStatus`] snapshot (including `item_count` when unlocked) after enforcing timeouts.
@@ -2575,10 +2665,13 @@ impl Session {
         profile.master_password_due_at_unix = Some(master_password_due_at_unix);
         vault.set_defer_wal_checkpoint(true);
         let stamp = SessionStamp::capture_fresh(now);
+        self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
+        let next_epoch = self.unlock_epoch_counter;
         self.last_lock_reason = None;
         self.state = State::Unlocked {
             vault: Box::new(vault),
             profile,
+            unlock_epoch: next_epoch,
             active_keyfile_paths,
             unlocked_at: stamp,
             last_activity: stamp,
@@ -2865,10 +2958,13 @@ impl Session {
             let item_count = vault.item_count()?;
             vault.set_defer_wal_checkpoint(true);
             let fresh_stamp = SessionStamp::capture_fresh(now);
+            self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
+            let next_epoch = self.unlock_epoch_counter;
             self.last_lock_reason = None;
             self.state = State::Unlocked {
                 vault: Box::new(vault),
                 profile,
+                unlock_epoch: next_epoch,
                 active_keyfile_paths,
                 unlocked_at,
                 last_activity: fresh_stamp,
@@ -3229,6 +3325,7 @@ impl Session {
             harvest_monitor.check_before_decrypt(policy, now, now_unix, target, item_id, None)
         {
             let _ = vault.record_harvest_incident(incident);
+            self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
             self.last_lock_reason = Some(LockReasonView::HarvestGuard {
                 detected_at_unix: now_unix,
             });
@@ -3313,6 +3410,7 @@ impl Session {
             Some(summary.filename.clone()),
         ) {
             let _ = vault.record_harvest_incident(incident);
+            self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
             self.last_lock_reason = Some(LockReasonView::HarvestGuard {
                 detected_at_unix: now_unix,
             });
@@ -3421,6 +3519,86 @@ impl Session {
             return Err(VaultError::AuthenticationFailed);
         };
         operation(vault)
+    }
+
+    /// Enforces timeouts, verifies that `State::Unlocked` still matches `(expected_profile_id, expected_unlock_epoch)`,
+    /// and runs `operation` against `&Vault` (refreshing foreground activity only when `!background`).
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `expected_profile_id` - Profile UUID required to match the open session.
+    /// * `expected_unlock_epoch` - Monotonic unlock epoch required to match the open session.
+    /// * `background` - `true` to preserve idle timers; `false` to refresh foreground activity.
+    /// * `operation` - Read-only closure executed against `&Vault`.
+    ///
+    /// # Returns
+    /// * `Ok(T)` from `operation`, or `Err(VaultError::AuthenticationFailed)` if locked, switched, or epoch-mismatched.
+    pub fn with_vault_bound<T>(
+        &mut self,
+        now: Instant,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+        background: bool,
+        operation: impl FnOnce(&Vault) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            vault,
+            profile,
+            unlock_epoch,
+            ..
+        } = &self.state
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        if profile.profile_id != expected_profile_id || *unlock_epoch != expected_unlock_epoch {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let result = operation(vault)?;
+        if !background {
+            self.touch(now);
+        }
+        Ok(result)
+    }
+
+    /// Enforces timeouts, verifies that `State::Unlocked` still matches `(expected_profile_id, expected_unlock_epoch)`,
+    /// and runs `operation` against `&mut Vault` (refreshing foreground activity only when `!background`).
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `expected_profile_id` - Profile UUID required to match the open session.
+    /// * `expected_unlock_epoch` - Monotonic unlock epoch required to match the open session.
+    /// * `background` - `true` to preserve idle timers; `false` to refresh foreground activity.
+    /// * `operation` - Mutable closure executed against `&mut Vault`.
+    ///
+    /// # Returns
+    /// * `Ok(T)` from `operation`, or `Err(VaultError::AuthenticationFailed)` if locked, switched, or epoch-mismatched.
+    pub fn with_vault_mut_bound<T>(
+        &mut self,
+        now: Instant,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+        background: bool,
+        operation: impl FnOnce(&mut Vault) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            vault,
+            profile,
+            unlock_epoch,
+            ..
+        } = &mut self.state
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        if profile.profile_id != expected_profile_id || *unlock_epoch != expected_unlock_epoch {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let result = operation(vault)?;
+        if !background {
+            self.touch(now);
+        }
+        Ok(result)
     }
 
     /// Accesses the unlocked non-secret [`crate::summary_index::VaultSummaryIndex`], hydrating or

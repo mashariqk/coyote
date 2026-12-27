@@ -2261,3 +2261,312 @@ fn paged_query_items_linked_edges_incremental_mutations_and_lock_scrub() {
 
     server.stop();
 }
+
+#[test]
+fn autosync_aborts_cleanly_across_profile_switch_and_distress_without_cross_polluting_or_writing_data_dir()
+ {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let mut cfg = fast_server_config(root);
+    cfg.auto_sync_interval = Duration::from_millis(60);
+    let mut server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = daemon_client(root);
+
+    let data_dir_a = root.join("data-profile-a");
+    let key_a = root.join("profile-a.key");
+    let (profile_a, channel_a, kit_a) = create_test_vault(&client, &data_dir_a, &key_a, TEST_PASS);
+    let synced_baseline_id = add_login_item(
+        &client,
+        "Baseline Synced A",
+        "baseline@a.example",
+        "Baseline-Secret-A!",
+    );
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+
+    let data_dir_b = root.join("data-profile-b");
+    let key_b = root.join("profile-b.key");
+    let (profile_b, channel_b, _kit_b) =
+        create_test_vault(&client, &data_dir_b, &key_b, ROTATED_PASS);
+
+    // Switch back to Profile A and snapshot both blind-channel directories before dirtying Profile A.
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a),
+            credentials: human_creds(&key_a, TEST_PASS),
+            target_slot_id: None,
+        })
+        .unwrap();
+    let cache_a = VaultProfileRegistry::load(&root.join("state"))
+        .unwrap()
+        .get(&profile_a)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+
+    let list_bin_names = |channel_dir: &Path| -> BTreeSet<String> {
+        fs::read_dir(channel_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".bin"))
+            .collect()
+    };
+    let channel_dir_a = data_dir_a.join(&channel_a);
+    let channel_dir_b = data_dir_b.join(&channel_b);
+    let baseline_bins_a = list_bin_names(&channel_dir_a);
+    let baseline_bins_b = list_bin_names(&channel_dir_b);
+
+    // --- Phase 1: Hard Lock + Profile Switch while `coyoted-autosync` is mid-seal at `BeforeSyncPoolWrite` ---
+    let (entered_tx1, entered_rx1) = std::sync::mpsc::channel();
+    let (release_tx1, release_rx1) = std::sync::mpsc::channel();
+    let release_mutex1 = Mutex::new(release_rx1);
+    let fp1 = install_failpoint(
+        Some(cache_a.clone()),
+        CoreFailpoint::BeforeSyncPoolWrite,
+        FailpointAction::Custom(Arc::new(move || {
+            let _ = entered_tx1.send(());
+            if let Ok(rx) = release_mutex1.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(())
+        })),
+    );
+
+    let _unsynced_a1 = add_login_item(
+        &client,
+        "Aborted On Switch A",
+        "switch@a.example",
+        "Switch-Aborted-Secret!",
+    );
+    entered_rx1
+        .recv_timeout(Duration::from_secs(8))
+        .expect("coyoted-autosync should seal dirty delta and reach BeforeSyncPoolWrite");
+
+    // Issue `Lock { hard: true }` on a concurrent client: `Session` locks immediately, while the
+    // request blocks on `sync_lock` until `coyoted-autosync` aborts and drops its sealed delta!
+    let root_for_lock = root.to_path_buf();
+    let lock_finished = Arc::new(AtomicBool::new(false));
+    let lock_finished_clone = Arc::clone(&lock_finished);
+    let lock_thread = thread::spawn(move || {
+        let c = daemon_client(&root_for_lock);
+        c.request(&DaemonRequest::Lock { hard: true }).unwrap();
+        lock_finished_clone.store(true, Ordering::SeqCst);
+    });
+
+    let observer = daemon_client(root);
+    let lock_observed_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = match observer.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => status.state,
+            _ => panic!("expected Status"),
+        };
+        if st == SessionState::ColdLocked {
+            break;
+        }
+        assert!(
+            Instant::now() < lock_observed_deadline,
+            "Session should transition to ColdLocked before waiting on sync_lock"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !lock_finished.load(Ordering::SeqCst),
+        "Lock {{ hard: true }} must wait on sync_lock until in-flight coyoted-autosync exits"
+    );
+
+    let _ = release_tx1.send(());
+    lock_thread.join().unwrap();
+    drop(fp1);
+
+    assert_eq!(
+        list_bin_names(&channel_dir_a),
+        baseline_bins_a,
+        "aborted coyoted-autosync pass must write zero .bin files to Profile A data_dir after hard lock"
+    );
+
+    // Switch immediately to Profile B, write + sync an item on Profile B, and verify zero cross-profile pollution.
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_b),
+            credentials: human_creds(&key_b, ROTATED_PASS),
+            target_slot_id: None,
+        })
+        .unwrap();
+    let b_item_id = add_login_item(
+        &client,
+        "Profile B Exclusive",
+        "only@b.example",
+        "Profile-B-Only-Secret!",
+    );
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    match client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, b_item_id);
+        }
+        _ => panic!("expected Items"),
+    }
+    assert_ne!(list_bin_names(&channel_dir_b), baseline_bins_b);
+    assert_eq!(
+        list_bin_names(&channel_dir_a),
+        baseline_bins_a,
+        "Profile B activity must never touch Profile A blind pool"
+    );
+    match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => {
+            assert_eq!(
+                status.last_sync_error, None,
+                "epoch-aborted auto-sync must not surface a stale AuthenticationFailed sync error"
+            );
+        }
+        _ => panic!("expected Status"),
+    }
+
+    // --- Phase 2: Emergency Distress PIN while `coyoted-autosync` is paused at `BeforeSyncPoolWrite` ---
+    // Lock Profile B cleanly so we don't flush Profile A's new unsynced item prematurely, then unlock Profile A.
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a),
+            credentials: human_creds(&key_a, TEST_PASS),
+            target_slot_id: None,
+        })
+        .unwrap();
+    // Sync the earlier item so we establish a known pre-Distress baseline on `data_dir_a`, then enroll Distress PIN.
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    let pre_distress_bins_a = list_bin_names(&channel_dir_a);
+    let distress_pin = "duress-abort-9911";
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: human_creds(&key_a, TEST_PASS),
+            distress_pin: SensitiveString::new(distress_pin),
+        })
+        .unwrap();
+
+    let (entered_tx2, entered_rx2) = std::sync::mpsc::channel();
+    let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+    let release_mutex2 = Mutex::new(release_rx2);
+    let fp2 = install_failpoint(
+        Some(cache_a),
+        CoreFailpoint::BeforeSyncPoolWrite,
+        FailpointAction::Custom(Arc::new(move || {
+            let _ = entered_tx2.send(());
+            if let Ok(rx) = release_mutex2.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(())
+        })),
+    );
+
+    let unsynced_pre_distress = add_login_item(
+        &client,
+        "Never Synced Pre-Distress Secret",
+        "secret@a.example",
+        "Must-Never-Reach-Cloud-On-Distress!",
+    );
+    entered_rx2
+        .recv_timeout(Duration::from_secs(8))
+        .expect("coyoted-autosync should reach BeforeSyncPoolWrite before Distress");
+
+    // Submit Distress PIN inside a human-authenticated security request (`RotateMasterPassword`) while
+    // `coyoted-autosync` is paused holding `PreparedSyncDelta` right before `.bin` publication!
+    let root_for_distress = root.to_path_buf();
+    let key_a_for_distress = key_a.clone();
+    let distress_finished = Arc::new(AtomicBool::new(false));
+    let distress_finished_clone = Arc::clone(&distress_finished);
+    let distress_thread = thread::spawn(move || {
+        let c = daemon_client(&root_for_distress);
+        let res = c.request(&DaemonRequest::RotateMasterPassword {
+            current: human_creds(&key_a_for_distress, distress_pin),
+            new_password: SensitiveString::new("unused-new-passphrase-2026!"),
+        });
+        distress_finished_clone.store(true, Ordering::SeqCst);
+        res
+    });
+
+    let distress_lock_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = match observer.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => status.state,
+            _ => panic!("expected Status"),
+        };
+        if st == SessionState::ColdLocked && !key_a.exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < distress_lock_deadline,
+            "Distress match must immediately ColdLock and wipe .key before waiting on sync_lock"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !distress_finished.load(Ordering::SeqCst),
+        "Distress execution must synchronize on sync_lock before returning to caller"
+    );
+
+    let _ = release_tx2.send(());
+    let distress_res = distress_thread.join().unwrap();
+    drop(fp2);
+    assert!(matches!(
+        distress_res,
+        Err(coyote_vault_core::VaultError::AuthenticationFailed)
+    ));
+    assert_eq!(
+        list_bin_names(&channel_dir_a),
+        pre_distress_bins_a,
+        "in-flight coyoted-autosync must abort without writing any .bin to data_dir once Distress fires"
+    );
+    server.stop();
+
+    // Verify clean-device recovery from `data_dir_a` + `kit_a` + `TEST_PASS` succeeds and does NOT
+    // contain `unsynced_pre_distress`!
+    let clean_root = root.join("clean-recovery-device");
+    let mut clean_cfg = fast_server_config(&clean_root);
+    clean_cfg.auto_sync_interval = Duration::from_secs(3600);
+    let mut clean_server =
+        DaemonServer::start(clean_cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let clean_client = daemon_client(&clean_root);
+    clean_client
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Recovered A".into()),
+            data_dir: data_dir_a,
+            recovery_qr_code: SensitiveString::new(&kit_a),
+            master_password: SensitiveString::new(TEST_PASS),
+            remember_in_keychain: false,
+            keyfile_path: Some(clean_root.join("recovered-a.key")),
+            enroll_biometric: false,
+        })
+        .unwrap();
+    match clean_client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => {
+            assert!(items.iter().any(|i| i.id == synced_baseline_id));
+            assert!(
+                !items.iter().any(|i| i.id == unsynced_pre_distress),
+                "pre-Distress in-flight delta must never reach data_dir"
+            );
+        }
+        _ => panic!("expected Items"),
+    }
+    clean_server.stop();
+}

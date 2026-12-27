@@ -36,6 +36,10 @@ pub enum CoreFailpoint {
     AfterSqliteCommit,
     /// At the start of `PRAGMA wal_checkpoint(TRUNCATE)`.
     WalCheckpoint,
+    /// Immediately after sealing an outbound delta batch (with `Session` unlocked) before `.bin` writes.
+    BeforeSyncPoolWrite,
+    /// Immediately before [`crate::storage::Vault::recovery_seed`] unwraps `SlotsManifest.recovery_seed`.
+    BeforeRecoverySeedUnwrap,
 }
 
 /// Fault behavior executed when a matching [`CoreFailpoint`] fires.

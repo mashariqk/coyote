@@ -621,21 +621,70 @@ async fn list_system_chimes() -> Result<Vec<SystemChimeOption>, String> {
         .map_err(|_| "system chime discovery task failed".to_owned())
 }
 
-/// Plays a single preview of `chime_id` when the user tests a sound in Desktop Preferences.
+/// Minimum cooldown (`250 ms`) enforced between manual system-chime preview clicks in Preferences.
+const MIN_CHIME_PREVIEW_INTERVAL_MS: u64 = 250;
+/// Tracks whether a system-chime preview subprocess is currently active so overlapping clicks coalesce.
+static CHIME_PREVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Epoch millisecond timestamp of the most recent system-chime preview invocation.
+static LAST_CHIME_PREVIEW_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard clearing [`CHIME_PREVIEW_ACTIVE`] and updating [`LAST_CHIME_PREVIEW_EPOCH_MS`] when
+/// a preview task exits.
+struct ChimePreviewGuard;
+
+impl Drop for ChimePreviewGuard {
+    /// Releases the single-flight [`CHIME_PREVIEW_ACTIVE`] flag and stamps the completion cooldown.
+    ///
+    /// # Arguments
+    /// * `self` - Guard leaving scope when chime playback finishes or aborts.
+    ///
+    /// # Returns
+    /// * `()` after updating [`LAST_CHIME_PREVIEW_EPOCH_MS`] and clearing [`CHIME_PREVIEW_ACTIVE`].
+    fn drop(&mut self) {
+        let done_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        LAST_CHIME_PREVIEW_EPOCH_MS.store(done_ms, Ordering::SeqCst);
+        CHIME_PREVIEW_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Plays a single coalesced preview of `chime_id` when the user tests a sound in Desktop Preferences.
 ///
-/// Executes [`play_system_chime_blocking`] inside `spawn_blocking` under [`SYSTEM_CHIME_TIMEOUT`].
+/// Enforces single-flight execution via [`CHIME_PREVIEW_ACTIVE`] plus a `250 ms` cooldown so rapid
+/// repeated clicks never stack concurrent audio subprocesses.
 ///
 /// # Arguments
 /// * `chime_id` - Identifier of the [`SystemChimeOption`] selected by the user.
 ///
 /// # Returns
-/// * `Ok(())` on successful playback, or `Err(String)` if `chime_id` is unavailable or playback
-///   fails.
+/// * `Ok(())` on successful or coalesced playback, or `Err(String)` if `chime_id` is unavailable or
+///   playback fails.
 #[tauri::command]
 async fn preview_system_chime(chime_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || play_system_chime_blocking(&chime_id))
-        .await
-        .map_err(|_| "system chime preview task failed".to_owned())?
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    if now_ms.saturating_sub(LAST_CHIME_PREVIEW_EPOCH_MS.load(Ordering::Relaxed))
+        < MIN_CHIME_PREVIEW_INTERVAL_MS
+    {
+        return Ok(());
+    }
+    if CHIME_PREVIEW_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(());
+    }
+    LAST_CHIME_PREVIEW_EPOCH_MS.store(now_ms, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = ChimePreviewGuard;
+        play_system_chime_blocking(&chime_id)
+    })
+    .await
+    .map_err(|_| "system chime preview task failed".to_owned())?
 }
 
 /// Non-secret presentation and lock preferences persisted at `state_dir/desktop-prefs.json`.
