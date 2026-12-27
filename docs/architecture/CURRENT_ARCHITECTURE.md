@@ -217,4 +217,4 @@ The Tauri runtime embeds `ui/` assets via `custom-protocol`, sets `contentProtec
 
 ## 10. Verification source of truth
 
-Run @.agents/skills/verify-and-commit/scripts/full-check.sh before implementation commits. It covers root and isolated-desktop formatting, Clippy default/all-feature/minimal-CLI matrices, release tests, rustdoc warnings, packaging, both deny/audit scopes, frontend syntax/wordlist validation, and UI smoke tests. Follow @.agents/skills/update-architecture-state/SKILL.md for any behavior change described here and @.agents/skills/security-audit/SKILL.md for security reviews.
+Run @.agents/skills/verify-and-commit/scripts/full-check.sh before implementation commits. It covers root and isolated-desktop formatting, Clippy default/all-feature/minimal-CLI matrices, release tests, rustdoc warnings, packaging, both deny/audit scopes, frontend syntax/wordlist validation, and UI smoke tests. Follow @.agents/skills/update-architecture-state/SKILL.md for any behavior change described here, @.agents/skills/performance-engineering/SKILL.md for scalability and latency work, and @.agents/skills/security-audit/SKILL.md for security reviews.

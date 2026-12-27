@@ -1209,6 +1209,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         "verify-and-commit",
         "update-architecture-state",
         "security-audit",
+        "performance-engineering",
     ] {
         let skill_directory = skills_directory.join(skill_name);
         let skill = read_context_markdown(&skill_directory.join("SKILL.md"), 23_999);
