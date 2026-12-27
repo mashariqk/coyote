@@ -178,6 +178,8 @@ struct CustomCreateBody<'a> {
     mailbox_ids: &'a [u64],
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -295,7 +297,7 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
                 "signed alias suffix is required".into(),
             ));
         }
-        let mailbox_ids: Vec<u64> = if !req.mailbox_ids.is_empty() {
+        let raw_mailbox_ids: Vec<u64> = if !req.mailbox_ids.is_empty() {
             req.mailbox_ids.clone()
         } else if !self.default_mailbox_ids.is_empty() {
             self.default_mailbox_ids.clone()
@@ -309,6 +311,12 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
                 .map(|m| vec![m.id])
                 .unwrap_or_default()
         };
+        let mut mailbox_ids = Vec::with_capacity(raw_mailbox_ids.len().min(32));
+        for id in raw_mailbox_ids {
+            if id > 0 && !mailbox_ids.contains(&id) && mailbox_ids.len() < 32 {
+                mailbox_ids.push(id);
+            }
+        }
         if mailbox_ids.is_empty() {
             return Err(IntegrationError::InvalidConfig(
                 "at least one SimpleLogin destination mailbox is required for custom aliases"
@@ -316,11 +324,13 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
             ));
         }
         let clean_note = sanitize_optional_note(req.note.as_deref())?;
+        let clean_name = sanitize_optional_sender_name(req.name.as_deref())?;
         let payload = serde_json::to_vec(&CustomCreateBody {
             alias_prefix: &clean_prefix,
             signed_suffix: req.signed_suffix.trim(),
             mailbox_ids: &mailbox_ids,
             note: clean_note.as_deref(),
+            name: clean_name.as_deref(),
         })
         .map_err(|_| IntegrationError::InvalidConfig("failed encoding custom alias body".into()))?;
         let url = format!("{}/api/v3/alias/custom/new", self.base_url);
@@ -372,6 +382,22 @@ fn sanitize_optional_note(note: Option<&str>) -> Result<Option<String>, Integrat
     {
         return Err(IntegrationError::InvalidConfig(
             "alias note exceeds 512 characters or contains control characters".into(),
+        ));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+fn sanitize_optional_sender_name(name: Option<&str>) -> Result<Option<String>, IntegrationError> {
+    let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.chars().count() > 128
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || coyote_vault_core::envelope::is_bidi_control(ch))
+    {
+        return Err(IntegrationError::InvalidConfig(
+            "alias display name exceeds 128 characters or contains control characters".into(),
         ));
     }
     Ok(Some(raw.to_owned()))
@@ -520,8 +546,9 @@ mod tests {
             .create_custom(&CustomAliasRequest {
                 alias_prefix: "github\t\n".into(),
                 signed_suffix: opts.suffixes[0].signed_suffix.clone(),
-                mailbox_ids: Vec::new(),
+                mailbox_ids: vec![7, 11, 7],
                 note: Some("Created by Coyote".into()),
+                name: Some("Mashariq Ops".into()),
             })
             .unwrap();
         assert_eq!(custom.alias, "github.abc@simplelogin.co");
@@ -548,6 +575,8 @@ mod tests {
         );
         assert!(logs[2].contains("\"signed_suffix\":\"tok_123\""));
         assert!(logs[2].contains("\"alias_prefix\":\"github\""));
+        assert!(logs[2].contains("\"mailbox_ids\":[7,11]"));
+        assert!(logs[2].contains("\"name\":\"Mashariq Ops\""));
         assert!(logs[3].contains("/api/v5/alias/options?hostname=github.com "));
         assert!(!logs[3].contains("secret-path"));
     }

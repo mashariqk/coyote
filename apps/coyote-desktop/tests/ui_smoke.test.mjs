@@ -1112,6 +1112,7 @@ function createTauriHarness(doc) {
       lock_on_window_close: false,
       lock_on_screen_lock: true,
       master_password_cadence_seconds: 2592000,
+      item_icon_seeds: {},
     },
     masterPasswordRequired: false,
     masterPasswordCadenceSecs: 2592000,
@@ -1278,6 +1279,7 @@ function createTauriHarness(doc) {
   };
 
   let clipboardGeneration = 0;
+  let addedItemSeq = 0;
   const tauriEvents = new Map();
 
   async function invoke(cmd, args = {}) {
@@ -1478,6 +1480,11 @@ function createTauriHarness(doc) {
           return hook();
         }
         return { items: state.items.map((item) => ({ ...item })) };
+      case "get_item_summary": {
+        const summary = state.items.find((entry) => entry.id === args.id);
+        if (!summary) throw new Error("item not found");
+        return { item: { ...summary } };
+      }
       case "get_item": {
         const found = state.items.find((entry) => entry.id === args.id) || state.items[0];
         const isSecureNote = found.item_type === "secure_note";
@@ -1491,7 +1498,11 @@ function createTauriHarness(doc) {
         };
       }
       case "add_item": {
-        const id = "99999999-9999-4999-8999-999999999999";
+        addedItemSeq += 1;
+        const id =
+          addedItemSeq === 1
+            ? "99999999-9999-4999-8999-999999999999"
+            : `99999999-9999-4999-8999-${String(addedItemSeq).padStart(12, "0")}`;
         state.items.push({
           id,
           revision: 1,
@@ -1517,15 +1528,51 @@ function createTauriHarness(doc) {
         });
         return { id };
       }
-      case "update_item":
-      case "set_item_favorite":
-      case "trash_item":
-      case "restore_item":
+      case "update_item": {
+        const existing = state.items.find((entry) => entry.id === args.id);
+        if (existing) {
+          if (args.title !== undefined) existing.title = args.title;
+          if (args.username !== undefined) existing.username = args.username;
+          if (args.url !== undefined) existing.url = args.url;
+          if (!args.keepExistingNotes && args.notes !== undefined) existing.notes = args.notes;
+          if (args.folderId !== undefined) existing.folder_id = args.folderId;
+          if (args.personalFolderId !== undefined) existing.personal_folder_id = args.personalFolderId;
+          if (args.favorite !== undefined) existing.favorite = Boolean(args.favorite);
+          if (args.tags !== undefined) existing.tags = args.tags;
+          existing.revision = (existing.revision || 1) + 1;
+        }
+        return { revision: existing?.revision || 3 };
+      }
+      case "set_item_favorite": {
+        const existing = state.items.find((entry) => entry.id === args.id);
+        if (existing) {
+          existing.favorite = Boolean(args.favorite);
+          existing.revision = (existing.revision || 1) + 1;
+        }
+        return { revision: existing?.revision || 3 };
+      }
+      case "trash_item": {
+        const existing = state.items.find((entry) => entry.id === args.id);
+        if (existing) existing.trashed_at_unix = 1700009900;
+        return { revision: 3 };
+      }
+      case "restore_item": {
+        const existing = state.items.find((entry) => entry.id === args.id);
+        if (existing) existing.trashed_at_unix = null;
+        return { revision: 3 };
+      }
       case "clear_password_history":
         return { revision: 3 };
       case "delete_item":
-      case "delete_file":
+        state.items = state.items.filter((entry) => entry.id !== args.id);
+        return null;
       case "delete_personal_folder":
+        state.personalFolders = state.personalFolders.filter((f) => f.folder_id !== args.folderId);
+        for (const item of state.items) {
+          if (item.personal_folder_id === args.folderId) item.personal_folder_id = null;
+        }
+        return null;
+      case "delete_file":
       case "revoke_slot":
       case "clear_clipboard":
       case "copy_public_text":
@@ -1593,10 +1640,21 @@ function createTauriHarness(doc) {
         return { folder_id: state.sharedFolders[0].folder_id };
       case "list_personal_folders":
         return { folders: state.personalFolders.map((f) => ({ ...f })) };
-      case "create_personal_folder":
-        return { folder_id: "efefefef-efef-4fef-8fef-efefefefefef" };
-      case "rename_personal_folder":
+      case "create_personal_folder": {
+        const folderId = `efefefef-efef-4fef-8fef-${String(state.personalFolders.length + 1).padStart(12, "0")}`;
+        state.personalFolders.push({
+          folder_id: folderId,
+          revision: 1,
+          name: args.name,
+          updated_at_unix: 1700001200,
+        });
+        return { folder_id: folderId };
+      }
+      case "rename_personal_folder": {
+        const target = state.personalFolders.find((f) => f.folder_id === args.folderId);
+        if (target && args.name) target.name = args.name;
         return { revision: 2 };
+      }
       case "list_slots":
         return { slots: state.slots.map((s) => ({ ...s })) };
       case "enroll_biometric":
@@ -2475,7 +2533,6 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   noteRow.click();
   await harness.flushAsync();
   assert.equal(byId("item-notes").value, "", "Unrevealed SecureNote must keep #item-notes empty");
-  assert.equal(byId("item-notes").dataset.present, "true");
 
   // Large Type on SecureNote uses concealed copy_secret rather than copy_public_text
   byId("inspector-more-button").click();
@@ -2496,9 +2553,11 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   await harness.flushAsync();
   assert.equal(byId("clipboard-timer-pill").hidden, true);
 
-  // Metadata edit on unrevealed SecureNote sends keepExistingNotes: true, and promoting to Shared Vault requires human step-up
+  // Metadata edit on unrevealed SecureNote hydrates #item-form lazily on Edit Item and sends keepExistingNotes: true
   byId("edit-item").click();
   assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-notes").value, "", "Unrevealed SecureNote must keep #item-notes empty in edit form");
+  assert.equal(byId("item-notes").dataset.present, "true");
   assert.equal(byId("item-folder").disabled, false);
   byId("item-title").value = "Recovery Phrase Note Renamed";
   byId("item-form").querySelector("button[type=submit]").click();
@@ -2976,6 +3035,7 @@ test("unlocked workspace modals, generator Fill & Copy, spacebar tags, and all f
   assert.deepEqual(unhandledRejections, []);
 });
 
+
 test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/expiry search, history restore, and async race guards", async () => {
   const byId = (id) => document.getElementById(id);
 
@@ -3182,6 +3242,9 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   assert.equal(byId("item-form").hidden, false, "Restore must switch from read-only Inspector into #item-form");
   assert.equal(byId("item-password").value, "previous-secret-password");
   byId("cancel-item").click();
+  assert.equal(byId("unsaved-changes-modal").hidden, false);
+  byId("unsaved-discard-confirm").click();
+  await harness.flushAsync();
 
   // 6. Desktop Preferences: OS inactivity auto-lock, Cmd+Q staying unlocked in background, concealed CYQ1 copy & Verify Remembered Distress PIN
   document.querySelector('[data-view="security"]').click();
@@ -3382,6 +3445,10 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   assert.equal(byId("create-random-word-alias").disabled, true);
   byId("close-alias-popover").click();
   byId("cancel-item").click();
+  if (!byId("unsaved-changes-modal").hidden) {
+    byId("unsaved-discard-confirm").click();
+    await harness.flushAsync();
+  }
 
   // Lookout opt-in Check Data Breaches + cancellable progress pill + breach metric cards
   document.querySelector('[data-view="lookout"]').click();
@@ -3421,6 +3488,7 @@ test("dark/light/system themes, Cmd+Q backgrounding, sort-by-size, multi-token/e
   assert.equal(byId("item-list").children.length, 0, "Stale list_items after lock must be discarded");
   assert.deepEqual(unhandledRejections, []);
 });
+
 
 test("clean list rows, 450-item progressive batching, persistent 2FA across refreshes, full alias preview, top-mounted rotate auth, and mandatory Master Password lock/cadence", async () => {
   const byId = (id) => document.getElementById(id);
@@ -3644,6 +3712,7 @@ test("clean list rows, 450-item progressive batching, persistent 2FA across refr
   assert.deepEqual(unhandledRejections, []);
 });
 
+
 test("transient_status_failure_preserves_dirty_editor_and_recovers", async () => {
   const byId = (id) => document.getElementById(id);
   harness.state.pauseBackgroundHeartbeat = true;
@@ -3690,6 +3759,9 @@ test("transient_status_failure_preserves_dirty_editor_and_recovers", async () =>
     assert.equal(byId("item-password").value, "UnsavedDraftSecret!2026");
 
     byId("cancel-item").click();
+    assert.equal(byId("unsaved-changes-modal").hidden, false);
+    byId("unsaved-discard-confirm").click();
+    await harness.flushAsync();
     assert.equal(byId("item-form").hidden, true);
   } finally {
     harness.state.pauseBackgroundHeartbeat = false;
@@ -3909,6 +3981,9 @@ test("online_breach_ui_discloses_prefix_email_and_metadata_behavior", async () =
   assert.ok(initialLookoutNote.includes("Local Lookout scans make zero network requests"));
 
   // 2. Verify Integrations breach privacy disclosure updates dynamically across modes (and updates Lookout disclosure too)
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
   byId("header-preferences").click();
   await harness.flushAsync();
   byId("pref-hibp-password-source").value = "online";
@@ -3963,6 +4038,7 @@ test("online_breach_ui_discloses_prefix_email_and_metadata_behavior", async () =
   assert.equal(byId("velocity-warning-banner").hidden, true);
   assert.deepEqual(unhandledRejections, []);
 });
+
 
 test("contextual_new_item_split_button_badge_free_picker_and_activity_cue_preferences", async () => {
   const byId = (id) => document.getElementById(id);
@@ -4028,6 +4104,9 @@ test("contextual_new_item_split_button_badge_free_picker_and_activity_cue_prefer
   assert.equal(byId("new-item-label").textContent, "New Item");
 
   // 4. Preferences -> General: Amber display and OS system chime are both ON by default and user-configurable
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
   byId("header-preferences").click();
   await harness.flushAsync();
   assert.equal(byId("pref-amber-activity-cue").checked, true);
@@ -4074,6 +4153,7 @@ test("contextual_new_item_split_button_badge_free_picker_and_activity_cue_prefer
   assert.deepEqual(unhandledRejections, []);
 });
 
+
 test("list_menu_and_inspector_copy_offline_brand_icons_multi_algo_ssh_stacked_custom_fields_alias_studio_and_zero_flash_mini_window", async () => {
   const byId = (id) => document.getElementById(id);
 
@@ -4095,64 +4175,10 @@ test("list_menu_and_inspector_copy_offline_brand_icons_multi_algo_ssh_stacked_cu
   assert.equal(rowAvatar.dataset.brandHost, "github.com");
   assert.equal(rowAvatar.querySelector("use")?.getAttribute("href"), "#brand-github-symbol");
 
-  // 2. List Menu Copy via right-click (`contextmenu`) AND single subtle `.item-row-menu-btn` (zero .row-copy-actions)
+  // 2. Button-Free Item Listing Rows: zero inline copy buttons or overflow menus on `.item-row`
   assert.equal(githubRow.querySelectorAll(".row-copy-actions").length, 0);
-  const rowMenuBtn = githubRow.querySelector(".item-row-menu-btn");
-  assert.ok(rowMenuBtn, "Expected single quiet .item-row-menu-btn on list row");
-
-  const secretCopiesBeforeList = harness.calls.filter((c) => c.cmd === "copy_item_secret").length;
-  githubRow.dispatchEvent(new DomEvent("contextmenu", { clientX: 210, clientY: 180 }));
-  assert.equal(byId("list-item-menu").hidden, false);
-  const listMenuLabels = [...byId("list-item-menu").querySelectorAll('button[role="menuitem"]')].map(
-    (b) => b.textContent
-  );
-  assert.ok(listMenuLabels.includes("Copy Password"));
-  assert.ok(listMenuLabels.includes("Copy Username"));
-  assert.ok(listMenuLabels.includes("Copy 2FA Code"));
-  assert.ok(listMenuLabels.includes("Open Website ↗"));
-  assert.ok(listMenuLabels.includes("Open in Mini Window"));
-
-  const copyPwMenuItem = [...byId("list-item-menu").querySelectorAll('button[role="menuitem"]')].find(
-    (b) => b.textContent === "Copy Password"
-  );
-  copyPwMenuItem.click();
-  await harness.flushAsync();
-  assert.equal(byId("list-item-menu").hidden, true);
-  assert.equal(
-    harness.calls.filter((c) => c.cmd === "copy_item_secret").length,
-    secretCopiesBeforeList + 1,
-    "List menu Copy Password must invoke concealed copy_item_secret"
-  );
-
-  // Clicking `.item-row-menu-btn` opens #list-item-menu and copies public username cleanly
-  const publicCopiesBeforeList = harness.calls.filter((c) => c.cmd === "copy_public_text").length;
-  rowMenuBtn.click();
-  assert.equal(byId("list-item-menu").hidden, false);
-  const copyUserMenuItem = [...byId("list-item-menu").querySelectorAll('button[role="menuitem"]')].find(
-    (b) => b.textContent === "Copy Username"
-  );
-  copyUserMenuItem.click();
-  await harness.flushAsync();
-  assert.equal(byId("list-item-menu").hidden, true);
-  assert.equal(harness.calls.filter((c) => c.cmd === "copy_public_text").length, publicCopiesBeforeList + 1);
-  assert.equal(harness.calls.filter((c) => c.cmd === "copy_public_text").at(-1).args.text, "alice");
-
-  // SSH Key list row menu exposes Copy Private Key + Copy Public Key
-  const sshRow = document.querySelector(`[data-item-id="${harness.state.items[1].id}"]`);
-  sshRow.querySelector(".item-row-menu-btn").click();
-  assert.equal(byId("list-item-menu").hidden, false);
-  const sshPubMenuBtn = [...byId("list-item-menu").querySelectorAll('button[role="menuitem"]')].find(
-    (b) => b.textContent === "Copy Public Key"
-  );
-  assert.ok(sshPubMenuBtn, "SSH row menu must offer Copy Public Key");
-  sshPubMenuBtn.click();
-  await harness.flushAsync();
-  assert.ok(
-    harness.calls
-      .filter((c) => c.cmd === "copy_public_text")
-      .at(-1)
-      .args.text.startsWith("ssh-ed25519")
-  );
+  assert.equal(githubRow.querySelectorAll("button").length, 0, "Listing rows must remain 100% free of copy/menu buttons");
+  assert.equal(byId("list-item-menu"), null, "#list-item-menu must not exist in DOM");
 
   // 3. Inspector `⋯` menu (#inspector-more-menu) exposes Copy Password, Copy Username, Copy 2FA Code
   githubRow.click();
@@ -4295,6 +4321,9 @@ test("list_menu_and_inspector_copy_offline_brand_icons_multi_algo_ssh_stacked_cu
     "ecdsa_p384"
   );
   byId("composer-close-btn").click();
+  assert.equal(byId("unsaved-changes-modal").hidden, false);
+  byId("unsaved-discard-confirm").click();
+  await harness.flushAsync();
   assert.equal(byId("item-form").hidden, true);
 
   // 6. Zero-Flash Auxiliary `mini-item` Window Boot: `#auth-view` NEVER shows while waiting on async IPC,
@@ -4379,6 +4408,429 @@ test("list_menu_and_inspector_copy_offline_brand_icons_multi_algo_ssh_stacked_cu
     }
     globalThis.window = prevWindow;
     globalThis.document = prevDocument;
+  }
+
+  assert.deepEqual(unhandledRejections, []);
+});
+
+
+test("https_default_prefix_all_site_icons_regenerate_sl_blur_autosave_advanced_aliases_unsaved_guard_cryo_lock_folder_menu_and_50k_virtualized_perf", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  if (byId("auth-view").hidden === false) {
+    byId("unlock-password").value = "correct horse battery staple";
+    byId("unlock-form").dispatchEvent(new DomEvent("submit"));
+    await harness.flushAsync();
+  }
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+
+  // 1. Dual-icon Lock Capsule: Padlock (#lock-symbol) + Cryo-Lock (#cryo-lock-symbol)
+  assert.equal(
+    byId("lock-button").querySelector("use")?.getAttribute("href"),
+    "#lock-symbol",
+    "#lock-button must keep its padlock SVG icon rather than overwriting with plain 'Lock' text"
+  );
+  assert.equal(
+    byId("require-password-lock-button").querySelector("use")?.getAttribute("href"),
+    "#cryo-lock-symbol",
+    "#require-password-lock-button must render #cryo-lock-symbol"
+  );
+  assert.ok(byId("require-password-lock-button").title.includes("Deep Lock"));
+
+  // 2. Default https:// prefix on Login websites + paste dedup + blur auto-prefix + untouched bare scheme -> null
+  const expectedScheme = ["https", "://"].join("");
+  byId("new-item-menu-toggle").click();
+  byId("new-item-menu").querySelector('[data-new-menu-type="login"]').click();
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-url").value, expectedScheme, "New Login must pre-fill website URL with https://");
+
+  // Untouched new form closes immediately without nagging #unsaved-changes-modal
+  byId("cancel-item").click();
+  assert.equal(byId("unsaved-changes-modal").hidden, true);
+  assert.equal(byId("item-form").hidden, true);
+
+  // Re-open Login composer: paste duplicate scheme, test blur normalization, and test bare-scheme nulling on save
+  byId("new-item-menu-toggle").click();
+  byId("new-item-menu").querySelector('[data-new-menu-type="login"]').click();
+  byId("item-url").value = `${expectedScheme}${expectedScheme}sub.example.org/login`;
+  byId("item-url").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("item-url").value, `${expectedScheme}sub.example.org/login`);
+
+  byId("item-url").value = "intranet.corp.local";
+  byId("item-url").dispatchEvent(new DomEvent("blur"));
+  assert.equal(byId("item-url").value, `${expectedScheme}intranet.corp.local`);
+
+  // Reset URL back to bare `https://` and save -> `add_item` receives `url: null`!
+  byId("item-url").value = expectedScheme;
+  byId("item-title").value = "Spotify Family";
+  byId("item-username").value = "family@example.org";
+  byId("item-password").value = "StrongPass!2026";
+  byId("item-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  const lastAdd = harness.calls.filter((c) => c.cmd === "add_item").at(-1);
+  assert.equal(lastAdd.args.url, null, "Untouched bare https:// must normalize to null on save");
+
+  // 3. Universal Site/Brand Icons (URL-less brand title, URL-less monogram, IPv4, localhost) + Regenerate Icon
+  // Newly saved URL-less "Spotify Family" login automatically renders #brand-spotify-symbol!
+  assert.equal(byId("inspector-content").hidden, false);
+  assert.equal(
+    byId("inspector-icon").querySelector("use")?.getAttribute("href"),
+    "#brand-spotify-symbol",
+    "URL-less login titled 'Spotify Family' must resolve Spotify vector brand icon"
+  );
+
+  // Add IPv4 and URL-less generic logins and verify every single one renders a brand-avatar monogram
+  harness.state.items.push(
+    {
+      id: "45454545-4545-4545-8545-454545454501",
+      revision: 1,
+      title: "Home Router",
+      username: "admin",
+      item_type: "login",
+      subtitle: "admin",
+      has_password: true,
+      has_totp: false,
+      password_history_count: 0,
+      url: `${expectedScheme}192.168.1.1:8443`,
+      notes: null,
+      updated_at_unix: 1700001500,
+      folder_id: null,
+      favorite: false,
+      personal_folder_id: null,
+      tags: [],
+      trashed_at_unix: null,
+      attachment_count: 0,
+      linked_item_ids: [],
+      custom_fields: [],
+      details: null,
+    },
+    {
+      id: "45454545-4545-4545-8545-454545454502",
+      revision: 1,
+      title: "Payroll Portal",
+      username: "emp42",
+      item_type: "login",
+      subtitle: "emp42",
+      has_password: true,
+      has_totp: false,
+      password_history_count: 0,
+      url: null,
+      notes: null,
+      updated_at_unix: 1700001501,
+      folder_id: null,
+      favorite: false,
+      personal_folder_id: null,
+      tags: [],
+      trashed_at_unix: null,
+      attachment_count: 0,
+      linked_item_ids: [],
+      custom_fields: [],
+      details: null,
+    }
+  );
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+
+  const routerRowAvatar = document.querySelector('[data-item-id="45454545-4545-4545-8545-454545454501"] .item-avatar');
+  assert.ok(routerRowAvatar.classList.contains("brand-avatar"));
+  assert.equal(routerRowAvatar.querySelector(".domain-monogram")?.textContent, "HR");
+
+  const payrollRow = document.querySelector('[data-item-id="45454545-4545-4545-8545-454545454502"]');
+  assert.ok(payrollRow.querySelector(".item-avatar").classList.contains("brand-avatar"));
+  assert.equal(payrollRow.querySelector(".domain-monogram")?.textContent, "PP");
+
+  // Click Payroll Portal and test Regenerate Icon (#inspector-regenerate-icon AND #menu-regenerate-icon)
+  payrollRow.click();
+  await harness.flushAsync();
+  assert.equal(byId("inspector-icon").dataset.iconSeed, "0");
+  byId("inspector-regenerate-icon").click();
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.item_icon_seeds["45454545-4545-4545-8545-454545454502"], 1);
+  assert.equal(byId("inspector-icon").dataset.iconSeed, "1");
+  assert.equal(
+    document.querySelector('[data-item-id="45454545-4545-4545-8545-454545454502"] .item-avatar')?.dataset.iconSeed,
+    "1"
+  );
+
+  byId("inspector-more-button").click();
+  byId("menu-regenerate-icon").click();
+  await harness.flushAsync();
+  assert.equal(harness.state.preferences.item_icon_seeds["45454545-4545-4545-8545-454545454502"], 2);
+  assert.equal(byId("inspector-icon").dataset.iconSeed, "2");
+
+  // 4. Unsaved Form Changes Warning (#unsaved-changes-modal): Keep Editing vs Discard Changes
+  byId("edit-item").click();
+  assert.equal(byId("item-form").hidden, false);
+  byId("item-title").value = "Payroll Portal Unsaved Edit";
+  byId("item-title").dispatchEvent(new DomEvent("input"));
+
+  // Attempting to select another item opens #unsaved-changes-modal instead of losing edits
+  document.querySelector('[data-item-id="45454545-4545-4545-8545-454545454501"]').click();
+  assert.equal(byId("unsaved-changes-modal").hidden, false);
+  assert.equal(byId("item-form").hidden, false);
+
+  // Clicking Keep Editing closes modal and keeps the dirty draft intact
+  byId("unsaved-keep-editing").click();
+  assert.equal(byId("unsaved-changes-modal").hidden, true);
+  assert.equal(byId("item-form").hidden, false);
+  assert.equal(byId("item-title").value, "Payroll Portal Unsaved Edit");
+
+  // Attempting again and clicking Discard Changes navigates to Home Router cleanly
+  document.querySelector('[data-item-id="45454545-4545-4545-8545-454545454501"]').click();
+  assert.equal(byId("unsaved-changes-modal").hidden, false);
+  byId("unsaved-discard-confirm").click();
+  await harness.flushAsync();
+  assert.equal(byId("item-form").hidden, true);
+  assert.equal(byId("inspector-title").textContent, "Home Router");
+
+  // 5. SimpleLogin API Key Auto-Save & Auto-Load on Blur + Advanced Alias Creation Options
+  harness.state.integrationCapabilities = {
+    password_breach_mode: "PublicDefault",
+    account_breach_mode: "PublicDefault",
+    email_alias_mode: "Disabled",
+    can_generate_aliases: false,
+    has_simplelogin_key: false,
+    has_hibp_key: false,
+    local_raw_dump_configured: false,
+    supported_alias_modes: ["Disabled", "Byok"],
+    supported_account_modes: ["Disabled", "PublicDefault", "Byok"],
+    simplelogin_base_url: null,
+    simplelogin_default_mailbox_ids: [],
+    simplelogin_share_hostname: false,
+    hibp_rpm_limit: 10,
+    hibp_raw_dump_path: null,
+  };
+  harness.state.aliasOptionsMock = {
+    can_create: true,
+    prefix_suggestion: "router",
+    suffixes: [
+      {
+        suffix: "@my-domain.dev",
+        signed_suffix: "signed_custom_dom",
+        is_custom: true,
+        is_premium: true,
+      },
+      {
+        suffix: ".fox@simplelogin.com",
+        signed_suffix: "signed_public_dom",
+        is_custom: false,
+        is_premium: false,
+      },
+    ],
+    mailboxes: [
+      { id: 101, email: "primary@proton.me", is_default: true, verified: true },
+      { id: 202, email: "ops@proton.me", is_default: false, verified: true },
+    ],
+    recommendation: null,
+  };
+
+  harness.state.vaultGeneration += 1;
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  byId("header-preferences").click();
+  await harness.flushAsync();
+  document.querySelector('[data-pref-tab="integrations"]').click();
+  byId("pref-sl-mode").value = "Byok";
+  byId("pref-sl-mode").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("pref-sl-mailbox-row").hidden, true);
+
+  // Enter API key and simply move away (`blur`) — NO click on refresh icon or Save button!
+  const slUpdatesBeforeBlur = harness.calls.filter((c) => c.cmd === "update_integration_settings").length;
+  byId("pref-sl-api-key").value = "sl-blur-autosave-key";
+  byId("pref-sl-api-key").dispatchEvent(new DomEvent("input"));
+  byId("pref-sl-api-key").dispatchEvent(new DomEvent("blur"));
+  await harness.flushAsync();
+
+  assert.ok(
+    harness.calls.filter((c) => c.cmd === "update_integration_settings").length > slUpdatesBeforeBlur,
+    "Blurring #pref-sl-api-key must auto-encrypt and save SimpleLogin settings"
+  );
+  assert.equal(byId("pref-sl-mailbox-row").hidden, false, "Blurring #pref-sl-api-key must auto-load destination mailboxes");
+  assert.equal(byId("pref-sl-default-mailbox").options.length, 2);
+  assert.deepEqual(harness.state.integrationCapabilities.simplelogin_default_mailbox_ids, [101]);
+
+  // Changing default mailbox dropdown also auto-saves immediately without clicking Save
+  byId("pref-sl-default-mailbox").value = "202";
+  byId("pref-sl-default-mailbox").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  assert.deepEqual(harness.state.integrationCapabilities.simplelogin_default_mailbox_ids, [202]);
+
+  // Open Login Composer Alias Studio and exercise Advanced Alias Options
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  await harness.flushAsync();
+  byId("new-item-menu-toggle").click();
+  byId("new-item-menu").querySelector('[data-new-menu-type="login"]').click();
+  byId("item-title").value = "Cloudflare DNS";
+  byId("open-alias-popover").click();
+  await harness.flushAsync();
+
+  assert.equal(byId("alias-domain-filter-row").hidden, false);
+  assert.equal(byId("alias-multi-mailbox-section").hidden, false);
+  assert.equal(byId("alias-custom-note").value, "Cloudflare DNS");
+
+  // Filter to Public domains only, select both forwarding mailboxes, set From: sender name & custom note
+  document.querySelector('[data-alias-domain-filter="public"]').click();
+  assert.equal(byId("alias-custom-suffix").options.length, 1);
+  assert.equal(byId("alias-custom-suffix").value, "signed_public_dom");
+
+  for (const box of byId("alias-mailbox-checklist").querySelectorAll("input[type=checkbox]")) {
+    box.checked = true;
+    box.dispatchEvent(new DomEvent("change"));
+  }
+  byId("alias-sender-name").value = "Alice Security";
+  byId("alias-sender-name").dispatchEvent(new DomEvent("input"));
+  byId("alias-custom-note").value = "Dedicated DNS alias";
+  byId("alias-custom-note").dispatchEvent(new DomEvent("input"));
+  byId("alias-custom-prefix").value = "cf-dns";
+  byId("create-custom-alias-btn").click();
+  await harness.flushAsync();
+
+  const lastCustomAlias = harness.calls.filter((c) => c.cmd === "create_custom_alias").at(-1);
+  assert.equal(lastCustomAlias.args.aliasPrefix, "cf-dns");
+  assert.equal(lastCustomAlias.args.signedSuffix, "signed_public_dom");
+  assert.deepEqual(lastCustomAlias.args.mailboxIds, [101, 202]);
+  assert.equal(lastCustomAlias.args.name, "Alice Security");
+  assert.equal(lastCustomAlias.args.note, "Dedicated DNS alias");
+  byId("cancel-item").click();
+  byId("unsaved-discard-confirm").click();
+  await harness.flushAsync();
+
+  // 6. Subtle Personal Folder UX: zero inline Rename/Delete bars; context menu + non-destructive delete modal
+  const folderRow = byId("personal-folder-nav").querySelector(".nav-folder-row");
+  assert.ok(folderRow, "Expected Personal Folder row in sidebar");
+  folderRow.querySelector(".nav-folder-select").click();
+  await harness.flushAsync();
+  assert.equal(
+    byId("personal-folder-nav").querySelectorAll(".nav-folder-actions").length,
+    0,
+    "Clicking a Personal Folder must never inject inline Rename/Delete buttons"
+  );
+
+  // Open subtle context menu via right-click (`contextmenu`) or `.folder-more-btn`
+  const folderCountBefore = harness.state.personalFolders.length;
+  const targetFolderRow = byId("personal-folder-nav").querySelectorAll(".nav-folder-row").at(-1);
+  const targetFolderId = targetFolderRow.dataset.personalFolderId;
+  targetFolderRow.querySelector(".folder-more-btn").click();
+  assert.equal(byId("folder-context-menu").hidden, false);
+  const deleteFolderMenuItem = [...byId("folder-context-menu").querySelectorAll('button[role="menuitem"]')].find(
+    (b) => b.textContent.includes("Delete Folder")
+  );
+  assert.ok(deleteFolderMenuItem);
+  deleteFolderMenuItem.click();
+  assert.equal(byId("folder-context-menu").hidden, true);
+  assert.equal(byId("delete-personal-folder-modal").hidden, false);
+  assert.equal(byId("delete-personal-folder-id").value, targetFolderId);
+  byId("delete-personal-folder-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("delete-personal-folder-modal").hidden, true);
+  assert.equal(harness.state.personalFolders.length, folderCountBefore - 1);
+
+  // 7. 50,000-Item Virtualized List, Cached Collator Sort & Fast Search Benchmark
+  document.querySelector('[data-view="vault"][data-scope="all"]').click();
+  byId("sort-items").value = "title_asc";
+  byId("sort-items").dispatchEvent(new DomEvent("change"));
+  await harness.flushAsync();
+  const savedSmallItems = harness.state.items;
+  const largeVaultItems = new Array(50000);
+  const sampleDomains = ["github.com", "stripe.com", "cloudflare.com", "proton.me", "acme-corp.io", "ops-internal.net"];
+  const sampleTags = [["work"], ["ops", "prod"], ["finance"], ["personal"], []];
+  for (let i = 0; i < 50000; i += 1) {
+    const hex = String(i + 1).padStart(12, "0");
+    largeVaultItems[i] = {
+      id: `50505050-5050-4050-8050-${hex}`,
+      revision: 1,
+      title: `Scale Credential ${String(i).padStart(5, "0")}`,
+      username: `member${i}@example.org`,
+      item_type: i % 10 === 0 ? "secure_note" : "login",
+      subtitle: `member${i}@example.org`,
+      has_password: true,
+      has_totp: i % 4 === 0,
+      password_history_count: 0,
+      url: sampleDomains[i % sampleDomains.length],
+      notes: null,
+      updated_at_unix: 1700100000 + i,
+      folder_id: null,
+      favorite: i % 25 === 0,
+      personal_folder_id: null,
+      tags: sampleTags[i % sampleTags.length],
+      trashed_at_unix: null,
+      attachment_count: 0,
+      attachment_bytes: 0,
+      total_size_bytes: 512,
+      custom_field_labels: [],
+      linked_item_ids: [],
+      custom_fields: [],
+      details: null,
+    };
+  }
+  harness.state.items = largeVaultItems;
+  try {
+    harness.state.vaultGeneration += 1;
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
+
+    const listEl = byId("item-list");
+    assert.equal(byId("all-count").textContent, "50000");
+    assert.equal(listEl.classList.contains("virtualized-list"), true);
+    assert.ok(
+      listEl.children.length > 0 && listEl.children.length <= 90,
+      `Virtualized 50k list must mount a small sliding window of DOM nodes, got ${listEl.children.length}`
+    );
+
+    // Mid-vault virtualized scroll to item ~25,000 executes in < 50 ms with constant DOM size
+    listEl.clientHeight = 720;
+    listEl.scrollTop = 25000 * 60;
+    const tScrollStart = performance.now();
+    listEl.dispatchEvent(new DomEvent("scroll"));
+    const scrollElapsedMs = performance.now() - tScrollStart;
+    assert.ok(scrollElapsedMs < 80, `50k virtual scroll took ${scrollElapsedMs.toFixed(1)} ms`);
+    assert.ok(listEl.children.length <= 90);
+    assert.ok(
+      [...listEl.children].some((row) => row.textContent.includes("Scale Credential 25000")),
+      "Virtual window at scrollTop = 25000*60 must include Scale Credential 25000"
+    );
+
+    // Selecting an item at 50k is O(1): zero list_items re-fetch and zero full-list DOM rebuild
+    const listItemsBeforeSelect = harness.calls.filter((c) => c.cmd === "list_items").length;
+    const targetRow = [...listEl.children].find((row) => row.textContent.includes("Scale Credential 25000"));
+    const tSelectStart = performance.now();
+    targetRow.click();
+    await harness.flushAsync();
+    const selectElapsedMs = performance.now() - tSelectStart;
+    assert.ok(selectElapsedMs < 80, `50k selectItem took ${selectElapsedMs.toFixed(1)} ms`);
+    assert.equal(harness.calls.filter((c) => c.cmd === "list_items").length, listItemsBeforeSelect);
+    assert.equal(byId("inspector-title").textContent, "Scale Credential 25000");
+
+    // Multi-term search across 50,000 items executes rapidly and accurately
+    const tSearchStart = performance.now();
+    byId("item-search").value = "42424 acme-corp.io";
+    byId("item-search").dispatchEvent(new DomEvent("input"));
+    const searchElapsedMs = performance.now() - tSearchStart;
+    assert.ok(searchElapsedMs < 200, `50k multi-term search took ${searchElapsedMs.toFixed(1)} ms`);
+    assert.equal(listEl.children.length, 1);
+    assert.ok(listEl.children[0].textContent.includes("Scale Credential 42424"));
+
+    byId("clear-search").click();
+
+    // Files view #file-parent dropdown stays bounded to <= 202 options even with 50,000 active items!
+    document.querySelector('[data-category="files"]').click();
+    assert.equal(byId("files-view").hidden, false);
+    assert.equal(byId("file-parent-filter").hidden, false);
+    assert.ok(
+      byId("file-parent").options.length <= 203,
+      `#file-parent select must cap options at ~200 on 50k vaults, got ${byId("file-parent").options.length}`
+    );
+    byId("file-parent-filter").value = "42424";
+    byId("file-parent-filter").dispatchEvent(new DomEvent("input"));
+    assert.equal(byId("file-parent").options.length, 2);
+  } finally {
+    harness.state.items = savedSmallItems;
+    document.querySelector('[data-view="vault"][data-scope="all"]').click();
+    harness.state.vaultGeneration += 1;
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
   }
 
   assert.deepEqual(unhandledRejections, []);

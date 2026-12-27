@@ -1640,32 +1640,18 @@ fn process_request_inner(
                     .filter(|summary| {
                         folder_id.is_none_or(|folder| summary.folder_id == Some(folder))
                     })
-                    .map(|summary| ItemSummaryView {
-                        id: summary.id,
-                        revision: summary.revision,
-                        title: summary.title.clone(),
-                        username: summary.username.clone(),
-                        item_type: summary.item_type,
-                        subtitle: summary.subtitle.clone(),
-                        has_totp: summary.has_totp,
-                        has_password: summary.has_password,
-                        favorite: summary.favorite,
-                        personal_folder_id: summary.personal_folder_id,
-                        tags: summary.tags.clone(),
-                        url: summary.url.clone(),
-                        updated_at_unix: summary.updated_at_unix,
-                        folder_id: summary.folder_id,
-                        attachment_count: summary.attachment_count,
-                        attachment_bytes: summary.attachment_bytes,
-                        total_size_bytes: summary.total_size_bytes,
-                        expires_at_unix: summary.expires_at_unix,
-                        custom_field_labels: summary.custom_field_labels.clone(),
-                        trashed_at_unix: summary.trashed_at_unix,
-                        linked_item_ids: summary.linked_item_ids.clone(),
-                    })
+                    .map(item_summary_to_view)
                     .collect())
             })?;
             Ok(DaemonResponse::Items { items })
+        }
+        DaemonRequest::GetItemSummary { id } => {
+            let item = lock_session(inner)?.with_vault(now, |vault| {
+                Ok(item_summary_to_view(vault.get_item_summary(&id)?))
+            })?;
+            Ok(DaemonResponse::ItemSummary {
+                item: Box::new(item),
+            })
         }
         DaemonRequest::GetItem { id, reveal } => {
             let project_record = |record: VaultRecord| -> Result<ItemView, VaultError> {
@@ -2645,6 +2631,7 @@ fn process_request_inner(
             ref signed_suffix,
             ref mailbox_ids,
             ref note,
+            ref name,
         } => {
             let settings = lock_session(inner)?.with_vault(now, Vault::integration_settings)?;
             let created = execute_create_custom_alias(
@@ -2654,6 +2641,7 @@ fn process_request_inner(
                 signed_suffix.clone(),
                 mailbox_ids.clone(),
                 note.clone(),
+                name.clone(),
             )?;
             drop(settings);
             Ok(DaemonResponse::AliasCreated { created })
@@ -2728,6 +2716,32 @@ fn self_heal_profile_channel(inner: &ServerInner, profile_id: Uuid, actual_chann
     {
         registry.update_channel(&profile_id, actual_channel.to_owned());
         let _ = registry.save(&inner.state_dir);
+    }
+}
+
+fn item_summary_to_view(mut summary: coyote_vault_core::storage::ItemSummary) -> ItemSummaryView {
+    ItemSummaryView {
+        id: summary.id,
+        revision: summary.revision,
+        title: std::mem::take(&mut summary.title),
+        username: std::mem::take(&mut summary.username),
+        item_type: summary.item_type,
+        subtitle: std::mem::take(&mut summary.subtitle),
+        has_totp: summary.has_totp,
+        has_password: summary.has_password,
+        favorite: summary.favorite,
+        personal_folder_id: summary.personal_folder_id,
+        tags: std::mem::take(&mut summary.tags),
+        url: summary.url.take(),
+        updated_at_unix: summary.updated_at_unix,
+        folder_id: summary.folder_id,
+        attachment_count: summary.attachment_count,
+        attachment_bytes: summary.attachment_bytes,
+        total_size_bytes: summary.total_size_bytes,
+        expires_at_unix: summary.expires_at_unix,
+        custom_field_labels: std::mem::take(&mut summary.custom_field_labels),
+        trashed_at_unix: summary.trashed_at_unix,
+        linked_item_ids: std::mem::take(&mut summary.linked_item_ids),
     }
 }
 

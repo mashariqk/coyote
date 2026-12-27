@@ -553,6 +553,7 @@ pub fn execute_create_custom_alias(
     signed_suffix: String,
     mailbox_ids: Vec<u64>,
     note: Option<String>,
+    name: Option<String>,
 ) -> Result<CreatedAlias, VaultError> {
     let provider = registry
         .alias_provider(settings)
@@ -567,6 +568,7 @@ pub fn execute_create_custom_alias(
         signed_suffix,
         mailbox_ids: effective_mailboxes,
         note,
+        name,
     };
     provider.create_custom(&req).map_err(map_integration_error)
 }

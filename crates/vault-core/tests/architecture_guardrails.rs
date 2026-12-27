@@ -597,6 +597,15 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(core_storage_source.contains("PRAGMA checkpoint_fullfsync = ON;"));
     assert!(core_storage_source.contains("pub fn prepare_recovery_kit_rotation("));
     assert!(core_storage_source.contains("pub fn commit_recovery_kit_rotation("));
+    assert!(core_storage_source.contains("pub fn get_item_summary("));
+    let core_envelope_source =
+        fs::read_to_string(root.join("crates/vault-core/src/envelope.rs")).unwrap();
+    assert!(core_envelope_source.contains("pub fn decrypt_record_with_scratch("));
+    let readme_source = fs::read_to_string(root.join("README.md")).unwrap();
+    assert!(
+        readme_source.contains("In today's era of agentic coding"),
+        "README.md must retain the original agentic-coding motivation section"
+    );
     let core_crypto_source =
         fs::read_to_string(root.join("crates/vault-core/src/crypto.rs")).unwrap();
     assert!(core_crypto_source.contains("pub struct VaultRuntimeIndex"));
@@ -777,21 +786,46 @@ fn test_frontend_module_structure_and_consumer_features() {
         "preview_system_chime",
         "reveal_auxiliary_window",
         "markAuxiliaryWindowReady",
-        "openListItemMenu",
         "resolveWebsiteBrand",
+        "regenerateCurrentItemIcon",
+        "renderVirtualItemWindow",
+        "ensureCachedSortOrder",
+        "get_item_summary",
+        "guardUnsavedItemDraft",
+        "openFolderContextMenu",
+        "autoSaveSimpleLoginSettings",
+        "syncLockControlTooltips",
+        "normalizeWebsiteUrlForSave",
         "syncSshAlgorithmLabel",
     ] {
         assert!(app.contains(feature), "missing frontend feature: {feature}");
     }
+    for forbidden_list_copy in [
+        "rowCopyActions",
+        "openListItemMenu",
+        "closeListItemMenu",
+        "item-row-menu-btn",
+    ] {
+        assert!(
+            !app.contains(forbidden_list_copy),
+            "item listing rows must remain free of copy controls/menus: {forbidden_list_copy}"
+        );
+    }
     assert!(
-        !app.contains("rowCopyActions"),
-        "item rows must not render hover quick-copy buttons"
+        !html.contains("list-item-menu"),
+        "index.html must not render list-item-menu"
     );
     let styles = fs::read_to_string(ui.join("styles.css")).unwrap();
-    assert!(
-        !styles.contains(".row-copy-actions"),
-        "styles.css must not retain .row-copy-actions"
-    );
+    for forbidden_style in [
+        ".row-copy-actions",
+        ".item-row-menu-btn",
+        ".nav-folder-actions",
+    ] {
+        assert!(
+            !styles.contains(forbidden_style),
+            "styles.css must not retain {forbidden_style}"
+        );
+    }
     for forbidden_sl_placeholder in ["Provider default mailbox", "Load Mailboxes"] {
         assert!(
             !html.contains(forbidden_sl_placeholder) && !app.contains(forbidden_sl_placeholder),
@@ -850,7 +884,15 @@ fn test_frontend_module_structure_and_consumer_features() {
         "pref-activity-chime",
         "preview-activity-chime",
         "header-workspace-tools",
-        "list-item-menu",
+        "cryo-lock-symbol",
+        "inspector-regenerate-icon",
+        "menu-regenerate-icon",
+        "alias-advanced-options",
+        "alias-sender-name",
+        "alias-mailbox-checklist",
+        "folder-context-menu",
+        "delete-personal-folder-modal",
+        "unsaved-changes-modal",
         "menu-copy-primary",
         "ssh-algorithm",
         "composer-credentials-card",

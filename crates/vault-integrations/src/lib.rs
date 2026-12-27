@@ -173,6 +173,8 @@ pub struct CustomAliasRequest {
     pub signed_suffix: String,
     pub mailbox_ids: Vec<u64>,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Newly created email alias returned by an [`EmailAliasProvider`].

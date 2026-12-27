@@ -207,6 +207,35 @@ pub fn xchacha_open_in_place(
     Ok(buffer)
 }
 
+/// Decrypts and authenticates raw `XChaCha20-Poly1305` `ciphertext` in-place inside a reusable
+/// [`Zeroizing`] `scratch` buffer, scrubbing `scratch` on failure so bulk metadata scans avoid
+/// per-row heap allocations.
+pub fn xchacha_open_into_scratch(
+    subkey: &LockedKey,
+    nonce: &[u8; XCHACHA_NONCE_BYTES],
+    ciphertext: &[u8],
+    aad: &[u8],
+    scratch: &mut Zeroizing<Vec<u8>>,
+) -> Result<(), VaultError> {
+    scratch.as_mut_slice().zeroize();
+    scratch.clear();
+    if ciphertext.len() < POLY1305_TAG_BYTES {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(subkey.expose())
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    scratch.extend_from_slice(ciphertext);
+    if cipher
+        .decrypt_in_place(&XNonce::from(*nonce), aad, &mut **scratch)
+        .is_err()
+    {
+        scratch.as_mut_slice().zeroize();
+        scratch.clear();
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(())
+}
+
 /// Argon2id (`V0x13`) cost parameters and 128-bit per-slot random salt.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

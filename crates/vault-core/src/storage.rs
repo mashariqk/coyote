@@ -50,8 +50,8 @@ use crate::{
         CustomFieldKind, INTEGRATION_SETTINGS_RECORD_ID, INTEGRATION_SETTINGS_ROW_KEY,
         IntegrationSettingsRecord, ItemType, MAX_RECORD_CIPHERTEXT_BYTES,
         MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES, PasswordHistoryEntry, RecordKind, VaultRecord,
-        canonical_record_row_id, decrypt_record, encrypt_record, generate_chaff_record,
-        normalize_password_history, unpad_payload,
+        canonical_record_row_id, decrypt_record, decrypt_record_with_scratch, encrypt_record,
+        generate_chaff_record, normalize_password_history, unpad_payload,
     },
     files::{
         BLOCK_BUCKET_QUANTUM, BlocksManifest, DecryptedFile, FILE_BLOCK_CIPHERTEXT_BYTES, FileMeta,
@@ -1527,6 +1527,61 @@ impl Vault {
             record.personal_folder_id = None;
         }
         Ok(record)
+    }
+
+    /// Projects a single item's non-secret [`ItemSummary`] in `O(1)` via a primary-key SQLite point
+    /// read plus `runtime_index` folder/attachment metadata without decrypting the rest of the vault.
+    pub fn get_item_summary(&self, id: &Uuid) -> Result<ItemSummary, VaultError> {
+        self.ensure_pool_verified()?;
+        let mut record = read_record_row(&self.conn, &self.subkeys.record_key, id)?;
+        if record.kind != RecordKind::Real {
+            record.zeroize();
+            return Err(VaultError::ItemNotFound(*id));
+        }
+        let (effective_personal_folder_id, attached_file_ids) = {
+            let index = self.runtime_index.borrow();
+            let folder = record
+                .personal_folder_id
+                .filter(|folder_id| index.personal_folder_ids.contains(folder_id));
+            let files: Vec<Uuid> = index
+                .file_parents
+                .iter()
+                .filter_map(|(file_id, parent_id)| (*parent_id == Some(*id)).then_some(*file_id))
+                .collect();
+            (folder, files)
+        };
+        let item_is_trashed = record.trashed_at_unix.is_some();
+        let mut attached_count = 0usize;
+        let mut attached_bytes = 0u64;
+        for file_id in attached_file_ids {
+            if let Some(mut file_record) =
+                read_record_optional(&self.conn, &self.subkeys.record_key, &file_id)?
+            {
+                if file_record.kind == RecordKind::File {
+                    let byte_len = file_record
+                        .file
+                        .as_ref()
+                        .map_or(0, |meta| u64::from(meta.byte_len));
+                    let file_trashed = file_record.trashed_at_unix.is_some();
+                    if !item_is_trashed && !file_trashed {
+                        attached_count = attached_count.saturating_add(1);
+                        attached_bytes = attached_bytes.saturating_add(byte_len);
+                    } else if item_is_trashed {
+                        attached_bytes = attached_bytes.saturating_add(byte_len);
+                    }
+                }
+                file_record.zeroize();
+            }
+        }
+        let summary = build_item_summary(
+            *id,
+            &record,
+            effective_personal_folder_id,
+            attached_count,
+            attached_bytes,
+        );
+        record.zeroize();
+        Ok(summary)
     }
 
     pub fn generate_totp(&self, id: &Uuid) -> Result<crate::totp::TotpSnapshot, VaultError> {
@@ -5448,7 +5503,8 @@ type ScopedClockRefs<'a> = (
 
 fn parse_canonical_uuid(raw: &str) -> Result<Uuid, VaultError> {
     let parsed = Uuid::parse_str(raw).map_err(|_| VaultError::AuthenticationFailed)?;
-    if parsed.to_string() != raw {
+    let mut uuid_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+    if parsed.hyphenated().encode_lower(&mut uuid_buf) != raw {
         return Err(VaultError::AuthenticationFailed);
     }
     Ok(parsed)
@@ -5520,6 +5576,49 @@ fn verify_block_pool_partition(
     Ok(())
 }
 
+fn build_item_summary(
+    id: Uuid,
+    record: &VaultRecord,
+    effective_personal_folder_id: Option<Uuid>,
+    attachment_count: usize,
+    attachment_bytes: u64,
+) -> ItemSummary {
+    let record_bytes = record_logical_size_bytes(record);
+    ItemSummary {
+        id,
+        revision: record.revision,
+        title: record.title.clone(),
+        username: record.username.clone(),
+        item_type: record.item_type,
+        subtitle: record.subtitle(),
+        has_totp: record.totp.is_some(),
+        has_password: record_has_primary_secret(record),
+        favorite: record.favorite,
+        personal_folder_id: effective_personal_folder_id,
+        tags: record.tags.clone(),
+        url: record.url.clone(),
+        updated_at_unix: record.updated_at_unix,
+        trashed_at_unix: record.trashed_at_unix,
+        linked_item_ids: record
+            .custom_fields
+            .iter()
+            .filter(|field| field.kind == CustomFieldKind::ItemLink)
+            .filter_map(|field| Uuid::parse_str(&field.value).ok())
+            .collect(),
+        folder_id: record.folder_id,
+        attachment_count,
+        attachment_bytes,
+        total_size_bytes: record_bytes.saturating_add(attachment_bytes),
+        expires_at_unix: record_expires_at_unix(record),
+        custom_field_labels: record
+            .custom_fields
+            .iter()
+            .filter(|field| field.kind != CustomFieldKind::ItemLink)
+            .map(|field| field.label.clone())
+            .collect(),
+    }
+}
+
 fn scan_metadata(
     conn: &Connection,
     keys: VaultKeyRing<'_>,
@@ -5529,13 +5628,7 @@ fn scan_metadata(
 ) -> Result<MetadataScan, VaultError> {
     let mut statement =
         conn.prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-        ))
-    })?;
+    let mut rows = statement.query([])?;
     let mut output = MetadataScan {
         real: Vec::new(),
         files: Vec::new(),
@@ -5546,20 +5639,36 @@ fn scan_metadata(
         attachment_parents: Vec::new(),
         chaff: Vec::new(),
     };
-    let mut ids = std::collections::BTreeSet::new();
+    let mut ids = std::collections::HashSet::with_capacity(CHAFF_BUCKET_QUANTUM);
     let mut live_file_blocks = std::collections::BTreeSet::new();
-    let mut personal_folder_ids = std::collections::BTreeSet::new();
-    for row in rows {
-        let (raw_id, nonce, ciphertext) = row?;
-        let id = parse_record_row_id(&raw_id)?;
+    let mut personal_folder_ids = std::collections::HashSet::new();
+    let mut attachment_totals = std::collections::HashMap::<Uuid, (usize, u64, u64)>::new();
+    let mut scratch = Zeroizing::new(Vec::with_capacity(2048));
+    while let Some(row) = rows.next()? {
+        let raw_id = row
+            .get_ref(0)?
+            .as_str()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let nonce_slice = row
+            .get_ref(1)?
+            .as_bytes()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let ciphertext_slice = row
+            .get_ref(2)?
+            .as_bytes()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let id = parse_record_row_id(raw_id)?;
         if !ids.insert(id) {
             return Err(VaultError::AuthenticationFailed);
         }
-        let envelope = XChaChaEnvelope {
-            nonce: bytes_to_array(&nonce)?,
-            ciphertext,
-        };
-        let record = decrypt_record(keys.record(), &id, &envelope)?;
+        let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(nonce_slice)?;
+        let record = decrypt_record_with_scratch(
+            keys.record(),
+            &id,
+            &nonce,
+            ciphertext_slice,
+            &mut scratch,
+        )?;
         if let Some((personal_clock, folder_clocks)) = clocks.as_mut() {
             let max_hlc = record.max_hlc();
             if let Some(fid) = record.folder_id {
@@ -5589,11 +5698,19 @@ fn scan_metadata(
                 .file
                 .as_ref()
                 .map_or(0, |meta| u64::from(meta.byte_len));
-            output.attachment_parents.push((
-                parent_id,
-                record.trashed_at_unix.is_some(),
-                file_bytes,
-            ));
+            let file_trashed = record.trashed_at_unix.is_some();
+            output
+                .attachment_parents
+                .push((parent_id, file_trashed, file_bytes));
+            if let Some(pid) = parent_id {
+                let totals = attachment_totals.entry(pid).or_insert((0, 0, 0));
+                if !file_trashed {
+                    totals.0 = totals.0.saturating_add(1);
+                    totals.1 = totals.1.saturating_add(file_bytes);
+                } else {
+                    totals.2 = totals.2.saturating_add(file_bytes);
+                }
+            }
         }
         if record.kind == RecordKind::Tombstone {
             output
@@ -5601,40 +5718,13 @@ fn scan_metadata(
                 .push((id, record.updated_at_unix, record.hlc.wall_ms));
         }
         if record.kind == RecordKind::Real {
-            let record_bytes = record_logical_size_bytes(&record);
-            output.real.push(ItemSummary {
+            output.real.push(build_item_summary(
                 id,
-                revision: record.revision,
-                title: record.title.clone(),
-                username: record.username.clone(),
-                item_type: record.item_type,
-                subtitle: record.subtitle(),
-                has_totp: record.totp.is_some(),
-                has_password: record_has_primary_secret(&record),
-                favorite: record.favorite,
-                personal_folder_id: record.personal_folder_id,
-                tags: record.tags.clone(),
-                url: record.url.clone(),
-                updated_at_unix: record.updated_at_unix,
-                trashed_at_unix: record.trashed_at_unix,
-                linked_item_ids: record
-                    .custom_fields
-                    .iter()
-                    .filter(|field| field.kind == CustomFieldKind::ItemLink)
-                    .filter_map(|field| Uuid::parse_str(&field.value).ok())
-                    .collect(),
-                folder_id: record.folder_id,
-                attachment_count: 0,
-                attachment_bytes: 0,
-                total_size_bytes: record_bytes,
-                expires_at_unix: record_expires_at_unix(&record),
-                custom_field_labels: record
-                    .custom_fields
-                    .iter()
-                    .filter(|field| field.kind != CustomFieldKind::ItemLink)
-                    .map(|field| field.label.clone())
-                    .collect(),
-            });
+                &record,
+                record.personal_folder_id,
+                0,
+                0,
+            ));
         }
         if let Some(summary) = file_summary(id, &record) {
             output.files.push(summary);
@@ -5666,23 +5756,20 @@ fn scan_metadata(
         summary.personal_folder_id = summary
             .personal_folder_id
             .filter(|folder_id| personal_folder_ids.contains(folder_id));
-        let item_is_trashed = summary.trashed_at_unix.is_some();
-        let mut attached_count = 0usize;
-        let mut attached_bytes = 0u64;
-        for (parent, file_trashed, byte_len) in &output.attachment_parents {
-            if *parent != Some(summary.id) {
-                continue;
-            }
-            if !item_is_trashed && !file_trashed {
-                attached_count = attached_count.saturating_add(1);
-                attached_bytes = attached_bytes.saturating_add(*byte_len);
-            } else if item_is_trashed {
-                attached_bytes = attached_bytes.saturating_add(*byte_len);
+        if let Some(&(active_count, active_bytes, trashed_bytes)) =
+            attachment_totals.get(&summary.id)
+        {
+            if summary.trashed_at_unix.is_none() {
+                summary.attachment_count = active_count;
+                summary.attachment_bytes = active_bytes;
+                summary.total_size_bytes = summary.total_size_bytes.saturating_add(active_bytes);
+            } else {
+                let all_bytes = active_bytes.saturating_add(trashed_bytes);
+                summary.attachment_count = 0;
+                summary.attachment_bytes = all_bytes;
+                summary.total_size_bytes = summary.total_size_bytes.saturating_add(all_bytes);
             }
         }
-        summary.attachment_count = attached_count;
-        summary.attachment_bytes = attached_bytes;
-        summary.total_size_bytes = summary.total_size_bytes.saturating_add(attached_bytes);
     }
     if output.index.len() + output.chaff.len() == 0
         || !(output.index.len() + output.chaff.len()).is_multiple_of(CHAFF_BUCKET_QUANTUM)
@@ -8070,6 +8157,101 @@ mod tests {
                 target_slot_id: None,
             },
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn get_item_summary_matches_list_summaries_across_folders_attachments_and_trash()
+    -> Result<(), VaultError> {
+        let directory = tempfile::TempDir::new().map_err(VaultError::Io)?;
+        let path = directory.path().join("summary.vault");
+        let key = LockedKey::generate()?;
+        let master_password = SecretString::from("summary parity test");
+        let mut vault = Vault::init_with_enrollment(
+            &path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &master_password,
+                keyfile_factor: &key,
+                yubikey: None,
+                kdf_params: KdfParams::new_for_testing()?,
+            },
+        )?;
+        let folder_id = vault.create_personal_folder("Engineering")?;
+        let mut rec = VaultRecord {
+            kind: RecordKind::Real,
+            revision: 1,
+            title: "GitHub Enterprise".into(),
+            username: "ops@example.com".into(),
+            password: "correct-horse-battery-staple".into(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: vec![crate::envelope::CustomField {
+                label: "Environment".into(),
+                kind: CustomFieldKind::Text,
+                value: "production".into(),
+            }],
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: Some("https://github.com/org".into()),
+            notes: Some("Primary org login".into()),
+            updated_at_unix: 1_700_000_000,
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: Some(folder_id),
+            tags: vec!["ops".into(), "sso".into()],
+            trashed_at_unix: None,
+            hlc: HlcTimestamp::default(),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+        };
+        let item_a = vault.add_item(&rec)?;
+        rec.title = "Archived Token".into();
+        rec.personal_folder_id = None;
+        let item_b = vault.add_item(&rec)?;
+
+        let file_one = vault.add_file(NewFileInput {
+            filename: "recovery.txt".into(),
+            mime_type: "text/plain".into(),
+            bytes: b"one-two-three",
+            notes: None,
+            folder_id: None,
+            parent_id: Some(item_a),
+            updated_at_unix: 1_700_000_010,
+        })?;
+        let file_two = vault.add_file(NewFileInput {
+            filename: "trashed.txt".into(),
+            mime_type: "text/plain".into(),
+            bytes: b"four-five",
+            notes: None,
+            folder_id: None,
+            parent_id: Some(item_a),
+            updated_at_unix: 1_700_000_020,
+        })?;
+        let _ = vault.trash_file(&file_two)?;
+        let _ = vault.add_file(NewFileInput {
+            filename: "b-doc.txt".into(),
+            mime_type: "text/plain".into(),
+            bytes: b"attached-to-b",
+            notes: None,
+            folder_id: None,
+            parent_id: Some(item_b),
+            updated_at_unix: 1_700_000_030,
+        })?;
+        let _ = vault.trash_item(&item_b)?;
+
+        let listed = vault.list_summaries()?;
+        for expected in &listed {
+            let single = vault.get_item_summary(&expected.id)?;
+            assert_eq!(&single, expected);
+        }
+        assert!(matches!(
+            vault.get_item_summary(&file_one),
+            Err(VaultError::ItemNotFound(found)) if found == file_one
+        ));
         Ok(())
     }
 }

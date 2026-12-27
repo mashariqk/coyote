@@ -484,6 +484,8 @@ pub struct DesktopPreferences {
     pub secret_access_sound_cue: bool,
     #[serde(default = "default_secret_access_chime_id")]
     pub secret_access_chime: String,
+    #[serde(default)]
+    pub item_icon_seeds: std::collections::BTreeMap<String, u16>,
 }
 
 impl Default for DesktopPreferences {
@@ -504,6 +506,7 @@ impl Default for DesktopPreferences {
             secret_access_amber_cue: true,
             secret_access_sound_cue: true,
             secret_access_chime: default_secret_access_chime_id(),
+            item_icon_seeds: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -550,6 +553,19 @@ impl DesktopPreferences {
                 .first()
                 .map(|entry| entry.option.id.clone())
                 .unwrap_or_else(|| "system_beep".into());
+        }
+        self.item_icon_seeds.retain(|key, seed| {
+            *seed > 0
+                && Uuid::parse_str(key).is_ok_and(|parsed| {
+                    let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                    parsed.hyphenated().encode_lower(&mut buf) == key
+                })
+        });
+        while self.item_icon_seeds.len() > 4_096 {
+            let Some(first_key) = self.item_icon_seeds.keys().next().cloned() else {
+                break;
+            };
+            self.item_icon_seeds.remove(&first_key);
         }
         self
     }
@@ -3806,6 +3822,16 @@ fn list_items_impl(
 }
 
 #[tauri::command]
+async fn get_item_summary(
+    state: State<'_, DesktopState>,
+    id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::GetItemSummary { id })
+    })
+}
+
+#[tauri::command]
 async fn get_item(
     state: State<'_, DesktopState>,
     id: Uuid,
@@ -5355,11 +5381,13 @@ async fn create_custom_alias(
     signed_suffix: String,
     mailbox_ids: Vec<u64>,
     note: Option<String>,
+    name: Option<String>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         let alias_prefix = single_line_text(alias_prefix, "alias prefix", 64, false)?;
         let signed_suffix = single_line_text(signed_suffix, "alias suffix", 4096, false)?;
         let note = optional_single_line_text(note, 512)?;
+        let name = optional_single_line_text(name, 128)?;
         send(
             &state,
             DaemonRequest::CreateCustomAlias {
@@ -5367,6 +5395,7 @@ async fn create_custom_alias(
                 signed_suffix,
                 mailbox_ids,
                 note,
+                name,
             },
         )
     })
@@ -6318,6 +6347,7 @@ pub fn run() -> Result<(), tauri::Error> {
             reverify_master_password,
             set_master_password_cadence,
             list_items,
+            get_item_summary,
             get_item,
             add_item,
             update_item,
@@ -6526,6 +6556,11 @@ mod tests {
                 secret_access_amber_cue: false,
                 secret_access_sound_cue: false,
                 secret_access_chime: "../etc/passwd".into(),
+                item_icon_seeds: std::collections::BTreeMap::from([
+                    (profile_id.to_string(), 3),
+                    ("not-a-uuid".into(), 9),
+                    (Uuid::new_v4().to_string(), 0),
+                ]),
             })
             .unwrap(),
         )
@@ -6538,6 +6573,11 @@ mod tests {
         assert!(!normalized.secret_access_amber_cue);
         assert!(!normalized.secret_access_sound_cue);
         assert_ne!(normalized.secret_access_chime, "../etc/passwd");
+        assert_eq!(normalized.item_icon_seeds.len(), 1);
+        assert_eq!(
+            normalized.item_icon_seeds.get(&profile_id.to_string()),
+            Some(&3)
+        );
         assert!(
             super::list_system_chimes_options()
                 .iter()

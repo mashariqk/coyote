@@ -21,8 +21,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     VaultError,
     crypto::{
-        CIPHER_SUITE_XCHACHA20_POLY1305, POLY1305_TAG_BYTES, XChaChaEnvelope,
-        xchacha_open_in_place, xchacha_seal_in_place,
+        CIPHER_SUITE_XCHACHA20_POLY1305, POLY1305_TAG_BYTES, XCHACHA_NONCE_BYTES, XChaChaEnvelope,
+        xchacha_open_in_place, xchacha_open_into_scratch, xchacha_seal_in_place,
     },
     files::FileMeta,
     memory::LockedKey,
@@ -914,6 +914,32 @@ pub fn record_xchacha_aad(cipher_suite: u8, record_kind_u8: u8, row_id: &str) ->
     aad
 }
 
+fn build_stack_record_aad<'a>(
+    buf: &'a mut [u8; 64],
+    cipher_suite: u8,
+    record_kind_u8: u8,
+    row_id: &str,
+) -> Result<&'a [u8], VaultError> {
+    const PREFIX: &[u8] = b"coyote.record.v2\0";
+    let header_len = PREFIX.len().saturating_add(3);
+    let total_len = header_len
+        .checked_add(row_id.len())
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let out = buf
+        .get_mut(..total_len)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let (prefix_dst, rest) = out
+        .split_at_mut_checked(PREFIX.len())
+        .ok_or(VaultError::AuthenticationFailed)?;
+    prefix_dst.copy_from_slice(PREFIX);
+    let (meta_dst, row_dst) = rest
+        .split_at_mut_checked(3)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    meta_dst.copy_from_slice(&[cipher_suite, record_kind_u8, 0]);
+    row_dst.copy_from_slice(row_id.as_bytes());
+    Ok(out)
+}
+
 /// Pads `record` to a 512-byte multiple and encrypts it in-place with `XChaCha20-Poly1305` under
 /// `record_subkey` (`coyote.v2.record-xchacha20`) and anti-swap row-bound AAD.
 pub fn encrypt_record(
@@ -1012,4 +1038,59 @@ pub fn decrypt_record(
         id == &INTEGRATION_SETTINGS_RECORD_ID,
         envelope,
     )
+}
+
+/// Decrypts a `vault_items` row using a stack-formatted anti-swap AAD buffer and caller-owned
+/// [`Zeroizing`] `scratch` memory, scrubbing `scratch` unconditionally before returning.
+pub fn decrypt_record_with_scratch(
+    record_subkey: &LockedKey,
+    id: &Uuid,
+    nonce: &[u8; XCHACHA_NONCE_BYTES],
+    ciphertext: &[u8],
+    scratch: &mut Zeroizing<Vec<u8>>,
+) -> Result<VaultRecord, VaultError> {
+    let expect_integration = id == &INTEGRATION_SETTINGS_RECORD_ID;
+    let valid_len = ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES
+        && ciphertext
+            .len()
+            .checked_sub(POLY1305_TAG_BYTES)
+            .is_some_and(|len| len >= PAD_BLOCK_SIZE && len.is_multiple_of(PAD_BLOCK_SIZE));
+    if !valid_len {
+        scratch.as_mut_slice().zeroize();
+        scratch.clear();
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let record_kind_u8 = if expect_integration {
+        RECORD_AAD_KIND_INTEGRATION_SETTINGS
+    } else {
+        RECORD_AAD_KIND_VAULT_ITEM
+    };
+    let mut uuid_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+    let row_id = if expect_integration {
+        INTEGRATION_SETTINGS_ROW_KEY
+    } else {
+        id.hyphenated().encode_lower(&mut uuid_buf)
+    };
+    let mut aad_buf = [0u8; 64];
+    let aad = build_stack_record_aad(
+        &mut aad_buf,
+        CIPHER_SUITE_XCHACHA20_POLY1305,
+        record_kind_u8,
+        row_id,
+    )?;
+    xchacha_open_into_scratch(record_subkey, nonce, ciphertext, aad, scratch)?;
+    let result = (|| {
+        let plaintext = unpad_payload(scratch.as_slice())?;
+        let record: VaultRecord =
+            serde_json::from_slice(plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
+        if record.revision == 0
+            || (record.kind == RecordKind::IntegrationSettings) != expect_integration
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(record)
+    })();
+    scratch.as_mut_slice().zeroize();
+    scratch.clear();
+    result
 }

@@ -115,10 +115,10 @@ bash scripts/package-linux-deb.sh --build
 ## Feature Highlights
 
 ### 1. Everyday Desktop Workflow & Menu-Bar Quick Access
-- **3-Pane Spatial Workspace & Themes:** Tactile 3-pane layout with single-screen onboarding, progressive batched scrolling for 50k–131k-item vaults, elevated single-click-copy Inspector cards, **Auto / Light / Dark** themes, and lock-gated `⌘,` (`Ctrl+,`) **Preferences**.
+- **3-Pane Spatial Workspace & Themes:** Tactile 3-pane layout with single-screen onboarding, constant-DOM virtualized scrolling and `O(1)` point updates for 50k–131k-item vaults, button-free item rows paired with elevated single-click-copy Inspector cards, universal offline site/brand icons with one-click **Regenerate Icon**, unsaved-draft navigation warnings, **Auto / Light / Dark** themes, and lock-gated `⌘,` (`Ctrl+,`) **Preferences**.
 - **Standalone Menu-Bar Quick Access & Mini Windows:** Resident macOS Menu Bar / Windows & Linux System Tray icon opens a floating **Quick Access** launcher—keeping the main window hidden—with concealed secret copy, persistent 30-second live 2FA reveal, `Open in Browser`, floating single-item `Mini Window`, or `Open in App`.
-- **Rich Item Categories & Instant Structured Search:** Logins, Payment Cards, Secure Notes, Identities, SSH Keys, API Credentials, custom fields, 20-entry CRDT password history, and 12 MB encrypted attachments. Pre-indexed conjunctive search supports `tag:`, `in:`, `type:`, `has:2fa`, `has:files`, `is:fav`, `is:active`, and `is:expired`, plus sorting by title, modified time, category, or exact byte size.
-- **Activity-Aware Backgrounding & Cadence Guards:** Pressing `⌘Q` scrubs revealed DOM fields and keeps Coyote ready in the menu bar—locking automatically on OS screen lock/sleep or after `20` minutes of system-wide input inactivity, while full application quit (`Quit Coyote Completely` / Dock `Quit`) terminates `coyoted` and cold-locks cleanly. Includes one-click **Lock & Require Master Password** (`⌥⌘L`) and a configurable **7-day or 30-day Master Password cadence** so biometrics stay convenient without letting your password go forgotten.
+- **Rich Item Categories & Instant Structured Search:** Logins (with default `https://` URL normalization), Payment Cards, Secure Notes, Identities, SSH Keys (`Ed25519`, `ECDSA P-256`, `ECDSA P-384`), API Credentials, custom fields, 20-entry CRDT password history, and 12 MB encrypted attachments. Pre-indexed conjunctive search with cached `Intl.Collator` sort indices supports `tag:`, `in:`, `type:`, `has:2fa`, `has:files`, `is:fav`, `is:active`, and `is:expired`, plus sorting by title, modified time, category, or exact byte size.
+- **Activity-Aware Backgrounding & Cadence Guards:** Pressing `⌘Q` scrubs revealed DOM fields and keeps Coyote ready in the menu bar—locking automatically on OS screen lock/sleep or after `20` minutes of system-wide input inactivity, while full application quit (`Quit Coyote Completely` / Dock `Quit`) terminates `coyoted` and cold-locks cleanly. Includes a dual-icon header lock capsule—**Quick Lock** (`⌘L`) alongside an icy **Deep Lock** (`⌥⌘L`, requiring Master Password)—and a configurable **7-day or 30-day Master Password cadence** so biometrics stay convenient without letting your password go forgotten.
 
 ### 2. Active Threat, Harvesting & Coercion Defense
 - **Zero-Knowledge UI & Concealed Native Clipboards:** The WebView enforces `connect-src 'none'` and `contentProtected: true` and never holds the `DEK` or a SQLite handle. Secrets copy directly from `coyoted` into concealed OS pasteboards (excluding clipboard history/cloud sync and auto-clearing on a timer or lock).
@@ -132,9 +132,25 @@ bash scripts/package-linux-deb.sh --build
 - **Hybrid Post-Quantum Shared Folders:** Share folders using hybrid `X25519` + `ML-KEM-1024` (FIPS 203) key encapsulation with anonymous recipient grants, grantless `0x05` single-item delta updates, and forward-secure epoch key rotation on member revocation.
 
 ### 4. Email Aliases, Breach Intelligence & Portable Migration
-- **SimpleLogin Email Aliases:** Generate random (`word`/`uuid`) or custom signed-suffix SimpleLogin aliases directly inside the Login Composer (with `?hostname=` redacted by default and synced `DEK`-encrypted BYOK credentials).
+- **SimpleLogin Email Aliases:** Auto-saves and verifies your BYOK API key on blur (loading destination mailboxes immediately with zero manual refresh/save steps) and generates random (`word`/`uuid`) or custom signed-suffix SimpleLogin aliases directly inside the Login Composer—complete with advanced domain filtering (`Custom` vs `Public`), multi-mailbox forwarding, custom `From:` display names, editable alias notes, and `?hostname=` redaction by default.
 - **HIBP Online `k`-Anonymity & Offline Raw-Dump Audits:** Opt-in `Lookout` breach scans check deduplicated password hashes via padded, shuffled HIBP `k`-anonymity range queries or a zero-`mmap` positioned-read local HIBP raw dump, cross-reference domains against the HIBP breach catalog, and support paced BYOK email breach checks.
 - **Multi-Format Import & Export (`.kdbx`, `.1pux`, `.csv`):** Preview (`--dry-run`) and atomically import up to `131,072` entries per archive from KeePass (`.kdbx` v3.1/v4.x) and 1Password (`.1pux`), or export anytime to encrypted **KeePass KDBX 4.0**, **1Password `.1pux`**, or disclosure-guarded **RFC 4180 `.csv`**.
+
+---
+
+## Philosophy: Why Build This Now?
+
+In today's era of agentic coding, there is zero excuse not to have an open-source password manager that can genuinely do it all.
+
+For too long, picking a password manager has meant choosing which trade-off you hate least: clunky local tools frozen in time, or bloated commercial vaults where simple, obvious features sit trapped in backlog purgatory for months—or years. At the exact same time, most of the industry still treats **post-quantum cryptography (PQC)** like a problem for next decade, ignoring the reality that *"harvest now, decrypt later"* traffic capture is already underway.
+
+**Coyote** starts from three convictions:
+
+1. **Simple features shouldn't wait months or years to exist.** With a clean, headless Rust engine and modern agentic development workflows, quality-of-life improvements can go from idea to merged code in days—without turning the codebase into spaghetti.
+2. **Post-quantum cryptography should be the baseline, not an enterprise upsell.** Every Coyote vault initializes with hybrid classical + NIST FIPS 203 (`X25519` + `ML-KEM-1024`) identity keys and key-committed `XChaCha20-Poly1305` + `BLAKE3` encryption from day one.
+3. **Speed only counts if the security is ironclad.** Moving fast on features requires non-negotiable guardrails in the core: zero `unsafe` Rust, zero plaintext metadata on disk, RAM-pinned secret keys, and automated tamper tests gating every change.
+
+Right now, this is just a start—a drop in the ocean. Let's see where it goes.
 
 ---
 

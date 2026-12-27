@@ -848,6 +848,9 @@ pub enum DaemonRequest {
     ListItems {
         folder_id: Option<Uuid>,
     },
+    GetItemSummary {
+        id: Uuid,
+    },
     GetItem {
         id: Uuid,
         reveal: bool,
@@ -1130,6 +1133,8 @@ pub enum DaemonRequest {
         #[serde(default)]
         mailbox_ids: Vec<u64>,
         note: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
     },
     StartBreachAudit {
         #[serde(default)]
@@ -1193,6 +1198,9 @@ pub enum DaemonResponse {
     },
     Items {
         items: Vec<ItemSummaryView>,
+    },
+    ItemSummary {
+        item: Box<ItemSummaryView>,
     },
     Item {
         item: Box<ItemView>,
@@ -1598,11 +1606,13 @@ impl Drop for DaemonRequest {
                 alias_prefix,
                 signed_suffix,
                 note,
+                name,
                 ..
             } => {
                 alias_prefix.zeroize();
                 signed_suffix.zeroize();
                 note.zeroize();
+                name.zeroize();
             }
             Self::StartBreachAudit { auth, .. } => {
                 auth.zeroize();
@@ -1620,6 +1630,7 @@ impl Drop for DaemonRequest {
             | Self::SetSessionTimeouts { .. }
             | Self::Shutdown
             | Self::ListItems { .. }
+            | Self::GetItemSummary { .. }
             | Self::GetItem { .. }
             | Self::DeleteItem { .. }
             | Self::GenerateTotp { .. }
@@ -1704,6 +1715,7 @@ impl Drop for DaemonResponse {
                 zeroize_recipient(public_key);
             }
             Self::Items { items } => items.zeroize(),
+            Self::ItemSummary { item } => item.zeroize(),
             Self::Item { item } => item.zeroize(),
             Self::Files { files } => files.zeroize(),
             Self::FileBytes {
