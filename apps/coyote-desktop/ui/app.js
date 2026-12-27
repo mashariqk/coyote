@@ -144,7 +144,6 @@ let activeFolderMenuRow = null;
 let activeFolderMenuTarget = null;
 let lastAutoSavedSimpleLoginSignature = "";
 const ITEM_RENDER_BATCH_SIZE = 200;
-const searchIndexById = new Map();
 const itemsById = new Map();
 const itemArrayIndexById = new Map();
 const incomingLinksById = new Map();
@@ -1077,7 +1076,6 @@ function scrubAllSecrets() {
   filteredItems = [];
   currentTags = [];
   quickAccessResults = [];
-  searchIndexById.clear();
   itemsById.clear();
   itemArrayIndexById.clear();
   incomingLinksById.clear();
@@ -4090,7 +4088,6 @@ function unregisterIncomingLinksForItem(item) {
 
 function rebuildSearchIndex() {
   syncFolderNameCaches();
-  searchIndexById.clear();
   itemsById.clear();
   itemArrayIndexById.clear();
   incomingLinksById.clear();
@@ -4108,9 +4105,7 @@ function rebuildSearchIndex() {
     const item = allItems[idx];
     itemsById.set(item.id, item);
     itemArrayIndexById.set(item.id, idx);
-    const entry = buildIndexedEntryForItem(item);
-    indexedEntries[idx] = entry;
-    searchIndexById.set(item.id, entry);
+    indexedEntries[idx] = buildIndexedEntryForItem(item);
     adjustSidebarMetricsForItem(item, 1);
     registerIncomingLinksForItem(item);
   }
@@ -4138,7 +4133,6 @@ function upsertLocalItemSummary(summary) {
     itemArrayIndexById.set(summary.id, newIdx);
   }
   itemsById.set(summary.id, summary);
-  searchIndexById.set(summary.id, nextEntry);
   adjustSidebarMetricsForItem(summary, 1);
   registerIncomingLinksForItem(summary);
   finalizeSortedSidebarTags();
@@ -4158,7 +4152,6 @@ function removeLocalItemSummary(id) {
   allItems.splice(existingIdx, 1);
   indexedEntries.splice(existingIdx, 1);
   itemsById.delete(id);
-  searchIndexById.delete(id);
   itemArrayIndexById.delete(id);
   for (let idx = existingIdx; idx < allItems.length; idx += 1) {
     itemArrayIndexById.set(allItems[idx].id, idx);
@@ -4258,11 +4251,6 @@ function scoreIndexedEntry(item, entry, parsed, nowUnix, excludeExpiredByDefault
   if (item.favorite) score += 6;
   if (expired && parsed.expiryFilter !== "expired") score -= 60;
   return score;
-}
-
-function scoreIndexedItem(item, parsed, nowUnix, excludeExpiredByDefault = false) {
-  if (!searchIndexById.has(item.id)) rebuildSearchIndex();
-  return scoreIndexedEntry(item, searchIndexById.get(item.id), parsed, nowUnix, excludeExpiredByDefault);
 }
 let clipboardGeneration = 0;
 let clipboardExpiresAt = 0;
