@@ -4,9 +4,10 @@
 //! Post-quantum shared folders, reverse epoch hash-chain anchors, and grant-bound sync envelopes.
 //!
 //! Shared folders isolate each folder encryption key (`FEK`) inside a 64 KiB page-locked
-//! [`LockedKey`], track key rotations (`1..=1024`) against a reverse `SHA-384` epoch chain
-//! ([`SharedEpochAnchor`]), and authenticate per-recipient [`FolderKeyGrant`] invitations using an
-//! owner-bound `X25519` + `ML-KEM-1024` MAC transcript ([`folder_grant_transcript`]).
+//! [`LockedKey`], track key rotations (`1..=1024`) against a quantum-resistant reverse `SHA-384`
+//! epoch chain ([`SharedEpochAnchor`]), and authenticate per-recipient [`FolderKeyGrant`]
+//! invitations using a static-`X25519` + `ML-KEM-1024`-public-key-transcript-bound owner MAC
+//! ([`folder_grant_transcript`]) paired with monotonic `grant_seq` ordering.
 //!
 //! To prevent multi-recipient key-confusion and grant-stripping attacks in blind-pool sync shards,
 //! [`SharedFolderSyncBundle`] binds a 32-byte `BLAKE3` `fek_commitment` (`"coyote.v2.key-commit"`)
@@ -100,6 +101,7 @@ pub struct FolderMember {
 #[serde(deny_unknown_fields)]
 pub struct SharedFolderMeta {
     pub key_epoch: u64,
+    pub grant_seq: u64,
     pub owner_fingerprint: String,
     pub fek_base64: String,
     pub epoch_anchor: SharedEpochAnchor,
@@ -124,6 +126,7 @@ impl fmt::Debug for SharedFolderMeta {
         formatter
             .debug_struct("SharedFolderMeta")
             .field("key_epoch", &self.key_epoch)
+            .field("grant_seq", &self.grant_seq)
             .field("owner_fingerprint", &self.owner_fingerprint)
             .field("fek_base64", &"[REDACTED]")
             .field("epoch_anchor", &self.epoch_anchor)
@@ -144,6 +147,7 @@ pub struct FolderKeyGrant {
     pub folder_id: Uuid,
     pub name: String,
     pub key_epoch: u64,
+    pub grant_seq: u64,
     pub object_bytes: u32,
     pub owner_fingerprint: String,
     pub fek_base64: String,
@@ -172,6 +176,7 @@ impl fmt::Debug for FolderKeyGrant {
             .field("folder_id", &self.folder_id)
             .field("name", &self.name)
             .field("key_epoch", &self.key_epoch)
+            .field("grant_seq", &self.grant_seq)
             .field("object_bytes", &self.object_bytes)
             .field("fek_base64", &"[REDACTED]")
             .finish_non_exhaustive()
@@ -304,6 +309,7 @@ pub fn folder_grant(folder_id: Uuid, name: &str, meta: &SharedFolderMeta) -> Fol
         folder_id,
         name: name.to_owned(),
         key_epoch: meta.key_epoch,
+        grant_seq: meta.grant_seq,
         object_bytes: meta.epoch_anchor.object_bytes,
         owner_fingerprint: meta.owner_fingerprint.clone(),
         fek_base64: meta.fek_base64.clone(),
@@ -516,12 +522,13 @@ fn push_transcript_field(output: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Serializes an unambiguous `u64`-length-prefixed binary transcript over `FORMAT_VERSION`,
-/// `object_bytes`, `folder_id`, `name`, `key_epoch`, `owner_fingerprint`, `fek_base64`,
-/// `epoch_token`, and serialized `members` for owner grant-MAC computation and verification.
+/// `object_bytes`, `folder_id`, `name`, `key_epoch`, `grant_seq`, `owner_fingerprint`,
+/// `fek_base64`, `epoch_token`, and serialized `members` for owner grant-MAC computation and
+/// verification.
 ///
 /// # Arguments
 ///
-/// * `grant` - [`FolderKeyGrant`] whose identity, key, epoch token, and roster fields are bound.
+/// * `grant` - [`FolderKeyGrant`] whose identity, key, sequence, epoch token, and roster fields are bound.
 ///
 /// # Returns
 ///
@@ -539,6 +546,7 @@ pub fn folder_grant_transcript(grant: &FolderKeyGrant) -> Result<Zeroizing<Vec<u
     push_transcript_field(&mut transcript, grant.folder_id.as_bytes());
     push_transcript_field(&mut transcript, grant.name.as_bytes());
     push_transcript_field(&mut transcript, &grant.key_epoch.to_le_bytes());
+    push_transcript_field(&mut transcript, &grant.grant_seq.to_le_bytes());
     push_transcript_field(&mut transcript, grant.owner_fingerprint.as_bytes());
     push_transcript_field(&mut transcript, grant.fek_base64.as_bytes());
     push_transcript_field(&mut transcript, &grant.epoch_token);
@@ -546,9 +554,10 @@ pub fn folder_grant_transcript(grant: &FolderKeyGrant) -> Result<Zeroizing<Vec<u
     Ok(transcript)
 }
 
-/// Derives the reverse hash-chain `epoch_token` for `grant.key_epoch` (`1..=1024`) from
-/// `owner_seed`, computes the 48-byte post-quantum-bound `owner_auth_tag` for `recipient`, and
-/// hybrid-seals the signed [`FolderKeyGrant`] under `context_aad`.
+/// Derives the quantum-resistant `SHA-384` reverse hash-chain `epoch_token` for `grant.key_epoch`
+/// (`1..=1024`) from `owner_seed`, computes the 48-byte static-`X25519` +
+/// `ML-KEM-1024`-public-key-transcript-bound `owner_auth_tag` for `recipient`, and hybrid-seals the
+/// signed [`FolderKeyGrant`] under `context_aad`.
 ///
 /// # Arguments
 ///
@@ -573,6 +582,9 @@ pub fn sealed_owner_folder_grant(
 ) -> Result<SealedShareEnvelope, VaultError> {
     if !crate::sync::is_valid_object_bytes_shape(grant.object_bytes) {
         return Err(VaultError::Serialization);
+    }
+    if grant.grant_seq == 0 {
+        return Err(VaultError::Crypto("folder grant sequence must be nonzero"));
     }
     let mut grant = grant.clone();
     let root = crate::pqc::folder_epoch_root(owner_seed, &grant.folder_id)?;
@@ -612,6 +624,7 @@ pub fn validate_folder_grant(
 ) -> Result<(), VaultError> {
     if grant.folder_id != *folder_id
         || grant.key_epoch != key_epoch
+        || grant.grant_seq == 0
         || !crate::sync::is_valid_object_bytes_shape(grant.object_bytes)
         || !(1..=MAX_FOLDER_EPOCHS).contains(&grant.key_epoch)
         || grant.name.is_empty()

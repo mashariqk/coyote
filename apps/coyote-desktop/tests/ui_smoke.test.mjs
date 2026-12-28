@@ -1904,6 +1904,12 @@ function createTauriHarness(doc) {
       case "audit_lookout":
         state.vaultGeneration += 1;
         state.lastLookoutAtUnix = 1700002000;
+        if (state.customLookoutReport) {
+          state.lastLookoutHealthScore = state.customLookoutReport.health_score;
+          state.lastLookoutIssueCount = state.customLookoutReport.items.length;
+          state.lookoutScanOverdue = false;
+          return { report: state.customLookoutReport };
+        }
         state.lastLookoutHealthScore = 92;
         state.lastLookoutIssueCount = 1;
         state.lookoutScanOverdue = false;
@@ -5153,5 +5159,152 @@ test("https_default_prefix_all_site_icons_regenerate_sl_blur_autosave_advanced_a
     await harness.flushAsync();
   }
 
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test("lookout_and_files_ui_paginate_large_result_sets_without_summary_cache_thrash", async () => {
+  const byId = (id) => document.getElementById(id);
+  const savedItems = harness.state.items;
+  const savedFiles = harness.state.files;
+  try {
+    const bigItems = [];
+    for (let i = 1; i <= 4200; i += 1) {
+      const hex = String(i).padStart(12, "0");
+      bigItems.push({
+        id: `44444444-4444-4444-8444-${hex}`,
+        revision: 1,
+        title: `Paged Audit Login #${String(i).padStart(4, "0")}`,
+        username: `user${i}@example.com`,
+        item_type: "login",
+        subtitle: `user${i}@example.com`,
+        has_password: true,
+        has_totp: false,
+        password_history_count: 0,
+        url: `https://app${i}.example.com`,
+        notes: null,
+        updated_at_unix: 1700000000 + i,
+        folder_id: null,
+        favorite: false,
+        personal_folder_id: null,
+        tags: [],
+        trashed_at_unix: null,
+        custom_fields: [],
+        linked_item_ids: [],
+        attachment_count: 0,
+        attachment_bytes: 0,
+        total_size_bytes: 512,
+      });
+    }
+    const bigFiles = [];
+    for (let i = 1; i <= 450; i += 1) {
+      const hex = String(i).padStart(12, "0");
+      bigFiles.push({
+        id: `55555555-5555-4555-8555-${hex}`,
+        revision: 1,
+        filename: `encrypted-doc-${String(i).padStart(3, "0")}.pdf`,
+        mime_type: "application/pdf",
+        byte_len: 4096,
+        notes: null,
+        folder_id: null,
+        parent_id: null,
+        updated_at_unix: 1700001000 + i,
+        trashed_at_unix: null,
+      });
+    }
+    harness.state.items = bigItems;
+    harness.state.files = bigFiles;
+    harness.state.customLookoutReport = {
+      health_score: 40,
+      reused_passwords: 0,
+      weak_passwords: 4000,
+      missing_two_factor: 0,
+      expiring_or_expired: 0,
+      items: bigItems.slice(0, 4000).map((entry) => ({
+        item_id: entry.id,
+        title: entry.title,
+        item_type: entry.item_type,
+        issues: ["weak_password"],
+      })),
+    };
+
+    // Trigger workspace refresh into `pagedVaultMode` while viewing All Items (not Files!).
+    document.querySelector('[data-view="vault"][data-scope="all"]').click();
+    const preRefreshFileRows = byId("file-list").children.length;
+    assert.ok(preRefreshFileRows <= 2);
+    harness.state.vaultGeneration += 1;
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
+    await harness.flushAsync();
+
+    // Verify `#file-list` deferred DOM building while off-screen (`0` of the 450 new file rows
+    // mounted in vault view) and paginates at 200 rows (+ 1 "Show 200 more files" row) once
+    // `#files-view` is opened!
+    assert.equal(byId("file-list").children.length, preRefreshFileRows);
+    document.querySelector('[data-category="files"]').click();
+    await harness.flushAsync();
+    assert.equal(byId("file-list").children.length, 201);
+    const moreFilesBtn = byId("file-list").querySelector(".files-load-more");
+    assert.ok(moreFilesBtn && moreFilesBtn.textContent.includes("Show 200 more files"));
+    moreFilesBtn.click();
+    assert.equal(byId("file-list").children.length, 401);
+
+    // Switch to Lookout and run the 4,000-item report in `pagedVaultMode`.
+    document.querySelector('[data-view="lookout"]').click();
+    await harness.flushAsync();
+    const summariesStart = harness.calls.length;
+    byId("run-lookout").click();
+    if (!byId("lookout-use-password").closest("[hidden]")) {
+      byId("lookout-use-password").click();
+    }
+    byId("current-password").value = "correct horse battery staple";
+    byId("step-up-lookout-form").querySelector("button[type=submit]").click();
+    await harness.flushAsync();
+    await harness.flushAsync();
+
+    // Assert `#lookout-results` mounts <= 151 controls (150 items + 1 "Show 150 more" button)
+    // and queried `get_item_summaries` for <= 150 IDs (zero 4,000-item cache thrash!).
+    const lookoutControls = byId("lookout-results").children;
+    assert.ok(
+      lookoutControls.length <= 151,
+      `Expected <= 151 controls in #lookout-results, got ${lookoutControls.length}`
+    );
+    assert.equal(lookoutControls.length, 151);
+    const initialSummaryCalls = harness.calls
+      .slice(summariesStart)
+      .filter((c) => c.cmd === "get_item_summaries");
+    const initialQueriedIds = initialSummaryCalls.reduce(
+      (sum, call) => sum + (call.args?.ids?.length || 0),
+      0
+    );
+    assert.ok(
+      initialQueriedIds <= 150,
+      `Initial paged Lookout render must query <= 150 IDs via get_item_summaries, got ${initialQueriedIds}`
+    );
+
+    const showMoreBtn = byId("lookout-results").querySelector(".lookout-load-more");
+    assert.ok(showMoreBtn && showMoreBtn.textContent.includes("Show 150 more"));
+    const beforePage2 = harness.calls.length;
+    showMoreBtn.click();
+    await harness.flushAsync();
+    await harness.flushAsync();
+
+    assert.equal(byId("lookout-results").children.length, 301);
+    const page2SummaryIds = harness.calls
+      .slice(beforePage2)
+      .filter((c) => c.cmd === "get_item_summaries")
+      .reduce((sum, call) => sum + (call.args?.ids?.length || 0), 0);
+    assert.ok(
+      page2SummaryIds <= 150,
+      `Clicking Show 150 more must hydrate at most 150 new IDs, got ${page2SummaryIds}`
+    );
+  } finally {
+    harness.state.customLookoutReport = null;
+    harness.state.items = savedItems;
+    harness.state.files = savedFiles;
+    document.querySelector('[data-view="vault"][data-scope="all"]').click();
+    harness.state.vaultGeneration += 1;
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
+  }
   assert.deepEqual(unhandledRejections, []);
 });

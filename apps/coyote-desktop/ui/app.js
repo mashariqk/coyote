@@ -1245,6 +1245,7 @@ function scrubLookoutDom() {
   pendingBreachCheckAfterLookout = false;
   lookoutReport = null;
   lookoutFilter = "all";
+  lookoutRenderLimit = LOOKOUT_PAGE_SIZE;
   clearChildren(byId("lookout-metrics"));
   clearChildren(byId("lookout-results"));
   if (byId("breach-audit-pill")) byId("breach-audit-pill").hidden = true;
@@ -1599,6 +1600,9 @@ function scrubAllSecrets() {
   allItems = [];
   allFiles = [];
   allVaultFiles = [];
+  filesRenderLimit = FILES_PAGE_SIZE;
+  filesTableDirty = false;
+  clearChildren(byId("file-list"));
   allFolders = [];
   allPersonalFolders = [];
   filteredItems = [];
@@ -1799,7 +1803,10 @@ function showView(name, preserveNotices = false, preserveItemDraft = false) {
   for (const view of views) byId(`${view}-view`).hidden = view !== name;
   byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
   if (name === "security") syncPreferencesView();
-  if (name === "files" && sessionState === "unlocked") populateFileParentSelect();
+  if (name === "files" && sessionState === "unlocked") {
+    populateFileParentSelect();
+    if (filesTableDirty) renderFilesTable();
+  }
   renderSidebar();
   if (name === "lookout" && sessionState === "unlocked") {
     pollBreachAuditOnce();
@@ -2100,7 +2107,8 @@ async function refreshStatusOnce() {
       }
       if (currentView === "security") syncPreferencesView();
       renderHomeAdvisories();
-      renderLookout();
+      if (currentView === "lookout") renderLookout();
+      else syncLookoutSidebarCount();
     }
     byId("public-fingerprint").textContent = currentStatus.public_key_fingerprint || "Unlock to view your fingerprint.";
     const distressConfigured = nextState === "unlocked" && Boolean(currentStatus.distress_pin_configured);
@@ -3428,6 +3436,7 @@ function sortedActiveFiles() {
  * @returns {void} Rebuilds `#file-list` rows and resets any armed delete confirmation buttons.
  */
 function renderFilesTable() {
+  filesTableDirty = false;
   document.querySelectorAll("[data-delete-confirming]").forEach(resetDeleteButton);
   const totalBytes = allFiles.reduce((sum, file) => sum + Number(file.byte_len || 0), 0);
   if (byId("files-summary-count")) {
@@ -3437,7 +3446,9 @@ function renderFilesTable() {
   }
   const list = byId("file-list");
   clearChildren(list);
-  for (const file of sortedActiveFiles()) {
+  const sorted = sortedActiveFiles();
+  const visibleFiles = sorted.slice(0, filesRenderLimit);
+  for (const file of visibleFiles) {
     const row = document.createElement("tr");
     const actions = document.createElement("td");
     const buttons = document.createElement("div");
@@ -3483,14 +3494,29 @@ function renderFilesTable() {
     row.append(makeCell(file.filename), makeCell(file.folder_id ? folderName(file.folder_id) : "Personal"), makeCell(formatBytes(file.byte_len)), actions);
     list.append(row);
   }
+  if (sorted.length > visibleFiles.length) {
+    const remaining = sorted.length - visibleFiles.length;
+    const step = Math.min(FILES_PAGE_SIZE, remaining);
+    const moreRow = document.createElement("tr");
+    const moreCell = document.createElement("td");
+    moreCell.colSpan = 4;
+    moreCell.append(
+      makeButton(`Show ${step} more files (${remaining} remaining)`, () => {
+        filesRenderLimit += FILES_PAGE_SIZE;
+        renderFilesTable();
+      }, "ghost files-load-more")
+    );
+    moreRow.append(moreCell);
+    list.append(moreRow);
+  }
 }
 
 /**
  * Queries encrypted file metadata via `list_files` guarded by `workspaceEpoch` and
- * `filesRefreshSeq`, separating active files (`allFiles`) from trashed files and re-rendering
- * `#file-list`.
+ * `filesRefreshSeq`, separating active files (`allFiles`) from trashed files and deferring
+ * `#file-list` DOM construction until `#files-view` is active.
  * Inputs: None.
- * @returns {Promise<void>} Resolves once file collections and `#file-list` are updated.
+ * @returns {Promise<void>} Resolves once file collections (and `#file-list` if visible) are updated.
  */
 async function refreshFiles() {
   const epoch = workspaceEpoch;
@@ -3499,7 +3525,18 @@ async function refreshFiles() {
   if (epoch !== workspaceEpoch || seq !== filesRefreshSeq || sessionState !== "unlocked") return;
   allVaultFiles = Array.isArray(response.files) ? response.files : [];
   allFiles = allVaultFiles.filter((file) => file.trashed_at_unix == null);
-  renderFilesTable();
+  filesRenderLimit = FILES_PAGE_SIZE;
+  const totalBytes = allFiles.reduce((sum, file) => sum + Number(file.byte_len || 0), 0);
+  if (byId("files-summary-count")) {
+    byId("files-summary-count").textContent = allFiles.length > 0
+      ? `${allFiles.length} encrypted file${allFiles.length === 1 ? "" : "s"} · ${formatBytes(totalBytes)} total`
+      : "0 encrypted files";
+  }
+  if (currentView === "files") {
+    renderFilesTable();
+  } else {
+    filesTableDirty = true;
+  }
 }
 
 /**
@@ -3663,7 +3700,8 @@ async function refreshAll() {
   byId("active-vault-name").textContent = activeProfileTitle();
   renderDataFolderStatus();
   renderHomeAdvisories();
-  renderLookout();
+  if (currentView === "lookout") renderLookout();
+  else syncLookoutSidebarCount();
 }
 
 /**
@@ -5497,8 +5535,13 @@ let allPersonalFolders = [];
 let activeScope = { kind: "all", id: null };
 const quickFilters = new Set();
 let filteredItems = [];
+const LOOKOUT_PAGE_SIZE = 150;
+const FILES_PAGE_SIZE = 200;
 let lookoutReport = null;
 let lookoutFilter = "all";
+let lookoutRenderLimit = LOOKOUT_PAGE_SIZE;
+let filesRenderLimit = FILES_PAGE_SIZE;
+let filesTableDirty = false;
 let desktopPreferences = {
   last_profile_id: null,
   clipboard_clear_seconds: 30,
@@ -7630,12 +7673,35 @@ function renderBreachProgressPill() {
 }
 
 /**
+ * Updates `#lookout-count` in the sidebar without rebuilding `#lookout-results` when another view
+ * is active.
+ * Inputs: None.
+ * @returns {void} Synchronizes `#lookout-count` visibility and text.
+ */
+function syncLookoutSidebarCount() {
+  const countEl = byId("lookout-count");
+  if (!countEl) return;
+  if (!lookoutReport) {
+    const persistedIssues = Number(currentStatus?.last_lookout_issue_count || 0);
+    countEl.hidden = !(persistedIssues > 0);
+    countEl.textContent = persistedIssues > 0 ? String(persistedIssues) : "0";
+    return;
+  }
+  const ids = new Set((lookoutReport.items || []).map((entry) => entry.item_id));
+  for (const finding of (Array.isArray(breachAuditStatus?.findings) ? breachAuditStatus.findings : [])) {
+    if (finding?.item_id) ids.add(finding.item_id);
+  }
+  countEl.hidden = ids.size === 0;
+  countEl.textContent = String(ids.size);
+}
+
+/**
  * Renders `#lookout-view`: displays persisted last-scan health score and the Step-Up scan gate
  * card before an active session scan, or merges `lookoutReport` with `breachAuditStatus` findings
- * (excluding trashed items and hydrating missing summaries in `pagedVaultMode`) into interactive
- * metric filter cards and reviewable item rows.
+ * (paginated in `150`-item slices and hydrating missing summaries only for the visible slice in
+ * `pagedVaultMode`) into interactive metric filter cards and reviewable item rows.
  * Inputs: None.
- * @returns {void} Rebuilds `#lookout-metrics`, `#lookout-results`, and health ring indicators.
+ * @returns {void} Rebuilds `#lookout-metrics`, paginated `#lookout-results`, and health ring indicators.
  */
 function renderLookout() {
   renderBreachProgressPill();
@@ -7672,23 +7738,6 @@ function renderLookout() {
     results.append(gate);
     return;
   }
-  let hydratingLookoutSummaries = false;
-  if (pagedVaultMode) {
-    const neededIds = [
-      ...(lookoutReport.items || []).map((entry) => entry.item_id),
-      ...(Array.isArray(breachAuditStatus?.findings) ? breachAuditStatus.findings : []).map((f) => f.item_id)
-    ].filter((id) => id && !itemsById.has(id) && !missingSummaryIds.has(id));
-    if (neededIds.length > 0) {
-      hydratingLookoutSummaries = true;
-      const seq = ++pagedLookoutHydrateSeq;
-      const epoch = workspaceEpoch;
-      ensureSummariesCachedForIds(neededIds).then(() => {
-        if (seq === pagedLookoutHydrateSeq && epoch === workspaceEpoch && sessionState === "unlocked" && currentView === "lookout") {
-          renderLookout();
-        }
-      });
-    }
-  }
   const activeById = pagedVaultMode
     ? new Map(
         [...itemsById.values()]
@@ -7700,7 +7749,11 @@ function renderLookout() {
           .filter((entry) => entry.trashed_at_unix == null)
           .map((entry) => [entry.id, entry])
       );
-  const isEligiblePagedItem = (id) => activeById.has(id) || (hydratingLookoutSummaries && !itemsById.has(id) && !missingSummaryIds.has(id));
+  const isEligiblePagedItem = (id) => {
+    if (!id || missingSummaryIds.has(id)) return false;
+    const cached = itemsById.get(id);
+    return !cached || cached.trashed_at_unix == null;
+  };
   const findingsById = new Map(
     (Array.isArray(breachAuditStatus?.findings) ? breachAuditStatus.findings : [])
       .filter((finding) => pagedVaultMode ? isEligiblePagedItem(finding.item_id) : (allItems.length === 0 || activeById.has(finding.item_id)))
@@ -7768,7 +7821,11 @@ function renderLookout() {
   }
   clearChildren(cards);
   for (const [key, label, count] of metrics) {
-    const card = makeButton("", () => { lookoutFilter = lookoutFilter === key ? "all" : key; renderLookout(); }, "lookout-metric");
+    const card = makeButton("", () => {
+      lookoutFilter = lookoutFilter === key ? "all" : key;
+      lookoutRenderLimit = LOOKOUT_PAGE_SIZE;
+      renderLookout();
+    }, "lookout-metric");
     card.classList.toggle("active", lookoutFilter === key);
     const number = document.createElement("strong");
     number.textContent = String(count);
@@ -7777,8 +7834,24 @@ function renderLookout() {
     card.append(number, title);
     cards.append(card);
   }
+  const matchedItems = visibleReportItems.filter(lookoutMatches);
+  const visibleSlice = matchedItems.slice(0, lookoutRenderLimit);
+  if (pagedVaultMode) {
+    const neededIds = visibleSlice
+      .map((entry) => entry.item_id)
+      .filter((id) => id && !itemsById.has(id) && !missingSummaryIds.has(id));
+    if (neededIds.length > 0) {
+      const seq = ++pagedLookoutHydrateSeq;
+      const epoch = workspaceEpoch;
+      ensureSummariesCachedForIds(neededIds).then(() => {
+        if (seq === pagedLookoutHydrateSeq && epoch === workspaceEpoch && sessionState === "unlocked" && currentView === "lookout") {
+          renderLookout();
+        }
+      });
+    }
+  }
   clearChildren(results);
-  for (const item of visibleReportItems.filter(lookoutMatches)) {
+  for (const item of visibleSlice) {
     const liveItem = activeById.get(item.item_id) || null;
     const button = makeButton("", async () => {
       setActiveScope("all");
@@ -7797,7 +7870,16 @@ function renderLookout() {
     button.append(text, makeBadge("Review →"));
     results.append(button);
   }
-  if (!visibleReportItems.some(lookoutMatches)) {
+  if (matchedItems.length > visibleSlice.length) {
+    const remaining = matchedItems.length - visibleSlice.length;
+    const step = Math.min(LOOKOUT_PAGE_SIZE, remaining);
+    results.append(
+      makeButton(`Show ${step} more (${remaining} remaining)`, () => {
+        lookoutRenderLimit += LOOKOUT_PAGE_SIZE;
+        renderLookout();
+      }, "ghost lookout-load-more")
+    );
+  } else if (matchedItems.length === 0) {
     const empty = document.createElement("p");
     empty.className = "subtle-tip";
     empty.textContent = "No items in this category need attention.";
@@ -7947,6 +8029,7 @@ async function executeLookoutScan(useBiometric) {
       };
   const response = await invoke("audit_lookout", authPayload);
   lookoutReport = response.report;
+  lookoutRenderLimit = LOOKOUT_PAGE_SIZE;
   closeModal();
   if (currentView !== "lookout") showView("lookout", true);
   renderLookout();
@@ -10612,9 +10695,30 @@ async function pollBreachAuditOnce() {
     const response = await invoke("get_breach_audit_status");
     if (epoch !== workspaceEpoch || sessionState !== "unlocked") return null;
     if (response?.status) {
-      const wasRunning = Boolean(breachAuditStatus?.running);
-      breachAuditStatus = response.status;
-      if (currentView === "lookout") renderLookout();
+      const prev = breachAuditStatus;
+      const wasRunning = Boolean(prev?.running);
+      const next = response.status;
+      const findingsChanged =
+        !prev ||
+        Boolean(prev.running) !== Boolean(next.running) ||
+        prev.checked_at_unix !== next.checked_at_unix ||
+        prev.compromised_passwords !== next.compromised_passwords ||
+        prev.breached_sites !== next.breached_sites ||
+        prev.breached_accounts !== next.breached_accounts ||
+        (Array.isArray(prev.findings) ? prev.findings.length : 0) !==
+          (Array.isArray(next.findings) ? next.findings.length : 0);
+      breachAuditStatus = next;
+      if (currentView === "lookout") {
+        if (findingsChanged) {
+          renderLookout();
+        } else {
+          renderBreachProgressPill();
+          if (byId("check-data-breaches")) {
+            byId("check-data-breaches").disabled = Boolean(breachAuditStatus?.running);
+            byId("check-data-breaches").textContent = breachAuditStatus?.running ? "Checking Breaches…" : "Check Data Breaches";
+          }
+        }
+      }
       if (breachAuditStatus.running) {
         startBreachAuditPolling();
       } else {

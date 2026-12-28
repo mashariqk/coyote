@@ -11660,3 +11660,248 @@ fn breach_audit_cancels_mid_password_prefix_loop_immediately_on_lock() {
     assert!(retried_once.load(Ordering::SeqCst));
     server.stop();
 }
+
+#[test]
+fn idle_probe_spawns_zero_polls_while_cold_locked_and_blocking_accept_shuts_down_cleanly() {
+    use coyote_vault_daemon::{ScreenLockState, SystemIdleProvider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingIdleProvider {
+        idle_calls: Arc<AtomicUsize>,
+        screen_calls: Arc<AtomicUsize>,
+    }
+
+    impl SystemIdleProvider for CountingIdleProvider {
+        fn system_idle_duration(&self) -> Option<Duration> {
+            self.idle_calls.fetch_add(1, Ordering::SeqCst);
+            Some(Duration::ZERO)
+        }
+
+        fn screen_lock_state(&self) -> ScreenLockState {
+            self.screen_calls.fetch_add(1, Ordering::SeqCst);
+            ScreenLockState::Unlocked
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.idle_probe_interval = Duration::from_millis(20);
+    cfg.autolock_check_interval = Duration::from_millis(40);
+
+    let idle_calls = Arc::new(AtomicUsize::new(0));
+    let screen_calls = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(CountingIdleProvider {
+        idle_calls: Arc::clone(&idle_calls),
+        screen_calls: Arc::clone(&screen_calls),
+    });
+
+    let mut server = DaemonServer::start_with_idle_provider(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedKeychainProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+        provider,
+    )
+    .unwrap();
+
+    // 1. While ColdLocked, `coyoted-idle-probe` must remain 100% parked (`0` probe calls).
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(idle_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(screen_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Creating/unlocking a vault immediately wakes `coyoted-idle-probe`.
+    let data_dir = dir.path().join("idle-park-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let client = crate::client(dir.path());
+    client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Idle Park Test".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(dir.path().join("vault.key")),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+
+    let unlocked_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < unlocked_deadline {
+        if idle_calls.load(Ordering::SeqCst) >= 2 && screen_calls.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(idle_calls.load(Ordering::SeqCst) >= 2);
+    assert!(screen_calls.load(Ordering::SeqCst) >= 2);
+
+    // 3. Cold-locking parks `coyoted-idle-probe` again (`0` further calls).
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    // Wait briefly for any in-flight tick at lock moment to settle before resetting counters.
+    std::thread::sleep(Duration::from_millis(30));
+    idle_calls.store(0, Ordering::SeqCst);
+    screen_calls.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(idle_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(screen_calls.load(Ordering::SeqCst), 0);
+
+    // 4. `server.stop()` wakes blocking `accept()` via self-connect and joins cleanly < 500 ms.
+    let stop_started = Instant::now();
+    server.stop();
+    assert!(
+        stop_started.elapsed() < Duration::from_millis(500),
+        "blocking accept_loop must wake and shut down within < 500ms, took {:?}",
+        stop_started.elapsed()
+    );
+}
+
+#[test]
+fn breach_cache_retains_all_findings_at_10k_items_and_prioritizes_compromised_entries() {
+    use coyote_vault_core::{
+        lookout::PersistedBreachEntry,
+        storage::{UnlockFactors, Vault},
+    };
+    use secrecy::SecretString;
+
+    let dir = TempDir::new().unwrap();
+    let mut server = DaemonServer::start(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = crate::client(dir.path());
+    let key_path = dir.path().join("vault.key");
+    let data_dir = dir.path().join("breach-10k-data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let profile_id = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Breach Cache 10k".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(key_path.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+
+    // Add 10 compromised items directly in the unlocked daemon so they become items #9,991..=10,000
+    // in our 10,000-entry persisted breach cache.
+    let mut compromised_ids = Vec::with_capacity(10);
+    for idx in 0..10usize {
+        let id = match client
+            .request(&DaemonRequest::AddItem {
+                title: format!("Compromised Login #{idx}"),
+                username: format!("user{idx}@example.com"),
+                password: SensitiveString::new(format!("pwned-secret-password-{idx:02}")),
+                item_type: coyote_vault_core::envelope::ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: Some("https://example.com".into()),
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => unreachable!(),
+        };
+        compromised_ids.push(id);
+    }
+
+    // Lock the daemon, open the local `.vault` cache directly to inspect exact candidate HMAC tags
+    // and seed `9,990` clean `0`-hit rows followed by the `10` compromised rows (`pwned_count = 7`).
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    let cache_vault_path = dir
+        .path()
+        .join("state")
+        .join("vaults")
+        .join(format!("{profile_id}.vault"));
+    let pw = SecretString::from(HUMAN_PASSWORD);
+    let key_factor =
+        coyote_vault_core::keyfile::derive_keyfiles_factor(&[key_path.as_path()]).unwrap();
+    {
+        let mut vault = Vault::open_with_factors(
+            &cache_vault_path,
+            UnlockFactors {
+                master_password: &pw,
+                keyfile_factor: &key_factor,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let candidates = vault.collect_breach_audit_candidates().unwrap();
+        assert_eq!(candidates.len(), 10);
+
+        let mut entries = Vec::with_capacity(10_000);
+        for idx in 1..=9_990u64 {
+            let mut id_bytes = [0u8; 16];
+            id_bytes[..8].copy_from_slice(&idx.to_be_bytes());
+            let mut tag = [0u8; 32];
+            tag[..8].copy_from_slice(&idx.to_le_bytes());
+            entries.push(PersistedBreachEntry {
+                item_id: Uuid::from_bytes(id_bytes),
+                password_hmac_tag: Some(tag),
+                email_hmac_tag: None,
+                checked_at_unix: 1_700_080_000,
+                pwned_count: 0,
+                site_breach_names: Vec::new(),
+                account_breach_names: Vec::new(),
+            });
+        }
+        for candidate in &candidates {
+            assert!(compromised_ids.contains(&candidate.item_id));
+            entries.push(PersistedBreachEntry {
+                item_id: candidate.item_id,
+                password_hmac_tag: candidate.password_hmac_tag,
+                email_hmac_tag: candidate.email_hmac_tag,
+                checked_at_unix: 1_700_080_000,
+                pwned_count: 7,
+                site_breach_names: Vec::new(),
+                account_breach_names: Vec::new(),
+            });
+        }
+        assert_eq!(entries.len(), 10_000);
+        vault
+            .persist_breach_audit_cache(1_700_080_000, entries)
+            .unwrap();
+        assert_eq!(vault.security_state().unwrap().breach_cache.len(), 10_000);
+    }
+
+    // Unlock in `coyoted` and verify `GetBreachAuditStatus` (`project_breach_findings`) surfaces all
+    // 10 compromised items without truncating past 4,096!
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_id),
+            credentials: credentials(dir.path()),
+            target_slot_id: None,
+        })
+        .unwrap();
+    let status = match client
+        .request(&DaemonRequest::GetBreachAuditStatus)
+        .unwrap()
+    {
+        DaemonResponse::BreachAuditStatus { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(status.checked_at_unix, Some(1_700_080_000));
+    assert_eq!(status.compromised_passwords, 10);
+    assert_eq!(status.findings.len(), 10);
+    assert!(
+        status
+            .findings
+            .iter()
+            .all(|finding| finding.pwned_password_count == 7)
+    );
+    server.stop();
+}

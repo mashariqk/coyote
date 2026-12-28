@@ -46,9 +46,9 @@ pub const MAX_HLC_DRIFT_MS: u64 = 86_400_000;
 pub const MAX_REMOTE_HLC_LOGICAL: u32 = 65_535;
 /// `ISO/IEC 7816-4` block padding quantum (`4,096` bytes) applied to inner shared-folder sync plaintexts.
 pub const SYNC_PAD_BLOCK_SIZE: usize = 4096;
-/// Maximum unpadded serialized plaintext size (`192 MiB`) permitted for a single sync wire bundle.
-pub const MAX_SYNC_BUNDLE_PLAINTEXT_BYTES: usize = 192 * 1024 * 1024;
-/// Maximum `XChaCha20-Poly1305` ciphertext size (`192 MiB + 4 KiB + 16 B`) permitted for a padded sync bundle.
+/// Maximum unpadded serialized plaintext size (`384 MiB`, aligned to `MAX_CHECKPOINT_BYTES`) permitted for a single sync wire bundle.
+pub const MAX_SYNC_BUNDLE_PLAINTEXT_BYTES: usize = MAX_CHECKPOINT_BYTES;
+/// Maximum `XChaCha20-Poly1305` ciphertext size (`384 MiB + 4 KiB + 16 B`) permitted for a padded sync bundle.
 pub const MAX_SYNC_BUNDLE_CIPHERTEXT_BYTES: usize =
     MAX_SYNC_BUNDLE_PLAINTEXT_BYTES + SYNC_PAD_BLOCK_SIZE + 16;
 /// Byte width (`32` bytes = `256` bits) of a blind sync channel directory identifier.
@@ -910,9 +910,10 @@ fn merge_shared_folder_records(
     if local_meta.key_epoch < remote_meta.key_epoch {
         return Ok(remote.clone());
     }
-    let ordering = local
-        .hlc
-        .cmp(&remote.hlc)
+    let ordering = local_meta
+        .grant_seq
+        .cmp(&remote_meta.grant_seq)
+        .then_with(|| local.hlc.cmp(&remote.hlc))
         .then_with(|| local.revision.cmp(&remote.revision));
     let primary_is_local = match ordering {
         std::cmp::Ordering::Greater => true,
@@ -974,6 +975,7 @@ fn merge_shared_folder_records(
         .shared_folder
         .take()
         .ok_or(VaultError::AuthenticationFailed)?;
+    meta.grant_seq = local_meta.grant_seq.max(remote_meta.grant_seq);
     meta.members = combined_members;
     meta.required_upgrade_object_bytes = local_meta
         .required_upgrade_object_bytes

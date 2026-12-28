@@ -36,8 +36,8 @@ pub const MAX_RECORDED_HARVEST_INCIDENTS: usize = 8;
 /// Maximum number of exposed item/file entries recorded inside a single [`HarvestIncident`].
 pub const MAX_EXPOSED_ITEMS_PER_INCIDENT: usize = 64;
 
-/// Maximum number of per-item breach audit cache entries stored in [`VaultSecurityState`].
-pub const MAX_CACHED_BREACH_ENTRIES: usize = 4096;
+/// Maximum number of per-item breach audit cache entries stored in [`VaultSecurityState`] (`262,144`).
+pub const MAX_CACHED_BREACH_ENTRIES: usize = crate::sync::MAX_CHECKPOINT_RECORDS;
 
 /// Maximum number of breach catalog names persisted per item in [`PersistedBreachEntry`].
 pub const MAX_BREACH_NAMES_PER_ITEM: usize = 64;
@@ -211,6 +211,25 @@ pub struct PersistedBreachEntry {
     pub site_breach_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_breach_names: Vec<String>,
+}
+
+impl PersistedBreachEntry {
+    /// Reports whether this cache entry records at least one compromised password, breached site, or
+    /// breached email account finding (so positive findings can be prioritized ahead of `0`-hit rows).
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`PersistedBreachEntry`] to inspect.
+    ///
+    /// # Returns
+    ///
+    /// Returns `true` when `pwned_count > 0`, `site_breach_names` is non-empty, or
+    /// `account_breach_names` is non-empty; otherwise `false`.
+    pub fn has_positive_finding(&self) -> bool {
+        self.pwned_count > 0
+            || !self.site_breach_names.is_empty()
+            || !self.account_breach_names.is_empty()
+    }
 }
 
 impl std::fmt::Debug for PersistedBreachEntry {
@@ -420,6 +439,295 @@ impl std::fmt::Debug for HarvestIncident {
     }
 }
 
+/// Serde adapter packing `Vec<PersistedBreachEntry>` into a single canonical binary-Base64 buffer
+/// (`b"CYBC1\0"`) inside [`VaultSecurityState`] so `100,000+` cached breach entries serialize in
+/// milliseconds without per-item JSON key overhead while zeroizing transient tag buffers.
+pub mod compact_breach_cache {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{
+        Deserialize, Deserializer, Serializer, de::Error as DeError, ser::Error as SerError,
+    };
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    use super::{MAX_BREACH_NAMES_PER_ITEM, MAX_CACHED_BREACH_ENTRIES, PersistedBreachEntry};
+
+    const MAGIC: &[u8; 6] = b"CYBC1\0";
+    const FLAG_HAS_PASSWORD_TAG: u8 = 0x01;
+    const FLAG_HAS_EMAIL_TAG: u8 = 0x02;
+    const FLAG_HAS_PWNED_COUNT: u8 = 0x04;
+    const FLAG_HAS_SITE_BREACHES: u8 = 0x08;
+    const FLAG_HAS_ACCOUNT_BREACHES: u8 = 0x10;
+    const KNOWN_FLAGS_MASK: u8 = 0x1f;
+    const MAX_PACKED_RAW_BYTES: usize = 34 * 1024 * 1024;
+
+    /// Appends a bounded `Vec<String>` breach-name list (`1..=MAX_BREACH_NAMES_PER_ITEM`, each
+    /// `1..=256` UTF-8 bytes) with `u16` little-endian length prefixes onto `out`.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Destination binary buffer receiving the length-prefixed names.
+    /// * `names` - Non-empty slice of breach catalog names to encode.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` on valid bounds, or `Err(&'static str)` if count or name byte lengths
+    /// violate [`MAX_BREACH_NAMES_PER_ITEM`] or `1..=256`.
+    fn write_breach_names(out: &mut Vec<u8>, names: &[String]) -> Result<(), &'static str> {
+        if names.is_empty() || names.len() > MAX_BREACH_NAMES_PER_ITEM {
+            return Err("invalid breach name list count");
+        }
+        let count = u16::try_from(names.len()).map_err(|_| "breach name count overflow")?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for name in names {
+            if name.is_empty() || name.len() > 256 {
+                return Err("invalid breach name byte length");
+            }
+            let len = u16::try_from(name.len()).map_err(|_| "breach name length overflow")?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+        }
+        Ok(())
+    }
+
+    /// Reads a fixed-size byte slice of length `len` from `cursor`, advancing `cursor` in place.
+    ///
+    /// # Arguments
+    ///
+    /// * `cursor` - Mutable remaining byte slice being parsed.
+    /// * `len` - Exact number of bytes to consume.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(&[u8])` of length `len`, or `Err(&'static str)` if `cursor` is truncated.
+    fn take_bytes<'a>(cursor: &mut &'a [u8], len: usize) -> Result<&'a [u8], &'static str> {
+        let (head, tail) = cursor
+            .split_at_checked(len)
+            .ok_or("truncated compact breach cache payload")?;
+        *cursor = tail;
+        Ok(head)
+    }
+
+    /// Decodes a `u16`-prefixed non-empty list of validated UTF-8 breach catalog names from `cursor`.
+    ///
+    /// # Arguments
+    ///
+    /// * `cursor` - Mutable remaining byte slice being parsed.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(Vec<String>)` when all count, length (`1..=256`), and UTF-8 checks pass, or
+    /// `Err(&'static str)` on malformed or out-of-bounds input.
+    fn read_breach_names(cursor: &mut &[u8]) -> Result<Vec<String>, &'static str> {
+        let count_bytes: [u8; 2] = take_bytes(cursor, 2)?
+            .try_into()
+            .map_err(|_| "invalid breach name count header")?;
+        let count = usize::from(u16::from_le_bytes(count_bytes));
+        if count == 0 || count > MAX_BREACH_NAMES_PER_ITEM {
+            return Err("breach name list count out of bounds");
+        }
+        let mut names = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len_bytes: [u8; 2] = take_bytes(cursor, 2)?
+                .try_into()
+                .map_err(|_| "invalid breach name length header")?;
+            let len = usize::from(u16::from_le_bytes(len_bytes));
+            if len == 0 || len > 256 {
+                return Err("breach name byte length out of bounds");
+            }
+            let utf8 = std::str::from_utf8(take_bytes(cursor, len)?)
+                .map_err(|_| "invalid UTF-8 breach name")?;
+            names.push(utf8.to_owned());
+        }
+        Ok(names)
+    }
+
+    /// Packs `entries` into a canonical `CYBC1` binary frame and serializes it as unpadded Base64.
+    ///
+    /// # Arguments
+    ///
+    /// * `entries` - Slice of [`PersistedBreachEntry`] records to serialize.
+    /// * `serializer` - Active serde [`Serializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(S::Ok)` with the encoded Base64 string, or `S::Error` if bounds fail.
+    pub fn serialize<S: Serializer>(
+        entries: &[PersistedBreachEntry],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if entries.len() > MAX_CACHED_BREACH_ENTRIES {
+            return Err(S::Error::custom("breach cache exceeds maximum entry count"));
+        }
+        let count = u32::try_from(entries.len())
+            .map_err(|_| S::Error::custom("breach cache count overflow"))?;
+        let mut raw = Zeroizing::new(Vec::with_capacity(
+            10usize.saturating_add(entries.len().saturating_mul(57)),
+        ));
+        raw.extend_from_slice(MAGIC);
+        raw.extend_from_slice(&count.to_le_bytes());
+        for entry in entries {
+            let mut flags = 0u8;
+            if entry.password_hmac_tag.is_some() {
+                flags |= FLAG_HAS_PASSWORD_TAG;
+            }
+            if entry.email_hmac_tag.is_some() {
+                flags |= FLAG_HAS_EMAIL_TAG;
+            }
+            if entry.pwned_count > 0 {
+                flags |= FLAG_HAS_PWNED_COUNT;
+            }
+            if !entry.site_breach_names.is_empty() {
+                flags |= FLAG_HAS_SITE_BREACHES;
+            }
+            if !entry.account_breach_names.is_empty() {
+                flags |= FLAG_HAS_ACCOUNT_BREACHES;
+            }
+            raw.extend_from_slice(entry.item_id.as_bytes());
+            raw.push(flags);
+            raw.extend_from_slice(&entry.checked_at_unix.to_le_bytes());
+            if let Some(tag) = &entry.password_hmac_tag {
+                raw.extend_from_slice(tag);
+            }
+            if let Some(tag) = &entry.email_hmac_tag {
+                raw.extend_from_slice(tag);
+            }
+            if entry.pwned_count > 0 {
+                raw.extend_from_slice(&entry.pwned_count.to_le_bytes());
+            }
+            if !entry.site_breach_names.is_empty() {
+                write_breach_names(&mut raw, &entry.site_breach_names).map_err(S::Error::custom)?;
+            }
+            if !entry.account_breach_names.is_empty() {
+                write_breach_names(&mut raw, &entry.account_breach_names)
+                    .map_err(S::Error::custom)?;
+            }
+        }
+        let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(raw.as_slice()));
+        serializer.serialize_str(encoded.as_str())
+    }
+
+    /// Decodes and validates a canonical `CYBC1` Base64 string back into `Vec<PersistedBreachEntry>`.
+    ///
+    /// # Arguments
+    ///
+    /// * `deserializer` - Active serde [`Deserializer`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(Vec<PersistedBreachEntry>)` when framing, bounds, and UTF-8 names validate, or
+    /// `D::Error` on any oversized, truncated, or non-canonical byte sequence.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<PersistedBreachEntry>, D::Error> {
+        let encoded = Zeroizing::new(String::deserialize(deserializer)?);
+        if encoded.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_b64_len = MAX_PACKED_RAW_BYTES.div_ceil(3).saturating_mul(4);
+        if encoded.len() > max_b64_len {
+            return Err(D::Error::custom("packed breach cache exceeds maximum size"));
+        }
+        let raw = Zeroizing::new(
+            STANDARD_NO_PAD
+                .decode(encoded.as_bytes())
+                .map_err(|_| D::Error::custom("invalid compact breach cache base64"))?,
+        );
+        if raw.len() > MAX_PACKED_RAW_BYTES {
+            return Err(D::Error::custom(
+                "decoded breach cache exceeds maximum size",
+            ));
+        }
+        let mut cursor = raw.as_slice();
+        let magic = take_bytes(&mut cursor, MAGIC.len()).map_err(D::Error::custom)?;
+        if magic != MAGIC {
+            return Err(D::Error::custom("invalid compact breach cache header"));
+        }
+        let count_bytes: [u8; 4] = take_bytes(&mut cursor, 4)
+            .map_err(D::Error::custom)?
+            .try_into()
+            .map_err(|_| D::Error::custom("invalid compact breach cache count"))?;
+        let count = usize::try_from(u32::from_le_bytes(count_bytes))
+            .map_err(|_| D::Error::custom("invalid compact breach cache count"))?;
+        if count > MAX_CACHED_BREACH_ENTRIES || cursor.len() < count.saturating_mul(25) {
+            return Err(D::Error::custom("compact breach cache count out of bounds"));
+        }
+        let mut entries = Vec::with_capacity(count.min(16_384));
+        for _ in 0..count {
+            let id_bytes: [u8; 16] = take_bytes(&mut cursor, 16)
+                .map_err(D::Error::custom)?
+                .try_into()
+                .map_err(|_| D::Error::custom("invalid breach entry UUID"))?;
+            let flags = *take_bytes(&mut cursor, 1)
+                .map_err(D::Error::custom)?
+                .first()
+                .ok_or_else(|| D::Error::custom("missing breach entry flags"))?;
+            if flags & !KNOWN_FLAGS_MASK != 0 {
+                return Err(D::Error::custom("unknown compact breach entry flags"));
+            }
+            let ts_bytes: [u8; 8] = take_bytes(&mut cursor, 8)
+                .map_err(D::Error::custom)?
+                .try_into()
+                .map_err(|_| D::Error::custom("invalid breach entry timestamp"))?;
+            let checked_at_unix = i64::from_le_bytes(ts_bytes);
+            let password_hmac_tag = if flags & FLAG_HAS_PASSWORD_TAG != 0 {
+                let tag: [u8; 32] = take_bytes(&mut cursor, 32)
+                    .map_err(D::Error::custom)?
+                    .try_into()
+                    .map_err(|_| D::Error::custom("invalid password HMAC tag"))?;
+                Some(tag)
+            } else {
+                None
+            };
+            let email_hmac_tag = if flags & FLAG_HAS_EMAIL_TAG != 0 {
+                let tag: [u8; 32] = take_bytes(&mut cursor, 32)
+                    .map_err(D::Error::custom)?
+                    .try_into()
+                    .map_err(|_| D::Error::custom("invalid email HMAC tag"))?;
+                Some(tag)
+            } else {
+                None
+            };
+            let pwned_count = if flags & FLAG_HAS_PWNED_COUNT != 0 {
+                let cnt_bytes: [u8; 8] = take_bytes(&mut cursor, 8)
+                    .map_err(D::Error::custom)?
+                    .try_into()
+                    .map_err(|_| D::Error::custom("invalid pwned count"))?;
+                let value = u64::from_le_bytes(cnt_bytes);
+                if value == 0 {
+                    return Err(D::Error::custom("non-canonical zero pwned count"));
+                }
+                value
+            } else {
+                0
+            };
+            let site_breach_names = if flags & FLAG_HAS_SITE_BREACHES != 0 {
+                read_breach_names(&mut cursor).map_err(D::Error::custom)?
+            } else {
+                Vec::new()
+            };
+            let account_breach_names = if flags & FLAG_HAS_ACCOUNT_BREACHES != 0 {
+                read_breach_names(&mut cursor).map_err(D::Error::custom)?
+            } else {
+                Vec::new()
+            };
+            entries.push(PersistedBreachEntry {
+                item_id: Uuid::from_bytes(id_bytes),
+                password_hmac_tag,
+                email_hmac_tag,
+                checked_at_unix,
+                pwned_count,
+                site_breach_names,
+                account_breach_names,
+            });
+        }
+        if !cursor.is_empty() {
+            return Err(D::Error::custom("trailing bytes in compact breach cache"));
+        }
+        Ok(entries)
+    }
+}
+
 /// Persistent `DEK`-encrypted security posture, scan timestamps, and anti-harvesting incident log
 /// stored inside [`crate::crypto::SlotsManifest`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -434,7 +742,11 @@ pub struct VaultSecurityState {
     pub harvest_incidents: Vec<HarvestIncident>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_breach_audit_at_unix: Option<i64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "compact_breach_cache"
+    )]
     pub breach_cache: Vec<PersistedBreachEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_master_password_auth_unix: Option<i64>,

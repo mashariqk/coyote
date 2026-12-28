@@ -514,7 +514,8 @@ pub fn seal_chaff_block(
 
 /// Serializes [`BlocksManifest`] to JSON, pads it to a 512-byte boundary, and encrypts it under a
 /// single-use `HKDF-SHA384` subkey (`coyote:v1:cnsa2:blocks-manifest-subkey`) derived from `dek`,
-/// binding `FORMAT_VERSION`, `identity_commitment`, and `all_blocks_sha384` into `AES-256-GCM` AAD.
+/// binding `FORMAT_VERSION`, `identity_commitment`, and `blocks_table_commitment` into
+/// `AES-256-GCM` AAD.
 ///
 /// # Arguments
 ///
@@ -522,7 +523,8 @@ pub fn seal_chaff_block(
 /// * `manifest` - [`BlocksManifest`] recording total block count and packed chaff UUIDs.
 /// * `identity_commitment` - 48-byte `vault_header` identity commitment preventing cross-vault
 ///   transplants.
-/// * `all_blocks_sha384` - 48-byte [`hash_block_rows`] digest over every row in `vault_blocks`.
+/// * `blocks_table_commitment` - 48-byte [`compute_blocks_table_commitment`] `BLAKE3` commitment
+///   over every row in `vault_blocks`.
 ///
 /// # Returns
 ///
@@ -532,7 +534,7 @@ pub fn wrap_blocks_manifest(
     dek: &LockedKey,
     manifest: &BlocksManifest,
     identity_commitment: &[u8; 48],
-    all_blocks_sha384: &[u8; 48],
+    blocks_table_commitment: &[u8; 48],
 ) -> Result<DerivedAeadEnvelope, VaultError> {
     let serialized =
         Zeroizing::new(serde_json::to_vec(manifest).map_err(|_| VaultError::Serialization)?);
@@ -541,7 +543,7 @@ pub fn wrap_blocks_manifest(
     aad.extend_from_slice(b"coyote:v1:cnsa2:blocks-manifest-aad:");
     aad.extend_from_slice(&crate::storage::FORMAT_VERSION.to_le_bytes());
     aad.extend_from_slice(identity_commitment);
-    aad.extend_from_slice(all_blocks_sha384);
+    aad.extend_from_slice(blocks_table_commitment);
     aead_seal_with_subkey(
         dek.expose(),
         b"coyote:v1:cnsa2:blocks-manifest-subkey",
@@ -551,15 +553,16 @@ pub fn wrap_blocks_manifest(
 }
 
 /// Verifies pre-AEAD 512-byte padding bounds, authenticates `envelope` against
-/// `identity_commitment` and `all_blocks_sha384` under `dek`, strips ISO/IEC 7816-4 padding, and
-/// deserializes [`BlocksManifest`].
+/// `identity_commitment` and `blocks_table_commitment` under `dek`, strips ISO/IEC 7816-4 padding,
+/// and deserializes [`BlocksManifest`].
 ///
 /// # Arguments
 ///
 /// * `dek` - Vault Data Encryption Key ([`LockedKey`]).
 /// * `envelope` - Wrapped manifest [`DerivedAeadEnvelope`] from `vault_header`.
 /// * `identity_commitment` - 48-byte `vault_header` identity commitment.
-/// * `all_blocks_sha384` - 48-byte [`hash_block_rows`] digest computed over `vault_blocks`.
+/// * `blocks_table_commitment` - 48-byte [`compute_blocks_table_commitment`] `BLAKE3` commitment
+///   computed over `vault_blocks`.
 ///
 /// # Returns
 ///
@@ -570,7 +573,7 @@ pub fn unwrap_blocks_manifest(
     dek: &LockedKey,
     envelope: &DerivedAeadEnvelope,
     identity_commitment: &[u8; 48],
-    all_blocks_sha384: &[u8; 48],
+    blocks_table_commitment: &[u8; 48],
 ) -> Result<BlocksManifest, VaultError> {
     if !envelope
         .ciphertext
@@ -588,7 +591,7 @@ pub fn unwrap_blocks_manifest(
     aad.extend_from_slice(b"coyote:v1:cnsa2:blocks-manifest-aad:");
     aad.extend_from_slice(&crate::storage::FORMAT_VERSION.to_le_bytes());
     aad.extend_from_slice(identity_commitment);
-    aad.extend_from_slice(all_blocks_sha384);
+    aad.extend_from_slice(blocks_table_commitment);
     let padded = aead_open_with_subkey(
         dek.expose(),
         b"coyote:v1:cnsa2:blocks-manifest-subkey",
@@ -602,37 +605,98 @@ pub fn unwrap_blocks_manifest(
 /// Raw `(block_id, nonce, ciphertext)` tuple read in primary-key order from SQLite `vault_blocks`.
 pub type BlockRow = (String, Vec<u8>, Vec<u8>);
 
-/// Enforces [`BLOCK_BUCKET_QUANTUM`] (`16`-row) pool quantization and uniform `24`-byte nonce /
-/// `65,552`-byte ciphertext widths across `rows`, then hashes every `(id, nonce, ciphertext)` field
-/// with `u64` little-endian length prefixes into a 48-byte `SHA-384` table digest bound into
-/// [`BlocksManifest`] AAD.
+/// Computes the domain-separated 32-byte `BLAKE3` digest (`"coyote.v2.block-row\0"`) for a single
+/// `vault_blocks` row after enforcing exact `24`-byte `XNonce` and `65,552`-byte ciphertext widths.
 ///
 /// # Arguments
 ///
-/// * `rows` - Ordered slice of [`BlockRow`] tuples read from `vault_blocks`.
+/// * `block_id` - Canonical primary-key UUID of the `vault_blocks` row.
+/// * `nonce` - `24`-byte `XNonce` blob stored on the row.
+/// * `ciphertext` - `65,552`-byte `XChaCha20-Poly1305` ciphertext blob stored on the row.
 ///
 /// # Returns
 ///
-/// Returns the 48-byte `SHA-384` table digest `[u8; 48]`, or [`VaultError::AuthenticationFailed`]
-/// if row count is below or not a multiple of [`BLOCK_BUCKET_QUANTUM`], or any row violates fixed
-/// nonce/ciphertext dimensions.
-pub fn hash_block_rows(rows: &[BlockRow]) -> Result<[u8; 48], VaultError> {
-    if rows.len() < BLOCK_BUCKET_QUANTUM || !rows.len().is_multiple_of(BLOCK_BUCKET_QUANTUM) {
+/// Returns the 32-byte per-row `BLAKE3` tag `[u8; 32]`, or [`VaultError::AuthenticationFailed`] if
+/// `nonce` or `ciphertext` violates fixed `vault_blocks` dimensions.
+pub fn compute_block_row_tag(
+    block_id: &Uuid,
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> Result<[u8; 32], VaultError> {
+    if nonce.len() != XCHACHA_NONCE_BYTES || ciphertext.len() != FILE_BLOCK_CIPHERTEXT_BYTES {
         return Err(VaultError::AuthenticationFailed);
     }
-    let mut hasher = Sha384::new();
-    for (id, nonce, ciphertext) in rows {
-        if nonce.len() != XCHACHA_NONCE_BYTES || ciphertext.len() != FILE_BLOCK_CIPHERTEXT_BYTES {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"coyote.v2.block-row\0");
+    hasher.update(block_id.as_bytes());
+    hasher.update(nonce);
+    hasher.update(ciphertext);
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Folds sorted `(block_id, row_tag)` pairs in ascending `Uuid` order under `"coyote.v2.blocks-table\0"`
+/// into a 48-byte `BLAKE3` XOF table commitment bound into [`BlocksManifest`] AAD, enforcing
+/// [`BLOCK_BUCKET_QUANTUM`] (`16`-row) quantization within `BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS`.
+///
+/// # Arguments
+///
+/// * `row_tags` - Sorted map of `(block_id, [u8; 32])` per-row tags across all `vault_blocks` rows.
+///
+/// # Returns
+///
+/// Returns the 48-byte `BLAKE3` table commitment `[u8; 48]`, or [`VaultError::AuthenticationFailed`]
+/// if total block count is out of bounds or not a multiple of [`BLOCK_BUCKET_QUANTUM`].
+pub fn compute_blocks_table_commitment(
+    row_tags: &std::collections::BTreeMap<Uuid, [u8; 32]>,
+) -> Result<[u8; 48], VaultError> {
+    let count = row_tags.len();
+    if !(BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS).contains(&count)
+        || !count.is_multiple_of(BLOCK_BUCKET_QUANTUM)
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"coyote.v2.blocks-table\0");
+    for (block_id, row_tag) in row_tags {
+        hasher.update(block_id.as_bytes());
+        hasher.update(row_tag);
+    }
+    let mut out = [0u8; 48];
+    hasher.finalize_xof().fill(&mut out);
+    Ok(out)
+}
+
+/// Enforces [`BLOCK_BUCKET_QUANTUM`] (`16`-row) pool quantization, canonical lowercase UUID keys,
+/// and uniform `24`-byte nonce / `65,552`-byte ciphertext widths across `rows`, computing the
+/// sorted per-row `BLAKE3` 48-byte table commitment bound into [`BlocksManifest`] AAD.
+///
+/// # Arguments
+///
+/// * `rows` - Slice of [`BlockRow`] tuples read from `vault_blocks`.
+///
+/// # Returns
+///
+/// Returns the 48-byte `BLAKE3` table commitment `[u8; 48]`, or
+/// [`VaultError::AuthenticationFailed`] on invalid UUIDs, duplicate IDs, non-quantized counts, or
+/// malformed row dimensions.
+pub fn hash_block_rows(rows: &[BlockRow]) -> Result<[u8; 48], VaultError> {
+    if !(BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS).contains(&rows.len())
+        || !rows.len().is_multiple_of(BLOCK_BUCKET_QUANTUM)
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut row_tags = std::collections::BTreeMap::new();
+    for (raw_id, nonce, ciphertext) in rows {
+        let id = Uuid::parse_str(raw_id).map_err(|_| VaultError::AuthenticationFailed)?;
+        if id.to_string() != *raw_id {
             return Err(VaultError::AuthenticationFailed);
         }
-        for field in [id.as_bytes(), nonce, ciphertext] {
-            hasher.update((field.len() as u64).to_le_bytes());
-            hasher.update(field);
+        let tag = compute_block_row_tag(&id, nonce, ciphertext)?;
+        if row_tags.insert(id, tag).is_some() {
+            return Err(VaultError::AuthenticationFailed);
         }
     }
-    let mut output = [0u8; 48];
-    output.copy_from_slice(&hasher.finalize());
-    Ok(output)
+    compute_blocks_table_commitment(&row_tags)
 }
 
 /// Generates a random RFC 4122 version-4 [`Uuid`] directly from 16 bytes of OS CSPRNG entropy.

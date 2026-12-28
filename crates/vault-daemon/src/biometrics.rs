@@ -950,14 +950,15 @@ fn random_uuid() -> Result<Uuid, VaultError> {
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 
-/// Creates a `0700` private directory on disk while refusing symbolic links or non-directory
-/// filesystem entries.
+/// Creates a `0700` private directory on disk (and strips inherited NTFS ACLs to `SYSTEM`,
+/// `Administrators`, and the current user on Windows) while refusing symbolic links or
+/// non-directory filesystem entries.
 ///
 /// # Arguments
-/// * `path` - Target directory path to create and harden with `0700` permissions on Unix.
+/// * `path` - Target directory path to create and harden with private permissions.
 ///
 /// # Returns
-/// `Ok(())` once `path` exists as a verified real directory with `0700` mode on Unix, or
+/// `Ok(())` once `path` exists as a verified real directory with private permissions, or
 /// `VaultError::Crypto` / `VaultError::Io` if `path` is a symlink, non-directory, or permission
 /// hardening fails.
 pub fn create_private_directory(path: &Path) -> Result<(), VaultError> {
@@ -982,6 +983,149 @@ pub fn create_private_directory(path: &Path) -> Result<(), VaultError> {
         {
             return Err(VaultError::Crypto("private directory permissions mismatch"));
         }
+    }
+    #[cfg(windows)]
+    {
+        restrict_windows_path_to_current_user(path, true)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+/// Extracts the `"S-1-..."` current-user SID from `whoami.exe /user /fo csv /nh` output.
+///
+/// # Arguments
+/// * `output` - Standard output captured from `whoami.exe /user /fo csv /nh`.
+///
+/// # Returns
+/// `Some(String)` containing the validated `"S-1-..."` SID token, or `None` if malformed.
+pub(crate) fn parse_whoami_user_sid_csv(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim_ascii();
+        let Some(sid_start) = trimmed.rfind("\"S-1-") else {
+            continue;
+        };
+        let after_quote = trimmed.get(sid_start + 1..)?;
+        let end_quote = after_quote.find('"')?;
+        let candidate = after_quote.get(..end_quote)?;
+        let valid = candidate.len() > 4
+            && candidate.starts_with("S-1-")
+            && candidate
+                .bytes()
+                .skip(2)
+                .all(|byte| byte.is_ascii_digit() || byte == b'-');
+        if valid {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+/// Resolves and caches the current Windows process user's `*S-1-...` SID principal (falling back to
+/// `USERDOMAIN\USERNAME` / `USERNAME`) for locale-independent `icacls.exe` DACL grants.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Ok(String)` principal token ready for `icacls.exe /grant:r`, or `Err(VaultError::Crypto)` if
+/// neither `whoami.exe` nor the Windows user environment variables yield an identity.
+fn current_windows_icacls_principal() -> Result<String, VaultError> {
+    use std::{os::windows::process::CommandExt, sync::OnceLock};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static CACHED_SID: OnceLock<Option<String>> = OnceLock::new();
+    let sid = CACHED_SID.get_or_init(|| {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let whoami = system_root.join(r"System32\whoami.exe");
+        if !whoami.is_file() {
+            return None;
+        }
+        let mut cmd = std::process::Command::new(whoami);
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["/user", "/fo", "csv", "/nh"]);
+        let output = crate::subprocess::run_command_with_timeout(
+            &mut cmd,
+            None,
+            crate::subprocess::NON_INTERACTIVE_TIMEOUT,
+        )
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = std::str::from_utf8(&output.stdout).ok()?;
+        parse_whoami_user_sid_csv(text)
+    });
+    if let Some(sid) = sid {
+        return Ok(format!("*{sid}"));
+    }
+    let username = std::env::var("USERNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or(VaultError::Crypto(
+            "unable to determine current Windows user principal for private DACL",
+        ))?;
+    if let Ok(domain) = std::env::var("USERDOMAIN")
+        && !domain.trim().is_empty()
+    {
+        Ok(format!(r"{domain}\{username}"))
+    } else {
+        Ok(username)
+    }
+}
+
+#[cfg(windows)]
+/// Strips inherited NTFS ACL entries from `path` via `%SystemRoot%\System32\icacls.exe` and grants
+/// full control exclusively to `SYSTEM` (`*S-1-5-18`), `Administrators` (`*S-1-5-32-544`), and the
+/// current user principal.
+///
+/// # Arguments
+/// * `path` - File or directory path whose NTFS DACL must be restricted.
+/// * `is_dir` - `true` to apply `(OI)(CI)F` container/object inheritance; `false` for file-only `F`.
+///
+/// # Returns
+/// `Ok(())` when `icacls.exe` succeeds within `NON_INTERACTIVE_TIMEOUT`, or `Err(VaultError)` if
+/// `path` is a symlink, `icacls.exe` is missing, or DACL application fails.
+pub(crate) fn restrict_windows_path_to_current_user(
+    path: &Path,
+    is_dir: bool,
+) -> Result<(), VaultError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(VaultError::Crypto("refusing to modify symlink NTFS DACL"));
+    }
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let icacls = system_root.join(r"System32\icacls.exe");
+    if !icacls.is_file() {
+        return Err(VaultError::Crypto(
+            "System32\\icacls.exe is required to harden private NTFS permissions",
+        ));
+    }
+    let principal = current_windows_icacls_principal()?;
+    let perm = if is_dir { "(OI)(CI)F" } else { "F" };
+    let mut cmd = std::process::Command::new(icacls);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("*S-1-5-18:{perm}"))
+        .arg(format!("*S-1-5-32-544:{perm}"))
+        .arg(format!("{principal}:{perm}"));
+    let output = crate::subprocess::run_command_with_timeout(
+        &mut cmd,
+        None,
+        crate::subprocess::NON_INTERACTIVE_TIMEOUT,
+    )
+    .map_err(VaultError::Io)?;
+    if !output.status.success() {
+        return Err(VaultError::Crypto(
+            "failed to harden Windows NTFS DACL on private path",
+        ));
     }
     Ok(())
 }
@@ -2240,5 +2384,19 @@ mod tests {
         .args(["-u"])
         .arg(&app)
         .status();
+    }
+
+    #[test]
+    fn parses_windows_whoami_sid_csv_safely() {
+        assert_eq!(
+            super::parse_whoami_user_sid_csv(
+                "\"desktop-pc\\alice, jr.\",\"S-1-5-21-3623811015-3361044348-30300820-1013\"\r\n"
+            ),
+            Some("S-1-5-21-3623811015-3361044348-30300820-1013".to_owned())
+        );
+        assert_eq!(
+            super::parse_whoami_user_sid_csv("\"bad\",\"S-1-5-21-abc\""),
+            None
+        );
     }
 }

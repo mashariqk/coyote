@@ -2404,6 +2404,7 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
         clocks: None,
         shared_folder: Some(coyote_vault_core::sharing::SharedFolderMeta {
             key_epoch: grant.key_epoch,
+            grant_seq: grant.grant_seq,
             owner_fingerprint: grant.owner_fingerprint.clone(),
             fek_base64: grant.fek_base64.clone(),
             epoch_anchor: coyote_vault_core::sharing::SharedEpochAnchor {
@@ -5874,6 +5875,7 @@ fn test_forward_compatible_object_bytes_hooks_return_update_required_and_pause_w
         folder_id: future_folder_id,
         name: "Future 1MiB Shared".into(),
         key_epoch: 1,
+        grant_seq: 1,
         object_bytes: 1_048_576,
         owner_fingerprint: owner_pk.short_fingerprint(),
         fek_base64: fek_b64,
@@ -8520,5 +8522,280 @@ fn export_recovery_qr_verifies_step_up_before_unwrapping_recovery_seed() -> Resu
     })?;
     assert_eq!(seed_unwrap_calls.load(Ordering::SeqCst), 1);
     assert!(exported.compact_code.starts_with("CYQ1"));
+    Ok(())
+}
+
+#[test]
+fn breach_cache_retains_all_findings_at_10k_items_and_prioritizes_compromised_entries()
+-> Result<(), VaultError> {
+    use coyote_vault_core::lookout::{MAX_CACHED_BREACH_ENTRIES, PersistedBreachEntry};
+
+    assert_eq!(
+        MAX_CACHED_BREACH_ENTRIES,
+        coyote_vault_core::sync::MAX_CHECKPOINT_RECORDS
+    );
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let path = dir.path().join("breach_cache_10k.vault");
+    let device_key = test_device_key(b"breach-cache-10k-device-key");
+    let password = SecretString::from("correct horse battery staple");
+    let mut vault = Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password,
+            keyfile_factor: &device_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+
+    let mut entries = Vec::with_capacity(10_000);
+    for idx in 1..=10_000u64 {
+        let mut id_bytes = [0u8; 16];
+        id_bytes[..8].copy_from_slice(&idx.to_be_bytes());
+        let mut pw_tag = [0u8; 32];
+        pw_tag[..8].copy_from_slice(&idx.to_le_bytes());
+        let compromised = idx > 9_990;
+        entries.push(PersistedBreachEntry {
+            item_id: Uuid::from_bytes(id_bytes),
+            password_hmac_tag: Some(pw_tag),
+            email_hmac_tag: if compromised { Some(pw_tag) } else { None },
+            checked_at_unix: 1_700_050_000,
+            pwned_count: if compromised { 7 } else { 0 },
+            site_breach_names: if compromised {
+                vec!["ExampleBreach2026".to_owned()]
+            } else {
+                Vec::new()
+            },
+            account_breach_names: Vec::new(),
+        });
+    }
+
+    vault.persist_breach_audit_cache(1_700_050_000, entries)?;
+
+    // Verify in-memory `manifest_cache` coherence immediately after `persist_breach_audit_cache`
+    // AND across a subsequent single-item write before cold-reopening from SQLite!
+    let cached_state = vault.security_state()?;
+    assert_eq!(cached_state.breach_cache.len(), 10_000);
+    assert_eq!(
+        cached_state
+            .breach_cache
+            .iter()
+            .take(10)
+            .filter(|entry| entry.pwned_count == 7)
+            .count(),
+        10,
+        "positive breach findings must sort strictly ahead of 0-hit rows"
+    );
+
+    let probe_id = vault.add_item(&record(
+        "Post-Cache Coherence Probe",
+        "alice@example.com",
+        "unbreakable-horse-staple-99",
+    ))?;
+    drop(vault);
+
+    let reopened = Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password,
+            keyfile_factor: &device_key,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )?;
+    let persisted = reopened.security_state()?;
+    assert_eq!(persisted.last_breach_audit_at_unix, Some(1_700_050_000));
+    assert_eq!(persisted.breach_cache.len(), 10_000);
+    let positive_count = persisted
+        .breach_cache
+        .iter()
+        .filter(|entry| entry.pwned_count == 7 && entry.site_breach_names.len() == 1)
+        .count();
+    assert_eq!(positive_count, 10);
+    assert!(
+        persisted
+            .breach_cache
+            .iter()
+            .take(10)
+            .all(|entry| entry.has_positive_finding())
+    );
+    assert_eq!(
+        reopened.get_item(&probe_id)?.title,
+        "Post-Cache Coherence Probe"
+    );
+    Ok(())
+}
+
+#[test]
+fn same_epoch_shared_folder_replay_cannot_revert_renamed_folder_title() -> Result<(), VaultError> {
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let owner_path = dir.path().join("owner.vault");
+    let member_path = dir.path().join("member.vault");
+    let owner_key = test_device_key(b"shared-replay-owner-key");
+    let member_key = test_device_key(b"shared-replay-member-key");
+    let pw = SecretString::from("correct horse battery staple");
+
+    let mut owner = Vault::init_with_enrollment(
+        &owner_path,
+        NewSlotEnrollment {
+            label: "owner".into(),
+            master_password: &pw,
+            keyfile_factor: &owner_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+    let mut member = Vault::init_with_enrollment(
+        &member_path,
+        NewSlotEnrollment {
+            label: "member".into(),
+            master_password: &pw,
+            keyfile_factor: &member_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+
+    // Create shared folder at `epoch = 1, grant_seq = 1`, invite member (`grant_seq = 2`),
+    // and export initial bundle named `"Team Alpha"`.
+    let folder_id = owner.create_shared_folder("Team Alpha")?;
+    let member_bundle = RecipientKeyBundle::from_public_key(member.public_key());
+    let invite = owner.invite_folder_member(&folder_id, "Bob", &member_bundle)?;
+    let bundle_alpha = owner.export_shared_folder_bundle(&folder_id)?;
+
+    // Rename folder within `epoch = 1` (`grant_seq` advances monotonically) and export `"Team Beta"`.
+    let seq_after_rename = owner.rename_shared_folder(&folder_id, "Team Beta")?;
+    assert!(seq_after_rename > 2);
+    let bundle_beta = owner.export_shared_folder_bundle(&folder_id)?;
+
+    // Member accepts invite and applies `"Team Beta"`.
+    let accepted_id = member.accept_folder_invite(&invite)?;
+    assert_eq!(accepted_id, folder_id);
+    member.merge_shared_folder_bundle(&bundle_beta)?;
+    assert_eq!(
+        member
+            .list_shared_folders()?
+            .first()
+            .map(|f| f.name.as_str()),
+        Some("Team Beta")
+    );
+
+    // Replaying the older same-epoch `"Team Alpha"` bundle (`grant_seq < local_meta.grant_seq`)
+    // MUST fail authentication and preserve `"Team Beta"`.
+    assert!(matches!(
+        member.merge_shared_folder_bundle(&bundle_alpha),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    assert_eq!(
+        member
+            .list_shared_folders()?
+            .first()
+            .map(|f| f.name.as_str()),
+        Some("Team Beta")
+    );
+    Ok(())
+}
+
+#[test]
+fn incremental_blocks_manifest_skips_unmodified_block_reads_and_catches_single_bit_tamper()
+-> Result<(), VaultError> {
+    use coyote_vault_core::{
+        failpoints::install_db_block_read_counter,
+        files::{FILE_BLOCK_SIZE, NewFileInput},
+    };
+
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let path = dir.path().join("incremental_blocks.vault");
+    let device_key = test_device_key(b"incremental-blocks-device-key");
+    let password = SecretString::from("correct horse battery staple");
+    let mut vault = Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password,
+            keyfile_factor: &device_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+
+    // Add 4 files of 8 blocks (`512 KiB`) each => 32 real blocks across `vault_blocks`.
+    let payload = vec![0x5Au8; FILE_BLOCK_SIZE * 8];
+    for idx in 0..4u8 {
+        vault.add_file(NewFileInput {
+            filename: format!("chunked-{idx}.bin"),
+            mime_type: "application/octet-stream".to_owned(),
+            notes: None,
+            updated_at_unix: 1_700_000_000 + i64::from(idx),
+            folder_id: None,
+            parent_id: None,
+            bytes: &payload,
+        })?;
+    }
+
+    // Instrument `vault_blocks` SELECT reads during a 5th `add_file` and prove 0 existing blocks
+    // are re-read from SQLite!
+    let block_reads = install_db_block_read_counter(path.clone());
+    let fifth_id = vault.add_file(NewFileInput {
+        filename: "chunked-4.bin".to_owned(),
+        mime_type: "application/octet-stream".to_owned(),
+        notes: None,
+        updated_at_unix: 1_700_000_010,
+        folder_id: None,
+        parent_id: None,
+        bytes: &payload,
+    })?;
+    assert_eq!(
+        block_reads.reads(),
+        0,
+        "incremental BlocksManifest update must re-read 0 unmodified vault_blocks rows"
+    );
+    assert_eq!(
+        vault.get_file(&fifth_id)?.bytes.as_slice(),
+        payload.as_slice()
+    );
+    drop(block_reads);
+    drop(vault);
+
+    // Verify clean cold reopen succeeds before tampering.
+    let verified = Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password,
+            keyfile_factor: &device_key,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )?;
+    drop(verified);
+
+    // Flip 1 single bit in a `vault_blocks` row's ciphertext and prove `Vault::open` rejects it.
+    let raw_conn = rusqlite::Connection::open(&path)?;
+    let (tamper_id, mut blob): (String, Vec<u8>) = raw_conn.query_row(
+        "SELECT block_id, ciphertext FROM vault_blocks ORDER BY block_id ASC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let first = blob.first_mut().ok_or(VaultError::AuthenticationFailed)?;
+    *first ^= 0x01;
+    raw_conn.execute(
+        "UPDATE vault_blocks SET ciphertext = ?2 WHERE block_id = ?1",
+        rusqlite::params![tamper_id, blob],
+    )?;
+    drop(raw_conn);
+
+    assert!(matches!(
+        Vault::open_with_factors(
+            &path,
+            UnlockFactors {
+                master_password: &password,
+                keyfile_factor: &device_key,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        ),
+        Err(VaultError::AuthenticationFailed)
+    ));
     Ok(())
 }

@@ -437,14 +437,15 @@ where
     }
 }
 
-/// Opens `path` exclusively with `create_new(true)` (failing if it already exists) and `0600`
-/// permissions on Unix.
+/// Opens `path` exclusively with `create_new(true)` (failing if it already exists), enforces
+/// `0600` permissions on Unix, and strips inherited NTFS ACLs to the current user on Windows.
 ///
 /// # Arguments
 /// * `path` - New file path to create exclusively for writing.
 ///
 /// # Returns
-/// `Ok(fs::File)` opened for writing, or `VaultError::Io` if `path` already exists or open fails.
+/// `Ok(fs::File)` opened for writing with restricted permissions, or `VaultError` if `path`
+/// already exists, open fails, or Windows DACL hardening fails.
 fn private_create_new(path: &Path) -> Result<fs::File, VaultError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -453,7 +454,14 @@ fn private_create_new(path: &Path) -> Result<fs::File, VaultError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    Ok(options.open(path)?)
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    if let Err(error) = crate::biometrics::restrict_windows_path_to_current_user(path, false) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
 }
 
 /// Deterministically sorted folder maps, item summaries, item attachments, and standalone file
@@ -773,33 +781,36 @@ fn build_one_pux_archive(
     let mut exported_items = 0usize;
     let mut exported_files = 0usize;
 
-    for summary in &structure.summaries {
-        let record = vault.get_item(&summary.id)?;
-        let bucket = if let Some(shared_id) = record.folder_id {
-            OnePuxBucket::SharedFolder(shared_id)
-        } else if let Some(personal_id) = record.personal_folder_id {
-            OnePuxBucket::PersonalFolder(personal_id)
-        } else {
-            OnePuxBucket::PersonalRoot
-        };
+    for summary_chunk in structure.summaries.chunks(1024) {
+        let chunk_ids: Vec<Uuid> = summary_chunk.iter().map(|s| s.id).collect();
+        let batch = vault.get_items_batch(&chunk_ids)?;
+        for (item_id, record) in batch {
+            let bucket = if let Some(shared_id) = record.folder_id {
+                OnePuxBucket::SharedFolder(shared_id)
+            } else if let Some(personal_id) = record.personal_folder_id {
+                OnePuxBucket::PersonalFolder(personal_id)
+            } else {
+                OnePuxBucket::PersonalRoot
+            };
 
-        let mut attachment_descriptors = Vec::new();
-        if let Some(files) = structure.attached_files.get(&summary.id) {
-            for file_meta in files {
-                let decrypted = vault.get_file(&file_meta.id)?;
-                let doc_id = file_meta.id.simple().to_string();
-                let safe_name = sanitize_imported_filename(&file_meta.filename);
-                let zip_entry_name = format!("files/{doc_id}__{safe_name}");
-                zip.add_deflated_file(&zip_entry_name, decrypted.bytes.as_slice())?;
-                attachment_descriptors.push((doc_id, safe_name, decrypted.bytes.len()));
-                exported_files = exported_files.saturating_add(1);
+            let mut attachment_descriptors = Vec::new();
+            if let Some(files) = structure.attached_files.get(&item_id) {
+                for file_meta in files {
+                    let decrypted = vault.get_file(&file_meta.id)?;
+                    let doc_id = file_meta.id.simple().to_string();
+                    let safe_name = sanitize_imported_filename(&file_meta.filename);
+                    let zip_entry_name = format!("files/{doc_id}__{safe_name}");
+                    zip.add_deflated_file(&zip_entry_name, decrypted.bytes.as_slice())?;
+                    attachment_descriptors.push((doc_id, safe_name, decrypted.bytes.len()));
+                    exported_files = exported_files.saturating_add(1);
+                }
             }
-        }
 
-        let item_value = one_pux_item_value(&summary.id, &record, &attachment_descriptors);
-        drop(record);
-        bucket_items.0.entry(bucket).or_default().push(item_value);
-        exported_items = exported_items.saturating_add(1);
+            let item_value = one_pux_item_value(&item_id, &record, &attachment_descriptors);
+            drop(record);
+            bucket_items.0.entry(bucket).or_default().push(item_value);
+            exported_items = exported_items.saturating_add(1);
+        }
     }
 
     for standalone in &structure.standalone_files {
@@ -1529,15 +1540,10 @@ fn build_kdbx4_archive(
     let mut exported_files = 0usize;
     let mut exported_folders = 0usize;
 
-    for summary in root_items {
-        exported_files = exported_files.saturating_add(write_kdbx_item_entry(
-            vault,
-            &mut writer,
-            summary,
-            structure.attached_files.get(&summary.id),
-        )?);
-        exported_items = exported_items.saturating_add(1);
-    }
+    let (added_items, added_files) =
+        write_kdbx_item_batch(vault, &mut writer, &root_items, &structure.attached_files)?;
+    exported_items = exported_items.saturating_add(added_items);
+    exported_files = exported_files.saturating_add(added_files);
 
     for (folder_id, name) in &structure.personal_folders {
         writer.push_raw("<Group><UUID>");
@@ -1547,15 +1553,10 @@ fn build_kdbx4_archive(
         writer.push_raw("</Name><IsExpanded>True</IsExpanded>");
         write_kdbx_times(&mut writer, now_unix, None);
         if let Some(items) = personal_groups.get(folder_id) {
-            for summary in items {
-                exported_files = exported_files.saturating_add(write_kdbx_item_entry(
-                    vault,
-                    &mut writer,
-                    summary,
-                    structure.attached_files.get(&summary.id),
-                )?);
-                exported_items = exported_items.saturating_add(1);
-            }
+            let (group_items, group_files) =
+                write_kdbx_item_batch(vault, &mut writer, items, &structure.attached_files)?;
+            exported_items = exported_items.saturating_add(group_items);
+            exported_files = exported_files.saturating_add(group_files);
         }
         writer.push_raw("</Group>");
         exported_folders = exported_folders.saturating_add(1);
@@ -1569,15 +1570,10 @@ fn build_kdbx4_archive(
         writer.push_raw("</Name><IsExpanded>True</IsExpanded>");
         write_kdbx_times(&mut writer, now_unix, None);
         if let Some(items) = shared_groups.get(folder_id) {
-            for summary in items {
-                exported_files = exported_files.saturating_add(write_kdbx_item_entry(
-                    vault,
-                    &mut writer,
-                    summary,
-                    structure.attached_files.get(&summary.id),
-                )?);
-                exported_items = exported_items.saturating_add(1);
-            }
+            let (group_items, group_files) =
+                write_kdbx_item_batch(vault, &mut writer, items, &structure.attached_files)?;
+            exported_items = exported_items.saturating_add(group_items);
+            exported_files = exported_files.saturating_add(group_files);
         }
         for file in structure
             .standalone_files
@@ -1618,15 +1614,14 @@ fn build_kdbx4_archive(
         writer.push_raw(&recycle_uuid_b64);
         writer.push_raw("</UUID><Name>Recycle Bin</Name><IsExpanded>False</IsExpanded>");
         write_kdbx_times(&mut writer, now_unix, None);
-        for summary in trashed_items {
-            exported_files = exported_files.saturating_add(write_kdbx_item_entry(
-                vault,
-                &mut writer,
-                summary,
-                structure.attached_files.get(&summary.id),
-            )?);
-            exported_items = exported_items.saturating_add(1);
-        }
+        let (bin_items, bin_files) = write_kdbx_item_batch(
+            vault,
+            &mut writer,
+            &trashed_items,
+            &structure.attached_files,
+        )?;
+        exported_items = exported_items.saturating_add(bin_items);
+        exported_files = exported_files.saturating_add(bin_files);
         for file in trashed_standalone_files {
             write_kdbx_standalone_file_entry(vault, &mut writer, file)?;
             exported_files = exported_files.saturating_add(1);
@@ -1897,25 +1892,62 @@ fn write_kdbx_times(writer: &mut KdbxXmlWriter, updated_unix: i64, expires_unix:
     writer.push_raw("</LocationChanged></Times>");
 }
 
-/// Streams one item record and its attached files from `vault`, interns any binary attachments into
-/// `writer`, and emits its `<Entry>...</Entry>` XML block (including `<History>` snapshots).
+/// Streams `summaries` in `<= 1,024`-item multi-core decrypted batches via
+/// [`Vault::get_items_batch`] and appends each item (with any attached binary slots) to `writer`.
 ///
 /// # Arguments
-/// * `vault` - Unlocked `Vault` from which the item and attachments are decrypted.
-/// * `writer` - Mutable `KdbxXmlWriter` receiving XML and interned attachment blobs.
-/// * `summary` - `ItemSummary` identifying the item to export.
-/// * `attachments` - Optional list of `FileSummary` attachments belonging to `summary.id`.
+/// * `vault` - Unlocked [`Vault`] handle supplying batched item and attachment decryption.
+/// * `writer` - Destination [`KdbxXmlWriter`] receiving KDBX 4.0 `<Entry>` XML and binary slots.
+/// * `summaries` - Ordered slice of [`ItemSummary`] references belonging to the current group.
+/// * `attached_files` - Map of parent item UUIDs to attached [`FileSummary`] descriptors.
 ///
 /// # Returns
-/// `Ok(usize)` count of attachments exported for this item, or a `VaultError` if decrypting the
-/// item or any attachment fails.
-fn write_kdbx_item_entry(
+/// `Ok((exported_items, exported_files))` counts written for `summaries`, or a [`VaultError`] if
+/// decrypting any item batch or attachment fails.
+fn write_kdbx_item_batch(
     vault: &Vault,
     writer: &mut KdbxXmlWriter,
-    summary: &ItemSummary,
+    summaries: &[&ItemSummary],
+    attached_files: &BTreeMap<Uuid, Vec<FileSummary>>,
+) -> Result<(usize, usize), VaultError> {
+    let mut item_count = 0usize;
+    let mut file_count = 0usize;
+    for chunk in summaries.chunks(1024) {
+        let chunk_ids: Vec<Uuid> = chunk.iter().map(|s| s.id).collect();
+        let batch = vault.get_items_batch(&chunk_ids)?;
+        for (item_id, record) in batch {
+            file_count = file_count.saturating_add(write_kdbx_decrypted_item_entry(
+                vault,
+                writer,
+                &item_id,
+                &record,
+                attached_files.get(&item_id),
+            )?);
+            item_count = item_count.saturating_add(1);
+        }
+    }
+    Ok((item_count, file_count))
+}
+
+/// Appends one already-decrypted [`VaultRecord`] item (and any attached files) to `writer`.
+///
+/// # Arguments
+/// * `vault` - Unlocked [`Vault`] handle used to decrypt attached files if present.
+/// * `writer` - Destination [`KdbxXmlWriter`].
+/// * `item_id` - Primary-key UUID of the exported item.
+/// * `record` - Decrypted [`VaultRecord`] item payload.
+/// * `attachments` - Optional list of `FileSummary` attachments belonging to `item_id`.
+///
+/// # Returns
+/// `Ok(usize)` count of attachments exported for this item, or a `VaultError` if decrypting any
+/// attachment fails.
+fn write_kdbx_decrypted_item_entry(
+    vault: &Vault,
+    writer: &mut KdbxXmlWriter,
+    item_id: &Uuid,
+    record: &VaultRecord,
     attachments: Option<&Vec<FileSummary>>,
 ) -> Result<usize, VaultError> {
-    let record = vault.get_item(&summary.id)?;
     let mut binary_refs = Vec::new();
     let mut exported_attachments = 0usize;
     if let Some(files) = attachments {
@@ -1927,7 +1959,7 @@ fn write_kdbx_item_entry(
         }
     }
 
-    write_kdbx_record_body(writer, &summary.id, &record, &binary_refs, true);
+    write_kdbx_record_body(writer, item_id, record, &binary_refs, true);
     Ok(exported_attachments)
 }
 
@@ -2185,93 +2217,96 @@ fn build_csv_export(vault: &Vault, include_trashed: bool) -> Result<EncodedExpor
         ..CsvDisclosures::default()
     };
 
-    for summary in &structure.summaries {
-        let record = vault.get_item(&summary.id)?;
-        let folder_label = if let Some(shared_id) = record.folder_id {
-            structure
-                .shared_folders
-                .get(&shared_id)
-                .cloned()
-                .unwrap_or_default()
-        } else if let Some(personal_id) = record.personal_folder_id {
-            structure
-                .personal_folders
-                .get(&personal_id)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let item_type = match record.item_type {
-            ItemType::Login => "login",
-            ItemType::SecureNote => "secure_note",
-            ItemType::PaymentCard => "payment_card",
-            ItemType::Identity => "identity",
-            ItemType::SshKey => "ssh_key",
-            ItemType::ApiCredential => "api_credential",
-        };
-        let details_json = Zeroizing::new(match &record.details {
-            Some(details) => {
-                serde_json::to_string(details).map_err(|_| VaultError::Serialization)?
-            }
-            None => String::new(),
-        });
-        let custom_json = Zeroizing::new(serialize_custom_fields_csv(&record.custom_fields)?);
-        let tags = Zeroizing::new(record.tags.join(";"));
-        let updated = record.updated_at_unix.to_string();
-        disclosures.omitted_password_history_entries = disclosures
-            .omitted_password_history_entries
-            .saturating_add(record.password_history.len());
+    for summary_chunk in structure.summaries.chunks(1024) {
+        let chunk_ids: Vec<Uuid> = summary_chunk.iter().map(|s| s.id).collect();
+        let batch = vault.get_items_batch(&chunk_ids)?;
+        for (_, record) in batch {
+            let folder_label = if let Some(shared_id) = record.folder_id {
+                structure
+                    .shared_folders
+                    .get(&shared_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else if let Some(personal_id) = record.personal_folder_id {
+                structure
+                    .personal_folders
+                    .get(&personal_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let item_type = match record.item_type {
+                ItemType::Login => "login",
+                ItemType::SecureNote => "secure_note",
+                ItemType::PaymentCard => "payment_card",
+                ItemType::Identity => "identity",
+                ItemType::SshKey => "ssh_key",
+                ItemType::ApiCredential => "api_credential",
+            };
+            let details_json = Zeroizing::new(match &record.details {
+                Some(details) => {
+                    serde_json::to_string(details).map_err(|_| VaultError::Serialization)?
+                }
+                None => String::new(),
+            });
+            let custom_json = Zeroizing::new(serialize_custom_fields_csv(&record.custom_fields)?);
+            let tags = Zeroizing::new(record.tags.join(";"));
+            let updated = record.updated_at_unix.to_string();
+            disclosures.omitted_password_history_entries = disclosures
+                .omitted_password_history_entries
+                .saturating_add(record.password_history.len());
 
-        // `Text` cells are descriptive and neutralized for spreadsheets; `Secret` cells (password
-        // and TOTP) are written byte-exact so a migration never silently changes a credential.
-        let cells: [(&str, CsvCell); 14] = [
-            (folder_label.as_str(), CsvCell::Text),
-            (if record.favorite { "1" } else { "0" }, CsvCell::Text),
-            (
-                if record.trashed_at_unix.is_some() {
-                    "1"
-                } else {
-                    "0"
-                },
-                CsvCell::Text,
-            ),
-            (item_type, CsvCell::Text),
-            (record.title.as_str(), CsvCell::Text),
-            (record.username.as_str(), CsvCell::Text),
-            (record.password.as_str(), CsvCell::Secret),
-            (record.url.as_deref().unwrap_or(""), CsvCell::Text),
-            (record.totp.as_deref().unwrap_or(""), CsvCell::Secret),
-            (record.notes.as_deref().unwrap_or(""), CsvCell::Text),
-            (tags.as_str(), CsvCell::Text),
-            (details_json.as_str(), CsvCell::Text),
-            (custom_json.as_str(), CsvCell::Text),
-            (updated.as_str(), CsvCell::Text),
-        ];
-        for (index, (value, kind)) in cells.iter().enumerate() {
-            if index > 0 {
-                csv.push(',');
-            }
-            let formula_like = is_spreadsheet_formula_prefix(value);
-            match kind {
-                CsvCell::Text if formula_like => {
-                    disclosures.spreadsheet_neutralized_cells =
-                        disclosures.spreadsheet_neutralized_cells.saturating_add(1);
-                    let neutralized = Zeroizing::new(format!("'{value}"));
-                    write_csv_field(&mut csv, neutralized.as_str());
+            // `Text` cells are descriptive and neutralized for spreadsheets; `Secret` cells (password
+            // and TOTP) are written byte-exact so a migration never silently changes a credential.
+            let cells: [(&str, CsvCell); 14] = [
+                (folder_label.as_str(), CsvCell::Text),
+                (if record.favorite { "1" } else { "0" }, CsvCell::Text),
+                (
+                    if record.trashed_at_unix.is_some() {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                    CsvCell::Text,
+                ),
+                (item_type, CsvCell::Text),
+                (record.title.as_str(), CsvCell::Text),
+                (record.username.as_str(), CsvCell::Text),
+                (record.password.as_str(), CsvCell::Secret),
+                (record.url.as_deref().unwrap_or(""), CsvCell::Text),
+                (record.totp.as_deref().unwrap_or(""), CsvCell::Secret),
+                (record.notes.as_deref().unwrap_or(""), CsvCell::Text),
+                (tags.as_str(), CsvCell::Text),
+                (details_json.as_str(), CsvCell::Text),
+                (custom_json.as_str(), CsvCell::Text),
+                (updated.as_str(), CsvCell::Text),
+            ];
+            for (index, (value, kind)) in cells.iter().enumerate() {
+                if index > 0 {
+                    csv.push(',');
                 }
-                CsvCell::Secret if formula_like => {
-                    disclosures.formula_like_secret_cells =
-                        disclosures.formula_like_secret_cells.saturating_add(1);
-                    write_csv_field(&mut csv, value);
+                let formula_like = is_spreadsheet_formula_prefix(value);
+                match kind {
+                    CsvCell::Text if formula_like => {
+                        disclosures.spreadsheet_neutralized_cells =
+                            disclosures.spreadsheet_neutralized_cells.saturating_add(1);
+                        let neutralized = Zeroizing::new(format!("'{value}"));
+                        write_csv_field(&mut csv, neutralized.as_str());
+                    }
+                    CsvCell::Secret if formula_like => {
+                        disclosures.formula_like_secret_cells =
+                            disclosures.formula_like_secret_cells.saturating_add(1);
+                        write_csv_field(&mut csv, value);
+                    }
+                    _ => write_csv_field(&mut csv, value),
                 }
-                _ => write_csv_field(&mut csv, value),
             }
+            csv.push_str("\r\n");
+
+            drop(record);
+            exported_items = exported_items.saturating_add(1);
         }
-        csv.push_str("\r\n");
-
-        drop(record);
-        exported_items = exported_items.saturating_add(1);
     }
 
     let mut bytes = Zeroizing::new(Vec::with_capacity(csv.len()));

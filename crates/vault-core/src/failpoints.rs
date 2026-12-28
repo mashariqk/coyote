@@ -64,13 +64,17 @@ struct FailpointRule {
 
 /// Registry entry binding a unique guard ID and `.vault` database path to an atomic decrypt counter.
 type DbDecryptCounterEntry = (u64, PathBuf, Arc<AtomicUsize>);
+/// Registry entry binding a unique guard ID and `.vault` database path to an atomic `vault_blocks` read counter.
+type DbBlockReadCounterEntry = (u64, PathBuf, Arc<AtomicUsize>);
 
 static NEXT_RULE_ID: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_ARGON2_EVALS: AtomicUsize = AtomicUsize::new(0);
 static GLOBAL_RECORD_DECRYPTS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_DB_DECRYPT_COUNTERS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_DB_BLOCK_READ_COUNTERS: AtomicUsize = AtomicUsize::new(0);
 static RULES: OnceLock<Mutex<Vec<FailpointRule>>> = OnceLock::new();
 static DB_DECRYPT_COUNTERS: OnceLock<Mutex<Vec<DbDecryptCounterEntry>>> = OnceLock::new();
+static DB_BLOCK_READ_COUNTERS: OnceLock<Mutex<Vec<DbBlockReadCounterEntry>>> = OnceLock::new();
 
 thread_local! {
     static THREAD_ARGON2_EVALS: Cell<usize> = const { Cell::new(0) };
@@ -468,6 +472,127 @@ pub fn record_db_decrypt_evaluations(conn_path: Option<&str>, count: usize) {
     };
     let candidate = Path::new(raw_path);
     let guard = db_decrypt_counters_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (_, target, counter) in guard.iter() {
+        if paths_match(target, candidate) {
+            counter.fetch_add(count, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Lazily initializes and returns the process-wide mutex guarding per-database `vault_blocks` read counters.
+///
+/// # Arguments
+///
+/// * None.
+///
+/// # Returns
+///
+/// Returns a `'static` reference to the [`Mutex`] protecting active [`DbBlockReadCounterEntry`] items.
+fn db_block_read_counters_lock() -> &'static Mutex<Vec<DbBlockReadCounterEntry>> {
+    DB_BLOCK_READ_COUNTERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// RAII handle tracking `vault_blocks` ciphertext row `SELECT` reads scoped strictly to one SQLite
+/// `.vault` file so incremental `BlocksManifest` tests run isolated from parallel tests.
+pub struct DbBlockReadCounterGuard {
+    id: u64,
+    counter: Arc<AtomicUsize>,
+}
+
+impl DbBlockReadCounterGuard {
+    /// Reads the number of `vault_blocks` rows read from SQLite on this database since installation or reset.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Active per-database `vault_blocks` read counter guard.
+    ///
+    /// # Returns
+    ///
+    /// Returns the `usize` count of `vault_blocks` rows read from the target `.vault` path.
+    pub fn reads(&self) -> usize {
+        self.counter.load(Ordering::SeqCst)
+    }
+
+    /// Resets this database's `vault_blocks` row-read counter back to `0`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Active per-database `vault_blocks` read counter guard.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()` after zeroing the atomic counter.
+    pub fn reset(&self) {
+        self.counter.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Drop for DbBlockReadCounterGuard {
+    /// Unregisters the per-database `vault_blocks` read counter when the guard leaves scope.
+    ///
+    /// # Arguments
+    ///
+    /// * `&mut self` - Guard being dropped.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()` after pruning `self.id` and decrementing `ACTIVE_DB_BLOCK_READ_COUNTERS`.
+    fn drop(&mut self) {
+        let mut guard = db_block_read_counters_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = guard.len();
+        guard.retain(|(id, _, _)| *id != self.id);
+        let removed = before.saturating_sub(guard.len());
+        if removed > 0 {
+            ACTIVE_DB_BLOCK_READ_COUNTERS.fetch_sub(removed, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Installs an isolated `vault_blocks` row-read counter scoped strictly to `target_path`.
+///
+/// # Arguments
+///
+/// * `target_path` - Path to the `.vault` SQLite database file to monitor.
+///
+/// # Returns
+///
+/// Returns an RAII [`DbBlockReadCounterGuard`] whose counter increments only for `vault_blocks`
+/// ciphertext reads on `target_path`.
+pub fn install_db_block_read_counter(target_path: PathBuf) -> DbBlockReadCounterGuard {
+    let id = NEXT_RULE_ID.fetch_add(1, Ordering::Relaxed);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut guard = db_block_read_counters_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.push((id, target_path, Arc::clone(&counter)));
+    ACTIVE_DB_BLOCK_READ_COUNTERS.fetch_add(1, Ordering::SeqCst);
+    DbBlockReadCounterGuard { id, counter }
+}
+
+/// Adds `count` `vault_blocks` ciphertext row reads to any active [`DbBlockReadCounterGuard`]
+/// matching `conn_path`, compiling down to a single relaxed atomic zero check in production.
+///
+/// # Arguments
+///
+/// * `conn_path` - Optional SQLite connection filename (`Connection::path()`).
+/// * `count` - Number of `vault_blocks` rows fetched in the query or batch.
+///
+/// # Returns
+///
+/// Returns `()` after updating any matching per-database `vault_blocks` read counter.
+pub fn record_db_block_reads(conn_path: Option<&str>, count: usize) {
+    if count == 0 || ACTIVE_DB_BLOCK_READ_COUNTERS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(raw_path) = conn_path.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let candidate = Path::new(raw_path);
+    let guard = db_block_read_counters_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     for (_, target, counter) in guard.iter() {

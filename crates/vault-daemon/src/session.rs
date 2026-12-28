@@ -147,6 +147,22 @@ impl IdleProbeCache {
         }
     }
 
+    /// Clears any cached probe snapshot when a session locks so stale pre-lock screen or idle
+    /// states cannot affect a subsequent unlock before the next live probe sample arrives.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after resetting `IdleProbeCacheInner` to default.
+    pub fn clear(&self) {
+        let mut guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = IdleProbeCacheInner::default();
+    }
+
     /// Copies the latest [`IdleProbeCacheInner`] snapshot without performing any OS I/O.
     ///
     /// # Arguments
@@ -305,22 +321,227 @@ impl SystemIdleProvider for SimulatedIdleProvider {
     }
 }
 
-/// Production OS-wide user-input idle detector (`IOHIDSystem` on macOS, `GetLastInputInfo` on
-/// Windows, and `xprintidle` / `org.gnome.Mutter.IdleMonitor` on Linux).
+/// Production OS-wide user-input idle detector (`IOHIDSystem` on macOS, persistent windowless
+/// `GetLastInputInfo` + `LogonUI` PowerShell worker on Windows, and `xprintidle` /
+/// `org.gnome.Mutter.IdleMonitor` on Linux).
 #[derive(Default)]
-pub struct OsSystemIdleProvider;
+pub struct OsSystemIdleProvider {
+    #[cfg(target_os = "windows")]
+    windows_worker: Mutex<WindowsIdleState>,
+}
 
 impl OsSystemIdleProvider {
-    /// Constructs a stateless [`OsSystemIdleProvider`].
+    /// Constructs a fresh [`OsSystemIdleProvider`].
     ///
     /// # Arguments
     /// * None.
     ///
     /// # Returns
-    /// * [`OsSystemIdleProvider`] instance.
+    /// * [`OsSystemIdleProvider`] instance (lazily spawning its Windows worker on first unlocked sample).
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
+
+    #[cfg(target_os = "windows")]
+    /// Queries the persistent windowless PowerShell idle worker (spawning or respawning it on
+    /// demand with a `2s` reply deadline and `150ms` sample coalescing across paired tick calls).
+    ///
+    /// # Arguments
+    /// * `&self` - [`OsSystemIdleProvider`] owning the mutex-protected worker handle.
+    ///
+    /// # Returns
+    /// * `Some((idle_duration, screen_state))` when the persistent worker responds within `2s`, or `None` on failure.
+    fn query_windows_worker(&self) -> Option<(Option<Duration>, ScreenLockState)> {
+        let mut guard = match self.windows_worker.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((sampled_at, idle, screen)) = guard.recent_sample
+            && sampled_at.elapsed() <= Duration::from_millis(150)
+        {
+            return Some((idle, screen));
+        }
+        if guard.worker.is_none() {
+            guard.worker = WindowsIdleWorker::spawn();
+        }
+        let mut result = guard.worker.as_mut().and_then(WindowsIdleWorker::query);
+        if result.is_none() {
+            guard.worker = None;
+            guard.worker = WindowsIdleWorker::spawn();
+            result = guard.worker.as_mut().and_then(WindowsIdleWorker::query);
+            if result.is_none() {
+                guard.worker = None;
+            }
+        }
+        if let Some((idle, screen)) = result {
+            guard.recent_sample = Some((Instant::now(), idle, screen));
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "windows")]
+/// PowerShell loop compiled once per persistent Windows idle worker: compiles `CoyoteIdle::IdleMs()`
+/// (`user32.dll!GetLastInputInfo`) at startup, answers `"P\n"` queries with
+/// `"<idle_ms> <0|1|-1>\n"` while disposing `Process` handles, and exits cleanly on `stdin` EOF.
+const WINDOWS_IDLE_WORKER_SCRIPT: &str = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CoyoteIdle { [StructLayout(LayoutKind.Sequential)] public struct LII { public uint cbSize; public uint dwTime; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LII plii); public static long IdleMs() { LII lii = new LII(); lii.cbSize = (uint)Marshal.SizeOf(typeof(LII)); if (!GetLastInputInfo(ref lii)) return -1L; return (long)unchecked((uint)Environment.TickCount - lii.dwTime); } }'; while (($line = [Console]::In.ReadLine()) -ne $null) { if ($line -eq 'P') { $ms = [CoyoteIdle]::IdleMs(); $locked = -1; try { $procs = [System.Diagnostics.Process]::GetProcessesByName('LogonUI'); $locked = if ($procs.Length -gt 0) { 1 } else { 0 }; foreach ($p in $procs) { $p.Dispose() } } catch { $locked = -1 }; try { [Console]::Out.WriteLine(\"$ms $locked\"); [Console]::Out.Flush() } catch { exit 0 } } }";
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct WindowsIdleState {
+    worker: Option<WindowsIdleWorker>,
+    recent_sample: Option<(Instant, Option<Duration>, ScreenLockState)>,
+}
+
+#[cfg(target_os = "windows")]
+/// Persistent windowless PowerShell child process answering `"P\n"` idle and `LogonUI` queries
+/// without per-tick C# compilation or `tasklist.exe` process churn.
+struct WindowsIdleWorker {
+    stdin: Option<std::process::ChildStdin>,
+    rx: std::sync::mpsc::Receiver<String>,
+    child: std::process::Child,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsIdleWorker {
+    /// Spawns a persistent windowless `powershell.exe` worker (`CREATE_NO_WINDOW`) with a bounded
+    /// `stdout` line-reader thread.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Some(WindowsIdleWorker)` when `powershell.exe` and its reader thread start cleanly, or `None`.
+    fn spawn() -> Option<Self> {
+        use std::{
+            io::{BufRead, BufReader, Read},
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !powershell.is_file() {
+            return None;
+        }
+        let mut child = Command::new(powershell)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                WINDOWS_IDLE_WORKER_SCRIPT,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let worker = Self {
+            stdin: Some(stdin),
+            rx,
+            child,
+        };
+        if std::thread::Builder::new()
+            .name("coyote-win-idle-out".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match (&mut reader).take(256).read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if !line.ends_with('\n') || tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .is_err()
+        {
+            return None;
+        }
+        Some(worker)
+    }
+
+    /// Sends a single `"P\n"` sample request to the persistent PowerShell worker and waits up to
+    /// `2` seconds for a `"<idle_ms> <0|1|-1>\n"` reply.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Active [`WindowsIdleWorker`] instance.
+    ///
+    /// # Returns
+    /// * `Some((idle_duration, screen_state))` on a valid timely reply, or `None` on timeout/EOF.
+    fn query(&mut self) -> Option<(Option<Duration>, ScreenLockState)> {
+        use std::io::Write;
+        while self.rx.try_recv().is_ok() {}
+        let stdin = self.stdin.as_mut()?;
+        stdin.write_all(b"P\n").ok()?;
+        stdin.flush().ok()?;
+        let line = self.rx.recv_timeout(Duration::from_secs(2)).ok()?;
+        parse_windows_idle_worker_line(&line)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsIdleWorker {
+    /// Closes `stdin`, terminates the persistent `powershell.exe` child, and reaps its process
+    /// handle so zero orphan PowerShell workers survive lock or shutdown.
+    ///
+    /// # Arguments
+    /// * `&mut self` - [`WindowsIdleWorker`] being dropped.
+    ///
+    /// # Returns
+    /// * `()` after killing and waiting on the child process.
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+/// Parses a `"<idle_ms> <0|1|-1>"` reply line emitted by [`WINDOWS_IDLE_WORKER_SCRIPT`] into an
+/// optional [`Duration`] and three-valued [`ScreenLockState`].
+///
+/// # Arguments
+/// * `line` - Raw stdout line received from the persistent Windows idle worker.
+///
+/// # Returns
+/// * `Some((idle_duration, screen_state))` when the two space-delimited fields parse cleanly, or `None`.
+pub(crate) fn parse_windows_idle_worker_line(
+    line: &str,
+) -> Option<(Option<Duration>, ScreenLockState)> {
+    let mut parts = line.trim_ascii().split_ascii_whitespace();
+    let raw_ms = parts.next()?.parse::<i64>().ok()?;
+    let raw_lock = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let idle = u64::try_from(raw_ms).ok().map(Duration::from_millis);
+    let screen = match raw_lock {
+        "1" => ScreenLockState::Locked,
+        "0" => ScreenLockState::Unlocked,
+        _ => ScreenLockState::Unknown,
+    };
+    Some((idle, screen))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -688,7 +909,7 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     }
 
     #[cfg(target_os = "windows")]
-    /// Queries Windows `user32.dll!GetLastInputInfo` via a windowless PowerShell probe for desktop idle duration.
+    /// Queries Windows `user32.dll!GetLastInputInfo` via the persistent windowless PowerShell idle worker.
     ///
     /// # Arguments
     /// * None.
@@ -696,37 +917,7 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     /// # Returns
     /// * `Some(Duration)` since the last Windows user input event, or `None` on probe failure.
     fn system_idle_duration(&self) -> Option<Duration> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let system_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        if !powershell.is_file() {
-            return None;
-        }
-        let script = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CoyoteIdle { [StructLayout(LayoutKind.Sequential)] public struct LII { public uint cbSize; public uint dwTime; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LII plii); public static uint IdleMs() { LII lii = new LII(); lii.cbSize = (uint)Marshal.SizeOf(typeof(LII)); if (!GetLastInputInfo(ref lii)) return uint.MaxValue; return unchecked((uint)Environment.TickCount - lii.dwTime); } }'; $ms = [CoyoteIdle]::IdleMs(); if ($ms -eq [uint32]::MaxValue) { exit 1 }; [Console]::Out.Write($ms)";
-        let mut cmd = std::process::Command::new(powershell);
-        cmd.creation_flags(CREATE_NO_WINDOW).args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ]);
-        let output = crate::subprocess::run_command_with_timeout(
-            &mut cmd,
-            None,
-            crate::subprocess::PROBE_TIMEOUT,
-        )
-        .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = std::str::from_utf8(&output.stdout).ok()?.trim_ascii();
-        text.parse::<u64>().ok().map(Duration::from_millis)
+        self.query_windows_worker().and_then(|(idle, _)| idle)
     }
 
     #[cfg(target_os = "windows")]
@@ -742,7 +933,8 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     }
 
     #[cfg(target_os = "windows")]
-    /// Queries Windows `System32\tasklist.exe` for `LogonUI.exe` to determine workstation screen-lock state.
+    /// Queries the persistent windowless PowerShell worker for `LogonUI` lock-screen state, falling
+    /// back to `System32\tasklist.exe` only if the PowerShell worker is unavailable.
     ///
     /// # Arguments
     /// * None.
@@ -750,6 +942,11 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     /// # Returns
     /// * [`ScreenLockState::Locked`] if `LogonUI.exe` is active, [`ScreenLockState::Unlocked`] if absent, or [`ScreenLockState::Unknown`] on probe failure.
     fn screen_lock_state(&self) -> ScreenLockState {
+        if let Some((_, state)) = self.query_windows_worker()
+            && state != ScreenLockState::Unknown
+        {
+            return state;
+        }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let system_root = std::env::var_os("SystemRoot")
@@ -1063,6 +1260,57 @@ impl VaultActivityNotifier {
     /// * Fresh [`VaultActivityNotifier`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reports whether the active session is currently in `State::Unlocked` and not shutting down.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `true` when unlocked and live; `false` when `ColdLocked`, `SoftLocked`, or shutting down.
+    pub fn is_unlocked(&self) -> bool {
+        self.state
+            .lock()
+            .map(|guard| guard.unlocked && !guard.shutdown)
+            .unwrap_or(false)
+    }
+
+    /// Parks the calling worker thread on [`VaultActivityNotifier`]'s condition variable while the
+    /// vault is locked, waking immediately when [`Self::on_unlock`] or [`Self::on_shutdown`] fires
+    /// or when `max_wait` elapses.
+    ///
+    /// # Arguments
+    /// * `max_wait` - Maximum duration to block before returning while still locked.
+    ///
+    /// # Returns
+    /// * `true` if daemon shutdown has been signaled; `false` if unlocked or `max_wait` elapsed.
+    pub fn wait_until_unlocked_or_shutdown(&self, max_wait: Duration) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return true;
+        };
+        if guard.shutdown {
+            return true;
+        }
+        if guard.unlocked || max_wait.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + max_wait;
+        while !guard.unlocked && !guard.shutdown {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let Ok((next_guard, wait_res)) = self.cv.wait_timeout(guard, remaining) else {
+                return true;
+            };
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        guard.shutdown
     }
 
     /// Reads the current [`ActivitySnapshotView`] without blocking or waiting on `Session`.
@@ -1736,6 +1984,9 @@ impl Session {
     fn sync_notifier_locked_if_needed(&mut self) {
         if !matches!(self.state, State::Unlocked { .. }) {
             self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
+            if let Some(cache) = &self.idle_probe_cache {
+                cache.clear();
+            }
             let by_harvest = matches!(
                 self.last_lock_reason,
                 Some(LockReasonView::HarvestGuard { .. })
@@ -4252,6 +4503,25 @@ mod tests {
         assert!(!parse_windows_tasklist_screen_locked(
             "INFO: No tasks are running which match the specified criteria.\r\n"
         ));
+        assert_eq!(
+            super::parse_windows_idle_worker_line("14250 0\r\n"),
+            Some((
+                Some(Duration::from_millis(14_250)),
+                super::ScreenLockState::Unlocked
+            ))
+        );
+        assert_eq!(
+            super::parse_windows_idle_worker_line("300 1\n"),
+            Some((
+                Some(Duration::from_millis(300)),
+                super::ScreenLockState::Locked
+            ))
+        );
+        assert_eq!(
+            super::parse_windows_idle_worker_line("-1 -1\n"),
+            Some((None, super::ScreenLockState::Unknown))
+        );
+        assert_eq!(super::parse_windows_idle_worker_line("corrupt"), None);
 
         assert!(parse_linux_screen_locked_output("yes\n"));
         assert!(parse_linux_screen_locked_output("(true,)\n"));

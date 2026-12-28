@@ -142,7 +142,15 @@ pub const MAX_IPC_FRAME_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum serialized AEAD request frame size (`4 MiB`) accepted by `coyoted` before allocation.
 pub const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of simultaneous local IPC client connections served concurrently by `coyoted`.
-pub const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
+pub const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
+/// Pre-authentication deadline (`1,000 ms`) within which a newly accepted IPC socket must deliver
+/// its AEAD-authenticated `sequence = 0` request frame.
+const PRE_AUTH_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Idle keep-alive timeout (`5s`) enforced when at least half (`16`) of `MAX_CONCURRENT_IPC_CLIENTS`
+/// connection slots are occupied.
+const CONGESTED_IDLE_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// Normal idle keep-alive timeout (`60s`) when fewer than `16` concurrent IPC clients are active.
+const NORMAL_IDLE_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INPUT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MASTER_PASSWORD_BYTES: usize = 1024 * 1024;
 const REQUEST_SUBKEY: &[u8] = b"coyote:v1:cnsa2:daemon-ipc-req-subkey";
@@ -212,7 +220,7 @@ impl ServerConfig {
             archive_worker_path: None,
             sync_blob_gc_grace: Duration::from_secs(86_400),
             auto_sync_interval: Duration::from_secs(3),
-            idle_probe_interval: Duration::from_secs(1),
+            idle_probe_interval: Duration::from_secs(2),
             autolock_check_interval: Duration::from_secs(1),
             screen_lock_probe_grace: DEFAULT_SCREEN_LOCK_PROBE_GRACE,
             provider_registry: ProviderRegistry::open_source_defaults(),
@@ -251,6 +259,8 @@ struct ServerInner {
     activity_notifier: Arc<VaultActivityNotifier>,
     shutdown: AtomicBool,
     shutdown_signal: (Mutex<bool>, Condvar),
+    listener_endpoint: String,
+    accept_exited: (Mutex<bool>, Condvar),
     active_clients: AtomicUsize,
     state_dir: PathBuf,
     runtime_dir: PathBuf,
@@ -288,13 +298,14 @@ struct ServerInner {
 
 impl ServerInner {
     /// Marks the daemon as shutting down, wakes all condition-variable waiters (`shutdown_signal`
-    /// and `WatchVaultActivity` long-pollers), and cancels any in-flight breach audit job.
+    /// and `WatchVaultActivity` long-pollers), cancels any in-flight breach audit job, and performs
+    /// a best-effort local self-connect to unblock `coyoted-ipc`'s blocking `accept()`.
     ///
     /// # Arguments
     /// * `&self` - Shared daemon state receiving the shutdown signal.
     ///
     /// # Returns
-    /// `()` after broadcasting shutdown to all background loops and active watchers.
+    /// `()` after broadcasting shutdown to all background loops, active watchers, and the IPC listener.
     fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Ok(mut stopped) = self.shutdown_signal.0.lock() {
@@ -303,6 +314,7 @@ impl ServerInner {
         }
         self.activity_notifier.on_shutdown();
         self.breach_coordinator.request_cancel();
+        wake_blocking_listener(&self.listener_endpoint);
     }
 
     /// Blocks the calling background worker thread on `shutdown_signal` for up to `timeout`,
@@ -447,7 +459,7 @@ impl DaemonServer {
         let auth = AuthBootstrapFile {
             version: FORMAT_VERSION,
             pid: std::process::id(),
-            endpoint,
+            endpoint: endpoint.clone(),
             ipc_key_base64: STANDARD_NO_PAD.encode(ipc_key.expose()),
         };
         write_new_private_file(
@@ -480,6 +492,8 @@ impl DaemonServer {
             activity_notifier,
             shutdown: AtomicBool::new(false),
             shutdown_signal: (Mutex::new(false), Condvar::new()),
+            listener_endpoint: endpoint,
+            accept_exited: (Mutex::new(false), Condvar::new()),
             active_clients: AtomicUsize::new(0),
             state_dir: config.state_dir,
             runtime_dir: config.runtime_dir.clone(),
@@ -516,14 +530,30 @@ impl DaemonServer {
             .set_on_lock_hook(Arc::new(move || cancel_breach.request_cancel()));
         let probe_inner = Arc::clone(&inner);
         let probe_cache = Arc::clone(&idle_probe_cache);
-        let probe_interval = config.idle_probe_interval.max(Duration::from_millis(10));
+        let probe_interval = if !config.idle_timeout.is_zero() {
+            config.idle_probe_interval.min(config.idle_timeout / 4)
+        } else {
+            config.idle_probe_interval
+        }
+        .max(Duration::from_millis(10));
         let idle_probe_thread = thread::Builder::new()
             .name("coyoted-idle-probe".into())
             .spawn(move || {
                 while !probe_inner.shutdown.load(Ordering::SeqCst) {
+                    if !probe_inner.activity_notifier.is_unlocked() {
+                        if probe_inner
+                            .activity_notifier
+                            .wait_until_unlocked_or_shutdown(Duration::from_secs(3600))
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     let idle = idle_provider.system_idle_duration();
                     let screen = idle_provider.screen_lock_state();
-                    if !probe_inner.shutdown.load(Ordering::SeqCst) {
+                    if !probe_inner.shutdown.load(Ordering::SeqCst)
+                        && probe_inner.activity_notifier.is_unlocked()
+                    {
                         probe_cache.record_sample(Instant::now(), idle, screen);
                     }
                     if probe_inner.wait_shutdown_timeout(probe_interval) {
@@ -550,7 +580,22 @@ impl DaemonServer {
         let timer_thread = thread::Builder::new()
             .name("coyoted-autolock".into())
             .spawn(move || {
-                while !timer_inner.wait_shutdown_timeout(autolock_interval) {
+                loop {
+                    if !timer_inner.activity_notifier.is_unlocked()
+                        && autolock_interval >= Duration::from_secs(1)
+                    {
+                        if timer_inner
+                            .activity_notifier
+                            .wait_until_unlocked_or_shutdown(Duration::from_secs(10))
+                        {
+                            break;
+                        }
+                    } else if timer_inner.wait_shutdown_timeout(autolock_interval) {
+                        break;
+                    }
+                    if timer_inner.shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
                     if is_unseated_by_newer_daemon(&timer_inner.runtime_dir, &timer_key) {
                         if let Ok(mut session) = timer_inner.session.lock() {
                             session.lock(true, Instant::now());
@@ -688,7 +733,28 @@ impl DaemonServer {
         }
         self.inner.breach_coordinator.stop_and_join();
         if let Some(thread) = self.accept_thread.take() {
-            let _ = thread.join();
+            let exited = self
+                .inner
+                .accept_exited
+                .0
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    if *guard {
+                        Some(true)
+                    } else {
+                        self.inner
+                            .accept_exited
+                            .1
+                            .wait_timeout(guard, Duration::from_millis(250))
+                            .ok()
+                            .map(|(after, _)| *after)
+                    }
+                })
+                .unwrap_or(false);
+            if exited {
+                let _ = thread.join();
+            }
         }
         if let Some(thread) = self.timer_thread.take() {
             let _ = thread.join();
@@ -785,23 +851,23 @@ impl IoStream for TcpStream {
     }
 }
 
-/// Cross-platform non-blocking local IPC listener (`UnixListener` on Unix, loopback `TcpListener` on Windows).
+/// Cross-platform blocking local IPC listener (`UnixListener` on Unix, loopback `TcpListener` on Windows).
 enum Listener {
     #[cfg(unix)]
-    Unix(UnixListener),
+    Unix(UnixListener, String),
     #[cfg(windows)]
     Tcp(TcpListener),
 }
 
 impl Listener {
-    /// Binds a non-blocking local IPC listener (`0600` `coyoted.sock` inside verified `0700`
+    /// Binds a blocking local IPC listener (`0600` `coyoted.sock` inside verified `0700`
     /// `runtime_dir` on Unix, or `127.0.0.1:0` ephemeral loopback TCP port on Windows).
     ///
     /// # Arguments
     /// * `runtime_dir` - Private runtime directory where the Unix domain socket is created.
     ///
     /// # Returns
-    /// `Ok(Listener)` configured in non-blocking mode, or a `VaultError` if directory permissions
+    /// `Ok(Listener)` configured in blocking mode, or a `VaultError` if directory permissions
     /// are insecure or socket binding fails.
     fn bind(runtime_dir: &Path) -> Result<Self, VaultError> {
         #[cfg(unix)]
@@ -816,16 +882,17 @@ impl Listener {
                     "runtime directory must be a private 0700 directory",
                 ));
             }
-            let listener = UnixListener::bind(socket_path(runtime_dir))?;
-            fs::set_permissions(socket_path(runtime_dir), fs::Permissions::from_mode(0o600))?;
-            listener.set_nonblocking(true)?;
-            Ok(Self::Unix(listener))
+            let sock = socket_path(runtime_dir);
+            let listener = UnixListener::bind(&sock)?;
+            fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+            listener.set_nonblocking(false)?;
+            Ok(Self::Unix(listener, endpoint_string(runtime_dir)))
         }
         #[cfg(windows)]
         {
             let _ = runtime_dir;
             let listener = TcpListener::bind("127.0.0.1:0")?;
-            listener.set_nonblocking(true)?;
+            listener.set_nonblocking(false)?;
             Ok(Self::Tcp(listener))
         }
     }
@@ -841,11 +908,7 @@ impl Listener {
     fn endpoint(&self) -> String {
         match self {
             #[cfg(unix)]
-            Self::Unix(listener) => listener
-                .local_addr()
-                .ok()
-                .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
-                .unwrap_or_default(),
+            Self::Unix(_, endpoint) => endpoint.clone(),
             #[cfg(windows)]
             Self::Tcp(listener) => listener
                 .local_addr()
@@ -854,22 +917,23 @@ impl Listener {
         }
     }
 
-    /// Accepts a pending incoming client stream, switches it to blocking mode with a `5s` initial
-    /// handshake timeout, and on Windows enforces loopback peer IP plus `set_nodelay(true)`.
+    /// Accepts a pending incoming client stream in blocking mode with a `1,000 ms` initial
+    /// pre-authentication handshake timeout, and on Windows enforces loopback peer IP plus
+    /// `set_nodelay(true)`.
     ///
     /// # Arguments
-    /// * `&self` - Non-blocking `Listener` to poll for an incoming connection.
+    /// * `&self` - Blocking `Listener` awaiting an incoming connection.
     ///
     /// # Returns
     /// `Ok(Box<dyn IoStream>)` for an accepted local peer, `Err(VaultError::AuthenticationFailed)`
-    /// for a non-loopback peer, or `Err(VaultError::Io)` (including `WouldBlock` when idle).
+    /// for a non-loopback peer, or `Err(VaultError::Io)` on socket failure.
     fn accept(&self) -> Result<Box<dyn IoStream>, VaultError> {
         match self {
             #[cfg(unix)]
-            Self::Unix(listener) => {
+            Self::Unix(listener, _) => {
                 let (stream, _) = listener.accept()?;
                 stream.set_nonblocking(false)?;
-                stream.set_timeouts(Duration::from_secs(5))?;
+                stream.set_timeouts(PRE_AUTH_FIRST_FRAME_TIMEOUT)?;
                 Ok(Box::new(stream))
             }
             #[cfg(windows)]
@@ -880,18 +944,42 @@ impl Listener {
                 }
                 stream.set_nonblocking(false)?;
                 stream.set_nodelay(true)?;
-                stream.set_timeouts(Duration::from_secs(5))?;
+                stream.set_timeouts(PRE_AUTH_FIRST_FRAME_TIMEOUT)?;
                 Ok(Box::new(stream))
             }
         }
     }
 }
 
-/// Polls `listener` until shutdown, enforcing `MAX_CONCURRENT_IPC_CLIENTS` (`16`) and spawning a
-/// dedicated `coyoted-client` thread running `serve_connection` for each accepted stream.
+/// Performs a best-effort local connection to `endpoint` after `ServerInner::shutdown` is set so
+/// `coyoted-ipc` unblocks immediately from a blocking `listener.accept()` call.
 ///
 /// # Arguments
-/// * `listener` - Bound non-blocking local IPC `Listener`.
+/// * `endpoint` - Bound Unix domain socket path or `127.0.0.1:<port>` loopback TCP address.
+///
+/// # Returns
+/// `()` after attempting the transient local wakeup connection.
+fn wake_blocking_listener(endpoint: &str) {
+    if endpoint.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = UnixStream::connect(endpoint);
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(addr) = endpoint.parse::<std::net::SocketAddr>() {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+        }
+    }
+}
+
+/// Blocks on `listener.accept()` until shutdown, enforcing `MAX_CONCURRENT_IPC_CLIENTS` (`32`) and
+/// spawning a dedicated `coyoted-client` thread running `serve_connection` for each accepted stream.
+///
+/// # Arguments
+/// * `listener` - Bound blocking local IPC `Listener`.
 /// * `inner` - Shared `ServerInner` state and active-client counter.
 /// * `ipc_key` - Page-locked 256-bit master IPC key shared with `coyoted.auth`.
 ///
@@ -901,6 +989,9 @@ fn accept_loop(listener: Listener, inner: Arc<ServerInner>, ipc_key: Arc<LockedK
     while !inner.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok(stream) => {
+                if inner.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 let reserved = inner.active_clients.fetch_add(1, Ordering::SeqCst);
                 if reserved >= MAX_CONCURRENT_IPC_CLIENTS {
                     inner.active_clients.fetch_sub(1, Ordering::SeqCst);
@@ -916,11 +1007,17 @@ fn accept_loop(listener: Listener, inner: Arc<ServerInner>, ipc_key: Arc<LockedK
                     inner.active_clients.fetch_sub(1, Ordering::SeqCst);
                 }
             }
-            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
+            Err(_) => {
+                if inner.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
             }
-            Err(_) => thread::sleep(Duration::from_millis(50)),
         }
+    }
+    if let Ok(mut done) = inner.accept_exited.0.lock() {
+        *done = true;
+        inner.accept_exited.1.notify_all();
     }
 }
 
@@ -969,13 +1066,18 @@ fn serve_connection(
             read_frame_bounded(
                 &mut stream,
                 MAX_REQUEST_FRAME_BYTES,
-                Some(Duration::from_secs(5)),
+                Some(PRE_AUTH_FIRST_FRAME_TIMEOUT),
             )
         } else {
+            let idle_timeout = if inner.active_clients.load(Ordering::SeqCst) >= 16 {
+                CONGESTED_IDLE_FRAME_TIMEOUT
+            } else {
+                NORMAL_IDLE_FRAME_TIMEOUT
+            };
             read_frame_after_idle(
                 &mut stream,
                 MAX_REQUEST_FRAME_BYTES,
-                Duration::from_secs(60),
+                idle_timeout,
                 Duration::from_secs(5),
             )
         };
@@ -2636,7 +2738,7 @@ fn process_request_inner(
                 SecretAccessKind::FileRead,
                 |file| Ok(file.bytes.clone()),
             )?;
-            write_new_private_file(&dest_path, &bytes)?;
+            write_new_restricted_user_file(&dest_path, &bytes)?;
             Ok(DaemonResponse::PathWritten { path: dest_path })
         }
         DaemonRequest::GetFileBytes { file_id } => {
@@ -4642,7 +4744,7 @@ fn create_vault(
             } else {
                 validate_parent_directory(path)?;
                 let generated = generate_keyfile_bytes()?;
-                write_new_private_file(path, generated.as_bytes())?;
+                write_new_restricted_user_file(path, generated.as_bytes())?;
                 generated_disk_key = true;
                 derive_keyfile_slices_factor(&[generated.as_bytes()])?
             }
@@ -4827,7 +4929,7 @@ fn export_device_key_backup(
         &active_keyfiles,
         factor,
     )?;
-    write_new_private_file(&resolved_out, &bytes)?;
+    write_new_restricted_user_file(&resolved_out, &bytes)?;
     Ok(DaemonResponse::PathWritten { path: resolved_out })
 }
 
@@ -5117,7 +5219,7 @@ fn add_unlock_slot(
                     let bytes = backup_bytes
                         .as_deref()
                         .ok_or(VaultError::AuthenticationFailed)?;
-                    write_new_private_file(path, bytes)?;
+                    write_new_restricted_user_file(path, bytes)?;
                     generated = true;
                 }
                 derive_keyfiles_factor(&[path.as_path()])?
@@ -7000,7 +7102,7 @@ fn connect_vault_data_folder(
                 .store_slot_key(&slot_id, generated_material.as_str())?;
             enrolled_in_keychain = true;
         } else if let Some(explicit) = &explicit_disk_key_path {
-            write_new_private_file(explicit, generated_material.as_bytes())?;
+            write_new_restricted_user_file(explicit, generated_material.as_bytes())?;
         } else if let Some(default_key) = &effective_disk_key_path {
             overwrite_private_key_file(default_key, generated_material.as_bytes())?;
         }
@@ -9210,6 +9312,28 @@ pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), Va
     let mut file = options.open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    Ok(())
+}
+
+/// Exclusively creates `path` (`0600` on Unix) and strips inherited Windows NTFS ACLs on
+/// standalone user-chosen destinations (such as exported `.key` Device Keys or saved vault files),
+/// zero-wiping and unlinking `path` if DACL hardening fails.
+///
+/// # Arguments
+/// * `path` - Destination filesystem path that must not already exist.
+/// * `bytes` - Secret byte slice to persist.
+///
+/// # Returns
+/// `Ok(())` once durably written with restricted user-only permissions, or `Err(VaultError)` if
+/// creation, disk writing, or Windows DACL restriction fails.
+pub(crate) fn write_new_restricted_user_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    write_new_private_file(path, bytes)?;
+    #[cfg(windows)]
+    if let Err(error) = crate::biometrics::restrict_windows_path_to_current_user(path, false) {
+        let _ = zero_wipe_and_remove_file(path);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     Ok(())
 }
 

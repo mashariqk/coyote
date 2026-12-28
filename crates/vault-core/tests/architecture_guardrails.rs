@@ -15,10 +15,12 @@ use coyote_vault_core::{
     envelope::{MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES, PAD_BLOCK_SIZE},
     files::{BLOCK_BUCKET_QUANTUM, FILE_BLOCK_SIZE, MAX_FILE_BYTES, MIN_BLOCK_CHAFF_RESERVE},
     keyfile::derive_keyfile_slices_factor,
+    lookout::MAX_CACHED_BREACH_ENTRIES,
     memory::ISOLATED_PAGE_ALIGN,
     storage::{CHAFF_BUCKET_QUANTUM, FORMAT_VERSION, MIN_CHAFF_RESERVE, NewSlotEnrollment, Vault},
     sync::{
-        MAX_CHECKPOINT_RECORDS, SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES_V1, SYNC_POOL_QUANTUM,
+        MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_RECORDS, MAX_SYNC_BUNDLE_PLAINTEXT_BYTES,
+        SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES_V1, SYNC_POOL_QUANTUM,
     },
 };
 use rusqlite::Connection;
@@ -316,7 +318,9 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         assert!(SYNC_POOL_QUANTUM == 8);
         assert!(SYNC_MIN_CHAFF_OBJECTS == 3);
         assert!(MAX_CHECKPOINT_RECORDS >= 262_144);
-        assert!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES >= 16 * 1024 * 1024);
+        assert!(MAX_CACHED_BREACH_ENTRIES == MAX_CHECKPOINT_RECORDS);
+        assert!(MAX_SYNC_BUNDLE_PLAINTEXT_BYTES == MAX_CHECKPOINT_BYTES);
+        assert!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES >= 48 * 1024 * 1024);
     }
 
     let directory = TempDir::new().unwrap();
@@ -694,6 +698,16 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(
         root.join("apps/coyote-desktop/src-tauri/entitlements.plist")
             .is_file()
+    );
+    let entitlements =
+        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/entitlements.plist")).unwrap();
+    assert!(
+        entitlements.contains("com.apple.security.device.camera"),
+        "entitlements.plist must retain camera access for getUserMedia CYQ1 QR recovery"
+    );
+    assert!(
+        !entitlements.contains("com.apple.security.automation.apple-events"),
+        "entitlements.plist must not request unused AppleEvents automation privileges"
     );
     assert!(root.join("scripts/package-macos-dmg.sh").is_file());
     assert!(root.join("scripts/package-windows-installer.ps1").is_file());

@@ -152,8 +152,9 @@ use crate::{
     files::{
         BLOCK_BUCKET_QUANTUM, BlocksManifest, DecryptedFile, FILE_BLOCK_CIPHERTEXT_BYTES, FileMeta,
         FileMetadataPatch, FileSummary, MAX_ATTACHMENTS_PER_ITEM, MAX_FILE_BYTES, MAX_VAULT_BLOCKS,
-        MIN_BLOCK_CHAFF_RESERVE, NewFileInput, decode_file_block_ids, decode_manifest_block_ids,
-        encode_block_ids, hash_block_rows, open_file_chunks, seal_chaff_block, seal_file_chunks,
+        MIN_BLOCK_CHAFF_RESERVE, NewFileInput, compute_block_row_tag,
+        compute_blocks_table_commitment, decode_file_block_ids, decode_manifest_block_ids,
+        encode_block_ids, open_file_chunks, seal_chaff_block, seal_file_chunks,
         unwrap_blocks_manifest, validate_filename, validate_mime_type, wrap_blocks_manifest,
     },
     hardware::{HardwareKeyProvider, YubiKeyConfig, derive_hardware_factor},
@@ -1169,6 +1170,34 @@ struct CachedManifestState {
     manifest: SlotsManifest,
 }
 
+/// Verified in-memory per-block `BLAKE3` row-tag cache avoiding full-table `vault_blocks` reads
+/// across same-connection file mutations.
+#[derive(Clone)]
+struct CachedBlocksState {
+    data_version: i64,
+    blocks_manifest_salt: [u8; 32],
+    blocks_manifest_nonce: [u8; 12],
+    chaff_ids: Vec<Uuid>,
+    row_tags: std::collections::BTreeMap<Uuid, [u8; 32]>,
+}
+
+impl Drop for CachedBlocksState {
+    /// Zeroizes all cached 32-byte `BLAKE3` block row tags and clears chaff UUID vectors on drop.
+    ///
+    /// # Arguments
+    /// * `self` - [`CachedBlocksState`] instance being dropped.
+    ///
+    /// # Returns
+    /// `()` after scrubbing every tag entry.
+    fn drop(&mut self) {
+        for tag in self.row_tags.values_mut() {
+            tag.zeroize();
+        }
+        self.row_tags.clear();
+        self.chaff_ids.clear();
+    }
+}
+
 /// Authenticated handle to an unlocked local `.vault` SQLite cache holding page-locked `DEK`,
 /// `BLAKE3` `SessionSubkeys`, hybrid `X25519` + `ML-KEM-1024` identity keys, `O(1)` runtime index,
 /// and scoped HLC clocks.
@@ -1183,6 +1212,7 @@ pub struct Vault {
     unlocked_slot_requires_keyfile: bool,
     runtime_index: RefCell<InMemoryRuntimeIndex>,
     manifest_cache: RefCell<Option<CachedManifestState>>,
+    blocks_cache: RefCell<Option<CachedBlocksState>>,
     index_data_version: Cell<Option<i64>>,
     items_verified_version: Cell<Option<i64>>,
     blocks_verified_version: Cell<Option<i64>>,
@@ -1687,7 +1717,8 @@ impl Vault {
             &header.dek_commitment,
         )?;
         let public_key = derive_public_key_from_seed(&hybrid_seed);
-        verify_blocks_manifest(&conn, &dek, &header)?;
+        let (_, initial_chaff_ids, initial_row_tags) =
+            verify_blocks_manifest_with_tags(&conn, &dek, &header)?;
         let data_version = sqlite_data_version(&conn)?;
         let mut clock = HlcClock::new()?;
         clock.observe_local(&runtime_index.max_personal_hlc);
@@ -1705,6 +1736,13 @@ impl Vault {
             slots_hash: initial_slots_hash,
             manifest,
         };
+        let initial_blocks_cache = CachedBlocksState {
+            data_version,
+            blocks_manifest_salt: header.blocks_manifest.salt,
+            blocks_manifest_nonce: header.blocks_manifest.nonce,
+            chaff_ids: initial_chaff_ids,
+            row_tags: initial_row_tags,
+        };
         Ok(Self {
             db_path: path.to_path_buf(),
             conn,
@@ -1716,6 +1754,7 @@ impl Vault {
             unlocked_slot_requires_keyfile,
             runtime_index: RefCell::new(runtime_index),
             manifest_cache: RefCell::new(Some(initial_cache)),
+            blocks_cache: RefCell::new(Some(initial_blocks_cache)),
             index_data_version: Cell::new(Some(data_version)),
             items_verified_version: Cell::new(None),
             blocks_verified_version: Cell::new(Some(data_version)),
@@ -2432,6 +2471,105 @@ impl Vault {
         Ok(record)
     }
 
+    /// Fetches and decrypts `ids` in `<= 1,024`-item chunks across multi-core scoped worker threads
+    /// using reusable `Zeroizing<Vec<u8>>` scratch buffers and cached SQLite prepared statements.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `ids` - Ordered slice of `RecordKind::Real` primary-key UUIDs to fetch and decrypt.
+    ///
+    /// # Returns
+    /// `Vec<(Uuid, VaultRecord)>` in the exact order of `ids` (normalizing unresolved
+    /// `personal_folder_id` values to `None`), or [`VaultError::ItemNotFound`] /
+    /// [`VaultError::AuthenticationFailed`] if any row is missing, non-`Real`, or tampered.
+    pub fn get_items_batch(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, VaultRecord)>, VaultError> {
+        self.ensure_pool_verified()?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let personal_folder_ids = self.runtime_index.borrow().personal_folder_ids.clone();
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT nonce, ciphertext FROM vault_items WHERE id = ?1")?;
+        let mut results = Vec::with_capacity(ids.len());
+        let mut single_scratch = Zeroizing::new(Vec::with_capacity(2048));
+        for chunk in ids.chunks(1024) {
+            let mut raw_batch: Vec<RawScanRow> = Vec::with_capacity(chunk.len());
+            for id in chunk {
+                let row_key = canonical_record_row_id(id);
+                let row = stmt
+                    .query_row(params![row_key.as_ref()], |row| {
+                        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })
+                    .optional()?
+                    .ok_or(VaultError::ItemNotFound(*id))?;
+                let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(&row.0)?;
+                raw_batch.push((*id, nonce, row.1));
+            }
+            crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), raw_batch.len());
+            let workers = if raw_batch.len() >= 32 {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+                    .clamp(1, PARALLEL_SCAN_MAX_WORKERS)
+            } else {
+                1
+            };
+            let record_key = &self.subkeys.record_key;
+            let folder_set = &personal_folder_ids;
+            let decode_one = |row: &RawScanRow,
+                              scratch: &mut Zeroizing<Vec<u8>>|
+             -> Result<(Uuid, VaultRecord), VaultError> {
+                let (id, nonce, ciphertext) = row;
+                let mut record =
+                    decrypt_record_with_scratch(record_key, id, nonce, ciphertext, scratch)?;
+                if record.kind != RecordKind::Real {
+                    return Err(VaultError::ItemNotFound(*id));
+                }
+                validate_wire_record(id, &record)?;
+                if let Some(pfid) = record.personal_folder_id
+                    && !folder_set.contains(&pfid)
+                {
+                    record.personal_folder_id = None;
+                }
+                Ok((*id, record))
+            };
+            if workers <= 1 {
+                for row in &raw_batch {
+                    results.push(decode_one(row, &mut single_scratch)?);
+                }
+            } else {
+                let slice_len = raw_batch.len().div_ceil(workers).max(1);
+                let decoded =
+                    std::thread::scope(|scope| -> Result<Vec<(Uuid, VaultRecord)>, VaultError> {
+                        let mut handles = Vec::with_capacity(workers);
+                        for slice in raw_batch.chunks(slice_len) {
+                            handles.push(scope.spawn(
+                                move || -> Result<Vec<(Uuid, VaultRecord)>, VaultError> {
+                                    let mut scratch = Zeroizing::new(Vec::with_capacity(2048));
+                                    let mut out = Vec::with_capacity(slice.len());
+                                    for row in slice {
+                                        out.push(decode_one(row, &mut scratch)?);
+                                    }
+                                    Ok(out)
+                                },
+                            ));
+                        }
+                        let mut combined = Vec::with_capacity(raw_batch.len());
+                        for handle in handles {
+                            let part = handle
+                                .join()
+                                .map_err(|_| VaultError::AuthenticationFailed)??;
+                            combined.extend(part);
+                        }
+                        Ok(combined)
+                    })?;
+                results.extend(decoded);
+            }
+        }
+        Ok(results)
+    }
+
     /// Projects a single item's non-secret [`ItemSummary`] in `O(1)` via a primary-key SQLite point
     /// read plus `runtime_index` folder/attachment metadata without decrypting the rest of the vault,
     /// explicitly zeroizing transient `VaultRecord` plaintexts before returning.
@@ -2677,136 +2815,257 @@ impl Vault {
     ) -> Result<crate::lookout::LookoutReport, VaultError> {
         use crate::lookout::{LookoutIssue, LookoutItem, LookoutReport};
 
+        #[derive(Zeroize, ZeroizeOnDrop)]
+        struct LookoutRowEval {
+            #[zeroize(skip)]
+            is_chaff: bool,
+            #[zeroize(skip)]
+            active_real_id: Option<Uuid>,
+            title: String,
+            #[zeroize(skip)]
+            item_type: ItemType,
+            reuse_tag: Option<[u8; 32]>,
+            #[zeroize(skip)]
+            issues: Vec<LookoutIssue>,
+        }
+
         self.ensure_pool_verified()?;
         let (expected_non_chaff, expected_chaff) = {
             let index = self.runtime_index.borrow();
             (index.non_chaff_rows as usize, index.chaff_entries.len())
         };
-        let mut reused = std::collections::BTreeMap::<[u8; 32], Vec<Uuid>>::new();
-        let mut metadata = std::collections::BTreeMap::<Uuid, (Zeroizing<String>, ItemType)>::new();
-        let mut report = LookoutReport::default();
-        let mut seen_ids = std::collections::BTreeSet::new();
-        let mut chaff_count = 0usize;
-        let mut non_chaff_count = 0usize;
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (raw_id, nonce, ciphertext) = row?;
-            let item_id = parse_record_row_id(&raw_id)?;
-            if !seen_ids.insert(item_id) {
-                return Err(VaultError::AuthenticationFailed);
-            }
-            crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), 1);
-            let mut record = decrypt_record(
-                &self.subkeys.record_key,
-                &item_id,
-                &XChaChaEnvelope {
-                    nonce: bytes_to_array(&nonce)?,
-                    ciphertext,
-                },
-            )?;
+        let (current_year, current_month_num) = unix_year_month(now_unix)?;
+        let current_month_idx = i64::from(current_year)
+            .saturating_mul(12)
+            .saturating_add(i64::from(current_month_num).saturating_sub(1));
+        let record_key = &self.subkeys.record_key;
+        let hmac_key = &self.subkeys.watchtower_hmac_key;
+
+        let eval_row = |row: &RawScanRow,
+                        scratch: &mut Zeroizing<Vec<u8>>|
+         -> Result<LookoutRowEval, VaultError> {
+            let (item_id, nonce, ciphertext) = row;
+            let record =
+                decrypt_record_with_scratch(record_key, item_id, nonce, ciphertext, scratch)?;
             if record.kind == RecordKind::Chaff {
-                chaff_count += 1;
-                record.zeroize();
-                continue;
+                return Ok(LookoutRowEval {
+                    is_chaff: true,
+                    active_real_id: None,
+                    title: String::new(),
+                    item_type: ItemType::Login,
+                    reuse_tag: None,
+                    issues: Vec::new(),
+                });
             }
-            if let Err(error) = validate_wire_record(&item_id, &record) {
-                record.zeroize();
-                return Err(error);
-            }
-            non_chaff_count += 1;
+            validate_wire_record(item_id, &record)?;
             if record.kind != RecordKind::Real || record.trashed_at_unix.is_some() {
-                record.zeroize();
-                continue;
+                return Ok(LookoutRowEval {
+                    is_chaff: false,
+                    active_real_id: None,
+                    title: String::new(),
+                    item_type: ItemType::Login,
+                    reuse_tag: None,
+                    issues: Vec::new(),
+                });
             }
-            metadata.insert(
-                item_id,
-                (Zeroizing::new(record.title.clone()), record.item_type),
-            );
-            if matches!(record.item_type, ItemType::Login | ItemType::ApiCredential)
+            let reuse_tag = if matches!(record.item_type, ItemType::Login | ItemType::ApiCredential)
                 && !record.password.is_empty()
             {
-                let tag = blake3_keyed_tag(
-                    &self.subkeys.watchtower_hmac_key,
+                Some(blake3_keyed_tag(
+                    hmac_key,
                     &[b"reuse\0", record.password.as_bytes()],
-                );
-                reused.entry(tag).or_default().push(item_id);
-            }
+                ))
+            } else {
+                None
+            };
+            let mut issues = Vec::new();
             let character_count = record.password.chars().count();
             if (record.item_type == ItemType::Login && record.password.is_empty())
                 || (matches!(record.item_type, ItemType::Login | ItemType::ApiCredential)
                     && !record.password.is_empty()
                     && (character_count < 12 || password_entropy_bits(&record.password) < 50.0))
             {
-                record_lookout_issue(&mut report, item_id, &record, LookoutIssue::WeakPassword);
+                issues.push(LookoutIssue::WeakPassword);
             }
             if record.item_type == ItemType::Login && record.url.is_some() && record.totp.is_none()
             {
-                record_lookout_issue(
-                    &mut report,
-                    item_id,
-                    &record,
-                    LookoutIssue::MissingTwoFactor,
-                );
+                issues.push(LookoutIssue::MissingTwoFactor);
             }
             match &record.details {
                 Some(crate::envelope::ItemDetails::PaymentCard(card)) => {
                     if let (Some(month), Some(year)) = (card.expiry_month, card.expiry_year) {
-                        let (current_year, current_month) = unix_year_month(now_unix)?;
                         let card_month = i64::from(year)
                             .saturating_mul(12)
                             .saturating_add(i64::from(month).saturating_sub(1));
-                        let current_month = i64::from(current_year)
-                            .saturating_mul(12)
-                            .saturating_add(i64::from(current_month).saturating_sub(1));
-                        if card_month < current_month {
-                            record_lookout_issue(
-                                &mut report,
-                                item_id,
-                                &record,
-                                LookoutIssue::Expired,
-                            );
-                        } else if card_month <= current_month.saturating_add(2) {
-                            record_lookout_issue(
-                                &mut report,
-                                item_id,
-                                &record,
-                                LookoutIssue::ExpiringSoon,
-                            );
+                        if card_month < current_month_idx {
+                            issues.push(LookoutIssue::Expired);
+                        } else if card_month <= current_month_idx.saturating_add(2) {
+                            issues.push(LookoutIssue::ExpiringSoon);
                         }
                     }
                 }
                 Some(crate::envelope::ItemDetails::ApiCredential(api)) => {
                     if let Some(expires) = api.expires_at_unix {
                         if expires <= now_unix {
-                            record_lookout_issue(
-                                &mut report,
-                                item_id,
-                                &record,
-                                LookoutIssue::Expired,
-                            );
+                            issues.push(LookoutIssue::Expired);
                         } else if expires <= now_unix.saturating_add(30 * 86_400) {
-                            record_lookout_issue(
-                                &mut report,
-                                item_id,
-                                &record,
-                                LookoutIssue::ExpiringSoon,
-                            );
+                            issues.push(LookoutIssue::ExpiringSoon);
                         }
                     }
                 }
                 _ => {}
             }
-            record.zeroize();
+            Ok(LookoutRowEval {
+                is_chaff: false,
+                active_real_id: Some(*item_id),
+                title: record.title.clone(),
+                item_type: record.item_type,
+                reuse_tag,
+                issues,
+            })
+        };
+
+        let mut reused = std::collections::BTreeMap::<[u8; 32], Vec<Uuid>>::new();
+        let mut metadata = std::collections::BTreeMap::<Uuid, (Zeroizing<String>, ItemType)>::new();
+        let mut items_by_id = std::collections::BTreeMap::<Uuid, LookoutItem>::new();
+        let mut report = LookoutReport::default();
+        let mut seen_ids = std::collections::HashSet::with_capacity(CHAFF_BUCKET_QUANTUM);
+        let mut chaff_count = 0usize;
+        let mut non_chaff_count = 0usize;
+        let mut single_scratch = Zeroizing::new(Vec::with_capacity(2048));
+        let mut batch: Vec<RawScanRow> = Vec::with_capacity(PARALLEL_SCAN_BATCH_ROWS);
+
+        let mut fold_evals = |evals: Vec<LookoutRowEval>| {
+            for mut ev in evals {
+                if ev.is_chaff {
+                    chaff_count = chaff_count.saturating_add(1);
+                    continue;
+                }
+                non_chaff_count = non_chaff_count.saturating_add(1);
+                let Some(item_id) = ev.active_real_id else {
+                    continue;
+                };
+                if let Some(tag) = ev.reuse_tag.take() {
+                    reused.entry(tag).or_default().push(item_id);
+                }
+                if ev.issues.is_empty() {
+                    metadata.insert(
+                        item_id,
+                        (Zeroizing::new(std::mem::take(&mut ev.title)), ev.item_type),
+                    );
+                } else {
+                    for issue in &ev.issues {
+                        match issue {
+                            LookoutIssue::ReusedPassword => {
+                                report.reused_passwords = report.reused_passwords.saturating_add(1);
+                            }
+                            LookoutIssue::WeakPassword => {
+                                report.weak_passwords = report.weak_passwords.saturating_add(1);
+                            }
+                            LookoutIssue::MissingTwoFactor => {
+                                report.missing_two_factor =
+                                    report.missing_two_factor.saturating_add(1);
+                            }
+                            LookoutIssue::Expired | LookoutIssue::ExpiringSoon => {
+                                report.expiring_or_expired =
+                                    report.expiring_or_expired.saturating_add(1);
+                            }
+                        }
+                    }
+                    items_by_id.insert(
+                        item_id,
+                        LookoutItem {
+                            item_id,
+                            title: std::mem::take(&mut ev.title),
+                            item_type: ev.item_type,
+                            issues: std::mem::take(&mut ev.issues),
+                        },
+                    );
+                }
+            }
+        };
+
+        let run_batch = |slice_batch: &[RawScanRow],
+                         scratch: &mut Zeroizing<Vec<u8>>|
+         -> Result<Vec<LookoutRowEval>, VaultError> {
+            let workers = if slice_batch.len() >= PARALLEL_SCAN_MIN_ROWS {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+                    .clamp(1, PARALLEL_SCAN_MAX_WORKERS)
+            } else {
+                1
+            };
+            if workers <= 1 {
+                let mut out = Vec::with_capacity(slice_batch.len());
+                for row in slice_batch {
+                    out.push(eval_row(row, scratch)?);
+                }
+                return Ok(out);
+            }
+            let chunk_len = slice_batch.len().div_ceil(workers).max(1);
+            std::thread::scope(|scope| -> Result<Vec<LookoutRowEval>, VaultError> {
+                let mut handles = Vec::with_capacity(workers);
+                for part in slice_batch.chunks(chunk_len) {
+                    handles.push(scope.spawn(
+                        move || -> Result<Vec<LookoutRowEval>, VaultError> {
+                            let mut worker_scratch = Zeroizing::new(Vec::with_capacity(2048));
+                            let mut out = Vec::with_capacity(part.len());
+                            for row in part {
+                                out.push(eval_row(row, &mut worker_scratch)?);
+                            }
+                            Ok(out)
+                        },
+                    ));
+                }
+                let mut combined = Vec::with_capacity(slice_batch.len());
+                for handle in handles {
+                    let chunk = handle
+                        .join()
+                        .map_err(|_| VaultError::AuthenticationFailed)??;
+                    combined.extend(chunk);
+                }
+                Ok(combined)
+            })
+        };
+
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let raw_id = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            let nonce_slice = row
+                .get_ref(1)?
+                .as_bytes()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            let ciphertext_slice = row
+                .get_ref(2)?
+                .as_bytes()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            let item_id = parse_record_row_id(raw_id)?;
+            if !seen_ids.insert(item_id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(nonce_slice)?;
+            batch.push((item_id, nonce, ciphertext_slice.to_vec()));
+            if batch.len() >= PARALLEL_SCAN_BATCH_ROWS {
+                crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), batch.len());
+                let evals = run_batch(&batch, &mut single_scratch)?;
+                batch.clear();
+                fold_evals(evals);
+            }
         }
+        if !batch.is_empty() {
+            crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), batch.len());
+            let evals = run_batch(&batch, &mut single_scratch)?;
+            batch.clear();
+            fold_evals(evals);
+        }
+
         let total = non_chaff_count.saturating_add(chaff_count);
         if total == 0
             || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM)
@@ -2820,25 +3079,28 @@ impl Vault {
             if item_ids.len() > 1 {
                 report.reused_passwords = report.reused_passwords.saturating_add(item_ids.len());
                 for item_id in item_ids {
-                    if let Some(item) = report.items.iter_mut().find(|item| item.item_id == item_id)
-                    {
+                    if let Some(item) = items_by_id.get_mut(&item_id) {
                         item.issues.push(LookoutIssue::ReusedPassword);
                     } else {
                         let (title, item_type) = metadata
-                            .get(&item_id)
-                            .map(|(t, kind)| (t.as_str().to_owned(), *kind))
+                            .remove(&item_id)
+                            .map(|(t, kind)| (t.as_str().to_owned(), kind))
                             .unwrap_or_default();
-                        report.items.push(LookoutItem {
+                        items_by_id.insert(
                             item_id,
-                            title,
-                            item_type,
-                            issues: vec![LookoutIssue::ReusedPassword],
-                        });
+                            LookoutItem {
+                                item_id,
+                                title,
+                                item_type,
+                                issues: vec![LookoutIssue::ReusedPassword],
+                            },
+                        );
                     }
                 }
             }
             tag.zeroize();
         }
+        report.items = items_by_id.into_values().collect();
         report.items.sort_by(|left, right| {
             left.title
                 .to_ascii_lowercase()
@@ -2872,21 +3134,19 @@ impl Vault {
         now_unix: i64,
     ) -> Result<crate::lookout::LookoutReport, VaultError> {
         let report = self.audit_lookout(now_unix)?;
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        update_security_state(&transaction, &self.dek, |state| {
+        self.mutate_security_state(|state| {
             state.last_lookout_at_unix = Some(now_unix);
             state.last_lookout_health_score = Some(report.health_score);
             state.last_lookout_issue_count = Some(report.items.len());
             state.lookout_nudge_snoozed_until_unix = None;
+            Ok(())
         })?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
         Ok(report)
     }
 
-    /// Reads the `DEK`-encrypted [`crate::lookout::VaultSecurityState`] from `SlotsManifest`.
+    /// Reads the `DEK`-encrypted [`crate::lookout::VaultSecurityState`] from `SlotsManifest`,
+    /// reusing the verified in-memory `manifest_cache` when SQLite's `PRAGMA data_version` and
+    /// header salt/nonce are unchanged.
     ///
     /// # Arguments
     /// * `self` - Unlocked `Vault` session handle.
@@ -2895,10 +3155,91 @@ impl Vault {
     /// Cloned [`crate::lookout::VaultSecurityState`], or [`VaultError::AuthenticationFailed`] if
     /// `vault_header`, `vault_key_slots`, or `SlotsManifest` fails authentication.
     pub fn security_state(&self) -> Result<crate::lookout::VaultSecurityState, VaultError> {
+        let current_dv = sqlite_data_version(&self.conn)?;
         let header = read_header(&self.conn)?;
         let slots = read_slots(&self.conn)?;
+        let slots_hash = slots_sha384(&slots);
+        if let Some(cached) = self.manifest_cache.borrow().as_ref()
+            && cached.data_version == current_dv
+            && cached.manifest_salt == header.slots_manifest.salt
+            && cached.manifest_nonce == header.slots_manifest.nonce
+            && cached.slots_hash == slots_hash
+        {
+            return Ok(cached.manifest.security_state.clone());
+        }
         let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
         Ok(manifest.security_state.clone())
+    }
+
+    /// Atomically mutates `SlotsManifest.security_state` inside a `BEGIN IMMEDIATE` transaction,
+    /// validates the updated posture, seals `SlotsManifest` under a fresh single-use subkey, and
+    /// updates `self.manifest_cache` with the newly committed `(salt, nonce, slots_hash, data_version)`
+    /// stamp so subsequent same-connection operations remain coherent.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `mutate` - Fallible closure updating `VaultSecurityState` in place.
+    ///
+    /// # Returns
+    /// Output `R` returned by `mutate` once committed, or [`VaultError`] on validation/SQLite failure.
+    fn mutate_security_state<R>(
+        &mut self,
+        mutate: impl FnOnce(&mut crate::lookout::VaultSecurityState) -> Result<R, VaultError>,
+    ) -> Result<R, VaultError> {
+        let prior_cache = self.manifest_cache.borrow_mut().take();
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx_dv = sqlite_data_version(&transaction)?;
+        let header = read_header(&transaction)?;
+        let slots = read_slots(&transaction)?;
+        let slots_hash = slots_sha384(&slots);
+        let mut manifest = if let Some(cached) = prior_cache
+            && cached.data_version == tx_dv
+            && cached.manifest_salt == header.slots_manifest.salt
+            && cached.manifest_nonce == header.slots_manifest.nonce
+            && cached.slots_hash == slots_hash
+        {
+            cached.manifest.clone()
+        } else {
+            verify_slots_manifest(&self.dek, &header, &slots)?
+        };
+        let result = mutate(&mut manifest.security_state)?;
+        manifest.security_state.validate()?;
+        let wrapped = wrap_slots_manifest(
+            &self.dek,
+            FORMAT_VERSION,
+            &manifest,
+            &header.identity_commitment(),
+            &slots_hash,
+        )?;
+        let updated = transaction.execute(
+            "UPDATE vault_header
+             SET slots_manifest_salt = ?1, slots_manifest_nonce = ?2, wrapped_slots_manifest = ?3
+             WHERE id = 1",
+            params![
+                wrapped.salt.as_slice(),
+                wrapped.nonce.as_slice(),
+                wrapped.ciphertext
+            ],
+        )?;
+        if updated != 1 {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let stamp = (wrapped.salt, wrapped.nonce, slots_hash);
+        commit_tx(transaction, &self.db_path)?;
+        self.checkpoint_post_commit();
+        if let Ok(dv) = sqlite_data_version(&self.conn) {
+            *self.manifest_cache.borrow_mut() = Some(CachedManifestState {
+                data_version: dv,
+                manifest_salt: stamp.0,
+                manifest_nonce: stamp.1,
+                slots_hash: stamp.2,
+                manifest,
+            });
+            self.index_data_version.set(Some(dv));
+        }
+        Ok(result)
     }
 
     /// Snoozes the 6-month Lookout checkup nudge for `30` days (`LOOKOUT_SNOOZE_INTERVAL_SECS`)
@@ -2913,15 +3254,10 @@ impl Vault {
     /// [`VaultError`] on manifest update failure.
     pub fn snooze_lookout_nudge(&mut self, now_unix: i64) -> Result<i64, VaultError> {
         let until = now_unix.saturating_add(crate::lookout::LOOKOUT_SNOOZE_INTERVAL_SECS);
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        update_security_state(&transaction, &self.dek, |state| {
+        self.mutate_security_state(|state| {
             state.lookout_nudge_snoozed_until_unix = Some(until);
-        })?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(until)
+            Ok(until)
+        })
     }
 
     /// Stamps `last_master_password_auth_unix` inside `DEK`-encrypted `SlotsManifest` after human
@@ -2935,17 +3271,10 @@ impl Vault {
     /// Next `i64` Unix epoch deadline at which periodic Master Password re-entry becomes due, or
     /// [`VaultError`] on SQLite/manifest commit failure.
     pub fn record_master_password_verified(&mut self, now_unix: i64) -> Result<i64, VaultError> {
-        let mut due_at = now_unix;
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        update_security_state(&transaction, &self.dek, |state| {
+        self.mutate_security_state(|state| {
             state.last_master_password_auth_unix = Some(now_unix);
-            due_at = state.master_password_due_at_unix();
-        })?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(due_at)
+            Ok(state.master_password_due_at_unix())
+        })
     }
 
     /// Updates the periodic Master Password cadence (`7` days or `30` days) inside `SlotsManifest`,
@@ -2960,17 +3289,10 @@ impl Vault {
     /// `cadence_secs` is not an allowed cadence duration.
     pub fn set_master_password_cadence(&mut self, cadence_secs: u64) -> Result<i64, VaultError> {
         let validated = crate::lookout::validate_master_password_cadence_secs(cadence_secs)?;
-        let mut due_at = 0i64;
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        update_security_state(&transaction, &self.dek, |state| {
+        self.mutate_security_state(|state| {
             state.master_password_cadence_secs = validated;
-            due_at = state.master_password_due_at_unix();
-        })?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(due_at)
+            Ok(state.master_password_due_at_unix())
+        })
     }
 
     /// Decrypts the singleton [`IntegrationSettingsRecord`] transiently without retaining raw API
@@ -3118,53 +3440,39 @@ impl Vault {
     ) -> Result<Vec<crate::lookout::BreachAuditCandidate>, VaultError> {
         use sha1::Sha1;
 
+        #[derive(Zeroize, ZeroizeOnDrop)]
+        struct CandidateRowEval {
+            #[zeroize(skip)]
+            is_chaff: bool,
+            candidate: Option<crate::lookout::BreachAuditCandidate>,
+        }
+
         self.ensure_pool_verified()?;
         let (expected_non_chaff, expected_chaff) = {
             let index = self.runtime_index.borrow();
             (index.non_chaff_rows as usize, index.chaff_entries.len())
         };
-        let mut candidates = Vec::new();
-        let mut seen_ids = std::collections::BTreeSet::new();
-        let mut chaff_count = 0usize;
-        let mut non_chaff_count = 0usize;
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (raw_id, nonce, ciphertext) = row?;
-            let item_id = parse_record_row_id(&raw_id)?;
-            if !seen_ids.insert(item_id) {
-                return Err(VaultError::AuthenticationFailed);
-            }
-            crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), 1);
-            let mut record = decrypt_record(
-                &self.subkeys.record_key,
-                &item_id,
-                &XChaChaEnvelope {
-                    nonce: bytes_to_array(&nonce)?,
-                    ciphertext,
-                },
-            )?;
+        let record_key = &self.subkeys.record_key;
+        let hmac_key = &self.subkeys.watchtower_hmac_key;
+
+        let eval_row = |row: &RawScanRow,
+                        scratch: &mut Zeroizing<Vec<u8>>|
+         -> Result<CandidateRowEval, VaultError> {
+            let (item_id, nonce, ciphertext) = row;
+            let record =
+                decrypt_record_with_scratch(record_key, item_id, nonce, ciphertext, scratch)?;
             if record.kind == RecordKind::Chaff {
-                chaff_count += 1;
-                record.zeroize();
-                continue;
+                return Ok(CandidateRowEval {
+                    is_chaff: true,
+                    candidate: None,
+                });
             }
-            if let Err(error) = validate_wire_record(&item_id, &record) {
-                record.zeroize();
-                return Err(error);
-            }
-            non_chaff_count += 1;
+            validate_wire_record(item_id, &record)?;
             if record.kind != RecordKind::Real || record.trashed_at_unix.is_some() {
-                record.zeroize();
-                continue;
+                return Ok(CandidateRowEval {
+                    is_chaff: false,
+                    candidate: None,
+                });
             }
             let password_updated_at_unix = record
                 .clocks
@@ -3181,7 +3489,15 @@ impl Vault {
                 {
                     let mut sha1_out = Zeroizing::new([0u8; 20]);
                     sha1_out.copy_from_slice(Sha1::digest(record.password.as_bytes()).as_slice());
-                    let tag = self.breach_value_hmac_tag(&item_id, b'P', &record.password)?;
+                    let tag = blake3_keyed_tag(
+                        hmac_key,
+                        &[
+                            b"breach\0",
+                            b"P",
+                            item_id.as_bytes(),
+                            record.password.as_bytes(),
+                        ],
+                    );
                     (Some(sha1_out), Some(tag))
                 } else {
                     (None, None)
@@ -3198,23 +3514,129 @@ impl Vault {
             } else {
                 None
             };
-            let email_hmac_tag = match &raw_email {
-                Some(addr) => Some(self.breach_value_hmac_tag(&item_id, b'E', addr.as_str())?),
-                None => None,
-            };
-            candidates.push(crate::lookout::BreachAuditCandidate {
-                item_id,
-                title: record.title.clone(),
-                item_type: record.item_type,
-                password_updated_at_unix,
-                url: record.url.clone(),
-                email: raw_email,
-                password_sha1,
-                password_hmac_tag,
-                email_hmac_tag,
+            let email_hmac_tag = raw_email.as_ref().map(|addr| {
+                blake3_keyed_tag(
+                    hmac_key,
+                    &[b"breach\0", b"E", item_id.as_bytes(), addr.as_bytes()],
+                )
             });
-            record.zeroize();
+            Ok(CandidateRowEval {
+                is_chaff: false,
+                candidate: Some(crate::lookout::BreachAuditCandidate {
+                    item_id: *item_id,
+                    title: record.title.clone(),
+                    item_type: record.item_type,
+                    password_updated_at_unix,
+                    url: record.url.clone(),
+                    email: raw_email,
+                    password_sha1,
+                    password_hmac_tag,
+                    email_hmac_tag,
+                }),
+            })
+        };
+
+        let run_batch = |slice_batch: &[RawScanRow],
+                         scratch: &mut Zeroizing<Vec<u8>>|
+         -> Result<Vec<CandidateRowEval>, VaultError> {
+            let workers = if slice_batch.len() >= PARALLEL_SCAN_MIN_ROWS {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+                    .clamp(1, PARALLEL_SCAN_MAX_WORKERS)
+            } else {
+                1
+            };
+            if workers <= 1 {
+                let mut out = Vec::with_capacity(slice_batch.len());
+                for row in slice_batch {
+                    out.push(eval_row(row, scratch)?);
+                }
+                return Ok(out);
+            }
+            let chunk_len = slice_batch.len().div_ceil(workers).max(1);
+            std::thread::scope(|scope| -> Result<Vec<CandidateRowEval>, VaultError> {
+                let mut handles = Vec::with_capacity(workers);
+                for part in slice_batch.chunks(chunk_len) {
+                    handles.push(scope.spawn(
+                        move || -> Result<Vec<CandidateRowEval>, VaultError> {
+                            let mut worker_scratch = Zeroizing::new(Vec::with_capacity(2048));
+                            let mut out = Vec::with_capacity(part.len());
+                            for row in part {
+                                out.push(eval_row(row, &mut worker_scratch)?);
+                            }
+                            Ok(out)
+                        },
+                    ));
+                }
+                let mut combined = Vec::with_capacity(slice_batch.len());
+                for handle in handles {
+                    let chunk = handle
+                        .join()
+                        .map_err(|_| VaultError::AuthenticationFailed)??;
+                    combined.extend(chunk);
+                }
+                Ok(combined)
+            })
+        };
+
+        let mut candidates = Vec::new();
+        let mut seen_ids = std::collections::HashSet::with_capacity(CHAFF_BUCKET_QUANTUM);
+        let mut chaff_count = 0usize;
+        let mut non_chaff_count = 0usize;
+        let mut single_scratch = Zeroizing::new(Vec::with_capacity(2048));
+        let mut batch: Vec<RawScanRow> = Vec::with_capacity(PARALLEL_SCAN_BATCH_ROWS);
+
+        let mut fold_evals = |evals: Vec<CandidateRowEval>| {
+            for mut ev in evals {
+                if ev.is_chaff {
+                    chaff_count = chaff_count.saturating_add(1);
+                    continue;
+                }
+                non_chaff_count = non_chaff_count.saturating_add(1);
+                if let Some(candidate) = ev.candidate.take() {
+                    candidates.push(candidate);
+                }
+            }
+        };
+
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let raw_id = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            let nonce_slice = row
+                .get_ref(1)?
+                .as_bytes()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            let ciphertext_slice = row
+                .get_ref(2)?
+                .as_bytes()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            let item_id = parse_record_row_id(raw_id)?;
+            if !seen_ids.insert(item_id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(nonce_slice)?;
+            batch.push((item_id, nonce, ciphertext_slice.to_vec()));
+            if batch.len() >= PARALLEL_SCAN_BATCH_ROWS {
+                crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), batch.len());
+                let evals = run_batch(&batch, &mut single_scratch)?;
+                batch.clear();
+                fold_evals(evals);
+            }
         }
+        if !batch.is_empty() {
+            crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), batch.len());
+            let evals = run_batch(&batch, &mut single_scratch)?;
+            batch.clear();
+            fold_evals(evals);
+        }
+
         let total = non_chaff_count.saturating_add(chaff_count);
         if total == 0
             || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM)
@@ -3227,8 +3649,9 @@ impl Vault {
         Ok(candidates)
     }
 
-    /// Atomically persists updated non-secret breach audit cache entries (bounded to
-    /// `MAX_CACHED_BREACH_ENTRIES`) inside `DEK`-encrypted `SlotsManifest.security_state`.
+    /// Atomically persists updated non-secret breach audit cache entries (prioritizing positive
+    /// findings ahead of `0`-hit rows and bounding to `MAX_CACHED_BREACH_ENTRIES`) inside
+    /// `DEK`-encrypted `SlotsManifest.security_state`.
     ///
     /// # Arguments
     /// * `self` - Mutable unlocked `Vault` session handle.
@@ -3242,19 +3665,15 @@ impl Vault {
         checked_at_unix: i64,
         mut entries: Vec<crate::lookout::PersistedBreachEntry>,
     ) -> Result<(), VaultError> {
+        entries.sort_by_key(|entry| !entry.has_positive_finding());
         if entries.len() > crate::lookout::MAX_CACHED_BREACH_ENTRIES {
             entries.truncate(crate::lookout::MAX_CACHED_BREACH_ENTRIES);
         }
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        update_security_state(&transaction, &self.dek, |state| {
+        self.mutate_security_state(|state| {
             state.last_breach_audit_at_unix = Some(checked_at_unix);
             state.breach_cache = entries;
-        })?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Records the completion timestamp of an authorized full-vault export inside `SlotsManifest`.
@@ -3266,15 +3685,10 @@ impl Vault {
     /// # Returns
     /// `Ok(())` after committing the updated export timestamp, or [`VaultError`] on SQLite/manifest failure.
     pub fn record_vault_export(&mut self, now_unix: i64) -> Result<(), VaultError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        update_security_state(&transaction, &self.dek, |state| {
+        self.mutate_security_state(|state| {
             state.last_export_at_unix = Some(now_unix);
-        })?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Persists an anti-harvesting incident (`DEK`-encrypted inside `SlotsManifest`, bounded to the
@@ -3297,20 +3711,15 @@ impl Vault {
         incident
             .exposed_items
             .truncate(crate::lookout::MAX_EXPOSED_ITEMS_PER_INCIDENT);
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        update_security_state(&transaction, &self.dek, |state| {
+        self.mutate_security_state(|state| {
             state.harvest_incidents.push(incident);
             if state.harvest_incidents.len() > crate::lookout::MAX_RECORDED_HARVEST_INCIDENTS {
                 let excess =
                     state.harvest_incidents.len() - crate::lookout::MAX_RECORDED_HARVEST_INCIDENTS;
                 state.harvest_incidents.drain(..excess);
             }
-        })?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Marks an anti-harvesting incident acknowledged so it no longer surfaces on the homepage.
@@ -3328,24 +3737,19 @@ impl Vault {
         incident_id: &Uuid,
         now_unix: i64,
     ) -> Result<(), VaultError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut matched = false;
-        update_security_state(&transaction, &self.dek, |state| {
+        self.mutate_security_state(|state| {
+            let mut matched = false;
             for incident in &mut state.harvest_incidents {
                 if &incident.incident_id == incident_id {
                     incident.acknowledged_at_unix = Some(now_unix);
                     matched = true;
                 }
             }
-        })?;
-        if !matched {
-            return Err(VaultError::Crypto("security incident not found"));
-        }
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+            if !matched {
+                return Err(VaultError::Crypto("security incident not found"));
+            }
+            Ok(())
+        })
     }
 
     /// Soft-deletes a `RecordKind::Real` item into encrypted Trash (stamping `trashed_at_unix`,
@@ -3704,11 +4108,19 @@ impl Vault {
             return Ok(Vec::new());
         }
         let now = current_unix_time()?;
-        let block_snapshot = records
+        let has_trashed_files = records
             .iter()
-            .any(|(_, record)| record.kind == RecordKind::File)
-            .then(|| current_block_chaff(&transaction, &self.dek))
-            .transpose()?;
+            .any(|(_, record)| record.kind == RecordKind::File);
+        let mut staged_blocks = if has_trashed_files {
+            let prior_blocks = self.blocks_cache.borrow_mut().take();
+            Some(StagedBlockPool::load(
+                &transaction,
+                &self.dek,
+                prior_blocks,
+            )?)
+        } else {
+            None
+        };
         remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
         let existing_chaff_count = next_index.chaff_entries.len();
         insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
@@ -3726,8 +4138,11 @@ impl Vault {
                 .as_ref()
                 .and_then(|meta| meta.local_storage.as_ref())
             {
+                let pool = staged_blocks
+                    .as_mut()
+                    .ok_or(VaultError::AuthenticationFailed)?;
                 for block_id in decode_file_block_ids(&storage.block_ids_base64)? {
-                    delete_block_row(&transaction, &block_id)?;
+                    pool.delete_block(&transaction, &block_id)?;
                 }
             }
             let mut tombstone = record.scrubbed_tombstone(tick);
@@ -3748,16 +4163,9 @@ impl Vault {
             existing_chaff_count,
             1,
         )?;
-        if let Some((block_header, pool_chaff, previous_block_total)) = block_snapshot {
-            adjust_block_pool(
-                &transaction,
-                keys,
-                &block_header,
-                pool_chaff,
-                previous_block_total,
-                true,
-            )?;
-        }
+        let committed_blocks = staged_blocks
+            .map(|pool| pool.rebalance_and_seal(&transaction, keys))
+            .transpose()?;
         let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
@@ -3770,6 +4178,9 @@ impl Vault {
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation_with_manifest(next_index, stamp, manifest)?;
+        if let Some(committed) = committed_blocks {
+            self.install_committed_blocks_cache(committed);
+        }
         self.flush_deferred_wal_checkpoint();
         Ok(purged_entries)
     }
@@ -3843,8 +4254,13 @@ impl Vault {
             1,
         )?;
         let has_attachments = !attachments.is_empty();
-        let block_snapshot = if has_attachments {
-            Some(current_block_chaff(&transaction, &self.dek)?)
+        let mut staged_blocks = if has_attachments {
+            let prior_blocks = self.blocks_cache.borrow_mut().take();
+            Some(StagedBlockPool::load(
+                &transaction,
+                &self.dek,
+                prior_blocks,
+            )?)
         } else {
             None
         };
@@ -3876,22 +4292,18 @@ impl Vault {
             )?;
             manifest.sync_state.file_cas_blobs.remove(&attachment_id);
             dirty_ids.push(attachment_id);
-            for block_id in previous_ids {
-                delete_block_row(&transaction, &block_id)?;
+            if !previous_ids.is_empty() {
+                let pool = staged_blocks
+                    .as_mut()
+                    .ok_or(VaultError::AuthenticationFailed)?;
+                for block_id in previous_ids {
+                    pool.delete_block(&transaction, &block_id)?;
+                }
             }
         }
-        if has_attachments {
-            let (block_header, pool_chaff, previous_block_total) =
-                block_snapshot.ok_or(VaultError::AuthenticationFailed)?;
-            adjust_block_pool(
-                &transaction,
-                keys,
-                &block_header,
-                pool_chaff,
-                previous_block_total,
-                true,
-            )?;
-        }
+        let committed_blocks = staged_blocks
+            .map(|pool| pool.rebalance_and_seal(&transaction, keys))
+            .transpose()?;
         let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
@@ -3904,6 +4316,9 @@ impl Vault {
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation_with_manifest(next_index, stamp, manifest)?;
+        if let Some(committed) = committed_blocks {
+            self.install_committed_blocks_cache(committed);
+        }
         self.flush_deferred_wal_checkpoint();
         Ok(())
     }
@@ -4561,9 +4976,19 @@ impl Vault {
     /// [`VaultError::AuthenticationFailed`] if block tampering is detected.
     fn ensure_blocks_verified_if_needed(&self) -> Result<(), VaultError> {
         let current = sqlite_data_version(&self.conn)?;
-        if self.blocks_verified_version.get() != Some(current) {
+        if self.blocks_verified_version.get() != Some(current)
+            || self.blocks_cache.borrow().is_none()
+        {
             let header = read_header(&self.conn)?;
-            verify_blocks_manifest(&self.conn, &self.dek, &header)?;
+            let (_, chaff_ids, row_tags) =
+                verify_blocks_manifest_with_tags(&self.conn, &self.dek, &header)?;
+            *self.blocks_cache.borrow_mut() = Some(CachedBlocksState {
+                data_version: current,
+                blocks_manifest_salt: header.blocks_manifest.salt,
+                blocks_manifest_nonce: header.blocks_manifest.nonce,
+                chaff_ids,
+                row_tags,
+            });
             self.blocks_verified_version.set(Some(current));
         }
         Ok(())
@@ -4602,9 +5027,19 @@ impl Vault {
             verify_item_pool_counts(&self.conn, &self.runtime_index.borrow())?;
             self.items_verified_version.set(Some(current));
         }
-        if self.blocks_verified_version.get() != Some(current) {
+        if self.blocks_verified_version.get() != Some(current)
+            || self.blocks_cache.borrow().is_none()
+        {
             let header = read_header(&self.conn)?;
-            verify_blocks_manifest(&self.conn, &self.dek, &header)?;
+            let (_, chaff_ids, row_tags) =
+                verify_blocks_manifest_with_tags(&self.conn, &self.dek, &header)?;
+            *self.blocks_cache.borrow_mut() = Some(CachedBlocksState {
+                data_version: current,
+                blocks_manifest_salt: header.blocks_manifest.salt,
+                blocks_manifest_nonce: header.blocks_manifest.nonce,
+                chaff_ids,
+                row_tags,
+            });
             self.blocks_verified_version.set(Some(current));
         }
         Ok(())
@@ -4626,9 +5061,14 @@ impl Vault {
         *self.manifest_cache.borrow_mut() = None;
         self.checkpoint_post_commit();
         if let Ok(dv) = sqlite_data_version(&self.conn) {
+            if let Some(bc) = self.blocks_cache.borrow_mut().as_mut() {
+                bc.data_version = dv;
+            }
             self.index_data_version.set(Some(dv));
             self.items_verified_version.set(Some(dv));
-            self.blocks_verified_version.set(Some(dv));
+            if self.blocks_cache.borrow().is_some() {
+                self.blocks_verified_version.set(Some(dv));
+            }
         }
         Ok(())
     }
@@ -4655,6 +5095,9 @@ impl Vault {
         *self.runtime_index.borrow_mut() = next_index;
         self.checkpoint_post_commit();
         if let Ok(dv) = sqlite_data_version(&self.conn) {
+            if let Some(bc) = self.blocks_cache.borrow_mut().as_mut() {
+                bc.data_version = dv;
+            }
             *self.manifest_cache.borrow_mut() = Some(CachedManifestState {
                 data_version: dv,
                 manifest_salt: stamp.0,
@@ -4664,11 +5107,38 @@ impl Vault {
             });
             self.index_data_version.set(Some(dv));
             self.items_verified_version.set(Some(dv));
-            self.blocks_verified_version.set(Some(dv));
+            if self.blocks_cache.borrow().is_some() {
+                self.blocks_verified_version.set(Some(dv));
+            }
         } else {
             *self.manifest_cache.borrow_mut() = None;
         }
         Ok(())
+    }
+
+    /// Installs a newly committed incremental [`CachedBlocksState`] snapshot onto `self.blocks_cache`
+    /// stamped with the post-commit SQLite `PRAGMA data_version`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle after `commit_tx` succeeds.
+    /// * `committed` - Sealed `(salt, nonce, chaff_ids, row_tags)` produced by [`StagedBlockPool`].
+    ///
+    /// # Returns
+    /// `()` after storing the updated block-tag cache.
+    fn install_committed_blocks_cache(&self, mut committed: CommittedBlocksCache) {
+        if let Ok(dv) = sqlite_data_version(&self.conn) {
+            *self.blocks_cache.borrow_mut() = Some(CachedBlocksState {
+                data_version: dv,
+                blocks_manifest_salt: committed.blocks_manifest_salt,
+                blocks_manifest_nonce: committed.blocks_manifest_nonce,
+                chaff_ids: std::mem::take(&mut committed.chaff_ids),
+                row_tags: std::mem::take(&mut committed.row_tags),
+            });
+            self.blocks_verified_version.set(Some(dv));
+        } else {
+            *self.blocks_cache.borrow_mut() = None;
+            self.blocks_verified_version.set(None);
+        }
     }
 
     /// Cryptographically re-verifies step-up `UnlockFactors` against `vault_key_slots` and confirms
@@ -4956,8 +5426,13 @@ impl Vault {
                 || (record.kind == RecordKind::Tombstone
                     && next_index.file_parents.contains_key(id))
         });
-        let block_snapshot = if may_mutate_blocks {
-            Some(current_block_chaff(&transaction, &self.dek)?)
+        let mut staged_blocks = if may_mutate_blocks {
+            let prior_blocks = self.blocks_cache.borrow_mut().take();
+            Some(StagedBlockPool::load(
+                &transaction,
+                &self.dek,
+                prior_blocks,
+            )?)
         } else {
             None
         };
@@ -4974,6 +5449,7 @@ impl Vault {
                 (id, remote),
                 &decoded_files,
                 folder_scope,
+                staged_blocks.as_mut(),
             )?;
             blocks_mutated |= step.blocks_mutated;
             if step.final_record.kind == RecordKind::Real
@@ -5033,18 +5509,15 @@ impl Vault {
             &mut next_index.chaff_entries,
             target_chaff,
         )?;
-        if blocks_mutated {
-            let (block_header, pool_chaff, previous_block_total) =
-                block_snapshot.ok_or(VaultError::AuthenticationFailed)?;
-            adjust_block_pool(
-                &transaction,
-                keys,
-                &block_header,
-                pool_chaff,
-                previous_block_total,
-                true,
-            )?;
-        }
+        let committed_blocks = if let Some(pool) = staged_blocks {
+            if blocks_mutated {
+                Some(pool.rebalance_and_seal(&transaction, keys)?)
+            } else {
+                Some(pool.into_unchanged_cache())
+            }
+        } else {
+            None
+        };
         commit_transaction_manifest(
             &transaction,
             &self.dek,
@@ -5057,6 +5530,9 @@ impl Vault {
         *self.clock.borrow_mut() = candidate_personal_clock;
         *self.folder_clocks.borrow_mut() = candidate_folder_clocks;
         self.finish_local_mutation(next_index)?;
+        if let Some(committed) = committed_blocks {
+            self.install_committed_blocks_cache(committed);
+        }
         Ok(report)
     }
 
@@ -5206,13 +5682,13 @@ impl Vault {
             dek: &self.dek,
             subkeys: &self.subkeys,
         };
+        let prior_blocks = self.blocks_cache.borrow_mut().take();
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (header, slots, mut manifest, mut next_index) =
             load_transaction_state(&transaction, &self.dek)?;
-        let (block_header, pool_chaff, previous_block_total) =
-            current_block_chaff(&transaction, &self.dek)?;
+        let mut staged_blocks = StagedBlockPool::load(&transaction, &self.dek, prior_blocks)?;
         let cas_blobs =
             sync_engine::cas_blob_ids_for_bytes(&manifest.sync_state.channel, input.bytes)?;
         manifest
@@ -5233,7 +5709,7 @@ impl Vault {
         write_record_row(&transaction, keys, &file_id, &record, false)?;
         next_index.apply_record_transition(file_id, None, Some(&record))?;
         for (block_id, envelope) in sealed.block_ids.iter().zip(&sealed.envelopes) {
-            insert_block_row(&transaction, block_id, envelope)?;
+            staged_blocks.insert_block(&transaction, block_id, envelope)?;
         }
         insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 1)?;
         churn_existing_chaff(
@@ -5243,14 +5719,7 @@ impl Vault {
             existing_chaff,
             2,
         )?;
-        adjust_block_pool(
-            &transaction,
-            keys,
-            &block_header,
-            pool_chaff,
-            previous_block_total,
-            true,
-        )?;
+        let committed_blocks = staged_blocks.rebalance_and_seal(&transaction, keys)?;
         commit_transaction_manifest(
             &transaction,
             &self.dek,
@@ -5261,6 +5730,7 @@ impl Vault {
         )?;
         commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
+        self.install_committed_blocks_cache(committed_blocks);
         Ok(file_id)
     }
 
@@ -5504,13 +5974,13 @@ impl Vault {
             dek: &self.dek,
             subkeys: &self.subkeys,
         };
+        let prior_blocks = self.blocks_cache.borrow_mut().take();
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (header, slots, mut manifest, mut next_index) =
             load_transaction_state(&transaction, &self.dek)?;
-        let (block_header, pool_chaff, previous_block_total) =
-            current_block_chaff(&transaction, &self.dek)?;
+        let mut staged_blocks = StagedBlockPool::load(&transaction, &self.dek, prior_blocks)?;
         let cas_blobs = sync_engine::cas_blob_ids_for_bytes(&manifest.sync_state.channel, bytes)?;
         manifest
             .sync_state
@@ -5527,21 +5997,14 @@ impl Vault {
             1,
         )?;
         for (block_id, envelope) in sealed.block_ids.iter().zip(&sealed.envelopes) {
-            insert_block_row(&transaction, block_id, envelope)?;
+            staged_blocks.insert_block(&transaction, block_id, envelope)?;
         }
         write_record_row(&transaction, keys, file_id, &record, true)?;
         next_index.apply_record_transition(*file_id, Some(&existing), Some(&record))?;
         for block_id in previous_ids {
-            delete_block_row(&transaction, &block_id)?;
+            staged_blocks.delete_block(&transaction, &block_id)?;
         }
-        adjust_block_pool(
-            &transaction,
-            keys,
-            &block_header,
-            pool_chaff,
-            previous_block_total,
-            true,
-        )?;
+        let committed_blocks = staged_blocks.rebalance_and_seal(&transaction, keys)?;
         commit_transaction_manifest(
             &transaction,
             &self.dek,
@@ -5552,6 +6015,7 @@ impl Vault {
         )?;
         commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
+        self.install_committed_blocks_cache(committed_blocks);
         self.flush_deferred_wal_checkpoint();
         Ok(record.revision)
     }
@@ -5590,11 +6054,13 @@ impl Vault {
             dek: &self.dek,
             subkeys: &self.subkeys,
         };
+        let prior_blocks = self.blocks_cache.borrow_mut().take();
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (header, slots, mut manifest, mut next_index) =
             load_transaction_state(&transaction, &self.dek)?;
+        let mut staged_blocks = StagedBlockPool::load(&transaction, &self.dek, prior_blocks)?;
         manifest.sync_state.file_cas_blobs.remove(file_id);
         remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
         let existing_chaff = next_index.chaff_entries.len();
@@ -5608,28 +6074,17 @@ impl Vault {
             existing_chaff,
             1,
         )?;
-        let block_manifest = verify_blocks_manifest(&transaction, &self.dek, &header)?;
-        let mut chaff_ids = decode_manifest_block_ids(&block_manifest.chaff_ids_base64)?;
         let old_count = old_ids.len();
         for block_id in old_ids {
-            delete_block_row(&transaction, &block_id)?;
+            staged_blocks.delete_block(&transaction, &block_id)?;
         }
-        insert_fresh_chaff_blocks(
+        staged_blocks.insert_fresh_chaff_blocks(
             &transaction,
             &self.subkeys.attachment_key,
-            &mut chaff_ids,
             old_count,
         )?;
-        if !chaff_ids.is_empty() {
-            let index = pick_random_index(chaff_ids.len())?;
-            let block_id = chaff_ids
-                .get(index)
-                .copied()
-                .ok_or(VaultError::AuthenticationFailed)?;
-            let envelope = seal_chaff_block(&self.subkeys.attachment_key, &block_id)?;
-            update_block_row(&transaction, &block_id, &envelope)?;
-        }
-        refresh_blocks_manifest(&transaction, &self.dek, &header, &chaff_ids)?;
+        staged_blocks.churn_one_chaff_and_seal_with_check(&transaction, keys)?;
+        let committed_blocks = staged_blocks.seal_manifest(&transaction, &self.dek)?;
         commit_transaction_manifest(
             &transaction,
             &self.dek,
@@ -5640,6 +6095,7 @@ impl Vault {
         )?;
         commit_tx(transaction, &self.db_path)?;
         self.finish_local_mutation(next_index)?;
+        self.install_committed_blocks_cache(committed_blocks);
         self.flush_deferred_wal_checkpoint();
         Ok(())
     }
@@ -5703,6 +6159,10 @@ impl Vault {
     ) -> Result<ImportedBatchIds, VaultError> {
         self.ensure_pool_verified()?;
         let existing_folders = self.list_personal_folders()?;
+        let existing_personal_folder_ids = existing_folders
+            .iter()
+            .map(|folder| folder.folder_id)
+            .collect::<std::collections::BTreeSet<_>>();
         let mut unique_ids = std::collections::BTreeSet::new();
         let mut planned_folder_ids = std::collections::BTreeSet::new();
         let mut seen_folder_names = existing_folders
@@ -5746,6 +6206,7 @@ impl Vault {
                 self.validate_folder_id(record.folder_id)?;
                 if let Some(personal_folder_id) = record.personal_folder_id
                     && !planned_folder_ids.contains(&personal_folder_id)
+                    && !existing_personal_folder_ids.contains(&personal_folder_id)
                 {
                     self.personal_folder_record(&personal_folder_id)?;
                 }
@@ -5868,13 +6329,22 @@ impl Vault {
             dek: &self.dek,
             subkeys: &self.subkeys,
         };
+        let prior_blocks = if incoming_files > 0 {
+            self.blocks_cache.borrow_mut().take()
+        } else {
+            None
+        };
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (header, slots, mut manifest, mut next_index) =
             load_transaction_state(&transaction, &self.dek)?;
-        let block_snapshot = if incoming_files > 0 {
-            Some(current_block_chaff(&transaction, &self.dek)?)
+        let mut staged_blocks = if incoming_files > 0 {
+            Some(StagedBlockPool::load(
+                &transaction,
+                &self.dek,
+                prior_blocks,
+            )?)
         } else {
             None
         };
@@ -5916,8 +6386,11 @@ impl Vault {
             let cas_blobs =
                 sync_engine::cas_blob_ids_for_bytes(&manifest.sync_state.channel, raw_bytes)?;
             manifest.sync_state.file_cas_blobs.insert(id, cas_blobs);
+            let pool = staged_blocks
+                .as_mut()
+                .ok_or(VaultError::AuthenticationFailed)?;
             for (block_id, envelope) in block_ids.iter().zip(&envelopes) {
-                insert_block_row(&transaction, block_id, envelope)?;
+                pool.insert_block(&transaction, block_id, envelope)?;
             }
             file_ids.push(id);
             dirty_ids.push(id);
@@ -5928,18 +6401,9 @@ impl Vault {
             &mut next_index.chaff_entries,
             target_chaff,
         )?;
-        if incoming_files > 0 {
-            let (block_header, pool_chaff, previous_block_total) =
-                block_snapshot.ok_or(VaultError::AuthenticationFailed)?;
-            adjust_block_pool(
-                &transaction,
-                keys,
-                &block_header,
-                pool_chaff,
-                previous_block_total,
-                true,
-            )?;
-        }
+        let committed_blocks = staged_blocks
+            .map(|pool| pool.rebalance_and_seal(&transaction, keys))
+            .transpose()?;
         commit_transaction_manifest(
             &transaction,
             &self.dek,
@@ -5952,6 +6416,9 @@ impl Vault {
         *self.clock.borrow_mut() = staged_clock;
         *self.folder_clocks.borrow_mut() = staged_folder_clocks;
         self.finish_local_mutation(next_index)?;
+        if let Some(committed) = committed_blocks {
+            self.install_committed_blocks_cache(committed);
+        }
         Ok((folder_ids, item_ids, file_ids))
     }
 
@@ -6367,6 +6834,7 @@ impl Vault {
         };
         let meta = SharedFolderMeta {
             key_epoch: 1,
+            grant_seq: 1,
             owner_fingerprint,
             fek_base64: STANDARD_NO_PAD.encode(fek.expose()),
             epoch_anchor,
@@ -6503,6 +6971,10 @@ impl Vault {
             max_supported_object_bytes: recipient.max_supported_object_bytes,
             bundle: recipient.clone(),
         });
+        meta.grant_seq = meta
+            .grant_seq
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("folder grant sequence overflow"))?;
         let object_bytes = meta.epoch_anchor.object_bytes;
         let grant = grant_from_meta(*folder_id, &existing.title, &meta);
         let sealed_grant = crate::sharing::sealed_owner_folder_grant(
@@ -6525,6 +6997,54 @@ impl Vault {
             object_bytes,
             sealed_grant,
         })
+    }
+
+    /// Renames an owner-managed `RecordKind::SharedFolder` to `new_name` and monotonically
+    /// advances `SharedFolderMeta::grant_seq` so replayed older same-epoch sync bundles cannot
+    /// revert the renamed title on member vaults.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle belonging to the folder owner.
+    /// * `folder_id` - UUID of the `RecordKind::SharedFolder` to rename.
+    /// * `new_name` - Validated replacement folder title (`1..=256` non-control/non-BiDi chars).
+    ///
+    /// # Returns
+    /// Incremented `grant_seq` (`u64`) committed on the shared folder, or [`VaultError`] if not the
+    /// folder owner, `new_name` is invalid, or `folder_id` does not exist.
+    pub fn rename_shared_folder(
+        &mut self,
+        folder_id: &Uuid,
+        new_name: &str,
+    ) -> Result<u64, VaultError> {
+        validate_folder_name(new_name)?;
+        let (record_id, existing) = self.folder_record(folder_id)?;
+        let mut meta = existing
+            .shared_folder
+            .clone()
+            .ok_or(VaultError::FolderNotFound(*folder_id))?;
+        self.require_folder_owner(&meta)?;
+        if let Some(required_object_bytes) = meta.required_upgrade_object_bytes {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
+        meta.epoch_anchor.validate()?;
+        meta.grant_seq = meta
+            .grant_seq
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("folder grant sequence overflow"))?;
+        let next_grant_seq = meta.grant_seq;
+        let mut updated = existing;
+        updated.title = new_name.to_owned();
+        updated.shared_folder = Some(meta);
+        updated.revision = updated
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("item revision overflow"))?;
+        updated.updated_at_unix = current_unix_time()?.max(updated.updated_at_unix);
+        updated.hlc = self.next_hlc_tick_scoped(Some(*folder_id))?;
+        self.update_covered(&record_id, &updated)?;
+        Ok(next_grant_seq)
     }
 
     /// Decapsulates and authenticates an incoming [`FolderInviteEnvelope`], verifies owner
@@ -6622,6 +7142,7 @@ impl Vault {
         }
         let meta = SharedFolderMeta {
             key_epoch: grant.key_epoch,
+            grant_seq: grant.grant_seq,
             owner_fingerprint: grant.owner_fingerprint.clone(),
             fek_base64: grant.fek_base64.clone(),
             epoch_anchor: SharedEpochAnchor {
@@ -6711,6 +7232,10 @@ impl Vault {
             .key_epoch
             .checked_add(1)
             .ok_or(VaultError::Crypto("folder key epoch overflow"))?;
+        meta.grant_seq = meta
+            .grant_seq
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("folder grant sequence overflow"))?;
         let fek = LockedKey::generate()?;
         meta.fek_base64 = STANDARD_NO_PAD.encode(fek.expose());
         let root = crate::pqc::folder_epoch_root(&self.hybrid_seed, folder_id)?;
@@ -6992,8 +7517,14 @@ impl Vault {
                 required_object_bytes: bundle.object_bytes,
             });
         }
+        let should_adopt_grant_title = accepted_grant.as_ref().is_some_and(|grant| {
+            bundle.key_epoch > local_meta.key_epoch || grant.grant_seq > local_meta.grant_seq
+        });
         let mut meta = if let Some(grant) = accepted_grant.as_ref() {
-            let members = if bundle.key_epoch == local_meta.key_epoch {
+            let (members, next_grant_seq) = if bundle.key_epoch == local_meta.key_epoch {
+                if grant.grant_seq < local_meta.grant_seq {
+                    return Err(VaultError::AuthenticationFailed);
+                }
                 let drops_existing = local_meta.members.iter().any(|existing| {
                     grant
                         .members
@@ -7009,16 +7540,20 @@ impl Vault {
                 if drops_existing && !adds_new && grant.name == local_folder_record.title {
                     return Err(VaultError::AuthenticationFailed);
                 }
-                merge_same_epoch_members(
-                    &grant.owner_fingerprint,
-                    &grant.members,
-                    &local_meta.members,
-                )?
+                (
+                    merge_same_epoch_members(
+                        &grant.owner_fingerprint,
+                        &grant.members,
+                        &local_meta.members,
+                    )?,
+                    grant.grant_seq.max(local_meta.grant_seq),
+                )
             } else {
-                grant.members.clone()
+                (grant.members.clone(), grant.grant_seq)
             };
             SharedFolderMeta {
                 key_epoch: grant.key_epoch,
+                grant_seq: next_grant_seq,
                 owner_fingerprint: grant.owner_fingerprint.clone(),
                 fek_base64: grant.fek_base64.clone(),
                 epoch_anchor: SharedEpochAnchor {
@@ -7078,7 +7613,8 @@ impl Vault {
         }
         let folder_changed = required_upgrade.is_some()
             || accepted_grant.as_ref().is_some_and(|grant| {
-                meta != *local_meta || local_folder_record.title != grant.name
+                meta != *local_meta
+                    || (should_adopt_grant_title && local_folder_record.title != grant.name)
             });
         let decoded_files = decode_wire_files(&wire, false)?;
         self.ensure_pool_verified()?;
@@ -7140,8 +7676,13 @@ impl Vault {
                 || (record.kind == RecordKind::Tombstone
                     && next_index.file_parents.contains_key(id))
         });
-        let block_snapshot = if may_mutate_blocks {
-            Some(current_block_chaff(&transaction, &self.dek)?)
+        let mut staged_blocks = if may_mutate_blocks {
+            let prior_blocks = self.blocks_cache.borrow_mut().take();
+            Some(StagedBlockPool::load(
+                &transaction,
+                &self.dek,
+                prior_blocks,
+            )?)
         } else {
             None
         };
@@ -7154,6 +7695,7 @@ impl Vault {
                 (id, remote),
                 &decoded_files,
                 Some(bundle.folder_id),
+                staged_blocks.as_mut(),
             )?;
             blocks_mutated |= step.blocks_mutated;
             match step.outcome {
@@ -7164,7 +7706,7 @@ impl Vault {
         }
         if let Some(hlc) = folder_hlc {
             let mut folder_record = local_folder_record.clone();
-            if let Some(grant) = accepted_grant {
+            if should_adopt_grant_title && let Some(grant) = accepted_grant {
                 folder_record.title = grant.name.clone();
             }
             folder_record.shared_folder = Some(meta);
@@ -7197,18 +7739,15 @@ impl Vault {
             &mut next_index.chaff_entries,
             target_chaff,
         )?;
-        if blocks_mutated {
-            let (block_header, pool_chaff, previous_block_total) =
-                block_snapshot.ok_or(VaultError::AuthenticationFailed)?;
-            adjust_block_pool(
-                &transaction,
-                keys,
-                &block_header,
-                pool_chaff,
-                previous_block_total,
-                true,
-            )?;
-        }
+        let committed_blocks = if let Some(pool) = staged_blocks {
+            if blocks_mutated {
+                Some(pool.rebalance_and_seal(&transaction, keys)?)
+            } else {
+                Some(pool.into_unchanged_cache())
+            }
+        } else {
+            None
+        };
         commit_transaction_manifest(
             &transaction,
             &self.dek,
@@ -7221,6 +7760,9 @@ impl Vault {
         *self.clock.borrow_mut() = candidate_personal_clock;
         *self.folder_clocks.borrow_mut() = candidate_folder_clocks;
         self.finish_local_mutation(next_index)?;
+        if let Some(committed) = committed_blocks {
+            self.install_committed_blocks_cache(committed);
+        }
         if let Some(required_object_bytes) = required_upgrade {
             return Err(VaultError::UpdateRequired {
                 required_object_bytes,
@@ -7998,7 +8540,8 @@ fn verify_block_pool_partition(
     live_file_blocks: &std::collections::BTreeSet<Uuid>,
 ) -> Result<(), VaultError> {
     let header = read_header(conn)?;
-    let (hash, row_ids, total) = stream_blocks_digest_and_ids(conn)?;
+    let (hash, row_tags) = stream_blocks_row_tags(conn)?;
+    let total = row_tags.len();
     let manifest = unwrap_blocks_manifest(
         dek,
         &header.blocks_manifest,
@@ -8013,8 +8556,8 @@ fn verify_block_pool_partition(
         || unique_chaff.len() != chaff_ids.len()
         || live_file_blocks.len().saturating_add(unique_chaff.len()) != total
         || unique_chaff.iter().any(|id| live_file_blocks.contains(id))
-        || !unique_chaff.iter().all(|id| row_ids.contains(id))
-        || !live_file_blocks.iter().all(|id| row_ids.contains(id))
+        || !unique_chaff.iter().all(|id| row_tags.contains_key(id))
+        || !live_file_blocks.iter().all(|id| row_tags.contains_key(id))
     {
         return Err(VaultError::AuthenticationFailed);
     }
@@ -9544,31 +10087,6 @@ fn verify_slots_manifest(
     Ok(manifest)
 }
 
-/// Loads and authenticates `SlotsManifest` inside `conn`, applies `mutate` to
-/// `manifest.security_state`, validates the updated security posture, and re-wraps `SlotsManifest`
-/// into `vault_header`.
-///
-/// # Arguments
-/// * `conn` - Active SQLite transaction connection.
-/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
-/// * `mutate` - Closure mutating `VaultSecurityState` in place.
-///
-/// # Returns
-/// `Ok(())` once `SlotsManifest` is re-encrypted and persisted in `vault_header`, or
-/// [`VaultError`] on authentication, validation, or SQLite failure.
-fn update_security_state(
-    conn: &Connection,
-    dek: &LockedKey,
-    mutate: impl FnOnce(&mut crate::lookout::VaultSecurityState),
-) -> Result<(), VaultError> {
-    let header = read_header(conn)?;
-    let slots = read_slots(conn)?;
-    let mut manifest = verify_slots_manifest(dek, &header, &slots)?;
-    mutate(&mut manifest.security_state);
-    manifest.security_state.validate()?;
-    refresh_slots_manifest(conn, dek, &header.identity_commitment(), &manifest)
-}
-
 /// Re-reads `vault_key_slots` from `conn`, computes their canonical `SHA-384` digest, seals
 /// `manifest` under a fresh single-use `HKDF-SHA384` + `AES-256-GCM` subkey derived from `dek`, and
 /// updates `vault_header`'s `slots_manifest_*` columns.
@@ -9903,13 +10421,16 @@ fn initialize_with_identity(
     let slots_manifest = wrap_slots_manifest(&dek, FORMAT_VERSION, &manifest, &commitment, &hash)?;
     let mut block_ids = Vec::with_capacity(BLOCK_BUCKET_QUANTUM);
     let mut block_envelopes = Vec::with_capacity(BLOCK_BUCKET_QUANTUM);
+    let mut initial_row_tags = std::collections::BTreeMap::new();
     for _ in 0..BLOCK_BUCKET_QUANTUM {
         let block_id = generate_uuid()?;
-        block_envelopes.push(seal_chaff_block(&subkeys.attachment_key, &block_id)?);
+        let env = seal_chaff_block(&subkeys.attachment_key, &block_id)?;
+        let tag = compute_block_row_tag(&block_id, &env.nonce, &env.ciphertext)?;
+        initial_row_tags.insert(block_id, tag);
+        block_envelopes.push(env);
         block_ids.push(block_id);
     }
-    let block_rows = block_rows_from_envelopes(&block_ids, &block_envelopes)?;
-    let blocks_hash = hash_block_rows(&block_rows)?;
+    let blocks_hash = compute_blocks_table_commitment(&initial_row_tags)?;
     let blocks_manifest = wrap_blocks_manifest(
         &dek,
         &BlocksManifest {
@@ -9955,6 +10476,13 @@ fn initialize_with_identity(
         slots_hash: hash,
         manifest,
     };
+    let initial_blocks_cache = CachedBlocksState {
+        data_version,
+        blocks_manifest_salt: blocks_manifest.salt,
+        blocks_manifest_nonce: blocks_manifest.nonce,
+        chaff_ids: block_ids,
+        row_tags: initial_row_tags,
+    };
     Ok(Vault {
         db_path: path.to_path_buf(),
         conn,
@@ -9966,6 +10494,7 @@ fn initialize_with_identity(
         unlocked_slot_requires_keyfile,
         runtime_index: RefCell::new(runtime_index),
         manifest_cache: RefCell::new(Some(initial_cache)),
+        blocks_cache: RefCell::new(Some(initial_blocks_cache)),
         index_data_version: Cell::new(Some(data_version)),
         items_verified_version: Cell::new(Some(data_version)),
         blocks_verified_version: Cell::new(Some(data_version)),
@@ -10150,50 +10679,6 @@ fn unix_year_month(now_unix: i64) -> Result<(i32, u32), VaultError> {
         i32::try_from(year).map_err(|_| VaultError::Crypto("date conversion overflow"))?,
         u32::try_from(month).map_err(|_| VaultError::Crypto("date conversion overflow"))?,
     ))
-}
-
-/// Increments the aggregate category counter on `report` and attaches `issue` to the corresponding
-/// `LookoutItem` entry for `(item_id, record)`.
-///
-/// # Arguments
-/// * `report` - Mutable `LookoutReport` accumulator.
-/// * `item_id` - UUID of the affected `RecordKind::Real` item.
-/// * `record` - Decrypted `VaultRecord` supplying `title` and `item_type` when creating a new entry.
-/// * `issue` - Detected `LookoutIssue` classification.
-///
-/// # Returns
-/// `()` after recording `issue` on `report`.
-fn record_lookout_issue(
-    report: &mut crate::lookout::LookoutReport,
-    item_id: Uuid,
-    record: &VaultRecord,
-    issue: crate::lookout::LookoutIssue,
-) {
-    use crate::lookout::{LookoutIssue, LookoutItem};
-    match issue {
-        LookoutIssue::ReusedPassword => {
-            report.reused_passwords = report.reused_passwords.saturating_add(1);
-        }
-        LookoutIssue::WeakPassword => {
-            report.weak_passwords = report.weak_passwords.saturating_add(1);
-        }
-        LookoutIssue::MissingTwoFactor => {
-            report.missing_two_factor = report.missing_two_factor.saturating_add(1);
-        }
-        LookoutIssue::Expired | LookoutIssue::ExpiringSoon => {
-            report.expiring_or_expired = report.expiring_or_expired.saturating_add(1);
-        }
-    }
-    if let Some(item) = report.items.iter_mut().find(|item| item.item_id == item_id) {
-        item.issues.push(issue);
-    } else {
-        report.items.push(LookoutItem {
-            item_id,
-            title: record.title.clone(),
-            item_type: record.item_type,
-            issues: vec![issue],
-        });
-    }
 }
 
 /// Reads the current system wall clock in whole seconds since the Unix epoch.
@@ -10659,38 +11144,6 @@ fn read_slots(conn: &Connection) -> Result<Vec<KeySlot>, VaultError> {
     Ok(slots)
 }
 
-/// Pairs `vault_blocks` UUIDs with their sealed `64 KiB` `XChaChaEnvelope` values and sorts them
-/// lexicographically by canonical UUID text for `hash_block_rows` digest computation during vault
-/// initialization.
-///
-/// # Arguments
-/// * `ids` - Slice of block primary-key UUIDs.
-/// * `envelopes` - 1:1 slice of sealed `64 KiB` `XChaChaEnvelope` ciphertexts.
-///
-/// # Returns
-/// Sorted `Vec<BlockRow>` ready for `hash_block_rows`, or `Err(VaultError::AuthenticationFailed)` if slice lengths differ.
-fn block_rows_from_envelopes(
-    ids: &[Uuid],
-    envelopes: &[XChaChaEnvelope],
-) -> Result<Vec<crate::files::BlockRow>, VaultError> {
-    if ids.len() != envelopes.len() {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let mut rows: Vec<crate::files::BlockRow> = ids
-        .iter()
-        .zip(envelopes)
-        .map(|(id, envelope)| {
-            (
-                id.to_string(),
-                envelope.nonce.to_vec(),
-                envelope.ciphertext.clone(),
-            )
-        })
-        .collect();
-    rows.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(rows)
-}
-
 /// Inserts a single `64 KiB` encrypted file chunk or decoy chaff block (`24`-byte nonce +
 /// `65,552`-byte ciphertext) into `vault_blocks`.
 ///
@@ -10769,61 +11222,121 @@ fn delete_block_row(conn: &Connection, id: &Uuid) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// Streams `vault_blocks ORDER BY block_id ASC`, validates exact `24`-byte nonces and
-/// `65,552`-byte ciphertexts, enforces `16`-block bucket quantization within
-/// `BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS`, and computes the canonical length-prefixed `SHA-384`
-/// table digest without buffering all `64 KiB` ciphertexts in memory.
+/// Batch size (`256` rows = `16 MiB` bounded RAM) streamed when computing parallel `vault_blocks` `BLAKE3` row tags.
+const BLOCKS_HASH_BATCH_ROWS: usize = 256;
+
+/// Sorted map of `vault_blocks` UUIDs to their 32-byte `BLAKE3` per-row commitments.
+type BlockRowTagMap = std::collections::BTreeMap<Uuid, [u8; 32]>;
+/// Verified `BlocksManifest`, decoded chaff UUID list, and per-row `BLAKE3` tag map.
+type VerifiedBlocksManifestWithTags = (BlocksManifest, Vec<Uuid>, BlockRowTagMap);
+
+/// Streams `vault_blocks ORDER BY block_id ASC` in `256`-row batches, computes per-row 32-byte
+/// `BLAKE3` tags across multi-core scoped worker threads, enforces `16`-block bucket quantization
+/// within `BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS`, and folds the sorted 48-byte table commitment.
 ///
 /// # Arguments
 /// * `conn` - Open SQLite connection or active transaction.
 ///
 /// # Returns
-/// Tuple `([u8; 48], BTreeSet<Uuid>, usize)` holding the `SHA-384` table digest, discovered
-/// `block_id` set, and total block count, or [`VaultError::AuthenticationFailed`] on tampering.
-fn stream_blocks_digest_and_ids(
-    conn: &Connection,
-) -> Result<([u8; 48], std::collections::BTreeSet<Uuid>, usize), VaultError> {
+/// Tuple `([u8; 48], BlockRowTagMap)` holding the `BLAKE3` table commitment and per-row
+/// tag map, or [`VaultError::AuthenticationFailed`] on malformed dimensions, duplicates, or quantization tampering.
+fn stream_blocks_row_tags(conn: &Connection) -> Result<([u8; 48], BlockRowTagMap), VaultError> {
+    type RawBlockRow = (Uuid, [u8; XCHACHA_NONCE_BYTES], Vec<u8>);
+
+    let hash_batch = |batch: &[RawBlockRow]| -> Result<Vec<(Uuid, [u8; 32])>, VaultError> {
+        let workers = if batch.len() >= 16 {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .clamp(1, PARALLEL_SCAN_MAX_WORKERS)
+        } else {
+            1
+        };
+        if workers <= 1 {
+            let mut out = Vec::with_capacity(batch.len());
+            for (id, nonce, ciphertext) in batch {
+                out.push((*id, compute_block_row_tag(id, nonce, ciphertext)?));
+            }
+            return Ok(out);
+        }
+        let chunk_len = batch.len().div_ceil(workers).max(1);
+        std::thread::scope(|scope| -> Result<Vec<(Uuid, [u8; 32])>, VaultError> {
+            let mut handles = Vec::with_capacity(workers);
+            for part in batch.chunks(chunk_len) {
+                handles.push(
+                    scope.spawn(move || -> Result<Vec<(Uuid, [u8; 32])>, VaultError> {
+                        let mut out = Vec::with_capacity(part.len());
+                        for (id, nonce, ciphertext) in part {
+                            out.push((*id, compute_block_row_tag(id, nonce, ciphertext)?));
+                        }
+                        Ok(out)
+                    }),
+                );
+            }
+            let mut combined = Vec::with_capacity(batch.len());
+            for handle in handles {
+                let chunk = handle
+                    .join()
+                    .map_err(|_| VaultError::AuthenticationFailed)??;
+                combined.extend(chunk);
+            }
+            Ok(combined)
+        })
+    };
+
     let mut statement =
         conn.prepare("SELECT block_id, nonce, ciphertext FROM vault_blocks ORDER BY block_id ASC")?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-        ))
-    })?;
-    let mut hasher = Sha384::new();
-    let mut ids = std::collections::BTreeSet::new();
-    let mut count = 0usize;
-    for row in rows {
-        let (raw_id, nonce, ciphertext) = row?;
-        if nonce.len() != XCHACHA_NONCE_BYTES || ciphertext.len() != FILE_BLOCK_CIPHERTEXT_BYTES {
+    let mut rows = statement.query([])?;
+    let mut row_tags = std::collections::BTreeMap::new();
+    let mut batch: Vec<RawBlockRow> = Vec::with_capacity(BLOCKS_HASH_BATCH_ROWS);
+    while let Some(row) = rows.next()? {
+        let raw_id = row
+            .get_ref(0)?
+            .as_str()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let nonce_slice = row
+            .get_ref(1)?
+            .as_bytes()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let ciphertext_slice = row
+            .get_ref(2)?
+            .as_bytes()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if nonce_slice.len() != XCHACHA_NONCE_BYTES
+            || ciphertext_slice.len() != FILE_BLOCK_CIPHERTEXT_BYTES
+        {
             return Err(VaultError::AuthenticationFailed);
         }
-        let id = parse_canonical_uuid(&raw_id)?;
-        if !ids.insert(id) {
-            return Err(VaultError::AuthenticationFailed);
+        let id = parse_canonical_uuid(raw_id)?;
+        let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(nonce_slice)?;
+        batch.push((id, nonce, ciphertext_slice.to_vec()));
+        if batch.len() >= BLOCKS_HASH_BATCH_ROWS {
+            crate::failpoints::record_db_block_reads(conn.path(), batch.len());
+            for (bid, tag) in hash_batch(&batch)? {
+                if row_tags.insert(bid, tag).is_some() {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+            }
+            batch.clear();
         }
-        for field in [raw_id.as_bytes(), &nonce, &ciphertext] {
-            hash_field(&mut hasher, field);
+    }
+    if !batch.is_empty() {
+        crate::failpoints::record_db_block_reads(conn.path(), batch.len());
+        for (bid, tag) in hash_batch(&batch)? {
+            if row_tags.insert(bid, tag).is_some() {
+                return Err(VaultError::AuthenticationFailed);
+            }
         }
-        count = count
-            .checked_add(1)
-            .ok_or(VaultError::Crypto("block count overflow"))?;
+        batch.clear();
     }
-    if !(BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS).contains(&count)
-        || !count.is_multiple_of(BLOCK_BUCKET_QUANTUM)
-    {
-        return Err(VaultError::AuthenticationFailed);
-    }
-    let mut output = [0u8; 48];
-    output.copy_from_slice(&hasher.finalize());
-    Ok((output, ids, count))
+    let commitment = compute_blocks_table_commitment(&row_tags)?;
+    Ok((commitment, row_tags))
 }
 
 /// Streams `vault_blocks`, unwraps `header.blocks_manifest` under `dek` bound to both
-/// `identity_commitment` and the whole-table `SHA-384` block digest, and verifies `total_blocks`,
-/// `MIN_BLOCK_CHAFF_RESERVE` (`>= 4`), and chaff ID membership.
+/// `identity_commitment` and the 48-byte `BLAKE3` table commitment, verifies `total_blocks`,
+/// `MIN_BLOCK_CHAFF_RESERVE` (`>= 4`), and chaff ID membership, and returns the decoded chaff IDs
+/// alongside the verified per-row `BLAKE3` tag map.
 ///
 /// # Arguments
 /// * `conn` - Open SQLite connection or active transaction.
@@ -10831,13 +11344,15 @@ fn stream_blocks_digest_and_ids(
 /// * `header` - Parsed `vault_header` row containing `blocks_manifest`.
 ///
 /// # Returns
-/// Authenticated [`BlocksManifest`], or `Err(VaultError::AuthenticationFailed)` if any block row or manifest field was tampered.
-fn verify_blocks_manifest(
+/// Tuple `(BlocksManifest, Vec<Uuid>, BTreeMap<Uuid, [u8; 32]>)`, or
+/// `Err(VaultError::AuthenticationFailed)` if any block row or manifest field was tampered.
+fn verify_blocks_manifest_with_tags(
     conn: &Connection,
     dek: &LockedKey,
     header: &Header,
-) -> Result<BlocksManifest, VaultError> {
-    let (hash, row_ids, total) = stream_blocks_digest_and_ids(conn)?;
+) -> Result<VerifiedBlocksManifestWithTags, VaultError> {
+    let (hash, row_tags) = stream_blocks_row_tags(conn)?;
+    let total = row_tags.len();
     let manifest = unwrap_blocks_manifest(
         dek,
         &header.blocks_manifest,
@@ -10850,173 +11365,348 @@ fn verify_blocks_manifest(
         || manifest.total_blocks as usize != total
         || chaff_ids.len() < MIN_BLOCK_CHAFF_RESERVE
         || unique.len() != chaff_ids.len()
-        || !chaff_ids.iter().all(|id| row_ids.contains(id))
+        || !chaff_ids.iter().all(|id| row_tags.contains_key(id))
     {
         return Err(VaultError::AuthenticationFailed);
     }
-    Ok(manifest)
+    Ok((manifest, chaff_ids, row_tags))
 }
 
-/// Re-streams the canonical `SHA-384` digest of `vault_blocks`, seals an updated `BlocksManifest`
-/// recording `total_blocks` and `chaff_ids` under `dek`, and updates `vault_header`'s
-/// `blocks_manifest_*` columns.
-///
-/// # Arguments
-/// * `conn` - Active SQLite transaction connection after `vault_blocks` mutations complete.
-/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
-/// * `header` - Parsed `vault_header` providing `identity_commitment`.
-/// * `chaff_ids` - Complete slice of decoy `block_id` UUIDs currently residing in `vault_blocks`.
-///
-/// # Returns
-/// `Ok(())` once `vault_header` is updated, or [`VaultError`] on block-count or SQLite failure.
-fn refresh_blocks_manifest(
-    conn: &Connection,
-    dek: &LockedKey,
-    header: &Header,
-    chaff_ids: &[Uuid],
-) -> Result<(), VaultError> {
-    let (hash, _, total) = stream_blocks_digest_and_ids(conn)?;
-    let manifest = wrap_blocks_manifest(
-        dek,
-        &BlocksManifest {
-            version: FORMAT_VERSION,
-            total_blocks: u32::try_from(total)
-                .map_err(|_| VaultError::Crypto("block count overflow"))?,
-            chaff_ids_base64: encode_block_ids(chaff_ids),
-        },
-        &header.identity_commitment(),
-        &hash,
-    )?;
-    let updated = conn.execute(
-        "UPDATE vault_header SET blocks_manifest_salt = ?1, blocks_manifest_nonce = ?2, wrapped_blocks_manifest = ?3 WHERE id = 1",
-        params![
-            manifest.salt.as_slice(),
-            manifest.nonce.as_slice(),
-            manifest.ciphertext
-        ],
-    )?;
-    if updated != 1 {
-        return Err(VaultError::AuthenticationFailed);
+/// Sealed post-transaction `BlocksManifest` metadata and updated per-row `BLAKE3` tags ready to be
+/// installed into [`Vault::blocks_cache`] after `commit_tx`.
+struct CommittedBlocksCache {
+    blocks_manifest_salt: [u8; 32],
+    blocks_manifest_nonce: [u8; 12],
+    chaff_ids: Vec<Uuid>,
+    row_tags: std::collections::BTreeMap<Uuid, [u8; 32]>,
+}
+
+impl Drop for CommittedBlocksCache {
+    /// Zeroizes any remaining 32-byte `BLAKE3` block row tags if [`CommittedBlocksCache`] is
+    /// dropped before installation.
+    ///
+    /// # Arguments
+    /// * `self` - [`CommittedBlocksCache`] being dropped.
+    ///
+    /// # Returns
+    /// `()` after scrubbing every tag entry.
+    fn drop(&mut self) {
+        for tag in self.row_tags.values_mut() {
+            tag.zeroize();
+        }
+        self.row_tags.clear();
+        self.chaff_ids.clear();
     }
-    Ok(())
 }
 
-/// Generates and inserts `count` fresh `64 KiB` decoy blocks encrypted under `attachment_key` into
-/// `vault_blocks`, appending their random UUIDs to `chaff_ids`.
-///
-/// # Arguments
-/// * `conn` - Active SQLite transaction connection.
-/// * `attachment_key` - Page-locked `coyote.file.v2\0` `XChaCha20-Poly1305` subkey.
-/// * `chaff_ids` - Mutable list of decoy `block_id` UUIDs tracked for `BlocksManifest`.
-/// * `count` - Number of fresh `64 KiB` decoy blocks to insert.
-///
-/// # Returns
-/// `Ok(())` once all `count` decoy blocks are written, or [`VaultError`] on RNG, AEAD, or SQLite failure.
-fn insert_fresh_chaff_blocks(
-    conn: &Connection,
-    attachment_key: &LockedKey,
-    chaff_ids: &mut Vec<Uuid>,
-    count: usize,
-) -> Result<(), VaultError> {
-    for _ in 0..count {
-        let id = generate_uuid()?;
-        let envelope = seal_chaff_block(attachment_key, &id)?;
-        insert_block_row(conn, &id, &envelope)?;
-        chaff_ids.push(id);
-    }
-    Ok(())
-}
-
-/// Authenticates `BlocksManifest` prior to mutating `vault_blocks` inside a transaction and returns
-/// `(Header, chaff_ids, total_blocks)` as the pre-mutation block-pool snapshot.
-///
-/// # Arguments
-/// * `conn` - Active SQLite transaction connection.
-/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
-///
-/// # Returns
-/// Tuple `(Header, Vec<Uuid>, usize)` capturing the header, current decoy block IDs, and high-water
-/// block count, or `Err(VaultError::AuthenticationFailed)` on manifest tampering.
-fn current_block_chaff(
-    conn: &Connection,
-    dek: &LockedKey,
-) -> Result<(Header, Vec<Uuid>, usize), VaultError> {
-    let header = read_header(conn)?;
-    let manifest = verify_blocks_manifest(conn, dek, &header)?;
-    let ids = decode_manifest_block_ids(&manifest.chaff_ids_base64)?;
-    Ok((header, ids, manifest.total_blocks as usize))
-}
-
-/// Re-quantizes `vault_blocks` after file chunk insertions or deletions so total blocks equal a
-/// non-decreasing multiple of `BLOCK_BUCKET_QUANTUM` (`16`) with at least `MIN_BLOCK_CHAFF_RESERVE`
-/// (`4`) decoys (`<= MAX_VAULT_BLOCKS`), churns one random decoy block in place, and refreshes
-/// `BlocksManifest`.
-///
-/// # Arguments
-/// * `conn` - Active SQLite transaction connection.
-/// * `keys` - Borrowed `VaultKeyRing` providing `DEK` and `attachment_key`.
-/// * `header` - Pre-mutation `Header` snapshot from `current_block_chaff`.
-/// * `chaff_ids` - Pre-mutation decoy `block_id` vector to rebalance.
-/// * `previous_block_total` - High-water block total below which the pool will not shrink.
-/// * `blocks_mutated` - When `false`, returns `Ok(())` without modifying `vault_blocks`.
-///
-/// # Returns
-/// `Ok(())` once `vault_blocks` and `BlocksManifest` are re-quantized and sealed, or [`VaultError`]
-/// if `MAX_VAULT_BLOCKS` is exceeded or block verification fails.
-fn adjust_block_pool(
-    conn: &Connection,
-    keys: VaultKeyRing<'_>,
-    header: &Header,
-    mut chaff_ids: Vec<Uuid>,
+/// Transaction-scoped incremental `vault_blocks` mutation tracker updating per-row `BLAKE3` tags
+/// in `O(blocks_touched)` without re-reading unmodified `64 KiB` block ciphertexts from SQLite.
+struct StagedBlockPool {
+    header: Header,
+    chaff_ids: Vec<Uuid>,
     previous_block_total: usize,
-    blocks_mutated: bool,
-) -> Result<(), VaultError> {
-    if !blocks_mutated {
-        return Ok(());
+    row_tags: std::collections::BTreeMap<Uuid, [u8; 32]>,
+}
+
+impl Drop for StagedBlockPool {
+    /// Zeroizes any remaining staged 32-byte `BLAKE3` block row tags when a transaction rolls back
+    /// or finishes.
+    ///
+    /// # Arguments
+    /// * `self` - [`StagedBlockPool`] being dropped.
+    ///
+    /// # Returns
+    /// `()` after scrubbing every tag entry.
+    fn drop(&mut self) {
+        for tag in self.row_tags.values_mut() {
+            tag.zeroize();
+        }
+        self.row_tags.clear();
+        self.chaff_ids.clear();
     }
-    let total = conn
-        .query_row("SELECT COUNT(*) FROM vault_blocks", [], |row| {
-            row.get::<_, i64>(0)
+}
+
+impl StagedBlockPool {
+    /// Initializes a [`StagedBlockPool`] inside `conn`, reusing `prior_cache` in `0` `vault_blocks`
+    /// reads whenever `PRAGMA data_version` and `vault_header.blocks_manifest` `(salt, nonce)` match,
+    /// or streaming and authenticating `vault_blocks` on cold/external-write cache misses.
+    ///
+    /// # Arguments
+    /// * `conn` - Active `BEGIN IMMEDIATE` SQLite transaction connection.
+    /// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+    /// * `prior_cache` - Previously verified [`CachedBlocksState`] extracted from `Vault`.
+    ///
+    /// # Returns
+    /// Authenticated [`StagedBlockPool`], or `Err(VaultError::AuthenticationFailed)` on tampering.
+    fn load(
+        conn: &Connection,
+        dek: &LockedKey,
+        prior_cache: Option<CachedBlocksState>,
+    ) -> Result<Self, VaultError> {
+        let tx_dv = sqlite_data_version(conn)?;
+        let header = read_header(conn)?;
+        if let Some(mut cached) = prior_cache
+            && cached.data_version == tx_dv
+            && cached.blocks_manifest_salt == header.blocks_manifest.salt
+            && cached.blocks_manifest_nonce == header.blocks_manifest.nonce
+        {
+            let total = conn
+                .query_row("SELECT COUNT(*) FROM vault_blocks", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(VaultError::from)?;
+            let total = usize::try_from(total).map_err(|_| VaultError::AuthenticationFailed)?;
+            if total == cached.row_tags.len()
+                && (BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS).contains(&total)
+                && total.is_multiple_of(BLOCK_BUCKET_QUANTUM)
+                && cached.chaff_ids.len() >= MIN_BLOCK_CHAFF_RESERVE
+            {
+                let chaff_ids = std::mem::take(&mut cached.chaff_ids);
+                let row_tags = std::mem::take(&mut cached.row_tags);
+                return Ok(Self {
+                    header,
+                    chaff_ids,
+                    previous_block_total: total,
+                    row_tags,
+                });
+            }
+        }
+        let (_, chaff_ids, row_tags) = verify_blocks_manifest_with_tags(conn, dek, &header)?;
+        let previous_block_total = row_tags.len();
+        Ok(Self {
+            header,
+            chaff_ids,
+            previous_block_total,
+            row_tags,
         })
-        .map_err(VaultError::from)?;
-    let total = usize::try_from(total).map_err(|_| VaultError::AuthenticationFailed)?;
-    let real = total
-        .checked_sub(chaff_ids.len())
-        .ok_or(VaultError::AuthenticationFailed)?;
-    let target = real
-        .checked_add(MIN_BLOCK_CHAFF_RESERVE)
-        .ok_or(VaultError::Crypto("block count overflow"))?
-        .div_ceil(BLOCK_BUCKET_QUANTUM)
-        .checked_mul(BLOCK_BUCKET_QUANTUM)
-        .ok_or(VaultError::Crypto("block count overflow"))?
-        .max(previous_block_total);
-    if target > MAX_VAULT_BLOCKS {
-        return Err(VaultError::Crypto("vault file storage capacity reached"));
     }
-    let target_chaff = target
-        .checked_sub(real)
-        .ok_or(VaultError::Crypto("block count overflow"))?;
-    if chaff_ids.len() > target_chaff {
-        for _ in 0..chaff_ids.len() - target_chaff {
-            let index = pick_random_index(chaff_ids.len())?;
-            let id = chaff_ids.swap_remove(index);
-            delete_block_row(conn, &id)?;
+
+    /// Inserts a `64 KiB` encrypted block row into `vault_blocks` and records its 32-byte `BLAKE3`
+    /// row tag in `self.row_tags`.
+    ///
+    /// # Arguments
+    /// * `conn` - Active SQLite transaction connection.
+    /// * `id` - Primary-key `block_id` UUID (must not already exist in `self.row_tags`).
+    /// * `envelope` - Sealed `64 KiB` `XChaChaEnvelope` bound to `id`.
+    ///
+    /// # Returns
+    /// `Ok(())` once inserted in SQLite and `self.row_tags`, or [`VaultError`] on collision/failure.
+    fn insert_block(
+        &mut self,
+        conn: &Connection,
+        id: &Uuid,
+        envelope: &XChaChaEnvelope,
+    ) -> Result<(), VaultError> {
+        let tag = compute_block_row_tag(id, &envelope.nonce, &envelope.ciphertext)?;
+        insert_block_row(conn, id, envelope)?;
+        if self.row_tags.insert(*id, tag).is_some() {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(())
+    }
+
+    /// Updates an existing `vault_blocks` decoy row in place and refreshes its 32-byte `BLAKE3` tag.
+    ///
+    /// # Arguments
+    /// * `conn` - Active SQLite transaction connection.
+    /// * `id` - Existing `block_id` UUID in `vault_blocks`.
+    /// * `envelope` - Freshly sealed `64 KiB` chaff `XChaChaEnvelope`.
+    ///
+    /// # Returns
+    /// `Ok(())` once updated in SQLite and `self.row_tags`, or `Err(VaultError::AuthenticationFailed)`.
+    fn update_block(
+        &mut self,
+        conn: &Connection,
+        id: &Uuid,
+        envelope: &XChaChaEnvelope,
+    ) -> Result<(), VaultError> {
+        let tag = compute_block_row_tag(id, &envelope.nonce, &envelope.ciphertext)?;
+        update_block_row(conn, id, envelope)?;
+        let Some(slot) = self.row_tags.get_mut(id) else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        *slot = tag;
+        Ok(())
+    }
+
+    /// Deletes a `vault_blocks` row by `id` and removes its entry from `self.row_tags`.
+    ///
+    /// # Arguments
+    /// * `conn` - Active SQLite transaction connection.
+    /// * `id` - Existing `block_id` UUID to remove.
+    ///
+    /// # Returns
+    /// `Ok(())` once removed from SQLite and `self.row_tags`, or `Err(VaultError::AuthenticationFailed)`.
+    fn delete_block(&mut self, conn: &Connection, id: &Uuid) -> Result<(), VaultError> {
+        delete_block_row(conn, id)?;
+        if self.row_tags.remove(id).is_none() {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(())
+    }
+
+    /// Mints and inserts `count` fresh `64 KiB` decoy chaff blocks into `vault_blocks`, recording
+    /// both their `chaff_ids` and their `BLAKE3` row tags in memory.
+    ///
+    /// # Arguments
+    /// * `conn` - Active SQLite transaction connection.
+    /// * `attachment_key` - Page-locked `coyote.file.v2\0` `XChaCha20-Poly1305` subkey.
+    /// * `count` - Number of fresh `64 KiB` decoy blocks to insert.
+    ///
+    /// # Returns
+    /// `Ok(())` once all `count` decoys are inserted, or [`VaultError`] on RNG, AEAD, or SQLite failure.
+    fn insert_fresh_chaff_blocks(
+        &mut self,
+        conn: &Connection,
+        attachment_key: &LockedKey,
+        count: usize,
+    ) -> Result<(), VaultError> {
+        for _ in 0..count {
+            let id = generate_uuid()?;
+            let envelope = seal_chaff_block(attachment_key, &id)?;
+            self.insert_block(conn, &id, &envelope)?;
+            self.chaff_ids.push(id);
+        }
+        Ok(())
+    }
+
+    /// Re-encrypts one randomly chosen decoy chaff block in place with a fresh 24-byte `XNonce`.
+    ///
+    /// # Arguments
+    /// * `conn` - Active SQLite transaction connection.
+    /// * `keys` - Borrowed `VaultKeyRing` providing `attachment_key`.
+    ///
+    /// # Returns
+    /// `Ok(())` after churning one decoy block (or no-op if `chaff_ids` is empty).
+    fn churn_one_chaff_and_seal_with_check(
+        &mut self,
+        conn: &Connection,
+        keys: VaultKeyRing<'_>,
+    ) -> Result<(), VaultError> {
+        if !self.chaff_ids.is_empty() {
+            let index = pick_random_index(self.chaff_ids.len())?;
+            let block_id = self
+                .chaff_ids
+                .get(index)
+                .copied()
+                .ok_or(VaultError::AuthenticationFailed)?;
+            let envelope = seal_chaff_block(keys.attachment(), &block_id)?;
+            self.update_block(conn, &block_id, &envelope)?;
+        }
+        Ok(())
+    }
+
+    /// Computes the 48-byte `BLAKE3` table commitment from `self.row_tags` in memory, seals an
+    /// updated [`BlocksManifest`] into `vault_header`, and returns the [`CommittedBlocksCache`].
+    ///
+    /// # Arguments
+    /// * `mut self` - Finalized [`StagedBlockPool`].
+    /// * `conn` - Active SQLite transaction connection.
+    /// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+    ///
+    /// # Returns
+    /// [`CommittedBlocksCache`] ready to install post-commit, or [`VaultError`] on validation/SQLite error.
+    fn seal_manifest(
+        mut self,
+        conn: &Connection,
+        dek: &LockedKey,
+    ) -> Result<CommittedBlocksCache, VaultError> {
+        let total = self.row_tags.len();
+        let hash = compute_blocks_table_commitment(&self.row_tags)?;
+        let manifest = wrap_blocks_manifest(
+            dek,
+            &BlocksManifest {
+                version: FORMAT_VERSION,
+                total_blocks: u32::try_from(total)
+                    .map_err(|_| VaultError::Crypto("block count overflow"))?,
+                chaff_ids_base64: encode_block_ids(&self.chaff_ids),
+            },
+            &self.header.identity_commitment(),
+            &hash,
+        )?;
+        let updated = conn.execute(
+            "UPDATE vault_header SET blocks_manifest_salt = ?1, blocks_manifest_nonce = ?2, wrapped_blocks_manifest = ?3 WHERE id = 1",
+            params![
+                manifest.salt.as_slice(),
+                manifest.nonce.as_slice(),
+                manifest.ciphertext
+            ],
+        )?;
+        if updated != 1 {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(CommittedBlocksCache {
+            blocks_manifest_salt: manifest.salt,
+            blocks_manifest_nonce: manifest.nonce,
+            chaff_ids: std::mem::take(&mut self.chaff_ids),
+            row_tags: std::mem::take(&mut self.row_tags),
+        })
+    }
+
+    /// Re-quantizes `vault_blocks` to a non-decreasing multiple of `BLOCK_BUCKET_QUANTUM` (`16`)
+    /// with at least `MIN_BLOCK_CHAFF_RESERVE` (`4`) decoys (`<= MAX_VAULT_BLOCKS`), churns one
+    /// random decoy block in place, and seals the updated `BlocksManifest` in `O(blocks_touched)`.
+    ///
+    /// # Arguments
+    /// * `mut self` - Active [`StagedBlockPool`] after file block inserts/deletes.
+    /// * `conn` - Active SQLite transaction connection.
+    /// * `keys` - Borrowed `VaultKeyRing` providing `DEK` and `attachment_key`.
+    ///
+    /// # Returns
+    /// [`CommittedBlocksCache`] ready to install post-commit, or [`VaultError`] on capacity/SQLite error.
+    fn rebalance_and_seal(
+        mut self,
+        conn: &Connection,
+        keys: VaultKeyRing<'_>,
+    ) -> Result<CommittedBlocksCache, VaultError> {
+        let total = self.row_tags.len();
+        let real = total
+            .checked_sub(self.chaff_ids.len())
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let target = real
+            .checked_add(MIN_BLOCK_CHAFF_RESERVE)
+            .ok_or(VaultError::Crypto("block count overflow"))?
+            .div_ceil(BLOCK_BUCKET_QUANTUM)
+            .checked_mul(BLOCK_BUCKET_QUANTUM)
+            .ok_or(VaultError::Crypto("block count overflow"))?
+            .max(self.previous_block_total);
+        if target > MAX_VAULT_BLOCKS {
+            return Err(VaultError::Crypto("vault file storage capacity reached"));
+        }
+        let target_chaff = target
+            .checked_sub(real)
+            .ok_or(VaultError::Crypto("block count overflow"))?;
+        if self.chaff_ids.len() > target_chaff {
+            for _ in 0..self.chaff_ids.len() - target_chaff {
+                let index = pick_random_index(self.chaff_ids.len())?;
+                let id = self.chaff_ids.swap_remove(index);
+                self.delete_block(conn, &id)?;
+            }
+        }
+        if self.chaff_ids.len() < target_chaff {
+            let count = target_chaff - self.chaff_ids.len();
+            self.insert_fresh_chaff_blocks(conn, keys.attachment(), count)?;
+        }
+        self.churn_one_chaff_and_seal_with_check(conn, keys)?;
+        self.seal_manifest(conn, keys.dek)
+    }
+
+    /// Converts an untouched [`StagedBlockPool`] back into a [`CommittedBlocksCache`] when a sync
+    /// merge transaction inspected `may_mutate_blocks` without modifying any `vault_blocks` rows.
+    ///
+    /// # Arguments
+    /// * `mut self` - Unmodified [`StagedBlockPool`].
+    ///
+    /// # Returns
+    /// [`CommittedBlocksCache`] preserving the existing `blocks_manifest` salt, nonce, and row tags.
+    fn into_unchanged_cache(mut self) -> CommittedBlocksCache {
+        CommittedBlocksCache {
+            blocks_manifest_salt: self.header.blocks_manifest.salt,
+            blocks_manifest_nonce: self.header.blocks_manifest.nonce,
+            chaff_ids: std::mem::take(&mut self.chaff_ids),
+            row_tags: std::mem::take(&mut self.row_tags),
         }
     }
-    if chaff_ids.len() < target_chaff {
-        let count = target_chaff - chaff_ids.len();
-        insert_fresh_chaff_blocks(conn, keys.attachment(), &mut chaff_ids, count)?;
-    }
-    if !chaff_ids.is_empty() {
-        let index = pick_random_index(chaff_ids.len())?;
-        let block_id = chaff_ids
-            .get(index)
-            .copied()
-            .ok_or(VaultError::AuthenticationFailed)?;
-        let envelope = seal_chaff_block(keys.attachment(), &block_id)?;
-        update_block_row(conn, &block_id, &envelope)?;
-    }
-    refresh_blocks_manifest(conn, keys.dek, header, &chaff_ids)
 }
 
 /// Fetches a file's ordered `64 KiB` `vault_blocks` rows by primary key, decrypts and unpads each
@@ -11058,6 +11748,7 @@ fn local_file_blocks(
             )
             .optional()?
             .ok_or(VaultError::AuthenticationFailed)?;
+        crate::failpoints::record_db_block_reads(conn.path(), 1);
         blocks.push((
             id,
             XChaChaEnvelope {
@@ -11184,6 +11875,7 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
                 .as_ref()
                 .ok_or(VaultError::AuthenticationFailed)?;
             if !(1..=MAX_FOLDER_EPOCHS).contains(&meta.key_epoch)
+                || meta.grant_seq == 0
                 || !is_valid_object_bytes_shape(meta.epoch_anchor.object_bytes)
                 || meta
                     .required_upgrade_object_bytes
@@ -11342,6 +12034,11 @@ fn decode_wire_files(
 ///
 /// # Returns
 /// `LocalFileStorage` containing Base64-encoded `vault_blocks` UUIDs, or
+/// * `bytes` - Verified raw plaintext file payload from the incoming sync frame.
+/// * `staged_blocks` - Active [`StagedBlockPool`] tracking inserted `BLAKE3` block row tags.
+///
+/// # Returns
+/// `LocalFileStorage` containing the packed Base64 local `block_id` list, or
 /// `Err(VaultError::AuthenticationFailed)` / [`VaultError`] on length/digest mismatch or SQLite error.
 fn materialize_synced_file(
     conn: &Connection,
@@ -11349,6 +12046,7 @@ fn materialize_synced_file(
     file_id: &Uuid,
     meta: &FileMeta,
     bytes: &[u8],
+    staged_blocks: &mut StagedBlockPool,
 ) -> Result<crate::files::LocalFileStorage, VaultError> {
     if meta.byte_len as usize != bytes.len() {
         return Err(VaultError::AuthenticationFailed);
@@ -11358,7 +12056,7 @@ fn materialize_synced_file(
         return Err(VaultError::AuthenticationFailed);
     }
     for (block_id, envelope) in sealed.block_ids.iter().zip(&sealed.envelopes) {
-        insert_block_row(conn, block_id, envelope)?;
+        staged_blocks.insert_block(conn, block_id, envelope)?;
     }
     Ok(crate::files::LocalFileStorage {
         block_ids_base64: encode_block_ids(&sealed.block_ids),
@@ -11391,6 +12089,7 @@ struct MergeStepOutput {
 /// * `target` - Incoming `(&Uuid, &VaultRecord)` pair to insert or CRDT-merge.
 /// * `decoded_files` - Map of verified raw file payloads keyed by `file_id`.
 /// * `folder_scope` - Optional shared-folder UUID confining all merged records to that folder.
+/// * `staged_blocks` - Optional [`StagedBlockPool`] updated incrementally whenever `vault_blocks` changes.
 ///
 /// # Returns
 /// `MergeStepOutput` recording the `MergeOutcome`, whether `vault_blocks` changed, `previous_kind`,
@@ -11402,6 +12101,7 @@ fn merge_record_row_indexed(
     target: (&Uuid, &VaultRecord),
     decoded_files: &std::collections::BTreeMap<Uuid, Zeroizing<Vec<u8>>>,
     folder_scope: Option<Uuid>,
+    mut staged_blocks: Option<&mut StagedBlockPool>,
 ) -> Result<MergeStepOutput, VaultError> {
     let (index, sync_state) = state;
     let (id, remote) = target;
@@ -11435,12 +12135,16 @@ fn merge_record_row_indexed(
                 .as_mut()
                 .ok_or(VaultError::AuthenticationFailed)?;
             if let Some(bytes) = decoded_files.get(id) {
+                let pool = staged_blocks
+                    .as_deref_mut()
+                    .ok_or(VaultError::AuthenticationFailed)?;
                 meta.local_storage = Some(materialize_synced_file(
                     conn,
                     keys.attachment(),
                     id,
                     meta,
                     bytes,
+                    pool,
                 )?);
                 let cas_blobs = sync_engine::cas_blob_ids_for_bytes(&sync_state.channel, bytes)?;
                 sync_state.file_cas_blobs.insert(*id, cas_blobs);
@@ -11474,12 +12178,16 @@ fn merge_record_row_indexed(
         if merged_meta.local_storage.is_none()
             && let Some(bytes) = decoded_files.get(id)
         {
+            let pool = staged_blocks
+                .as_deref_mut()
+                .ok_or(VaultError::AuthenticationFailed)?;
             merged_meta.local_storage = Some(materialize_synced_file(
                 conn,
                 keys.attachment(),
                 id,
                 merged_meta,
                 bytes,
+                pool,
             )?);
             let cas_blobs = sync_engine::cas_blob_ids_for_bytes(&sync_state.channel, bytes)?;
             sync_state.file_cas_blobs.insert(*id, cas_blobs);
@@ -11500,10 +12208,16 @@ fn merge_record_row_indexed(
             .as_ref()
             .and_then(|meta| meta.local_storage.as_ref())
     {
-        for block_id in decode_file_block_ids(&storage.block_ids_base64)? {
-            delete_block_row(conn, &block_id)?;
+        let block_ids = decode_file_block_ids(&storage.block_ids_base64)?;
+        if !block_ids.is_empty() {
+            let pool = staged_blocks
+                .as_deref_mut()
+                .ok_or(VaultError::AuthenticationFailed)?;
+            for block_id in block_ids {
+                pool.delete_block(conn, &block_id)?;
+            }
+            blocks_mutated = true;
         }
-        blocks_mutated = true;
     }
     if merged.kind == RecordKind::Tombstone && local.kind == RecordKind::File {
         sync_state.file_cas_blobs.remove(id);
@@ -11512,10 +12226,14 @@ fn merge_record_row_indexed(
             .as_ref()
             .and_then(|meta| meta.local_storage.as_ref())
         {
-            for block_id in decode_file_block_ids(&storage.block_ids_base64)? {
-                delete_block_row(conn, &block_id)?;
+            let block_ids = decode_file_block_ids(&storage.block_ids_base64)?;
+            if !block_ids.is_empty() {
+                let pool = staged_blocks.ok_or(VaultError::AuthenticationFailed)?;
+                for block_id in block_ids {
+                    pool.delete_block(conn, &block_id)?;
+                }
+                blocks_mutated = true;
             }
-            blocks_mutated = true;
         }
     }
     if merged == local {

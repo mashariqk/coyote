@@ -1,11 +1,11 @@
 ---
 name: adversarial-implementation
-description: "Mandatory pre-implementation and pre-commit adversarial checklist eliminating lock-release/epoch races, asymmetric read/write bounds, greenfield fallback bypasses, uncancellable background loops, pre-Step-Up secret unwraps, partial-write plaintext leaks, and 100k scale cliffs."
+description: "Mandatory pre-implementation and pre-commit adversarial checklist eliminating lock-release/epoch races, stale same-connection caches, same-epoch grant replays, asymmetric read/write bounds, greenfield fallbacks, uncancellable loops, Windows DACL gaps, and 100k scale cliffs."
 ---
 
 # Adversarial Implementation & Defect-Prevention Gate
 
-Use this skill whenever implementing or modifying any feature, fix, IPC command, storage mutation, background loop, integration provider, or Desktop WebView interaction in Coyote. Every post-feature defect flagged across recent audits fell into the **seven recurring bug classes** below—check all seven *while designing and writing the code*, not after a follow-up review.
+Use this skill whenever implementing or modifying any feature, fix, IPC command, storage mutation, background loop, integration provider, or Desktop WebView interaction in Coyote. Every post-feature defect flagged across recent audits fell into the **eight recurring bug classes** below—check all eight *while designing and writing the code*, not after a follow-up review.
 
 ## 1. Lock-Release, Background-Worker & Async Epoch Races
 
@@ -18,6 +18,7 @@ Whenever a mutex is released mid-operation (such as `Session`'s mutex during `Pr
   - On `Lock { hard: true }`, `LockRequireMasterPassword`, and `Distress` matches: lock `Session` first (incrementing `unlock_epoch` and setting `watcher_paused = true` on Distress), drop `Session`'s guard, and then acquire `drop(lock_sync(inner))` so any in-flight `coyoted-autosync` pass aborts and zeroizes its `PreparedSyncDelta` before the lock/Distress call returns.
   - Hold `sync_lock` across profile-adopting swaps (`adopt_vault`) and clear `ObservedPeers` whenever `(profile_id, unlock_epoch)` changes.
 - **Bind UI continuations and debounce timers to `workspaceEpoch`:** Store `{ action, epoch: workspaceEpoch }` on deferred modal continuations (such as `#unsaved-changes-modal`) and check `sessionState === "unlocked" && epoch === workspaceEpoch` before firing; cancel all debounce/poll timers inside `scrubDetail()` and `scrubAllSecrets()`.
+- **Keep same-connection `Vault` caches coherent & clear stale lock snapshots:** Because SQLite's `PRAGMA data_version` does *not* increment on commits made by `self.conn`, **every** mutator touching `SlotsManifest` (including `security_state` posture/breach-cache updates) or `BlocksManifest` (`CachedBlocksState`) MUST update or invalidate its `(salt, nonce, hash, data_version)` cache atomically on commit. Clear `IdleProbeCache` on lock transitions so pre-lock `ScreenLockState::Locked` samples never immediately re-lock a freshly unlocked session.
 
 ## 2. Zero Legacy Fallbacks (Strict Greenfield Policy)
 
@@ -30,13 +31,13 @@ A recurring catastrophic failure mode is checking a bound on `Vault::open` / rea
 
 - **Single shared validator:** Route `from_persisted` (`is_write = false` -> `VaultError::AuthenticationFailed`) and `to_persisted` (`is_write = true` -> `VaultError::Crypto(...)` clean transaction rollback) through one shared `validate_structural_invariants(is_write)` function enforcing every `MAX_INDEX_*` ceiling, quantization rule, reserved-ID check, and disjointness invariant.
 - **Envelope size parity:** Enforce `MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES` inside `wrap_slots_manifest` (matching `unwrap_slots_manifest`) and `validate_wire_record` on every local SQLite write.
-- **Composite capacity sizing:** Size union sets for the sum of their constituent populations (for example, `MAX_INDEX_TRASHED_RECORDS = MAX_CHECKPOINT_RECORDS + MAX_INDEX_FILES`, never just `MAX_CHECKPOINT_RECORDS`).
+- **Composite & 100k+ capacity sizing:** Size union sets and caches for full vault scale (`MAX_INDEX_TRASHED_RECORDS = MAX_CHECKPOINT_RECORDS + MAX_INDEX_FILES`, `MAX_CACHED_BREACH_ENTRIES = MAX_CHECKPOINT_RECORDS`, `MAX_SYNC_BUNDLE_PLAINTEXT_BYTES = MAX_CHECKPOINT_BYTES`), priority-sorting positive breach findings ahead of `0`-hit rows before any truncation so compromised items are never dropped.
 - **Post-error vault survivability:** Any failed import, distress verify, export, or capacity-limit error must roll back cleanly and leave the open `Vault` and on-disk `.vault` 100% unlockable.
 
 ## 4. Step-Up Ordering & Constant-Time Tag Discipline
 
 - **Verify Step-Up *before* unwrapping secrets:** Call `reverify_current_slot` / `verify_step_up_auth` **before** reading `recovery_seed()`, decrypting export items, or mutating slots/Distress state so unauthenticated callers never materialize secrets in RAM—even transiently.
-- **Constant-time tag comparisons:** Compare all keyed HMAC tags (`password_hmac_tag`, `email_hmac_tag`), key commitments (`dek_commitment`, `fek_commitment`), and SHA-1 digests using `subtle::ConstantTimeEq` (`ct_eq`), never short-circuiting `==` / `!=`.
+- **Constant-time tag comparisons & monotonic same-epoch sequences:** Compare all keyed HMAC tags (`password_hmac_tag`, `email_hmac_tag`), key commitments (`dek_commitment`, `fek_commitment`), and SHA-1 digests using `subtle::ConstantTimeEq` (`ct_eq`). Whenever signed grants or metadata can be re-issued within the same cryptographic epoch (such as `FolderKeyGrant` invites/renames within `key_epoch`), bind a strictly monotonic `grant_seq: u64` into the authenticated transcript and reject `grant.grant_seq < local_meta.grant_seq` so replayed older bundles cannot revert renames or cause revision ping-pong.
 
 ## 5. Cooperative Cancellation on Loops & Coalesced Subprocesses
 
@@ -53,4 +54,10 @@ A recurring catastrophic failure mode is checking a bound on `Vault::open` / rea
 
 - **Deep-offset pagination (`O(N + W log W)`):** Never sort `0..end` when paginating `[offset..end]` at `offset = 75,000`: partition at `end - 1` (`select_nth_unstable_by`), partition `..end` at `offset`, and sort only the visible `limit` window (`offset..end`). Preserve `FilteredOrderCache` across predicate-invariant `ExistingSortAction::InPlace` updates.
 - **Pre-clone IPC frame guards calibrated to actual wire limits:** Check item count (`<= 131,072`) and estimated JSON bytes (`<= 90 MiB` raw JSON `< 128 MiB` Base64-AEAD `MAX_IPC_FRAME_BYTES`) *before* cloning summaries in unpaged `ListItems`, without setting arbitrary low thresholds that break 50k–100k callers.
-- **Deterministic, path-scoped tests:** Scope `CoreFailpoint` rules and `DbDecryptCounterGuard` to `Some(vault_path)` (never process-global counters in parallel tests), synchronize concurrency tests with explicit `Condvar`/channel failpoints instead of timing sleeps, and observe guardrails (`///` 3-part Rustdoc + `/** @param/@returns */` JSDoc, zero forbidden WebView tokens, and zero raw `.windows(` calls in guarded test suites).
+- **Deterministic, path-scoped tests:** Scope `CoreFailpoint` rules, `DbDecryptCounterGuard`, and `DbBlockReadCounterGuard` to `Some(vault_path)` (never process-global counters in parallel tests), synchronize concurrency tests with explicit `Condvar`/channel failpoints instead of timing sleeps, and observe guardrails (`///` 3-part Rustdoc + `/** @param/@returns */` JSDoc, zero forbidden WebView tokens, and zero raw `.windows(` calls in guarded test suites).
+
+## 8. Cross-Platform Permission Parity, Pre-Auth IPC Deadlines & Least-Privilege Entitlements
+
+- **Windows NTFS DACL parity with Unix `0600`/`0700`:** `fs::OpenOptions` sets `0600` on Unix only; on Windows, custom directories, standalone `.key` files, and vault exports inherit parent NTFS ACLs unless restricted explicitly. Call `restrict_windows_path_to_current_user` (`System32\icacls.exe /inheritance:r` granting only `*S-1-5-18`, `*S-1-5-32-544`, and the current user's `*S-1-...` SID) inside `create_private_directory`, standalone user-path secret writes, and `private_create_new`, zero-wiping/unlinking the created file if DACL hardening fails.
+- **Tight pre-auth & congested IPC timeouts:** Keep pre-authentication `sequence == 0` socket deadlines short (`<= 1,000 ms`) across `MAX_CONCURRENT_IPC_CLIENTS = 32` slots and tighten post-auth `idle_timeout` (`60s -> 5s`) when `>= 16` clients are connected so unauthenticated local TCP connections cannot starve legitimate CLI/Desktop requests.
+- **Entitlement minimalism verified against live callers:** Never leave unused OS sandbox/hardened-runtime entitlements (such as `com.apple.security.automation.apple-events`) in `entitlements.plist`, and conversely always grep `ui/` and `src-tauri/` before removing active capabilities (retaining `com.apple.security.device.camera` and `mediastream:` for `getUserMedia` `CYQ1` QR recovery).
