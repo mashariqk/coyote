@@ -30,7 +30,6 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use rusqlite::{Connection, TransactionBehavior};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha384};
 use subtle::ConstantTimeEq;
@@ -38,8 +37,8 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    Vault, cleanup_vault_files, commit_tx, create_vault_file, current_unix_time, local_file_blocks,
-    read_record_optional, read_slots, refresh_slots_manifest, verify_slots_manifest,
+    Vault, cleanup_vault_files, create_vault_file, current_unix_time, local_file_blocks,
+    read_record_optional,
 };
 use crate::{
     VaultError,
@@ -308,6 +307,18 @@ pub(super) fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultErr
         || state.ignored_shared_object_ids.iter().any(|(scope, ids)| {
             ids.len() > MAX_LOCAL_CHAFF_PER_CHANNEL || !is_shared_ignore_scope(scope)
         })
+        || state.dirty_shared_records.len() > super::MAX_INDEX_SHARED_FOLDERS
+        || state
+            .dirty_shared_records
+            .values()
+            .any(|ids| ids.is_empty() || ids.len() > MAX_DIRTY_RECORD_IDS)
+        || state
+            .dirty_shared_records
+            .values()
+            .map(BTreeSet::len)
+            .try_fold(0usize, usize::checked_add)
+            .is_none_or(|sum| sum > MAX_DIRTY_RECORD_IDS)
+        || state.full_shared_checkpoint_folders.len() > super::MAX_INDEX_SHARED_FOLDERS
         || state.pending_recovery_rotation.as_ref().is_some_and(|rot| {
             !is_channel_hex(&rot.previous_channel_id)
                 || !is_channel_hex(&rot.new_channel_id)
@@ -361,45 +372,6 @@ fn is_shared_ignore_scope(scope: &str) -> bool {
         && !epoch.is_empty()
         && epoch.len() <= 20
         && epoch.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-/// Reads, decrypts, and validates [`CloudSyncState`] from `vault_header`'s `DEK`-encrypted `SlotsManifest`.
-///
-/// # Arguments
-/// * `conn` - Active SQLite connection or transaction reading `vault_header` and `vault_key_slots`.
-/// * `dek` - Page-locked local Data Encryption Key authenticating `SlotsManifest`.
-///
-/// # Returns
-/// Validated [`CloudSyncState`], or [`VaultError`] on SQLite, AEAD commitment, or structural validation failure.
-fn load_sync_state(conn: &Connection, dek: &LockedKey) -> Result<CloudSyncState, VaultError> {
-    let header = super::read_header(conn)?;
-    let slots = read_slots(conn)?;
-    let manifest = verify_slots_manifest(dek, &header, &slots)?;
-    let state = (*manifest.sync_state).clone();
-    validate_sync_state(&state)?;
-    Ok(state)
-}
-
-/// Validates `state` and re-seals it inside `vault_header`'s `DEK`-encrypted `SlotsManifest`.
-///
-/// # Arguments
-/// * `conn` - Active SQLite connection or immediate transaction updating `vault_header`.
-/// * `dek` - Page-locked local Data Encryption Key used to verify and re-encrypt `SlotsManifest`.
-/// * `state` - Updated [`CloudSyncState`] to persist.
-///
-/// # Returns
-/// `Ok(())` once `SlotsManifest` is re-encrypted and written, or [`VaultError`] if validation or SQLite I/O fails.
-fn store_sync_state(
-    conn: &Connection,
-    dek: &LockedKey,
-    state: CloudSyncState,
-) -> Result<(), VaultError> {
-    validate_sync_state(&state)?;
-    let header = super::read_header(conn)?;
-    let slots = read_slots(conn)?;
-    let mut manifest = verify_slots_manifest(dek, &header, &slots)?;
-    *manifest.sync_state = state;
-    refresh_slots_manifest(conn, dek, &header.identity_commitment(), &manifest)
 }
 
 /// Samples a fresh 16-byte CSPRNG group identifier for an outbound delta or checkpoint batch.
@@ -510,6 +482,8 @@ pub(super) fn initial_sync_state(
         file_cas_blobs: BTreeMap::new(),
         ignored_shared_object_ids: BTreeMap::new(),
         pending_recovery_rotation: None,
+        dirty_shared_records: BTreeMap::new(),
+        full_shared_checkpoint_folders: BTreeSet::new(),
     })
 }
 
@@ -657,8 +631,9 @@ impl Vault {
     /// `(true, has_pending_capsule)` indicating sync is active and whether a staged Setup Capsule
     /// still needs to be written to `data_dir`, or [`VaultError`] if `SlotsManifest` verification fails.
     pub fn sync_status(&self) -> Result<(bool, bool), VaultError> {
-        let state = load_sync_state(&self.conn, &self.dek)?;
-        Ok((true, state.pending_capsule.is_some()))
+        self.with_verified_manifest(|manifest| {
+            (true, manifest.sync_state.pending_capsule.is_some())
+        })
     }
 
     /// Loads and authenticates the vault's [`CloudSyncState`] from `SlotsManifest`.
@@ -669,7 +644,9 @@ impl Vault {
     /// # Returns
     /// Authenticated [`CloudSyncState`], or [`VaultError`] on SQLite or AEAD failure.
     pub fn sync_state(&self) -> Result<CloudSyncState, VaultError> {
-        load_sync_state(&self.conn, &self.dek)
+        let state = self.with_verified_manifest(|manifest| (*manifest.sync_state).clone())?;
+        validate_sync_state(&state)?;
+        Ok(state)
     }
 
     /// Returns the 64-char lowercase hex blind directory name `<blind_channel_id>`.
@@ -680,7 +657,7 @@ impl Vault {
     /// # Returns
     /// 64-character lowercase hexadecimal blind channel directory name, or [`VaultError`] if loading sync state fails.
     pub fn sync_channel_id_hex(&self) -> Result<String, VaultError> {
-        self.sync_state()?.channel.blind_channel_id_hex()
+        self.with_verified_manifest(|manifest| manifest.sync_state.channel.blind_channel_id_hex())?
     }
 
     /// Returns the 32-char lowercase hex `<object_id>` of the active Setup Capsule `.bin` file.
@@ -691,9 +668,9 @@ impl Vault {
     /// # Returns
     /// 32-character lowercase hexadecimal filename stem for the active Setup Capsule, or [`VaultError`].
     pub fn sync_capsule_file_id_hex(&self) -> Result<String, VaultError> {
-        Ok(crate::sync::hex_lower(
-            &self.sync_state()?.capsule_object_id,
-        ))
+        self.with_verified_manifest(|manifest| {
+            crate::sync::hex_lower(&manifest.sync_state.capsule_object_id)
+        })
     }
 
     /// Returns the set of applied delta/checkpoint group and shard IDs.
@@ -704,7 +681,7 @@ impl Vault {
     /// # Returns
     /// Cloned `BTreeSet<[u8; 16]>` of already-applied operation group and shard IDs, or [`VaultError`].
     pub fn sync_applied_op_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
-        Ok(self.sync_state()?.applied_op_ids.clone())
+        self.with_verified_manifest(|manifest| manifest.sync_state.applied_op_ids.clone())
     }
 
     /// Returns cached 16-byte object IDs whose 64-byte headers failed `epoch_key` op/checkpoint
@@ -716,7 +693,7 @@ impl Vault {
     /// # Returns
     /// Cloned `BTreeSet<[u8; 16]>` of known non-operation object IDs on the personal channel, or [`VaultError`].
     pub fn sync_ignored_object_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
-        Ok(self.sync_state()?.ignored_object_ids.clone())
+        self.with_verified_manifest(|manifest| manifest.sync_state.ignored_object_ids.clone())
     }
 
     /// Persists newly discovered non-operation `.bin` object IDs into `ignored_object_ids` so
@@ -731,24 +708,19 @@ impl Vault {
         if ids.is_empty() {
             return Ok(());
         }
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = load_sync_state(&transaction, &self.dek)?;
-        let mut changed = false;
-        for id in ids {
-            if !state.applied_op_ids.contains(id) && state.ignored_object_ids.insert(*id) {
-                changed = true;
+        self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+            let state = &mut *manifest.sync_state;
+            let mut changed = false;
+            for id in ids {
+                if !state.applied_op_ids.contains(id) && state.ignored_object_ids.insert(*id) {
+                    changed = true;
+                }
             }
-        }
-        if !changed {
-            return Ok(());
-        }
-        prune_sync_caches(&mut state);
-        store_sync_state(&transaction, &self.dek, state)?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+            if changed {
+                prune_sync_caches(state);
+            }
+            Ok((changed, ()))
+        })
     }
 
     /// Returns cached 16-byte object IDs ignored for a shared-folder channel or `<channel>:<epoch>` scope.
@@ -762,12 +734,14 @@ impl Vault {
         &self,
         scope_key: &str,
     ) -> Result<BTreeSet<[u8; 16]>, VaultError> {
-        Ok(self
-            .sync_state()?
-            .ignored_shared_object_ids
-            .get(scope_key)
-            .cloned()
-            .unwrap_or_default())
+        self.with_verified_manifest(|manifest| {
+            manifest
+                .sync_state
+                .ignored_shared_object_ids
+                .get(scope_key)
+                .cloned()
+                .unwrap_or_default()
+        })
     }
 
     /// Persists non-matching `.bin` object IDs for a shared-folder channel or `<channel>:<epoch>`
@@ -790,44 +764,48 @@ impl Vault {
         if !is_shared_ignore_scope(scope_key) {
             return Err(VaultError::Serialization);
         }
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = load_sync_state(&transaction, &self.dek)?;
-        let entry = state
-            .ignored_shared_object_ids
-            .entry(scope_key.to_owned())
-            .or_default();
-        let mut changed = false;
-        for id in ids {
-            if entry.len() >= MAX_LOCAL_CHAFF_PER_CHANNEL {
-                let Some(first) = entry.first().copied() else {
+        self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+            let state = &mut *manifest.sync_state;
+            if let Some(existing) = state.ignored_shared_object_ids.get(scope_key)
+                && ids.iter().all(|id| existing.contains(id))
+            {
+                return Ok((false, ()));
+            }
+            let entry = state
+                .ignored_shared_object_ids
+                .entry(scope_key.to_owned())
+                .or_default();
+            let mut changed = false;
+            for id in ids {
+                if entry.contains(id) {
+                    continue;
+                }
+                if entry.len() >= MAX_LOCAL_CHAFF_PER_CHANNEL {
+                    let Some(first) = entry.first().copied() else {
+                        break;
+                    };
+                    entry.remove(&first);
+                }
+                if entry.insert(*id) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Ok((false, ()));
+            }
+            while state.ignored_shared_object_ids.len() > MAX_LOCAL_CHAFF_CHANNELS {
+                let Some(oldest) = state
+                    .ignored_shared_object_ids
+                    .keys()
+                    .find(|key| key.as_str() != scope_key)
+                    .cloned()
+                else {
                     break;
                 };
-                entry.remove(&first);
+                state.ignored_shared_object_ids.remove(&oldest);
             }
-            if entry.insert(*id) {
-                changed = true;
-            }
-        }
-        if !changed {
-            return Ok(());
-        }
-        while state.ignored_shared_object_ids.len() > MAX_LOCAL_CHAFF_CHANNELS {
-            let Some(oldest) = state
-                .ignored_shared_object_ids
-                .keys()
-                .find(|key| key.as_str() != scope_key)
-                .cloned()
-            else {
-                break;
-            };
-            state.ignored_shared_object_ids.remove(&oldest);
-        }
-        store_sync_state(&transaction, &self.dek, state)?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+            Ok((true, ()))
+        })
     }
 
     /// Returns the decoy chaff object IDs this device minted for `channel_hex` (see
@@ -842,12 +820,14 @@ impl Vault {
         &self,
         channel_hex: &str,
     ) -> Result<BTreeSet<[u8; 16]>, VaultError> {
-        Ok(self
-            .sync_state()?
-            .local_chaff_ids
-            .get(channel_hex)
-            .cloned()
-            .unwrap_or_default())
+        self.with_verified_manifest(|manifest| {
+            manifest
+                .sync_state
+                .local_chaff_ids
+                .get(channel_hex)
+                .cloned()
+                .unwrap_or_default()
+        })
     }
 
     /// Records chaff this device just `created` and forgets chaff it just `removed` for
@@ -878,50 +858,46 @@ impl Vault {
         if !is_channel_hex(channel_hex) {
             return Err(VaultError::Serialization);
         }
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = load_sync_state(&transaction, &self.dek)?;
-        if state.channel.blind_channel_id_hex()? == channel_hex {
-            for id in created {
-                if !state.applied_op_ids.contains(id) {
-                    state.ignored_object_ids.insert(*id);
+        self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+            let state = &mut *manifest.sync_state;
+            if state.channel.blind_channel_id_hex()? == channel_hex {
+                for id in created {
+                    if !state.applied_op_ids.contains(id) {
+                        state.ignored_object_ids.insert(*id);
+                    }
                 }
+                prune_sync_caches(state);
             }
-            prune_sync_caches(&mut state);
-        }
-        let entry = state
-            .local_chaff_ids
-            .entry(channel_hex.to_owned())
-            .or_default();
-        for id in removed {
-            entry.remove(id);
-        }
-        for id in created {
-            if entry.len() >= MAX_LOCAL_CHAFF_PER_CHANNEL {
-                break;
-            }
-            entry.insert(*id);
-        }
-        if entry.is_empty() {
-            state.local_chaff_ids.remove(channel_hex);
-        }
-        // Evict other channels (never the one being updated) if the bound is exceeded.
-        while state.local_chaff_ids.len() > MAX_LOCAL_CHAFF_CHANNELS {
-            let Some(oldest) = state
+            let entry = state
                 .local_chaff_ids
-                .keys()
-                .find(|key| key.as_str() != channel_hex)
-                .cloned()
-            else {
-                break;
-            };
-            state.local_chaff_ids.remove(&oldest);
-        }
-        store_sync_state(&transaction, &self.dek, state)?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+                .entry(channel_hex.to_owned())
+                .or_default();
+            for id in removed {
+                entry.remove(id);
+            }
+            for id in created {
+                if entry.len() >= MAX_LOCAL_CHAFF_PER_CHANNEL {
+                    break;
+                }
+                entry.insert(*id);
+            }
+            if entry.is_empty() {
+                state.local_chaff_ids.remove(channel_hex);
+            }
+            // Evict other channels (never the one being updated) if the bound is exceeded.
+            while state.local_chaff_ids.len() > MAX_LOCAL_CHAFF_CHANNELS {
+                let Some(oldest) = state
+                    .local_chaff_ids
+                    .keys()
+                    .find(|key| key.as_str() != channel_hex)
+                    .cloned()
+                else {
+                    break;
+                };
+                state.local_chaff_ids.remove(&oldest);
+            }
+            Ok((true, ()))
+        })
     }
 
     /// Forgets every locally-minted chaff ID for a channel directory that no longer exists (for
@@ -933,17 +909,14 @@ impl Vault {
     /// # Returns
     /// `Ok(())` after removing `channel_hex` from `local_chaff_ids` (no-op when absent), or [`VaultError`].
     pub fn forget_sync_local_chaff_channel(&mut self, channel_hex: &str) -> Result<(), VaultError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = load_sync_state(&transaction, &self.dek)?;
-        if state.local_chaff_ids.remove(channel_hex).is_none() {
-            return Ok(());
-        }
-        store_sync_state(&transaction, &self.dek, state)?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+        self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+            let changed = manifest
+                .sync_state
+                .local_chaff_ids
+                .remove(channel_hex)
+                .is_some();
+            Ok((changed, ()))
+        })
     }
 
     /// Returns the count of delta groups applied since the last checkpoint compaction.
@@ -954,7 +927,7 @@ impl Vault {
     /// # Returns
     /// Number of `0x02` delta groups committed or merged since the most recent `0x03` checkpoint, or [`VaultError`].
     pub fn sync_applied_delta_count(&self) -> Result<u32, VaultError> {
-        Ok(self.sync_state()?.applied_delta_groups)
+        self.with_verified_manifest(|manifest| manifest.sync_state.applied_delta_groups)
     }
 
     /// Returns `Some(required_object_bytes)` if outbound sync writes are paused awaiting an update.
@@ -966,7 +939,7 @@ impl Vault {
     /// `Ok(Some(bytes))` when a newer Coyote release is required before writing to the sync pool,
     /// `Ok(None)` when normal `v1` sync writes are active, or [`VaultError`].
     pub fn required_sync_upgrade_bytes(&self) -> Result<Option<u32>, VaultError> {
-        Ok(self.sync_state()?.required_upgrade_object_bytes)
+        self.with_verified_manifest(|manifest| manifest.sync_state.required_upgrade_object_bytes)
     }
 
     /// Persists a channel upgrade pause so outbound writes fail closed with [`VaultError::UpdateRequired`].
@@ -981,23 +954,19 @@ impl Vault {
         if !is_valid_object_bytes_shape(required_object_bytes) {
             return Err(VaultError::AuthenticationFailed);
         }
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = load_sync_state(&transaction, &self.dek)?;
-        let next = state
-            .required_upgrade_object_bytes
-            .map_or(required_object_bytes, |prev| {
-                prev.max(required_object_bytes)
-            });
-        if state.required_upgrade_object_bytes == Some(next) {
-            return Ok(());
-        }
-        state.required_upgrade_object_bytes = Some(next);
-        store_sync_state(&transaction, &self.dek, state)?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+        self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+            let state = &mut *manifest.sync_state;
+            let next = state
+                .required_upgrade_object_bytes
+                .map_or(required_object_bytes, |prev| {
+                    prev.max(required_object_bytes)
+                });
+            if state.required_upgrade_object_bytes == Some(next) {
+                return Ok((false, ()));
+            }
+            state.required_upgrade_object_bytes = Some(next);
+            Ok((true, ()))
+        })
     }
 
     /// Returns CAS `blob_id`s still needed to materialize incomplete synced file attachments.
@@ -1008,12 +977,13 @@ impl Vault {
     /// # Returns
     /// `BTreeSet<[u8; 16]>` of content-addressed `0x04` slice IDs referenced by `pending_file_manifests`, or [`VaultError`].
     pub fn sync_pending_blob_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
-        let state = self.sync_state()?;
-        let mut ids = BTreeSet::new();
-        for manifest in state.pending_file_manifests.values() {
-            ids.extend(manifest.blob_ids.iter().copied());
-        }
-        Ok(ids)
+        self.with_verified_manifest(|manifest| {
+            let mut ids = BTreeSet::new();
+            for fm in manifest.sync_state.pending_file_manifests.values() {
+                ids.extend(fm.blob_ids.iter().copied());
+            }
+            ids
+        })
     }
 
     /// Returns all known structured `.bin` object IDs for the personal sync pool (active and
@@ -1028,19 +998,21 @@ impl Vault {
     /// `BTreeSet<[u8; 16]>` containing every non-chaff personal `.bin` object ID known to this device, or [`VaultError`].
     pub fn sync_structured_object_ids(&self) -> Result<BTreeSet<[u8; 16]>, VaultError> {
         self.ensure_pool_verified()?;
-        let state = self.sync_state()?;
-        let mut ids = state.applied_op_ids.clone();
-        ids.insert(state.capsule_object_id);
-        if let Some(pending) = &state.pending_capsule {
-            ids.insert(pending.object_id);
-        }
-        for manifest in state.pending_file_manifests.values() {
-            ids.extend(manifest.blob_ids.iter().copied());
-        }
-        for blob_ids in state.file_cas_blobs.values() {
-            ids.extend(blob_ids.iter().copied());
-        }
-        Ok(ids)
+        self.with_verified_manifest(|manifest| {
+            let state = &manifest.sync_state;
+            let mut ids = state.applied_op_ids.clone();
+            ids.insert(state.capsule_object_id);
+            if let Some(pending) = &state.pending_capsule {
+                ids.insert(pending.object_id);
+            }
+            for fm in state.pending_file_manifests.values() {
+                ids.extend(fm.blob_ids.iter().copied());
+            }
+            for blob_ids in state.file_cas_blobs.values() {
+                ids.extend(blob_ids.iter().copied());
+            }
+            ids
+        })
     }
 
     /// Computes a domain-separated `SHA-384` fingerprint of this device's private SQLite `DEK`
@@ -1215,6 +1187,8 @@ impl Vault {
             file_cas_blobs: BTreeMap::new(),
             ignored_shared_object_ids: BTreeMap::new(),
             pending_recovery_rotation: None,
+            dirty_shared_records: BTreeMap::new(),
+            full_shared_checkpoint_folders: BTreeSet::new(),
         };
         create_vault_file(vault_path)?;
         let result = super::initialize_with_identity(
@@ -1377,16 +1351,15 @@ impl Vault {
                 self.collect_export_records(Some(&candidate_ids), false, None)?;
             if record_hlcs.is_empty() {
                 if batch_len == dirty_vec.len() {
-                    let transaction = self
-                        .conn
-                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    let mut latest = load_sync_state(&transaction, &self.dek)?;
-                    for vanished in &candidate_ids {
-                        latest.dirty_record_ids.remove(vanished);
-                    }
-                    store_sync_state(&transaction, &self.dek, latest)?;
-                    commit_tx(transaction, &self.db_path)?;
-                    self.checkpoint_post_commit();
+                    self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+                        let mut changed = false;
+                        for vanished in &candidate_ids {
+                            if manifest.sync_state.dirty_record_ids.remove(vanished) {
+                                changed = true;
+                            }
+                        }
+                        Ok((changed, ()))
+                    })?;
                     return Ok(None);
                 }
                 batch_len = dirty_vec.len();
@@ -1520,33 +1493,29 @@ impl Vault {
         superseded: &[[u8; 16]],
         checkpoint_hlc: Option<crate::sync::HlcTimestamp>,
     ) -> Result<(), VaultError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = load_sync_state(&transaction, &self.dek)?;
-        for (id, hlc) in &token.record_hlcs {
-            let unchanged = read_record_optional(&transaction, &self.subkeys.record_key, id)?
-                .is_none_or(|record| record.max_hlc() == *hlc);
-            if unchanged {
-                state.dirty_record_ids.remove(id);
+        self.mutate_slots_manifest_conditional(|transaction, keys, manifest| {
+            let state = &mut *manifest.sync_state;
+            for (id, hlc) in &token.record_hlcs {
+                let unchanged = read_record_optional(transaction, keys.record(), id)?
+                    .is_none_or(|record| record.max_hlc() == *hlc);
+                if unchanged {
+                    state.dirty_record_ids.remove(id);
+                }
             }
-        }
-        state.applied_op_ids.extend(superseded.iter().copied());
-        state.applied_op_ids.insert(token.frame_id);
-        state
-            .applied_op_ids
-            .extend(token.object_ids.iter().copied());
-        if let Some(hlc) = checkpoint_hlc {
-            state.last_checkpoint_hlc = state.last_checkpoint_hlc.max(hlc);
-            state.applied_delta_groups = 0;
-        } else {
-            state.applied_delta_groups = state.applied_delta_groups.saturating_add(1);
-        }
-        prune_sync_caches(&mut state);
-        store_sync_state(&transaction, &self.dek, state)?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+            state.applied_op_ids.extend(superseded.iter().copied());
+            state.applied_op_ids.insert(token.frame_id);
+            state
+                .applied_op_ids
+                .extend(token.object_ids.iter().copied());
+            if let Some(hlc) = checkpoint_hlc {
+                state.last_checkpoint_hlc = state.last_checkpoint_hlc.max(hlc);
+                state.applied_delta_groups = 0;
+            } else {
+                state.applied_delta_groups = state.applied_delta_groups.saturating_add(1);
+            }
+            prune_sync_caches(state);
+            Ok((true, ()))
+        })
     }
 
     /// Clears exported dirty flags after delta shards have been durably renamed into `data_dir`.
@@ -1779,43 +1748,37 @@ impl Vault {
         superseded: &[[u8; 16]],
         required_upgrade_bytes: Option<u32>,
     ) -> Result<(), VaultError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = load_sync_state(&transaction, &self.dek)?;
-        state.applied_op_ids.extend(superseded.iter().copied());
-        for id in completed {
-            state.pending_file_manifests.remove(id);
-        }
-        for manifest in pending {
-            state
-                .pending_file_manifests
-                .insert(manifest.file_id, manifest);
-        }
-        if let Some((group_id, object_ids)) = applied {
-            state.applied_op_ids.insert(group_id);
-            state.applied_op_ids.extend(object_ids);
-            if checkpoint_hlc.is_some() {
-                state.applied_delta_groups = 0;
-            } else {
-                state.applied_delta_groups = state.applied_delta_groups.saturating_add(1);
+        self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+            let state = &mut *manifest.sync_state;
+            state.applied_op_ids.extend(superseded.iter().copied());
+            for id in completed {
+                state.pending_file_manifests.remove(id);
             }
-        }
-        if let Some(hlc) = checkpoint_hlc {
-            state.last_checkpoint_hlc = state.last_checkpoint_hlc.max(hlc);
-        }
-        if let Some(next_bytes) = required_upgrade_bytes {
-            state.required_upgrade_object_bytes = Some(
-                state
-                    .required_upgrade_object_bytes
-                    .map_or(next_bytes, |prev| prev.max(next_bytes)),
-            );
-        }
-        prune_sync_caches(&mut state);
-        store_sync_state(&transaction, &self.dek, state)?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+            for fm in pending {
+                state.pending_file_manifests.insert(fm.file_id, fm);
+            }
+            if let Some((group_id, object_ids)) = applied {
+                state.applied_op_ids.insert(group_id);
+                state.applied_op_ids.extend(object_ids);
+                if checkpoint_hlc.is_some() {
+                    state.applied_delta_groups = 0;
+                } else {
+                    state.applied_delta_groups = state.applied_delta_groups.saturating_add(1);
+                }
+            }
+            if let Some(hlc) = checkpoint_hlc {
+                state.last_checkpoint_hlc = state.last_checkpoint_hlc.max(hlc);
+            }
+            if let Some(next_bytes) = required_upgrade_bytes {
+                state.required_upgrade_object_bytes = Some(
+                    state
+                        .required_upgrade_object_bytes
+                        .map_or(next_bytes, |prev| prev.max(next_bytes)),
+                );
+            }
+            prune_sync_caches(state);
+            Ok((true, ()))
+        })
     }
 
     /// Decrypts, reassembles, and merges complete personal checkpoints and deltas in HLC order
@@ -2167,7 +2130,7 @@ impl Vault {
     /// `Ok(Some(PendingSyncCapsule))` when a newly created or rotated Setup Capsule has not yet been
     /// acknowledged on disk, `Ok(None)` otherwise, or [`VaultError`].
     pub fn pending_sync_capsule(&self) -> Result<Option<PendingSyncCapsule>, VaultError> {
-        Ok(self.sync_state()?.pending_capsule.clone())
+        self.with_verified_manifest(|manifest| manifest.sync_state.pending_capsule.clone())
     }
 
     /// Re-wraps the cached `sealed_capsule_box` into a brand-new `512 KiB` `.bin` frame
@@ -2251,29 +2214,37 @@ impl Vault {
         record_superseded_as_local_chaff: bool,
         explicit_previous_id: Option<[u8; 16]>,
     ) -> Result<(), VaultError> {
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = load_sync_state(&transaction, &self.dek)?;
-        if committed.sequence == 0
-            || committed.bytes.len() != state.channel.object_bytes as usize
-            || committed.sealed_capsule_box.is_empty()
-        {
-            return Err(VaultError::AuthenticationFailed);
-        }
-        let base_seq = state
-            .pending_capsule
-            .as_ref()
-            .map_or(state.capsule_seq, |pending| {
-                pending.sequence.max(state.capsule_seq)
-            });
-        if let Some(pending) = state.pending_capsule.as_ref()
-            && committed.sequence == pending.sequence
-        {
-            if pending.object_id != committed.object_id
-                || !bool::from(pending.bytes.as_slice().ct_eq(committed.bytes.as_slice()))
+        self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+            let state = &mut *manifest.sync_state;
+            if committed.sequence == 0
+                || committed.bytes.len() != state.channel.object_bytes as usize
+                || committed.sealed_capsule_box.is_empty()
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let base_seq = state
+                .pending_capsule
+                .as_ref()
+                .map_or(state.capsule_seq, |pending| {
+                    pending.sequence.max(state.capsule_seq)
+                });
+            if let Some(pending) = state.pending_capsule.as_ref()
+                && committed.sequence == pending.sequence
+            {
+                if pending.object_id != committed.object_id
+                    || !bool::from(pending.bytes.as_slice().ct_eq(committed.bytes.as_slice()))
+                    || !bool::from(
+                        pending
+                            .sealed_capsule_box
+                            .as_slice()
+                            .ct_eq(committed.sealed_capsule_box.as_slice()),
+                    )
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+            } else if committed.sequence != base_seq.checked_add(1).unwrap_or(0)
                 || !bool::from(
-                    pending
+                    state
                         .sealed_capsule_box
                         .as_slice()
                         .ct_eq(committed.sealed_capsule_box.as_slice()),
@@ -2281,65 +2252,53 @@ impl Vault {
             {
                 return Err(VaultError::AuthenticationFailed);
             }
-        } else if committed.sequence != base_seq.checked_add(1).unwrap_or(0)
-            || !bool::from(
-                state
-                    .sealed_capsule_box
-                    .as_slice()
-                    .ct_eq(committed.sealed_capsule_box.as_slice()),
-            )
-        {
-            return Err(VaultError::AuthenticationFailed);
-        }
-        let superseded_previous = explicit_previous_id
-            .or(committed.previous_object_id)
-            .or(Some(state.capsule_object_id))
-            .filter(|prev| *prev != committed.object_id);
-        state.capsule_seq = committed.sequence;
-        state.capsule_object_id = committed.object_id;
-        state.sealed_capsule_box = committed.sealed_capsule_box.clone();
-        state.pending_capsule = None;
-        if record_superseded_as_local_chaff {
-            let active_channel = state.channel.blind_channel_id_hex()?;
-            if let Some(chaff_set) = state.local_chaff_ids.get_mut(&active_channel) {
-                chaff_set.remove(&committed.object_id);
-                if chaff_set.is_empty() {
-                    state.local_chaff_ids.remove(&active_channel);
+            let superseded_previous = explicit_previous_id
+                .or(committed.previous_object_id)
+                .or(Some(state.capsule_object_id))
+                .filter(|prev| *prev != committed.object_id);
+            state.capsule_seq = committed.sequence;
+            state.capsule_object_id = committed.object_id;
+            state.sealed_capsule_box = committed.sealed_capsule_box.clone();
+            state.pending_capsule = None;
+            if record_superseded_as_local_chaff {
+                let active_channel = state.channel.blind_channel_id_hex()?;
+                if let Some(chaff_set) = state.local_chaff_ids.get_mut(&active_channel) {
+                    chaff_set.remove(&committed.object_id);
+                    if chaff_set.is_empty() {
+                        state.local_chaff_ids.remove(&active_channel);
+                    }
                 }
-            }
-            if let Some(prev_id) = superseded_previous {
-                if !state.applied_op_ids.contains(&prev_id) {
-                    state.ignored_object_ids.insert(prev_id);
-                }
-                prune_sync_caches(&mut state);
-                let chaff_set = state
-                    .local_chaff_ids
-                    .entry(active_channel.clone())
-                    .or_default();
-                if !chaff_set.contains(&prev_id)
-                    && chaff_set.len() >= MAX_LOCAL_CHAFF_PER_CHANNEL
-                    && let Some(oldest) = chaff_set.first().copied()
-                {
-                    chaff_set.remove(&oldest);
-                }
-                chaff_set.insert(prev_id);
-                while state.local_chaff_ids.len() > MAX_LOCAL_CHAFF_CHANNELS {
-                    let Some(oldest_channel) = state
+                if let Some(prev_id) = superseded_previous {
+                    if !state.applied_op_ids.contains(&prev_id) {
+                        state.ignored_object_ids.insert(prev_id);
+                    }
+                    prune_sync_caches(state);
+                    let chaff_set = state
                         .local_chaff_ids
-                        .keys()
-                        .find(|key| key.as_str() != active_channel)
-                        .cloned()
-                    else {
-                        break;
-                    };
-                    state.local_chaff_ids.remove(&oldest_channel);
+                        .entry(active_channel.clone())
+                        .or_default();
+                    if !chaff_set.contains(&prev_id)
+                        && chaff_set.len() >= MAX_LOCAL_CHAFF_PER_CHANNEL
+                        && let Some(oldest) = chaff_set.first().copied()
+                    {
+                        chaff_set.remove(&oldest);
+                    }
+                    chaff_set.insert(prev_id);
+                    while state.local_chaff_ids.len() > MAX_LOCAL_CHAFF_CHANNELS {
+                        let Some(oldest_channel) = state
+                            .local_chaff_ids
+                            .keys()
+                            .find(|key| key.as_str() != active_channel)
+                            .cloned()
+                        else {
+                            break;
+                        };
+                        state.local_chaff_ids.remove(&oldest_channel);
+                    }
                 }
             }
-        }
-        store_sync_state(&transaction, &self.dek, state)?;
-        commit_tx(transaction, &self.db_path)?;
-        self.checkpoint_post_commit();
-        Ok(())
+            Ok((true, ()))
+        })
     }
 }
 
@@ -2391,7 +2350,7 @@ pub(super) fn seal_rotation_capsule(
     master_password: &SecretString,
     profile: BootstrapKdfProfile,
 ) -> Result<(CloudSyncState, PendingSyncCapsule), VaultError> {
-    let state = load_sync_state(&vault.conn, &vault.dek)?;
+    let state = vault.sync_state()?;
     let recovery_seed = vault.recovery_seed()?;
     let pending = build_rekeyed_capsule(vault, &state, &recovery_seed, master_password, profile)?;
     Ok((state, pending))

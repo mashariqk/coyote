@@ -45,6 +45,8 @@ pub const MAX_ACTIVITY_WATCH_TIMEOUT_MS: u64 = 25_000;
 pub struct ActivitySnapshotView {
     pub unlocked: bool,
     pub seq: u64,
+    #[serde(default)]
+    pub vault_generation: u64,
     pub locked_by_harvest_guard: bool,
     #[serde(default)]
     pub recent_secret_targets_in_window: u8,
@@ -1361,6 +1363,8 @@ pub enum DaemonRequest {
     },
     WatchVaultActivity {
         since_seq: u64,
+        #[serde(default)]
+        since_vault_generation: Option<u64>,
         known_unlocked: bool,
         timeout_ms: u64,
     },

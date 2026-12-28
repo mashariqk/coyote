@@ -484,8 +484,11 @@ pub fn project_breach_findings(
     last_checked_at_unix: Option<i64>,
     progress: (bool, BreachAuditPhase, usize, usize, Option<String>),
 ) -> BreachAuditStatusView {
-    let cache_by_id: BTreeMap<Uuid, &PersistedBreachEntry> =
-        cache.iter().map(|entry| (entry.item_id, entry)).collect();
+    let cache_by_id: BTreeMap<Uuid, &PersistedBreachEntry> = cache
+        .iter()
+        .filter(|entry| entry.has_positive_finding())
+        .map(|entry| (entry.item_id, entry))
+        .collect();
 
     let mut findings = Vec::new();
     let mut compromised_passwords = 0usize;

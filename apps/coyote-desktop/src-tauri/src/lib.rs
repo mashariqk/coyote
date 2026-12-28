@@ -1208,9 +1208,10 @@ impl DesktopState {
             Err(DaemonClientError::Remote { kind, message }) => {
                 if kind == DaemonErrorKind::HarvestLocked {
                     // The daemon already dropped the vault; mirror that locally right away so no
-                    // copied secret or remembered keyfile outlives the lock.
+                    // copied secret, remembered keyfile, or reveal capability outlives the lock.
                     self.scrub_active_clipboard();
                     set_active_keyfile(self, None);
+                    self.clear_approved_reveal_paths();
                     Err(HARVEST_LOCKED_MESSAGE.to_owned())
                 } else if kind == DaemonErrorKind::UpdateRequired {
                     Err(UPDATE_REQUIRED_BANNER.to_owned())
@@ -1566,6 +1567,7 @@ impl DesktopState {
             .active_keyfile_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.clear_approved_reveal_paths();
         let client = self
             .cached_client()
             .or_else(|| connect_verified(&self.runtime_dir).ok().map(Arc::new));
@@ -1598,6 +1600,7 @@ impl DesktopState {
             .active_keyfile_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.clear_approved_reveal_paths();
         self.scrub_active_clipboard();
         shutdown_macos_pasteboard_worker();
 
@@ -1741,6 +1744,7 @@ impl DesktopState {
             _ => return Err("daemon returned an unexpected status response".into()),
         };
         if status.state == coyote_vault_daemon::protocol::SessionState::ColdLocked {
+            self.clear_approved_reveal_paths();
             *checked = true;
             return Ok(status);
         }
@@ -1748,6 +1752,7 @@ impl DesktopState {
             .active_keyfile_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.clear_approved_reveal_paths();
         match send_fn(DaemonRequest::Lock { hard: true })? {
             DaemonResponse::Locked {
                 state: coyote_vault_daemon::protocol::SessionState::ColdLocked,
@@ -3623,8 +3628,11 @@ async fn save_public_key(
         };
         let mut json = serde_json::to_string_pretty(public_key).map_err(command_error)?;
         json.push('\n');
-        coyote_vault_daemon::biometrics::create_new_private_file_sync(&out_path, json.as_bytes())
-            .map_err(command_error)?;
+        coyote_vault_daemon::biometrics::create_new_external_user_file_sync(
+            &out_path,
+            json.as_bytes(),
+        )
+        .map_err(command_error)?;
         state.approve_reveal_path(&out_path);
         Ok(out_path)
     })
@@ -3667,8 +3675,11 @@ async fn export_ssh_public_key(
         let mut line = String::with_capacity(public_key.len().saturating_add(1));
         line.push_str(public_key);
         line.push('\n');
-        coyote_vault_daemon::biometrics::create_new_private_file_sync(&out_path, line.as_bytes())
-            .map_err(command_error)?;
+        coyote_vault_daemon::biometrics::create_new_external_user_file_sync(
+            &out_path,
+            line.as_bytes(),
+        )
+        .map_err(command_error)?;
         state.approve_reveal_path(&out_path);
         Ok(out_path)
     })
@@ -3734,8 +3745,11 @@ fn backup_keyfile_impl(
     let bytes = coyote_vault_daemon::Zeroizing::new(
         std::fs::read(&resolved_source).map_err(command_error)?,
     );
-    coyote_vault_daemon::biometrics::create_new_private_file_sync(&resolved_dest, bytes.as_slice())
-        .map_err(command_error)?;
+    coyote_vault_daemon::biometrics::create_new_external_user_file_sync(
+        &resolved_dest,
+        bytes.as_slice(),
+    )
+    .map_err(command_error)?;
     state.approve_reveal_path(&resolved_dest);
     Ok(resolved_dest)
 }
@@ -4593,6 +4607,21 @@ impl DesktopInner {
         guard.push_back(resolved);
     }
 
+    /// Revokes all session-scoped artifact paths in `approved_reveal_paths` upon vault lock,
+    /// profile switch, Harvest Guard trip, Distress wipe, or daemon exit.
+    ///
+    /// # Arguments
+    /// * `self` - Shared [`DesktopInner`] state owning `approved_reveal_paths`.
+    ///
+    /// # Returns
+    /// * `()` after clearing every session-approved reveal path.
+    pub(crate) fn clear_approved_reveal_paths(&self) {
+        self.approved_reveal_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
     /// Validates that `target_path` is a real non-symlink file or directory free of control/BiDi
     /// characters and matches either a registered/active `data_dir` or a recorded user-saved
     /// artifact path in `approved_reveal_paths`.
@@ -4772,8 +4801,12 @@ fn set_active_profile_context(
         .active_profile_id
         .lock()
         .map_err(|_| "active profile ID is unavailable".to_owned())?;
+    let profile_changed = *active_id != profile_id;
     *active_id = profile_id;
     drop(active_id);
+    if profile_changed {
+        state.clear_approved_reveal_paths();
+    }
 
     let cache_path = profile_id.and_then(|id| {
         VaultProfileRegistry::load(&state.state_dir)
@@ -4968,7 +5001,15 @@ async fn path_is_regular_file(target_path: PathBuf) -> Result<bool, String> {
 ///   started or reached.
 #[tauri::command]
 async fn ensure_daemon(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
-    desktop_command!(state, { send(&state, DaemonRequest::Status) })
+    desktop_command!(state, {
+        let response = send(&state, DaemonRequest::Status)?;
+        if let DaemonResponse::Status { ref status } = response
+            && status.state != coyote_vault_daemon::protocol::SessionState::Unlocked
+        {
+            state.clear_approved_reveal_paths();
+        }
+        Ok(response)
+    })
 }
 
 /// Builds validated [`FactorCredentials`] for step-up re-authentication against the currently
@@ -5020,14 +5061,17 @@ fn active_credentials(
 async fn daemon_status(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         let response = send(&state, DaemonRequest::Status)?;
-        if let DaemonResponse::Status { ref status } = response
-            && status.active_profile_id.is_some()
-        {
-            let _ = set_active_profile_context(
-                &state,
-                status.active_profile_id,
-                status.data_dir.clone(),
-            );
+        if let DaemonResponse::Status { ref status } = response {
+            if status.state != coyote_vault_daemon::protocol::SessionState::Unlocked {
+                state.clear_approved_reveal_paths();
+            }
+            if status.active_profile_id.is_some() {
+                let _ = set_active_profile_context(
+                    &state,
+                    status.active_profile_id,
+                    status.data_dir.clone(),
+                );
+            }
         }
         Ok(response)
     })
@@ -5126,8 +5170,8 @@ async fn create_vault(
                     },
                 );
             }
-            set_active_keyfile(&state, keyfile_path.clone());
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
+            set_active_keyfile(&state, keyfile_path.clone());
             state.apply_soft_lock_policy(*biometric_enrolled)?;
         }
         Ok(response)
@@ -5220,8 +5264,8 @@ async fn connect_vault_data_folder(
                     },
                 );
             }
-            set_active_keyfile(&state, keyfile_path.clone());
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
+            set_active_keyfile(&state, keyfile_path.clone());
             state.apply_soft_lock_policy(*biometric_enrolled)?;
         }
         Ok(response)
@@ -5285,6 +5329,8 @@ async fn unlock_vault(
             Ok(response) => response,
             Err(error) => {
                 state.scrub_active_clipboard();
+                set_active_keyfile(&state, None);
+                state.clear_approved_reveal_paths();
                 return Err(error);
             }
         };
@@ -5294,8 +5340,8 @@ async fn unlock_vault(
             ..
         } = &response
         {
-            set_active_keyfile(&state, if *used_keychain { None } else { active_keyfile });
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
+            set_active_keyfile(&state, if *used_keychain { None } else { active_keyfile });
             state.apply_soft_lock_policy(state.biometric_enrolled.load(Ordering::SeqCst))?;
         }
         Ok(response)
@@ -5336,6 +5382,7 @@ async fn unlock_biometric(
         )?;
         if let DaemonResponse::Unlocked { ref profile, .. } = response {
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
+            set_active_keyfile(&state, None);
             state.apply_soft_lock_policy(true)?;
         }
         Ok(response)
@@ -5373,6 +5420,7 @@ async fn lock_vault(
         };
         let response = send(&state, req);
         set_active_keyfile(&state, None);
+        state.clear_approved_reveal_paths();
         state.scrub_active_clipboard();
         response
     })?;
@@ -7223,8 +7271,11 @@ fn save_recovery_png_impl(
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("Recovery QR export does not contain a PNG signature".into());
     }
-    coyote_vault_daemon::biometrics::create_new_private_file_sync(&out_path, bytes.as_slice())
-        .map_err(command_error)?;
+    coyote_vault_daemon::biometrics::create_new_external_user_file_sync(
+        &out_path,
+        bytes.as_slice(),
+    )
+    .map_err(command_error)?;
     state.approve_reveal_path(&out_path);
     Ok(out_path)
 }
@@ -7781,6 +7832,7 @@ fn scrub_if_session_ended(state: &DesktopState) {
     if !still_unlocked {
         state.scrub_active_clipboard();
         set_active_keyfile(state, None);
+        state.clear_approved_reveal_paths();
         if let Ok(guard) = state.app_handle.lock()
             && let Some(ref handle) = *guard
         {
@@ -10928,5 +10980,76 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
             std::os::unix::fs::symlink(&approved_export, &link_path).unwrap();
             assert!(state.authorize_reveal_target_path(link_path).is_err());
         }
+    }
+
+    #[test]
+    fn approved_reveal_paths_clear_on_lock_profile_switch_and_session_end() {
+        let directory = TempDir::new().unwrap();
+        let runtime_dir = directory.path().join("runtime");
+        let state_dir = directory.path().join("state");
+        let data_dir_a = directory.path().join("vault-a");
+        let data_dir_b = directory.path().join("vault-b");
+        let export_dir = directory.path().join("exports");
+        for dir in [
+            &runtime_dir,
+            &state_dir,
+            &data_dir_a,
+            &data_dir_b,
+            &export_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let export_a = export_dir.join("profile-a.1pux");
+        let key_a = export_dir.join("profile-a.key");
+        fs::write(&export_a, b"archive-a").unwrap();
+        fs::write(&key_a, [0x42_u8; 64]).unwrap();
+
+        let profile_a = Uuid::new_v4();
+        let profile_b = Uuid::new_v4();
+        let state = desktop_state(runtime_dir, state_dir, None, Some(data_dir_a.clone()));
+        super::set_active_profile_context(&state, Some(profile_a), Some(data_dir_a.clone()))
+            .unwrap();
+
+        // Same-profile context refresh preserves approved reveal paths.
+        state.approve_reveal_path(&export_a);
+        super::set_active_keyfile(&state, Some(key_a.clone()));
+        super::set_active_profile_context(&state, Some(profile_a), Some(data_dir_a.clone()))
+            .unwrap();
+        assert!(state.authorize_reveal_target_path(export_a.clone()).is_ok());
+        assert!(state.authorize_reveal_target_path(key_a.clone()).is_ok());
+
+        // 1. Lock revokes all session-approved reveal paths while keeping `data_dir` revealable.
+        state.lock_and_scrub_with_policy(false);
+        assert!(
+            state
+                .authorize_reveal_target_path(export_a.clone())
+                .is_err(),
+            "lock must revoke previously approved export reveal capabilities"
+        );
+        assert!(
+            state.authorize_reveal_target_path(key_a.clone()).is_err(),
+            "lock must revoke previously approved .key reveal capabilities"
+        );
+        assert!(state.authorize_reveal_target_path(data_dir_a).is_ok());
+
+        // 2. Profile switch (`profile_a -> profile_b`) revokes outgoing profile's reveal paths.
+        state.approve_reveal_path(&export_a);
+        assert!(state.authorize_reveal_target_path(export_a.clone()).is_ok());
+        super::set_active_profile_context(&state, Some(profile_b), Some(data_dir_b)).unwrap();
+        assert!(
+            state
+                .authorize_reveal_target_path(export_a.clone())
+                .is_err(),
+            "switching profiles must clear approved_reveal_paths from the previous profile"
+        );
+
+        // 3. Session-end / Distress / Harvest Guard scrub revokes reveal paths when daemon is not unlocked.
+        state.approve_reveal_path(&export_a);
+        assert!(state.authorize_reveal_target_path(export_a.clone()).is_ok());
+        super::scrub_if_session_ended(&state);
+        assert!(
+            state.authorize_reveal_target_path(export_a).is_err(),
+            "scrub_if_session_ended must clear approved_reveal_paths when coyoted session is no longer unlocked"
+        );
     }
 }

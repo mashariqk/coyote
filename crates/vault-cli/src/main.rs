@@ -2580,22 +2580,49 @@ fn flush_cli_mutation_to_data_dir_inner(session: &mut Session) -> anyhow::Result
         &structured,
         object_bytes,
     )?;
+    for pending in session.vault.pending_shared_folder_pushes()? {
+        let mode = if pending.full_checkpoint || pending.dirty_record_ids.is_empty() {
+            CliSharedPushMode::FullCheckpoint
+        } else {
+            CliSharedPushMode::Delta(pending.dirty_record_ids)
+        };
+        let root = session.profile.data_dir.clone();
+        let _ = sync_shared_pool_cli_inner(&mut *session, &root, pending.folder_id, mode, true)?;
+    }
     Ok(())
 }
 
+/// Outbound shared-folder bundle selection for standalone CLI synchronization passes.
+enum CliSharedPushMode {
+    /// Pull and merge peer bundles only unless incoming changes require checkpoint convergence.
+    None,
+    /// Push a `0x05` delta covering dirty record UUIDs when an on-disk `0x06` checkpoint already exists.
+    Delta(BTreeSet<Uuid>),
+    /// Push a complete `0x06` shared-folder checkpoint bundle.
+    FullCheckpoint,
+}
+
 /// Synchronizes a single shared folder against `root`'s `BlindSyncPool`, merging authenticated
-/// peer bundles in epoch order under memory-budgeted batches, publishing the local shared bundle,
-/// and quantizing the shared channel's `512 KiB` object count.
+/// peer bundles in epoch order, optionally pushing a `0x05` delta or `0x06` checkpoint, quantizing
+/// the shared channel's `512 KiB` object count, and acknowledging `SharedFolderPushReceipt` when
+/// `acknowledge_outbound_push` is `true`.
 ///
 /// # Arguments
 /// * `session` - Mutable standalone CLI `Session` holding the unlocked `Vault`.
 /// * `root` - Validated filesystem path to the sync pool directory.
 /// * `folder_id` - UUID of the shared folder to synchronize.
+/// * `push_mode` - [`CliSharedPushMode`] controlling whether to pull only, push a delta, or push a full checkpoint.
+/// * `acknowledge_outbound_push` - `true` when `root` is the active profile's primary `data_dir`.
 ///
 /// # Returns
-/// `Ok(())` after merging peer bundles, writing updated shared frames, quantizing chaff, and
-/// printing merge statistics, or an `anyhow::Error` on fatal vault or I/O errors.
-fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> anyhow::Result<()> {
+/// Tuple `(inserted, merged, unchanged, skipped)` merge counters, or an `anyhow::Error` on fatal failure.
+fn sync_shared_pool_cli_inner(
+    session: &mut Session,
+    root: &Path,
+    folder_id: Uuid,
+    push_mode: CliSharedPushMode,
+    acknowledge_outbound_push: bool,
+) -> anyhow::Result<(usize, usize, usize, usize)> {
     let transport = BlindSyncPool::new(root.to_path_buf())?;
     let object_bytes = session.vault.shared_folder_object_bytes(&folder_id)?;
     let channel = session
@@ -2621,13 +2648,15 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
     let mut merged = 0usize;
     let mut unchanged = 0usize;
     let mut skipped = 0usize;
-    let mut local_epoch = session
-        .vault
-        .shared_folder_record(&folder_id)?
+    let initial_folder_record = session.vault.shared_folder_record(&folder_id)?;
+    let initial_folder_rev = initial_folder_record.revision;
+    let mut local_epoch = initial_folder_record
         .shared_folder
         .as_ref()
         .map(|metadata| metadata.key_epoch)
         .ok_or(VaultError::AuthenticationFailed)?;
+    let mut merged_groups = Vec::new();
+    let mut any_bundle_applied = false;
     while !remaining_frames.is_empty() {
         let prev_len = remaining_frames.len();
         let batch = coyote_vault_core::sync::open_shared_folder_objects_isolated(
@@ -2652,12 +2681,17 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
             if object.bundle.key_epoch < local_epoch {
                 continue;
             }
+            let was_grantless = object.bundle.recipient_grants.is_empty();
+            let bundle_epoch = object.bundle.key_epoch;
+            let object_ids = object.object_ids.clone();
             match session.vault.merge_shared_folder_bundle(&object.bundle) {
                 Ok(report) => {
-                    local_epoch = local_epoch.max(object.bundle.key_epoch);
+                    any_bundle_applied = true;
+                    local_epoch = local_epoch.max(bundle_epoch);
                     inserted = inserted.saturating_add(report.inserted);
                     merged = merged.saturating_add(report.merged);
                     unchanged = unchanged.saturating_add(report.unchanged);
+                    merged_groups.push((object_ids, was_grantless, bundle_epoch));
                 }
                 Err(VaultError::AuthenticationFailed) => {}
                 Err(error) if is_invalid_peer_bundle_error(&error) => {
@@ -2674,34 +2708,131 @@ fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> 
             break;
         }
     }
-    let bundle = session.vault.export_shared_folder_bundle(&folder_id)?;
-    let group_id = coyote_vault_core::sync::random_object_id()?;
-    for frame in
-        coyote_vault_core::sync::seal_shared_folder_objects(&discovery, &group_id, &bundle, true)?
-    {
-        transport.write_object_for_bytes(&channel, &frame, object_bytes)?;
+    let folder_meta_changed = if any_bundle_applied && inserted == 0 && merged == 0 {
+        session.vault.shared_folder_record(&folder_id)?.revision != initial_folder_rev
+    } else {
+        false
+    };
+    let mut effective_push_mode = push_mode;
+    if inserted > 0 || merged > 0 || folder_meta_changed {
+        if !acknowledge_outbound_push {
+            session
+                .vault
+                .mark_shared_folder_full_checkpoint_needed(&folder_id)?;
+        } else {
+            match &effective_push_mode {
+                CliSharedPushMode::None => {
+                    session
+                        .vault
+                        .mark_shared_folder_full_checkpoint_needed(&folder_id)?;
+                    effective_push_mode = CliSharedPushMode::FullCheckpoint;
+                }
+                CliSharedPushMode::Delta(_) => {
+                    effective_push_mode = CliSharedPushMode::FullCheckpoint;
+                }
+                CliSharedPushMode::FullCheckpoint => {}
+            }
+        }
     }
-    let (post_push_frames, post_push_ignored) = transport.shared_frames_filtered(
-        &channel,
-        &discovery,
-        &folder_id,
-        object_bytes,
-        &ignored,
-    )?;
-    if !post_push_ignored.is_empty() {
-        session
-            .vault
-            .record_sync_ignored_shared_object_ids(&channel, &post_push_ignored)?;
+    if !matches!(effective_push_mode, CliSharedPushMode::None) {
+        let mut can_send_delta = false;
+        if let CliSharedPushMode::Delta(ref record_ids) = effective_push_mode
+            && !record_ids.is_empty()
+        {
+            let (has_cp, cp_ignored) = transport.has_shared_checkpoint(
+                &channel,
+                &discovery,
+                &folder_id,
+                object_bytes,
+                &ignored,
+            )?;
+            if !cp_ignored.is_empty() {
+                session
+                    .vault
+                    .record_sync_ignored_shared_object_ids(&channel, &cp_ignored)?;
+                ignored.extend(cp_ignored);
+            }
+            can_send_delta = has_cp;
+        }
+        let (bundle, receipt, is_checkpoint) = match &effective_push_mode {
+            CliSharedPushMode::Delta(record_ids) if can_send_delta => {
+                let (b, r) = session
+                    .vault
+                    .export_shared_folder_delta_with_receipt(&folder_id, record_ids)?;
+                (b, r, false)
+            }
+            _ => {
+                let (b, r) = session
+                    .vault
+                    .export_shared_folder_bundle_with_receipt(&folder_id)?;
+                (b, r, true)
+            }
+        };
+        let group_id = coyote_vault_core::sync::random_object_id()?;
+        for frame in coyote_vault_core::sync::seal_shared_folder_objects(
+            &discovery,
+            &group_id,
+            &bundle,
+            is_checkpoint,
+        )? {
+            transport.write_object_for_bytes(&channel, &frame, object_bytes)?;
+        }
+        if is_checkpoint {
+            for (ids, was_grantless, merged_epoch) in merged_groups {
+                if !bundle.recipient_grants.is_empty()
+                    || (was_grantless && merged_epoch <= bundle.key_epoch)
+                {
+                    let _ = transport.delete_objects(&channel, &ids)?;
+                }
+            }
+        }
+        let (post_push_frames, post_push_ignored) = transport.shared_frames_filtered(
+            &channel,
+            &discovery,
+            &folder_id,
+            object_bytes,
+            &ignored,
+        )?;
+        if !post_push_ignored.is_empty() {
+            session
+                .vault
+                .record_sync_ignored_shared_object_ids(&channel, &post_push_ignored)?;
+        }
+        let remaining_shared = post_push_frames
+            .into_iter()
+            .map(|frame| frame.id)
+            .collect::<BTreeSet<_>>();
+        transport.quantize_pool_for_vault(
+            &mut session.vault,
+            &channel,
+            &remaining_shared,
+            object_bytes,
+        )?;
+        if acknowledge_outbound_push {
+            session.vault.commit_shared_folder_push(&receipt)?;
+        }
     }
-    let remaining_shared = post_push_frames
-        .into_iter()
-        .map(|frame| frame.id)
-        .collect::<BTreeSet<_>>();
-    transport.quantize_pool_for_vault(
-        &mut session.vault,
-        &channel,
-        &remaining_shared,
-        object_bytes,
+    Ok((inserted, merged, unchanged, skipped))
+}
+
+/// Synchronizes a single shared folder against `root`'s `BlindSyncPool` and prints merge statistics.
+///
+/// # Arguments
+/// * `session` - Mutable standalone CLI `Session` holding the unlocked `Vault`.
+/// * `root` - Validated filesystem path to the sync pool directory.
+/// * `folder_id` - UUID of the shared folder to synchronize.
+///
+/// # Returns
+/// `Ok(())` after merging peer bundles, writing updated shared frames, quantizing chaff, and
+/// printing merge statistics, or an `anyhow::Error` on fatal vault or I/O errors.
+fn sync_shared_pool_cli(session: &mut Session, root: &Path, folder_id: Uuid) -> anyhow::Result<()> {
+    let is_primary = paths_equal(root, &session.profile.data_dir);
+    let (inserted, merged, unchanged, skipped) = sync_shared_pool_cli_inner(
+        session,
+        root,
+        folder_id,
+        CliSharedPushMode::FullCheckpoint,
+        is_primary,
     )?;
     println!("Directory sync: {inserted} inserted, {merged} merged, {unchanged} unchanged");
     if skipped > 0 {
@@ -2856,12 +2987,50 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
         &structured,
         channel.object_bytes,
     )?;
+    let mut total_inserted = report.inserted;
+    let mut total_merged = report.merged;
+    let mut total_unchanged = report.unchanged;
+    let mut total_skipped = skipped_invalid;
+    let is_primary = paths_equal(root, &session.profile.data_dir);
+    let folders = session.vault.list_shared_folders()?;
+    let mut pending_by_folder: BTreeMap<Uuid, coyote_vault_core::sync::PendingSharedFolderPush> =
+        session
+            .vault
+            .pending_shared_folder_pushes()?
+            .into_iter()
+            .map(|entry| (entry.folder_id, entry))
+            .collect();
+    for folder in folders {
+        let mode = match pending_by_folder.remove(&folder.folder_id) {
+            None => CliSharedPushMode::None,
+            Some(pending) if pending.full_checkpoint || pending.dirty_record_ids.is_empty() => {
+                CliSharedPushMode::FullCheckpoint
+            }
+            Some(pending) => CliSharedPushMode::Delta(pending.dirty_record_ids),
+        };
+        match sync_shared_pool_cli_inner(session, root, folder.folder_id, mode, is_primary) {
+            Ok((ins, mrg, unc, skp)) => {
+                total_inserted = total_inserted.saturating_add(ins);
+                total_merged = total_merged.saturating_add(mrg);
+                total_unchanged = total_unchanged.saturating_add(unc);
+                total_skipped = total_skipped.saturating_add(skp);
+            }
+            Err(error) => {
+                if error
+                    .downcast_ref::<VaultError>()
+                    .is_some_and(|ve| matches!(ve, VaultError::UpdateRequired { .. }))
+                {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
     println!(
-        "Directory sync: {} inserted, {} merged, {} unchanged",
-        report.inserted, report.merged, report.unchanged
+        "Directory sync: {total_inserted} inserted, {total_merged} merged, {total_unchanged} unchanged"
     );
-    if skipped_invalid > 0 {
-        println!("Skipped {skipped_invalid} invalid or stale peer object(s)");
+    if total_skipped > 0 {
+        println!("Skipped {total_skipped} invalid or stale peer object(s)");
     }
     Ok(())
 }
@@ -3090,7 +3259,9 @@ fn overwrite_cli_private_key(destination: &Path, bytes: &[u8]) -> anyhow::Result
         .context("device key path has no parent directory")?;
     let temporary = parent.join(format!(".key-{}.tmp", Uuid::new_v4()));
     let result = (|| -> anyhow::Result<()> {
-        write_bytes_new(&temporary, bytes)?;
+        validate_parent_dir(&temporary)?;
+        coyote_vault_daemon::biometrics::create_new_private_file_sync(&temporary, bytes)
+            .with_context(|| format!("failed to create {}", temporary.display()))?;
         coyote_vault_daemon::atomic_fs::replace_file(&temporary, destination)?;
         Ok(())
     })();
@@ -3864,7 +4035,23 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
                 );
             }
             let mut session = unlock_session(cli)?;
+            let initial_rev = session
+                .vault
+                .shared_folder_record(&bundle.folder_id)
+                .ok()
+                .map(|record| record.revision);
             let report = session.vault.merge_shared_folder_bundle(&bundle)?;
+            let post_rev = session
+                .vault
+                .shared_folder_record(&bundle.folder_id)
+                .ok()
+                .map(|record| record.revision);
+            if report.inserted > 0 || report.merged > 0 || post_rev != initial_rev {
+                session
+                    .vault
+                    .mark_shared_folder_full_checkpoint_needed(&bundle.folder_id)?;
+                flush_cli_mutation_to_data_dir(&mut session)?;
+            }
             println!(
                 "Merged shared folder: {} inserted, {} updated, {} unchanged",
                 report.inserted, report.merged, report.unchanged
@@ -4035,7 +4222,7 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
         let keyfile_paths = if use_keychain {
             Vec::new()
         } else if cli.key_file.is_empty() {
-            generate_keyfile(&default_keyfile)?;
+            generate_private_state_keyfile(&default_keyfile)?;
             generated_paths.push(default_keyfile.clone());
             vec![default_keyfile.clone()]
         } else {
@@ -4980,18 +5167,35 @@ fn export_recovery_qr(
     Ok(())
 }
 
-/// Generates fresh 512-bit Device Key material and writes it exclusively (`create_new(true)`,
-/// mode `0600` on Unix) with `sync_all()` durability to `path`.
+/// Generates fresh 512-bit Device Key material inside Zone-1 private machine-local state
+/// (`state_dir/keys/<profile_id>.key`, `create_new(true)`, mode `0600` on Unix, strict NTFS DACL
+/// required on Windows) with `sync_all()` durability.
 ///
 /// # Arguments
-/// * `path` - Destination filesystem path for the new `.key` file.
+/// * `path` - Destination filesystem path inside `state_dir/keys/`.
+///
+/// # Returns
+/// `Ok(())` once the private Device Key file is durably created, or an `anyhow::Error` if CSPRNG
+/// generation fails, `path` already exists, NTFS DACL hardening fails, or disk I/O fails.
+fn generate_private_state_keyfile(path: &Path) -> anyhow::Result<()> {
+    let material = generate_keyfile_bytes()?;
+    coyote_vault_daemon::biometrics::create_new_private_file_sync(path, material.as_bytes())
+        .with_context(|| format!("failed to create keyfile {}", path.display()))
+}
+
+/// Generates fresh 512-bit Device Key material at a Zone-3 user-selected external path
+/// (`create_new(true)`, mode `0600` on Unix, NTFS/ReFS DACL hardening with `FAT32`/`exFAT`
+/// removable-drive compatibility on Windows) with `sync_all()` durability.
+///
+/// # Arguments
+/// * `path` - User-selected destination filesystem path for the new `.key` file.
 ///
 /// # Returns
 /// `Ok(())` once the Device Key file is durably created, or an `anyhow::Error` if CSPRNG
 /// generation fails, `path` already exists, or disk I/O fails.
 fn generate_keyfile(path: &Path) -> anyhow::Result<()> {
     let material = generate_keyfile_bytes()?;
-    coyote_vault_daemon::biometrics::create_new_private_file_sync(path, material.as_bytes())
+    coyote_vault_daemon::biometrics::create_new_external_user_file_sync(path, material.as_bytes())
         .with_context(|| format!("failed to create keyfile {}", path.display()))
 }
 
@@ -5219,7 +5423,7 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
 /// missing, the file already exists, or disk I/O fails.
 fn write_bytes_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     validate_parent_dir(path)?;
-    coyote_vault_daemon::biometrics::create_new_private_file_sync(path, bytes)
+    coyote_vault_daemon::biometrics::create_new_external_user_file_sync(path, bytes)
         .with_context(|| format!("failed to create {}", path.display()))
 }
 
@@ -5290,7 +5494,7 @@ fn write_json_output(path: &Path, json: &str) -> anyhow::Result<()> {
     let mut payload = Zeroizing::new(Vec::with_capacity(json.len().saturating_add(1)));
     payload.extend_from_slice(json.as_bytes());
     payload.push(b'\n');
-    coyote_vault_daemon::biometrics::create_new_private_file_sync(path, &payload)
+    coyote_vault_daemon::biometrics::create_new_external_user_file_sync(path, &payload)
         .with_context(|| format!("failed to create {}", path.display()))
 }
 

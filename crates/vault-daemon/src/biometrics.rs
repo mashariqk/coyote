@@ -1297,7 +1297,6 @@ fn resolve_windows_icacls_target_path(path: &Path) -> Result<PathBuf, VaultError
     Ok(PathBuf::from(clean))
 }
 
-#[cfg(any(windows, test))]
 /// Classifies `icacls.exe` Win32 exit codes that indicate the target volume's filesystem lacks
 /// persistent security descriptors (`ERROR_INVALID_FUNCTION = 1` or `ERROR_NOT_SUPPORTED = 50` on
 /// `FAT32`/`exFAT` removable drives), distinct from NTFS permission or argument failures.
@@ -1311,6 +1310,26 @@ pub(crate) fn is_windows_non_acl_volume_exit_code(code: Option<i32>) -> bool {
     matches!(code, Some(1 | 50))
 }
 
+/// Evaluates whether a non-zero `icacls.exe` exit status code is tolerated under the caller's
+/// filesystem trust-zone policy (`false` for Zone-1 machine-local private state; `true` strictly
+/// for Win32 `ERROR_INVALID_FUNCTION (1)` and `ERROR_NOT_SUPPORTED (50)` when
+/// `allow_non_acl_volume` is `true` for Zone-3 external user exports or removable `.key` backups).
+///
+/// # Arguments
+/// * `code` - Optional process exit status code returned by `icacls.exe`.
+/// * `allow_non_acl_volume` - `true` strictly for Zone-3 user-selected external file writes;
+///   `false` for Zone-1 machine-local `state_dir` / `runtime_dir` writes.
+///
+/// # Returns
+/// `true` when `allow_non_acl_volume` is `true` and `code` is `Some(1)` or `Some(50)`; `false`
+/// for all Zone-1 paths and all NTFS permission, argument, or signal failures.
+pub fn should_tolerate_windows_icacls_exit_code(
+    code: Option<i32>,
+    allow_non_acl_volume: bool,
+) -> bool {
+    allow_non_acl_volume && is_windows_non_acl_volume_exit_code(code)
+}
+
 #[cfg(windows)]
 /// Strips inherited NTFS ACL entries from `path` via `%SystemRoot%\System32\icacls.exe` and grants
 /// full control exclusively to `SYSTEM` (`*S-1-5-18`), `Administrators` (`*S-1-5-32-544`), and the
@@ -1319,7 +1338,7 @@ pub(crate) fn is_windows_non_acl_volume_exit_code(code: Option<i32>) -> bool {
 /// # Arguments
 /// * `path` - File or directory path whose NTFS DACL must be restricted.
 /// * `is_dir` - `true` to apply `(OI)(CI)F` container/object inheritance; `false` for file-only `F`.
-/// * `allow_non_acl_volume` - When `true` (standalone external user exports/keys only), treats
+/// * `allow_non_acl_volume` - When `true` (Zone-3 standalone external user exports/keys only), treats
 ///   `FAT32`/`exFAT` `ERROR_INVALID_FUNCTION (1)` / `ERROR_NOT_SUPPORTED (50)` as non-fatal while
 ///   failing closed on NTFS symlink, argument, or permission errors.
 ///
@@ -1367,9 +1386,8 @@ pub(crate) fn restrict_windows_path_to_current_user(
     )
     .map_err(VaultError::Io)?;
     if !output.status.success() {
-        if allow_non_acl_volume
-            && !is_dir
-            && is_windows_non_acl_volume_exit_code(output.status.code())
+        if !is_dir
+            && should_tolerate_windows_icacls_exit_code(output.status.code(), allow_non_acl_volume)
         {
             return Ok(());
         }
@@ -1402,19 +1420,24 @@ pub(crate) fn zero_wipe_and_remove_file(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// Exclusively creates a new private file (`create_new(true)`, mode `0600` on Unix), restricts its
-/// Windows NTFS DACL to the current user while still `0` bytes **before** writing any payload,
-/// writes `bytes`, and flushes file data + metadata via `sync_all()` (zero-wiping and removing
-/// `path` if DACL application, writing, or `sync_all()` fails).
+/// Shared implementation creating a brand-new restricted file (`create_new(true)`, mode `0600` on
+/// Unix) and applying Windows NTFS current-user DACL isolation while still `0` bytes before writing
+/// `bytes` and calling `sync_all()`.
 ///
 /// # Arguments
 /// * `path` - Destination file path that must not already exist.
-/// * `bytes` - Raw secret, keyfile, QR, or configuration byte slice to persist.
+/// * `bytes` - Payload byte slice to write after permission hardening succeeds.
+/// * `allow_non_acl_volume` - `false` for Zone-1 machine-local private state (requires NTFS ACLs on
+///   Windows); `true` for Zone-3 user-selected external exports/keys (hardens NTFS/ReFS while
+///   tolerating `FAT32`/`exFAT` Win32 codes `1` and `50`).
 ///
 /// # Returns
-/// `Ok(())` once durably written with restricted user-only permissions, or `Err(VaultError)` if
-/// `path` already exists, DACL hardening fails, or disk I/O fails.
-pub fn create_new_private_file_sync(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+/// `Ok(())` once durably written, or `Err(VaultError)` after removing/zero-wiping any partial file.
+fn create_new_restricted_file_inner(
+    path: &Path,
+    bytes: &[u8],
+    allow_non_acl_volume: bool,
+) -> Result<(), VaultError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1425,17 +1448,21 @@ pub fn create_new_private_file_sync(path: &Path, bytes: &[u8]) -> Result<(), Vau
     let mut file = options.open(path)?;
     #[cfg(windows)]
     {
-        let inherited_from_hardened_parent = path
-            .parent()
-            .is_some_and(is_cached_hardened_private_directory);
+        let inherited_from_hardened_parent = !allow_non_acl_volume
+            && path
+                .parent()
+                .is_some_and(is_cached_hardened_private_directory);
         if !inherited_from_hardened_parent
-            && let Err(error) = restrict_windows_path_to_current_user(path, false, true)
+            && let Err(error) =
+                restrict_windows_path_to_current_user(path, false, allow_non_acl_volume)
         {
             drop(file);
             let _ = fs::remove_file(path);
             return Err(error);
         }
     }
+    #[cfg(not(windows))]
+    let _ = allow_non_acl_volume;
     let write_outcome = (|| -> Result<(), VaultError> {
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -1448,6 +1475,37 @@ pub fn create_new_private_file_sync(path: &Path, bytes: &[u8]) -> Result<(), Vau
         return Err(error);
     }
     Ok(())
+}
+
+/// Exclusively creates a new Zone-1 machine-local private file (`create_new(true)`, mode `0600` on
+/// Unix), enforces strict Windows NTFS DACL hardening (`allow_non_acl_volume = false`) while still
+/// `0` bytes **before** writing any payload, writes `bytes`, and flushes data + metadata via
+/// `sync_all()` (zero-wiping and removing `path` on any failure).
+///
+/// # Arguments
+/// * `path` - Destination file path inside private machine-local state (`state_dir` / `runtime_dir`).
+/// * `bytes` - Raw secret, auth cookie, keyfile, or configuration byte slice to persist.
+///
+/// # Returns
+/// `Ok(())` once durably written with verified ACL/mode restrictions, or `Err(VaultError)` if
+/// `path` already exists, resides on a non-ACL Windows volume, or disk I/O fails.
+pub fn create_new_private_file_sync(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    create_new_restricted_file_inner(path, bytes, false)
+}
+
+/// Exclusively creates a new Zone-3 user-selected external file (`create_new(true)`, mode `0600`
+/// on Unix), restricts its Windows NTFS/ReFS DACL to the current user pre-write while permitting
+/// `FAT32`/`exFAT` removable media (`ERROR_INVALID_FUNCTION = 1`, `ERROR_NOT_SUPPORTED = 50`),
+/// writes `bytes`, and flushes data + metadata via `sync_all()`.
+///
+/// # Arguments
+/// * `path` - User-chosen external destination path (outside `state_dir`, `runtime_dir`, and `data_dir`).
+/// * `bytes` - Exported file, public key, invite, QR image, or backup `.key` byte slice to persist.
+///
+/// # Returns
+/// `Ok(())` once durably written, or `Err(VaultError)` on collision, NTFS DACL failure, or I/O error.
+pub fn create_new_external_user_file_sync(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    create_new_restricted_file_inner(path, bytes, true)
 }
 
 /// Internal wrapper around [`create_new_private_file_sync`] for biometric split-secret staging.
@@ -1568,6 +1626,29 @@ fn classify_pkcheck_status(code: Option<i32>) -> Result<(), VaultError> {
     } else {
         Err(VaultError::AuthenticationFailed)
     }
+}
+
+/// Extracts a non-empty Apple Developer `TeamIdentifier` from `/usr/bin/codesign -dv` diagnostic
+/// output, returning `None` for ad-hoc or teamless signatures (`TeamIdentifier=not set`).
+///
+/// # Arguments
+/// * `output` - Captured `stderr` (or combined `stderr`/`stdout`) bytes from `codesign -dv`.
+///
+/// # Returns
+/// `Some(String)` containing the signing `TeamIdentifier` when present and set; `None` otherwise.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_codesign_team_identifier(output: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(output);
+    for line in text.lines() {
+        if let Some(raw_team) = line.trim().strip_prefix("TeamIdentifier=") {
+            let trimmed = raw_team.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("not set") {
+                return Some(trimmed.to_owned());
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /// macOS Touch ID LocalAuthentication helper and Keychain secret backend.
@@ -1761,7 +1842,32 @@ mod platform {
         verified_helper(state_dir)
     }
 
-    /// Resolves a Developer ID-signed Touch ID helper bundled inside `<Bundle>.app/Contents/Helpers/Coyote Vault Auth.app`
+    /// Inspects `exe_path` to determine whether the running binary resides inside a macOS
+    /// application bundle (`<Bundle>.app/Contents/MacOS/<binary>`).
+    ///
+    /// # Arguments
+    /// * `exe_path` - Canonical path of the running `coyoted` or `coyote` executable.
+    ///
+    /// # Returns
+    /// `Some((outer_app, contents_dir))` when `exe_path` is located inside `<Bundle>.app/Contents/MacOS`,
+    /// or `None` for standalone CLI/Cargo binaries.
+    pub(super) fn enclosing_macos_app_bundle(exe_path: &Path) -> Option<(&Path, &Path)> {
+        let macos_dir = exe_path.parent()?;
+        if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+            return None;
+        }
+        let contents_dir = macos_dir.parent()?;
+        if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+            return None;
+        }
+        let outer_app = contents_dir.parent()?;
+        if outer_app.extension().and_then(|e| e.to_str()) != Some("app") {
+            return None;
+        }
+        Some((outer_app, contents_dir))
+    }
+
+    /// Resolves a Touch ID helper bundled inside `<Bundle>.app/Contents/Helpers/Coyote Vault Auth.app`
     /// relative to `exe_path` (`<Bundle>.app/Contents/MacOS/<binary>`), verifying every directory and
     /// file in the hierarchy is non-symlink, owned by `expected_euid` or `root` (`0`), and free of
     /// group/world write bits (`0o022 == 0`).
@@ -1778,23 +1884,17 @@ mod platform {
         expected_euid: u32,
     ) -> Option<PathBuf> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (outer_app, contents_dir) = enclosing_macos_app_bundle(exe_path)?;
         let macos_dir = exe_path.parent()?;
-        if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
-            return None;
-        }
-        let contents_dir = macos_dir.parent()?;
-        if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
-            return None;
-        }
-        let outer_app = contents_dir.parent()?;
-        if outer_app.extension().and_then(|e| e.to_str()) != Some("app") {
-            return None;
-        }
         let helpers_dir = contents_dir.join("Helpers");
         let helper_app = helpers_dir.join("Coyote Vault Auth.app");
         let helper_contents = helper_app.join("Contents");
         let helper_macos = helper_contents.join("MacOS");
+        let helper_resources = helper_contents.join("Resources");
+        let helper_sig_dir = helper_contents.join("_CodeSignature");
         let helper_plist = helper_contents.join("Info.plist");
+        let helper_icns = helper_resources.join("AppIcon.icns");
+        let helper_code_resources = helper_sig_dir.join("CodeResources");
         let helper_bin = helper_macos.join("Coyote Vault");
 
         for dir in [
@@ -1805,6 +1905,8 @@ mod platform {
             &helper_app,
             &helper_contents,
             &helper_macos,
+            &helper_resources,
+            &helper_sig_dir,
         ] {
             let meta = fs::symlink_metadata(dir).ok()?;
             if meta.file_type().is_symlink()
@@ -1815,13 +1917,15 @@ mod platform {
                 return None;
             }
         }
-        let plist_meta = fs::symlink_metadata(&helper_plist).ok()?;
-        if plist_meta.file_type().is_symlink()
-            || !plist_meta.is_file()
-            || !(plist_meta.uid() == expected_euid || plist_meta.uid() == 0)
-            || plist_meta.permissions().mode() & 0o022 != 0
-        {
-            return None;
+        for file in [&helper_plist, &helper_icns, &helper_code_resources] {
+            let file_meta = fs::symlink_metadata(file).ok()?;
+            if file_meta.file_type().is_symlink()
+                || !file_meta.is_file()
+                || !(file_meta.uid() == expected_euid || file_meta.uid() == 0)
+                || file_meta.permissions().mode() & 0o022 != 0
+            {
+                return None;
+            }
         }
         let bin_meta = fs::symlink_metadata(&helper_bin).ok()?;
         if bin_meta.file_type().is_symlink()
@@ -1835,36 +1939,238 @@ mod platform {
         Some(helper_bin)
     }
 
-    /// Probes whether the current executable runs inside a signed macOS `.app` bundle carrying
-    /// `../Helpers/Coyote Vault Auth.app/Contents/MacOS/Coyote Vault`.
-    ///
-    /// # Arguments
-    /// * None.
-    ///
-    /// # Returns
-    /// `Some(PathBuf)` when a trusted bundled Touch ID helper is present; `None` for standalone CLI/daemon installs.
-    fn bundled_helper() -> Option<PathBuf> {
-        let euid = crate::archive_worker::current_unix_euid()?;
-        let current_exe = std::env::current_exe().ok()?;
-        let resolved_exe = fs::canonicalize(current_exe).ok()?;
-        resolve_bundled_helper_from_exe_path(&resolved_exe, euid)
+    /// Snapshot of `(dev, ino, len, mtime, ctime)` metadata identifying an immutable verified file
+    /// inside a signed macOS `.app` bundle.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct UnixFileStamp {
+        dev: u64,
+        ino: u64,
+        len: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
     }
 
-    /// Selects the bundled Developer ID-signed Touch ID helper inside `Coyote Vault.app` when
-    /// running from an `.app` bundle, falling back to `ensure_helper(state_dir)` for standalone
-    /// tarball/Cargo installs.
+    /// Captures a `UnixFileStamp` via `symlink_metadata`, rejecting symbolic links and requiring a
+    /// regular file (`expect_dir = false`) or directory (`expect_dir = true`).
     ///
     /// # Arguments
-    /// * `state_dir` - Daemon private state root directory used only for standalone fallback staging.
+    /// * `path` - File or directory path inside the bundle to inspect.
+    /// * `expect_dir` - `true` when `path` must be a directory; `false` when it must be a regular file.
     ///
     /// # Returns
-    /// `Ok(PathBuf)` to the verified Touch ID helper executable, or `Err(VaultError)` on fallback failure.
-    fn resolve_touchid_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
-        if let Some(bundled) = bundled_helper() {
-            Ok(bundled)
+    /// `Some(UnixFileStamp)` when `path` matches the expected non-symlink entry type; `None` otherwise.
+    fn capture_unix_entry_stamp(path: &Path, expect_dir: bool) -> Option<UnixFileStamp> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink()
+            || (expect_dir != meta.is_dir())
+            || (!expect_dir && !meta.is_file())
+        {
+            return None;
+        }
+        Some(UnixFileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+
+    /// Cached inode and timestamp evidence for a `codesign`-verified bundled Touch ID helper and
+    /// its sealed resource directories.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct VerifiedBundledHelperStamp {
+        exe_path: PathBuf,
+        helper_bin: PathBuf,
+        exe_stamp: UnixFileStamp,
+        bin_stamp: UnixFileStamp,
+        plist_stamp: UnixFileStamp,
+        icns_stamp: UnixFileStamp,
+        code_resources_stamp: UnixFileStamp,
+        contents_dir_stamp: UnixFileStamp,
+        macos_dir_stamp: UnixFileStamp,
+        resources_dir_stamp: UnixFileStamp,
+        sig_dir_stamp: UnixFileStamp,
+    }
+
+    /// Process-local cache avoiding redundant `/usr/bin/codesign` subprocess spawns while the
+    /// verified `.app` bundle's executables, `Info.plist`, and `CodeResources` remain unchanged.
+    static VERIFIED_BUNDLED_HELPER_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<VerifiedBundledHelperStamp>>,
+    > = std::sync::OnceLock::new();
+
+    /// Queries `/usr/bin/codesign -dv <target>` under `PROBE_TIMEOUT` and extracts any Apple
+    /// Developer `TeamIdentifier` (`None` for ad-hoc signatures).
+    ///
+    /// # Arguments
+    /// * `target` - Mach-O executable or `.app` bundle path to inspect.
+    ///
+    /// # Returns
+    /// `Ok(Option<String>)` when `codesign -dv` succeeds, or `Err(VaultError::AuthenticationFailed)`
+    /// if `target` is unsigned or `codesign` fails.
+    fn query_codesign_team_identifier(target: &Path) -> Result<Option<String>, VaultError> {
+        let mut cmd = Command::new("/usr/bin/codesign");
+        cmd.arg("-dv").arg("--").arg(target);
+        let output = run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT)
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if !output.status.success() {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(super::parse_codesign_team_identifier(&output.stderr)
+            .or_else(|| super::parse_codesign_team_identifier(&output.stdout)))
+    }
+
+    /// Verifies directory/file ownership and permissions, `/usr/bin/codesign --verify --deep --strict`
+    /// cryptographic signature integrity, and `TeamIdentifier` parity between `exe_path` and its
+    /// sibling `Contents/Helpers/Coyote Vault Auth.app` bundle.
+    ///
+    /// # Arguments
+    /// * `exe_path` - Canonical path of the running `coyoted` executable inside `Contents/MacOS`.
+    /// * `expected_euid` - Effective Unix UID of the current process.
+    ///
+    /// # Returns
+    /// `Ok(PathBuf)` to the verified helper Mach-O executable, or
+    /// `Err(VaultError::AuthenticationFailed)` if missing, mis-permissioned, tampered, or signed
+    /// under a mismatched `TeamIdentifier`.
+    pub(super) fn verify_bundled_helper_for_exe(
+        exe_path: &Path,
+        expected_euid: u32,
+    ) -> Result<PathBuf, VaultError> {
+        let helper_bin = resolve_bundled_helper_from_exe_path(exe_path, expected_euid)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let helper_macos = helper_bin
+            .parent()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let helper_contents = helper_macos
+            .parent()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let helper_app = helper_contents
+            .parent()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let helper_resources = helper_contents.join("Resources");
+        let helper_sig_dir = helper_contents.join("_CodeSignature");
+        let helper_plist = helper_contents.join("Info.plist");
+        let helper_icns = helper_resources.join("AppIcon.icns");
+        let helper_code_resources = helper_sig_dir.join("CodeResources");
+
+        let candidate_stamp = VerifiedBundledHelperStamp {
+            exe_path: exe_path.to_path_buf(),
+            helper_bin: helper_bin.clone(),
+            exe_stamp: capture_unix_entry_stamp(exe_path, false)
+                .ok_or(VaultError::AuthenticationFailed)?,
+            bin_stamp: capture_unix_entry_stamp(&helper_bin, false)
+                .ok_or(VaultError::AuthenticationFailed)?,
+            plist_stamp: capture_unix_entry_stamp(&helper_plist, false)
+                .ok_or(VaultError::AuthenticationFailed)?,
+            icns_stamp: capture_unix_entry_stamp(&helper_icns, false)
+                .ok_or(VaultError::AuthenticationFailed)?,
+            code_resources_stamp: capture_unix_entry_stamp(&helper_code_resources, false)
+                .ok_or(VaultError::AuthenticationFailed)?,
+            contents_dir_stamp: capture_unix_entry_stamp(helper_contents, true)
+                .ok_or(VaultError::AuthenticationFailed)?,
+            macos_dir_stamp: capture_unix_entry_stamp(helper_macos, true)
+                .ok_or(VaultError::AuthenticationFailed)?,
+            resources_dir_stamp: capture_unix_entry_stamp(&helper_resources, true)
+                .ok_or(VaultError::AuthenticationFailed)?,
+            sig_dir_stamp: capture_unix_entry_stamp(&helper_sig_dir, true)
+                .ok_or(VaultError::AuthenticationFailed)?,
+        };
+
+        let cache = VERIFIED_BUNDLED_HELPER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if cache
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.as_ref() == Some(&candidate_stamp))
+        {
+            return Ok(helper_bin);
+        }
+
+        let mut verify_exe_cmd = Command::new("/usr/bin/codesign");
+        verify_exe_cmd
+            .args(["--verify", "--strict", "--"])
+            .arg(exe_path);
+        let verify_exe_out = run_command_with_timeout(&mut verify_exe_cmd, None, PROBE_TIMEOUT)
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if !verify_exe_out.status.success() {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = None;
+            }
+            return Err(VaultError::AuthenticationFailed);
+        }
+
+        let mut verify_cmd = Command::new("/usr/bin/codesign");
+        verify_cmd
+            .args(["--verify", "--deep", "--strict", "--"])
+            .arg(helper_app);
+        let verify_out = run_command_with_timeout(&mut verify_cmd, None, PROBE_TIMEOUT)
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if !verify_out.status.success() {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = None;
+            }
+            return Err(VaultError::AuthenticationFailed);
+        }
+
+        let exe_team = query_codesign_team_identifier(exe_path)?;
+        let helper_team = query_codesign_team_identifier(helper_app)?;
+        if exe_team != helper_team {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = None;
+            }
+            return Err(VaultError::AuthenticationFailed);
+        }
+
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(candidate_stamp);
+        }
+        Ok(helper_bin)
+    }
+
+    /// Selects and `codesign`-verifies `Contents/Helpers/Coyote Vault Auth.app` whenever `exe_path`
+    /// runs inside a macOS `.app` bundle (failing closed without falling back if missing or tampered),
+    /// and uses `ensure_helper(state_dir)` strictly for standalone non-bundle binaries.
+    ///
+    /// # Arguments
+    /// * `exe_path` - Canonical path of the running `coyoted` executable.
+    /// * `expected_euid` - Effective Unix UID of the current process.
+    /// * `state_dir` - Daemon private state root directory used only for standalone non-bundle installs.
+    ///
+    /// # Returns
+    /// `Ok(PathBuf)` to the verified Touch ID helper executable, or `Err(VaultError)` if bundle
+    /// verification or standalone fallback staging fails.
+    pub(super) fn resolve_touchid_helper_for_exe(
+        exe_path: &Path,
+        expected_euid: u32,
+        state_dir: &Path,
+    ) -> Result<PathBuf, VaultError> {
+        if enclosing_macos_app_bundle(exe_path).is_some() {
+            verify_bundled_helper_for_exe(exe_path, expected_euid)
         } else {
             ensure_helper(state_dir)
         }
+    }
+
+    /// Resolves `std::env::current_exe()` and selects either the `codesign`-verified bundled Touch ID
+    /// helper (when running inside an `.app` bundle) or the SHA-384-verified standalone helper in
+    /// `state_dir/macos-auth/`.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory used only for standalone installs.
+    ///
+    /// # Returns
+    /// `Ok(PathBuf)` to the verified Touch ID helper executable, or `Err(VaultError)` on verification failure.
+    fn resolve_touchid_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
+        let euid =
+            crate::archive_worker::current_unix_euid().ok_or(VaultError::AuthenticationFailed)?;
+        let current_exe = std::env::current_exe().map_err(|_| VaultError::AuthenticationFailed)?;
+        let resolved_exe =
+            fs::canonicalize(current_exe).map_err(|_| VaultError::AuthenticationFailed)?;
+        resolve_touchid_helper_for_exe(&resolved_exe, euid, state_dir)
     }
 
     /// Returns `"macos-touch-id"` as the macOS biometric backend identifier.
@@ -2766,8 +3072,9 @@ mod tests {
         let production = source.split("#[cfg(test)]").next().unwrap();
         assert!(production.contains("cleaned.trim_end_matches('.')"));
         assert!(!production.contains("Coyote Vault is trying to"));
-        let runtime_signing = ["/usr/bin/", "code", "sign"].concat();
-        assert!(!production.contains(&runtime_signing));
+        assert!(!production.contains("--sign"));
+        assert!(production.contains("--verify"));
+        assert!(production.contains("--strict"));
         let retired = ["/usr/bin/", "osa", "script"].concat();
         assert!(!source.contains(&retired));
         // Unregister the temporary test bundle from LaunchServices so it never lingers in the Apps launcher.
@@ -2846,6 +3153,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zone1_private_file_rejects_non_acl_volume_while_zone3_external_file_allows_exfat_codes() {
+        for exfat_code in [Some(1), Some(50)] {
+            assert!(
+                !super::should_tolerate_windows_icacls_exit_code(exfat_code, false),
+                "Zone-1 machine-local private state must reject non-ACL volume exit code {exfat_code:?}"
+            );
+            assert!(
+                super::should_tolerate_windows_icacls_exit_code(exfat_code, true),
+                "Zone-3 external user file write must tolerate FAT32/exFAT exit code {exfat_code:?}"
+            );
+        }
+        for ntfs_failure in [
+            Some(0),
+            Some(2),
+            Some(3),
+            Some(5),
+            Some(32),
+            Some(87),
+            Some(1332),
+            None,
+        ] {
+            assert!(
+                !super::should_tolerate_windows_icacls_exit_code(ntfs_failure, false),
+                "Zone-1 must fail closed on code {ntfs_failure:?}"
+            );
+            assert!(
+                !super::should_tolerate_windows_icacls_exit_code(ntfs_failure, true),
+                "Zone-3 must still fail closed on NTFS error/status code {ntfs_failure:?}"
+            );
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let zone1_path = temp.path().join("zone1-state.auth");
+        let zone3_path = temp.path().join("zone3-export.pub");
+        super::create_new_private_file_sync(&zone1_path, b"zone1-secret").unwrap();
+        super::create_new_external_user_file_sync(&zone3_path, b"zone3-public").unwrap();
+        assert_eq!(std::fs::read(&zone1_path).unwrap(), b"zone1-secret");
+        assert_eq!(std::fs::read(&zone3_path).unwrap(), b"zone3-public");
+        assert!(super::create_new_private_file_sync(&zone1_path, b"dup").is_err());
+        assert!(super::create_new_external_user_file_sync(&zone3_path, b"dup").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&zone1_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&zone3_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn parses_codesign_team_identifier_strictly() {
+        let dev_id_stderr = b"Executable=/Applications/Coyote Vault.app/Contents/MacOS/coyoted\nIdentifier=com.coyotevault.coyoted\nTeamIdentifier=9A8B7C6D5E\n";
+        assert_eq!(
+            super::parse_codesign_team_identifier(dev_id_stderr),
+            Some("9A8B7C6D5E".to_owned())
+        );
+        let adhoc_stderr = b"Executable=/tmp/Coyote Vault.app/Contents/MacOS/coyoted\nSignature=adhoc\nTeamIdentifier=not set\n";
+        assert_eq!(super::parse_codesign_team_identifier(adhoc_stderr), None);
+        assert_eq!(
+            super::parse_codesign_team_identifier(b"TeamIdentifier=   \n"),
+            None
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn resolves_bundled_macos_touchid_helper_and_rejects_writable_or_symlinked_bundles() {
@@ -2856,44 +3241,101 @@ mod tests {
         assert!(plist.contains("<key>LSUIElement</key><true/>"));
 
         let temp = tempfile::TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
         let outer_app = temp.path().join("Coyote Vault.app");
         let macos_dir = outer_app.join("Contents/MacOS");
-        let helper_macos = outer_app.join("Contents/Helpers/Coyote Vault Auth.app/Contents/MacOS");
+        let helper_app = outer_app.join("Contents/Helpers/Coyote Vault Auth.app");
+        let helper_contents = helper_app.join("Contents");
+        let helper_macos = helper_contents.join("MacOS");
+        let helper_resources = helper_contents.join("Resources");
+        let helper_sig_dir = helper_contents.join("_CodeSignature");
         std::fs::create_dir_all(&macos_dir).unwrap();
         std::fs::create_dir_all(&helper_macos).unwrap();
+        std::fs::create_dir_all(&helper_resources).unwrap();
+        std::fs::create_dir_all(&helper_sig_dir).unwrap();
 
         let fake_daemon = macos_dir.join("coyoted");
-        let helper_plist =
-            outer_app.join("Contents/Helpers/Coyote Vault Auth.app/Contents/Info.plist");
+        let helper_plist = helper_contents.join("Info.plist");
+        let helper_icns = helper_resources.join("AppIcon.icns");
+        let helper_code_resources = helper_sig_dir.join("CodeResources");
         let helper_bin = helper_macos.join("Coyote Vault");
-        std::fs::write(&fake_daemon, b"daemon").unwrap();
+        // Use valid Mach-O bytes so `/usr/bin/codesign --force --sign -` can sign both binaries.
+        std::fs::write(&fake_daemon, super::platform::HELPER_MACHO).unwrap();
         std::fs::write(&helper_plist, super::platform::HELPER_PLIST).unwrap();
+        std::fs::write(&helper_icns, super::platform::HELPER_ICNS).unwrap();
+        std::fs::write(
+            &helper_code_resources,
+            super::platform::HELPER_CODE_RESOURCES,
+        )
+        .unwrap();
         std::fs::write(&helper_bin, super::platform::HELPER_MACHO).unwrap();
         for dir in [
             &outer_app,
             &outer_app.join("Contents"),
             &macos_dir,
             &outer_app.join("Contents/Helpers"),
-            &outer_app.join("Contents/Helpers/Coyote Vault Auth.app"),
-            &outer_app.join("Contents/Helpers/Coyote Vault Auth.app/Contents"),
+            &helper_app,
+            &helper_contents,
             &helper_macos,
+            &helper_resources,
+            &helper_sig_dir,
         ] {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::fs::set_permissions(&fake_daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&helper_plist, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&helper_icns, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(
+            &helper_code_resources,
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
         std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&helper_app)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&fake_daemon)
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let euid = crate::archive_worker::current_unix_euid().unwrap();
         assert_eq!(
             super::platform::resolve_bundled_helper_from_exe_path(&fake_daemon, euid),
             Some(helper_bin.clone())
         );
+        assert_eq!(
+            super::platform::resolve_touchid_helper_for_exe(&fake_daemon, euid, &state_dir)
+                .unwrap(),
+            helper_bin
+        );
+        // Second call hits the verified inode/timestamp cache cleanly.
+        assert_eq!(
+            super::platform::resolve_touchid_helper_for_exe(&fake_daemon, euid, &state_dir)
+                .unwrap(),
+            helper_bin
+        );
 
-        // Group-writable helper executable must be rejected.
+        // Group-writable helper executable must fail closed without falling back to `state_dir`.
         std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o775)).unwrap();
         assert_eq!(
             super::platform::resolve_bundled_helper_from_exe_path(&fake_daemon, euid),
             None
+        );
+        assert!(
+            super::platform::resolve_touchid_helper_for_exe(&fake_daemon, euid, &state_dir)
+                .is_err()
         );
         std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -2904,6 +3346,21 @@ mod tests {
                 euid.wrapping_add(1)
             ),
             None
+        );
+
+        // Post-sign tampering of `Info.plist` must invalidate the cached stamp, fail
+        // `codesign --verify --deep --strict`, and refuse fallback to `state_dir/macos-auth`.
+        let mut tampered_plist = super::platform::HELPER_PLIST.to_vec();
+        tampered_plist.push(b'\n');
+        std::fs::write(&helper_plist, tampered_plist).unwrap();
+        assert!(
+            super::platform::resolve_touchid_helper_for_exe(&fake_daemon, euid, &state_dir)
+                .is_err(),
+            "tampered bundled Touch ID helper must fail closed instead of falling back to state_dir"
+        );
+        assert!(
+            !state_dir.join("macos-auth").exists(),
+            "bundled .app execution must never fall back to staging macos-auth on tamper failure"
         );
     }
 }

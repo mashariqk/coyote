@@ -9309,3 +9309,76 @@ fn shared_folder_tombstone_merge_prunes_orphaned_breach_cache_entry() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn warm_manifest_reads_do_not_fetch_oversized_slots_manifest_blob() -> Result<(), VaultError> {
+    use coyote_vault_core::{
+        failpoints::install_db_header_blob_read_counter, lookout::PersistedBreachEntry,
+    };
+
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let vault_path = dir.path().join("warm-header-stamp.vault");
+    let key_factor = test_device_key(b"warm-header-stamp-device-key");
+    let pw = SecretString::from("correct horse battery staple".to_owned());
+
+    let mut vault = Vault::init_with_enrollment(
+        &vault_path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &pw,
+            keyfile_factor: &key_factor,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+
+    // Seed a multi-overflow-page `SlotsManifest` containing 10,000 persisted breach entries.
+    let mut entries = Vec::with_capacity(10_000);
+    for idx in 0_u128..10_000 {
+        let uuid = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0000 | (idx + 1));
+        entries.push(PersistedBreachEntry {
+            item_id: uuid,
+            password_hmac_tag: Some([0x33; 32]),
+            email_hmac_tag: Some([0x44; 32]),
+            checked_at_unix: 1_700_800_000,
+            pwned_count: if idx < 2 { 19 } else { 0 },
+            site_breach_names: if idx == 0 {
+                vec!["ExampleBreach".to_owned()]
+            } else {
+                Vec::new()
+            },
+            account_breach_names: Vec::new(),
+        });
+    }
+    vault.persist_breach_audit_cache(1_700_800_000, entries)?;
+
+    // Install path-scoped full `vault_header` BLOB read counter: warm manifest reads and
+    // same-connection transactions must probe only inline salt/nonce stamps (`0` full BLOB reads!).
+    let blob_counter = install_db_header_blob_read_counter(vault_path.clone());
+    for _ in 0..20 {
+        let (is_empty, last_at, _epoch) = vault.breach_cache_meta()?;
+        assert!(!is_empty);
+        assert_eq!(last_at, Some(1_700_800_000));
+        let positive_count = vault.project_with_security_state(|sec| {
+            Ok(sec
+                .breach_cache
+                .iter()
+                .filter(|entry| entry.has_positive_finding())
+                .count())
+        })?;
+        assert_eq!(positive_count, 2);
+        let _pending = vault.has_pending_outbound_sync()?;
+        let _status = vault.sync_status()?;
+        let _deltas = vault.sync_applied_delta_count()?;
+        let _rot = vault.pending_recovery_rotation()?;
+    }
+    let _preauth_id = Vault::inspect_preauth_identity_commitment(&vault_path)?;
+    let _added = vault.add_item(&record("Warm Stamp Write", "u@example.com", "pw-secret"))?;
+    let _pending_after = vault.has_pending_outbound_sync()?;
+    assert_eq!(
+        blob_counter.reads(),
+        0,
+        "warm SlotsManifest reads, sync probes, preauth identity inspection, and transactions must probe inline header stamps with 0 full BLOB reads"
+    );
+    Ok(())
+}

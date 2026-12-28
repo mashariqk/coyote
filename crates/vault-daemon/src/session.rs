@@ -1260,6 +1260,7 @@ pub struct VaultActivityNotifier {
 struct ActivityState {
     unlocked: bool,
     seq: u64,
+    vault_generation: u64,
     locked_by_harvest_guard: bool,
     recent_secret_targets_in_window: u8,
     shutdown: bool,
@@ -1277,6 +1278,7 @@ impl ActivityState {
         ActivitySnapshotView {
             unlocked: self.unlocked,
             seq: self.seq,
+            vault_generation: self.vault_generation,
             locked_by_harvest_guard: self.locked_by_harvest_guard,
             recent_secret_targets_in_window: if self.unlocked {
                 self.recent_secret_targets_in_window
@@ -1398,6 +1400,23 @@ impl VaultActivityNotifier {
         }
     }
 
+    /// Records the latest monotonic `vault_generation` and wakes any `WatchVaultActivity` callers
+    /// subscribed via `since_vault_generation` without incrementing the secret-read `seq` counter.
+    ///
+    /// # Arguments
+    /// * `vault_generation` - Updated monotonic daemon `vault_generation` counter.
+    ///
+    /// # Returns
+    /// * `()` after updating `vault_generation` and broadcasting to condition-variable waiters.
+    pub fn notify_mutation(&self, vault_generation: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            if vault_generation > guard.vault_generation {
+                guard.vault_generation = vault_generation;
+            }
+            self.cv.notify_all();
+        }
+    }
+
     /// Refreshes `recent_secret_targets_in_window` after sliding-window pruning without incrementing `seq`.
     ///
     /// # Arguments
@@ -1477,10 +1496,12 @@ impl VaultActivityNotifier {
     }
 
     /// Parks the calling thread (without holding `Session`'s mutex) until `unlocked != known_unlocked`,
-    /// `seq != since_seq`, `locked_by_harvest_guard` triggers, shutdown begins, or `timeout` elapses.
+    /// `seq != since_seq`, `vault_generation != since_vault_generation` (when subscribed),
+    /// `locked_by_harvest_guard` triggers, shutdown begins, or `timeout` elapses.
     ///
     /// # Arguments
-    /// * `since_seq` - Last activity sequence number observed by the polling client.
+    /// * `since_seq` - Last secret-read sequence number observed by the polling client.
+    /// * `since_vault_generation` - Optional last `vault_generation` observed by a mutation-watching client.
     /// * `known_unlocked` - Last `unlocked` boolean observed by the polling client.
     /// * `timeout` - Maximum duration to block before returning the current snapshot.
     ///
@@ -1489,6 +1510,7 @@ impl VaultActivityNotifier {
     pub fn wait_for_change(
         &self,
         since_seq: u64,
+        since_vault_generation: Option<u64>,
         known_unlocked: bool,
         timeout: Duration,
     ) -> ActivitySnapshotView {
@@ -1499,6 +1521,7 @@ impl VaultActivityNotifier {
             st.shutdown
                 || st.unlocked != known_unlocked
                 || st.seq != since_seq
+                || since_vault_generation.is_some_and(|known_gen| st.vault_generation != known_gen)
                 || (!known_unlocked && st.locked_by_harvest_guard && since_seq != 0)
         };
         if has_change(&guard) || timeout.is_zero() {
@@ -4094,25 +4117,97 @@ impl Session {
                 findings: cached.findings.clone(),
             });
         }
-        let candidates = vault.collect_breach_audit_candidates()?;
-        let security_state = vault.security_state()?;
-        let view = crate::integrations::project_breach_findings(
-            &candidates,
-            &security_state.breach_cache,
-            security_state.last_breach_audit_at_unix,
-            progress,
-        );
-        *breach_projection = Some(Box::new(CachedBreachProjection {
-            items_mutation_epoch: items_epoch,
-            breach_cache_mutation_epoch: breach_epoch,
-            sqlite_data_version: dv,
-            last_breach_audit_at_unix: security_state.last_breach_audit_at_unix,
-            compromised_passwords: view.compromised_passwords,
-            breached_sites: view.breached_sites,
-            breached_accounts: view.breached_accounts,
-            findings: view.findings.clone(),
-        }));
-        Ok(view)
+        const TARGETED_BREACH_PROJECTION_MAX_IDS: usize = 4_096;
+
+        // Extract positive findings and release `manifest_cache`'s `RefCell` borrow BEFORE calling
+        // any `Vault` methods (`collect_breach_candidates_for_ids` -> `ensure_pool_verified`).
+        let (checked_at_unix, positive_entries) =
+            vault.project_with_security_state(|security_state| {
+                let positives: Vec<coyote_vault_core::lookout::PersistedBreachEntry> =
+                    security_state
+                        .breach_cache
+                        .iter()
+                        .filter(|entry| entry.has_positive_finding())
+                        .cloned()
+                        .collect();
+                Ok((security_state.last_breach_audit_at_unix, positives))
+            })?;
+
+        if positive_entries.is_empty() {
+            let (running, mut phase, completed_steps, total_steps, error_message) = progress;
+            if !running
+                && phase == crate::protocol::BreachAuditPhase::Idle
+                && checked_at_unix.is_some()
+            {
+                phase = crate::protocol::BreachAuditPhase::Completed;
+            }
+            let view = crate::protocol::BreachAuditStatusView {
+                running,
+                phase,
+                completed_steps,
+                total_steps,
+                checked_at_unix,
+                compromised_passwords: 0,
+                breached_sites: 0,
+                breached_accounts: 0,
+                error_message,
+                findings: Vec::new(),
+            };
+            *breach_projection = Some(Box::new(CachedBreachProjection {
+                items_mutation_epoch: items_epoch,
+                breach_cache_mutation_epoch: breach_epoch,
+                sqlite_data_version: dv,
+                last_breach_audit_at_unix: view.checked_at_unix,
+                compromised_passwords: 0,
+                breached_sites: 0,
+                breached_accounts: 0,
+                findings: Vec::new(),
+            }));
+            return Ok(view);
+        }
+
+        let positive_ids: Vec<Uuid> = positive_entries.iter().map(|entry| entry.item_id).collect();
+        let candidates = if positive_ids.len() <= TARGETED_BREACH_PROJECTION_MAX_IDS {
+            vault.collect_breach_candidates_for_ids(&positive_ids)?
+        } else {
+            vault.collect_breach_audit_candidates()?
+        };
+
+        let post_items_epoch = vault.items_mutation_epoch();
+        let post_dv = vault.current_sqlite_data_version()?;
+        let (_, post_last_checked, post_breach_epoch) = vault.breach_cache_meta()?;
+        if post_items_epoch == items_epoch
+            && post_dv == dv
+            && post_breach_epoch == breach_epoch
+            && post_last_checked == checked_at_unix
+        {
+            let view = crate::integrations::project_breach_findings(
+                &candidates,
+                &positive_entries,
+                checked_at_unix,
+                progress,
+            );
+            *breach_projection = Some(Box::new(CachedBreachProjection {
+                items_mutation_epoch: items_epoch,
+                breach_cache_mutation_epoch: breach_epoch,
+                sqlite_data_version: dv,
+                last_breach_audit_at_unix: view.checked_at_unix,
+                compromised_passwords: view.compromised_passwords,
+                breached_sites: view.breached_sites,
+                breached_accounts: view.breached_accounts,
+                findings: view.findings.clone(),
+            }));
+            Ok(view)
+        } else {
+            vault.project_with_security_state(|security_state| {
+                Ok(crate::integrations::project_breach_findings(
+                    &candidates,
+                    &security_state.breach_cache,
+                    security_state.last_breach_audit_at_unix,
+                    progress,
+                ))
+            })
+        }
     }
 
     /// Checks whether an external SQLite writer (such as a standalone `coyote` CLI process) committed
@@ -4200,47 +4295,6 @@ impl Session {
                 }
             }
         }
-    }
-
-    /// Resolves an item's shared-folder UUID (`Option<Uuid>`) without decrypting full secret
-    /// fields: checks a fresh [`crate::summary_index::VaultSummaryIndex`] in `O(1)` RAM first
-    /// (`0` SQLite decrypts), falling back to `Vault::get_item_summary` when the index is cold.
-    ///
-    /// # Arguments
-    /// * `now` - Current monotonic [`Instant`].
-    /// * `id` - Target item UUID whose `folder_id` is needed for shared-folder routing.
-    ///
-    /// # Returns
-    /// * `Ok(Option<Uuid>)` with the item's `folder_id` (or `None` if personal/missing), or `Err(VaultError::AuthenticationFailed)` when locked.
-    pub(crate) fn lookup_item_folder_id(
-        &mut self,
-        now: Instant,
-        id: &Uuid,
-    ) -> Result<Option<Uuid>, VaultError> {
-        self.enforce_timeouts(now);
-        let State::Unlocked {
-            vault,
-            summary_index,
-            ..
-        } = &mut self.state
-        else {
-            return Err(VaultError::AuthenticationFailed);
-        };
-        let epoch = vault.items_mutation_epoch();
-        let dv = vault.current_sqlite_data_version()?;
-        let folder_id = if let Some(index) = summary_index
-            .as_deref()
-            .filter(|index| index.is_fresh(epoch, dv))
-        {
-            index.get_folder_id(id).flatten()
-        } else {
-            vault
-                .get_item_summary(id)
-                .ok()
-                .and_then(|summary| summary.folder_id)
-        };
-        self.touch(now);
-        Ok(folder_id)
     }
 
     /// Incrementally upserts a pre-projected [`coyote_vault_core::storage::ItemSummary`] into the

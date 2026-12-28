@@ -376,9 +376,9 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
             "wrapped_identity_seed",
             "slots_manifest_salt",
             "slots_manifest_nonce",
-            "wrapped_slots_manifest",
             "blocks_manifest_salt",
             "blocks_manifest_nonce",
+            "wrapped_slots_manifest",
             "wrapped_blocks_manifest",
         ]
     );
@@ -1449,8 +1449,34 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
     );
     assert!(
         tauri_lib.contains("fn authorize_reveal_target_path(")
+            && tauri_lib.contains("fn clear_approved_reveal_paths(")
             && !tauri_lib.contains("raw_arg(format!(\"/select,"),
-        "src-tauri/src/lib.rs must authorize reveal_in_folder paths and avoid Windows raw_arg quote stripping"
+        "src-tauri/src/lib.rs must authorize reveal_in_folder paths, clear session reveal capabilities on lock/switch, and avoid Windows raw_arg quote stripping"
+    );
+
+    // Enforce ADR-030 persisted CloudSyncState shared-folder dirty queues, O(|compromised|)
+    // breach projection + inline header stamps, Zone-1 vs Zone-3 DACL split, and bundled helper codesign.
+    let core_sync_bin =
+        fs::read_to_string(root.join("crates/vault-core/src/sync/binary.rs")).unwrap();
+    assert!(
+        core_sync_bin.contains("pub dirty_shared_records:")
+            && core_sync_bin.contains("pub full_shared_checkpoint_folders:")
+            && core_storage.contains("pub fn collect_breach_candidates_for_ids(")
+            && core_storage.contains("fn read_verified_header_manifest_stamps(")
+            && core_storage.contains("fn read_header_manifest_stamps("),
+        "vault-core must persist shared-folder dirty queues in CloudSyncState, expose O(|compromised|) breach candidate lookups, and probe inline vault_header stamps without reading overflow BLOBs"
+    );
+    let daemon_ipc = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
+    let cli_main = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
+    assert!(
+        daemon_biometrics.contains("pub fn create_new_external_user_file_sync(")
+            && daemon_biometrics.contains("pub fn should_tolerate_windows_icacls_exit_code(")
+            && daemon_biometrics.contains("fn verify_bundled_helper_for_exe(")
+            && cli_main.contains("create_new_external_user_file_sync(")
+            && tauri_lib.contains("create_new_external_user_file_sync(")
+            && daemon_ipc.contains("fn bump_vault_generation(")
+            && !daemon_ipc.contains("dirty_shared_folders"),
+        "daemon/CLI/Tauri must separate Zone-1 vs Zone-3 file creation, verify bundled macOS helper codesign + TeamIdentifier, wake WatchVaultActivity via bump_vault_generation, and avoid ephemeral dirty_shared_folders RAM state"
     );
 }
 

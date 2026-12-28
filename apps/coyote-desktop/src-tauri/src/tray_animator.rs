@@ -689,6 +689,7 @@ pub fn spawn_tray_activity_monitor(
                 let current_rpc_seq = *rpc_seq;
                 let req = DaemonRequest::WatchVaultActivity {
                     since_seq,
+                    since_vault_generation: None,
                     known_unlocked,
                     timeout_ms: 20_000,
                 };
@@ -737,6 +738,7 @@ pub fn spawn_tray_activity_monitor(
                         if known_unlocked {
                             watch_state.scrub_active_clipboard();
                             set_active_keyfile(&watch_state, None);
+                            watch_state.clear_approved_reveal_paths();
                             hide_auxiliary_windows(&watch_app, true);
                             if activity.locked_by_harvest_guard {
                                 let _ = watch_app.emit("coyote-harvest-locked", ());

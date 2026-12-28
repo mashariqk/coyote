@@ -1303,19 +1303,6 @@ impl VaultSummaryIndex {
         out
     }
 
-    /// Looks up the shared-folder UUID (`Option<Uuid>`) for `id` in `O(1)` without touching SQLite.
-    ///
-    /// # Arguments
-    /// * `id` - Target item UUID to inspect.
-    ///
-    /// # Returns
-    /// * `Some(folder_id)` when `id` is present in the hydrated index, or `None` if `id` is absent.
-    pub(crate) fn get_folder_id(&self, id: &Uuid) -> Option<Option<Uuid>> {
-        let &idx = self.index_by_id.get(id)?;
-        let entry = self.entries.get(idx)?;
-        Some(entry.summary.folder_id)
-    }
-
     /// Reports whether an incremental sort permutation cache is currently populated.
     ///
     /// # Arguments

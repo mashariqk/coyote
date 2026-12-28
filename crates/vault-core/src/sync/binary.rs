@@ -704,6 +704,7 @@ const MAX_PACKED_UUID_SET_BYTES: usize = MAX_CHECKPOINT_RECORDS * 16;
 const MAX_PACKED_ID16_SET_BYTES: usize = MAX_APPLIED_OP_IDS * 16;
 const MAX_PACKED_CHANNEL_CHAFF_CHANNELS: usize = 256;
 const MAX_PACKED_CHANNEL_CHAFF_BYTES: usize = 512 * 16;
+const MAX_PACKED_SHARED_DIRTY_FOLDERS: usize = 4_096;
 const MAX_PACKED_FILE_BLOBS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PACKED_BLOBS_PER_FILE: usize = 256;
 
@@ -1000,6 +1001,102 @@ mod packed_file_blob_map {
     }
 }
 
+mod packed_uuid_set_map {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    /// Serializes a per-shared-folder map of dirty record [`Uuid`] sets using packed 16-byte Base64 values.
+    ///
+    /// # Arguments
+    /// * `value` - Map from shared-folder [`Uuid`] to non-empty `BTreeSet<Uuid>` dirty record sets.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized map of folder [`Uuid`] keys to unpadded Base64 UUID sets, or `S::Error`.
+    pub fn serialize<S>(
+        value: &BTreeMap<Uuid, BTreeSet<Uuid>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let non_empty_count = value.values().filter(|ids| !ids.is_empty()).count();
+        let mut map = serializer.serialize_map(Some(non_empty_count))?;
+        for (folder_id, ids) in value {
+            if ids.is_empty() {
+                continue;
+            }
+            let mut raw = Zeroizing::new(Vec::with_capacity(ids.len().saturating_mul(16)));
+            for id in ids {
+                raw.extend_from_slice(id.as_bytes());
+            }
+            let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(raw.as_slice()));
+            map.serialize_entry(folder_id, encoded.as_str())?;
+        }
+        map.end()
+    }
+
+    /// Deserializes a bounded per-shared-folder map of packed Base64 16-byte record [`Uuid`] sets.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// Reconstructed `BTreeMap<Uuid, BTreeSet<Uuid>>`, or `D::Error` if folder count, cumulative
+    /// record count, Base64 syntax, 16-byte alignment, non-emptiness, or UUID uniqueness fails.
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<Uuid, BTreeSet<Uuid>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded_map = BTreeMap::<Uuid, String>::deserialize(deserializer)?;
+        if encoded_map.len() > super::MAX_PACKED_SHARED_DIRTY_FOLDERS {
+            return Err(serde::de::Error::custom("too many dirty shared folders"));
+        }
+        let mut total_ids = 0usize;
+        let mut out = BTreeMap::new();
+        for (folder_id, encoded) in encoded_map {
+            if encoded.is_empty() {
+                return Err(serde::de::Error::custom(
+                    "empty dirty shared-folder record set",
+                ));
+            }
+            let decoded =
+                crate::pqc::decode_base64_bounded(&encoded, super::MAX_PACKED_UUID_SET_BYTES)
+                    .map_err(|_| serde::de::Error::custom("invalid packed shared dirty UUIDs"))?;
+            let (chunks, remainder) = decoded.as_chunks::<16>();
+            if !remainder.is_empty() || chunks.is_empty() {
+                return Err(serde::de::Error::custom(
+                    "invalid packed shared dirty UUID length",
+                ));
+            }
+            total_ids = total_ids
+                .checked_add(chunks.len())
+                .ok_or_else(|| serde::de::Error::custom("shared dirty UUID count overflow"))?;
+            if total_ids > super::MAX_CHECKPOINT_RECORDS {
+                return Err(serde::de::Error::custom(
+                    "too many dirty shared-folder records",
+                ));
+            }
+            let mut ids = BTreeSet::new();
+            for chunk in chunks {
+                if !ids.insert(Uuid::from_bytes(*chunk)) {
+                    return Err(serde::de::Error::custom(
+                        "duplicate UUID in packed shared dirty set",
+                    ));
+                }
+            }
+            out.insert(folder_id, ids);
+        }
+        Ok(out)
+    }
+}
+
 /// Durable two-phase recovery-kit rotation state stored inside `DEK`-encrypted [`CloudSyncState`]
 /// until the caller acknowledges receipt of the new `CYQ1` Recovery Kit and the superseded
 /// `<data_dir>/<previous_channel_id>/` directory is purged.
@@ -1056,6 +1153,23 @@ pub struct CloudSyncState {
     /// superseded channel purge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_recovery_rotation: Option<PendingRecoveryRotation>,
+    /// Per-shared-folder dirty record UUIDs (`Real`, `File`, and `Tombstone`) awaiting outbound
+    /// `0x05` shared-folder delta export.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "packed_uuid_set_map"
+    )]
+    pub dirty_shared_records: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    /// Shared-folder UUIDs requiring an outbound `0x06` full checkpoint export (on folder
+    /// creation, invite acceptance, rename, membership/epoch rotation, record departure, or
+    /// peer merge convergence).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        with = "packed_uuid_set"
+    )]
+    pub full_shared_checkpoint_folders: BTreeSet<Uuid>,
 }
 
 impl Zeroize for CloudSyncState {
@@ -1104,6 +1218,8 @@ impl Zeroize for CloudSyncState {
             }
         }
         self.pending_recovery_rotation.zeroize();
+        self.dirty_shared_records.clear();
+        self.full_shared_checkpoint_folders.clear();
     }
 }
 
@@ -1263,6 +1379,28 @@ pub struct SharedSyncObject {
     pub object_ids: Vec<[u8; 16]>,
     pub checkpoint: bool,
     pub bundle: crate::sharing::SharedFolderSyncBundle,
+}
+
+/// Persisted outbound shared-folder sync work item loaded from [`CloudSyncState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSharedFolderPush {
+    pub folder_id: Uuid,
+    pub full_checkpoint: bool,
+    pub dirty_record_ids: BTreeSet<Uuid>,
+}
+
+/// Causal HLC, member-set, and folder-revision receipt captured when exporting a shared-folder
+/// `0x05` delta or `0x06` checkpoint so [`crate::storage::Vault::commit_shared_folder_push`]
+/// clears only records and folder checkpoints that were not modified concurrently mid-push.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedFolderPushReceipt {
+    pub folder_id: Uuid,
+    pub pushed_full_checkpoint: bool,
+    pub folder_revision: u64,
+    pub folder_hlc: HlcTimestamp,
+    pub exported_member_ids: BTreeSet<Uuid>,
+    pub exported_record_hlcs: BTreeMap<Uuid, HlcTimestamp>,
+    pub requested_delta_ids: BTreeSet<Uuid>,
 }
 
 /// Samples a fresh 128-bit random object or group identifier from the OS CSPRNG.
