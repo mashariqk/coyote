@@ -1831,7 +1831,54 @@ enum State {
         harvest_monitor: HarvestMonitor,
         lookout_step_up_verified: bool,
         summary_index: Option<Box<crate::summary_index::VaultSummaryIndex>>,
+        breach_projection: Option<Box<CachedBreachProjection>>,
+        last_observed_sqlite_data_version: i64,
     },
+}
+
+/// Unlocked-only, zeroize-on-drop projection cache avoiding `100,000`-row `vault_items`
+/// re-decryption across repeated `GetBreachAuditStatus` polls when item and breach state match.
+pub(crate) struct CachedBreachProjection {
+    pub items_mutation_epoch: u64,
+    pub breach_cache_mutation_epoch: u64,
+    pub sqlite_data_version: i64,
+    pub last_breach_audit_at_unix: Option<i64>,
+    pub compromised_passwords: usize,
+    pub breached_sites: usize,
+    pub breached_accounts: usize,
+    pub findings: Vec<crate::protocol::ItemBreachFindingView>,
+}
+
+impl Drop for CachedBreachProjection {
+    /// Zeroizes cached breach counts, timestamps, and catalog names when the session locks or refreshes.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable [`CachedBreachProjection`] being dropped.
+    ///
+    /// # Returns
+    /// * `()` after scrubbing all cached finding fields.
+    fn drop(&mut self) {
+        self.items_mutation_epoch = 0;
+        self.breach_cache_mutation_epoch = 0;
+        self.sqlite_data_version = 0;
+        self.last_breach_audit_at_unix = None;
+        self.compromised_passwords.zeroize();
+        self.breached_sites.zeroize();
+        self.breached_accounts.zeroize();
+        for finding in &mut self.findings {
+            finding.pwned_password_count.zeroize();
+            finding.checked_at_unix.zeroize();
+            for name in &mut finding.site_breach_names {
+                name.zeroize();
+            }
+            finding.site_breach_names.clear();
+            for name in &mut finding.account_breach_names {
+                name.zeroize();
+            }
+            finding.account_breach_names.clear();
+        }
+        self.findings.clear();
+    }
 }
 
 /// Thread-guarded daemon session state machine.
@@ -2951,6 +2998,7 @@ impl Session {
             };
         let master_password_due_at_unix = vault.security_state()?.master_password_due_at_unix();
         profile.master_password_due_at_unix = Some(master_password_due_at_unix);
+        let initial_dv = vault.current_sqlite_data_version().unwrap_or(0);
         vault.set_defer_wal_checkpoint(true);
         let stamp = SessionStamp::capture_fresh(now);
         self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
@@ -2971,6 +3019,8 @@ impl Session {
             harvest_monitor: HarvestMonitor::default(),
             lookout_step_up_verified: false,
             summary_index: None,
+            breach_projection: None,
+            last_observed_sqlite_data_version: initial_dv,
         };
         self.activity_notifier.on_unlock();
         Ok((slot_id, item_count))
@@ -3244,6 +3294,7 @@ impl Session {
                 None
             };
             let item_count = vault.item_count()?;
+            let initial_dv = vault.current_sqlite_data_version().unwrap_or(0);
             vault.set_defer_wal_checkpoint(true);
             let fresh_stamp = SessionStamp::capture_fresh(now);
             self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
@@ -3264,6 +3315,8 @@ impl Session {
                 harvest_monitor: HarvestMonitor::default(),
                 lookout_step_up_verified: false,
                 summary_index: None,
+                breach_projection: None,
+                last_observed_sqlite_data_version: initial_dv,
             };
             Ok((slot_id, item_count))
         })();
@@ -3959,6 +4012,148 @@ impl Session {
             return None;
         }
         Some(index.export_core_summaries(include_trashed))
+    }
+
+    /// Projects [`crate::protocol::BreachAuditStatusView`] for the active unlocked profile without
+    /// resetting inactivity auto-lock: returns immediately in `O(1)` (`0` `vault_items` decryptions)
+    /// when `breach_cache` is empty or `CachedBreachProjection` matches `(items_mutation_epoch,
+    /// breach_cache_mutation_epoch, sqlite_data_version, last_breach_audit_at_unix)`.
+    ///
+    /// # Arguments
+    /// * `now` - Monotonic timestamp for timeout enforcement without touching user activity.
+    /// * `coordinator` - Shared [`crate::integrations::BreachAuditCoordinator`] queried for live job progress.
+    ///
+    /// # Returns
+    /// * `Ok(BreachAuditStatusView)` combining cached/projected findings with live progress, or
+    ///   `Err(VaultError)` when the session is locked or SQLite verification fails.
+    pub(crate) fn project_breach_audit_status_background(
+        &mut self,
+        now: Instant,
+        coordinator: &crate::integrations::BreachAuditCoordinator,
+    ) -> Result<crate::protocol::BreachAuditStatusView, VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            vault,
+            profile,
+            breach_projection,
+            ..
+        } = &mut self.state
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        let profile_id = profile.profile_id;
+        let items_epoch = vault.items_mutation_epoch();
+        let dv = vault.current_sqlite_data_version()?;
+        let (is_empty, last_checked, breach_epoch) = vault.breach_cache_meta()?;
+        let progress = coordinator.snapshot_progress(profile_id);
+        if is_empty {
+            *breach_projection = None;
+            let (running, mut phase, completed_steps, total_steps, error_message) = progress;
+            if !running
+                && phase == crate::protocol::BreachAuditPhase::Idle
+                && last_checked.is_some()
+            {
+                phase = crate::protocol::BreachAuditPhase::Completed;
+            }
+            return Ok(crate::protocol::BreachAuditStatusView {
+                running,
+                phase,
+                completed_steps,
+                total_steps,
+                checked_at_unix: last_checked,
+                compromised_passwords: 0,
+                breached_sites: 0,
+                breached_accounts: 0,
+                error_message,
+                findings: Vec::new(),
+            });
+        }
+        if let Some(cached) = breach_projection.as_ref()
+            && cached.items_mutation_epoch == items_epoch
+            && cached.breach_cache_mutation_epoch == breach_epoch
+            && cached.sqlite_data_version == dv
+            && cached.last_breach_audit_at_unix == last_checked
+        {
+            let (running, mut phase, completed_steps, total_steps, error_message) = progress;
+            if !running
+                && phase == crate::protocol::BreachAuditPhase::Idle
+                && last_checked.is_some()
+            {
+                phase = crate::protocol::BreachAuditPhase::Completed;
+            }
+            return Ok(crate::protocol::BreachAuditStatusView {
+                running,
+                phase,
+                completed_steps,
+                total_steps,
+                checked_at_unix: last_checked,
+                compromised_passwords: cached.compromised_passwords,
+                breached_sites: cached.breached_sites,
+                breached_accounts: cached.breached_accounts,
+                error_message,
+                findings: cached.findings.clone(),
+            });
+        }
+        let candidates = vault.collect_breach_audit_candidates()?;
+        let security_state = vault.security_state()?;
+        let view = crate::integrations::project_breach_findings(
+            &candidates,
+            &security_state.breach_cache,
+            security_state.last_breach_audit_at_unix,
+            progress,
+        );
+        *breach_projection = Some(Box::new(CachedBreachProjection {
+            items_mutation_epoch: items_epoch,
+            breach_cache_mutation_epoch: breach_epoch,
+            sqlite_data_version: dv,
+            last_breach_audit_at_unix: security_state.last_breach_audit_at_unix,
+            compromised_passwords: view.compromised_passwords,
+            breached_sites: view.breached_sites,
+            breached_accounts: view.breached_accounts,
+            findings: view.findings.clone(),
+        }));
+        Ok(view)
+    }
+
+    /// Checks whether an external SQLite writer (such as a standalone `coyote` CLI process) committed
+    /// changes to `cache_vault_path` since the last poll and whether outbound blind-pool sync is
+    /// pending, without touching inactivity auto-lock.
+    ///
+    /// # Arguments
+    /// * `now` - Monotonic timestamp for timeout enforcement.
+    /// * `expected_profile_id` - Profile UUID bound to the active background sync pass.
+    /// * `expected_unlock_epoch` - Monotonic `unlock_epoch` bound to the active background sync pass.
+    ///
+    /// # Returns
+    /// * `Ok((external_data_version_changed, has_pending_outbound_sync))`, or
+    ///   `Err(VaultError::AuthenticationFailed)` if locked or bound to a different epoch.
+    pub(crate) fn poll_external_sqlite_mutation_background(
+        &mut self,
+        now: Instant,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+    ) -> Result<(bool, bool), VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            vault,
+            profile,
+            unlock_epoch,
+            last_observed_sqlite_data_version,
+            ..
+        } = &mut self.state
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        if profile.profile_id != expected_profile_id || *unlock_epoch != expected_unlock_epoch {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let current_dv = vault.current_sqlite_data_version()?;
+        let external_changed = current_dv != *last_observed_sqlite_data_version;
+        if external_changed {
+            *last_observed_sqlite_data_version = current_dv;
+        }
+        let pending_outbound = vault.has_pending_outbound_sync()?;
+        Ok((external_changed, pending_outbound))
     }
 
     /// Incrementally updates `item_ids` in the unlocked summary index in `O(|item_ids|)` after a

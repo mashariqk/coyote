@@ -998,63 +998,70 @@ pub fn sanitize_and_fit_breach_cache_entries(entries: &mut Vec<PersistedBreachEn
     let Some(base_ts) = entries.first().map(|first| first.checked_at_unix) else {
         return;
     };
-    let mut unique_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Header: 6 (MAGIC) + 4 (count) + 2 (unique_title_count) + 8 (base_ts) = 20 bytes
-    let mut packed_bytes = 20usize;
-    let mut keep_len = 0usize;
-    for entry in entries.iter() {
-        let mut new_title_bytes = 0usize;
-        let mut new_titles: Vec<&str> = Vec::new();
-        for name in entry
-            .site_breach_names
-            .iter()
-            .chain(&entry.account_breach_names)
-        {
-            if !unique_titles.contains(name.as_str()) && !new_titles.contains(&name.as_str()) {
-                new_titles.push(name.as_str());
-                new_title_bytes = new_title_bytes.saturating_add(2usize.saturating_add(name.len()));
+    let keep_len = {
+        let mut unique_titles: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        // Header: 6 (MAGIC) + 4 (count) + 2 (unique_title_count) + 8 (base_ts) = 20 bytes
+        let mut packed_bytes = 20usize;
+        let mut count_fitting = 0usize;
+        for entry in entries.as_slice() {
+            let mut new_title_bytes = 0usize;
+            let mut new_titles: Vec<&str> = Vec::new();
+            for name in entry
+                .site_breach_names
+                .iter()
+                .chain(&entry.account_breach_names)
+            {
+                let name_str = name.as_str();
+                if !unique_titles.contains(name_str) && !new_titles.contains(&name_str) {
+                    new_titles.push(name_str);
+                    new_title_bytes =
+                        new_title_bytes.saturating_add(2usize.saturating_add(name_str.len()));
+                }
             }
+            if unique_titles.len().saturating_add(new_titles.len())
+                > compact_breach_cache::MAX_UNIQUE_BREACH_TITLES
+            {
+                break;
+            }
+            let mut entry_bytes = 17usize;
+            let ts_delta =
+                compact_breach_cache::encode_timestamp_delta(entry.checked_at_unix, base_ts);
+            if ts_delta != 0 {
+                entry_bytes =
+                    entry_bytes.saturating_add(compact_breach_cache::uleb128_len(ts_delta));
+            }
+            if entry.password_hmac_tag.is_some() {
+                entry_bytes = entry_bytes.saturating_add(32);
+            }
+            if entry.email_hmac_tag.is_some() {
+                entry_bytes = entry_bytes.saturating_add(32);
+            }
+            if entry.pwned_count > 0 {
+                entry_bytes = entry_bytes
+                    .saturating_add(compact_breach_cache::uleb128_len(entry.pwned_count));
+            }
+            if !entry.site_breach_names.is_empty() {
+                entry_bytes = entry_bytes
+                    .saturating_add(2usize.saturating_add(entry.site_breach_names.len() * 2));
+            }
+            if !entry.account_breach_names.is_empty() {
+                entry_bytes = entry_bytes
+                    .saturating_add(2usize.saturating_add(entry.account_breach_names.len() * 2));
+            }
+            let next_total = packed_bytes
+                .saturating_add(new_title_bytes)
+                .saturating_add(entry_bytes);
+            if next_total > compact_breach_cache::MAX_PACKED_RAW_BYTES {
+                break;
+            }
+            for title in new_titles {
+                unique_titles.insert(title);
+            }
+            packed_bytes = next_total;
+            count_fitting = count_fitting.saturating_add(1);
         }
-        if unique_titles.len().saturating_add(new_titles.len())
-            > compact_breach_cache::MAX_UNIQUE_BREACH_TITLES
-        {
-            break;
-        }
-        let mut entry_bytes = 17usize;
-        let ts_delta = compact_breach_cache::encode_timestamp_delta(entry.checked_at_unix, base_ts);
-        if ts_delta != 0 {
-            entry_bytes = entry_bytes.saturating_add(compact_breach_cache::uleb128_len(ts_delta));
-        }
-        if entry.password_hmac_tag.is_some() {
-            entry_bytes = entry_bytes.saturating_add(32);
-        }
-        if entry.email_hmac_tag.is_some() {
-            entry_bytes = entry_bytes.saturating_add(32);
-        }
-        if entry.pwned_count > 0 {
-            entry_bytes =
-                entry_bytes.saturating_add(compact_breach_cache::uleb128_len(entry.pwned_count));
-        }
-        if !entry.site_breach_names.is_empty() {
-            entry_bytes = entry_bytes
-                .saturating_add(2usize.saturating_add(entry.site_breach_names.len() * 2));
-        }
-        if !entry.account_breach_names.is_empty() {
-            entry_bytes = entry_bytes
-                .saturating_add(2usize.saturating_add(entry.account_breach_names.len() * 2));
-        }
-        let next_total = packed_bytes
-            .saturating_add(new_title_bytes)
-            .saturating_add(entry_bytes);
-        if next_total > compact_breach_cache::MAX_PACKED_RAW_BYTES {
-            break;
-        }
-        for title in new_titles {
-            unique_titles.insert(title.to_owned());
-        }
-        packed_bytes = next_total;
-        keep_len = keep_len.saturating_add(1);
-    }
+        count_fitting
+    };
     if keep_len < entries.len() {
         entries.truncate(keep_len);
     }

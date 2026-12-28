@@ -476,6 +476,82 @@ fn check_before_channel_purge(directory: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Ensures `path` exists as a real non-symlink directory inside `<data_dir>` while preserving
+/// parent POSIX group/umask and Windows SMB/cloud inherited ACLs (never forcing `0700` or
+/// `icacls.exe /inheritance:r` over shared blind-pool directories).
+///
+/// # Arguments
+/// * `path` - `<data_dir>` or `<data_dir>/<blind_channel_id>` directory to create or verify.
+///
+/// # Returns
+/// * `Ok(())` when `path` is a real non-symlink directory, or `Err(VaultError)` on symlink or I/O failure.
+fn ensure_sync_channel_directory(path: &Path) -> Result<(), VaultError> {
+    if path.as_os_str().is_empty() {
+        return Err(VaultError::Crypto("sync directory path cannot be empty"));
+    }
+    let abs = std::path::absolute(path).map_err(VaultError::Io)?;
+    let mut missing: Vec<&Path> = Vec::new();
+    let mut cursor = abs.as_path();
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(VaultError::Crypto("sync path must be a real directory"));
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cursor);
+                cursor = cursor.parent().ok_or(VaultError::Crypto(
+                    "sync directory has no existing ancestor",
+                ))?;
+            }
+            Err(error) => return Err(VaultError::Io(error)),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(VaultError::Io(error)),
+        }
+        let verified = fs::symlink_metadata(dir)?;
+        if verified.file_type().is_symlink() || !verified.is_dir() {
+            return Err(VaultError::Crypto("sync path must be a real directory"));
+        }
+    }
+    Ok(())
+}
+
+/// Exclusively creates a new `.tmp-<uuid>.part` blind-pool ciphertext staging file (`create_new(true)`),
+/// writes `bytes`, and flushes `sync_all()` without invoking `icacls.exe /inheritance:r` or forcing
+/// `0600` over shared cloud/SMB/POSIX `data_dir` folders.
+///
+/// # Arguments
+/// * `path` - Temporary staging path inside `<data_dir>/<blind_channel_id>/`.
+/// * `bytes` - Uniform `512 KiB` (`object_bytes`) AEAD ciphertext frame bytes.
+///
+/// # Returns
+/// * `Ok(())` once durably flushed, or `Err(VaultError)` if `path` already exists or I/O fails.
+fn write_new_sync_ciphertext_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let outcome = (|| -> Result<(), VaultError> {
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = outcome {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 struct ScanFilter<'a> {
     channel: &'a str,
     object_bytes: u32,
@@ -539,18 +615,19 @@ impl BlindSyncPool {
         Ok(self.root.join(blind_channel_id))
     }
 
-    /// Ensures `path` (and its immediate parent if present) exists as a private non-symlink directory (`0700` on Unix).
+    /// Ensures `path` (and its immediate parent if present) exists as a real non-symlink directory
+    /// while preserving parent POSIX/SMB/cloud sync ACLs.
     ///
     /// # Arguments
     /// * `path` - Target directory path to create or validate.
     ///
     /// # Returns
-    /// * `Ok(())` when `path` is a valid private directory, or `Err(VaultError)` on symlink or I/O failure.
+    /// * `Ok(())` when `path` is a valid non-symlink directory, or `Err(VaultError)` on symlink or I/O failure.
     fn prepare_directory(&self, path: &Path) -> Result<(), VaultError> {
         if let Some(parent) = path.parent() {
-            crate::biometrics::create_private_directory(parent)?;
+            ensure_sync_channel_directory(parent)?;
         }
-        crate::biometrics::create_private_directory(path)
+        ensure_sync_channel_directory(path)
     }
 
     /// Validates `channel` and creates `<data_dir>/<channel>` as a private directory if not yet present.
@@ -608,7 +685,7 @@ impl BlindSyncPool {
         }
         let temporary = parent.join(format!(".tmp-{}.part", Uuid::new_v4()));
         let result = (|| {
-            crate::ipc::write_new_private_file(&temporary, bytes)?;
+            write_new_sync_ciphertext_file(&temporary, bytes)?;
             retry_transient_io(|| fs::rename(&temporary, path))?;
             Ok(())
         })();
@@ -812,7 +889,7 @@ impl BlindSyncPool {
             .ok_or(VaultError::Crypto("invalid sync output path"))?;
         let temporary = parent.join(format!(".tmp-{}.part", Uuid::new_v4()));
         let result = (|| {
-            crate::ipc::write_new_private_file(&temporary, bytes)?;
+            write_new_sync_ciphertext_file(&temporary, bytes)?;
             crate::atomic_fs::replace_file(&temporary, path)?;
             Ok(())
         })();

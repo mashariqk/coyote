@@ -30,16 +30,18 @@ jobs:
           CHECKOUT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git init --object-format=sha256 .
           git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
           if [[ "$REF_TYPE" == "tag" ]]; then
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
             git checkout --force "refs/tags/$REF_NAME"
           else
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               '+refs/heads/*:refs/remotes/origin/*'
             git checkout --force "$CHECKOUT_SHA"
           fi
@@ -198,16 +200,18 @@ jobs:
           VERIFIED_COMMIT: ${{ needs.verify-release.outputs.verified_commit }}
         run: |
           set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git init --object-format=sha256 .
           git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
           if [[ "$REF_TYPE" == "tag" ]]; then
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
             git checkout --force "refs/tags/$REF_NAME"
           else
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               '+refs/heads/*:refs/remotes/origin/*'
             git checkout --force "$CHECKOUT_SHA"
           fi
@@ -319,16 +323,18 @@ jobs:
           VERIFIED_COMMIT: ${{ needs.verify-release.outputs.verified_commit }}
         run: |
           set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git init --object-format=sha256 .
           git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
           if [[ "$REF_TYPE" == "tag" ]]; then
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
             git checkout --force "refs/tags/$REF_NAME"
           else
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               '+refs/heads/*:refs/remotes/origin/*'
             git checkout --force "$CHECKOUT_SHA"
           fi
@@ -402,16 +408,18 @@ jobs:
           VERIFIED_COMMIT: ${{ needs.verify-release.outputs.verified_commit }}
         run: |
           set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git init --object-format=sha256 .
           git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
           if [[ "$REF_TYPE" == "tag" ]]; then
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
             git checkout --force "refs/tags/$REF_NAME"
           else
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               '+refs/heads/*:refs/remotes/origin/*'
             git checkout --force "$CHECKOUT_SHA"
           fi
@@ -494,16 +502,18 @@ jobs:
           VERIFIED_COMMIT: ${{ needs.verify-release.outputs.verified_commit }}
         run: |
           set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git init --object-format=sha256 .
           git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
           if [[ "$REF_TYPE" == "tag" ]]; then
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
             git checkout --force "refs/tags/$REF_NAME"
           else
-            git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
               '+refs/heads/*:refs/remotes/origin/*'
             git checkout --force "$CHECKOUT_SHA"
           fi
@@ -565,11 +575,13 @@ jobs:
           VERIFIED_COMMIT: ${{ needs.verify-release.outputs.verified_commit }}
         run: |
           set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git init --object-format=sha256 .
           git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
-          git -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
+          git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
             "+refs/tags/$TAG_NAME:refs/tags/$TAG_NAME"
           git checkout --force "refs/tags/$TAG_NAME"
           [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]

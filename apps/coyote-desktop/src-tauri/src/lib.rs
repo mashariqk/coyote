@@ -852,18 +852,7 @@ fn write_desktop_preferences(
     state_dir: &Path,
     preferences: &DesktopPreferences,
 ) -> Result<(), String> {
-    if let Ok(metadata) = state_dir.symlink_metadata()
-        && (metadata.file_type().is_symlink() || !metadata.is_dir())
-    {
-        return Err("desktop preferences directory is not a real directory".into());
-    }
-    std::fs::create_dir_all(state_dir).map_err(command_error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(command_error)?;
-    }
+    coyote_vault_daemon::biometrics::create_private_directory(state_dir).map_err(command_error)?;
     let destination = state_dir.join("desktop-prefs.json");
     if destination
         .symlink_metadata()
@@ -915,6 +904,7 @@ pub struct DesktopInner {
     clipboard_condvar: Condvar,
     clipboard_worker_started: AtomicBool,
     active_keyfile_path: Mutex<Option<PathBuf>>,
+    approved_reveal_paths: Mutex<std::collections::VecDeque<PathBuf>>,
     hard_lock_on_close: AtomicBool,
     biometric_enrolled: AtomicBool,
     explicit_quit_requested: AtomicBool,
@@ -984,6 +974,7 @@ impl DesktopState {
                 clipboard_condvar: Condvar::new(),
                 clipboard_worker_started: AtomicBool::new(false),
                 active_keyfile_path: Mutex::new(None),
+                approved_reveal_paths: Mutex::new(std::collections::VecDeque::new()),
                 app_handle: Mutex::new(None),
             }),
         })
@@ -3634,6 +3625,7 @@ async fn save_public_key(
         json.push('\n');
         coyote_vault_daemon::biometrics::create_new_private_file_sync(&out_path, json.as_bytes())
             .map_err(command_error)?;
+        state.approve_reveal_path(&out_path);
         Ok(out_path)
     })
 }
@@ -3677,6 +3669,7 @@ async fn export_ssh_public_key(
         line.push('\n');
         coyote_vault_daemon::biometrics::create_new_private_file_sync(&out_path, line.as_bytes())
             .map_err(command_error)?;
+        state.approve_reveal_path(&out_path);
         Ok(out_path)
     })
 }
@@ -3743,6 +3736,7 @@ fn backup_keyfile_impl(
     );
     coyote_vault_daemon::biometrics::create_new_private_file_sync(&resolved_dest, bytes.as_slice())
         .map_err(command_error)?;
+    state.approve_reveal_path(&resolved_dest);
     Ok(resolved_dest)
 }
 
@@ -3768,26 +3762,49 @@ async fn backup_keyfile(
     })
 }
 
-/// Highlights or reveals an existing non-symlink file or folder in Finder (`open -R`), Windows
-/// Explorer (`explorer.exe /select`), or the Linux desktop file manager (`xdg-open` parent dir).
+/// Maximum number of user-approved artifact paths retained in memory for [`reveal_in_folder`].
+const MAX_APPROVED_REVEAL_PATHS: usize = 256;
+
+/// Checks whether `text` contains any ASCII/Unicode control character or BiDi formatting override.
 ///
 /// # Arguments
-/// * `target_path` - Existing filesystem path to reveal (must not be a symbolic link).
+/// * `text` - UTF-8 path representation to inspect.
 ///
 /// # Returns
-/// * `Ok(())` once the OS file manager is launched, or `Err(String)` if `target_path` is missing,
-///   a symlink, or cannot be revealed.
+/// * `true` if any control or BiDi character is present; `false` otherwise.
+fn contains_control_or_bidi(text: &str) -> bool {
+    text.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{061C}'
+            )
+    })
+}
+
+/// Highlights or reveals an approved existing non-symlink file or Vault Data Folder in Finder
+/// (`open -R`), Windows Explorer (`explorer.exe /select,<path>`), or the Linux desktop file manager
+/// (`xdg-open` parent dir).
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] authorizing registered `data_dir`s and user-saved artifacts.
+/// * `target_path` - Existing filesystem path to reveal (must be authorized and not a symbolic link).
+///
+/// # Returns
+/// * `Ok(())` once the OS file manager is launched, or `Err(String)` if `target_path` is unapproved,
+///   missing, a symlink, contains control/BiDi characters, or cannot be revealed.
 #[tauri::command]
-async fn reveal_in_folder(target_path: PathBuf) -> Result<(), String> {
+async fn reveal_in_folder(
+    state: State<'_, DesktopState>,
+    target_path: PathBuf,
+) -> Result<(), String> {
+    let state = (*state).clone();
     run_blocking(move || {
-        let target_path = path(target_path)?;
-        let link_meta = std::fs::symlink_metadata(&target_path)
-            .map_err(|_| "the selected path does not exist".to_owned())?;
-        if link_meta.file_type().is_symlink() {
-            return Err("refusing to reveal a symbolic link".into());
-        }
-        let resolved = std::fs::canonicalize(&target_path)
-            .map_err(|_| "the selected path does not exist".to_owned())?;
+        let resolved = state.authorize_reveal_target_path(target_path)?;
         let mut command;
         #[cfg(target_os = "macos")]
         {
@@ -3796,11 +3813,9 @@ async fn reveal_in_folder(target_path: PathBuf) -> Result<(), String> {
         }
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
             let explorer = windows_system_binary("explorer.exe")?;
             command = Command::new(explorer);
-            let sanitized = resolved.to_string_lossy().replace('"', "");
-            command.raw_arg(format!("/select,\"{sanitized}\""));
+            command.arg(format!("/select,{}", resolved.display()));
         }
         #[cfg(target_os = "linux")]
         {
@@ -4546,6 +4561,86 @@ impl DesktopInner {
         Ok(dirs)
     }
 
+    /// Records a user-created or user-saved artifact path inside the bounded `approved_reveal_paths`
+    /// allowlist (`<= 256` entries) so subsequent [`reveal_in_folder`] calls can highlight it.
+    ///
+    /// # Arguments
+    /// * `self` - Shared [`DesktopInner`] state.
+    /// * `target` - Newly created or saved file/folder path to authorize for reveal.
+    ///
+    /// # Returns
+    /// * `()` after canonicalizing and recording `target`.
+    fn approve_reveal_path(&self, target: &Path) {
+        let resolved = std::fs::canonicalize(target)
+            .ok()
+            .or_else(|| coyote_vault_daemon::profiles::resolve_with_existing_ancestor(target).ok());
+        let Some(resolved) = resolved else {
+            return;
+        };
+        let mut guard = self
+            .approved_reveal_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .iter()
+            .any(|existing| paths_equal(existing, &resolved))
+        {
+            return;
+        }
+        if guard.len() >= MAX_APPROVED_REVEAL_PATHS {
+            guard.pop_front();
+        }
+        guard.push_back(resolved);
+    }
+
+    /// Validates that `target_path` is a real non-symlink file or directory free of control/BiDi
+    /// characters and matches either a registered/active `data_dir` or a recorded user-saved
+    /// artifact path in `approved_reveal_paths`.
+    ///
+    /// # Arguments
+    /// * `self` - Shared [`DesktopInner`] state holding `profiles.json` and `approved_reveal_paths`.
+    /// * `target_path` - Candidate filesystem path requested by the WebView.
+    ///
+    /// # Returns
+    /// * `Ok(PathBuf)` canonicalized authorized target path, or `Err(String)` if missing, a symlink,
+    ///   malformed, or unapproved.
+    fn authorize_reveal_target_path(&self, target_path: PathBuf) -> Result<PathBuf, String> {
+        let raw_lossy = target_path.to_string_lossy();
+        if raw_lossy.trim().is_empty() || contains_control_or_bidi(&raw_lossy) {
+            return Err("invalid file path".into());
+        }
+        let target_path = path(target_path)?;
+        let link_meta = std::fs::symlink_metadata(&target_path)
+            .map_err(|_| "the selected path does not exist".to_owned())?;
+        if link_meta.file_type().is_symlink() {
+            return Err("refusing to reveal a symbolic link".into());
+        }
+        let resolved = std::fs::canonicalize(&target_path)
+            .map_err(|_| "the selected path does not exist".to_owned())?;
+        if contains_control_or_bidi(&resolved.to_string_lossy()) {
+            return Err("invalid file path".into());
+        }
+        let matches_data_dir = self
+            .known_data_dirs()?
+            .into_iter()
+            .filter_map(|dir| {
+                std::fs::canonicalize(&dir).ok().or_else(|| {
+                    coyote_vault_daemon::profiles::resolve_with_existing_ancestor(&dir).ok()
+                })
+            })
+            .any(|dir| paths_equal(&resolved, &dir));
+        let matches_approved = self
+            .approved_reveal_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|approved| paths_equal(&resolved, approved));
+        if !matches_data_dir && !matches_approved {
+            return Err("refusing to reveal an unapproved filesystem path".into());
+        }
+        Ok(resolved)
+    }
+
     /// Resolves the default on-disk `.key` path for `--no-keychain` profiles (such as
     /// `state_dir/keys/<profile_id>.key`) when the caller did not supply explicit `keyfile_paths`.
     ///
@@ -4783,6 +4878,9 @@ async fn save_desktop_preferences(
 /// # Returns
 /// * `()` after updating `active_keyfile_path`.
 fn set_active_keyfile(state: &DesktopState, path: Option<PathBuf>) {
+    if let Some(ref kp) = path {
+        state.approve_reveal_path(kp);
+    }
     *state
         .active_keyfile_path
         .lock()
@@ -5429,11 +5527,13 @@ async fn export_device_key_backup(
                     yubikey_serial,
                     fido2_pin,
                 )?,
-                out_path,
+                out_path: out_path.clone(),
             },
         );
         if result.is_err() {
             scrub_if_session_ended(&state);
+        } else {
+            state.approve_reveal_path(&out_path);
         }
         result
     })
@@ -6292,13 +6392,18 @@ async fn save_file(
     dest_path: PathBuf,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
+        let dest_path = path(dest_path)?;
+        let result = send(
             &state,
             DaemonRequest::SaveFileToPath {
                 file_id,
-                dest_path: path(dest_path)?,
+                dest_path: dest_path.clone(),
             },
-        )
+        );
+        if result.is_ok() {
+            state.approve_reveal_path(&dest_path);
+        }
+        result
     })
 }
 
@@ -6502,18 +6607,21 @@ async fn invite_folder_member(
             yubikey_serial,
             fido2_pin,
         )?;
+        let out_path = path(out_path)?;
         let result = send(
             &state,
             DaemonRequest::InviteFolderMemberToPath {
                 folder_id,
                 member_label: required_text(member_label, "member label", 64)?,
                 recipient,
-                out_path: path(out_path)?,
+                out_path: out_path.clone(),
                 step_up_auth,
             },
         );
         if result.is_err() {
             scrub_if_session_ended(&state);
+        } else {
+            state.approve_reveal_path(&out_path);
         }
         result
     })
@@ -6559,17 +6667,20 @@ async fn revoke_folder_member(
             yubikey_serial,
             fido2_pin,
         )?;
+        let out_path = path(out_path)?;
         let result = send(
             &state,
             DaemonRequest::RevokeFolderMemberToPath {
                 folder_id,
                 member_fingerprint: required_text(member_fingerprint, "member fingerprint", 256)?,
-                out_path: path(out_path)?,
+                out_path: out_path.clone(),
                 step_up_auth,
             },
         );
         if result.is_err() {
             scrub_if_session_ended(&state);
+        } else {
+            state.approve_reveal_path(&out_path);
         }
         result
     })
@@ -6741,7 +6852,7 @@ async fn add_unlock_slot(
                     yubikey_serial,
                     fido2_pin,
                 )?,
-                new_keyfile_path,
+                new_keyfile_path: new_keyfile_path.clone(),
                 generate_keyfile,
                 reuse_current_keyfiles,
                 yubikey_slot,
@@ -6752,6 +6863,8 @@ async fn add_unlock_slot(
         );
         if result.is_err() {
             scrub_if_session_ended(&state);
+        } else if let Some(ref kp) = new_keyfile_path {
+            state.approve_reveal_path(kp);
         }
         result
     })
@@ -7112,6 +7225,7 @@ fn save_recovery_png_impl(
     }
     coyote_vault_daemon::biometrics::create_new_private_file_sync(&out_path, bytes.as_slice())
         .map_err(command_error)?;
+    state.approve_reveal_path(&out_path);
     Ok(out_path)
 }
 
@@ -8105,13 +8219,15 @@ async fn export_vault(
             DaemonRequest::ExportVaultToPath {
                 auth,
                 format,
-                out_path,
+                out_path: out_path.clone(),
                 kdbx_password,
                 include_trashed,
             },
         );
         if result.is_err() {
             scrub_if_session_ended(&state);
+        } else {
+            state.approve_reveal_path(&out_path);
         }
         result
     })
@@ -9370,6 +9486,7 @@ mod tests {
                 clipboard_condvar: std::sync::Condvar::new(),
                 clipboard_worker_started: std::sync::atomic::AtomicBool::new(false),
                 active_keyfile_path: std::sync::Mutex::new(None),
+                approved_reveal_paths: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 hard_lock_on_close: std::sync::atomic::AtomicBool::new(false),
                 biometric_enrolled: std::sync::atomic::AtomicBool::new(false),
                 explicit_quit_requested: std::sync::atomic::AtomicBool::new(false),
@@ -10742,6 +10859,74 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
                 exited_cleanly,
                 "MacosPasteboardWorker failed to self-exit on raw stdin EOF (JXA NSData.length bridge regression)"
             );
+        }
+    }
+
+    #[test]
+    fn reveal_in_folder_rejects_unapproved_arbitrary_paths() {
+        let directory = TempDir::new().unwrap();
+        let runtime_dir = directory.path().join("runtime");
+        let state_dir = directory.path().join("state");
+        let active_data_dir = directory.path().join("vault-data");
+        let export_dir = directory.path().join("exports");
+        let unrelated_dir = directory.path().join("unrelated");
+        for dir in [
+            &runtime_dir,
+            &state_dir,
+            &active_data_dir,
+            &export_dir,
+            &unrelated_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let approved_export = export_dir.join("backup.1pux");
+        fs::write(&approved_export, b"export-archive").unwrap();
+        let unapproved_file = unrelated_dir.join("secret.txt");
+        fs::write(&unapproved_file, b"sensitive").unwrap();
+
+        let state = desktop_state(runtime_dir, state_dir, None, Some(active_data_dir.clone()));
+
+        // 1. Active / registered Vault Data Folder is authorized.
+        let authorized_data_dir = state
+            .authorize_reveal_target_path(active_data_dir.clone())
+            .expect("registered/active data_dir must be authorized for reveal_in_folder");
+        assert_eq!(
+            authorized_data_dir,
+            fs::canonicalize(&active_data_dir).unwrap()
+        );
+
+        // 2. Arbitrary unapproved path is rejected before approval, and allowed once recorded.
+        assert!(
+            state.authorize_reveal_target_path(unapproved_file).is_err(),
+            "arbitrary unapproved filesystem path must be rejected"
+        );
+        assert!(
+            state
+                .authorize_reveal_target_path(approved_export.clone())
+                .is_err(),
+            "export destination must be rejected until recorded as user-approved"
+        );
+        state.approve_reveal_path(&approved_export);
+        let authorized_export = state
+            .authorize_reveal_target_path(approved_export.clone())
+            .expect("recorded user export destination must be authorized");
+        assert_eq!(
+            authorized_export,
+            fs::canonicalize(&approved_export).unwrap()
+        );
+
+        // 3. Control characters, BiDi overrides, and symlinks must be rejected even if approved.
+        for bad in [
+            PathBuf::from("exports/evil\nfile.1pux"),
+            PathBuf::from("exports/\u{202E}xup1.exe"),
+        ] {
+            assert!(state.authorize_reveal_target_path(bad).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let link_path = export_dir.join("symlink-export.1pux");
+            std::os::unix::fs::symlink(&approved_export, &link_path).unwrap();
+            assert!(state.authorize_reveal_target_path(link_path).is_err());
         }
     }
 }

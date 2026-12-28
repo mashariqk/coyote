@@ -1054,8 +1054,10 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         assert!(source.contains("permissions:\n  contents: read"));
         assert!(!source.contains("actions/checkout"));
         assert!(
-            source.contains("--unset-all http.https://github.com/.extraheader"),
-            "missing token scrub in {workflow}"
+            source.contains("git config --local credential.helper \"\"")
+                && source.contains("-c protocol.file.allow=never")
+                && source.contains("--unset-all http.https://github.com/.extraheader"),
+            "missing hardened SHA-256 checkout scrub/protocol guard in {workflow}"
         );
         for line in source.lines().filter(|line| line.contains("uses:")) {
             let action = line
@@ -1095,6 +1097,10 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(ci.contains("desktop-ui:"));
     assert!(ci.contains("os: [ubuntu-latest, windows-latest]"));
     assert!(!ci.contains("macos-latest"));
+    assert!(
+        ci.matches("--document-private-items").count() >= 2,
+        "ci.yml must run cargo doc with --document-private-items across workspace and desktop"
+    );
     assert!(ci.contains(
         "if: runner.os == 'Windows'\n        shell: bash\n        run: echo \"RUST_TEST_THREADS=1\" >> \"$GITHUB_ENV\""
     ));
@@ -1257,6 +1263,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
     let skills_directory = root.join(".agents/skills");
     for skill_name in [
         "adversarial-implementation",
+        "pre-commit-self-audit",
         "verify-and-commit",
         "update-architecture-state",
         "security-audit",
@@ -1402,6 +1409,48 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         app_js.contains("document.addEventListener(\"visibilitychange\"")
             && app_js.contains("window.addEventListener(\"pagehide\""),
         "ui/app.js must stop getUserMedia camera tracks on visibilitychange and pagehide"
+    );
+
+    // Enforce ADR-029 O(1) breach-status projection, 3-zone DACLs, bundled Touch ID helper,
+    // CLI-to-daemon external data_version sync wakeup, and allowlisted reveal_in_folder.
+    assert!(
+        daemon_session.contains("pub(crate) struct CachedBreachProjection")
+            && daemon_session.contains("fn project_breach_audit_status_background(")
+            && daemon_session.contains("fn poll_external_sqlite_mutation_background("),
+        "session.rs must cache breach status projections and poll external SQLite data_version mutations"
+    );
+    assert!(
+        core_storage.contains("pub fn breach_cache_meta(")
+            && core_storage.contains("pub fn has_pending_outbound_sync("),
+        "storage.rs must expose O(1) breach_cache_meta and has_pending_outbound_sync probes"
+    );
+    let sync_transport =
+        fs::read_to_string(root.join("crates/vault-daemon/src/sync_transport.rs")).unwrap();
+    assert!(
+        sync_transport.contains("fn ensure_sync_channel_directory(")
+            && sync_transport.contains("fn write_new_sync_ciphertext_file(")
+            && !sync_transport.contains("write_new_private_file"),
+        "sync_transport.rs must decouple blind-pool ciphertext writes from local secret DACL stripping"
+    );
+    assert!(
+        daemon_biometrics.contains("pub fn is_cached_hardened_private_directory(")
+            && daemon_biometrics.contains("fn is_windows_non_acl_volume_exit_code(")
+            && daemon_biometrics.contains("fn resolve_bundled_helper_from_exe_path("),
+        "biometrics.rs must cache hardened private directories, classify FAT32/exFAT exit codes, and prefer bundled macOS Touch ID helpers"
+    );
+    let macos_helper_plist =
+        fs::read_to_string(root.join("crates/vault-daemon/macos/Info.plist")).unwrap();
+    let package_macos_dmg = fs::read_to_string(root.join("scripts/package-macos-dmg.sh")).unwrap();
+    assert!(
+        macos_helper_plist.contains("<key>LSBackgroundOnly</key><true/>")
+            && package_macos_dmg.contains("Coyote Vault Auth.app")
+            && !package_macos_dmg.contains("NSAppleEventsUsageDescription"),
+        "macOS Touch ID helper must set LSBackgroundOnly and be bundled/signed inside Coyote Vault.app without NSAppleEventsUsageDescription"
+    );
+    assert!(
+        tauri_lib.contains("fn authorize_reveal_target_path(")
+            && !tauri_lib.contains("raw_arg(format!(\"/select,"),
+        "src-tauri/src/lib.rs must authorize reveal_in_folder paths and avoid Windows raw_arg quote stripping"
     );
 }
 

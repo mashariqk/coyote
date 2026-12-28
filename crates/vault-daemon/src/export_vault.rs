@@ -483,10 +483,18 @@ fn private_create_new(path: &Path) -> Result<fs::File, VaultError> {
     }
     let file = options.open(path)?;
     #[cfg(windows)]
-    if let Err(error) = crate::biometrics::restrict_windows_path_to_current_user(path, false) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(error);
+    {
+        let inherited_from_hardened_parent = path
+            .parent()
+            .is_some_and(crate::biometrics::is_cached_hardened_private_directory);
+        if !inherited_from_hardened_parent
+            && let Err(error) =
+                crate::biometrics::restrict_windows_path_to_current_user(path, false, true)
+        {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
     }
     Ok(file)
 }

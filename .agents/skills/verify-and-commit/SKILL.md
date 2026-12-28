@@ -5,7 +5,7 @@ description: "Run the full Rust feature matrix, documentation, packaging, deskto
 
 # Verify and Signed Commit
 
-0. Audit every modified Rust and WebView path against @.agents/skills/adversarial-implementation/SKILL.md first (epoch-bound lock-release/async continuations, zero legacy fallbacks, symmetric read/write bounds, Step-Up before secret unwrap, cooperative loop cancellation on lock, intermediate `Drop` zeroization + failed-write zero-wipe, and 100k deep-offset/pre-clone bounds).
+0. Audit every modified Rust, WebView, packaging, and CI workflow path against BOTH @.agents/skills/adversarial-implementation/SKILL.md AND @.agents/skills/pre-commit-self-audit/SKILL.md first (epoch-bound lock-release/async continuations, `0`-decrypt status polling, 3-zone `state_dir`/`data_dir`/`exFAT` DACL boundaries, 5-path record-lifecycle symmetry, multi-process CLI-to-daemon SQLite `data_version` wakeup, signed macOS helper bundle provenance, Tauri `reveal_in_folder` path allowlisting, and 3-workflow `ci.yml`/`release.yml`/`codeql.yml` parity).
 1. Keep non-host Rust targets installed (`rustup target add x86_64-pc-windows-msvc x86_64-unknown-linux-gnu x86_64-apple-darwin` on macOS) so `full-check.sh` runs cross-target Windows, Linux, and x86_64 macOS `--lib --bins --tests -D warnings` Clippy locally before any commit.
 2. Audit cross-platform `#[cfg]` and watcher/CI determinism on every diff before running the gate:
    - In any file with `#[cfg(target_os = ...)]`, `#[cfg(unix)]`, or `#[cfg(windows)]` (especially `fido2-hid` C-linked paths and `apps/coyote-desktop/src-tauri`), verify every `use` import, `const`, helper, `let mut` test binding, and `io::Error -> VaultError::Io` conversion across `macos`, `windows`, and `linux`.

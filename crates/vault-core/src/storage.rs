@@ -1223,6 +1223,7 @@ pub struct Vault {
     wal_checkpoint_pending: Cell<bool>,
     deferred_wal_commits: Cell<usize>,
     items_mutation_epoch: Cell<u64>,
+    breach_cache_mutation_epoch: Cell<u64>,
 }
 
 impl Drop for Vault {
@@ -1260,6 +1261,18 @@ impl Vault {
     /// Current `u64` in-process mutation epoch used by daemon caches to detect local writes.
     pub fn items_mutation_epoch(&self) -> u64 {
         self.items_mutation_epoch.get()
+    }
+
+    /// Returns the monotonic in-process mutation counter incremented whenever `breach_cache` is
+    /// persisted or pruned on this [`Vault`] handle.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Current `u64` in-process `breach_cache` mutation epoch.
+    pub fn breach_cache_mutation_epoch(&self) -> u64 {
+        self.breach_cache_mutation_epoch.get()
     }
 
     /// Returns SQLite's `PRAGMA data_version` counter for external change detection.
@@ -1765,6 +1778,7 @@ impl Vault {
             wal_checkpoint_pending: Cell::new(false),
             deferred_wal_commits: Cell::new(0),
             items_mutation_epoch: Cell::new(0),
+            breach_cache_mutation_epoch: Cell::new(0),
         })
     }
 
@@ -3163,9 +3177,86 @@ impl Vault {
         Ok(report)
     }
 
+    /// Borrows the verified [`SlotsManifest`] in `O(1)` from `self.manifest_cache` when SQLite's
+    /// `PRAGMA data_version` and header `(salt, nonce, slots_sha384)` match, or decrypts and
+    /// populates `self.manifest_cache` on cold/external-write misses.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `f` - Closure projecting non-secret or cloned fields from the verified [`SlotsManifest`].
+    ///
+    /// # Returns
+    /// Projected value `R`, or [`VaultError::AuthenticationFailed`] if `SlotsManifest` verification fails.
+    fn with_verified_manifest<R>(
+        &self,
+        f: impl FnOnce(&SlotsManifest) -> R,
+    ) -> Result<R, VaultError> {
+        let current_dv = sqlite_data_version(&self.conn)?;
+        let header = read_header(&self.conn)?;
+        let slots = read_slots(&self.conn)?;
+        let slots_hash = slots_sha384(&slots);
+        {
+            let guard = self.manifest_cache.borrow();
+            if let Some(cached) = guard.as_ref()
+                && cached.data_version == current_dv
+                && cached.manifest_salt == header.slots_manifest.salt
+                && cached.manifest_nonce == header.slots_manifest.nonce
+                && cached.slots_hash == slots_hash
+            {
+                return Ok(f(&cached.manifest));
+            }
+        }
+        let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
+        let out = f(&manifest);
+        *self.manifest_cache.borrow_mut() = Some(CachedManifestState {
+            data_version: current_dv,
+            manifest_salt: header.slots_manifest.salt,
+            manifest_nonce: header.slots_manifest.nonce,
+            slots_hash,
+            manifest,
+        });
+        Ok(out)
+    }
+
+    /// Reads `(is_empty, last_breach_audit_at_unix, breach_cache_mutation_epoch)` from the verified
+    /// `SlotsManifest` in `O(1)` without cloning `PersistedBreachEntry` vectors or decrypting `vault_items`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// Tuple `(breach_cache_is_empty, last_breach_audit_at_unix, breach_cache_mutation_epoch)`, or
+    /// [`VaultError::AuthenticationFailed`] if `SlotsManifest` fails verification.
+    pub fn breach_cache_meta(&self) -> Result<(bool, Option<i64>, u64), VaultError> {
+        let epoch = self.breach_cache_mutation_epoch.get();
+        self.with_verified_manifest(|manifest| {
+            (
+                manifest.security_state.breach_cache.is_empty(),
+                manifest.security_state.last_breach_audit_at_unix,
+                epoch,
+            )
+        })
+    }
+
+    /// Checks in `O(1)` whether `SlotsManifest.sync_state` has unpushed `dirty_record_ids` or an
+    /// uncommitted `pending_capsule` awaiting blind-pool publication.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Ok(true)` when outbound personal sync work is pending in SQLite, `Ok(false)` when clean,
+    /// or [`VaultError`] if `SlotsManifest` verification fails.
+    pub fn has_pending_outbound_sync(&self) -> Result<bool, VaultError> {
+        self.with_verified_manifest(|manifest| {
+            !manifest.sync_state.dirty_record_ids.is_empty()
+                || manifest.sync_state.pending_capsule.is_some()
+        })
+    }
+
     /// Reads the `DEK`-encrypted [`crate::lookout::VaultSecurityState`] from `SlotsManifest`,
-    /// reusing the verified in-memory `manifest_cache` when SQLite's `PRAGMA data_version` and
-    /// header salt/nonce are unchanged.
+    /// reusing and populating the verified in-memory `manifest_cache` when SQLite's
+    /// `PRAGMA data_version` and header salt/nonce are unchanged.
     ///
     /// # Arguments
     /// * `self` - Unlocked `Vault` session handle.
@@ -3174,20 +3265,7 @@ impl Vault {
     /// Cloned [`crate::lookout::VaultSecurityState`], or [`VaultError::AuthenticationFailed`] if
     /// `vault_header`, `vault_key_slots`, or `SlotsManifest` fails authentication.
     pub fn security_state(&self) -> Result<crate::lookout::VaultSecurityState, VaultError> {
-        let current_dv = sqlite_data_version(&self.conn)?;
-        let header = read_header(&self.conn)?;
-        let slots = read_slots(&self.conn)?;
-        let slots_hash = slots_sha384(&slots);
-        if let Some(cached) = self.manifest_cache.borrow().as_ref()
-            && cached.data_version == current_dv
-            && cached.manifest_salt == header.slots_manifest.salt
-            && cached.manifest_nonce == header.slots_manifest.nonce
-            && cached.slots_hash == slots_hash
-        {
-            return Ok(cached.manifest.security_state.clone());
-        }
-        let manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
-        Ok(manifest.security_state.clone())
+        self.with_verified_manifest(|manifest| manifest.security_state.clone())
     }
 
     /// Atomically mutates `SlotsManifest.security_state` inside a `BEGIN IMMEDIATE` transaction,
@@ -3685,11 +3763,16 @@ impl Vault {
         mut entries: Vec<crate::lookout::PersistedBreachEntry>,
     ) -> Result<(), VaultError> {
         crate::lookout::sanitize_and_fit_breach_cache_entries(&mut entries);
-        self.mutate_security_state(|state| {
+        let outcome = self.mutate_security_state(|state| {
             state.last_breach_audit_at_unix = Some(checked_at_unix);
             state.breach_cache = entries;
             Ok(())
-        })
+        });
+        if outcome.is_ok() {
+            self.breach_cache_mutation_epoch
+                .set(self.breach_cache_mutation_epoch.get().saturating_add(1));
+        }
+        outcome
     }
 
     /// Records the completion timestamp of an authorized full-vault export inside `SlotsManifest`.
@@ -7804,6 +7887,7 @@ impl Vault {
             None
         };
         let current_total = next_index.total_rows()? as usize;
+        let mut tombstoned_ids = std::collections::BTreeSet::new();
         for (id, remote) in &wire.records {
             let step = merge_record_row_indexed(
                 &transaction,
@@ -7815,6 +7899,9 @@ impl Vault {
                 staged_blocks.as_mut(),
             )?;
             blocks_mutated |= step.blocks_mutated;
+            if step.final_record.kind == RecordKind::Tombstone {
+                tombstoned_ids.insert(*id);
+            }
             match step.outcome {
                 MergeOutcome::Inserted => report.inserted += 1,
                 MergeOutcome::Merged => report.merged += 1,
@@ -7865,6 +7952,12 @@ impl Vault {
         } else {
             None
         };
+        if !tombstoned_ids.is_empty() {
+            manifest
+                .security_state
+                .breach_cache
+                .retain(|entry| !tombstoned_ids.contains(&entry.item_id));
+        }
         commit_transaction_manifest(
             &transaction,
             &self.dek,
@@ -10622,6 +10715,7 @@ fn initialize_with_identity(
         wal_checkpoint_pending: Cell::new(false),
         deferred_wal_commits: Cell::new(0),
         items_mutation_epoch: Cell::new(0),
+        breach_cache_mutation_epoch: Cell::new(0),
     })
 }
 
@@ -10648,7 +10742,7 @@ fn open_connection(path: &Path, allow_create: bool) -> Result<Connection, VaultE
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let conn = Connection::open_with_flags(path, flags)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(Duration::from_millis(5_000))?;
     conn.execute_batch(HARDENING_PRAGMAS)?;
     Ok(conn)
 }
@@ -10674,7 +10768,7 @@ fn open_readonly_query_connection(path: &Path) -> Result<Connection, VaultError>
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(Duration::from_millis(5_000))?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")?;
     Ok(conn)
 }
@@ -11567,14 +11661,8 @@ impl StagedBlockPool {
             && cached.blocks_manifest_salt == header.blocks_manifest.salt
             && cached.blocks_manifest_nonce == header.blocks_manifest.nonce
         {
-            let total = conn
-                .query_row("SELECT COUNT(*) FROM vault_blocks", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(VaultError::from)?;
-            let total = usize::try_from(total).map_err(|_| VaultError::AuthenticationFailed)?;
-            if total == cached.row_tags.len()
-                && (BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS).contains(&total)
+            let total = cached.row_tags.len();
+            if (BLOCK_BUCKET_QUANTUM..=MAX_VAULT_BLOCKS).contains(&total)
                 && total.is_multiple_of(BLOCK_BUCKET_QUANTUM)
                 && cached.chaff_ids.len() >= MIN_BLOCK_CHAFF_RESERVE
             {

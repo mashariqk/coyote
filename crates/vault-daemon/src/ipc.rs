@@ -108,8 +108,7 @@ use crate::{
         BreachAuditCoordinator, PreparedBreachJob, build_updated_settings_and_prefs,
         collect_forbidden_raw_dump_roots, execute_create_custom_alias, execute_create_random_alias,
         execute_fetch_alias_options, load_host_preferences, map_integration_error,
-        prepare_breach_items, project_breach_findings, run_breach_job_checks,
-        save_host_preferences,
+        prepare_breach_items, run_breach_job_checks, save_host_preferences,
     },
     keychain::{
         KeychainProvider, SimulatedKeychainProvider, SystemKeychainProvider, keychain_directory,
@@ -7892,7 +7891,10 @@ fn sync_pool(
     if total.inserted > 0 || total.merged > 0 {
         inner.vault_generation.fetch_add(1, Ordering::SeqCst);
     }
-    if !background || inner.outbound_dirty.load(Ordering::SeqCst) {
+    let should_export_outbound = !background
+        || inner.outbound_dirty.load(Ordering::SeqCst)
+        || sync_read(inner, now, binding, Vault::has_pending_outbound_sync)?;
+    if should_export_outbound {
         let mut batches = 0usize;
         while batches < 256 && !inner.shutdown.load(Ordering::SeqCst) {
             let Some(prepared) = sync_write(inner, now, binding, Vault::prepare_sync_delta_batch)?
@@ -8307,6 +8309,14 @@ fn run_auto_sync(
         background: true,
     };
     let outcome = (|| -> Result<(), VaultError> {
+        let (external_before, _) = lock_session(inner)?.poll_external_sqlite_mutation_background(
+            Instant::now(),
+            binding.profile_id,
+            binding.unlock_epoch,
+        )?;
+        if external_before {
+            inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+        }
         let data_dir = validate_data_dir_isolation(
             &profile.data_dir,
             &inner.state_dir,
@@ -8315,6 +8325,16 @@ fn run_auto_sync(
         )?;
         retry_acknowledged_recovery_purge(inner, &data_dir, binding);
         let _report = sync_pool(inner, &data_dir, binding, Some(observed))?;
+        if let Ok(mut session) = lock_session(inner)
+            && let Ok((external_after, _)) = session.poll_external_sqlite_mutation_background(
+                Instant::now(),
+                binding.profile_id,
+                binding.unlock_epoch,
+            )
+            && external_after
+        {
+            inner.vault_generation.fetch_add(1, Ordering::SeqCst);
+        }
         if !inner.outbound_dirty.load(Ordering::SeqCst) {
             let _ = sync_read(inner, Instant::now(), binding, |vault| {
                 vault.flush_deferred_wal_checkpoint();
@@ -9412,24 +9432,8 @@ fn get_breach_audit_status(
     inner: &Arc<ServerInner>,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let profile = lock_session(inner)?
-        .active_profile_background(now)
-        .ok_or(VaultError::AuthenticationFailed)?;
-    let (candidates, security_state) =
-        lock_session(inner)?.with_vault_background(now, |vault| {
-            let candidates = vault.collect_breach_audit_candidates()?;
-            let security_state = vault.security_state()?;
-            Ok((candidates, security_state))
-        })?;
-    let progress = inner
-        .breach_coordinator
-        .snapshot_progress(profile.profile_id);
-    let status = project_breach_findings(
-        &candidates,
-        &security_state.breach_cache,
-        security_state.last_breach_audit_at_unix,
-        progress,
-    );
+    let status = lock_session(inner)?
+        .project_breach_audit_status_background(now, &inner.breach_coordinator)?;
     Ok(DaemonResponse::BreachAuditStatus { status })
 }
 

@@ -1027,8 +1027,75 @@ pub fn create_private_directory(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Process-wide cache of canonical directory paths already hardened by [`create_private_directory`]
+/// so repeat writes inside `state_dir` or `runtime_dir` inherit `(OI)(CI)F` NTFS DACLs without
+/// spawning `icacls.exe` on every temporary file save.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `'static` [`std::sync::Mutex`] protecting the `BTreeSet<PathBuf>` of verified directories.
+fn hardened_private_dirs_cache() -> &'static std::sync::Mutex<std::collections::BTreeSet<PathBuf>> {
+    static HARDENED_DIRS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    > = std::sync::OnceLock::new();
+    HARDENED_DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+}
+
+/// Checks whether `dir` is an existing non-symlink directory already recorded as hardened in this
+/// process (and still mode `0700` on Unix, evicting the cached entry if external permissions drifted).
+///
+/// # Arguments
+/// * `dir` - Directory path to probe against the verified private-directory cache.
+///
+/// # Returns
+/// `true` when `dir` is a live non-symlink private directory already hardened in this process; `false` otherwise.
+pub fn is_cached_hardened_private_directory(dir: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return false;
+    }
+    let Ok(canonical) = fs::canonicalize(dir) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            if let Ok(mut guard) = hardened_private_dirs_cache().lock() {
+                guard.remove(&canonical);
+            }
+            return false;
+        }
+    }
+    hardened_private_dirs_cache()
+        .lock()
+        .is_ok_and(|guard| guard.contains(&canonical))
+}
+
+/// Records canonical directory `dir` inside [`hardened_private_dirs_cache`] (capping capacity at `1,024`).
+///
+/// # Arguments
+/// * `dir` - Newly verified private directory path.
+///
+/// # Returns
+/// `()` after caching `dir`'s canonical path.
+fn note_hardened_private_directory(dir: &Path) {
+    if let Ok(canonical) = fs::canonicalize(dir)
+        && let Ok(mut guard) = hardened_private_dirs_cache().lock()
+    {
+        if guard.len() >= 1_024 && !guard.contains(&canonical) {
+            guard.clear();
+        }
+        guard.insert(canonical);
+    }
+}
+
 /// Verifies that `dir` is a non-symlink directory and enforces `0700` permissions on Unix or
-/// restricted current-user NTFS DACLs on Windows.
+/// restricted current-user NTFS DACLs on Windows (skipping redundant `icacls.exe` spawns once cached).
 ///
 /// # Arguments
 /// * `dir` - Newly created or existing directory path to verify and harden.
@@ -1039,6 +1106,9 @@ fn harden_single_private_directory(dir: &Path) -> Result<(), VaultError> {
     let metadata = fs::symlink_metadata(dir)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(VaultError::Crypto("private path must be a real directory"));
+    }
+    if is_cached_hardened_private_directory(dir) {
+        return Ok(());
     }
     #[cfg(unix)]
     {
@@ -1054,8 +1124,9 @@ fn harden_single_private_directory(dir: &Path) -> Result<(), VaultError> {
     }
     #[cfg(windows)]
     {
-        restrict_windows_path_to_current_user(dir, true)?;
+        restrict_windows_path_to_current_user(dir, true, false)?;
     }
+    note_hardened_private_directory(dir);
     Ok(())
 }
 
@@ -1226,6 +1297,20 @@ fn resolve_windows_icacls_target_path(path: &Path) -> Result<PathBuf, VaultError
     Ok(PathBuf::from(clean))
 }
 
+#[cfg(any(windows, test))]
+/// Classifies `icacls.exe` Win32 exit codes that indicate the target volume's filesystem lacks
+/// persistent security descriptors (`ERROR_INVALID_FUNCTION = 1` or `ERROR_NOT_SUPPORTED = 50` on
+/// `FAT32`/`exFAT` removable drives), distinct from NTFS permission or argument failures.
+///
+/// # Arguments
+/// * `code` - Optional process exit status code returned by `icacls.exe`.
+///
+/// # Returns
+/// `true` strictly for Win32 codes `1` and `50`; `false` for `0`, `None`, or NTFS error codes (`5`, `87`, `1332`, etc.).
+pub(crate) fn is_windows_non_acl_volume_exit_code(code: Option<i32>) -> bool {
+    matches!(code, Some(1 | 50))
+}
+
 #[cfg(windows)]
 /// Strips inherited NTFS ACL entries from `path` via `%SystemRoot%\System32\icacls.exe` and grants
 /// full control exclusively to `SYSTEM` (`*S-1-5-18`), `Administrators` (`*S-1-5-32-544`), and the
@@ -1234,13 +1319,17 @@ fn resolve_windows_icacls_target_path(path: &Path) -> Result<PathBuf, VaultError
 /// # Arguments
 /// * `path` - File or directory path whose NTFS DACL must be restricted.
 /// * `is_dir` - `true` to apply `(OI)(CI)F` container/object inheritance; `false` for file-only `F`.
+/// * `allow_non_acl_volume` - When `true` (standalone external user exports/keys only), treats
+///   `FAT32`/`exFAT` `ERROR_INVALID_FUNCTION (1)` / `ERROR_NOT_SUPPORTED (50)` as non-fatal while
+///   failing closed on NTFS symlink, argument, or permission errors.
 ///
 /// # Returns
-/// `Ok(())` when `icacls.exe` succeeds within `NON_INTERACTIVE_TIMEOUT`, or `Err(VaultError)` if
+/// `Ok(())` when `icacls.exe` succeeds (or target external volume lacks ACL support), or `Err(VaultError)` if
 /// `path` is a symlink, contains wildcards/disallowed characters, `icacls.exe` is missing, or DACL application fails.
 pub(crate) fn restrict_windows_path_to_current_user(
     path: &Path,
     is_dir: bool,
+    allow_non_acl_volume: bool,
 ) -> Result<(), VaultError> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1278,6 +1367,12 @@ pub(crate) fn restrict_windows_path_to_current_user(
     )
     .map_err(VaultError::Io)?;
     if !output.status.success() {
+        if allow_non_acl_volume
+            && !is_dir
+            && is_windows_non_acl_volume_exit_code(output.status.code())
+        {
+            return Ok(());
+        }
         return Err(VaultError::Crypto(
             "failed to harden Windows NTFS DACL on private path",
         ));
@@ -1329,10 +1424,17 @@ pub fn create_new_private_file_sync(path: &Path, bytes: &[u8]) -> Result<(), Vau
     }
     let mut file = options.open(path)?;
     #[cfg(windows)]
-    if let Err(error) = restrict_windows_path_to_current_user(path, false) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(error);
+    {
+        let inherited_from_hardened_parent = path
+            .parent()
+            .is_some_and(is_cached_hardened_private_directory);
+        if !inherited_from_hardened_parent
+            && let Err(error) = restrict_windows_path_to_current_user(path, false, true)
+        {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
     }
     let write_outcome = (|| -> Result<(), VaultError> {
         file.write_all(bytes)?;
@@ -1659,6 +1761,112 @@ mod platform {
         verified_helper(state_dir)
     }
 
+    /// Resolves a Developer ID-signed Touch ID helper bundled inside `<Bundle>.app/Contents/Helpers/Coyote Vault Auth.app`
+    /// relative to `exe_path` (`<Bundle>.app/Contents/MacOS/<binary>`), verifying every directory and
+    /// file in the hierarchy is non-symlink, owned by `expected_euid` or `root` (`0`), and free of
+    /// group/world write bits (`0o022 == 0`).
+    ///
+    /// # Arguments
+    /// * `exe_path` - Canonical path of the running `coyoted` or `coyote` executable.
+    /// * `expected_euid` - Effective Unix UID of the current process.
+    ///
+    /// # Returns
+    /// `Some(PathBuf)` to the bundled helper Mach-O executable when valid, or `None` when running
+    /// outside an `.app` bundle or if any ownership/permission check fails.
+    pub(super) fn resolve_bundled_helper_from_exe_path(
+        exe_path: &Path,
+        expected_euid: u32,
+    ) -> Option<PathBuf> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let macos_dir = exe_path.parent()?;
+        if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+            return None;
+        }
+        let contents_dir = macos_dir.parent()?;
+        if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+            return None;
+        }
+        let outer_app = contents_dir.parent()?;
+        if outer_app.extension().and_then(|e| e.to_str()) != Some("app") {
+            return None;
+        }
+        let helpers_dir = contents_dir.join("Helpers");
+        let helper_app = helpers_dir.join("Coyote Vault Auth.app");
+        let helper_contents = helper_app.join("Contents");
+        let helper_macos = helper_contents.join("MacOS");
+        let helper_plist = helper_contents.join("Info.plist");
+        let helper_bin = helper_macos.join("Coyote Vault");
+
+        for dir in [
+            outer_app,
+            contents_dir,
+            macos_dir,
+            &helpers_dir,
+            &helper_app,
+            &helper_contents,
+            &helper_macos,
+        ] {
+            let meta = fs::symlink_metadata(dir).ok()?;
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || !(meta.uid() == expected_euid || meta.uid() == 0)
+                || meta.permissions().mode() & 0o022 != 0
+            {
+                return None;
+            }
+        }
+        let plist_meta = fs::symlink_metadata(&helper_plist).ok()?;
+        if plist_meta.file_type().is_symlink()
+            || !plist_meta.is_file()
+            || !(plist_meta.uid() == expected_euid || plist_meta.uid() == 0)
+            || plist_meta.permissions().mode() & 0o022 != 0
+        {
+            return None;
+        }
+        let bin_meta = fs::symlink_metadata(&helper_bin).ok()?;
+        if bin_meta.file_type().is_symlink()
+            || !bin_meta.is_file()
+            || !(bin_meta.uid() == expected_euid || bin_meta.uid() == 0)
+            || bin_meta.permissions().mode() & 0o022 != 0
+            || bin_meta.permissions().mode() & 0o100 == 0
+        {
+            return None;
+        }
+        Some(helper_bin)
+    }
+
+    /// Probes whether the current executable runs inside a signed macOS `.app` bundle carrying
+    /// `../Helpers/Coyote Vault Auth.app/Contents/MacOS/Coyote Vault`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Some(PathBuf)` when a trusted bundled Touch ID helper is present; `None` for standalone CLI/daemon installs.
+    fn bundled_helper() -> Option<PathBuf> {
+        let euid = crate::archive_worker::current_unix_euid()?;
+        let current_exe = std::env::current_exe().ok()?;
+        let resolved_exe = fs::canonicalize(current_exe).ok()?;
+        resolve_bundled_helper_from_exe_path(&resolved_exe, euid)
+    }
+
+    /// Selects the bundled Developer ID-signed Touch ID helper inside `Coyote Vault.app` when
+    /// running from an `.app` bundle, falling back to `ensure_helper(state_dir)` for standalone
+    /// tarball/Cargo installs.
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory used only for standalone fallback staging.
+    ///
+    /// # Returns
+    /// `Ok(PathBuf)` to the verified Touch ID helper executable, or `Err(VaultError)` on fallback failure.
+    fn resolve_touchid_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
+        if let Some(bundled) = bundled_helper() {
+            Ok(bundled)
+        } else {
+            ensure_helper(state_dir)
+        }
+    }
+
     /// Returns `"macos-touch-id"` as the macOS biometric backend identifier.
     ///
     /// # Arguments
@@ -1679,7 +1887,7 @@ mod platform {
     /// # Returns
     /// `true` when the helper exits with status `0` and prints `"available"`; `false` otherwise.
     pub fn is_available(state_dir: &Path) -> bool {
-        let Ok(executable) = ensure_helper(state_dir) else {
+        let Ok(executable) = resolve_touchid_helper(state_dir) else {
             return false;
         };
         let mut cmd = Command::new(executable);
@@ -1711,7 +1919,7 @@ mod platform {
             &cleaned
         };
         let localized = cleaned.trim_end_matches('.');
-        let executable = ensure_helper(state_dir)?;
+        let executable = resolve_touchid_helper(state_dir)?;
         let mut cmd = Command::new(executable);
         cmd.arg("verify").env("COYOTE_BIO_REASON", localized);
         let output = run_command_with_timeout(&mut cmd, None, INTERACTIVE_TIMEOUT)
@@ -2615,5 +2823,87 @@ mod tests {
                 "must reject malformed icacls path: {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn classifies_windows_non_acl_volume_exit_codes_strictly() {
+        assert!(super::is_windows_non_acl_volume_exit_code(Some(1)));
+        assert!(super::is_windows_non_acl_volume_exit_code(Some(50)));
+        for fail_closed in [
+            Some(0),
+            Some(2),
+            Some(3),
+            Some(5),
+            Some(32),
+            Some(87),
+            Some(1332),
+            None,
+        ] {
+            assert!(
+                !super::is_windows_non_acl_volume_exit_code(fail_closed),
+                "NTFS error/status code {fail_closed:?} must never be treated as non-ACL volume"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolves_bundled_macos_touchid_helper_and_rejects_writable_or_symlinked_bundles() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let plist = std::str::from_utf8(super::platform::HELPER_PLIST).unwrap();
+        assert!(plist.contains("<key>LSBackgroundOnly</key><true/>"));
+        assert!(plist.contains("<key>LSUIElement</key><true/>"));
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let outer_app = temp.path().join("Coyote Vault.app");
+        let macos_dir = outer_app.join("Contents/MacOS");
+        let helper_macos = outer_app.join("Contents/Helpers/Coyote Vault Auth.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(&helper_macos).unwrap();
+
+        let fake_daemon = macos_dir.join("coyoted");
+        let helper_plist =
+            outer_app.join("Contents/Helpers/Coyote Vault Auth.app/Contents/Info.plist");
+        let helper_bin = helper_macos.join("Coyote Vault");
+        std::fs::write(&fake_daemon, b"daemon").unwrap();
+        std::fs::write(&helper_plist, super::platform::HELPER_PLIST).unwrap();
+        std::fs::write(&helper_bin, super::platform::HELPER_MACHO).unwrap();
+        for dir in [
+            &outer_app,
+            &outer_app.join("Contents"),
+            &macos_dir,
+            &outer_app.join("Contents/Helpers"),
+            &outer_app.join("Contents/Helpers/Coyote Vault Auth.app"),
+            &outer_app.join("Contents/Helpers/Coyote Vault Auth.app/Contents"),
+            &helper_macos,
+        ] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(&helper_plist, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let euid = crate::archive_worker::current_unix_euid().unwrap();
+        assert_eq!(
+            super::platform::resolve_bundled_helper_from_exe_path(&fake_daemon, euid),
+            Some(helper_bin.clone())
+        );
+
+        // Group-writable helper executable must be rejected.
+        std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(
+            super::platform::resolve_bundled_helper_from_exe_path(&fake_daemon, euid),
+            None
+        );
+        std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Wrong owner UID must be rejected.
+        assert_eq!(
+            super::platform::resolve_bundled_helper_from_exe_path(
+                &fake_daemon,
+                euid.wrapping_add(1)
+            ),
+            None
+        );
     }
 }

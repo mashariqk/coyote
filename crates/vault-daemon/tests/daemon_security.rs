@@ -12063,3 +12063,412 @@ fn create_private_directory_hardens_every_newly_created_ancestor_component() {
     );
     server.stop();
 }
+
+#[test]
+fn get_breach_audit_status_polls_decrypt_zero_vault_items_when_projection_is_cached_or_empty() {
+    use coyote_vault_core::{
+        failpoints::install_db_decrypt_counter,
+        lookout::PersistedBreachEntry,
+        storage::{UnlockFactors, Vault},
+    };
+    use secrecy::SecretString;
+
+    let dir = TempDir::new().unwrap();
+    let mut server = DaemonServer::start(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+    )
+    .unwrap();
+    let client = crate::client(dir.path());
+    let key_path = dir.path().join("vault.key");
+    let data_dir = dir.path().join("breach-poll-o1-data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let profile_id = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Breach Poll O1".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(key_path.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+
+    let mut item_ids = Vec::with_capacity(8);
+    for idx in 0..8usize {
+        let id = match client
+            .request(&DaemonRequest::AddItem {
+                title: format!("Poll Login #{idx}"),
+                username: format!("user{idx}@example.com"),
+                password: SensitiveString::new(format!("compromised-pw-{idx:02}")),
+                item_type: coyote_vault_core::envelope::ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: Some("https://example.com".into()),
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => unreachable!(),
+        };
+        item_ids.push(id);
+    }
+
+    let cache_vault_path = dir
+        .path()
+        .join("state")
+        .join("vaults")
+        .join(format!("{profile_id}.vault"));
+
+    // 1. When `breach_cache` is empty, repeated `GetBreachAuditStatus` polls must decrypt ZERO rows.
+    let decrypt_counter = install_db_decrypt_counter(cache_vault_path.clone());
+    for _ in 0..2 {
+        match client
+            .request(&DaemonRequest::GetBreachAuditStatus)
+            .unwrap()
+        {
+            DaemonResponse::BreachAuditStatus { ref status } => {
+                assert!(status.findings.is_empty());
+                assert_eq!(status.compromised_passwords, 0);
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(
+        decrypt_counter.evaluations(),
+        0,
+        "empty breach_cache status polls must decrypt 0 vault_items rows"
+    );
+    drop(decrypt_counter);
+
+    // 2. Seed a non-empty `breach_cache` for item #0, unlock, warm `CachedBreachProjection` once,
+    // and prove 10 consecutive `GetBreachAuditStatus` polls perform ZERO `vault_items` decryptions!
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    let target_id = item_ids[0];
+    {
+        let pw = SecretString::from(HUMAN_PASSWORD);
+        let key_factor =
+            coyote_vault_core::keyfile::derive_keyfiles_factor(&[key_path.as_path()]).unwrap();
+        let mut direct_vault = Vault::open_with_factors(
+            &cache_vault_path,
+            UnlockFactors {
+                master_password: &pw,
+                keyfile_factor: &key_factor,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let candidates = direct_vault.collect_breach_audit_candidates().unwrap();
+        let cand0 = candidates
+            .iter()
+            .find(|c| c.item_id == target_id)
+            .expect("target candidate present");
+        direct_vault
+            .persist_breach_audit_cache(
+                1_700_500_000,
+                vec![PersistedBreachEntry {
+                    item_id: cand0.item_id,
+                    password_hmac_tag: cand0.password_hmac_tag,
+                    email_hmac_tag: cand0.email_hmac_tag,
+                    checked_at_unix: 1_700_500_000,
+                    pwned_count: 17,
+                    site_breach_names: vec!["Adobe".into()],
+                    account_breach_names: Vec::new(),
+                }],
+            )
+            .unwrap();
+    }
+
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_id),
+            credentials: credentials(dir.path()),
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    // First call populates `CachedBreachProjection`.
+    match client
+        .request(&DaemonRequest::GetBreachAuditStatus)
+        .unwrap()
+    {
+        DaemonResponse::BreachAuditStatus { ref status } => {
+            assert_eq!(status.compromised_passwords, 1);
+            assert_eq!(status.findings.len(), 1);
+            assert_eq!(status.findings[0].item_id, target_id);
+        }
+        _ => unreachable!(),
+    }
+
+    // 10 consecutive polls hit `CachedBreachProjection` in O(1) (`0` `vault_items` decryptions).
+    let warm_counter = install_db_decrypt_counter(cache_vault_path.clone());
+    for _ in 0..10 {
+        match client
+            .request(&DaemonRequest::GetBreachAuditStatus)
+            .unwrap()
+        {
+            DaemonResponse::BreachAuditStatus { ref status } => {
+                assert_eq!(status.compromised_passwords, 1);
+                assert_eq!(status.breached_sites, 1);
+                assert_eq!(status.findings.len(), 1);
+                assert_eq!(status.findings[0].pwned_password_count, 17);
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(
+        warm_counter.evaluations(),
+        0,
+        "10 consecutive warm GetBreachAuditStatus polls must decrypt 0 vault_items rows"
+    );
+
+    // 3. Rotating target_id's password advances `items_mutation_epoch`, invalidating the cached
+    // projection so the next status poll re-evaluates and drops the remediated finding!
+    client
+        .request(&DaemonRequest::UpdateItem {
+            id: target_id,
+            title: "Poll Login #0".into(),
+            username: "user0@example.com".into(),
+            password: Some(SensitiveString::new("brand-new-rotated-password-999!")),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: Some("https://example.com".into()),
+            notes: None,
+            keep_existing_notes: true,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            step_up_auth: None,
+        })
+        .unwrap();
+    warm_counter.reset();
+    match client
+        .request(&DaemonRequest::GetBreachAuditStatus)
+        .unwrap()
+    {
+        DaemonResponse::BreachAuditStatus { ref status } => {
+            assert_eq!(status.compromised_passwords, 0);
+            assert!(status.findings.is_empty());
+        }
+        _ => unreachable!(),
+    }
+    assert!(
+        warm_counter.evaluations() >= 8,
+        "mutating an item password must invalidate CachedBreachProjection and refresh candidates"
+    );
+    drop(warm_counter);
+    server.stop();
+}
+
+#[test]
+fn blind_pool_writes_preserve_directory_sharing_and_cached_state_dir_skips_repeat_dacl_spawns() {
+    use coyote_vault_core::sync::{SYNC_OBJECT_BYTES_V1, new_chaff_object_with_bytes};
+    use coyote_vault_daemon::{
+        biometrics::{
+            create_new_private_file_sync, create_private_directory,
+            is_cached_hardened_private_directory,
+        },
+        sync_transport::BlindSyncPool,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let shared_data_dir = temp.path().join("shared-sync-pool");
+    fs::create_dir_all(&shared_data_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shared_data_dir, fs::Permissions::from_mode(0o750)).unwrap();
+    }
+
+    let pool = BlindSyncPool::new(shared_data_dir.clone()).unwrap();
+    let channel_hex = "a".repeat(64);
+    let frame = new_chaff_object_with_bytes(SYNC_OBJECT_BYTES_V1).unwrap();
+    assert!(pool.write_object(&channel_hex, &frame).unwrap());
+    let written_ids = pool.object_ids(&channel_hex).unwrap();
+    assert!(written_ids.contains(&frame.id));
+    let obj_path = pool.channel_path(&channel_hex).unwrap().join(format!(
+        "{}.bin",
+        coyote_vault_core::sync::hex_lower(&frame.id)
+    ));
+    assert_eq!(
+        fs::metadata(&obj_path).unwrap().len(),
+        u64::from(SYNC_OBJECT_BYTES_V1)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root_mode = fs::symlink_metadata(&shared_data_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            root_mode, 0o750,
+            "BlindSyncPool writes must not strip group permissions on shared data_dir"
+        );
+    }
+
+    // Verify private `state_dir` caching records hardened directories after first pass and detects
+    // external permission drift on Unix.
+    let private_state = temp.path().join("private-state");
+    assert!(!is_cached_hardened_private_directory(&private_state));
+    create_private_directory(&private_state).unwrap();
+    assert!(is_cached_hardened_private_directory(&private_state));
+    // Repeat calls and child private file writes hit the cached hardened directory cleanly.
+    create_private_directory(&private_state).unwrap();
+    create_new_private_file_sync(&private_state.join("prefs.json"), b"{}").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&private_state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !is_cached_hardened_private_directory(&private_state),
+            "cache must evict directory if external chmod loosened 0700 permissions"
+        );
+        create_private_directory(&private_state).unwrap();
+        assert!(is_cached_hardened_private_directory(&private_state));
+        assert_eq!(
+            fs::symlink_metadata(&private_state)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+}
+
+#[test]
+fn external_cli_write_while_daemon_unlocked_flushes_outbound_sync_and_advances_generation() {
+    use coyote_vault_core::storage::{UnlockFactors, Vault};
+    use coyote_vault_daemon::{protocol::ItemQueryParams, sync_transport::BlindSyncPool};
+    use secrecy::SecretString;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = sync_config(dir.path());
+    cfg.auto_sync_interval = Duration::from_millis(75);
+    let mut server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = crate::client(dir.path());
+    let data_dir = dir.path().join("cli-coherency-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let key_path = dir.path().join("vault.key");
+
+    let (profile, _, _) = initialize_in_data_dir(
+        &client,
+        dir.path(),
+        &data_dir,
+        Some(key_path.clone()),
+        false,
+    );
+    let pool = BlindSyncPool::new(data_dir.clone()).unwrap();
+    let before_objects = pool.object_ids(&profile.blind_channel_id).unwrap();
+    let before_status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(before_status.item_count, Some(0));
+
+    // Open a second `Vault` handle directly on `cache_vault_path` while `coyoted` remains Unlocked
+    // (exercising `busy_timeout = 5_000 ms`) and commit an item offline from `coyoted`'s IPC path.
+    let cache_vault_path = active_cache_path(dir.path());
+    let added_id = {
+        let pw = SecretString::from(HUMAN_PASSWORD);
+        let key_factor =
+            coyote_vault_core::keyfile::derive_keyfiles_factor(&[key_path.as_path()]).unwrap();
+        let mut external_vault = Vault::open_with_factors(
+            &cache_vault_path,
+            UnlockFactors {
+                master_password: &pw,
+                keyfile_factor: &key_factor,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let rec = coyote_vault_core::envelope::VaultRecord {
+            kind: coyote_vault_core::envelope::RecordKind::Real,
+            revision: 1,
+            title: "External CLI Added Login".into(),
+            username: "cli@example.com".into(),
+            password: "external-cli-secret-password".into(),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: coyote_vault_core::sync::HlcTimestamp::default(),
+            url: Some("https://cli.example.com".into()),
+            notes: None,
+            updated_at_unix: 1_700_600_000,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            hlc: coyote_vault_core::sync::HlcTimestamp::default(),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+        };
+        let id = external_vault.add_item(&rec).unwrap();
+        assert!(external_vault.has_pending_outbound_sync().unwrap());
+        id
+    };
+
+    // Wait for `coyoted-autosync` to observe external `data_version` + `has_pending_outbound_sync`,
+    // publish the `0x02` delta shard to `<data_dir>/<blind_channel_id>/`, and advance `vault_generation`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut synced = false;
+    while Instant::now() < deadline {
+        let after_objects = pool.object_ids(&profile.blind_channel_id).unwrap();
+        let new_shard_published = after_objects.difference(&before_objects).next().is_some();
+        let status = match client.request(&DaemonRequest::Status).unwrap() {
+            DaemonResponse::Status { ref status } => status.clone(),
+            _ => unreachable!(),
+        };
+        if new_shard_published
+            && status.item_count == Some(1)
+            && status.vault_generation > before_status.vault_generation
+        {
+            synced = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        synced,
+        "external CLI write must automatically flush 0x02 delta to data_dir and advance DaemonStatus.vault_generation + item_count"
+    );
+
+    // `QueryItems` must also reflect the external CLI item via `(items_mutation_epoch, sqlite_data_version)`.
+    match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(ItemQueryParams::default()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => {
+            assert_eq!(page.total_matched, 1);
+            assert_eq!(page.items[0].id, added_id);
+        }
+        _ => unreachable!(),
+    }
+    server.stop();
+}

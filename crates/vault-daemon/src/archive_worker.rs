@@ -574,7 +574,7 @@ pub fn run_archive_worker_stdio(kind: &str) -> Result<(), String> {
 /// # Returns
 /// `Some(u32)` containing the effective Unix UID when determinable, or `None` if probing fails.
 #[cfg(unix)]
-fn current_unix_euid() -> Option<u32> {
+pub(crate) fn current_unix_euid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     if let Ok(proc_self) = fs::metadata("/proc/self") {
         return Some(proc_self.uid());

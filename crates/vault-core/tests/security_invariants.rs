@@ -9203,3 +9203,109 @@ fn list_files_reads_zero_item_rows_when_vault_has_no_files_and_get_items_batch_p
     }
     Ok(())
 }
+
+#[test]
+fn shared_folder_tombstone_merge_prunes_orphaned_breach_cache_entry() -> Result<(), VaultError> {
+    use coyote_vault_core::lookout::PersistedBreachEntry;
+
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let owner_path = dir.path().join("owner_shared_prune.vault");
+    let member_path = dir.path().join("member_shared_prune.vault");
+    let owner_key = test_device_key(b"shared-prune-owner-device-key");
+    let member_key = test_device_key(b"shared-prune-member-device-key");
+    let pw = SecretString::from("correct horse battery staple");
+
+    let mut owner = Vault::init_with_enrollment(
+        &owner_path,
+        NewSlotEnrollment {
+            label: "owner".into(),
+            master_password: &pw,
+            keyfile_factor: &owner_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+    let mut member = Vault::init_with_enrollment(
+        &member_path,
+        NewSlotEnrollment {
+            label: "member".into(),
+            master_password: &pw,
+            keyfile_factor: &member_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+
+    let folder_id = owner.create_shared_folder("Team Breach Prune")?;
+    let member_bundle = RecipientKeyBundle::from_public_key(member.public_key());
+    let invite = owner.invite_folder_member(&folder_id, "Member", &member_bundle)?;
+    assert_eq!(member.accept_folder_invite(&invite)?, folder_id);
+
+    let mut shared_login = record("Shared Compromised Login", "team@example.com", "pwned-team");
+    shared_login.folder_id = Some(folder_id);
+    let shared_id = owner.add_item(&shared_login)?;
+    let initial_bundle = owner.export_shared_folder_bundle(&folder_id)?;
+    member.merge_shared_folder_bundle(&initial_bundle)?;
+
+    let personal_id = member.add_item(&record(
+        "Personal Compromised Login",
+        "personal@example.com",
+        "pwned-personal",
+    ))?;
+
+    member.persist_breach_audit_cache(
+        1_700_400_000,
+        vec![
+            PersistedBreachEntry {
+                item_id: shared_id,
+                password_hmac_tag: Some([0x41; 32]),
+                email_hmac_tag: Some([0x42; 32]),
+                checked_at_unix: 1_700_400_000,
+                pwned_count: 9,
+                site_breach_names: vec!["Adobe".to_owned()],
+                account_breach_names: Vec::new(),
+            },
+            PersistedBreachEntry {
+                item_id: personal_id,
+                password_hmac_tag: Some([0x51; 32]),
+                email_hmac_tag: None,
+                checked_at_unix: 1_700_400_000,
+                pwned_count: 4,
+                site_breach_names: Vec::new(),
+                account_breach_names: Vec::new(),
+            },
+        ],
+    )?;
+    assert_eq!(member.security_state()?.breach_cache.len(), 2);
+
+    // Owner deletes the shared login item and syncs the tombstone bundle to Member.
+    owner.delete_item(&shared_id)?;
+    let tombstone_bundle = owner.export_shared_folder_bundle(&folder_id)?;
+    member.merge_shared_folder_bundle(&tombstone_bundle)?;
+
+    let in_memory_state = member.security_state()?;
+    assert_eq!(in_memory_state.breach_cache.len(), 1);
+    assert_eq!(
+        in_memory_state.breach_cache.first().map(|e| e.item_id),
+        Some(personal_id),
+        "shared-folder tombstone merge must prune deleted shared item from breach_cache"
+    );
+
+    drop(member);
+    let reopened = Vault::open_with_factors(
+        &member_path,
+        UnlockFactors {
+            master_password: &pw,
+            keyfile_factor: &member_key,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )?;
+    let persisted_state = reopened.security_state()?;
+    assert_eq!(persisted_state.breach_cache.len(), 1);
+    assert_eq!(
+        persisted_state.breach_cache.first().map(|e| e.item_id),
+        Some(personal_id)
+    );
+    Ok(())
+}

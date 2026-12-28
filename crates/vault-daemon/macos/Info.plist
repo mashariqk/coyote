@@ -6,5 +6,6 @@
 <key>CFBundleDisplayName</key><string>Coyote Vault</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>LSBackgroundOnly</key><true/>
 <key>LSUIElement</key><true/>
 </dict></plist>

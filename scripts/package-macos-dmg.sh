@@ -14,6 +14,8 @@ cd "${REPO_ROOT}"
 TAURI_CONF="apps/coyote-desktop/src-tauri/tauri.conf.json"
 ENTITLEMENTS_PLIST="apps/coyote-desktop/src-tauri/entitlements.plist"
 ICON_ICNS="apps/coyote-desktop/src-tauri/icons/icon.icns"
+TOUCHID_HELPER_SRC="crates/vault-daemon/macos/coyote_touchid_helper.m"
+TOUCHID_HELPER_PLIST="crates/vault-daemon/macos/Info.plist"
 
 APP_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["version"])' "${TAURI_CONF}")"
 
@@ -43,7 +45,7 @@ DESKTOP_BIN="apps/coyote-desktop/src-tauri/target/${TARGET}/release/coyote-deskt
 DAEMON_BIN="target/${TARGET}/release/coyoted"
 CLI_BIN="target/${TARGET}/release/coyote"
 
-for required_file in "${TAURI_CONF}" "${ENTITLEMENTS_PLIST}" "${ICON_ICNS}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
+for required_file in "${TAURI_CONF}" "${ENTITLEMENTS_PLIST}" "${ICON_ICNS}" "${TOUCHID_HELPER_SRC}" "${TOUCHID_HELPER_PLIST}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
   if [[ ! -f "${required_file}" ]]; then
     printf 'Error: required packaging input missing: %s\n' "${required_file}" >&2
     exit 1
@@ -85,13 +87,44 @@ APP_DIR="${DMG_STAGE}/${PRODUCT_NAME}.app"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+HELPERS_DIR="${CONTENTS_DIR}/Helpers"
+HELPER_APP_DIR="${HELPERS_DIR}/Coyote Vault Auth.app"
+HELPER_CONTENTS_DIR="${HELPER_APP_DIR}/Contents"
+HELPER_MACOS_DIR="${HELPER_CONTENTS_DIR}/MacOS"
+HELPER_RESOURCES_DIR="${HELPER_CONTENTS_DIR}/Resources"
 
-mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${OUT_DIR}"
+case "${TARGET}" in
+  aarch64-apple-darwin)
+    CLANG_TARGET="arm64-apple-macos11.0"
+    ;;
+  x86_64-apple-darwin)
+    CLANG_TARGET="x86_64-apple-macos11.0"
+    ;;
+  *)
+    printf 'Error: unsupported macOS target triple for Touch ID helper compilation: %s\n' "${TARGET}" >&2
+    exit 1
+    ;;
+esac
+
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${HELPER_MACOS_DIR}" "${HELPER_RESOURCES_DIR}" "${OUT_DIR}"
 
 cp "${DESKTOP_BIN}" "${MACOS_DIR}/coyote-desktop"
 cp "${DAEMON_BIN}" "${MACOS_DIR}/coyoted"
 cp "${CLI_BIN}" "${MACOS_DIR}/coyote"
 chmod 0755 "${MACOS_DIR}/coyote-desktop" "${MACOS_DIR}/coyoted" "${MACOS_DIR}/coyote"
+
+/usr/bin/clang \
+  -O2 \
+  -fobjc-arc \
+  -target "${CLANG_TARGET}" \
+  -framework Foundation \
+  -framework LocalAuthentication \
+  "${TOUCHID_HELPER_SRC}" \
+  -o "${HELPER_MACOS_DIR}/Coyote Vault"
+cp "${TOUCHID_HELPER_PLIST}" "${HELPER_CONTENTS_DIR}/Info.plist"
+cp "${ICON_ICNS}" "${HELPER_RESOURCES_DIR}/AppIcon.icns"
+chmod 0755 "${HELPER_MACOS_DIR}/Coyote Vault"
+chmod 0644 "${HELPER_CONTENTS_DIR}/Info.plist" "${HELPER_RESOURCES_DIR}/AppIcon.icns"
 
 cp "${ICON_ICNS}" "${RESOURCES_DIR}/icon.icns"
 cp LICENSE NOTICE README.md "${RESOURCES_DIR}/"
@@ -134,13 +167,12 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
   <true/>
   <key>NSCameraUsageDescription</key>
   <string>Coyote uses the camera locally to scan CYQ1 Recovery Kits and TOTP 2FA QR codes.</string>
-  <key>NSAppleEventsUsageDescription</key>
-  <string>Coyote uses system dialogs to choose vault folders and files.</string>
 </dict>
 </plist>
 EOF
 
 /usr/bin/plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
+/usr/bin/plutil -lint "${HELPER_CONTENTS_DIR}/Info.plist" >/dev/null
 /usr/bin/plutil -lint "${ENTITLEMENTS_PLIST}" >/dev/null
 /usr/bin/xattr -cr "${APP_DIR}"
 
@@ -218,18 +250,21 @@ sys.stderr.write(f"Error: requested APPLE_SIGNING_IDENTITY ({requested!r}) did n
 sys.exit(1)
 ')"
 
-  printf '==> Signing Mach-O executables and %s.app (Hardened Runtime + Secure Timestamp)\n' "${PRODUCT_NAME}"
+  printf '==> Signing Mach-O executables, Touch ID helper, and %s.app (Hardened Runtime + Secure Timestamp)\n' "${PRODUCT_NAME}"
+  /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${HELPER_APP_DIR}"
   /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${MACOS_DIR}/coyoted"
   /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${MACOS_DIR}/coyote"
   /usr/bin/codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS_PLIST}" --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${APP_DIR}"
 elif [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   LOCAL_SIGN_ID="$(python3 -c 'import os; s = os.environ["APPLE_SIGNING_IDENTITY"].strip(); print(s[1:-1].strip() if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'\''" else s)')"
   printf '==> Signing %s.app using local Keychain identity (%s)\n' "${PRODUCT_NAME}" "${LOCAL_SIGN_ID}"
+  /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${HELPER_APP_DIR}"
   /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${MACOS_DIR}/coyoted"
   /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${MACOS_DIR}/coyote"
   /usr/bin/codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS_PLIST}" --sign "${LOCAL_SIGN_ID}" "${APP_DIR}"
 else
   printf '==> Ad-hoc signing %s.app (local build without Apple Developer ID credentials)\n' "${PRODUCT_NAME}"
+  /usr/bin/codesign --force --sign - "${HELPER_APP_DIR}"
   /usr/bin/codesign --force --sign - "${MACOS_DIR}/coyoted"
   /usr/bin/codesign --force --sign - "${MACOS_DIR}/coyote"
   /usr/bin/codesign --force --entitlements "${ENTITLEMENTS_PLIST}" --sign - "${APP_DIR}"
