@@ -10027,3 +10027,334 @@ fn runtime_index_rejects_overlapping_folder_members_and_packs_32mib_composite_sl
     }
     Ok(())
 }
+
+#[test]
+fn crdt_personal_folder_tombstone_unfiles_items_and_enforces_subset_invariant()
+-> Result<(), VaultError> {
+    use std::collections::BTreeMap;
+
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use coyote_vault_core::{
+        crypto::VaultRuntimeIndex,
+        storage::{MIN_CHAFF_RESERVE, validate_runtime_index_roundtrip},
+        sync::HlcTimestamp,
+    };
+
+    // 1. Verify `validate_runtime_index_roundtrip` rejects any `VaultRuntimeIndex` whose
+    //    `personal_folder_members` contains a `folder_id` absent from `personal_folder_ids`.
+    let mut chaff_raw = Vec::with_capacity(61 * 24);
+    for idx in 1..=61u128 {
+        let cid = Uuid::from_u128(0x1100_0000 + idx);
+        chaff_raw.extend_from_slice(cid.as_bytes());
+        chaff_raw.extend_from_slice(&1u64.to_le_bytes());
+    }
+    const {
+        assert!(61 >= MIN_CHAFF_RESERVE);
+    }
+    let pf_known = Uuid::from_u128(0x3100_0001);
+    let pf_orphan = Uuid::from_u128(0x3100_0099);
+    let item_a = Uuid::from_u128(0x5100_0001);
+    let item_b = Uuid::from_u128(0x5100_0002);
+
+    let mut pf_ids_raw = Vec::with_capacity(16);
+    pf_ids_raw.extend_from_slice(pf_known.as_bytes());
+
+    let mut bad_members_raw = Vec::new();
+    for (fid, mid) in [(pf_known, item_a), (pf_orphan, item_b)] {
+        bad_members_raw.extend_from_slice(fid.as_bytes());
+        bad_members_raw.extend_from_slice(&1u32.to_le_bytes());
+        bad_members_raw.extend_from_slice(mid.as_bytes());
+    }
+    let crafted_orphan = VaultRuntimeIndex {
+        non_chaff_rows: 3,
+        total_real_items: 2,
+        active_real_items: 2,
+        max_personal_hlc: HlcTimestamp::default(),
+        folder_hlc_floors: BTreeMap::new(),
+        chaff_entries_base64: STANDARD_NO_PAD.encode(&chaff_raw),
+        shared_folder_ids_base64: String::new(),
+        personal_folder_ids_base64: STANDARD_NO_PAD.encode(&pf_ids_raw),
+        file_parents_base64: String::new(),
+        shared_folder_members_base64: BTreeMap::new(),
+        personal_folder_members_base64: STANDARD_NO_PAD.encode(&bad_members_raw),
+        trashed_record_ids_base64: String::new(),
+    };
+    assert_authentication_failed(validate_runtime_index_roundtrip(&crafted_orphan));
+
+    // 2. Bilateral CRDT test (`A -> B` and `B -> A`): Peer A and Peer B sync a Personal Folder `F`
+    //    containing item `I`. Peer A deletes `F` (`delete_personal_folder`), while Peer B
+    //    concurrently edits `I` inside `F` (`update_item` advancing `organization` HLC past A's
+    //    delete). Both merge orders must keep `personal_folder_members.keys() ⊆ personal_folder_ids`,
+    //    unfile `I` cleanly, and cold-reopen without integrity errors.
+    let directory = TempDir::new().map_err(VaultError::Io)?;
+    let path_a = directory.path().join("pf-sub-a.vault");
+    let path_b = directory.path().join("pf-sub-b.vault");
+    let path_c = directory.path().join("pf-sub-c.vault");
+    let (mut vault_a, key_a) = init_result_vault(&path_a, OLD_PASSWORD)?;
+    let pending_cap = vault_a
+        .pending_sync_capsule()?
+        .ok_or(VaultError::Crypto("expected initial pending sync capsule"))?;
+    let cap_frame = coyote_vault_core::sync::CloudSyncFrame {
+        id: pending_cap.object_id,
+        bytes: pending_cap.bytes.clone(),
+    };
+    vault_a.commit_pending_sync_capsule(&pending_cap)?;
+    let seed = vault_a.recovery_seed()?;
+    let key_b = generate_keyfile_bytes()?;
+    let factor_b = derive_keyfile_slices_factor(&[key_b.as_bytes()])?;
+    let mut vault_b = Vault::create_from_bootstrap_capsule_with_profile(
+        &path_b,
+        OLD_PASSWORD.as_bytes(),
+        &seed,
+        &cap_frame,
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: KdfParams::new_for_testing()?,
+            keyfile_factor: &factor_b,
+            profile: coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+        },
+    )?;
+    let key_c = generate_keyfile_bytes()?;
+    let factor_c = derive_keyfile_slices_factor(&[key_c.as_bytes()])?;
+    let mut vault_c = Vault::create_from_bootstrap_capsule_with_profile(
+        &path_c,
+        OLD_PASSWORD.as_bytes(),
+        &seed,
+        &cap_frame,
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: KdfParams::new_for_testing()?,
+            keyfile_factor: &factor_c,
+            profile: coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+        },
+    )?;
+    let empty_blobs = BTreeMap::new();
+
+    let folder_id = vault_a.create_personal_folder("Subset Invariant Folder")?;
+    let mut initial_item = record("Concurrent Filed Item", "alice", "initial-secret");
+    initial_item.personal_folder_id = Some(folder_id);
+    let item_id = vault_a.add_item(&initial_item)?;
+    let seed_delta = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected seed delta"))?;
+    vault_a.commit_sync_delta(&seed_delta.token)?;
+    vault_b.merge_sync_frames(&seed_delta.frames, &empty_blobs)?;
+    vault_c.merge_sync_frames(&seed_delta.frames, &empty_blobs)?;
+
+    // Peer A deletes Personal Folder `F`.
+    let unfiled = vault_a.delete_personal_folder(&folder_id)?;
+    assert_eq!(unfiled, vec![item_id]);
+    let delta_a = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected folder tombstone delta"))?;
+    vault_a.commit_sync_delta(&delta_a.token)?;
+
+    // Peer B concurrently edits `I` inside `F` (advancing `organization` HLC via tags + favorite).
+    let mut edited_on_b = vault_b.get_item(&item_id)?;
+    edited_on_b.favorite = true;
+    edited_on_b.tags = vec!["urgent".to_owned()];
+    edited_on_b.password = "updated-on-b-secret".to_owned();
+    edited_on_b.updated_at_unix = edited_on_b.updated_at_unix.saturating_add(120);
+    vault_b.update_item(&item_id, &edited_on_b)?;
+    // Perform a second organization update so Peer B's `organization` HLC strictly exceeds Peer A's.
+    let mut edited_on_b2 = vault_b.get_item(&item_id)?;
+    edited_on_b2.tags = vec!["urgent".to_owned(), "prod".to_owned()];
+    edited_on_b2.updated_at_unix = edited_on_b2.updated_at_unix.saturating_add(60);
+    vault_b.update_item(&item_id, &edited_on_b2)?;
+    let delta_b = vault_b
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected concurrent item update delta"))?;
+    vault_b.commit_sync_delta(&delta_b.token)?;
+
+    // Order 1 (`B -> A` on `vault_a`, and `A -> B` on `vault_b`), plus Order 2 (`A -> B` vs `B -> A`
+    // on clean `vault_c` via `merge_sync_frames_isolated`).
+    vault_a.merge_sync_frames_isolated(&delta_b.frames, &empty_blobs)?;
+    vault_b.merge_sync_frames_isolated(&delta_a.frames, &empty_blobs)?;
+
+    vault_c.merge_sync_frames(&delta_a.frames, &empty_blobs)?;
+    vault_c.merge_sync_frames(&delta_b.frames, &empty_blobs)?;
+
+    for peer in [&vault_a, &vault_b, &vault_c] {
+        assert!(peer.list_personal_folders()?.is_empty());
+        let item = peer.get_item(&item_id)?;
+        assert_eq!(item.personal_folder_id, None);
+        assert_eq!(item.password, "updated-on-b-secret");
+        assert!(item.favorite);
+    }
+
+    drop(vault_a);
+    drop(vault_b);
+    drop(vault_c);
+    for (p, k) in [(&path_a, &key_a), (&path_b, &key_b), (&path_c, &key_c)] {
+        let reopened = open_vault(p, OLD_PASSWORD, k)?;
+        assert!(reopened.list_personal_folders()?.is_empty());
+        assert_eq!(reopened.get_item(&item_id)?.personal_folder_id, None);
+    }
+
+    // Out-of-order folder tombstone arriving on Peer D that merged `delta_item2` BEFORE
+    // `delta_f2_tombstone` without ever receiving `delta_f2_create`: Peer D must still unfile
+    // `item2_id` on disk so a subsequent `set_item_favorite` cannot resurrect `Some(folder2_id)`!
+    let mut vault_a_reopened = open_vault(&path_a, OLD_PASSWORD, &key_a)?;
+    let mut vault_b_reopened = open_vault(&path_b, OLD_PASSWORD, &key_b)?;
+    let folder2_id = vault_a_reopened.create_personal_folder("Out Of Order Deleted Folder")?;
+    let delta_f2_create = vault_a_reopened
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected folder2 create delta"))?;
+    vault_a_reopened.commit_sync_delta(&delta_f2_create.token)?;
+    vault_b_reopened.merge_sync_frames(&delta_f2_create.frames, &empty_blobs)?;
+
+    let mut item2 = record("Out Of Order Filed Item", "bob", "ooo-secret");
+    item2.personal_folder_id = Some(folder2_id);
+    let item2_id = vault_b_reopened.add_item(&item2)?;
+    let delta_item2 = vault_b_reopened
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected item2 delta"))?;
+    vault_b_reopened.commit_sync_delta(&delta_item2.token)?;
+
+    // Peer A deletes empty `folder2_id` concurrently (exporting ONLY `(folder2_id, Tombstone)`).
+    assert!(
+        vault_a_reopened
+            .delete_personal_folder(&folder2_id)?
+            .is_empty()
+    );
+    let delta_f2_tombstone = vault_a_reopened
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected folder2 tombstone delta"))?;
+    vault_a_reopened.commit_sync_delta(&delta_f2_tombstone.token)?;
+
+    let path_d = directory.path().join("pf-tombstone-peer-d.vault");
+    let key_d = test_device_key(b"pf-tombstone-peer-d-key");
+    let mut vault_d = Vault::create_from_bootstrap_capsule_with_profile(
+        &path_d,
+        OLD_PASSWORD.as_bytes(),
+        &seed,
+        &cap_frame,
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: KdfParams::new_for_testing()?,
+            keyfile_factor: &key_d,
+            profile: coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+        },
+    )?;
+    vault_d.merge_sync_frames(&delta_item2.frames, &empty_blobs)?;
+    vault_d.merge_sync_frames(&delta_f2_tombstone.frames, &empty_blobs)?;
+    vault_d.set_item_favorite(&item2_id, true)?;
+    let delta_d = vault_d
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected favorite delta from peer D"))?;
+    vault_d.commit_sync_delta(&delta_d.token)?;
+    vault_a_reopened.merge_sync_frames(&delta_d.frames, &empty_blobs)?;
+    assert!(vault_a_reopened.get_item(&item2_id)?.favorite);
+    assert_eq!(
+        vault_a_reopened.get_item(&item2_id)?.personal_folder_id,
+        None,
+        "set_item_favorite after out-of-order folder tombstone must never resurrect personal_folder_id"
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_cas_attachment_materializes_even_when_unrelated_delta_applies_in_same_pass()
+-> Result<(), VaultError> {
+    use std::collections::BTreeMap;
+
+    let directory = TempDir::new().map_err(VaultError::Io)?;
+    let path_origin = directory.path().join("cas-origin.vault");
+    let path_iso = directory.path().join("cas-peer-iso.vault");
+    let path_strict = directory.path().join("cas-peer-strict.vault");
+    let (mut origin, _key_origin) = init_result_vault(&path_origin, OLD_PASSWORD)?;
+    let pending_cap = origin
+        .pending_sync_capsule()?
+        .ok_or(VaultError::Crypto("expected initial pending sync capsule"))?;
+    let cap_frame = coyote_vault_core::sync::CloudSyncFrame {
+        id: pending_cap.object_id,
+        bytes: pending_cap.bytes.clone(),
+    };
+    origin.commit_pending_sync_capsule(&pending_cap)?;
+    let seed = origin.recovery_seed()?;
+    let peer_factor = test_device_key(b"cas-pending-same-pass-peer-key");
+    let mut peer_iso = Vault::create_from_bootstrap_capsule_with_profile(
+        &path_iso,
+        OLD_PASSWORD.as_bytes(),
+        &seed,
+        &cap_frame,
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: KdfParams::new_for_testing()?,
+            keyfile_factor: &peer_factor,
+            profile: coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+        },
+    )?;
+    let mut peer_strict = Vault::create_from_bootstrap_capsule_with_profile(
+        &path_strict,
+        OLD_PASSWORD.as_bytes(),
+        &seed,
+        &cap_frame,
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: KdfParams::new_for_testing()?,
+            keyfile_factor: &peer_factor,
+            profile: coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+        },
+    )?;
+
+    let file_bytes = b"post-adr-032-delayed-cas-slice-payload-bytes".to_vec();
+    let file1_id = origin.add_file(NewFileInput {
+        filename: "runbook.txt".to_owned(),
+        mime_type: "text/plain".to_owned(),
+        notes: None,
+        updated_at_unix: 1_700_000_500,
+        folder_id: None,
+        parent_id: None,
+        bytes: &file_bytes,
+    })?;
+    let delta1 = origin
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected file delta 1"))?;
+    origin.commit_sync_delta(&delta1.token)?;
+    assert!(!delta1.blobs.is_empty());
+
+    let login2_id = origin.add_item(&record("Unrelated Login L2", "bob", "l2-secret"))?;
+    let delta2 = origin
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected login delta 2"))?;
+    origin.commit_sync_delta(&delta2.token)?;
+
+    // Step 1: Merge `delta1` WITHOUT its `0x04` CAS slice (`pending_files == 1`).
+    let empty_blobs = BTreeMap::new();
+    let r1_iso = peer_iso.merge_sync_frames_isolated(&delta1.frames, &empty_blobs)?;
+    assert_eq!(r1_iso.report.applied_frames, 1);
+    assert_eq!(r1_iso.report.pending_files, 1);
+    assert_eq!(r1_iso.report.imported_files, 0);
+
+    let r1_strict = peer_strict.merge_sync_frames(&delta1.frames, &empty_blobs)?;
+    assert_eq!(r1_strict.applied_frames, 1);
+    assert_eq!(r1_strict.pending_files, 1);
+    assert_eq!(r1_strict.imported_files, 0);
+
+    // Step 2: Supply BOTH `B1` in `blob_frames` AND `delta2` (updating unrelated login `L2`) in a
+    // single merge call; `File1` must materialize immediately without waiting for an idle pass.
+    let mut blob_frames = BTreeMap::new();
+    for blob in &delta1.blobs {
+        blob_frames.insert(blob.frame.id, blob.frame.clone());
+    }
+
+    let r2_iso = peer_iso.merge_sync_frames_isolated(&delta2.frames, &blob_frames)?;
+    assert_eq!(r2_iso.report.applied_frames, 1);
+    assert_eq!(r2_iso.report.imported_files, 1);
+    assert_eq!(r2_iso.report.pending_files, 0);
+    assert_eq!(
+        peer_iso.get_file(&file1_id)?.bytes.as_slice(),
+        file_bytes.as_slice()
+    );
+    assert_eq!(peer_iso.get_item(&login2_id)?.title, "Unrelated Login L2");
+
+    let r2_strict = peer_strict.merge_sync_frames(&delta2.frames, &blob_frames)?;
+    assert_eq!(r2_strict.applied_frames, 1);
+    assert_eq!(r2_strict.imported_files, 1);
+    assert_eq!(r2_strict.pending_files, 0);
+    assert_eq!(
+        peer_strict.get_file(&file1_id)?.bytes.as_slice(),
+        file_bytes.as_slice()
+    );
+    assert_eq!(
+        peer_strict.get_item(&login2_id)?.title,
+        "Unrelated Login L2"
+    );
+    Ok(())
+}

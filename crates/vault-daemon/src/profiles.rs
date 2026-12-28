@@ -271,6 +271,20 @@ impl VaultProfileRegistry {
         self.profiles.push(entry);
     }
 
+    /// Removes a registered profile by `profile_id` when rolling back an aborted profile creation.
+    ///
+    /// # Arguments
+    /// * `profile_id` - Target profile UUID to remove from `self.profiles`.
+    ///
+    /// # Returns
+    /// * `true` if at least one matching entry was removed; `false` otherwise.
+    pub fn remove(&mut self, profile_id: &Uuid) -> bool {
+        let before = self.profiles.len();
+        self.profiles
+            .retain(|entry| &entry.profile_id != profile_id);
+        self.profiles.len() != before
+    }
+
     /// Looks up a registered profile by exact `profile_id`.
     ///
     /// # Arguments

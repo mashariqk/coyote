@@ -2948,8 +2948,8 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
             .vault
             .record_sync_ignored_object_ids(&isolated.rejected_object_ids)?;
     }
-    let skipped_invalid = isolated.rejected_object_ids.len();
-    let report = isolated.report;
+    let mut skipped_invalid = isolated.rejected_object_ids.len();
+    let mut report = isolated.report;
     let pending = session.vault.sync_pending_blob_ids()?;
     let blobs = transport.read_blobs(&channel_id, &pending)?;
     let has_empty_pending = session
@@ -2959,7 +2959,13 @@ fn sync_pool_cli(session: &mut Session, root: &Path) -> anyhow::Result<()> {
         .values()
         .any(|manifest| manifest.total_size == 0);
     if !blobs.is_empty() || has_empty_pending {
-        session.vault.retry_pending_files(&blobs)?;
+        let (retried, saw_invalid_cas) = session.vault.retry_pending_files_isolated(&blobs)?;
+        if saw_invalid_cas {
+            skipped_invalid = skipped_invalid.saturating_add(1);
+        }
+        report.inserted = report.inserted.saturating_add(retried.inserted);
+        report.merged = report.merged.saturating_add(retried.merged);
+        report.unchanged = report.unchanged.saturating_add(retried.unchanged);
     }
     while let Some(export) = session.vault.export_sync_delta()? {
         for blob in &export.blobs {
@@ -3311,7 +3317,7 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
     let (canonical_data_dir, object_bytes, channel_hex) =
         resolve_connect_data_dir(options.data_dir, &sync_root_key, &state_dir, &runtime_dir)?;
 
-    let mut registry = VaultProfileRegistry::load(&state_dir)?;
+    let registry = VaultProfileRegistry::load(&state_dir)?;
     let existing = registry
         .find_by_data_dir_and_channel(&canonical_data_dir, &channel_hex)
         .cloned();
@@ -3435,7 +3441,7 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
         let pending = vault.sync_pending_blob_ids()?;
         if !pending.is_empty() {
             let blobs = transport.read_blobs(&channel_hex, &pending)?;
-            vault.retry_pending_files(&blobs)?;
+            let _ = vault.retry_pending_files_isolated(&blobs)?;
         }
         for folder in vault.list_shared_folders()? {
             let Ok(folder_bytes) = vault.shared_folder_object_bytes(&folder.folder_id) else {
@@ -3499,40 +3505,62 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
         }
     };
 
-    let enroll_result = (|| -> anyhow::Result<()> {
+    let new_slot_id = vault.unlocked_via_slot_id();
+    let mut enrolled_in_keychain = false;
+    let mut wrote_explicit_key = false;
+    let mut wrote_default_key = false;
+    let mut previous_default_key_backup: Option<Zeroizing<Vec<u8>>> = None;
+    let commit_result = (|| -> anyhow::Result<()> {
         if use_keychain {
-            keychain_provider.store_slot_key(&vault.unlocked_via_slot_id(), generated.as_str())?;
+            keychain_provider.store_slot_key(&new_slot_id, generated.as_str())?;
+            enrolled_in_keychain = true;
         } else if let Some(explicit) = &explicit_key_path {
             write_bytes_new(explicit, generated.as_bytes())?;
+            wrote_explicit_key = true;
         } else if let Some(default_key) = &effective_key_path {
+            if let Ok(meta) = std::fs::symlink_metadata(default_key)
+                && meta.is_file()
+                && meta.len() <= MAX_KEYFILE_BYTES
+            {
+                previous_default_key_backup = Some(Zeroizing::new(std::fs::read(default_key)?));
+            }
             overwrite_cli_private_key(default_key, generated.as_bytes())?;
+            wrote_default_key = true;
         }
+        let now_unix = current_unix_seconds()?;
+        let due_at = vault.record_master_password_verified(now_unix)?;
+        let entry = VaultProfileEntry {
+            profile_id,
+            display_name: display_name.clone(),
+            data_dir: canonical_data_dir.clone(),
+            blind_channel_id: channel_hex,
+            cache_vault_path: target_cache_path.clone(),
+            last_opened_unix: now_unix,
+            master_password_due_at_unix: Some(due_at),
+            force_master_password_unlock: false,
+        };
+        let mut latest_registry = VaultProfileRegistry::load(&state_dir)?;
+        latest_registry.upsert(entry);
+        latest_registry.save(&state_dir)?;
         Ok(())
     })();
-    if let Err(error) = enroll_result {
+    if let Err(error) = commit_result {
+        if enrolled_in_keychain {
+            let _ = keychain_provider.delete_slot_key(&new_slot_id);
+        }
+        if wrote_explicit_key && let Some(explicit) = &explicit_key_path {
+            zero_wipe_and_remove(explicit);
+        } else if wrote_default_key && let Some(default_key) = &effective_key_path {
+            if let Some(prev_bytes) = &previous_default_key_backup {
+                let _ = overwrite_cli_private_key(default_key, prev_bytes.as_slice());
+            } else {
+                zero_wipe_and_remove(default_key);
+            }
+        }
         drop(vault);
         cleanup_cache_and_sidecars(&target_cache_path);
-        if let Some(explicit) = &explicit_key_path {
-            zero_wipe_and_remove(explicit);
-        }
         return Err(error);
     }
-
-    let now_unix = current_unix_seconds()?;
-    let due_at = vault.record_master_password_verified(now_unix)?;
-    let entry = VaultProfileEntry {
-        profile_id,
-        display_name: display_name.clone(),
-        data_dir: canonical_data_dir.clone(),
-        blind_channel_id: channel_hex,
-        cache_vault_path: target_cache_path.clone(),
-        last_opened_unix: now_unix,
-        master_password_due_at_unix: Some(due_at),
-        force_master_password_unlock: false,
-    };
-    let new_slot_id = vault.unlocked_via_slot_id();
-    registry.upsert(entry);
-    registry.save(&state_dir)?;
     if let Some(prev) = existing
         && !paths_equal(&prev.cache_vault_path, &target_cache_path)
     {
@@ -4124,7 +4152,7 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
         Some(explicit) => validate_profile_display_name(explicit)?,
         None => derive_default_display_name(&canonical_data_dir),
     };
-    let mut registry = VaultProfileRegistry::load(&state_dir)?;
+    let registry = VaultProfileRegistry::load(&state_dir)?;
     if let Some(save_path) = options.save_kit {
         reject_key_path_inside_data_dirs(save_path, Some(&canonical_data_dir), &registry)?;
         validate_json_output(cli, save_path)?;
@@ -4282,8 +4310,9 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
             master_password_due_at_unix: Some(due_at),
             force_master_password_unlock: false,
         };
-        registry.upsert(entry);
-        registry.save(&state_dir)?;
+        let mut latest_registry = VaultProfileRegistry::load(&state_dir)?;
+        latest_registry.upsert(entry);
+        latest_registry.save(&state_dir)?;
         Ok((vault, keyfile_paths, recovery_qr))
     })();
 

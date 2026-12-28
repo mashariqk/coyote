@@ -1528,10 +1528,7 @@ pub fn check_and_execute_distress(
     else {
         return Ok(false);
     };
-    let active_paths = session
-        .protected_paths(now)
-        .map(|(_, paths)| paths)
-        .unwrap_or_default();
+    let (_, active_paths) = session.peek_resident_profile_and_keyfiles();
     let _ = session.lock(true, now);
     if let Some(paused) = runtime.watcher_paused {
         paused.store(true, Ordering::SeqCst);

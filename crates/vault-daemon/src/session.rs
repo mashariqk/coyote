@@ -3788,13 +3788,9 @@ impl Session {
         fallback_profile_id: Option<Uuid>,
         now: Instant,
     ) -> (SessionState, Option<Uuid>) {
+        let resident_id = self.peek_resident_profile_and_keyfiles().0;
         self.enforce_timeouts(now);
-        let active_id = match &self.state {
-            State::Unlocked { profile, .. } | State::SoftLocked { profile, .. } => {
-                Some(profile.profile_id)
-            }
-            State::ColdLocked => fallback_profile_id,
-        };
+        let active_id = resident_id.or(fallback_profile_id);
         if let Some(pid) = active_id {
             self.biometric_locked_profiles.insert(pid);
             self.pending_forced_password_profiles.insert(pid);
@@ -4762,6 +4758,60 @@ impl Session {
         }
         for summary in summaries {
             index.upsert_item(summary, epoch, dv);
+        }
+    }
+
+    /// Reads the currently resident `(profile_id, active_keyfile_paths)` across `Unlocked` and
+    /// `SoftLocked` states **without** running `enforce_timeouts(now)` first so Distress wiping and
+    /// hard-lock sync drains never drop active keyfile paths or profile IDs if a timeout just elapsed.
+    ///
+    /// # Arguments
+    /// * `&self` - Immutable [`Session`] reference.
+    ///
+    /// # Returns
+    /// `(Some(profile_id), active_keyfile_paths)` when `Unlocked` or `SoftLocked`; `(None, Vec::new())` when `ColdLocked`.
+    pub(crate) fn peek_resident_profile_and_keyfiles(&self) -> (Option<Uuid>, Vec<PathBuf>) {
+        match &self.state {
+            State::SoftLocked {
+                profile,
+                active_keyfile_paths,
+                ..
+            }
+            | State::Unlocked {
+                profile,
+                active_keyfile_paths,
+                ..
+            } => (Some(profile.profile_id), active_keyfile_paths.clone()),
+            State::ColdLocked => (None, Vec::new()),
+        }
+    }
+
+    /// Returns the `cache_vault_path` of the currently `Unlocked` session strictly when it matches
+    /// `(expected_profile_id, expected_unlock_epoch)`.
+    ///
+    /// # Arguments
+    /// * `&self` - Immutable [`Session`] reference.
+    /// * `expected_profile_id` - Expected profile UUID.
+    /// * `expected_unlock_epoch` - Expected monotonic `unlock_epoch`.
+    ///
+    /// # Returns
+    /// `Some(PathBuf)` when `State::Unlocked` matches `(expected_profile_id, expected_unlock_epoch)`; `None` otherwise.
+    pub(crate) fn current_vault_path_bound(
+        &self,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+    ) -> Option<PathBuf> {
+        match &self.state {
+            State::Unlocked {
+                profile,
+                unlock_epoch,
+                ..
+            } if profile.profile_id == expected_profile_id
+                && *unlock_epoch == expected_unlock_epoch =>
+            {
+                Some(profile.cache_vault_path.clone())
+            }
+            _ => None,
         }
     }
 

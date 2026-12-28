@@ -1048,6 +1048,7 @@ impl InMemoryRuntimeIndex {
         let mut seen_personal_members = std::collections::BTreeSet::new();
         for (folder_id, members) in &self.personal_folder_members {
             if *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+                || !self.personal_folder_ids.contains(folder_id)
                 || seen_chaff.contains(folder_id)
                 || self.shared_folder_ids.contains(folder_id)
                 || self.file_parents.contains_key(folder_id)
@@ -1316,7 +1317,9 @@ impl InMemoryRuntimeIndex {
                     } else {
                         self.trashed_record_ids.insert(id);
                     }
-                    if let Some(pfid) = curr.personal_folder_id {
+                    if let Some(pfid) = curr.personal_folder_id
+                        && self.personal_folder_ids.contains(&pfid)
+                    {
                         self.personal_folder_members
                             .entry(pfid)
                             .or_default()
@@ -2611,6 +2614,16 @@ impl Vault {
             &self.runtime_index,
             mutation_probe,
         )?;
+        if let Some(fid) = record.folder_id
+            && !next_index.shared_folder_ids.contains(&fid)
+        {
+            return Err(VaultError::FolderNotFound(fid));
+        }
+        if let Some(pfid) = record.personal_folder_id
+            && !next_index.personal_folder_ids.contains(&pfid)
+        {
+            return Err(VaultError::FolderNotFound(pfid));
+        }
         let existing = read_record_row(&transaction, keys.record(), id)?;
         if existing.kind != RecordKind::Real {
             return Err(VaultError::ItemNotFound(*id));
@@ -2684,11 +2697,10 @@ impl Vault {
         updated.clocks = clocks.into_normalized_option_for_record(&updated, updated.hlc);
         let mut attachments = if existing.folder_id != updated.folder_id {
             let attachment_ids = next_index
-                .file_parents
-                .iter()
-                .filter(|(_, parent)| **parent == Some(*id))
-                .map(|(attachment_id, _)| *attachment_id)
-                .collect::<Vec<_>>();
+                .files_by_parent
+                .get(id)
+                .map(|set| set.iter().copied().collect::<Vec<_>>())
+                .unwrap_or_default();
             let mut loaded = Vec::with_capacity(attachment_ids.len());
             for attachment_id in attachment_ids {
                 let att = read_record_row(&transaction, keys.record(), &attachment_id)?;
@@ -2896,7 +2908,11 @@ impl Vault {
     /// New `u64` revision counter of the updated item, or [`VaultError::ItemNotFound`] /
     /// [`VaultError::Crypto`] if missing or currently in Trash.
     pub fn clear_password_history(&mut self, id: &Uuid) -> Result<u64, VaultError> {
-        let mut updated = self.get_item(id)?;
+        self.ensure_pool_verified()?;
+        let mut updated = read_record_row(&self.conn, &self.subkeys.record_key, id)?;
+        if updated.kind != RecordKind::Real {
+            return Err(VaultError::ItemNotFound(*id));
+        }
         if updated.trashed_at_unix.is_some() {
             return Err(VaultError::Crypto("restore item from Trash before editing"));
         }
@@ -4988,11 +5004,10 @@ impl Vault {
         let mut total_attachment_bytes = 0u64;
         if cascade {
             let attachment_ids = next_index
-                .file_parents
-                .iter()
-                .filter(|(_, parent)| **parent == Some(*id))
-                .map(|(file_id, _)| *file_id)
-                .collect::<Vec<_>>();
+                .files_by_parent
+                .get(id)
+                .map(|set| set.iter().copied().collect::<Vec<_>>())
+                .unwrap_or_default();
             for attachment_id in attachment_ids {
                 let attachment = read_record_row(&transaction, keys.record(), &attachment_id)?;
                 if attachment.kind != RecordKind::File {
@@ -5342,11 +5357,10 @@ impl Vault {
         let tick =
             next_hlc_tick_from_clocks(&mut personal_clock, &mut folder_clocks, existing.folder_id)?;
         let attachment_ids = next_index
-            .file_parents
-            .iter()
-            .filter(|(_, parent)| **parent == Some(*id))
-            .map(|(attachment_id, _)| *attachment_id)
-            .collect::<Vec<_>>();
+            .files_by_parent
+            .get(id)
+            .map(|set| set.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
         let mut attachments = Vec::with_capacity(attachment_ids.len());
         for attachment_id in attachment_ids {
             let att = read_record_row(&transaction, keys.record(), &attachment_id)?;
@@ -5516,6 +5530,18 @@ impl Vault {
             &self.runtime_index,
             mutation_probe,
         )?;
+        for (_, imported) in &prepared {
+            if let Some(fid) = imported.folder_id
+                && !next_index.shared_folder_ids.contains(&fid)
+            {
+                return Err(VaultError::FolderNotFound(fid));
+            }
+            if let Some(pfid) = imported.personal_folder_id
+                && !next_index.personal_folder_ids.contains(&pfid)
+            {
+                return Err(VaultError::FolderNotFound(pfid));
+            }
+        }
         let current_non_chaff = next_index.non_chaff_rows as usize;
         let current_total = next_index.total_rows()? as usize;
         let new_count = current_non_chaff
@@ -6408,6 +6434,18 @@ impl Vault {
             &self.runtime_index,
             mutation_probe,
         )?;
+        if record.kind == RecordKind::Real {
+            if let Some(fid) = record.folder_id
+                && !next_index.shared_folder_ids.contains(&fid)
+            {
+                return Err(VaultError::FolderNotFound(fid));
+            }
+            if let Some(pfid) = record.personal_folder_id
+                && !next_index.personal_folder_ids.contains(&pfid)
+            {
+                return Err(VaultError::FolderNotFound(pfid));
+            }
+        }
         let need_expand = next_index.chaff_entries.len() <= MIN_CHAFF_RESERVE;
         remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
         let existing_chaff_count = next_index.chaff_entries.len();
@@ -6479,6 +6517,82 @@ impl Vault {
         let existing = read_record_row(&transaction, keys.record(), id)?;
         if existing.kind == RecordKind::Chaff {
             return Err(VaultError::AuthenticationFailed);
+        }
+        if existing.kind != record.kind {
+            return Err(match record.kind {
+                RecordKind::File => VaultError::FileNotFound(*id),
+                RecordKind::PersonalFolder | RecordKind::SharedFolder => {
+                    VaultError::FolderNotFound(*id)
+                }
+                _ => VaultError::ItemNotFound(*id),
+            });
+        }
+        if existing.trashed_at_unix != record.trashed_at_unix {
+            return Err(VaultError::Crypto(
+                "record trash state changed concurrently",
+            ));
+        }
+        if existing.revision.checked_add(1) != Some(record.revision) {
+            return Err(VaultError::Crypto("record changed concurrently"));
+        }
+        if record.kind == RecordKind::File
+            && existing
+                .file
+                .as_ref()
+                .and_then(|meta| meta.local_storage.as_ref())
+                != record
+                    .file
+                    .as_ref()
+                    .and_then(|meta| meta.local_storage.as_ref())
+        {
+            return Err(VaultError::Crypto("file blocks changed concurrently"));
+        }
+        if let Some(existing_folder) = existing.folder_id
+            && record.folder_id != Some(existing_folder)
+        {
+            return Err(VaultError::Crypto(
+                "cannot reassign a shared-folder record in place; delete and re-add in destination",
+            ));
+        }
+        if let Some(fid) = record.folder_id
+            && existing.folder_id != Some(fid)
+            && !next_index.shared_folder_ids.contains(&fid)
+        {
+            return Err(VaultError::FolderNotFound(fid));
+        }
+        if let Some(pfid) = record.personal_folder_id
+            && existing.personal_folder_id != Some(pfid)
+            && !next_index.personal_folder_ids.contains(&pfid)
+        {
+            return Err(VaultError::FolderNotFound(pfid));
+        }
+        if record.kind == RecordKind::File
+            && let Some(pid) = record.file.as_ref().and_then(|meta| meta.parent_id)
+        {
+            let parent = read_record_optional(&transaction, keys.record(), &pid)?
+                .ok_or(VaultError::ItemNotFound(pid))?;
+            if parent.kind != RecordKind::Real {
+                return Err(VaultError::ItemNotFound(pid));
+            }
+            if parent.trashed_at_unix.is_some() {
+                return Err(VaultError::Crypto("restore item from Trash before editing"));
+            }
+            if parent.folder_id != record.folder_id {
+                return Err(VaultError::Crypto(
+                    "attached file folder must match parent item folder",
+                ));
+            }
+            let changing_parent =
+                existing.file.as_ref().and_then(|meta| meta.parent_id) != Some(pid);
+            if changing_parent {
+                let current_attached = next_index
+                    .files_by_parent
+                    .get(&pid)
+                    .map_or(0, |files| files.iter().filter(|&&fid| fid != *id).count());
+                if current_attached >= MAX_ATTACHMENTS_PER_ITEM {
+                    return Err(VaultError::Crypto("maximum attachment count reached"));
+                }
+            }
         }
         remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
         let existing_chaff_count = next_index.chaff_entries.len();
@@ -6625,12 +6739,29 @@ impl Vault {
             None
         };
         let current_total = next_index.total_rows()? as usize;
+        let pre_batch_indexed_personal: usize = next_index
+            .personal_folder_members
+            .values()
+            .map(std::collections::BTreeSet::len)
+            .sum();
+        let had_preexisting_unindexed_real =
+            (next_index.total_real_items as usize) > pre_batch_indexed_personal;
+        let mut ordered_incoming: Vec<&(Uuid, VaultRecord)> = incoming.records.iter().collect();
+        ordered_incoming.sort_by_key(|(_, record)| match record.kind {
+            RecordKind::SharedFolder | RecordKind::PersonalFolder => 0u8,
+            RecordKind::Real | RecordKind::File | RecordKind::IntegrationSettings => 1u8,
+            RecordKind::Tombstone => 2u8,
+            RecordKind::Chaff => 3u8,
+        });
         let mut incoming_ids = std::collections::BTreeSet::new();
         let mut incoming_filed_items = Vec::new();
         let mut potential_folder_tombstones = std::collections::BTreeMap::new();
+        let mut unindexed_folder_tombstones = std::collections::BTreeMap::new();
         let mut tombstoned_ids = std::collections::BTreeSet::new();
-        for (id, remote) in &incoming.records {
+        let mut newly_activated_personal_folders = std::collections::BTreeSet::new();
+        for (id, remote) in ordered_incoming {
             incoming_ids.insert(*id);
+            let was_active_pf = next_index.personal_folder_ids.contains(id);
             let step = merge_record_row_indexed(
                 &transaction,
                 keys,
@@ -6641,6 +6772,9 @@ impl Vault {
                 staged_blocks.as_mut(),
             )?;
             blocks_mutated |= step.blocks_mutated;
+            if !was_active_pf && step.final_record.kind == RecordKind::PersonalFolder {
+                newly_activated_personal_folders.insert(*id);
+            }
             if step.final_record.kind == RecordKind::Tombstone {
                 tombstoned_ids.insert(*id);
             }
@@ -6655,13 +6789,14 @@ impl Vault {
                     None | Some(RecordKind::PersonalFolder) | Some(RecordKind::Tombstone)
                 )
             {
-                potential_folder_tombstones.insert(
-                    *id,
-                    (
-                        step.final_record.max_hlc(),
-                        step.final_record.updated_at_unix,
-                    ),
+                let stamp = (
+                    step.final_record.max_hlc(),
+                    step.final_record.updated_at_unix,
                 );
+                potential_folder_tombstones.insert(*id, stamp);
+                if !was_active_pf && step.previous_kind.is_none() {
+                    unindexed_folder_tombstones.insert(*id, stamp);
+                }
             }
             match step.outcome {
                 MergeOutcome::Inserted => report.inserted += 1,
@@ -6702,6 +6837,46 @@ impl Vault {
             &mut next_index.chaff_entries,
             target_chaff,
         )?;
+        if folder_scope.is_none()
+            && had_preexisting_unindexed_real
+            && (!newly_activated_personal_folders.is_empty()
+                || !unindexed_folder_tombstones.is_empty())
+        {
+            let matched = scan_items_matching_inner(&transaction, keys, false, |item_id, rec| {
+                !incoming_ids.contains(item_id)
+                    && rec.kind == RecordKind::Real
+                    && rec.personal_folder_id.is_some_and(|pfid| {
+                        newly_activated_personal_folders.contains(&pfid)
+                            || unindexed_folder_tombstones.contains_key(&pfid)
+                    })
+            })?;
+            for (item_id, rec) in matched.into_records() {
+                if let Some(pfid) = rec.personal_folder_id {
+                    if newly_activated_personal_folders.contains(&pfid)
+                        && next_index.personal_folder_ids.contains(&pfid)
+                    {
+                        next_index
+                            .personal_folder_members
+                            .entry(pfid)
+                            .or_default()
+                            .insert(item_id);
+                    } else if let Some(&(tomb_clock, tomb_ts)) =
+                        unindexed_folder_tombstones.get(&pfid)
+                    {
+                        unfile_item_against_tombstone(
+                            &transaction,
+                            keys,
+                            &mut next_index,
+                            item_id,
+                            &rec,
+                            (tomb_clock, tomb_ts),
+                            &mut candidate_personal_clock,
+                        )?;
+                        post_merge_dirty_ids.push(item_id);
+                    }
+                }
+            }
+        }
         let committed_blocks = if let Some(pool) = staged_blocks {
             if blocks_mutated {
                 Some(pool.rebalance_and_seal(&transaction, keys)?)
@@ -6915,6 +7090,35 @@ impl Vault {
             &self.runtime_index,
             mutation_probe,
         )?;
+        if let Some(fid) = record.folder_id
+            && !next_index.shared_folder_ids.contains(&fid)
+        {
+            return Err(VaultError::FolderNotFound(fid));
+        }
+        if let Some(pid) = input.parent_id {
+            let parent = read_record_optional(&transaction, keys.record(), &pid)?
+                .ok_or(VaultError::ItemNotFound(pid))?;
+            if parent.kind != RecordKind::Real {
+                return Err(VaultError::ItemNotFound(pid));
+            }
+            if parent.trashed_at_unix.is_some() {
+                return Err(VaultError::Crypto("restore item from Trash before editing"));
+            }
+            if parent.folder_id != record.folder_id {
+                return Err(VaultError::Crypto(
+                    "attached file must share the exact folder scope of its parent item",
+                ));
+            }
+            let current_attached = next_index
+                .files_by_parent
+                .get(&pid)
+                .map_or(0, std::collections::BTreeSet::len);
+            if current_attached >= MAX_ATTACHMENTS_PER_ITEM {
+                return Err(VaultError::Crypto(
+                    "item has reached the maximum number of attached files",
+                ));
+            }
+        }
         let mut staged_blocks = StagedBlockPool::load(&transaction, &self.dek, prior_blocks)?;
         let cas_blobs =
             sync_engine::cas_blob_ids_for_bytes(&manifest.sync_state.channel, input.bytes)?;
@@ -7306,53 +7510,17 @@ impl Vault {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(VaultError::Serialization);
         }
-        let existing = self.file_record(file_id)?;
-        let mut record = existing.clone();
+        if let Some(ref name) = filename {
+            validate_filename(name)?;
+        }
+        if let Some(ref mime) = mime_type {
+            validate_mime_type(mime)?;
+        }
+        let precheck = self.file_record(file_id)?;
+        let _ = precheck;
         let sealed = seal_file_chunks(&self.subkeys.attachment_key, file_id, bytes)?;
-        let tick = self.next_hlc_tick_scoped(record.folder_id)?;
-        let mut clocks = FieldClocks::for_record(&record);
-        if let Some(filename) = filename {
-            validate_filename(&filename)?;
-            if record.title != filename {
-                clocks.title = tick;
-            }
-            record.title = filename;
-        }
-        if let Some(mime_type) = mime_type {
-            validate_mime_type(&mime_type)?;
-            if record.username != mime_type {
-                clocks.username = tick;
-            }
-            record.username = mime_type;
-        }
-        let previous_ids = record
-            .file
-            .as_ref()
-            .and_then(|meta| meta.local_storage.as_ref())
-            .map(|storage| decode_file_block_ids(&storage.block_ids_base64))
-            .transpose()?
-            .unwrap_or_default();
-        record.file = Some(FileMeta {
-            parent_id: record.file.as_ref().and_then(|meta| meta.parent_id),
-            parent_hlc: record
-                .file
-                .as_ref()
-                .map(|meta| meta.parent_hlc)
-                .unwrap_or_default(),
-            byte_len: u32::try_from(bytes.len()).map_err(|_| VaultError::Serialization)?,
-            sha384: sealed.sha384,
-            content_hlc: tick,
-            local_storage: Some(crate::files::LocalFileStorage {
-                block_ids_base64: encode_block_ids(&sealed.block_ids),
-            }),
-        });
-        record.updated_at_unix = record.updated_at_unix.max(updated_at_unix);
-        record.revision = record
-            .revision
-            .checked_add(1)
-            .ok_or(VaultError::Crypto("file revision overflow"))?;
-        record.hlc = record.max_hlc().max(tick);
-        record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
+        let byte_len = u32::try_from(bytes.len()).map_err(|_| VaultError::Serialization)?;
+        let encoded_new_blocks = encode_block_ids(&sealed.block_ids);
         self.ensure_blocks_verified_if_needed()?;
         let mutation_probe = self.take_mutation_cache_probe();
         let keys = VaultKeyRing {
@@ -7360,6 +7528,8 @@ impl Vault {
             subkeys: &self.subkeys,
         };
         let prior_blocks = self.blocks_cache.borrow_mut().take();
+        let mut personal_clock = self.clock.borrow().clone();
+        let mut folder_clocks = self.folder_clocks.borrow().clone();
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -7369,6 +7539,59 @@ impl Vault {
             &self.runtime_index,
             mutation_probe,
         )?;
+        observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
+        let existing = read_record_optional(&transaction, keys.record(), file_id)?
+            .ok_or(VaultError::FileNotFound(*file_id))?;
+        if existing.kind == RecordKind::Chaff {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        if existing.kind != RecordKind::File {
+            return Err(VaultError::FileNotFound(*file_id));
+        }
+        let tick =
+            next_hlc_tick_from_clocks(&mut personal_clock, &mut folder_clocks, existing.folder_id)?;
+        let mut record = existing.clone();
+        let mut clocks = FieldClocks::for_record(&record);
+        if let Some(filename) = filename {
+            if record.title != filename {
+                clocks.title = tick;
+            }
+            record.title = filename;
+        }
+        if let Some(mime_type) = mime_type {
+            if record.username != mime_type {
+                clocks.username = tick;
+            }
+            record.username = mime_type;
+        }
+        let previous_ids = existing
+            .file
+            .as_ref()
+            .and_then(|meta| meta.local_storage.as_ref())
+            .map(|storage| decode_file_block_ids(&storage.block_ids_base64))
+            .transpose()?
+            .unwrap_or_default();
+        record.file = Some(FileMeta {
+            parent_id: existing.file.as_ref().and_then(|meta| meta.parent_id),
+            parent_hlc: existing
+                .file
+                .as_ref()
+                .map(|meta| meta.parent_hlc)
+                .unwrap_or_default(),
+            byte_len,
+            sha384: sealed.sha384,
+            content_hlc: tick,
+            local_storage: Some(crate::files::LocalFileStorage {
+                block_ids_base64: encoded_new_blocks,
+            }),
+        });
+        record.updated_at_unix = record.updated_at_unix.max(updated_at_unix);
+        record.revision = record
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("file revision overflow"))?;
+        record.hlc = record.max_hlc().max(tick);
+        record.clocks = clocks.into_normalized_option_for_record(&record, record.hlc);
         let mut staged_blocks = StagedBlockPool::load(&transaction, &self.dek, prior_blocks)?;
         let cas_blobs = sync_engine::cas_blob_ids_for_bytes(&manifest.sync_state.channel, bytes)?;
         manifest
@@ -7411,6 +7634,8 @@ impl Vault {
             (&[*file_id], &[*file_id]),
         )?;
         let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
+        *self.clock.borrow_mut() = personal_clock;
+        *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation_with_manifest(next_index, stamp, manifest, tx_dv)?;
         self.install_committed_blocks_cache(committed_blocks, tx_dv);
         self.flush_deferred_wal_checkpoint();
@@ -7431,27 +7656,15 @@ impl Vault {
     /// [`VaultError::FileNotFound`] if `file_id` does not resolve to a file record.
     pub fn delete_file(&mut self, file_id: &Uuid) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
-        let existing = self.file_record(file_id)?;
-        let tick = self.next_hlc_tick_scoped(existing.folder_id)?;
-        let mut tombstone = existing.scrubbed_tombstone(tick);
-        tombstone.revision = existing
-            .revision
-            .checked_add(1)
-            .ok_or(VaultError::Crypto("file revision overflow"))?;
-        tombstone.updated_at_unix = current_unix_time()?.max(existing.updated_at_unix);
-        let old_ids = existing
-            .file
-            .as_ref()
-            .and_then(|meta| meta.local_storage.as_ref())
-            .map(|storage| decode_file_block_ids(&storage.block_ids_base64))
-            .transpose()?
-            .unwrap_or_default();
+        let now_unix = current_unix_time()?;
         let mutation_probe = self.take_mutation_cache_probe();
         let keys = VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
         };
         let prior_blocks = self.blocks_cache.borrow_mut().take();
+        let mut personal_clock = self.clock.borrow().clone();
+        let mut folder_clocks = self.folder_clocks.borrow().clone();
         let transaction = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -7461,6 +7674,30 @@ impl Vault {
             &self.runtime_index,
             mutation_probe,
         )?;
+        observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
+        let existing = read_record_optional(&transaction, keys.record(), file_id)?
+            .ok_or(VaultError::FileNotFound(*file_id))?;
+        if existing.kind == RecordKind::Chaff {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        if existing.kind != RecordKind::File {
+            return Err(VaultError::FileNotFound(*file_id));
+        }
+        let tick =
+            next_hlc_tick_from_clocks(&mut personal_clock, &mut folder_clocks, existing.folder_id)?;
+        let mut tombstone = existing.scrubbed_tombstone(tick);
+        tombstone.revision = existing
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("file revision overflow"))?;
+        tombstone.updated_at_unix = now_unix.max(existing.updated_at_unix);
+        let old_ids = existing
+            .file
+            .as_ref()
+            .and_then(|meta| meta.local_storage.as_ref())
+            .map(|storage| decode_file_block_ids(&storage.block_ids_base64))
+            .transpose()?
+            .unwrap_or_default();
         let mut staged_blocks = StagedBlockPool::load(&transaction, &self.dek, prior_blocks)?;
         manifest.sync_state.file_cas_blobs.remove(file_id);
         manifest.sync_state.pending_file_manifests.remove(file_id);
@@ -7503,6 +7740,8 @@ impl Vault {
             (&[*file_id], &[*file_id]),
         )?;
         let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
+        *self.clock.borrow_mut() = personal_clock;
+        *self.folder_clocks.borrow_mut() = folder_clocks;
         self.finish_local_mutation_with_manifest(next_index, stamp, manifest, tx_dv)?;
         self.install_committed_blocks_cache(committed_blocks, tx_dv);
         self.flush_deferred_wal_checkpoint();
@@ -7832,6 +8071,16 @@ impl Vault {
             dirty_ids.push(id);
         }
         for (id, record) in prepared_entries {
+            if let Some(fid) = record.folder_id
+                && !next_index.shared_folder_ids.contains(&fid)
+            {
+                return Err(VaultError::FolderNotFound(fid));
+            }
+            if let Some(pfid) = record.personal_folder_id
+                && !next_index.personal_folder_ids.contains(&pfid)
+            {
+                return Err(VaultError::FolderNotFound(pfid));
+            }
             write_record_row(&transaction, keys, &id, &record, false)?;
             next_index.apply_record_transition(id, None, Some(&record))?;
             record_shared_sync_transition(
@@ -7943,13 +8192,18 @@ impl Vault {
         excluding_file_id: Option<Uuid>,
     ) -> Result<usize, VaultError> {
         self.ensure_pool_verified()?;
-        Ok(self
-            .runtime_index
-            .borrow()
-            .file_parents
-            .iter()
-            .filter(|(id, parent)| **parent == Some(*parent_id) && Some(**id) != excluding_file_id)
-            .count())
+        let rt = self.runtime_index.borrow();
+        let Some(children) = rt.files_by_parent.get(parent_id) else {
+            return Ok(0);
+        };
+        let count = if let Some(excluded) = excluding_file_id
+            && children.contains(&excluded)
+        {
+            children.len().saturating_sub(1)
+        } else {
+            children.len()
+        };
+        Ok(count)
     }
 
     /// Validates that an optional `parent_id` attachment link targets an active (non-trashed)
@@ -9844,23 +10098,22 @@ fn summarize_item_in_tx(
     let item_is_trashed = record.trashed_at_unix.is_some();
     let mut attached_count = 0usize;
     let mut attached_bytes = 0u64;
-    for (file_id, parent_id) in &index.file_parents {
-        if *parent_id != Some(id) {
-            continue;
-        }
-        if let Some(file_record) = read_record_optional(conn, record_key, file_id)?
-            && file_record.kind == RecordKind::File
-        {
-            let byte_len = file_record
-                .file
-                .as_ref()
-                .map_or(0, |meta| u64::from(meta.byte_len));
-            let file_trashed = file_record.trashed_at_unix.is_some();
-            if !item_is_trashed && !file_trashed {
-                attached_count = attached_count.saturating_add(1);
-                attached_bytes = attached_bytes.saturating_add(byte_len);
-            } else if item_is_trashed {
-                attached_bytes = attached_bytes.saturating_add(byte_len);
+    if let Some(child_ids) = index.files_by_parent.get(&id) {
+        for file_id in child_ids {
+            if let Some(file_record) = read_record_optional(conn, record_key, file_id)?
+                && file_record.kind == RecordKind::File
+            {
+                let byte_len = file_record
+                    .file
+                    .as_ref()
+                    .map_or(0, |meta| u64::from(meta.byte_len));
+                let file_trashed = file_record.trashed_at_unix.is_some();
+                if !item_is_trashed && !file_trashed {
+                    attached_count = attached_count.saturating_add(1);
+                    attached_bytes = attached_bytes.saturating_add(byte_len);
+                } else if item_is_trashed {
+                    attached_bytes = attached_bytes.saturating_add(byte_len);
+                }
             }
         }
     }
@@ -10817,6 +11070,9 @@ fn scan_metadata(
             &mut attachment_totals,
         )?;
     }
+    output
+        .personal_folder_members
+        .retain(|folder_id, _| personal_folder_ids.contains(folder_id));
     for summary in &mut output.real {
         summary.personal_folder_id = summary
             .personal_folder_id
@@ -13897,9 +14153,9 @@ pub(super) fn decode_wire_files(
     wire: &SyncWirePayload,
     allow_pending_files: bool,
 ) -> Result<std::collections::BTreeMap<Uuid, Zeroizing<Vec<u8>>>, VaultError> {
-    let mut ids = std::collections::BTreeSet::new();
+    let mut records_by_id = std::collections::BTreeMap::new();
     for (id, record) in &wire.records {
-        if !ids.insert(*id) {
+        if records_by_id.insert(*id, record).is_some() {
             return Err(VaultError::AuthenticationFailed);
         }
         validate_wire_record(id, record)?;
@@ -13921,7 +14177,7 @@ pub(super) fn decode_wire_files(
         {
             return Err(VaultError::AuthenticationFailed);
         }
-        let Some((_, record)) = wire.records.iter().find(|(id, _)| id == &file.file_id) else {
+        let Some(&record) = records_by_id.get(&file.file_id) else {
             return Err(VaultError::AuthenticationFailed);
         };
         let meta = record
@@ -13929,7 +14185,7 @@ pub(super) fn decode_wire_files(
             .as_ref()
             .ok_or(VaultError::AuthenticationFailed)?;
         if record.kind != RecordKind::File
-            || meta.sha384 != file.sha384
+            || !bool::from(meta.sha384.ct_eq(&file.sha384))
             || meta.byte_len as usize != bytes.len()
         {
             return Err(VaultError::AuthenticationFailed);
@@ -14108,7 +14364,7 @@ fn merge_record_row_indexed(
         if let Some(local_meta) = local.file.as_ref()
             && local.kind == RecordKind::File
             && local_meta.content_hlc == merged_meta.content_hlc
-            && local_meta.sha384 == merged_meta.sha384
+            && bool::from(local_meta.sha384.ct_eq(&merged_meta.sha384))
         {
             merged_meta.local_storage = local_meta.local_storage.clone();
         }
@@ -14595,6 +14851,9 @@ fn reconcile_post_merge_personal_folders_targeted(
         )?;
         unfiled_ids.insert(item_id);
     }
+    for folder_id in potential_folder_tombstones.keys() {
+        index.personal_folder_members.remove(folder_id);
+    }
     Ok(unfiled_ids.into_iter().collect())
 }
 
@@ -14623,21 +14882,20 @@ fn reconcile_post_merge_attachments_targeted(
     personal_clock: &mut HlcClock,
     folder_clocks: &mut std::collections::BTreeMap<Uuid, HlcClock>,
 ) -> Result<Vec<Uuid>, VaultError> {
-    if index.file_parents.is_empty() {
+    if index.file_parents.is_empty() || incoming_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let candidate_files = index
-        .file_parents
-        .iter()
-        .filter_map(|(file_id, parent_id)| {
-            let parent = (*parent_id)?;
-            if incoming_ids.contains(file_id) || incoming_ids.contains(&parent) {
-                Some((*file_id, parent))
-            } else {
-                None
+    let mut candidate_files = std::collections::BTreeSet::new();
+    for id in incoming_ids {
+        if let Some(&Some(parent_id)) = index.file_parents.get(id) {
+            candidate_files.insert((*id, parent_id));
+        }
+        if let Some(children) = index.files_by_parent.get(id) {
+            for &file_id in children {
+                candidate_files.insert((file_id, *id));
             }
-        })
-        .collect::<Vec<_>>();
+        }
+    }
     if candidate_files.is_empty() {
         return Ok(Vec::new());
     }

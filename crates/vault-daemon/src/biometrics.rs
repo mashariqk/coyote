@@ -1710,6 +1710,25 @@ pub(crate) fn parse_codesign_identity_info(output: &[u8]) -> Option<CodesignIden
     })
 }
 
+/// Stages the compile-time embedded macOS LocalAuthentication Touch ID helper bundle
+/// (`HELPER_PLIST`, `HELPER_ICNS`, `HELPER_CODE_RESOURCES`, and `HELPER_MACHO`) into
+/// `dest_app_dir` (`0755` directories, `0644` resources, `0755` Mach-O executable) and verifies
+/// every written file via constant-time `SHA-384` against the embedded slices.
+///
+/// # Arguments
+/// * `dest_app_dir` - Destination `.app` bundle directory (such as
+///   `Contents/Helpers/Coyote Vault Auth.app`).
+///
+/// # Returns
+/// `Ok(())` once all four embedded files are atomically staged and `SHA-384`-verified on disk, or
+/// `Err(VaultError)` if `dest_app_dir` is invalid, contains symlinks, or fails digest verification.
+#[cfg(target_os = "macos")]
+pub fn stage_embedded_macos_touchid_helper_bundle(
+    dest_app_dir: &std::path::Path,
+) -> Result<(), VaultError> {
+    platform::stage_embedded_helper_bundle(dest_app_dir)
+}
+
 /// macOS Touch ID LocalAuthentication helper and Keychain secret backend.
 #[cfg(target_os = "macos")]
 mod platform {
@@ -1859,6 +1878,182 @@ mod platform {
     fn write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
         if !file_matches(path, bytes)? {
             write_atomic(path, bytes, mode)?;
+        }
+        Ok(())
+    }
+
+    /// Creates or verifies a non-symlink `0755` directory inside a packaged `.app` bundle
+    /// hierarchy, rejecting `..` traversal, intermediate symlinks, or group/world write
+    /// permissions (`0o022 != 0`).
+    ///
+    /// # Arguments
+    /// * `dir` - Directory path inside the destination `.app` bundle.
+    ///
+    /// # Returns
+    /// `Ok(())` once `dir` exists as a non-symlink `0755` directory, or `Err(VaultError)` on failure.
+    fn ensure_bundle_directory_0755(dir: &Path) -> Result<(), VaultError> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if dir
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let abs = std::path::absolute(dir)?;
+        let mut ancestors: Vec<&Path> = abs.ancestors().collect();
+        ancestors.reverse();
+        for anc in ancestors {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            let is_target = anc == abs.as_path();
+            match fs::symlink_metadata(anc) {
+                Ok(existing) => {
+                    if existing.file_type().is_symlink() {
+                        let is_root_top_level_link = anc.parent() == Some(Path::new("/"))
+                            && existing.uid() == 0
+                            && fs::metadata(anc).map(|m| m.is_dir()).unwrap_or(false);
+                        if !is_root_top_level_link {
+                            return Err(VaultError::AuthenticationFailed);
+                        }
+                        continue;
+                    }
+                    if !existing.is_dir() {
+                        return Err(VaultError::AuthenticationFailed);
+                    }
+                    if is_target {
+                        fs::set_permissions(anc, fs::Permissions::from_mode(0o755))?;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o755);
+                    match builder.create(anc) {
+                        Ok(()) => {}
+                        Err(create_err)
+                            if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(create_err) => return Err(create_err.into()),
+                    }
+                    fs::set_permissions(anc, fs::Permissions::from_mode(0o755))?;
+                    let created_meta = fs::symlink_metadata(anc)?;
+                    if created_meta.file_type().is_symlink()
+                        || !created_meta.is_dir()
+                        || created_meta.permissions().mode() & 0o022 != 0
+                    {
+                        return Err(VaultError::AuthenticationFailed);
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let meta = fs::symlink_metadata(&abs)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.permissions().mode() & 0o022 != 0
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(())
+    }
+
+    /// Writes `bytes` to a fresh temporary sibling file inside `0755` bundle directory `parent`
+    /// with Unix mode `mode`, `fsync`s it, and atomically renames it over `path`.
+    ///
+    /// # Arguments
+    /// * `path` - Destination file path inside the packaged Touch ID helper `.app` bundle.
+    /// * `bytes` - Compile-time embedded helper payload slice.
+    /// * `mode` - Unix octal file permissions (`0o644` for resources, `0o755` for executable).
+    ///
+    /// # Returns
+    /// `Ok(())` once `path` is durably written, or `Err(VaultError)` after cleaning up any temp file.
+    fn write_bundle_component_atomic(
+        path: &Path,
+        bytes: &[u8],
+        mode: u32,
+    ) -> Result<(), VaultError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let parent = path.parent().ok_or(VaultError::AuthenticationFailed)?;
+        ensure_bundle_directory_0755(parent)?;
+        if let Ok(existing) = fs::symlink_metadata(path)
+            && (existing.file_type().is_symlink() || existing.is_dir())
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let temporary = parent.join(format!(".coyote-bundle-{}.tmp", Uuid::new_v4()));
+        let result = (|| -> Result<(), VaultError> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(mode);
+            let mut file = options.open(&temporary)?;
+            file.write_all(bytes)?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            file.sync_all()?;
+            fs::rename(&temporary, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
+    }
+
+    /// Stages the compile-time embedded Touch ID helper bundle into `dest_app_dir` (`0755`
+    /// directories, `0644` `Info.plist`/`AppIcon.icns`/`CodeResources`, `0755` `Coyote Vault`)
+    /// and verifies all four files via constant-time `SHA-384` against the embedded slices.
+    ///
+    /// # Arguments
+    /// * `dest_app_dir` - Target `.app` bundle directory to populate.
+    ///
+    /// # Returns
+    /// `Ok(())` when all four embedded files match `SHA-384` and safe permissions on disk, or
+    /// `Err(VaultError)` otherwise.
+    pub(super) fn stage_embedded_helper_bundle(dest_app_dir: &Path) -> Result<(), VaultError> {
+        use std::os::unix::fs::PermissionsExt;
+        if dest_app_dir.as_os_str().is_empty()
+            || dest_app_dir.extension().and_then(|ext| ext.to_str()) != Some("app")
+            || dest_app_dir
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            || dest_app_dir
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|b| matches!(*b, b'\n' | b'\r' | b'\0'))
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let contents = dest_app_dir.join("Contents");
+        let executables = contents.join("MacOS");
+        let resources = contents.join("Resources");
+        let signatures = contents.join("_CodeSignature");
+        for dir in [
+            dest_app_dir,
+            &contents,
+            &executables,
+            &resources,
+            &signatures,
+        ] {
+            ensure_bundle_directory_0755(dir)?;
+        }
+        let plist_path = contents.join("Info.plist");
+        let icns_path = resources.join("AppIcon.icns");
+        let code_resources_path = signatures.join("CodeResources");
+        let executable_path = executables.join("Coyote Vault");
+        write_bundle_component_atomic(&plist_path, HELPER_PLIST, 0o644)?;
+        write_bundle_component_atomic(&icns_path, HELPER_ICNS, 0o644)?;
+        write_bundle_component_atomic(&code_resources_path, HELPER_CODE_RESOURCES, 0o644)?;
+        write_bundle_component_atomic(&executable_path, HELPER_MACHO, 0o755)?;
+
+        for (path, expected) in [
+            (&plist_path, HELPER_PLIST),
+            (&icns_path, HELPER_ICNS),
+            (&code_resources_path, HELPER_CODE_RESOURCES),
+            (&executable_path, HELPER_MACHO),
+        ] {
+            if !file_matches(path, expected)? {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
+        let exec_meta = fs::symlink_metadata(&executable_path)?;
+        if exec_meta.permissions().mode() & 0o111 == 0 {
+            return Err(VaultError::AuthenticationFailed);
         }
         Ok(())
     }
@@ -3724,6 +3919,46 @@ mod tests {
         assert!(
             !state_dir.join("macos-auth").exists(),
             "bundled .app execution must never fall back to staging macos-auth on tamper failure"
+        );
+
+        // Verify `stage_embedded_macos_touchid_helper_bundle` deterministically stages `0755`/`0644`
+        // components matching `HELPER_*` SHA-384 digests AND passing `codesign --verify --deep --strict`
+        // without re-running `codesign --sign -`.
+        std::fs::remove_dir_all(&helper_app).unwrap();
+        super::stage_embedded_macos_touchid_helper_bundle(&helper_app).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&helper_app)
+                .status()
+                .unwrap()
+                .success(),
+            "deterministically staged embedded Touch ID helper bundle must pass codesign --verify"
+        );
+        assert_eq!(
+            super::platform::resolve_touchid_helper_for_exe(&fake_daemon, euid, &state_dir)
+                .unwrap(),
+            helper_bin,
+            "bundled ad-hoc verification must accept stage_embedded_macos_touchid_helper_bundle output without re-signing"
+        );
+        assert!(
+            super::stage_embedded_macos_touchid_helper_bundle(&outer_app.join("NotABundle"))
+                .is_err(),
+            "staging must reject destinations without a .app extension"
+        );
+        assert!(
+            super::stage_embedded_macos_touchid_helper_bundle(
+                &outer_app.join("Contents/../Escape.app")
+            )
+            .is_err(),
+            "staging must reject ParentDir traversal components"
+        );
+        let symlink_parent = outer_app.join("symlink-parent");
+        std::os::unix::fs::symlink(&state_dir, &symlink_parent).unwrap();
+        assert!(
+            super::stage_embedded_macos_touchid_helper_bundle(&symlink_parent.join("Helper.app"))
+                .is_err(),
+            "staging must reject intermediate user symlinks"
         );
     }
 }

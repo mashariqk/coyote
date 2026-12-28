@@ -312,6 +312,14 @@ def gate_2_and_3_rust_headers_safety_and_docs(
             )
 
         check_unescaped_doc_angle_tokens(rel, lines, errors)
+        if rel.startswith("crates/vault-daemon/src/"):
+            expected_unsafe_substr = (
+                1 if rel in ("crates/vault-daemon/src/main.rs", "crates/vault-daemon/src/lib.rs") else 0
+            )
+            if text.count("unsafe") != expected_unsafe_substr:
+                errors.append(
+                    f"{rel}: expected {expected_unsafe_substr} occurrence(s) of substring `unsafe` (architecture_guardrails), found {text.count('unsafe')}"
+                )
 
         if not check_fns:
             continue
@@ -459,20 +467,34 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         )
 
     crypto_txt = (root / "crates/vault-core/src/crypto.rs").read_text()
-    if "pub personal_folder_members_base64: String," not in crypto_txt:
+    if (
+        "pub personal_folder_members_base64: String," not in crypto_txt
+        or "pub fn aead_seal_owned_with_subkey(" not in crypto_txt
+        or "pub fn aead_open_in_place_with_subkey(" not in crypto_txt
+    ):
         errors.append(
-            "crates/vault-core/src/crypto.rs: personal_folder_members_base64 must stay a single packed String (never per-folder JSON BTreeMap)"
+            "crates/vault-core/src/crypto.rs: SlotsManifest must keep packed personal_folder_members_base64 and in-place AES-256-GCM helpers"
+        )
+
+    storage_txt = (root / "crates/vault-core/src/storage.rs").read_text()
+    if (
+        "!self.shared_folder_ids.contains(folder_id)" not in storage_txt
+        or "!self.personal_folder_ids.contains(folder_id)" not in storage_txt
+    ):
+        errors.append(
+            "crates/vault-core/src/storage.rs: validate_structural_invariants must enforce folder-key subset checks on both shared and personal folder members"
         )
 
     worker_txt = (root / "crates/vault-daemon/src/archive_worker.rs").read_text()
     if (
         "fn read_worker_multipart_stream(" not in worker_txt
+        or "fn validate_created_folders_pre_lock(" not in worker_txt
         or "run_command_with_timeout_bounded(" in worker_txt
         or "fs::canonicalize(" not in worker_txt
         or "out_rx.recv_timeout(Duration::from_secs(1))" in worker_txt
     ):
         errors.append(
-            "crates/vault-daemon/src/archive_worker.rs: must stream multi-part stdout directly with remaining-timeout drain budget and canonicalize current_exe()"
+            "crates/vault-daemon/src/archive_worker.rs: must stream multi-part stdout with pre-lock UUID validation, remaining-timeout drain budget, and canonicalized current_exe()"
         )
 
     cli_main_txt = (root / "crates/vault-cli/src/main.rs").read_text()
@@ -480,18 +502,34 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         errors.append(
             "crates/vault-cli/src/main.rs: must dispatch --internal-parse-archive before Cli::parse() for standalone installs"
         )
+    if ".merge_sync_frames(" in cli_main_txt or ".retry_pending_files(" in cli_main_txt:
+        errors.append(
+            "crates/vault-cli/src/main.rs: production CLI sync/connect flows must use merge_sync_frames_isolated and retry_pending_files_isolated"
+        )
 
     bio_txt = (root / "crates/vault-daemon/src/biometrics.rs").read_text()
     if (
         'EXPECTED_TOUCHID_HELPER_BUNDLE_ID: &str = "com.coyote.vault.touchid"' not in bio_txt
         or "fn parse_codesign_identity_info(" not in bio_txt
         or "anchor apple generic" not in bio_txt
+        or "pub fn stage_embedded_macos_touchid_helper_bundle(" not in bio_txt
     ):
         errors.append(
-            "crates/vault-daemon/src/biometrics.rs: bundled macOS Touch ID helper must pin Identifier=com.coyote.vault.touchid"
+            "crates/vault-daemon/src/biometrics.rs: bundled macOS Touch ID helper must pin Identifier=com.coyote.vault.touchid and expose deterministic embedded staging"
         )
 
-    ipc_lines = (root / "crates/vault-daemon/src/ipc.rs").read_text().splitlines()
+    ipc_full = (root / "crates/vault-daemon/src/ipc.rs").read_text()
+    if (
+        "profile_sync_locks:" not in ipc_full
+        or "sync_lock: Mutex<()>" in ipc_full
+        or "auto_sync_exited:" not in ipc_full
+        or ".merge_sync_frames(" in ipc_full
+        or ".retry_pending_files(" in ipc_full
+    ):
+        errors.append(
+            "crates/vault-daemon/src/ipc.rs: ServerInner must isolate sync locks per profile_id, bound auto_sync_thread join, and use isolated sync merge/retry"
+        )
+    ipc_lines = ipc_full.splitlines()
     cfg_test = find_cfg_test_lines(ipc_lines)
     i = 0
     n = len(ipc_lines)
@@ -520,14 +558,21 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             j += 1
         body = "\n".join(line.split("//", 1)[0] for line in ipc_lines[start : j + 1])
         if (
-            "lock_sync(" in body
+            "lock_sync" in body
             and "verify_human_credentials_for_security_op(" in body
-            and body.find("lock_sync(")
+            and body.find("lock_sync")
             < body.find("verify_human_credentials_for_security_op(")
         ):
             errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` acquires `lock_sync` before `verify_human_credentials_for_security_op` (re-entrant Distress deadlock)"
+                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` acquires `lock_sync*` before `verify_human_credentials_for_security_op` (re-entrant Distress deadlock)"
             )
+        if fn_name == "flush_profile_before_switch":
+            u_pos = body.find("unlocked_profile_with_epoch_background(")
+            l_pos = body.find("lock_sync_for_profile")
+            if u_pos == -1 or l_pos == -1 or l_pos < u_pos:
+                errors.append(
+                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `flush_profile_before_switch` must inspect `unlocked_profile_with_epoch_background` before acquiring any per-profile sync lock"
+                )
         lock_count = len(re.findall(r"\block_session\s*\(", body))
         if lock_count >= 2 and fn_name not in SESSION_CREATION_IPC_FNS:
             if not any(tok in body for tok in EPOCH_GUARD_TOKENS):
@@ -539,10 +584,10 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
                 f"crates/vault-daemon/src/ipc.rs:{start + 1}: `get_breach_audit_status` must not run O(N) `collect_breach_audit_candidates`"
             )
         if fn_name == "execute_matched_distress" and (
-            "lock_sync(" in body or ".sync_lock" in body
+            "lock_sync" in body or ".sync_lock" in body or ".profile_sync_locks" in body
         ):
             errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `execute_matched_distress` must use bounded `wait_for_inflight_sync_bounded`, never unbounded `sync_lock`"
+                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `execute_matched_distress` must use bounded `wait_for_inflight_sync_bounded`, never blocking sync locks"
             )
         i = j + 1
 
@@ -591,9 +636,14 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         if "umask 022" not in (root / sh_rel).read_text():
             errors.append(f"{sh_rel}: missing `umask 022`")
     dmg_txt = (root / "scripts/package-macos-dmg.sh").read_text()
-    if "CoyoteVaultTouchId" not in dmg_txt or "TOUCHID_HELPER_PNG" not in dmg_txt:
+    if (
+        "--internal-stage-touchid-helper" not in dmg_txt
+        or "touchid_helper.macho" not in dmg_txt
+        or "daemon_bytes.find(blob)" not in dmg_txt
+        or "/usr/bin/clang" in dmg_txt
+    ):
         errors.append(
-            "scripts/package-macos-dmg.sh: Touch ID helper staging must match build.rs (`CoyoteVaultTouchId` + `TOUCHID_HELPER_PNG`) for ad-hoc SHA-384 parity"
+            "scripts/package-macos-dmg.sh: must deterministically stage and subslice-verify the build.rs embedded Touch ID helper without recompiling via clang"
         )
     ps1_txt = (root / "scripts/package-windows-installer.ps1").read_text()
     if "taskkill.exe" not in ps1_txt or "coyoted.exe" not in ps1_txt:

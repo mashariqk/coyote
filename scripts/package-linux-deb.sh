@@ -12,6 +12,16 @@ umask 022
 
 CALLER_PWD="$(pwd)"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  if [[ "${CARGO_TARGET_DIR}" != /* ]]; then
+    export CARGO_TARGET_DIR="${CALLER_PWD}/${CARGO_TARGET_DIR}"
+  fi
+  WORKSPACE_TARGET_DIR="${CARGO_TARGET_DIR}"
+  DESKTOP_TARGET_DIR="${CARGO_TARGET_DIR}"
+else
+  WORKSPACE_TARGET_DIR="${REPO_ROOT}/target"
+  DESKTOP_TARGET_DIR="${REPO_ROOT}/apps/coyote-desktop/src-tauri/target"
+fi
 cd "${REPO_ROOT}"
 
 TAURI_CONF="apps/coyote-desktop/src-tauri/tauri.conf.json"
@@ -74,9 +84,9 @@ if ! command -v dpkg-deb >/dev/null 2>&1; then
   exit 1
 fi
 
-DESKTOP_BIN="apps/coyote-desktop/src-tauri/target/${TARGET}/release/coyote-desktop"
-DAEMON_BIN="target/${TARGET}/release/coyoted"
-CLI_BIN="target/${TARGET}/release/coyote"
+DESKTOP_BIN="${DESKTOP_TARGET_DIR}/${TARGET}/release/coyote-desktop"
+DAEMON_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyoted"
+CLI_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyote"
 
 for required_file in "${TAURI_CONF}" "${ICON_PNG}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
   if [[ ! -f "${required_file}" ]]; then

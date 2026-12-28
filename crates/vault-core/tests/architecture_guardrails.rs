@@ -1939,7 +1939,36 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     assert!(
         bio_src.contains("EXPECTED_TOUCHID_HELPER_BUNDLE_ID")
             && bio_src.contains("\"com.coyote.vault.touchid\"")
-            && bio_src.contains("fn parse_codesign_identity_info("),
-        "biometrics.rs must pin bundled macOS Touch ID helper Identifier=com.coyote.vault.touchid"
+            && bio_src.contains("fn parse_codesign_identity_info(")
+            && bio_src.contains("pub fn stage_embedded_macos_touchid_helper_bundle("),
+        "biometrics.rs must pin Identifier=com.coyote.vault.touchid and expose deterministic embedded helper staging"
+    );
+
+    // ADR-033 structural invariants: deterministic embedded Touch ID staging in `package-macos-dmg.sh`
+    // (zero secondary `/usr/bin/clang` compilation), symmetric `personal_folder_ids` subset check in
+    // `validate_structural_invariants`, per-profile `profile_sync_locks`, and in-place `SlotsManifest` AEAD.
+    let dmg_script = fs::read_to_string(root.join("scripts/package-macos-dmg.sh")).unwrap();
+    assert!(
+        dmg_script.contains("--internal-stage-touchid-helper")
+            && dmg_script.contains("touchid_helper.macho")
+            && !dmg_script.contains("/usr/bin/clang"),
+        "package-macos-dmg.sh must stage the embedded build.rs Touch ID helper without invoking clang a second time"
+    );
+    let storage_src = fs::read_to_string(root.join("crates/vault-core/src/storage.rs")).unwrap();
+    assert!(
+        storage_src.contains("!self.personal_folder_ids.contains(folder_id)")
+            && storage_src.contains("!self.shared_folder_ids.contains(folder_id)"),
+        "validate_structural_invariants must enforce folder-key subset invariants across both shared and personal folder member maps"
+    );
+    assert!(
+        ipc_src.contains("profile_sync_locks:")
+            && ipc_src.contains("struct ProfileSyncMutex")
+            && !ipc_src.contains("sync_lock: Mutex<()>"),
+        "ServerInner must isolate sync locks per profile_id rather than using a single global sync_lock"
+    );
+    assert!(
+        crypto_src.contains("pub fn aead_seal_owned_with_subkey(")
+            && crypto_src.contains("pub fn aead_open_in_place_with_subkey("),
+        "crypto.rs must seal and open SlotsManifest envelopes in place without multi-buffer duplication"
     );
 }

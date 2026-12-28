@@ -38,7 +38,7 @@ use crate::{
     VaultError,
     envelope::{
         MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES, MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES, PAD_BLOCK_SIZE,
-        pad_payload_bounded, unpad_payload,
+        pad_vec_in_place_bounded, unpad_payload,
     },
     hardware::YubiKeyConfig,
     memory::{LockedHybridSeed, LockedKey},
@@ -872,6 +872,106 @@ pub fn aead_open_with_subkey(
     Ok(Zeroizing::new(plaintext))
 }
 
+/// Encrypts caller-owned `buffer` in place under a fresh single-use `HKDF-SHA384` subkey derived
+/// from `parent_key` with a fresh 32-byte CSPRNG salt and 12-byte GCM nonce, binding
+/// `caller_aad || salt || nonce` into `AES-256-GCM` Associated Data and scrubbing `buffer` on error.
+///
+/// # Arguments
+///
+/// * `parent_key` - 32-byte parent symmetric key (`[u8; 32]`).
+/// * `domain_info` - `coyote:v1:cnsa2:*` HKDF `info` domain-separation label.
+/// * `buffer` - Owned plaintext `Vec<u8>` encrypted in place (`+16`-byte GCM tag appended).
+/// * `caller_aad` - Contextual Associated Data bound to the ciphertext.
+///
+/// # Returns
+///
+/// Returns [`DerivedAeadEnvelope`] owning the in-place sealed `ciphertext`, or
+/// [`VaultError::Rng`] / [`VaultError::Crypto`] after zeroizing `buffer` on failure.
+pub fn aead_seal_owned_with_subkey(
+    parent_key: &[u8; 32],
+    domain_info: &[u8],
+    mut buffer: Vec<u8>,
+    caller_aad: &[u8],
+) -> Result<DerivedAeadEnvelope, VaultError> {
+    let mut salt = [0u8; 32];
+    if getrandom::fill(&mut salt).is_err() {
+        buffer.as_mut_slice().zeroize();
+        buffer.clear();
+        return Err(VaultError::Rng);
+    }
+    let mut nonce = [0u8; 12];
+    if getrandom::fill(&mut nonce).is_err() {
+        buffer.as_mut_slice().zeroize();
+        buffer.clear();
+        return Err(VaultError::Rng);
+    }
+    let subkey = match derive_aead_subkey(parent_key, &salt, domain_info) {
+        Ok(subkey) => subkey,
+        Err(err) => {
+            buffer.as_mut_slice().zeroize();
+            buffer.clear();
+            return Err(err);
+        }
+    };
+    let Ok(cipher) = Aes256Gcm::new_from_slice(subkey.as_slice()) else {
+        buffer.as_mut_slice().zeroize();
+        buffer.clear();
+        return Err(VaultError::Crypto("invalid AES-256-GCM key length"));
+    };
+    if buffer.try_reserve(16).is_err() {
+        buffer.as_mut_slice().zeroize();
+        buffer.clear();
+        return Err(VaultError::Crypto("AES-256-GCM buffer allocation failed"));
+    }
+    let aad = authenticated_data(caller_aad, &salt, &nonce);
+    if cipher
+        .encrypt_in_place(&Nonce::from(nonce), &aad, &mut buffer)
+        .is_err()
+    {
+        buffer.as_mut_slice().zeroize();
+        buffer.clear();
+        return Err(VaultError::Crypto("AES-256-GCM encryption failed"));
+    }
+    Ok(DerivedAeadEnvelope {
+        salt,
+        nonce,
+        ciphertext: buffer,
+    })
+}
+
+/// Re-derives the single-use `HKDF-SHA384` subkey from `parent_key` and `envelope.salt`, copies
+/// `envelope.ciphertext` into a single `Zeroizing<Vec<u8>>`, and authenticates + decrypts it in
+/// place under `AES-256-GCM` without allocating a second multi-megabyte plaintext buffer.
+///
+/// # Arguments
+///
+/// * `parent_key` - 32-byte parent symmetric key (`[u8; 32]`).
+/// * `domain_info` - Expected `coyote:v1:cnsa2:*` HKDF `info` label.
+/// * `envelope` - [`DerivedAeadEnvelope`] to authenticate and decrypt in place.
+/// * `caller_aad` - Expected contextual Associated Data slice.
+///
+/// # Returns
+///
+/// Returns the authenticated plaintext in `Zeroizing<Vec<u8>>`, or
+/// [`VaultError::AuthenticationFailed`] (automatically scrubbing the buffer) on any mismatch.
+pub fn aead_open_in_place_with_subkey(
+    parent_key: &[u8; 32],
+    domain_info: &[u8],
+    envelope: &DerivedAeadEnvelope,
+    caller_aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let subkey = derive_aead_subkey(parent_key, &envelope.salt, domain_info)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let cipher = Aes256Gcm::new_from_slice(subkey.as_slice())
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let aad = authenticated_data(caller_aad, &envelope.salt, &envelope.nonce);
+    let mut buffer = Zeroizing::new(envelope.ciphertext.clone());
+    cipher
+        .decrypt_in_place(&Nonce::from(envelope.nonce), &aad, &mut *buffer)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    Ok(buffer)
+}
+
 /// Builds the domain-separated AAD (`coyote:v1:cnsa2:identity-seed-aad:`) for wrapping the 96-byte
 /// hybrid identity seed in `vault_header`, binding `version`, `cipher_suite`, and the 32-byte
 /// `BLAKE3` `dek_commitment`.
@@ -1436,13 +1536,14 @@ pub fn wrap_slots_manifest(
     identity_commitment: &[u8; 48],
     all_slots_sha384: &[u8; 48],
 ) -> Result<DerivedAeadEnvelope, VaultError> {
-    let serialized =
+    let mut buffer =
         Zeroizing::new(serde_json::to_vec(manifest).map_err(|_| VaultError::Serialization)?);
-    let padded = pad_payload_bounded(&serialized, MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES)?;
-    let envelope = aead_seal_with_subkey(
+    pad_vec_in_place_bounded(&mut buffer, MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES)?;
+    let raw = std::mem::take(&mut *buffer);
+    let envelope = aead_seal_owned_with_subkey(
         dek.expose(),
         b"coyote:v1:cnsa2:slots-manifest-subkey",
-        &padded,
+        raw,
         &slots_manifest_aad(version, identity_commitment, all_slots_sha384),
     )?;
     if envelope.ciphertext.len() > MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES {
@@ -1486,7 +1587,7 @@ pub fn unwrap_slots_manifest(
     if !valid_len {
         return Err(VaultError::AuthenticationFailed);
     }
-    let plaintext = aead_open_with_subkey(
+    let plaintext = aead_open_in_place_with_subkey(
         dek.expose(),
         b"coyote:v1:cnsa2:slots-manifest-subkey",
         envelope,

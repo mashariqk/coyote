@@ -11,23 +11,30 @@ umask 022
 
 CALLER_PWD="$(pwd)"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  if [[ "${CARGO_TARGET_DIR}" != /* ]]; then
+    export CARGO_TARGET_DIR="${CALLER_PWD}/${CARGO_TARGET_DIR}"
+  fi
+  WORKSPACE_TARGET_DIR="${CARGO_TARGET_DIR}"
+  DESKTOP_TARGET_DIR="${CARGO_TARGET_DIR}"
+else
+  WORKSPACE_TARGET_DIR="${REPO_ROOT}/target"
+  DESKTOP_TARGET_DIR="${REPO_ROOT}/apps/coyote-desktop/src-tauri/target"
+fi
 cd "${REPO_ROOT}"
 
 TAURI_CONF="apps/coyote-desktop/src-tauri/tauri.conf.json"
 ENTITLEMENTS_PLIST="apps/coyote-desktop/src-tauri/entitlements.plist"
 ICON_ICNS="apps/coyote-desktop/src-tauri/icons/icon.icns"
-TOUCHID_HELPER_SRC="crates/vault-daemon/macos/coyote_touchid_helper.m"
-TOUCHID_HELPER_PLIST="crates/vault-daemon/macos/Info.plist"
-TOUCHID_HELPER_PNG="crates/vault-daemon/assets/app-icon.png"
 
 APP_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["version"])' "${TAURI_CONF}")"
+HOST_TARGET="$(rustc -vV | awk '/^host: / { print $2 }')"
 
 if [[ "${1:-}" == "--build" ]]; then
   if [[ "$#" -gt 3 ]]; then
     printf 'Usage: %s --build [target-triple] [output-dir]\n   or: %s <target-triple> <version-label> <output-dir>\n' "$0" "$0" >&2
     exit 1
   fi
-  HOST_TARGET="$(rustc -vV | awk '/^host: / { print $2 }')"
   TARGET="${2:-${HOST_TARGET}}"
   VERSION_LABEL="v${APP_VERSION}"
   if [[ -n "${3:-}" ]]; then
@@ -59,11 +66,12 @@ fi
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
-DESKTOP_BIN="apps/coyote-desktop/src-tauri/target/${TARGET}/release/coyote-desktop"
-DAEMON_BIN="target/${TARGET}/release/coyoted"
-CLI_BIN="target/${TARGET}/release/coyote"
+DESKTOP_BIN="${DESKTOP_TARGET_DIR}/${TARGET}/release/coyote-desktop"
+DAEMON_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyoted"
+CLI_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyote"
+BUILD_ROOT="${WORKSPACE_TARGET_DIR}/${TARGET}/release/build"
 
-for required_file in "${TAURI_CONF}" "${ENTITLEMENTS_PLIST}" "${ICON_ICNS}" "${TOUCHID_HELPER_SRC}" "${TOUCHID_HELPER_PLIST}" "${TOUCHID_HELPER_PNG}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
+for required_file in "${TAURI_CONF}" "${ENTITLEMENTS_PLIST}" "${ICON_ICNS}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
   if [[ ! -f "${required_file}" ]]; then
     printf 'Error: required packaging input missing: %s\n' "${required_file}" >&2
     exit 1
@@ -113,52 +121,102 @@ HELPER_MACOS_DIR="${HELPER_CONTENTS_DIR}/MacOS"
 HELPER_RESOURCES_DIR="${HELPER_CONTENTS_DIR}/Resources"
 
 case "${TARGET}" in
-  aarch64-apple-darwin)
-    CLANG_TARGET="arm64-apple-macos11.0"
-    ;;
-  x86_64-apple-darwin)
-    CLANG_TARGET="x86_64-apple-macos11.0"
+  aarch64-apple-darwin|x86_64-apple-darwin)
     ;;
   *)
-    printf 'Error: unsupported macOS target triple for Touch ID helper compilation: %s\n' "${TARGET}" >&2
+    printf 'Error: unsupported macOS target triple for Touch ID helper staging: %s\n' "${TARGET}" >&2
     exit 1
     ;;
 esac
 
-mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${HELPER_MACOS_DIR}" "${HELPER_RESOURCES_DIR}" "${OUT_DIR}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${HELPER_MACOS_DIR}" "${HELPER_RESOURCES_DIR}" "${HELPER_CONTENTS_DIR}/_CodeSignature" "${OUT_DIR}"
 
 cp "${DESKTOP_BIN}" "${MACOS_DIR}/coyote-desktop"
 cp "${DAEMON_BIN}" "${MACOS_DIR}/coyoted"
 cp "${CLI_BIN}" "${MACOS_DIR}/coyote"
 chmod 0755 "${MACOS_DIR}/coyote-desktop" "${MACOS_DIR}/coyoted" "${MACOS_DIR}/coyote"
 
-(
-  cd crates/vault-daemon
-  /usr/bin/clang \
-    -O2 \
-    -fobjc-arc \
-    -target "${CLANG_TARGET}" \
-    -framework Foundation \
-    -framework LocalAuthentication \
-    "macos/coyote_touchid_helper.m" \
-    -o "${WORK_DIR}/CoyoteVaultTouchId"
-)
-cp "${WORK_DIR}/CoyoteVaultTouchId" "${HELPER_MACOS_DIR}/Coyote Vault"
-rm -f "${WORK_DIR}/CoyoteVaultTouchId"
-cp "${TOUCHID_HELPER_PLIST}" "${HELPER_CONTENTS_DIR}/Info.plist"
-python3 - "${TOUCHID_HELPER_PNG}" "${HELPER_RESOURCES_DIR}/AppIcon.icns" <<'PY'
-import pathlib, struct, sys
+# Stage the exact compile-time `build.rs` Touch ID helper payloads embedded inside `${DAEMON_BIN}`
+# (using `--internal-stage-touchid-helper` on native host targets and Cargo `OUT_DIR` subslice
+# extraction on cross-architecture builds without executing the target binary), then verify all
+# four staged files appear verbatim inside `${DAEMON_BIN}`.
+if [[ "${TARGET}" == "${HOST_TARGET}" ]]; then
+  "${DAEMON_BIN}" --internal-stage-touchid-helper "${HELPER_APP_DIR}"
+else
+  python3 - "${TARGET}" "${DAEMON_BIN}" "${HELPER_APP_DIR}" "${BUILD_ROOT}" <<'PY'
+import os, pathlib, sys
 
-icon = pathlib.Path(sys.argv[1]).read_bytes()
-width = struct.unpack(">I", icon[16:20])[0]
-kind = {128: b"ic07", 256: b"ic08", 512: b"ic09", 1024: b"ic10"}[width]
-chunk_len = len(icon) + 8
-total_len = chunk_len + 8
-icns = b"icns" + struct.pack(">I", total_len) + kind + struct.pack(">I", chunk_len) + icon
-pathlib.Path(sys.argv[2]).write_bytes(icns)
+daemon_bytes = pathlib.Path(sys.argv[2]).read_bytes()
+helper_app = pathlib.Path(sys.argv[3])
+build_root = pathlib.Path(sys.argv[4])
+
+names = (
+    "touchid_helper.macho",
+    "touchid_helper.plist",
+    "touchid_helper.icns",
+    "touchid_helper.coderesources",
+)
+candidate_out_dirs = sorted(
+    {
+        *build_root.glob("coyote-vault-daemon-*/out"),
+        *build_root.glob("coyote-vault-daemon/*/out"),
+    }
+)
+matches = {}
+for out_dir in candidate_out_dirs:
+    if not all((out_dir / name).is_file() for name in names):
+        continue
+    payloads = tuple((out_dir / name).read_bytes() for name in names)
+    if any(len(blob) == 0 or daemon_bytes.find(blob) == -1 for blob in payloads):
+        continue
+    matches[payloads] = out_dir
+
+if len(matches) != 1:
+    sys.stderr.write(
+        f"Error: expected exactly 1 unique embedded Touch ID helper payload set matching {sys.argv[2]} under {build_root}, found {len(matches)}.\n"
+    )
+    sys.exit(1)
+
+(macho, plist, icns, coderesources), _ = next(iter(matches.items()))
+contents = helper_app / "Contents"
+dest_map = [
+    (contents / "MacOS" / "Coyote Vault", macho, 0o755),
+    (contents / "Info.plist", plist, 0o644),
+    (contents / "Resources" / "AppIcon.icns", icns, 0o644),
+    (contents / "_CodeSignature" / "CodeResources", coderesources, 0o644),
+]
+for dest, data, mode in dest_map:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest.parent, 0o755)
+    dest.write_bytes(data)
+    os.chmod(dest, mode)
 PY
-chmod 0755 "${HELPER_MACOS_DIR}/Coyote Vault"
-chmod 0644 "${HELPER_CONTENTS_DIR}/Info.plist" "${HELPER_RESOURCES_DIR}/AppIcon.icns"
+fi
+
+python3 - "${DAEMON_BIN}" "${HELPER_APP_DIR}" <<'PY'
+import pathlib, stat, sys
+
+daemon_bytes = pathlib.Path(sys.argv[1]).read_bytes()
+contents = pathlib.Path(sys.argv[2]) / "Contents"
+required = [
+    (contents / "MacOS" / "Coyote Vault", True),
+    (contents / "Info.plist", False),
+    (contents / "Resources" / "AppIcon.icns", False),
+    (contents / "_CodeSignature" / "CodeResources", False),
+]
+for path, must_exec in required:
+    if not path.is_file() or path.is_symlink():
+        sys.stderr.write(f"Error: missing or symlinked staged Touch ID helper file: {path}\n")
+        sys.exit(1)
+    mode = stat.S_IMODE(path.lstat().st_mode)
+    if (mode & 0o022) != 0 or (must_exec and (mode & 0o111) == 0):
+        sys.stderr.write(f"Error: unsafe permissions {oct(mode)} on {path}\n")
+        sys.exit(1)
+    blob = path.read_bytes()
+    if not blob or daemon_bytes.find(blob) == -1:
+        sys.stderr.write(f"Error: staged Touch ID helper file {path} does not match embedded bytes in {sys.argv[1]}\n")
+        sys.exit(1)
+PY
 
 cp "${ICON_ICNS}" "${RESOURCES_DIR}/icon.icns"
 cp LICENSE NOTICE README.md "${RESOURCES_DIR}/"
@@ -299,7 +357,10 @@ elif [[ -n "${APPLE_SIGNING_IDENTITY:-}" && "${APPLE_SIGNING_IDENTITY}" != "-" ]
   /usr/bin/codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS_PLIST}" --sign "${LOCAL_SIGN_ID}" "${APP_DIR}"
 else
   printf '==> Ad-hoc signing %s.app (local build without Apple Developer ID credentials)\n' "${PRODUCT_NAME}"
-  /usr/bin/codesign --force --sign - "${HELPER_APP_DIR}"
+  if ! /usr/bin/codesign --verify --deep --strict "${HELPER_APP_DIR}"; then
+    printf 'Error: embedded ad-hoc Touch ID helper bundle failed codesign verification.\n' >&2
+    exit 1
+  fi
   /usr/bin/codesign --force --sign - "${MACOS_DIR}/coyoted"
   /usr/bin/codesign --force --sign - "${MACOS_DIR}/coyote"
   /usr/bin/codesign --force --entitlements "${ENTITLEMENTS_PLIST}" --sign - "${APP_DIR}"

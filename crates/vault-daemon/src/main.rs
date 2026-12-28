@@ -62,6 +62,10 @@ struct Arguments {
     /// Hidden internal flag selecting isolated stdio `.1pux` or `.kdbx` archive-worker mode.
     #[arg(long, hide = true)]
     internal_parse_archive: Option<String>,
+    /// Hidden internal macOS packaging flag staging the embedded Touch ID helper `.app` bundle.
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true)]
+    internal_stage_touchid_helper: Option<PathBuf>,
 }
 
 /// Starts the `coyoted` background daemon or runs the isolated internal archive parser worker.
@@ -83,6 +87,11 @@ fn main() -> anyhow::Result<()> {
     if let Some(kind) = arguments.internal_parse_archive.as_deref() {
         coyote_vault_daemon::archive_worker::run_archive_worker_stdio(kind)
             .map_err(|msg| anyhow::anyhow!(msg))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(dest_app_dir) = arguments.internal_stage_touchid_helper.as_deref() {
+        coyote_vault_daemon::biometrics::stage_embedded_macos_touchid_helper_bundle(dest_app_dir)?;
         return Ok(());
     }
     if arguments.idle_timeout_secs > 86_400 * 7 || arguments.max_lifetime_secs > 86_400 * 30 {

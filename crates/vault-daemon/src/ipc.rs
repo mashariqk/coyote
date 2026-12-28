@@ -248,13 +248,32 @@ impl ServerConfig {
     }
 }
 
+/// Per-profile sync mutex built on `(Mutex<bool>, Condvar)` so pure safe Rust supports owned RAII
+/// [`SyncLockGuard`] handles, non-blocking `try_lock`, and bounded-deadline pre-switch acquisition
+/// without self-referential lifetimes or cross-profile blocking.
+#[derive(Default)]
+struct ProfileSyncMutex {
+    locked: Mutex<bool>,
+    cvar: Condvar,
+}
+
+/// Tracks total and per-profile active [`SyncLockGuard`] holders so hard-lock, profile-switch, and
+/// Emergency Distress transitions drain only the affected profile(s) under a bounded deadline.
+#[derive(Default)]
+struct SyncInFlightState {
+    total_active: usize,
+    per_profile_active: BTreeMap<Uuid, usize>,
+}
+
 /// Shared internal daemon state synchronized across IPC client handlers and background workers.
 struct ServerInner {
-    /// Serializes foreground and background sync/compaction operations (`sync_lock` -> `session`).
-    sync_lock: Mutex<()>,
-    /// Tracks active `sync_lock` holders so hard-lock and Emergency Distress transitions can drain
-    /// local in-flight sync passes under a bounded deadline without hanging on offline network mounts.
-    sync_in_flight: (Mutex<usize>, Condvar),
+    /// Isolates foreground and background sync/compaction locks per `profile_id`
+    /// (`profile_sync_locks[pid]` -> `session`) so a stalled network share on Profile A never
+    /// blocks unlocking, writing, or syncing Profile B.
+    profile_sync_locks: Mutex<BTreeMap<Uuid, Arc<ProfileSyncMutex>>>,
+    /// Tracks active per-profile sync holders so hard-lock and Emergency Distress transitions can
+    /// drain local in-flight sync passes under a bounded deadline without hanging on offline mounts.
+    sync_in_flight: (Mutex<SyncInFlightState>, Condvar),
     session: Mutex<Session>,
     /// Condition-variable notifier held outside `session` so long-polling `WatchVaultActivity`
     /// callers never block session access or extend inactivity auto-lock.
@@ -274,6 +293,7 @@ struct ServerInner {
     kdf_params: KdfParams,
     argon2_evaluations: AtomicUsize,
     idle_probe_exited: (Mutex<bool>, Condvar),
+    auto_sync_exited: (Mutex<bool>, Condvar),
     unlocked_idle_timeout_secs: AtomicU64,
     last_sampled_idle_secs: AtomicU64,
     sync_blob_gc_grace: Duration,
@@ -313,9 +333,40 @@ impl ServerInner {
             *stopped = true;
             self.shutdown_signal.1.notify_all();
         }
+        if let Ok(locks) = self.profile_sync_locks.lock() {
+            for lock in locks.values() {
+                lock.cvar.notify_all();
+            }
+        }
         self.activity_notifier.on_shutdown();
         self.breach_coordinator.request_cancel();
         self.wake_accept_listener();
+    }
+
+    /// Looks up or allocates the per-profile [`ProfileSyncMutex`] for `profile_id`, pruning any
+    /// idle unreferenced entries when the map exceeds `256` profiles.
+    ///
+    /// # Arguments
+    /// * `&self` - Shared daemon state owning `profile_sync_locks`.
+    /// * `profile_id` - Target vault profile UUID.
+    ///
+    /// # Returns
+    /// Cloned `Arc<ProfileSyncMutex>` serializing sync operations for `profile_id`.
+    fn profile_sync_mutex(&self, profile_id: Uuid) -> Arc<ProfileSyncMutex> {
+        let mut map = self
+            .profile_sync_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = map.get(&profile_id) {
+            return Arc::clone(existing);
+        }
+        if map.len() >= 256 {
+            map.retain(|_, arc| Arc::strong_count(arc) > 1);
+        }
+        Arc::clone(
+            map.entry(profile_id)
+                .or_insert_with(|| Arc::new(ProfileSyncMutex::default())),
+        )
     }
 
     /// Performs a best-effort local connection to `listener_endpoint` to unblock a pending
@@ -330,31 +381,42 @@ impl ServerInner {
         wake_blocking_listener(&self.listener_endpoint);
     }
 
-    /// Waits up to `max_wait` for any active `sync_lock` holders tracked in `sync_in_flight` to
-    /// drop their [`SyncLockGuard`], returning promptly once `active == 0` or `max_wait` elapses
-    /// so offline SMB/NFS `<data_dir>` mounts never stall coerced Distress or hard-lock replies.
+    /// Waits up to `max_wait` for any active [`SyncLockGuard`] holders on `profile_ids` (or all
+    /// profiles when `profile_ids` is empty) to finish, returning promptly once matching in-flight
+    /// sync passes reach `0` or `max_wait` elapses so offline SMB/NFS `<data_dir>` mounts never
+    /// stall coerced Distress or hard-lock replies.
     ///
     /// # Arguments
     /// * `&self` - Shared daemon state owning `sync_in_flight`.
+    /// * `profile_ids` - Target profile UUIDs to drain (empty slice drains `total_active`).
     /// * `max_wait` - Maximum wall-clock wait duration before returning without blocking further.
     ///
     /// # Returns
-    /// `()` once all in-flight sync passes have exited or `max_wait` has elapsed.
-    fn wait_for_inflight_sync_bounded(&self, max_wait: Duration) {
+    /// `()` once matching in-flight sync passes have exited or `max_wait` has elapsed.
+    fn wait_for_inflight_sync_bounded(&self, profile_ids: &[Uuid], max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
         let (count_lock, cvar) = &self.sync_in_flight;
-        let mut active = count_lock
+        let mut state = count_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active > 0 {
+        let has_matching = |st: &SyncInFlightState| -> bool {
+            if profile_ids.is_empty() {
+                st.total_active > 0
+            } else {
+                profile_ids
+                    .iter()
+                    .any(|pid| st.per_profile_active.get(pid).copied().unwrap_or(0) > 0)
+            }
+        };
+        while has_matching(&state) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
             let (next_guard, wait_res) = cvar
-                .wait_timeout(active, remaining)
+                .wait_timeout(state, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            active = next_guard;
+            state = next_guard;
             if wait_res.timed_out() {
                 break;
             }
@@ -548,8 +610,8 @@ impl DaemonServer {
         );
         session.set_activity_notifier(Arc::clone(&activity_notifier));
         let inner = Arc::new(ServerInner {
-            sync_lock: Mutex::new(()),
-            sync_in_flight: (Mutex::new(0), Condvar::new()),
+            profile_sync_locks: Mutex::new(BTreeMap::new()),
+            sync_in_flight: (Mutex::new(SyncInFlightState::default()), Condvar::new()),
             session: Mutex::new(session),
             activity_notifier,
             shutdown: AtomicBool::new(false),
@@ -567,6 +629,7 @@ impl DaemonServer {
             kdf_params: config.kdf_params,
             argon2_evaluations: AtomicUsize::new(0),
             idle_probe_exited: (Mutex::new(false), Condvar::new()),
+            auto_sync_exited: (Mutex::new(false), Condvar::new()),
             unlocked_idle_timeout_secs: AtomicU64::new(if config.idle_timeout.is_zero() {
                 0
             } else {
@@ -600,6 +663,12 @@ impl DaemonServer {
             lock_inner
                 .first_dirty_mutation_ms
                 .store(0, Ordering::SeqCst);
+            if let Ok(mut slot) = lock_inner.last_sync_error.lock() {
+                *slot = None;
+            }
+            if let Ok(mut warning) = lock_inner.sync_warning.lock() {
+                *warning = None;
+            }
         }));
         let probe_inner = Arc::clone(&inner);
         let probe_cache = Arc::clone(&idle_probe_cache);
@@ -817,6 +886,7 @@ impl DaemonServer {
     /// # Returns
     /// `()` after cold-locking session memory, joining workers, and removing owned runtime files.
     pub fn stop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
         let pending_forced = {
             let mut session = self
                 .inner
@@ -824,13 +894,14 @@ impl DaemonServer {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             session.lock(true, Instant::now());
-            let pending = session.take_pending_forced_password_profiles();
-            self.inner.signal_shutdown();
-            pending
+            session.take_pending_forced_password_profiles()
         };
+        self.inner.signal_shutdown();
         if !pending_forced.is_empty() {
             persist_forced_password_profiles(&self.inner.state_dir, &pending_forced);
         }
+        self.inner
+            .wait_for_inflight_sync_bounded(&[], Duration::from_millis(500));
         self.inner.breach_coordinator.stop_and_join();
         if let Some(thread) = self.accept_thread.take() {
             for _ in 0..40 {
@@ -869,7 +940,28 @@ impl DaemonServer {
             let _ = thread.join();
         }
         if let Some(thread) = self.auto_sync_thread.take() {
-            let _ = thread.join();
+            let exited = self
+                .inner
+                .auto_sync_exited
+                .0
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    if *guard {
+                        Some(true)
+                    } else {
+                        self.inner
+                            .auto_sync_exited
+                            .1
+                            .wait_timeout(guard, Duration::from_millis(120))
+                            .ok()
+                            .map(|(after, _)| *after)
+                    }
+                })
+                .unwrap_or(false);
+            if exited || thread.is_finished() {
+                let _ = thread.join();
+            }
         }
         if let Some(thread) = self.idle_probe_thread.take() {
             let exited = self
@@ -891,7 +983,7 @@ impl DaemonServer {
                     }
                 })
                 .unwrap_or(false);
-            if exited {
+            if exited || thread.is_finished() {
                 let _ = thread.join();
             }
         }
@@ -2412,9 +2504,14 @@ fn process_request_inner(
         )?),
         DaemonRequest::Lock { hard } => {
             inner.breach_coordinator.request_cancel();
-            let state = lock_session(inner)?.lock(hard, now);
-            if hard {
-                inner.wait_for_inflight_sync_bounded(Duration::from_millis(500));
+            let (prior_pid, state) = {
+                let mut session = lock_session(inner)?;
+                let prior = session.peek_resident_profile_and_keyfiles().0;
+                let st = session.lock(hard, now);
+                (prior, st)
+            };
+            if hard && let Some(pid) = prior_pid {
+                inner.wait_for_inflight_sync_bounded(&[pid], Duration::from_millis(500));
             }
             Ok(DaemonResponse::Locked { state })
         }
@@ -2427,8 +2524,8 @@ fn process_request_inner(
                 lock_session(inner)?.lock_requiring_master_password(fallback_pid, now);
             if let Some(pid) = locked_pid {
                 persist_forced_password_profiles(&inner.state_dir, &[pid]);
+                inner.wait_for_inflight_sync_bounded(&[pid], Duration::from_millis(500));
             }
-            inner.wait_for_inflight_sync_bounded(Duration::from_millis(500));
             Ok(DaemonResponse::Locked { state })
         }
         DaemonRequest::ReverifyMasterPassword { ref current } => {
@@ -2491,13 +2588,19 @@ fn process_request_inner(
         DaemonRequest::Shutdown => {
             inner.shutdown.store(true, Ordering::SeqCst);
             inner.breach_coordinator.request_cancel();
-            let mut session = inner
-                .session
-                .lock()
-                .map_err(|_| VaultError::AuthenticationFailed)?;
-            session.lock(true, now);
-            drop(session);
+            let pending_forced = {
+                let mut session = inner
+                    .session
+                    .lock()
+                    .map_err(|_| VaultError::AuthenticationFailed)?;
+                session.lock(true, now);
+                session.take_pending_forced_password_profiles()
+            };
+            if !pending_forced.is_empty() {
+                persist_forced_password_profiles(&inner.state_dir, &pending_forced);
+            }
             inner.signal_shutdown();
+            inner.wait_for_inflight_sync_bounded(&[], Duration::from_millis(500));
             Ok(DaemonResponse::Shutdown)
         }
         DaemonRequest::ListItems { folder_id } => {
@@ -3200,8 +3303,14 @@ fn process_request_inner(
             folder_id,
             ref shared_dir,
         } => {
-            let _sync_guard = lock_sync(inner)?;
-            let (profile, unlock_epoch) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
+            let (target_profile, _) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
+            let _sync_guard = lock_sync_for_profile(inner, target_profile.profile_id)?;
+            let sync_now = Instant::now().max(now);
+            let (profile, unlock_epoch) =
+                lock_session(inner)?.unlocked_profile_with_epoch(sync_now)?;
+            if profile.profile_id != target_profile.profile_id {
+                return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+            }
             let binding = SyncSessionBinding {
                 profile_id: profile.profile_id,
                 unlock_epoch,
@@ -3635,6 +3744,15 @@ fn process_request_inner(
                     },
                 )?;
                 session.sync_summary_index_folders_and_summaries(None, summaries);
+            } else {
+                let post_now = Instant::now().max(now);
+                lock_session(inner)?.with_vault_bound(
+                    post_now,
+                    profile_id,
+                    unlock_epoch,
+                    false,
+                    |_| Ok(()),
+                )?;
             }
             Ok(DaemonResponse::OnePuxImported { report })
         }
@@ -3710,6 +3828,15 @@ fn process_request_inner(
                     },
                 )?;
                 session.sync_summary_index_folders_and_summaries(None, summaries);
+            } else {
+                let post_now = Instant::now().max(now);
+                lock_session(inner)?.with_vault_bound(
+                    post_now,
+                    profile_id,
+                    unlock_epoch,
+                    false,
+                    |_| Ok(()),
+                )?;
             }
             Ok(DaemonResponse::KdbxImported { report })
         }
@@ -3991,18 +4118,15 @@ fn execute_matched_distress(
 ) -> VaultError {
     inner.watcher_paused.store(true, Ordering::SeqCst);
     inner.breach_coordinator.request_cancel();
-    let (active_paths, pending_forced) = {
+    let (active_pid, active_paths, pending_forced) = {
         let mut session = inner
             .session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let paths = session
-            .protected_paths(now)
-            .map(|(_, paths)| paths)
-            .unwrap_or_default();
+        let (prior_pid, paths) = session.peek_resident_profile_and_keyfiles();
         let _ = session.lock(true, now);
         let pending = session.take_pending_forced_password_profiles();
-        (paths, pending)
+        (prior_pid, paths, pending)
     };
     inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
     if !pending_forced.is_empty() {
@@ -4025,7 +4149,17 @@ fn execute_matched_distress(
         keyfile_paths,
         effective_default_key,
     );
-    inner.wait_for_inflight_sync_bounded(Duration::from_millis(250));
+    match active_pid {
+        Some(other) if other != profile.profile_id => {
+            inner.wait_for_inflight_sync_bounded(
+                &[profile.profile_id, other],
+                Duration::from_millis(250),
+            );
+        }
+        _ => {
+            inner.wait_for_inflight_sync_bounded(&[profile.profile_id], Duration::from_millis(250));
+        }
+    }
     VaultError::AuthenticationFailed
 }
 
@@ -4272,59 +4406,122 @@ fn inspect_profile(
 }
 
 /// Synchronizes the currently unlocked profile's pending deltas to its Vault Data Folder under
-/// `sync_lock` before switching to a different profile (`target_profile_id != Some(previous_id)`).
+/// that profile's per-profile sync lock before switching to a different profile
+/// (`target_profile_id != Some(previous_id)`), returning immediately without touching any sync
+/// lock when `Session` is `ColdLocked`/`SoftLocked` or already on `target_profile_id`, and bounding
+/// pre-switch lock wait to `1s` so a dead SMB/NFS mount on the outgoing profile never blocks
+/// unlocking another profile.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
-/// * `target_profile_id` - Optional UUID of the incoming profile (`None` always flushes any active unlocked profile).
+/// * `target_profile_id` - Optional UUID of the incoming profile (`None` flushes any active unlocked profile).
 /// * `now` - Monotonic timestamp for session status inspection.
 ///
 /// # Returns
-/// `Ok(())` after best-effort pre-switch blind-pool flush (or no-op if locked or unchanged), or a
-/// `VaultError` if `sync_lock` or `session` is unavailable during shutdown.
+/// `Ok(())` after best-effort pre-switch blind-pool flush (or immediate no-op if locked, unchanged,
+/// or outgoing share is stalled), or a `VaultError` if `session` is unavailable during shutdown.
 fn flush_profile_before_switch(
     inner: &Arc<ServerInner>,
     target_profile_id: Option<Uuid>,
     now: Instant,
 ) -> Result<(), VaultError> {
-    let _sync_guard = lock_sync(inner)?;
     let previous = lock_session(inner)?.unlocked_profile_with_epoch_background(now);
-    if let Some((previous, prev_epoch)) = previous
-        && target_profile_id != Some(previous.profile_id)
-    {
-        let binding = SyncSessionBinding {
-            profile_id: previous.profile_id,
-            unlock_epoch: prev_epoch,
-            background: false,
-        };
-        let _ = sync_pool(inner, &previous.data_dir, binding, None);
-        if let Ok(pending_shared) = sync_read(
-            inner,
-            Instant::now(),
-            binding,
-            Vault::pending_shared_folder_pushes,
-        ) {
-            for pending in pending_shared {
-                let push_mode = if pending.full_checkpoint || pending.dirty_record_ids.is_empty() {
-                    SharedPushMode::FullCheckpoint
-                } else {
-                    SharedPushMode::Delta(pending.dirty_record_ids)
-                };
-                let _ = sync_shared_pool(
-                    inner,
-                    &previous.data_dir,
-                    pending.folder_id,
-                    binding,
-                    None,
-                    push_mode,
-                    true,
-                );
+    let Some((previous, prev_epoch)) = previous else {
+        return Ok(());
+    };
+    if target_profile_id == Some(previous.profile_id) {
+        return Ok(());
+    }
+    let Some(_sync_guard) =
+        lock_sync_for_profile_timeout(inner, previous.profile_id, Duration::from_secs(1))
+    else {
+        if inner.shutdown.load(Ordering::SeqCst) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        return Ok(());
+    };
+    if !session_matches_epoch(inner, previous.profile_id, prev_epoch) {
+        return Ok(());
+    }
+    let binding = SyncSessionBinding {
+        profile_id: previous.profile_id,
+        unlock_epoch: prev_epoch,
+        background: false,
+    };
+    let mut all_flushed = sync_pool(inner, &previous.data_dir, binding, None).is_ok();
+    if let Ok(pending_shared) = sync_read(
+        inner,
+        Instant::now(),
+        binding,
+        Vault::pending_shared_folder_pushes,
+    ) {
+        for pending in pending_shared {
+            let push_mode = if pending.full_checkpoint || pending.dirty_record_ids.is_empty() {
+                SharedPushMode::FullCheckpoint
+            } else {
+                SharedPushMode::Delta(pending.dirty_record_ids)
+            };
+            if sync_shared_pool(
+                inner,
+                &previous.data_dir,
+                pending.folder_id,
+                binding,
+                None,
+                push_mode,
+                true,
+            )
+            .is_err()
+            {
+                all_flushed = false;
             }
         }
+    } else {
+        all_flushed = false;
+    }
+    if all_flushed && session_matches_epoch(inner, previous.profile_id, prev_epoch) {
         inner.outbound_dirty.store(false, Ordering::SeqCst);
         inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
     }
     Ok(())
+}
+
+/// Resets `ServerInner`'s runtime sync and breach-coordinator posture when adopting an unlocked
+/// vault session, scrubbing any stale `outbound_dirty`, debounce, `last_sync_error`, `sync_warning`,
+/// or `last_synced_unix` state carried over from a previous profile on direct `Unlocked(A) -> Unlocked(B)` switches.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `changed_profile` - `true` when transitioning from `ColdLocked` or a different `profile_id`.
+/// * `pending_outbound` - Whether the newly adopted vault currently has pending outbound sync or CAS manifests.
+/// * `synced_unix` - Optional fresh `last_synced_unix` timestamp to seed for newly initialized/connected vaults.
+///
+/// # Returns
+/// `()` after updating runtime sync flags on `inner`.
+fn reset_runtime_sync_posture_on_adopt(
+    inner: &ServerInner,
+    changed_profile: bool,
+    pending_outbound: bool,
+    synced_unix: Option<i64>,
+) {
+    inner.watcher_paused.store(false, Ordering::SeqCst);
+    inner
+        .outbound_dirty
+        .store(pending_outbound, Ordering::SeqCst);
+    inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
+    if changed_profile {
+        inner.breach_coordinator.request_cancel();
+        if let Ok(mut slot) = inner.last_sync_error.lock() {
+            *slot = None;
+        }
+        if let Ok(mut warning) = inner.sync_warning.lock() {
+            *warning = None;
+        }
+        inner
+            .last_synced_unix
+            .store(synced_unix.unwrap_or(0), Ordering::SeqCst);
+    } else if let Some(ts) = synced_unix {
+        inner.last_synced_unix.store(ts, Ordering::SeqCst);
+    }
 }
 
 const FAILED_PASSWORD_TARGET_KDFS: usize = 2;
@@ -4420,8 +4617,13 @@ fn unlock_with_factors(
             actual_channel,
             has_pending_outbound,
         ) = {
-            let _sync_guard = lock_sync(inner)?;
+            let _sync_guard = lock_sync_for_profile_timeout(
+                inner,
+                profile.profile_id,
+                Duration::from_millis(500),
+            );
             let mut session = lock_session(inner)?;
+            let prev_pid = session.peek_resident_profile_and_keyfiles().0;
             let (slot_id, item_count, used_keychain) = session.unlock_with_factors(
                 profile.clone(),
                 password,
@@ -4443,10 +4645,12 @@ fn unlock_with_factors(
                     vault.has_pending_outbound_sync()? || !state.pending_file_manifests.is_empty();
                 Ok((channel, pending_outbound))
             })?;
-            inner.watcher_paused.store(false, Ordering::SeqCst);
-            if pending_outbound {
-                inner.outbound_dirty.store(true, Ordering::SeqCst);
-            }
+            reset_runtime_sync_posture_on_adopt(
+                inner,
+                prev_pid != Some(profile.profile_id),
+                pending_outbound,
+                None,
+            );
             (
                 slot_id,
                 item_count,
@@ -4524,110 +4728,119 @@ fn unlock_with_biometric(
         res?
     };
 
-    let (unlocked_slot, item_count, unlocked_epoch, actual_channel) =
-        if let Some(expected_slot) = resume_slot {
-            // Interactive Touch ID / Windows Hello prompt runs OUTSIDE `Session`'s mutex.
-            let presence_outcome = inner.biometric.verify_presence("unlock your vault");
-            let _sync_guard = lock_sync(inner)?;
-            let mut session = lock_session(inner)?;
-            let post_now = Instant::now().max(now);
-            let outcome = session.finish_soft_lock_resume(
-                &profile.profile_id,
-                expected_slot,
-                presence_outcome,
-                yubikey_serial,
-                fido2_pin
-                    .as_ref()
-                    .map(|pin| SensitiveString::new(pin.as_str())),
-                post_now,
-            );
-            let pending = session.take_pending_forced_password_profiles();
-            let (unlocked_slot, item_count) = match outcome {
-                Ok(pair) => pair,
-                Err(err) => {
-                    drop(session);
-                    if !pending.is_empty() {
-                        persist_forced_password_profiles(&inner.state_dir, &pending);
-                    }
-                    return Err(err);
-                }
-            };
-            let (_, epoch) = session
-                .unlocked_profile_with_epoch_background(post_now)
-                .ok_or(VaultError::AuthenticationFailed)?;
-            let (channel, pending_outbound) = session.with_vault_background(post_now, |vault| {
-                let state = vault.sync_state()?;
-                let channel = state.channel.blind_channel_id_hex()?;
-                let pending_outbound =
-                    vault.has_pending_outbound_sync()? || !state.pending_file_manifests.is_empty();
-                Ok((channel, pending_outbound))
-            })?;
-            inner.watcher_paused.store(false, Ordering::SeqCst);
-            if pending_outbound {
-                inner.outbound_dirty.store(true, Ordering::SeqCst);
-            }
-            drop(session);
-            if !pending.is_empty() {
-                persist_forced_password_profiles(&inner.state_dir, &pending);
-            }
-            (unlocked_slot, item_count, epoch, channel)
-        } else {
-            let vault_path = lock_session(inner)?.prepare_cold_biometric_unlock(&profile, now)?;
-            let pin = fido2_pin
+    let (unlocked_slot, item_count, unlocked_epoch, actual_channel) = if let Some(expected_slot) =
+        resume_slot
+    {
+        // Interactive Touch ID / Windows Hello prompt runs OUTSIDE `Session`'s mutex.
+        let presence_outcome = inner.biometric.verify_presence("unlock your vault");
+        let _sync_guard =
+            lock_sync_for_profile_timeout(inner, profile.profile_id, Duration::from_millis(500));
+        let mut session = lock_session(inner)?;
+        let prev_pid = session.peek_resident_profile_and_keyfiles().0;
+        let post_now = Instant::now().max(now);
+        let outcome = session.finish_soft_lock_resume(
+            &profile.profile_id,
+            expected_slot,
+            presence_outcome,
+            yubikey_serial,
+            fido2_pin
                 .as_ref()
-                .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
-            let provider = inner.hardware_factory.create(yubikey_serial, pin);
-            // Interactive OS biometric + hardware-key unwrap runs OUTSIDE `Session`'s mutex.
-            let opened = unlock_with_biometric_slot_for_session(
-                &vault_path,
-                &inner.state_dir,
-                inner.biometric.as_ref(),
-                slot_id,
-                Some(provider.as_ref()),
-            );
-            let _sync_guard = lock_sync(inner)?;
-            let mut session = lock_session(inner)?;
-            let post_now = Instant::now().max(now);
-            let outcome = session.finish_cold_biometric_unlock(
-                profile.clone(),
-                opened,
-                fido2_pin
-                    .as_ref()
-                    .map(|pin| SensitiveString::new(pin.as_str())),
-                yubikey_serial,
-                post_now,
-            );
-            let pending = session.take_pending_forced_password_profiles();
-            let (unlocked_slot, item_count) = match outcome {
-                Ok(pair) => pair,
-                Err(err) => {
-                    drop(session);
-                    if !pending.is_empty() {
-                        persist_forced_password_profiles(&inner.state_dir, &pending);
-                    }
-                    return Err(err);
+                .map(|pin| SensitiveString::new(pin.as_str())),
+            post_now,
+        );
+        let pending = session.take_pending_forced_password_profiles();
+        let (unlocked_slot, item_count) = match outcome {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(session);
+                if !pending.is_empty() {
+                    persist_forced_password_profiles(&inner.state_dir, &pending);
                 }
-            };
-            let (_, epoch) = session
-                .unlocked_profile_with_epoch_background(post_now)
-                .ok_or(VaultError::AuthenticationFailed)?;
-            let (channel, pending_outbound) = session.with_vault_background(post_now, |vault| {
-                let state = vault.sync_state()?;
-                let channel = state.channel.blind_channel_id_hex()?;
-                let pending_outbound =
-                    vault.has_pending_outbound_sync()? || !state.pending_file_manifests.is_empty();
-                Ok((channel, pending_outbound))
-            })?;
-            inner.watcher_paused.store(false, Ordering::SeqCst);
-            if pending_outbound {
-                inner.outbound_dirty.store(true, Ordering::SeqCst);
+                return Err(err);
             }
-            drop(session);
-            if !pending.is_empty() {
-                persist_forced_password_profiles(&inner.state_dir, &pending);
-            }
-            (unlocked_slot, item_count, epoch, channel)
         };
+        let (_, epoch) = session
+            .unlocked_profile_with_epoch_background(post_now)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let (channel, pending_outbound) = session.with_vault_background(post_now, |vault| {
+            let state = vault.sync_state()?;
+            let channel = state.channel.blind_channel_id_hex()?;
+            let pending_outbound =
+                vault.has_pending_outbound_sync()? || !state.pending_file_manifests.is_empty();
+            Ok((channel, pending_outbound))
+        })?;
+        reset_runtime_sync_posture_on_adopt(
+            inner,
+            prev_pid != Some(profile.profile_id),
+            pending_outbound,
+            None,
+        );
+        drop(session);
+        if !pending.is_empty() {
+            persist_forced_password_profiles(&inner.state_dir, &pending);
+        }
+        (unlocked_slot, item_count, epoch, channel)
+    } else {
+        let vault_path = lock_session(inner)?.prepare_cold_biometric_unlock(&profile, now)?;
+        let pin = fido2_pin
+            .as_ref()
+            .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
+        let provider = inner.hardware_factory.create(yubikey_serial, pin);
+        // Interactive OS biometric + hardware-key unwrap runs OUTSIDE `Session`'s mutex.
+        let opened = unlock_with_biometric_slot_for_session(
+            &vault_path,
+            &inner.state_dir,
+            inner.biometric.as_ref(),
+            slot_id,
+            Some(provider.as_ref()),
+        );
+        let _sync_guard =
+            lock_sync_for_profile_timeout(inner, profile.profile_id, Duration::from_millis(500));
+        let mut session = lock_session(inner)?;
+        let prev_pid = session.peek_resident_profile_and_keyfiles().0;
+        let post_now = Instant::now().max(now);
+        let outcome = session.finish_cold_biometric_unlock(
+            profile.clone(),
+            opened,
+            fido2_pin
+                .as_ref()
+                .map(|pin| SensitiveString::new(pin.as_str())),
+            yubikey_serial,
+            post_now,
+        );
+        let pending = session.take_pending_forced_password_profiles();
+        let (unlocked_slot, item_count) = match outcome {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(session);
+                if !pending.is_empty() {
+                    persist_forced_password_profiles(&inner.state_dir, &pending);
+                }
+                return Err(err);
+            }
+        };
+        let (_, epoch) = session
+            .unlocked_profile_with_epoch_background(post_now)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let (channel, pending_outbound) = session.with_vault_background(post_now, |vault| {
+            let state = vault.sync_state()?;
+            let channel = state.channel.blind_channel_id_hex()?;
+            let pending_outbound =
+                vault.has_pending_outbound_sync()? || !state.pending_file_manifests.is_empty();
+            Ok((channel, pending_outbound))
+        })?;
+        reset_runtime_sync_posture_on_adopt(
+            inner,
+            prev_pid != Some(profile.profile_id),
+            pending_outbound,
+            None,
+        );
+        drop(session);
+        if !pending.is_empty() {
+            persist_forced_password_profiles(&inner.state_dir, &pending);
+        }
+        (unlocked_slot, item_count, epoch, channel)
+    };
 
     self_heal_profile_channel(inner, profile.profile_id, unlocked_epoch, &actual_channel);
     let mut updated_profile = profile;
@@ -5238,7 +5451,7 @@ fn create_vault(
     // Vault Data Folder BEFORE reading frames so unsynced local mutations are exported first.
     flush_profile_before_switch(inner, None, now)?;
 
-    let mut registry = VaultProfileRegistry::load(&inner.state_dir)?;
+    let registry = VaultProfileRegistry::load(&inner.state_dir)?;
     let profile_id = random_uuid()?;
     create_private_directory(&vaults_directory(&inner.state_dir))?;
     let vault_path =
@@ -5265,6 +5478,7 @@ fn create_vault(
     let mut generated_disk_key = false;
     let mut enrolled_keychain_slot: Option<Uuid> = None;
     let mut created_channel: Option<(BlindSyncPool, String)> = None;
+    let mut registered_profile = false;
 
     let outcome = (|| -> Result<DaemonResponse, VaultError> {
         let keychain_material = if options.remember_in_keychain {
@@ -5345,13 +5559,18 @@ fn create_vault(
             master_password_due_at_unix: Some(due_at),
             force_master_password_unlock: false,
         };
-        registry.upsert(entry.clone());
-        registry.save(&inner.state_dir)?;
+        let mut latest_registry = VaultProfileRegistry::load(&inner.state_dir)?;
+        latest_registry.upsert(entry.clone());
+        latest_registry.save(&inner.state_dir)?;
+        registered_profile = true;
 
         let active_keyfile_paths = disk_keyfile_path.iter().cloned().collect::<Vec<_>>();
         let slot_id = {
-            let _sync_guard = lock_sync(inner)?;
-            let (slot_id, _) = lock_session(inner)?.adopt_vault(
+            let _sync_guard =
+                lock_sync_for_profile_timeout(inner, profile_id, Duration::from_millis(500));
+            let mut session = lock_session(inner)?;
+            let prev_pid = session.peek_resident_profile_and_keyfiles().0;
+            let (slot_id, _) = session.adopt_vault(
                 vault,
                 entry.clone(),
                 password,
@@ -5361,9 +5580,12 @@ fn create_vault(
                 None,
                 now,
             )?;
-            inner.watcher_paused.store(false, Ordering::SeqCst);
-            inner.outbound_dirty.store(false, Ordering::SeqCst);
-            inner.last_synced_unix.store(now_unix, Ordering::SeqCst);
+            reset_runtime_sync_posture_on_adopt(
+                inner,
+                prev_pid != Some(profile_id),
+                false,
+                Some(now_unix),
+            );
             slot_id
         };
 
@@ -5403,6 +5625,12 @@ fn create_vault(
     })();
 
     if outcome.is_err() {
+        if registered_profile
+            && let Ok(mut reg) = VaultProfileRegistry::load(&inner.state_dir)
+            && reg.remove(&profile_id)
+        {
+            let _ = reg.save(&inner.state_dir);
+        }
         if let Some(slot_id) = enrolled_keychain_slot {
             let _ = inner.keychain.delete_slot_key(&slot_id);
         }
@@ -5922,7 +6150,9 @@ fn rotate_master_password(
         reg.set_master_password_schedule(&active_pid, Some(due_at), false);
         let _ = reg.save(&inner.state_dir);
     }
-    if let Ok(_sync_guard) = lock_sync(inner) {
+    if let Some(_sync_guard) =
+        lock_sync_for_profile_timeout(inner, verified.profile_id, Duration::from_secs(1))
+    {
         let binding = SyncSessionBinding {
             profile_id: verified.profile_id,
             unlock_epoch: verified.unlock_epoch,
@@ -5930,6 +6160,7 @@ fn rotate_master_password(
         };
         if session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch)
             && let Err(error) = flush_sync_capsule(inner, Instant::now().max(now), binding)
+            && session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch)
             && let Ok(mut slot) = inner.last_sync_error.lock()
         {
             *slot = Some(error.to_string());
@@ -7071,7 +7302,8 @@ fn verify_distress_pin(
     candidate_pin: &SensitiveString,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let (vault_path, _) = lock_session(inner)?.protected_paths(now)?;
+    let (active_profile, unlock_epoch, vault_path, _) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
     distress::validate_pin(candidate_pin.as_str())?;
     {
         let mut attempts = inner
@@ -7097,6 +7329,13 @@ fn verify_distress_pin(
         inner.keychain.as_ref(),
         &vault_path,
         candidate_pin.as_str(),
+    )?;
+    lock_session(inner)?.with_vault_bound(
+        Instant::now().max(now),
+        active_profile.profile_id,
+        unlock_epoch,
+        false,
+        |_| Ok(()),
     )?;
     Ok(DaemonResponse::DistressPinVerified { matches })
 }
@@ -7125,7 +7364,7 @@ fn rotate_recovery_kit(
 ) -> Result<DaemonResponse, VaultError> {
     validate_master_password(&current.master_password)?;
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
-    let _sync_guard = lock_sync(inner)?;
+    let _sync_guard = lock_sync_for_profile(inner, verified.profile_id)?;
     let (active_profile, current_epoch) =
         lock_session(inner)?.unlocked_profile_with_epoch(Instant::now().max(now))?;
     if verified.profile_id != active_profile.profile_id || verified.unlock_epoch != current_epoch {
@@ -7235,11 +7474,12 @@ fn rotate_recovery_kit(
         blind_channel_id: new_channel_id_hex.clone(),
         ..active_profile.clone()
     };
+    let still_active_epoch = session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch);
     match VaultProfileRegistry::load(&inner.state_dir) {
         Ok(mut registry) => {
             registry.update_channel(&active_profile.profile_id, new_channel_id_hex);
             if let Err(error) = registry.save(&inner.state_dir) {
-                if let Ok(mut slot) = inner.last_sync_error.lock() {
+                if still_active_epoch && let Ok(mut slot) = inner.last_sync_error.lock() {
                     *slot = Some(format!(
                         "Recovery Kit rotated; profile registry metadata will self-heal automatically ({error})."
                     ));
@@ -7249,16 +7489,18 @@ fn rotate_recovery_kit(
             }
         }
         Err(error) => {
-            if let Ok(mut slot) = inner.last_sync_error.lock() {
+            if still_active_epoch && let Ok(mut slot) = inner.last_sync_error.lock() {
                 *slot = Some(format!(
                     "Recovery Kit rotated; profile registry metadata will self-heal automatically ({error})."
                 ));
             }
         }
     }
-    inner
-        .last_synced_unix
-        .store(rotated_at_unix, Ordering::SeqCst);
+    if still_active_epoch {
+        inner
+            .last_synced_unix
+            .store(rotated_at_unix, Ordering::SeqCst);
+    }
     Ok(DaemonResponse::RecoveryKitRotated {
         profile: profile_to_view(&updated_profile, Some(updated_profile.profile_id)),
         qr: recovery_qr_view(&recovery_qr),
@@ -7323,8 +7565,14 @@ fn finalize_recovery_kit_rotation(
     inner: &Arc<ServerInner>,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let _sync_guard = lock_sync(inner)?;
-    let (active_profile, unlock_epoch) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
+    let (target_profile, _) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
+    let _sync_guard = lock_sync_for_profile(inner, target_profile.profile_id)?;
+    let post_now = Instant::now().max(now);
+    let (active_profile, unlock_epoch) =
+        lock_session(inner)?.unlocked_profile_with_epoch(post_now)?;
+    if active_profile.profile_id != target_profile.profile_id {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let binding = SyncSessionBinding {
         profile_id: active_profile.profile_id,
         unlock_epoch,
@@ -7355,7 +7603,9 @@ fn finalize_recovery_kit_rotation(
         if let Err(error) = transport.purge_channel_guarded(&pending.previous_channel_id, || {
             ensure_sync_write_allowed(inner, binding)
         }) {
-            if let Ok(mut slot) = inner.last_sync_error.lock() {
+            if session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch)
+                && let Ok(mut slot) = inner.last_sync_error.lock()
+            {
                 *slot = Some(SYNC_WARNING_PURGE_PENDING.to_owned());
             }
             return Err(error);
@@ -7364,7 +7614,8 @@ fn finalize_recovery_kit_rotation(
     sync_write(inner, Instant::now().max(now), binding, |vault| {
         vault.clear_pending_recovery_rotation(Some(&pending.previous_channel_id))
     })?;
-    if let Ok(mut slot) = inner.last_sync_error.lock()
+    if session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch)
+        && let Ok(mut slot) = inner.last_sync_error.lock()
         && slot.as_deref() == Some(SYNC_WARNING_PURGE_PENDING)
     {
         *slot = None;
@@ -7464,7 +7715,7 @@ fn connect_vault_data_folder(
     // Vault Data Folder BEFORE reading frames so unsynced local mutations are exported first.
     flush_profile_before_switch(inner, None, now)?;
 
-    let mut registry = VaultProfileRegistry::load(&inner.state_dir)?;
+    let registry = VaultProfileRegistry::load(&inner.state_dir)?;
     let existing_profile = registry
         .find_by_data_dir_and_channel(&canonical_data_dir, &channel_hex)
         .cloned();
@@ -7554,14 +7805,14 @@ fn connect_vault_data_folder(
         )?;
         vault.record_sync_ignored_object_ids(&newly_ignored)?;
         let empty_blobs = BTreeMap::new();
-        match vault.merge_sync_frames(&frames, &empty_blobs) {
+        match vault.merge_sync_frames_isolated(&frames, &empty_blobs) {
             Ok(_) | Err(VaultError::UpdateRequired { .. }) => {}
             Err(error) => return Err(error),
         }
         let pending = vault.sync_pending_blob_ids()?;
         if !pending.is_empty() {
             let blobs = transport.read_blobs(&channel_hex, &pending)?;
-            vault.retry_pending_files(&blobs)?;
+            let _ = vault.retry_pending_files_isolated(&blobs)?;
         }
         for folder in vault.list_shared_folders()? {
             let Ok(folder_bytes) = vault.shared_folder_object_bytes(&folder.folder_id) else {
@@ -7635,7 +7886,10 @@ fn connect_vault_data_folder(
 
     let slot_id = vault.unlocked_via_slot_id();
     let mut enrolled_in_keychain = false;
-    let enrollment_result = (|| -> Result<(), VaultError> {
+    let mut wrote_explicit_key = false;
+    let mut wrote_default_key = false;
+    let mut previous_default_key_backup: Option<Zeroizing<Vec<u8>>> = None;
+    let commit_result = (|| -> Result<(VaultProfileEntry, i64), VaultError> {
         if options.remember_in_keychain {
             inner
                 .keychain
@@ -7643,42 +7897,72 @@ fn connect_vault_data_folder(
             enrolled_in_keychain = true;
         } else if let Some(explicit) = &explicit_disk_key_path {
             write_new_restricted_user_file(explicit, generated_material.as_bytes())?;
+            wrote_explicit_key = true;
         } else if let Some(default_key) = &effective_disk_key_path {
+            if let Ok(meta) = fs::symlink_metadata(default_key)
+                && meta.is_file()
+                && meta.len() <= MAX_KEYFILE_BYTES
+            {
+                previous_default_key_backup = Some(Zeroizing::new(fs::read(default_key)?));
+            }
             overwrite_private_key_file(default_key, generated_material.as_bytes())?;
+            wrote_default_key = true;
         }
-        Ok(())
+        flush_profile_before_switch(inner, None, now)?;
+        let now_unix = current_unix_seconds()?;
+        let due_at = vault.record_master_password_verified(now_unix)?;
+        let entry = VaultProfileEntry {
+            profile_id,
+            display_name,
+            data_dir: canonical_data_dir,
+            blind_channel_id: channel_hex,
+            cache_vault_path: target_cache_path.clone(),
+            last_opened_unix: now_unix,
+            master_password_due_at_unix: Some(due_at),
+            force_master_password_unlock: false,
+        };
+        let mut latest_registry = VaultProfileRegistry::load(&inner.state_dir)?;
+        latest_registry.upsert(entry.clone());
+        latest_registry.save(&inner.state_dir)?;
+        Ok((entry, now_unix))
     })();
-    if let Err(error) = enrollment_result {
-        if enrolled_in_keychain {
-            let _ = inner.keychain.delete_slot_key(&slot_id);
+    let (entry, now_unix) = match commit_result {
+        Ok(committed) => committed,
+        Err(error) => {
+            if enrolled_in_keychain {
+                let _ = inner.keychain.delete_slot_key(&slot_id);
+            }
+            if wrote_explicit_key && let Some(explicit) = &explicit_disk_key_path {
+                let _ = zero_wipe_and_remove_file(explicit);
+            } else if wrote_default_key && let Some(default_key) = &effective_disk_key_path {
+                if let Some(prev_bytes) = &previous_default_key_backup {
+                    let _ = overwrite_private_key_file(default_key, prev_bytes.as_slice());
+                } else {
+                    let _ = zero_wipe_and_remove_file(default_key);
+                }
+            }
+            drop(vault);
+            cleanup_vault_cache_and_sidecars(&target_cache_path);
+            return Err(error);
         }
-        if let Some(explicit) = &explicit_disk_key_path {
-            let _ = zero_wipe_and_remove_file(explicit);
-        }
-        drop(vault);
-        cleanup_vault_cache_and_sidecars(&target_cache_path);
-        return Err(error);
-    }
-
-    flush_profile_before_switch(inner, None, now)?;
-    if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
-        lock_session(inner)?.lock(true, now);
-    }
-
-    let now_unix = current_unix_seconds()?;
-    let due_at = vault.record_master_password_verified(now_unix)?;
-    let entry = VaultProfileEntry {
-        profile_id,
-        display_name,
-        data_dir: canonical_data_dir,
-        blind_channel_id: channel_hex,
-        cache_vault_path: target_cache_path.clone(),
-        last_opened_unix: now_unix,
-        master_password_due_at_unix: Some(due_at),
-        force_master_password_unlock: false,
     };
-    registry.upsert(entry.clone());
-    registry.save(&inner.state_dir)?;
+
+    let outgoing_pid = {
+        let mut session = lock_session(inner)?;
+        let prior = session.peek_resident_profile_and_keyfiles().0;
+        if session.state() != SessionState::ColdLocked {
+            let _ = session.lock(true, now);
+        }
+        prior
+    };
+    let mut drain_pids = Vec::with_capacity(2);
+    drain_pids.push(profile_id);
+    if let Some(prior) = outgoing_pid
+        && prior != profile_id
+    {
+        drain_pids.push(prior);
+    }
+    inner.wait_for_inflight_sync_bounded(&drain_pids, Duration::from_millis(500));
 
     if let Some(previous) = existing_profile
         && !paths_equal(&previous.cache_vault_path, &target_cache_path)
@@ -7696,11 +7980,14 @@ fn connect_vault_data_folder(
     let active_paths = effective_disk_key_path.iter().cloned().collect::<Vec<_>>();
     let password = SecretString::from(options.master_password.as_str().to_owned());
     let slot_id_adopted = {
-        let _sync_guard = lock_sync(inner)?;
-        if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
-            lock_session(inner)?.lock(true, now);
+        let _sync_guard =
+            lock_sync_for_profile_timeout(inner, profile_id, Duration::from_millis(500));
+        let mut session = lock_session(inner)?;
+        let prev_pid = session.peek_resident_profile_and_keyfiles().0;
+        if session.state() != SessionState::ColdLocked {
+            let _ = session.lock(true, now);
         }
-        let (slot_id_adopted, _) = lock_session(inner)?.adopt_vault(
+        let (slot_id_adopted, _) = session.adopt_vault(
             vault,
             entry.clone(),
             password,
@@ -7710,9 +7997,12 @@ fn connect_vault_data_folder(
             None,
             now,
         )?;
-        inner.watcher_paused.store(false, Ordering::SeqCst);
-        inner.outbound_dirty.store(false, Ordering::SeqCst);
-        inner.last_synced_unix.store(now_unix, Ordering::SeqCst);
+        reset_runtime_sync_posture_on_adopt(
+            inner,
+            prev_pid != Some(profile_id),
+            false,
+            Some(now_unix),
+        );
         slot_id_adopted
     };
     let _ = slot_id_adopted;
@@ -7852,10 +8142,10 @@ fn sync_shared_pool(
             &ignored_shared,
             observed,
         )?;
-        if scan.transient_failures > 0 {
+        if scan.transient_failures > 0 && binding.background {
             record_sync_warning(inner, SYNC_WARNING_TRANSIENT);
         }
-        if scan.skipped_invalid > 0 {
+        if scan.skipped_invalid > 0 && binding.background {
             record_sync_warning(inner, SYNC_WARNING_INVALID);
         }
         (scan.frames, scan.newly_ignored)
@@ -7914,7 +8204,9 @@ fn sync_shared_pool(
             total.skipped_invalid = total
                 .skipped_invalid
                 .saturating_add(batch.rejected_object_ids.len());
-            record_sync_warning(inner, SYNC_WARNING_INVALID);
+            if binding.background {
+                record_sync_warning(inner, SYNC_WARNING_INVALID);
+            }
             if let Some(observed) = observed.as_deref_mut() {
                 for id in &batch.rejected_object_ids {
                     if let Some(path) = paths.get(id)
@@ -7990,7 +8282,9 @@ fn sync_shared_pool(
                 }
                 Err(error) if is_invalid_peer_bundle_error(&error) => {
                     total.skipped_invalid = total.skipped_invalid.saturating_add(1);
-                    record_sync_warning(inner, SYNC_WARNING_INVALID);
+                    if binding.background {
+                        record_sync_warning(inner, SYNC_WARNING_INVALID);
+                    }
                     if let Some(observed) = observed.as_deref_mut() {
                         for id in &object.object_ids {
                             if let Some(path) = paths.get(id)
@@ -8165,9 +8459,11 @@ fn sync_shared_pool(
             }
         }
     }
-    inner
-        .last_synced_unix
-        .store(current_unix_seconds()?, Ordering::SeqCst);
+    if session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch) {
+        inner
+            .last_synced_unix
+            .store(current_unix_seconds()?, Ordering::SeqCst);
+    }
     Ok(total)
 }
 
@@ -8250,9 +8546,11 @@ fn flush_sync_capsule(
     sync_write(inner, now, binding, |vault| {
         vault.record_sync_pool_maintenance(&channel_hex, &[], &maintenance.removed)
     })?;
-    inner
-        .last_synced_unix
-        .store(current_unix_seconds()?, Ordering::SeqCst);
+    if session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch) {
+        inner
+            .last_synced_unix
+            .store(current_unix_seconds()?, Ordering::SeqCst);
+    }
     Ok(true)
 }
 
@@ -8316,7 +8614,9 @@ fn sync_pool(
     flush_sync_capsule(inner, now, binding)?;
     let transport = BlindSyncPool::new(sync_dir.to_path_buf())?;
     let generation_at_start = inner.vault_generation.load(Ordering::SeqCst);
-    let cache_vault_path = default_profile_cache_path(&inner.state_dir, &binding.profile_id);
+    let cache_vault_path = lock_session(inner)?
+        .current_vault_path_bound(binding.profile_id, binding.unlock_epoch)
+        .ok_or(VaultError::AuthenticationFailed)?;
     let (channel_id, applied, ignored, channel) = sync_read(inner, now, binding, |vault| {
         let state = vault.sync_state()?;
         Ok((
@@ -8334,10 +8634,10 @@ fn sync_pool(
             .stable_personal_frames(&channel, &applied, &ignored, observed)
             .map_err(|error| sync_io_stage(error, "scan stable personal objects"))?;
         skipped_invalid = scan.skipped_invalid;
-        if scan.skipped_invalid > 0 {
+        if scan.skipped_invalid > 0 && background {
             record_sync_warning(inner, SYNC_WARNING_INVALID);
         }
-        if scan.transient_failures > 0 {
+        if scan.transient_failures > 0 && background {
             record_sync_warning(inner, SYNC_WARNING_TRANSIENT);
         }
         (scan.frames, scan.newly_ignored)
@@ -8372,7 +8672,9 @@ fn sync_pool(
     })?;
     if !isolated.rejected_object_ids.is_empty() {
         skipped_invalid = skipped_invalid.saturating_add(isolated.rejected_object_ids.len());
-        record_sync_warning(inner, SYNC_WARNING_INVALID);
+        if background {
+            record_sync_warning(inner, SYNC_WARNING_INVALID);
+        }
         if let Some(observed) = observed {
             for id in &isolated.rejected_object_ids {
                 if let Some(path) = incoming_paths.get(id)
@@ -8394,12 +8696,20 @@ fn sync_pool(
             .any(|manifest| manifest.total_size == 0))
     })?;
     if !blob_frames.is_empty() || has_empty_pending {
-        let retried = sync_write(inner, now, binding, |vault| {
-            vault.retry_pending_files(&blob_frames)
+        let (retried, saw_invalid_cas) = sync_write(inner, now, binding, |vault| {
+            vault.retry_pending_files_isolated(&blob_frames)
         })?;
+        if saw_invalid_cas {
+            skipped_invalid = skipped_invalid.saturating_add(1);
+            if background {
+                record_sync_warning(inner, SYNC_WARNING_INVALID);
+            }
+        }
+        let remaining_pending = retried.pending_files;
         accumulate_binary_report(&mut total, retried);
+        total.pending_files = remaining_pending;
     }
-    if total.inserted > 0 || total.merged > 0 {
+    if total.inserted > 0 || total.merged > 0 || total.imported_files > 0 {
         inner.bump_vault_generation();
     }
     let should_export_outbound = !background
@@ -8749,8 +9059,13 @@ fn compact_data_directory(
     inner: &Arc<ServerInner>,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let _sync_guard = lock_sync(inner)?;
-    let (profile, unlock_epoch) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
+    let (target_profile, _) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
+    let _sync_guard = lock_sync_for_profile(inner, target_profile.profile_id)?;
+    let post_now = Instant::now().max(now);
+    let (profile, unlock_epoch) = lock_session(inner)?.unlocked_profile_with_epoch(post_now)?;
+    if profile.profile_id != target_profile.profile_id {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let binding = SyncSessionBinding {
         profile_id: profile.profile_id,
         unlock_epoch,
@@ -8805,12 +9120,6 @@ fn run_auto_sync(
     if inner.watcher_paused.load(Ordering::SeqCst) {
         return (None, Ok(()));
     }
-    let Some(_sync_guard) = try_lock_sync(inner) else {
-        return (None, Ok(()));
-    };
-    if inner.outbound_dirty.load(Ordering::SeqCst) && outbound_debounce_remaining_ms(inner) > 0 {
-        return (None, Ok(()));
-    }
     let now = Instant::now();
     let (shutdown_now, unlocked, pending_forced) = {
         let mut session = inner
@@ -8837,9 +9146,23 @@ fn run_auto_sync(
         observed.clear();
         return (None, Ok(()));
     };
+    if inner.outbound_dirty.load(Ordering::SeqCst) && outbound_debounce_remaining_ms(inner) > 0 {
+        return (None, Ok(()));
+    }
+    let Some(_sync_guard) = try_lock_sync_for_profile(inner, profile.profile_id) else {
+        return (None, Ok(()));
+    };
+    if !session_matches_epoch(inner, profile.profile_id, unlock_epoch) {
+        *last_binding = None;
+        observed.clear();
+        return (None, Ok(()));
+    }
     if *last_binding != Some((profile.profile_id, unlock_epoch)) {
         observed.clear();
         *last_binding = Some((profile.profile_id, unlock_epoch));
+    }
+    if let Ok(mut warning) = inner.sync_warning.lock() {
+        *warning = None;
     }
     let binding = SyncSessionBinding {
         profile_id: profile.profile_id,
@@ -8956,6 +9279,27 @@ fn run_auto_sync(
     (Some(binding), outcome)
 }
 
+/// RAII guard broadcasting `auto_sync_exited` on every exit path from `auto_sync_loop` so
+/// `DaemonServer::stop` can bound its join wait and wipe `coyoted.auth` promptly even when an
+/// offline network mount stalls a background sync pass.
+struct AutoSyncExitGuard<'a>(&'a (Mutex<bool>, Condvar));
+
+impl Drop for AutoSyncExitGuard<'_> {
+    /// Marks `auto_sync_exited` complete and notifies any `DaemonServer::stop` waiter.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Exit guard dropped when `auto_sync_loop` returns.
+    ///
+    /// # Returns
+    /// `()` after broadcasting completion.
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.0.0.lock() {
+            *done = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
 /// Main worker loop for the `coyoted-autosync` background thread: sleeps on `shutdown_signal`
 /// across `interval` and outbound debounce windows (`0%` idle CPU), runs `run_auto_sync`, clears
 /// `ObservedPeers` whenever the session locks or switches profiles, and publishes non-secret sync
@@ -8968,6 +9312,7 @@ fn run_auto_sync(
 /// # Returns
 /// `()` when `coyoted` signals shutdown.
 fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
+    let _exit_guard = AutoSyncExitGuard(&inner.auto_sync_exited);
     let mut observed = ObservedPeers::new();
     let mut last_binding: Option<(Uuid, u64)> = None;
     let mut last_run = Instant::now();
@@ -8990,31 +9335,46 @@ fn auto_sync_loop(inner: Arc<ServerInner>, interval: Duration) {
         }
         last_run = Instant::now();
         let (started_binding, outcome) = run_auto_sync(&inner, &mut observed, &mut last_binding);
+        let same_unlocked_epoch = started_binding.is_some_and(|b| {
+            !inner.watcher_paused.load(Ordering::SeqCst)
+                && session_matches_epoch(&inner, b.profile_id, b.unlock_epoch)
+        });
+        let still_unlocked_any = !inner.watcher_paused.load(Ordering::SeqCst)
+            && lock_session(&inner).is_ok_and(|session| session.state() == SessionState::Unlocked);
+        if !still_unlocked_any {
+            observed.clear();
+            last_binding = None;
+            if let Ok(mut warning) = inner.sync_warning.lock() {
+                *warning = None;
+            }
+            if let Ok(mut slot) = inner.last_sync_error.lock() {
+                *slot = None;
+            }
+            continue;
+        }
+        let Some(_active_binding) = started_binding else {
+            // Skipped tick (outbound debounce window or profile sync lock currently held by a
+            // foreground command): preserve the active profile's existing `last_sync_error`.
+            continue;
+        };
+        if !same_unlocked_epoch {
+            // Profile switched or re-unlocked mid-pass: clear stale peer state from the outgoing
+            // epoch without clobbering the newly adopted profile's `last_sync_error`.
+            observed.clear();
+            if let Ok(mut warning) = inner.sync_warning.lock() {
+                *warning = None;
+            }
+            continue;
+        }
         let warning = inner
             .sync_warning
             .lock()
             .ok()
             .and_then(|mut warning| warning.take());
-        let same_unlocked_epoch = started_binding.is_some_and(|b| {
-            !inner.watcher_paused.load(Ordering::SeqCst)
-                && session_matches_epoch(&inner, b.profile_id, b.unlock_epoch)
-        });
-        let still_unlocked_any =
-            lock_session(&inner).is_ok_and(|session| session.state() == SessionState::Unlocked);
-        if !still_unlocked_any || (started_binding.is_some() && !same_unlocked_epoch) {
-            observed.clear();
-            if !still_unlocked_any {
-                last_binding = None;
-            }
-        }
         let message = match outcome {
             Ok(()) => warning.map(str::to_owned),
             // `UpdateRequired` pauses writes and is surfaced via `status.update_required_bytes`.
             Err(VaultError::UpdateRequired { .. }) => warning.map(str::to_owned),
-            // `AuthenticationFailed` after a lock, Distress wipe, or profile switch simply means
-            // the bound session ended cleanly mid-pass; while the exact same unlock epoch remains
-            // active, it means sync data failed verification and must be surfaced.
-            Err(VaultError::AuthenticationFailed) if !same_unlocked_epoch => None,
             Err(VaultError::AuthenticationFailed) => Some(SYNC_WARNING_AUTH.to_owned()),
             Err(error) => Some(error.to_string()),
         };
@@ -9203,91 +9563,187 @@ fn derive_optional_keyfiles(paths: &[PathBuf]) -> Result<Option<LockedKey>, Vaul
     derive_keyfiles_factor(&paths).map(Some)
 }
 
-/// RAII wrapper around `ServerInner::sync_lock` that increments `sync_in_flight` on acquisition and
-/// decrements + notifies `sync_in_flight` immediately after releasing the underlying mutex guard.
+/// RAII wrapper around a per-profile [`ProfileSyncMutex`] that increments `sync_in_flight`
+/// (`total_active` + `per_profile_active[profile_id]`) on acquisition and releases the profile
+/// lock before decrementing and waking `sync_in_flight` waiters on drop.
 struct SyncLockGuard<'a> {
     inner: &'a ServerInner,
-    guard: Option<std::sync::MutexGuard<'a, ()>>,
+    profile_id: Uuid,
+    lock: Arc<ProfileSyncMutex>,
 }
 
 impl<'a> SyncLockGuard<'a> {
-    /// Wraps an acquired `sync_lock` guard and increments `inner.sync_in_flight` atomically.
+    /// Wraps an already-claimed per-profile [`ProfileSyncMutex`] and increments `sync_in_flight`
+    /// atomically for `profile_id`.
     ///
     /// # Arguments
     /// * `inner` - Shared `ServerInner` state owning `sync_in_flight`.
-    /// * `guard` - Live `MutexGuard` held on `inner.sync_lock`.
+    /// * `profile_id` - Profile UUID whose sync pipeline lock was acquired.
+    /// * `lock` - Claimed `Arc<ProfileSyncMutex>` (`*lock.locked == true`).
     ///
     /// # Returns
-    /// A [`SyncLockGuard`] tracking the active sync critical section until drop.
-    fn new(inner: &'a ServerInner, guard: std::sync::MutexGuard<'a, ()>) -> Self {
+    /// A [`SyncLockGuard`] tracking the active per-profile sync critical section until drop.
+    fn new(inner: &'a ServerInner, profile_id: Uuid, lock: Arc<ProfileSyncMutex>) -> Self {
         let (count_lock, _) = &inner.sync_in_flight;
-        let mut active = count_lock
+        let mut state = count_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active = active.saturating_add(1);
-        drop(active);
+        state.total_active = state.total_active.saturating_add(1);
+        let entry = state.per_profile_active.entry(profile_id).or_insert(0);
+        *entry = entry.saturating_add(1);
+        drop(state);
         Self {
             inner,
-            guard: Some(guard),
+            profile_id,
+            lock,
         }
     }
 }
 
 impl Drop for SyncLockGuard<'_> {
-    /// Releases the underlying `sync_lock` guard first, then decrements `sync_in_flight` and wakes
-    /// any bounded lock/Distress waiters on `sync_in_flight.1`.
+    /// Releases the per-profile [`ProfileSyncMutex`] first, then decrements `sync_in_flight` for
+    /// `self.profile_id` and wakes any bounded lock/Distress waiters on `sync_in_flight.1`.
     ///
     /// # Arguments
     /// * `&mut self` - [`SyncLockGuard`] leaving scope.
     ///
     /// # Returns
-    /// `()` after unlocking `sync_lock` and notifying `sync_in_flight` waiters.
+    /// `()` after unlocking `self.lock` and notifying `sync_in_flight` waiters.
     fn drop(&mut self) {
-        drop(self.guard.take());
+        {
+            let mut busy = self
+                .lock
+                .locked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *busy = false;
+            self.lock.cvar.notify_one();
+        }
         let (count_lock, cvar) = &self.inner.sync_in_flight;
-        let mut active = count_lock
+        let mut state = count_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active = active.saturating_sub(1);
+        state.total_active = state.total_active.saturating_sub(1);
+        if let Some(count) = state.per_profile_active.get_mut(&self.profile_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.per_profile_active.remove(&self.profile_id);
+            }
+        }
         cvar.notify_all();
     }
 }
 
-/// Acquires `inner.sync_lock` (the outer mutex in the `sync_lock` -> `session` lock hierarchy),
-/// checks `inner.shutdown` while holding the guard, and tracks active execution in `sync_in_flight`.
+/// Acquires `profile_id`'s [`ProfileSyncMutex`] (the outer lock in the `profile_sync_locks[pid]` ->
+/// `session` hierarchy), checks `inner.shutdown` while holding the guard, and tracks active
+/// execution in `sync_in_flight`.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
+/// * `profile_id` - Vault profile UUID whose sync pipeline is being serialized.
 ///
 /// # Returns
-/// `Ok(SyncLockGuard<'_>)` serializing foreground and background sync operations, or a
-/// `VaultError` if the mutex is poisoned or `coyoted` is shutting down.
-fn lock_sync(inner: &Arc<ServerInner>) -> Result<SyncLockGuard<'_>, VaultError> {
-    let guard = inner
-        .sync_lock
+/// `Ok(SyncLockGuard<'_>)` serializing foreground and background sync operations for `profile_id`,
+/// or `Err(VaultError::AuthenticationFailed)` if `coyoted` is shutting down.
+fn lock_sync_for_profile(
+    inner: &Arc<ServerInner>,
+    profile_id: Uuid,
+) -> Result<SyncLockGuard<'_>, VaultError> {
+    let lock = inner.profile_sync_mutex(profile_id);
+    let mut busy = lock
+        .locked
         .lock()
-        .map_err(|_| VaultError::Crypto("sync pipeline lock unavailable"))?;
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *busy {
+        if inner.shutdown.load(Ordering::SeqCst) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let (next_busy, _) = lock
+            .cvar
+            .wait_timeout(busy, Duration::from_millis(100))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        busy = next_busy;
+    }
     if inner.shutdown.load(Ordering::SeqCst) {
         return Err(VaultError::AuthenticationFailed);
     }
-    Ok(SyncLockGuard::new(inner, guard))
+    *busy = true;
+    drop(busy);
+    Ok(SyncLockGuard::new(inner, profile_id, lock))
 }
 
-/// Attempts a non-blocking acquisition of `inner.sync_lock` for background `coyoted-autosync`
-/// passes, returning a [`SyncLockGuard`] tracked in `sync_in_flight` when uncontended.
+/// Attempts to acquire `profile_id`'s [`ProfileSyncMutex`] within `timeout` for bounded pre-switch
+/// flushes and unlock/adoption handoffs so a stalled network share cannot deadlock session control.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
+/// * `profile_id` - Vault profile UUID whose sync lock is requested.
+/// * `timeout` - Maximum duration to wait before returning `None`.
 ///
 /// # Returns
-/// `Some(SyncLockGuard<'_>)` when `sync_lock` was uncontended and `coyoted` is not shutting down;
-/// `None` otherwise.
-fn try_lock_sync(inner: &Arc<ServerInner>) -> Option<SyncLockGuard<'_>> {
-    let guard = inner.sync_lock.try_lock().ok()?;
+/// `Some(SyncLockGuard<'_>)` if acquired before `timeout` while `coyoted` is active; `None` on
+/// timeout or daemon shutdown.
+fn lock_sync_for_profile_timeout(
+    inner: &Arc<ServerInner>,
+    profile_id: Uuid,
+    timeout: Duration,
+) -> Option<SyncLockGuard<'_>> {
+    let deadline = Instant::now() + timeout;
+    let lock = inner.profile_sync_mutex(profile_id);
+    let mut busy = lock
+        .locked
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *busy {
+        if inner.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let (next_busy, res) = lock
+            .cvar
+            .wait_timeout(busy, remaining.min(Duration::from_millis(100)))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        busy = next_busy;
+        if res.timed_out() && Instant::now() >= deadline && *busy {
+            return None;
+        }
+    }
     if inner.shutdown.load(Ordering::SeqCst) {
         return None;
     }
-    Some(SyncLockGuard::new(inner, guard))
+    *busy = true;
+    drop(busy);
+    Some(SyncLockGuard::new(inner, profile_id, lock))
+}
+
+/// Attempts a non-blocking acquisition of `profile_id`'s [`ProfileSyncMutex`] for background
+/// `coyoted-autosync` passes, returning a [`SyncLockGuard`] tracked in `sync_in_flight` when uncontended.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `profile_id` - Active unlocked profile UUID.
+///
+/// # Returns
+/// `Some(SyncLockGuard<'_>)` when `profile_id`'s sync lock was uncontended and `coyoted` is not
+/// shutting down; `None` otherwise.
+fn try_lock_sync_for_profile(
+    inner: &Arc<ServerInner>,
+    profile_id: Uuid,
+) -> Option<SyncLockGuard<'_>> {
+    let lock = inner.profile_sync_mutex(profile_id);
+    let mut busy = lock
+        .locked
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *busy || inner.shutdown.load(Ordering::SeqCst) {
+        return None;
+    }
+    *busy = true;
+    drop(busy);
+    Some(SyncLockGuard::new(inner, profile_id, lock))
 }
 
 /// Acquires `inner.session` and verifies while holding the mutex that `inner.shutdown` has not

@@ -9186,7 +9186,33 @@ fn failed_distress_pin_replacement_rolls_back_and_verify_distress_pin_is_non_des
         SessionState::Unlocked
     );
 
-    // Locked sessions reject VerifyDistressPin outright without touching credentials.
+    // Both soft-locked and cold-locked sessions reject VerifyDistressPin outright without touching credentials.
+    client
+        .request(&DaemonRequest::EnrollBiometricSlot {
+            device_label: "This device".into(),
+            current: human_creds(),
+            yubikey_slot: None,
+            yubikey_fido2: false,
+            new_yubikey_serial: None,
+            new_fido2_pin: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::Lock { hard: false })
+            .unwrap(),
+        DaemonResponse::Locked {
+            state: SessionState::SoftLocked
+        }
+    ));
+    assert!(
+        client
+            .request(&DaemonRequest::VerifyDistressPin {
+                candidate_pin: SensitiveString::new("7391-8462"),
+            })
+            .is_err(),
+        "SoftLocked session must reject VerifyDistressPin"
+    );
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
     assert!(
         client
@@ -14366,4 +14392,257 @@ fn distress_and_hard_lock_return_promptly_even_when_sync_lock_is_held_by_stalled
     );
     drop(_fp_b);
     server.stop();
+}
+
+#[test]
+fn stalled_sync_on_profile_a_never_blocks_hard_lock_or_unlocking_profile_b() {
+    use coyote_vault_core::failpoints::{CoreFailpoint, FailpointAction, install_failpoint};
+    use std::sync::{Condvar, Mutex};
+
+    let count_bin_files = |dir: &std::path::Path| -> usize {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        let name = entry.file_name();
+                        let s = name.to_string_lossy();
+                        !s.starts_with(".tmp-") && s.ends_with(".bin")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    let temp = TempDir::new().unwrap();
+    let runtime_dir = temp.path().join("runtime");
+    let state_dir = temp.path().join("state");
+    let data_dir_a = temp.path().join("profile-a-data");
+    let data_dir_b = temp.path().join("profile-b-data");
+    let key_path_a = temp.path().join("profile-a.key");
+    let key_path_b = temp.path().join("profile-b.key");
+
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 3, 4).unwrap();
+    cfg.idle_timeout = Duration::from_secs(300);
+    cfg.max_lifetime = Duration::from_secs(600);
+    let mut server = DaemonServer::start_with_providers(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    // Register Profile A and Profile B.
+    let profile_a = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Profile A Stalled Mount".into(),
+            data_dir: data_dir_a.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary-a".into(),
+            keyfile_path: Some(key_path_a.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.clone(),
+        _ => unreachable!(),
+    };
+    let profile_b = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Profile B Responsive Mount".into(),
+            data_dir: data_dir_b.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary-b".into(),
+            keyfile_path: Some(key_path_b.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.clone(),
+        _ => unreachable!(),
+    };
+
+    // Switch back to Profile A so Profile A is unlocked when its background sync stalls.
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_path_a.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    let registry = VaultProfileRegistry::load(&state_dir).unwrap();
+    let cache_path_a = registry
+        .get(&profile_a.profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    let channel_dir_a = data_dir_a.join(&profile_a.blind_channel_id);
+    let channel_dir_b = data_dir_b.join(&profile_b.blind_channel_id);
+    let baseline_bins_a = count_bin_files(&channel_dir_a);
+
+    let gate_a = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_a_hook = Arc::clone(&gate_a);
+    let _fp_a = install_failpoint(
+        Some(cache_path_a),
+        CoreFailpoint::BeforeSyncPoolWrite,
+        FailpointAction::Custom(Arc::new(move || {
+            let (lock, cvar) = &*gate_a_hook;
+            let mut state = lock.lock().unwrap();
+            state.0 = true;
+            cvar.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !state.1 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                state = next;
+            }
+            Ok(())
+        })),
+    );
+
+    client
+        .request(&DaemonRequest::AddItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            title: "Profile A Unflushed Item".into(),
+            username: "alice-a".into(),
+            password: SensitiveString::new("secret-profile-a"),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+
+    // Wait for `coyoted-autosync` to enter `BeforeSyncPoolWrite` holding Profile A's sync lock.
+    {
+        let (lock, cvar) = &*gate_a;
+        let mut state = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for Profile A background sync to enter BeforeSyncPoolWrite"
+            );
+            let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+            state = next;
+        }
+    }
+
+    // Hard-lock Profile A while Profile A's sync lock remains stalled.
+    let lock_started = Instant::now();
+    match client.request(&DaemonRequest::Lock { hard: true }).unwrap() {
+        DaemonResponse::Locked { state } => assert_eq!(state, SessionState::ColdLocked),
+        _ => panic!("expected ColdLocked response"),
+    }
+    assert!(
+        lock_started.elapsed() < Duration::from_secs(2),
+        "hard lock on stalled Profile A exceeded 2s: {:?}",
+        lock_started.elapsed()
+    );
+
+    // Immediately unlock Profile B, add an item, and sync Profile B's data directory while
+    // Profile A's failpoint barrier is STILL blocked!
+    let profile_b_started = Instant::now();
+    match client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_b.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_path_b.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Unlocked { ref profile, .. } => {
+            assert_eq!(profile.profile_id, profile_b.profile_id);
+        }
+        _ => panic!("expected Profile B Unlocked response"),
+    }
+    client
+        .request(&DaemonRequest::AddItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            title: "Profile B Responsive Item".into(),
+            username: "bob-b".into(),
+            password: SensitiveString::new("secret-profile-b"),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    assert!(
+        profile_b_started.elapsed() < Duration::from_secs(2),
+        "Profile B unlock + write + sync must complete in < 2s despite Profile A stall: {:?}",
+        profile_b_started.elapsed()
+    );
+    assert!(
+        count_bin_files(&channel_dir_b) >= 8 && count_bin_files(&channel_dir_b) % 8 == 0,
+        "Profile B pool must flush and remain Quantum-8 aligned"
+    );
+
+    // Stop the daemon WHILE Profile A's sync worker is STILL stalled: `stop()` must complete in
+    // `< 2s` and wipe `coyoted.auth` without hanging on `auto_sync_thread.join()`.
+    let stop_started = Instant::now();
+    server.stop();
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(2),
+        "DaemonServer::stop must not hang on stalled auto_sync_thread: {:?}",
+        stop_started.elapsed()
+    );
+    assert!(
+        !runtime_dir.join("coyoted.auth").exists(),
+        "DaemonServer::stop must wipe coyoted.auth even when auto_sync_thread is stalled"
+    );
+
+    // Release Profile A's barrier and confirm Profile A's stale sync worker aborts without writing `.bin` files.
+    {
+        let (lock, cvar) = &*gate_a;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cvar.notify_all();
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        count_bin_files(&channel_dir_a),
+        baseline_bins_a,
+        "stalled Profile A sync worker must abort post-lock without writing .bin files"
+    );
+    drop(_fp_a);
 }

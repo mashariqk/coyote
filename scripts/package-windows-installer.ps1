@@ -32,7 +32,18 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+$CallerPwd = (Get-Location).Path
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    if (-not [System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+        $env:CARGO_TARGET_DIR = [System.IO.Path]::GetFullPath((Join-Path $CallerPwd $env:CARGO_TARGET_DIR))
+    }
+    $WorkspaceTargetDir = $env:CARGO_TARGET_DIR
+    $DesktopTargetDir = $env:CARGO_TARGET_DIR
+} else {
+    $WorkspaceTargetDir = Join-Path $RepoRoot "target"
+    $DesktopTargetDir = Join-Path $RepoRoot "apps/coyote-desktop/src-tauri/target"
+}
 Set-Location $RepoRoot
 
 $TauriConfPath = Join-Path $RepoRoot "apps/coyote-desktop/src-tauri/tauri.conf.json"
@@ -58,9 +69,9 @@ if ($Build) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build coyote-desktop failed ($LASTEXITCODE)" }
 }
 
-$DesktopBin = Join-Path $RepoRoot "apps/coyote-desktop/src-tauri/target/$Target/release/coyote-desktop.exe"
-$DaemonBin = Join-Path $RepoRoot "target/$Target/release/coyoted.exe"
-$CliBin = Join-Path $RepoRoot "target/$Target/release/coyote.exe"
+$DesktopBin = Join-Path $DesktopTargetDir "$Target/release/coyote-desktop.exe"
+$DaemonBin = Join-Path $WorkspaceTargetDir "$Target/release/coyoted.exe"
+$CliBin = Join-Path $WorkspaceTargetDir "$Target/release/coyote.exe"
 $LicensePath = Join-Path $RepoRoot "LICENSE"
 $NoticePath = Join-Path $RepoRoot "NOTICE"
 $ReadmePath = Join-Path $RepoRoot "README.md"

@@ -1695,7 +1695,7 @@ impl Vault {
                             && local.file.as_ref().is_some_and(|local_meta| {
                                 local_meta.local_storage.is_some()
                                     && local_meta.content_hlc == meta.content_hlc
-                                    && local_meta.sha384 == meta.sha384
+                                    && bool::from(local_meta.sha384.ct_eq(&meta.sha384))
                             })
                     });
             if local_ready {
@@ -2319,20 +2319,24 @@ impl Vault {
         if !rejected_object_ids.is_empty() {
             self.record_sync_ignored_object_ids(&rejected_object_ids)?;
         }
+        let has_ready_pending = self.with_verified_manifest(|m| {
+            m.sync_state
+                .pending_file_manifests
+                .values()
+                .any(|pf| pf.blob_ids.iter().all(|id| blob_frames.contains_key(id)))
+        })?;
+        if total.applied_frames == 0 || has_ready_pending {
+            let (retry, _saw_corrupt_cas) = self.retry_pending_files_isolated(blob_frames)?;
+            accumulate(&mut total, retry);
+        }
+        total.pending_files =
+            self.with_verified_manifest(|m| m.sync_state.pending_file_manifests.len())?;
         if let Some(required_object_bytes) = required_upgrade {
             return Err(VaultError::UpdateRequired {
                 required_object_bytes,
             });
         }
         let deferred_object_ids = incomplete_deferred_ids.into_iter().collect::<Vec<_>>();
-        if total.applied_frames == 0 {
-            let retry = self.retry_pending_files(blob_frames)?;
-            return Ok(CloudSyncIsolatedMergeReport {
-                report: retry,
-                rejected_object_ids,
-                deferred_object_ids,
-            });
-        }
         Ok(CloudSyncIsolatedMergeReport {
             report: total,
             rejected_object_ids,
@@ -2454,18 +2458,91 @@ impl Vault {
             }
             pending_deltas = next_round;
         }
+        let has_ready_pending = self.with_verified_manifest(|m| {
+            m.sync_state
+                .pending_file_manifests
+                .values()
+                .any(|pf| pf.blob_ids.iter().all(|id| blob_frames.contains_key(id)))
+        })?;
+        if total.applied_frames == 0 || has_ready_pending {
+            let retry = self.retry_pending_files(blob_frames)?;
+            accumulate(&mut total, retry);
+        }
+        total.pending_files =
+            self.with_verified_manifest(|m| m.sync_state.pending_file_manifests.len())?;
         if let Some(required_object_bytes) = required_upgrade {
             return Err(VaultError::UpdateRequired {
                 required_object_bytes,
             });
         }
-        if total.applied_frames == 0 {
-            return self.retry_pending_files(blob_frames);
-        }
         Ok(total)
     }
 
-    /// Retries materializing any attachments whose CAS `.bin` slices arrived after their manifest.
+    /// Verifies that every `0x04` CAS slice referenced by `manifest` is present in `blob_frames`,
+    /// decrypts cleanly under `channel`, matches the expected chunk size, and satisfies both the
+    /// channel CAS file HMAC and `SHA-384` content digest.
+    ///
+    /// # Arguments
+    /// * `channel` - Active [`SyncChannelSecrets`] authenticating `0x04` CAS slices and file HMACs.
+    /// * `manifest` - Candidate [`FileSyncManifest`] awaiting local block materialization.
+    /// * `blob_frames` - Available `0x04` CAS slice frames keyed by 16-byte `blob_id`.
+    ///
+    /// # Returns
+    /// `true` when all CAS slices authenticate and match `manifest`; `false` if any slice is
+    /// missing, corrupted, or fails HMAC/`SHA-384` verification.
+    fn cas_manifest_slices_valid(
+        channel: &SyncChannelSecrets,
+        manifest: &FileSyncManifest,
+        blob_frames: &BlobFrames,
+    ) -> bool {
+        let Some(meta) = manifest.record.file.as_ref() else {
+            return false;
+        };
+        if meta.sha384.is_empty()
+            || meta.byte_len != manifest.total_size
+            || (manifest.total_size as usize) > MAX_FILE_BYTES
+        {
+            return false;
+        }
+        let chunk_cap = max_cas_chunk_bytes(channel.object_bytes);
+        if chunk_cap == 0 {
+            return false;
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(manifest.total_size as usize));
+        for expected_id in &manifest.blob_ids {
+            let Some(frame) = blob_frames.get(expected_id) else {
+                return false;
+            };
+            let Ok(chunk) = open_cas_blob(channel, expected_id, frame) else {
+                return false;
+            };
+            if bytes
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|length| length > MAX_FILE_BYTES)
+            {
+                return false;
+            }
+            let expected_len =
+                if bytes.len().saturating_add(chunk_cap) < manifest.total_size as usize {
+                    chunk_cap
+                } else {
+                    (manifest.total_size as usize).saturating_sub(bytes.len())
+                };
+            if chunk.len() != expected_len {
+                return false;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if verify_cas_file_hmac(channel, manifest, &bytes).is_err() {
+            return false;
+        }
+        let digest = sha2::Sha384::digest(bytes.as_slice());
+        bool::from(digest.as_slice().ct_eq(&meta.sha384))
+    }
+
+    /// Retries materializing any attachments whose CAS `.bin` slices arrived after their manifest
+    /// (strict mode: fails closed if an available CAS slice fails authentication).
     ///
     /// # Arguments
     /// * `blob_frames` - Newly available `0x04` CAS attachment slice frames keyed by 16-byte `blob_id`.
@@ -2476,12 +2553,49 @@ impl Vault {
         &mut self,
         blob_frames: &BlobFrames,
     ) -> Result<CloudSyncMergeReport, VaultError> {
+        self.retry_pending_files_inner(blob_frames, false)
+            .map(|(report, _)| report)
+    }
+
+    /// Retries materializing any ready attachments whose CAS `.bin` slices arrived after their
+    /// manifest with per-file fault isolation so a corrupted CAS `.bin` slice on disk does not
+    /// block valid sibling attachments or abort `sync_pool`.
+    ///
+    /// # Arguments
+    /// * `blob_frames` - Newly available `0x04` CAS attachment slice frames keyed by 16-byte `blob_id`.
+    ///
+    /// # Returns
+    /// `(CloudSyncMergeReport, saw_invalid_cas)` reporting materialized counts and whether any
+    /// available CAS slice failed authentication, or [`VaultError`] on local SQLite error.
+    pub fn retry_pending_files_isolated(
+        &mut self,
+        blob_frames: &BlobFrames,
+    ) -> Result<(CloudSyncMergeReport, bool), VaultError> {
+        self.retry_pending_files_inner(blob_frames, true)
+    }
+
+    /// Shared implementation backing [`Self::retry_pending_files`] and [`Self::retry_pending_files_isolated`],
+    /// skipping unready manifests without opening SQLite write transactions.
+    ///
+    /// # Arguments
+    /// * `blob_frames` - Available `0x04` CAS attachment slice frames keyed by 16-byte `blob_id`.
+    /// * `isolate_corrupt_cas` - When `true`, skips individual manifests whose CAS slices fail verification instead of aborting.
+    ///
+    /// # Returns
+    /// `(CloudSyncMergeReport, saw_invalid_cas)` or [`VaultError`].
+    fn retry_pending_files_inner(
+        &mut self,
+        blob_frames: &BlobFrames,
+        isolate_corrupt_cas: bool,
+    ) -> Result<(CloudSyncMergeReport, bool), VaultError> {
         let state = self.sync_state()?;
         if state.pending_file_manifests.is_empty() {
-            return Ok(CloudSyncMergeReport::default());
+            return Ok((CloudSyncMergeReport::default(), false));
         }
-        let mut files = Vec::with_capacity(state.pending_file_manifests.len());
+        let mut ready_files = Vec::new();
         let mut stale_ids = Vec::new();
+        let mut still_waiting = 0usize;
+        let mut saw_invalid_cas = false;
         for pf in state.pending_file_manifests.values() {
             let valid_committed =
                 read_record_optional(&self.conn, &self.subkeys.record_key, &pf.file_id)?.filter(
@@ -2495,29 +2609,49 @@ impl Vault {
                             })
                     },
                 );
-            if let Some(record) = valid_committed {
-                files.push(FileSyncManifest {
-                    file_id: pf.file_id,
-                    record,
-                    total_size: pf.total_size,
-                    blob_ids: pf.blob_ids.clone(),
-                    file_hmac: pf.file_hmac,
-                });
-            } else {
+            let Some(record) = valid_committed else {
                 stale_ids.push(pf.file_id);
+                continue;
+            };
+            if !pf.blob_ids.iter().all(|id| blob_frames.contains_key(id)) {
+                still_waiting = still_waiting.saturating_add(1);
+                continue;
             }
+            let candidate = FileSyncManifest {
+                file_id: pf.file_id,
+                record,
+                total_size: pf.total_size,
+                blob_ids: pf.blob_ids.clone(),
+                file_hmac: pf.file_hmac,
+            };
+            if isolate_corrupt_cas
+                && !Self::cas_manifest_slices_valid(&state.channel, &candidate, blob_frames)
+            {
+                saw_invalid_cas = true;
+                still_waiting = still_waiting.saturating_add(1);
+                continue;
+            }
+            ready_files.push(candidate);
         }
-        if files.is_empty() {
+        if ready_files.is_empty() {
             if !stale_ids.is_empty() {
                 self.record_pending_changes(&stale_ids, Vec::new(), None, None, &[], None)?;
             }
-            return Ok(CloudSyncMergeReport::default());
+            return Ok((
+                CloudSyncMergeReport {
+                    pending_files: still_waiting,
+                    ..CloudSyncMergeReport::default()
+                },
+                saw_invalid_cas,
+            ));
         }
-        let (report, mut completed, pending) =
-            self.merge_prepared_payload(&state.channel, Vec::new(), files, blob_frames)?;
+        let (mut report, mut completed, pending) =
+            self.merge_prepared_payload(&state.channel, Vec::new(), ready_files, blob_frames)?;
         completed.extend(stale_ids);
         self.record_pending_changes(&completed, pending, None, None, &[], None)?;
-        Ok(report)
+        report.pending_files =
+            self.with_verified_manifest(|m| m.sync_state.pending_file_manifests.len())?;
+        Ok((report, saw_invalid_cas))
     }
 
     /// Returns any staged Setup Capsule awaiting flush to `<data_dir>/<blind_channel_id>/`.

@@ -399,22 +399,81 @@ fn read_exact_zeroizing_vec(
     Ok(buf)
 }
 
-/// Validates and decodes wire entries while streaming their trailing length-prefixed binary
-/// attachment chunks directly from `reader` into `out`, zeroizing both the failing record and all
-/// previously staged entries in `out` if any payload violates bounds or framing.
+/// Zeroize-on-drop wrapper around a `BTreeSet<String>` of lowercased personal-folder names used
+/// during pre-lock archive worker validation.
+struct ZeroizeNameSet(std::collections::BTreeSet<String>);
+
+impl Drop for ZeroizeNameSet {
+    /// Scrubs every heap-allocated folder name string inside `self.0` on drop.
+    ///
+    /// # Arguments
+    /// * `&mut self` - [`ZeroizeNameSet`] leaving scope.
+    ///
+    /// # Returns
+    /// `()` after zeroizing every string in the set.
+    fn drop(&mut self) {
+        for mut name in std::mem::take(&mut self.0) {
+            name.zeroize();
+        }
+    }
+}
+
+/// Validates pre-lock personal-folder descriptors returned by `--internal-parse-archive`,
+/// enforcing [`coyote_vault_core::storage::MAX_INDEX_PERSONAL_FOLDERS`] (`16,384`), non-empty
+/// control/BiDi-clean folder names, rejection of
+/// [`coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID`], and pairwise UUID uniqueness.
+///
+/// # Arguments
+/// * `folders` - Slice of `(folder_id, name)` pairs returned in `ArchiveWorkerResponse`.
+/// * `seen_ids` - Mutable set recording every unique folder UUID before item UUID validation runs.
+///
+/// # Returns
+/// `Ok(())` when all folder descriptors are unique and valid, or `Err(VaultError)` otherwise.
+fn validate_created_folders_pre_lock(
+    folders: &[(Uuid, String)],
+    seen_ids: &mut std::collections::BTreeSet<Uuid>,
+) -> Result<(), VaultError> {
+    if folders.len() > coyote_vault_core::storage::MAX_INDEX_PERSONAL_FOLDERS {
+        return Err(VaultError::Crypto("archive exceeds personal folder limit"));
+    }
+    let mut seen_names = ZeroizeNameSet(std::collections::BTreeSet::new());
+    for (folder_id, name) in folders {
+        if *folder_id == coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID
+            || !seen_ids.insert(*folder_id)
+        {
+            return Err(VaultError::Serialization);
+        }
+        if name.is_empty()
+            || name.chars().count() > coyote_vault_core::envelope::MAX_PERSONAL_FOLDER_NAME_CHARS
+            || name
+                .chars()
+                .any(|ch| coyote_vault_core::envelope::is_bidi_control(ch) || ch.is_control())
+            || !seen_names.0.insert(name.to_ascii_lowercase())
+        {
+            return Err(VaultError::Serialization);
+        }
+    }
+    Ok(())
+}
+
+/// Validates and streams wire entries plus their length-prefixed binary attachment chunks from
+/// `reader` into `out`, rejecting reserved or duplicate UUIDs in `seen_ids` and zeroizing both the
+/// failing record and all previously staged entries in `out` if any payload violates bounds.
 ///
 /// # Arguments
 /// * `entries` - Deserialized `WirePreparedEntry` items received from the isolated child worker.
 /// * `reader` - Stream supplying `[raw_attachment_len: u32_le][raw_bytes]...` chunks.
+/// * `seen_ids` - Mutable UUID set pre-seeded with `created_folders` UUIDs to reject collisions.
 /// * `out` - Destination buffer receiving validated `(Uuid, VaultRecord, attachments)` tuples.
 ///
 /// # Returns
-/// `Ok(())` when every record passes `VaultRecord::validate_real_payload`, every attachment chunk
-/// matches its header descriptor within `MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES`, and zero
-/// trailing bytes remain on `reader`, or a `VaultError` after scrubbing all partially decoded plaintext.
+/// `Ok(())` when every record has a unique non-reserved UUID, passes
+/// `VaultRecord::validate_real_payload`, and matches its binary attachment stream with zero
+/// trailing bytes, or a `VaultError` after scrubbing all partially decoded plaintext.
 fn decode_entries_from_reader_into(
     mut entries: Vec<WirePreparedEntry>,
     reader: &mut impl Read,
+    seen_ids: &mut std::collections::BTreeSet<Uuid>,
     out: &mut Vec<PreparedImportEntry>,
 ) -> Result<(), VaultError> {
     if entries.len() > crate::import_1pux::MAX_1PUX_ITEMS {
@@ -465,8 +524,13 @@ fn decode_entries_from_reader_into(
                 integration_settings: None,
             },
         );
-        if record.kind != coyote_vault_core::envelope::RecordKind::Real
+        if entry.id == coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID
+            || !seen_ids.insert(entry.id)
+            || record.kind != coyote_vault_core::envelope::RecordKind::Real
             || record.folder_id.is_some()
+            || record.personal_folder_id
+                == Some(coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID)
+            || record.personal_folder_id == Some(entry.id)
         {
             record.zeroize();
             zeroize_prepared_entries(out);
@@ -564,25 +628,29 @@ fn decode_entries_into(
     out: &mut Vec<PreparedImportEntry>,
 ) -> Result<(), VaultError> {
     let mut cursor = raw_tail;
-    decode_entries_from_reader_into(entries, &mut cursor, out)
+    let mut seen_ids = std::collections::BTreeSet::new();
+    decode_entries_from_reader_into(entries, &mut cursor, &mut seen_ids, out)
 }
 
 /// Decodes and validates a batch of `WirePreparedEntry` values and their binary attachment stream
-/// directly from `reader` under a drop-safe zeroizing guard.
+/// directly from `reader` under a drop-safe zeroizing guard, enforcing UUID uniqueness against
+/// `seen_ids`.
 ///
 /// # Arguments
 /// * `entries` - Wire entries returned by the isolated archive parser worker.
 /// * `reader` - Stream supplying `[raw_attachment_len: u32_le][raw_bytes]...` chunks.
+/// * `seen_ids` - Mutable UUID set pre-seeded with `created_folders` UUIDs.
 ///
 /// # Returns
 /// `Ok(Vec<PreparedImportEntry>)` containing validated records and zeroizing attachment buffers, or
-/// a `VaultError` if any record or attachment fails validation.
+/// a `VaultError` if any UUID, record, or attachment fails validation.
 fn decode_entries_from_reader(
     entries: Vec<WirePreparedEntry>,
     reader: &mut impl Read,
+    seen_ids: &mut std::collections::BTreeSet<Uuid>,
 ) -> Result<Vec<PreparedImportEntry>, VaultError> {
     let mut guard = ZeroizePreparedGuard(Vec::with_capacity(entries.len()));
-    decode_entries_from_reader_into(entries, reader, &mut guard.0)?;
+    decode_entries_from_reader_into(entries, reader, seen_ids, &mut guard.0)?;
     Ok(std::mem::take(&mut guard.0))
 }
 
@@ -602,7 +670,8 @@ fn decode_entries(
     raw_tail: &[u8],
 ) -> Result<Vec<PreparedImportEntry>, VaultError> {
     let mut cursor = raw_tail;
-    decode_entries_from_reader(entries, &mut cursor)
+    let mut seen_ids = std::collections::BTreeSet::new();
+    decode_entries_from_reader(entries, &mut cursor, &mut seen_ids)
 }
 
 /// Serializes `value` as a 4-byte little-endian length-prefixed JSON frame inside a `Zeroizing`
@@ -1300,6 +1369,14 @@ fn read_worker_multipart_stream(
             let report_out = report.clone();
             let raw_entries = std::mem::take(entries);
             drop(response);
+            let mut seen_ids = std::collections::BTreeSet::new();
+            if let Err(error) = validate_created_folders_pre_lock(&folders, &mut seen_ids) {
+                for (_, name) in &mut folders {
+                    name.zeroize();
+                }
+                drop(raw_entries);
+                return Err(WorkerStreamError::Vault(error));
+            }
             if dry_run {
                 if !raw_entries.is_empty() || ensure_eof(reader).is_err() {
                     for (_, name) in &mut folders {
@@ -1315,7 +1392,7 @@ fn read_worker_multipart_stream(
                     report: report_out,
                 })
             } else {
-                match decode_entries_from_reader(raw_entries, reader) {
+                match decode_entries_from_reader(raw_entries, reader, &mut seen_ids) {
                     Ok(decoded) => Ok(StreamedWorkerOutput::OnePux {
                         folders,
                         entries: decoded,
@@ -1339,6 +1416,14 @@ fn read_worker_multipart_stream(
             let report_out = *report;
             let raw_entries = std::mem::take(entries);
             drop(response);
+            let mut seen_ids = std::collections::BTreeSet::new();
+            if let Err(error) = validate_created_folders_pre_lock(&folders, &mut seen_ids) {
+                for (_, name) in &mut folders {
+                    name.zeroize();
+                }
+                drop(raw_entries);
+                return Err(WorkerStreamError::Vault(error));
+            }
             if dry_run {
                 if !raw_entries.is_empty() || ensure_eof(reader).is_err() {
                     for (_, name) in &mut folders {
@@ -1354,7 +1439,7 @@ fn read_worker_multipart_stream(
                     report: report_out,
                 })
             } else {
-                match decode_entries_from_reader(raw_entries, reader) {
+                match decode_entries_from_reader(raw_entries, reader, &mut seen_ids) {
                     Ok(decoded) => Ok(StreamedWorkerOutput::Kdbx {
                         folders,
                         entries: decoded,
@@ -1994,6 +2079,154 @@ mod tests {
             )
             .is_err(),
             "worker attachments exceeding MAX_FILE_BYTES must be rejected before allocation"
+        );
+    }
+
+    #[test]
+    fn archive_worker_rejects_duplicate_and_reserved_uuids_pre_lock() {
+        use super::{
+            ArchiveWorkerResponse, WireAttachmentMeta, read_worker_multipart_stream,
+            write_worker_multipart_response,
+        };
+        use crate::import_1pux::OnePuxImportReport;
+        use coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID;
+        use zeroize::Zeroizing;
+
+        let is_zeroed = |rec: &VaultRecord| {
+            rec.title.is_empty()
+                && rec.username.is_empty()
+                && rec.password.is_empty()
+                && rec.url.is_none()
+                && rec.notes.is_none()
+        };
+
+        // 1. `decode_entries_into` scrubs preceding staged entries when a subsequent entry carries
+        //    a duplicate UUID or `INTEGRATION_SETTINGS_RECORD_ID`.
+        let dup_id = Uuid::new_v4();
+        let mut staged = Vec::new();
+        assert!(
+            decode_entries_into(
+                vec![
+                    WirePreparedEntry {
+                        id: dup_id,
+                        record: sample_real_record("First Valid", "FirstSecret!111"),
+                        attachments: Vec::new(),
+                    },
+                    WirePreparedEntry {
+                        id: dup_id,
+                        record: sample_real_record("Duplicate Second", "SecondSecret!222"),
+                        attachments: Vec::new(),
+                    },
+                ],
+                &[],
+                &mut staged,
+            )
+            .is_err(),
+            "duplicate item UUIDs must be rejected pre-lock"
+        );
+        assert!(
+            staged
+                .iter()
+                .all(|(_, rec, atts)| is_zeroed(rec) && atts.is_empty()),
+            "preceding decoded records must be zeroized in place on duplicate UUID failure"
+        );
+
+        let mut staged_reserved = Vec::new();
+        assert!(
+            decode_entries_into(
+                vec![
+                    WirePreparedEntry {
+                        id: Uuid::new_v4(),
+                        record: sample_real_record("Valid Before Reserved", "SecretBefore!333"),
+                        attachments: Vec::new(),
+                    },
+                    WirePreparedEntry {
+                        id: INTEGRATION_SETTINGS_RECORD_ID,
+                        record: sample_real_record("Reserved Singleton ID", "SecretReserved!444"),
+                        attachments: Vec::new(),
+                    },
+                ],
+                &[],
+                &mut staged_reserved,
+            )
+            .is_err(),
+            "INTEGRATION_SETTINGS_RECORD_ID must be rejected pre-lock"
+        );
+        assert!(
+            staged_reserved
+                .iter()
+                .all(|(_, rec, atts)| is_zeroed(rec) && atts.is_empty()),
+            "preceding decoded records must be zeroized in place on reserved UUID failure"
+        );
+
+        // 2. `read_worker_multipart_stream` rejects `INTEGRATION_SETTINGS_RECORD_ID` in
+        //    `created_folders`, duplicate folder UUIDs, and folder-vs-item UUID collisions.
+        let encode_onepux = |folders: Vec<(Uuid, String)>,
+                             entries: Vec<WirePreparedEntry>,
+                             chunks: Vec<Zeroizing<Vec<u8>>>|
+         -> Vec<u8> {
+            let mut pipe = Vec::new();
+            let resp = ArchiveWorkerResponse::OnePuxOk {
+                created_folders: folders,
+                entries,
+                report: OnePuxImportReport::default(),
+            };
+            write_worker_multipart_response(&mut pipe, resp, chunks).unwrap();
+            pipe
+        };
+
+        let reserved_folder_pipe = encode_onepux(
+            vec![(INTEGRATION_SETTINGS_RECORD_ID, " Ops ".trim().to_owned())],
+            Vec::new(),
+            Vec::new(),
+        );
+        for dry_run in [false, true] {
+            let mut slice = reserved_folder_pipe.as_slice();
+            assert!(
+                read_worker_multipart_stream(&mut slice, "1pux", dry_run).is_err(),
+                "reserved singleton UUID in created_folders must fail closed (dry_run={dry_run})"
+            );
+        }
+
+        let dup_folder_id = Uuid::new_v4();
+        let dup_folder_pipe = encode_onepux(
+            vec![
+                (dup_folder_id, "Folder One".to_owned()),
+                (dup_folder_id, "Folder Two".to_owned()),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut dup_folder_slice = dup_folder_pipe.as_slice();
+        assert!(
+            read_worker_multipart_stream(&mut dup_folder_slice, "1pux", false).is_err(),
+            "duplicate folder UUIDs in created_folders must fail closed"
+        );
+
+        let colliding_id = Uuid::new_v4();
+        let cross_collision_pipe = encode_onepux(
+            vec![(colliding_id, "Shared UUID Folder".to_owned())],
+            vec![
+                WirePreparedEntry {
+                    id: Uuid::new_v4(),
+                    record: sample_real_record("Preceding Entry", "PrecedingSecret!555"),
+                    attachments: vec![WireAttachmentMeta {
+                        filename: "att.bin".to_owned(),
+                        byte_len: 4,
+                    }],
+                },
+                WirePreparedEntry {
+                    id: colliding_id,
+                    record: sample_real_record("Colliding Entry", "CollidingSecret!666"),
+                    attachments: Vec::new(),
+                },
+            ],
+            vec![Zeroizing::new(vec![1, 2, 3, 4])],
+        );
+        let mut cross_slice = cross_collision_pipe.as_slice();
+        assert!(
+            read_worker_multipart_stream(&mut cross_slice, "1pux", false).is_err(),
+            "entry UUID colliding with created_folders UUID must fail closed pre-lock"
         );
     }
 }

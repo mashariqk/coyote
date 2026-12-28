@@ -1250,6 +1250,50 @@ pub fn pad_payload_bounded(
     Ok(padded)
 }
 
+/// Enforces `buffer.len() <= max_plaintext_bytes` and applies unambiguous ISO/IEC 7816-4 block
+/// padding (`0x80 || 0x00*`) in place up to the next multiple of [`PAD_BLOCK_SIZE`] (`512` B),
+/// reserving `16` additional bytes for an in-place AEAD authentication tag without allocating a
+/// duplicate multi-megabyte staging buffer.
+///
+/// # Arguments
+///
+/// * `buffer` - Mutable serialized payload `Vec<u8>` padded in place (zeroized on error).
+/// * `max_plaintext_bytes` - Hard upper bound permitted for `buffer.len()` prior to padding.
+///
+/// # Returns
+///
+/// Returns `Ok(())` once `buffer` is `512`-byte aligned, or [`VaultError::Serialization`] after
+/// scrubbing `buffer` if `buffer.len()` exceeds `max_plaintext_bytes` or arithmetic overflows.
+pub fn pad_vec_in_place_bounded(
+    buffer: &mut Vec<u8>,
+    max_plaintext_bytes: usize,
+) -> Result<(), VaultError> {
+    if buffer.len() > max_plaintext_bytes {
+        buffer.as_mut_slice().zeroize();
+        buffer.clear();
+        return Err(VaultError::Serialization);
+    }
+    let Some(padded_len) = buffer
+        .len()
+        .checked_add(1)
+        .map(|len| len.div_ceil(PAD_BLOCK_SIZE))
+        .and_then(|blocks| blocks.checked_mul(PAD_BLOCK_SIZE))
+    else {
+        buffer.as_mut_slice().zeroize();
+        buffer.clear();
+        return Err(VaultError::Serialization);
+    };
+    let extra_with_tag = padded_len.saturating_sub(buffer.len()).saturating_add(16);
+    if buffer.try_reserve_exact(extra_with_tag).is_err() {
+        buffer.as_mut_slice().zeroize();
+        buffer.clear();
+        return Err(VaultError::Serialization);
+    }
+    buffer.push(0x80);
+    buffer.resize(padded_len, 0u8);
+    Ok(())
+}
+
 /// Strips and validates ISO/IEC 7816-4 `512`-byte block padding (`0x80` delimiter followed by at
 /// most `PAD_BLOCK_SIZE - 1` trailing `0x00` bytes), collapsing any padding anomaly into
 /// [`VaultError::AuthenticationFailed`].
