@@ -19,8 +19,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
-    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -142,16 +140,7 @@ pub fn save_host_preferences(
     let temp_path = state_dir.join(format!(".preferences.{}.tmp", Uuid::new_v4()));
     let write_res = (|| -> Result<(), VaultError> {
         let encoded = serde_json::to_vec(prefs).map_err(|_| VaultError::Serialization)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp_path)?;
-        file.write_all(&encoded)?;
-        file.sync_all()?;
+        crate::biometrics::create_new_private_file_sync(&temp_path, &encoded)?;
         crate::atomic_fs::replace_file(&temp_path, &destination)?;
         Ok(())
     })();

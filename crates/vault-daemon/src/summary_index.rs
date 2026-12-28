@@ -1790,6 +1790,53 @@ impl VaultSummaryIndex {
         self.filtered_cache.is_some()
     }
 
+    /// Projects non-secret [`ItemSummary`] headers from the in-memory index so full-vault exports
+    /// can build deterministic item/folder groupings without re-scanning `vault_items`.
+    ///
+    /// # Arguments
+    /// * `include_trashed` - Whether trashed items should be included in the exported summary list.
+    ///
+    /// # Returns
+    /// * `Vec<ItemSummary>` carrying item UUIDs, titles, folder assignments, and trash timestamps.
+    pub(crate) fn export_core_summaries(&self, include_trashed: bool) -> Vec<ItemSummary> {
+        let cap = if include_trashed {
+            self.entries.len()
+        } else {
+            self.active_count
+        };
+        let mut out = Vec::with_capacity(cap);
+        for entry in &self.entries {
+            if !include_trashed && entry.summary.trashed_at_unix.is_some() {
+                continue;
+            }
+            out.push(ItemSummary {
+                id: entry.summary.id,
+                revision: entry.summary.revision,
+                title: entry.summary.title.clone(),
+                username: String::new(),
+                item_type: entry.summary.item_type,
+                subtitle: String::new(),
+                has_totp: entry.summary.has_totp,
+                has_password: entry.summary.has_password,
+                favorite: entry.summary.favorite,
+                personal_folder_id: entry.summary.personal_folder_id,
+                tags: Vec::new(),
+                url: None,
+                updated_at_unix: entry.summary.updated_at_unix,
+                folder_id: entry.summary.folder_id,
+                attachment_count: entry.summary.attachment_count,
+                attachment_bytes: entry.summary.attachment_bytes,
+                total_size_bytes: entry.summary.total_size_bytes,
+                expires_at_unix: entry.summary.expires_at_unix,
+                custom_field_labels: Vec::new(),
+                trashed_at_unix: entry.summary.trashed_at_unix,
+                linked_item_ids: Vec::new(),
+                linked_item_labels: Vec::new(),
+            });
+        }
+        out
+    }
+
     /// Resolves a batch of deduplicated item UUIDs into [`ItemSummaryView`]s in request order, silently skipping missing IDs.
     ///
     /// # Arguments

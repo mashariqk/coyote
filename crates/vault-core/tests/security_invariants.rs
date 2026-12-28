@@ -8799,3 +8799,407 @@ fn incremental_blocks_manifest_skips_unmodified_block_reads_and_catches_single_b
     ));
     Ok(())
 }
+
+#[test]
+fn cybc1_string_interning_fits_100k_breached_items_under_manifest_cap_and_rejects_duplicate_ids()
+-> Result<(), VaultError> {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use coyote_vault_core::{
+        envelope::{INTEGRATION_SETTINGS_RECORD_ID, MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES},
+        lookout::{PersistedBreachEntry, VaultSecurityState, compact_breach_cache},
+    };
+
+    assert_eq!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES, 16 * 1024 * 1024);
+    assert_eq!(compact_breach_cache::MAX_PACKED_RAW_BYTES, 8 * 1024 * 1024);
+
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let path = dir.path().join("cybc1_100k_interned.vault");
+    let device_key = test_device_key(b"cybc1-100k-interned-device-key");
+    let password = SecretString::from("correct horse battery staple");
+    let mut vault = Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password,
+            keyfile_factor: &device_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+
+    let delete_target_id = vault.add_item(&record(
+        "Breached Item Pending Delete",
+        "victim1@example.com",
+        "compromised-pass-1",
+    ))?;
+    let trash_target_id = vault.add_item(&record(
+        "Breached Item Pending EmptyTrash",
+        "victim2@example.com",
+        "compromised-pass-2",
+    ))?;
+
+    // Construct 100,000 dense entries (all carrying both 32-byte HMAC tags, and 40,000 carrying
+    // repeated breach catalog titles `["Adobe", "Dropbox"]` + `pwned_count = 12`).
+    let mut entries = Vec::with_capacity(100_000);
+    entries.push(PersistedBreachEntry {
+        item_id: delete_target_id,
+        password_hmac_tag: Some([0xA1; 32]),
+        email_hmac_tag: Some([0xB1; 32]),
+        checked_at_unix: 1_700_200_000,
+        pwned_count: 19,
+        site_breach_names: vec!["Adobe".to_owned(), "Dropbox".to_owned()],
+        account_breach_names: vec!["Adobe".to_owned()],
+    });
+    entries.push(PersistedBreachEntry {
+        item_id: trash_target_id,
+        password_hmac_tag: Some([0xA2; 32]),
+        email_hmac_tag: Some([0xB2; 32]),
+        checked_at_unix: 1_700_200_000,
+        pwned_count: 23,
+        site_breach_names: vec!["Adobe".to_owned(), "Dropbox".to_owned()],
+        account_breach_names: Vec::new(),
+    });
+    for idx in 3..=100_000u64 {
+        let mut id_bytes = [0u8; 16];
+        if let Some(prefix) = id_bytes.get_mut(..8) {
+            prefix.copy_from_slice(&idx.to_be_bytes());
+        }
+        let mut pw_tag = [0x33u8; 32];
+        if let Some(prefix) = pw_tag.get_mut(..8) {
+            prefix.copy_from_slice(&idx.to_le_bytes());
+        }
+        let mut email_tag = [0x77u8; 32];
+        if let Some(prefix) = email_tag.get_mut(..8) {
+            prefix.copy_from_slice(&idx.to_be_bytes());
+        }
+        let breached = idx <= 40_000;
+        entries.push(PersistedBreachEntry {
+            item_id: Uuid::from_bytes(id_bytes),
+            password_hmac_tag: Some(pw_tag),
+            email_hmac_tag: Some(email_tag),
+            checked_at_unix: 1_700_200_000,
+            pwned_count: if breached { 12 } else { 0 },
+            site_breach_names: if breached {
+                vec!["Adobe".to_owned(), "Dropbox".to_owned()]
+            } else {
+                Vec::new()
+            },
+            account_breach_names: Vec::new(),
+        });
+    }
+    assert_eq!(entries.len(), 100_000);
+
+    // Confirm raw packed `CYBC1` size is strictly under `8 MiB` (`MAX_PACKED_RAW_BYTES`).
+    let mut probe_state = VaultSecurityState::default();
+    probe_state.last_breach_audit_at_unix = Some(1_700_200_000);
+    probe_state.breach_cache = entries.clone();
+    probe_state.validate()?;
+    let state_json: serde_json::Value =
+        serde_json::to_value(&probe_state).map_err(|_| VaultError::AuthenticationFailed)?;
+    let encoded_b64 = state_json
+        .get("breach_cache")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let raw_cybc1 = STANDARD_NO_PAD
+        .decode(encoded_b64)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    assert!(
+        raw_cybc1.len() < compact_breach_cache::MAX_PACKED_RAW_BYTES,
+        "100k interned CYBC1 raw bytes ({}) must fit strictly under 8 MiB ({})",
+        raw_cybc1.len(),
+        compact_breach_cache::MAX_PACKED_RAW_BYTES
+    );
+
+    // Round-trip all 100,000 entries through `SlotsManifest` (`<= 16 MiB`) and cold reopen.
+    vault.persist_breach_audit_cache(1_700_200_000, entries)?;
+    assert_eq!(vault.security_state()?.breach_cache.len(), 100_000);
+
+    // Deleting an item and emptying Trash must prune both IDs from `security_state.breach_cache`.
+    vault.delete_item(&delete_target_id)?;
+    vault.trash_item(&trash_target_id)?;
+    let purged = vault.empty_trash()?;
+    assert_eq!(purged, 1);
+    drop(vault);
+
+    let reopened = Vault::open_with_factors(
+        &path,
+        UnlockFactors {
+            master_password: &password,
+            keyfile_factor: &device_key,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )?;
+    let persisted = reopened.security_state()?;
+    assert_eq!(persisted.breach_cache.len(), 99_998);
+    assert!(
+        !persisted
+            .breach_cache
+            .iter()
+            .any(|e| e.item_id == delete_target_id || e.item_id == trash_target_id),
+        "deleted and purged item_ids must be pruned from persisted breach_cache"
+    );
+
+    // Duplicate `item_id`s and reserved `INTEGRATION_SETTINGS_RECORD_ID` must fail validation and
+    // binary `CYBC1` serialization/deserialization.
+    let dup_id = Uuid::from_u128(0xDEAD_BEEF_CAFE_0001);
+    let sample_entry = PersistedBreachEntry {
+        item_id: dup_id,
+        password_hmac_tag: Some([0x11; 32]),
+        email_hmac_tag: None,
+        checked_at_unix: 1_700_200_000,
+        pwned_count: 1,
+        site_breach_names: vec!["Adobe".to_owned()],
+        account_breach_names: Vec::new(),
+    };
+    let mut dup_state = VaultSecurityState::default();
+    dup_state.breach_cache = vec![sample_entry.clone(), sample_entry];
+    assert!(matches!(
+        dup_state.validate(),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    assert!(serde_json::to_string(&dup_state).is_err());
+
+    let mut raw_dup = Vec::new();
+    raw_dup.extend_from_slice(b"CYBC1\0");
+    raw_dup.extend_from_slice(&2u32.to_le_bytes());
+    raw_dup.extend_from_slice(&0u16.to_le_bytes());
+    raw_dup.extend_from_slice(&1_700_200_000i64.to_le_bytes());
+    for _ in 0..2 {
+        raw_dup.extend_from_slice(dup_id.as_bytes());
+        raw_dup.push(0x01);
+        raw_dup.extend_from_slice(&[0x11; 32]);
+    }
+    let forged_dup_json = format!(
+        "{{\"breach_cache\":\"{}\"}}",
+        STANDARD_NO_PAD.encode(&raw_dup)
+    );
+    assert!(serde_json::from_str::<VaultSecurityState>(&forged_dup_json).is_err());
+
+    let mut reserved_state = VaultSecurityState::default();
+    reserved_state.breach_cache = vec![PersistedBreachEntry {
+        item_id: INTEGRATION_SETTINGS_RECORD_ID,
+        password_hmac_tag: Some([0x22; 32]),
+        email_hmac_tag: None,
+        checked_at_unix: 1_700_200_000,
+        pwned_count: 1,
+        site_breach_names: Vec::new(),
+        account_breach_names: Vec::new(),
+    }];
+    assert!(matches!(
+        reserved_state.validate(),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    assert!(serde_json::to_string(&reserved_state).is_err());
+    Ok(())
+}
+
+#[test]
+fn accept_folder_invite_rejects_same_epoch_grant_seq_downgrade() -> Result<(), VaultError> {
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let owner_path = dir.path().join("owner_grant_seq.vault");
+    let member_a_path = dir.path().join("member_a_grant_seq.vault");
+    let member_b_path = dir.path().join("member_b_grant_seq.vault");
+    let owner_key = test_device_key(b"grant-seq-owner-device-key");
+    let member_a_key = test_device_key(b"grant-seq-member-a-device-key");
+    let member_b_key = test_device_key(b"grant-seq-member-b-device-key");
+    let pw = SecretString::from("correct horse battery staple");
+
+    let mut owner = Vault::init_with_enrollment(
+        &owner_path,
+        NewSlotEnrollment {
+            label: "owner".into(),
+            master_password: &pw,
+            keyfile_factor: &owner_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+    let mut member_a = Vault::init_with_enrollment(
+        &member_a_path,
+        NewSlotEnrollment {
+            label: "member-a".into(),
+            master_password: &pw,
+            keyfile_factor: &member_a_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+    let member_b = Vault::init_with_enrollment(
+        &member_b_path,
+        NewSlotEnrollment {
+            label: "member-b".into(),
+            master_password: &pw,
+            keyfile_factor: &member_b_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+
+    // Owner creates shared folder (`epoch = 1, grant_seq = 1`) and invites Member A (`grant_seq = 2`)
+    // and Member B (`grant_seq = 3`).
+    let folder_id = owner.create_shared_folder("Team Initial")?;
+    let member_a_bundle = RecipientKeyBundle::from_public_key(member_a.public_key());
+    let member_b_bundle = RecipientKeyBundle::from_public_key(member_b.public_key());
+    let invite_v2 = owner.invite_folder_member(&folder_id, "Alice", &member_a_bundle)?;
+    let _invite_v3 = owner.invite_folder_member(&folder_id, "Bob", &member_b_bundle)?;
+
+    // Member A accepts `invite_v2`, then owner renames folder (`grant_seq = 4`) and syncs bundle to Member A.
+    assert_eq!(member_a.accept_folder_invite(&invite_v2)?, folder_id);
+    let seq_after_rename = owner.rename_shared_folder(&folder_id, "Team Renamed")?;
+    assert!(seq_after_rename >= 4);
+    let bundle_renamed = owner.export_shared_folder_bundle(&folder_id)?;
+    member_a.merge_shared_folder_bundle(&bundle_renamed)?;
+    let folder_view = member_a
+        .list_shared_folders()?
+        .into_iter()
+        .find(|f| f.folder_id == folder_id)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    assert_eq!(folder_view.name, "Team Renamed");
+
+    // Replaying `accept_folder_invite(&invite_v2)` (older `grant_seq = 2` within `epoch = 1`) MUST
+    // reject with `AuthenticationFailed` and leave `"Team Renamed"` + `bundle_alpha` replay blocked!
+    assert!(matches!(
+        member_a.accept_folder_invite(&invite_v2),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    let after_replay = member_a
+        .list_shared_folders()?
+        .into_iter()
+        .find(|f| f.folder_id == folder_id)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    assert_eq!(after_replay.name, "Team Renamed");
+
+    // Revoking Member B advances `key_epoch` AND increments `grant_seq` monotonically.
+    let member_b_fp = member_b.public_key().short_fingerprint();
+    let revoke_bundle = owner.revoke_folder_member(&folder_id, &member_b_fp)?;
+    let mut grant_aad = Vec::new();
+    grant_aad.extend_from_slice(b"coyote:v1:cnsa2:folder-grant-aad:");
+    grant_aad.extend_from_slice(&coyote_vault_core::storage::FORMAT_VERSION.to_le_bytes());
+    grant_aad.extend_from_slice(&revoke_bundle.object_bytes.to_le_bytes());
+    grant_aad.extend_from_slice(folder_id.as_bytes());
+    grant_aad.extend_from_slice(&revoke_bundle.key_epoch.to_le_bytes());
+    let grant_padded = revoke_bundle
+        .recipient_grants
+        .iter()
+        .find_map(|env| member_a.open_shared_payload(env, &grant_aad).ok())
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let revoke_grant: FolderKeyGrant = serde_json::from_slice(unpad_payload(&grant_padded)?)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    assert!(revoke_grant.grant_seq > seq_after_rename);
+
+    member_a.merge_shared_folder_bundle(&revoke_bundle)?;
+    let after_revoke = member_a
+        .list_shared_folders()?
+        .into_iter()
+        .find(|f| f.folder_id == folder_id)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    assert_eq!(after_revoke.key_epoch, 2);
+    assert!(matches!(
+        member_a.accept_folder_invite(&invite_v2),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    Ok(())
+}
+
+#[test]
+fn list_files_reads_zero_item_rows_when_vault_has_no_files_and_get_items_batch_preserves_order()
+-> Result<(), VaultError> {
+    use coyote_vault_core::{
+        failpoints::{install_db_block_read_counter, install_db_decrypt_counter},
+        files::NewFileInput,
+    };
+
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let path = dir.path().join("o_files_and_sorted_batch.vault");
+    let device_key = test_device_key(b"o-files-sorted-batch-device-key");
+    let password = SecretString::from("correct horse battery staple");
+    let mut vault = Vault::init_with_enrollment(
+        &path,
+        NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password,
+            keyfile_factor: &device_key,
+            yubikey: None,
+            kdf_params: KdfParams::new_for_testing()?,
+        },
+    )?;
+
+    let batch_items: Vec<_> = (0..500usize)
+        .map(|idx| {
+            record(
+                &format!("Login #{idx:04}"),
+                &format!("user{idx}@example.com"),
+                &format!("pw-secret-{idx:04}"),
+            )
+        })
+        .collect();
+    let seeded_ids = vault.import_items(&batch_items)?;
+    assert_eq!(seeded_ids.len(), 500);
+
+    // 1. When the vault has 500 items and 0 files, `list_files()` must perform ZERO `vault_items`
+    // decryptions and ZERO `vault_blocks` reads (verifying partition directly against `blocks_cache`).
+    let decrypt_counter = install_db_decrypt_counter(path.clone());
+    let block_counter = install_db_block_read_counter(path.clone());
+    let empty_files = vault.list_files()?;
+    assert!(empty_files.is_empty());
+    assert_eq!(
+        decrypt_counter.evaluations(),
+        0,
+        "list_files() on a 0-file vault must decrypt 0 vault_items rows"
+    );
+    assert_eq!(
+        block_counter.reads(),
+        0,
+        "list_files() with warm blocks_cache must re-read 0 vault_blocks rows"
+    );
+
+    // Adding 1 file and calling `list_files()` must decrypt strictly that 1 file row (`O(|Files|)`).
+    let file_id = vault.add_file(NewFileInput {
+        filename: "single-doc.txt".to_owned(),
+        mime_type: "text/plain".to_owned(),
+        notes: None,
+        updated_at_unix: 1_700_300_000,
+        folder_id: None,
+        parent_id: seeded_ids.first().copied(),
+        bytes: b"hello zero-knowledge file",
+    })?;
+    decrypt_counter.reset();
+    block_counter.reset();
+    let listed_files = vault.list_files()?;
+    assert_eq!(listed_files.len(), 1);
+    assert_eq!(listed_files.first().map(|f| f.id), Some(file_id));
+    assert_eq!(
+        decrypt_counter.evaluations(),
+        1,
+        "list_files() with 1 file and 500 items must decrypt strictly 1 row"
+    );
+    assert_eq!(block_counter.reads(), 0);
+    drop(block_counter);
+    drop(decrypt_counter);
+
+    // 2. `get_items_batch` sorts primary keys ascending for sequential SQLite B-tree traversal
+    // internally while restoring the exact caller input ordering!
+    let mut shuffled_ids = Vec::with_capacity(64);
+    for step in 0..64usize {
+        let pick = (step.wrapping_mul(37).wrapping_add(19)) % seeded_ids.len();
+        if let Some(&id) = seeded_ids.get(pick) {
+            shuffled_ids.push(id);
+        }
+    }
+    let fetched = vault.get_items_batch(&shuffled_ids)?;
+    assert_eq!(fetched.len(), shuffled_ids.len());
+    for (pos, (ret_id, ret_rec)) in fetched.iter().enumerate() {
+        let expected_id = shuffled_ids
+            .get(pos)
+            .copied()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        assert_eq!(*ret_id, expected_id);
+        let orig_idx = seeded_ids
+            .iter()
+            .position(|candidate| *candidate == expected_id)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        assert_eq!(ret_rec.title, format!("Login #{orig_idx:04}"));
+    }
+    Ok(())
+}

@@ -874,16 +874,8 @@ fn write_desktop_preferences(
     let temporary = state_dir.join(format!(".desktop-prefs.{}.tmp", Uuid::new_v4()));
     let result = (|| {
         let json = serde_json::to_vec(preferences).map_err(command_error)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary).map_err(command_error)?;
-        file.write_all(&json).map_err(command_error)?;
-        file.sync_all().map_err(command_error)?;
+        coyote_vault_daemon::biometrics::create_new_private_file_sync(&temporary, &json)
+            .map_err(command_error)?;
         coyote_vault_daemon::atomic_fs::replace_file(&temporary, &destination)
             .map_err(command_error)?;
         Ok(())
@@ -3640,16 +3632,8 @@ async fn save_public_key(
         };
         let mut json = serde_json::to_string_pretty(public_key).map_err(command_error)?;
         json.push('\n');
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&out_path).map_err(command_error)?;
-        file.write_all(json.as_bytes()).map_err(command_error)?;
-        file.sync_all().map_err(command_error)?;
+        coyote_vault_daemon::biometrics::create_new_private_file_sync(&out_path, json.as_bytes())
+            .map_err(command_error)?;
         Ok(out_path)
     })
 }
@@ -3688,18 +3672,11 @@ async fn export_ssh_public_key(
             },
             _ => return Err("unexpected daemon response to SSH public-key export".into()),
         };
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&out_path).map_err(command_error)?;
-        file.write_all(public_key.as_bytes())
+        let mut line = String::with_capacity(public_key.len().saturating_add(1));
+        line.push_str(public_key);
+        line.push('\n');
+        coyote_vault_daemon::biometrics::create_new_private_file_sync(&out_path, line.as_bytes())
             .map_err(command_error)?;
-        file.write_all(b"\n").map_err(command_error)?;
-        file.sync_all().map_err(command_error)?;
         Ok(out_path)
     })
 }
@@ -3764,16 +3741,8 @@ fn backup_keyfile_impl(
     let bytes = coyote_vault_daemon::Zeroizing::new(
         std::fs::read(&resolved_source).map_err(command_error)?,
     );
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&resolved_dest).map_err(command_error)?;
-    file.write_all(bytes.as_slice()).map_err(command_error)?;
-    file.sync_all().map_err(command_error)?;
+    coyote_vault_daemon::biometrics::create_new_private_file_sync(&resolved_dest, bytes.as_slice())
+        .map_err(command_error)?;
     Ok(resolved_dest)
 }
 
@@ -7141,16 +7110,8 @@ fn save_recovery_png_impl(
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("Recovery QR export does not contain a PNG signature".into());
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&out_path).map_err(command_error)?;
-    file.write_all(bytes.as_slice()).map_err(command_error)?;
-    file.sync_all().map_err(command_error)?;
+    coyote_vault_daemon::biometrics::create_new_private_file_sync(&out_path, bytes.as_slice())
+        .map_err(command_error)?;
     Ok(out_path)
 }
 

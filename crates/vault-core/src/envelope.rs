@@ -45,9 +45,9 @@ pub const MAX_RECORD_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum valid `XChaCha20-Poly1305` ciphertext length accepted when unwrapping a `vault_items` row.
 pub const MAX_RECORD_CIPHERTEXT_BYTES: usize =
     MAX_RECORD_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + POLY1305_TAG_BYTES;
-/// Hard ceiling (`48 MiB`) on serialized `SlotsManifest` JSON prior to block padding so full
-/// `262,144`-item compact breach-audit caches and sync indices fit without truncation.
-pub const MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES: usize = 48 * 1024 * 1024;
+/// Hard ceiling (`16 MiB`) on serialized `SlotsManifest` JSON prior to block padding so string-interned
+/// `CYBC1` breach caches (`<= 8 MiB` raw / `~10.67 MiB` Base64) and sync indices fit within tight bounds.
+pub const MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum valid AEAD ciphertext length accepted when unwrapping `vault_header.wrapped_slots_manifest`.
 pub const MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES: usize =
     MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + POLY1305_TAG_BYTES;

@@ -216,6 +216,15 @@ pub trait SystemIdleProvider: Send + Sync {
             ScreenLockState::Unlocked
         }
     }
+
+    /// Releases any warm OS idle-sampling worker or cached sample when the active vault locks.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after tearing down any lock-scoped helper resources.
+    fn on_session_locked(&self) {}
 }
 
 /// Deterministic idle and screen-lock provider used by unit and integration tests.
@@ -343,14 +352,15 @@ impl OsSystemIdleProvider {
     }
 
     #[cfg(target_os = "windows")]
-    /// Queries the persistent windowless PowerShell idle worker (spawning or respawning it on
-    /// demand with a `2s` reply deadline and `150ms` sample coalescing across paired tick calls).
+    /// Queries the persistent windowless PowerShell idle worker (waiting up to `12s` on one-time
+    /// cold `Add-Type` `"READY"` startup, enforcing a `1.5s` steady-state reply deadline, avoiding
+    /// back-to-back cold respawns within the same probe tick, and coalescing paired calls within `150ms`).
     ///
     /// # Arguments
     /// * `&self` - [`OsSystemIdleProvider`] owning the mutex-protected worker handle.
     ///
     /// # Returns
-    /// * `Some((idle_duration, screen_state))` when the persistent worker responds within `2s`, or `None` on failure.
+    /// * `Some((idle_duration, screen_state))` when the persistent worker responds in time, or `None` on failure.
     fn query_windows_worker(&self) -> Option<(Option<Duration>, ScreenLockState)> {
         let mut guard = match self.windows_worker.lock() {
             Ok(guard) => guard,
@@ -361,16 +371,20 @@ impl OsSystemIdleProvider {
         {
             return Some((idle, screen));
         }
+        let mut freshly_spawned = false;
         if guard.worker.is_none() {
-            guard.worker = WindowsIdleWorker::spawn();
+            guard.worker = Some(WindowsIdleWorker::spawn()?);
+            freshly_spawned = true;
         }
         let mut result = guard.worker.as_mut().and_then(WindowsIdleWorker::query);
         if result.is_none() {
             guard.worker = None;
-            guard.worker = WindowsIdleWorker::spawn();
-            result = guard.worker.as_mut().and_then(WindowsIdleWorker::query);
-            if result.is_none() {
-                guard.worker = None;
+            if !freshly_spawned {
+                guard.worker = WindowsIdleWorker::spawn();
+                result = guard.worker.as_mut().and_then(WindowsIdleWorker::query);
+                if result.is_none() {
+                    guard.worker = None;
+                }
             }
         }
         if let Some((idle, screen)) = result {
@@ -382,9 +396,10 @@ impl OsSystemIdleProvider {
 
 #[cfg(target_os = "windows")]
 /// PowerShell loop compiled once per persistent Windows idle worker: compiles `CoyoteIdle::IdleMs()`
-/// (`user32.dll!GetLastInputInfo`) at startup, answers `"P\n"` queries with
-/// `"<idle_ms> <0|1|-1>\n"` while disposing `Process` handles, and exits cleanly on `stdin` EOF.
-const WINDOWS_IDLE_WORKER_SCRIPT: &str = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CoyoteIdle { [StructLayout(LayoutKind.Sequential)] public struct LII { public uint cbSize; public uint dwTime; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LII plii); public static long IdleMs() { LII lii = new LII(); lii.cbSize = (uint)Marshal.SizeOf(typeof(LII)); if (!GetLastInputInfo(ref lii)) return -1L; return (long)unchecked((uint)Environment.TickCount - lii.dwTime); } }'; while (($line = [Console]::In.ReadLine()) -ne $null) { if ($line -eq 'P') { $ms = [CoyoteIdle]::IdleMs(); $locked = -1; try { $procs = [System.Diagnostics.Process]::GetProcessesByName('LogonUI'); $locked = if ($procs.Length -gt 0) { 1 } else { 0 }; foreach ($p in $procs) { $p.Dispose() } } catch { $locked = -1 }; try { [Console]::Out.WriteLine(\"$ms $locked\"); [Console]::Out.Flush() } catch { exit 0 } } }";
+/// (`user32.dll!GetLastInputInfo`) at startup, emits `"READY"` once `Add-Type` compilation completes,
+/// answers `"P\n"` queries with `"<idle_ms> <0|1|-1>\n"` while disposing `Process` handles, and exits
+/// cleanly on `stdin` EOF.
+const WINDOWS_IDLE_WORKER_SCRIPT: &str = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CoyoteIdle { [StructLayout(LayoutKind.Sequential)] public struct LII { public uint cbSize; public uint dwTime; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LII plii); public static long IdleMs() { LII lii = new LII(); lii.cbSize = (uint)Marshal.SizeOf(typeof(LII)); if (!GetLastInputInfo(ref lii)) return -1L; return (long)unchecked((uint)Environment.TickCount - lii.dwTime); } }'; [Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); while (($line = [Console]::In.ReadLine()) -ne $null) { if ($line -eq 'P') { $ms = [CoyoteIdle]::IdleMs(); $locked = -1; try { $procs = [System.Diagnostics.Process]::GetProcessesByName('LogonUI'); $locked = if ($procs.Length -gt 0) { 1 } else { 0 }; foreach ($p in $procs) { $p.Dispose() } } catch { $locked = -1 }; try { [Console]::Out.WriteLine(\"$ms $locked\"); [Console]::Out.Flush() } catch { exit 0 } } }";
 
 #[cfg(target_os = "windows")]
 #[derive(Default)]
@@ -405,13 +420,14 @@ struct WindowsIdleWorker {
 #[cfg(target_os = "windows")]
 impl WindowsIdleWorker {
     /// Spawns a persistent windowless `powershell.exe` worker (`CREATE_NO_WINDOW`) with a bounded
-    /// `stdout` line-reader thread.
+    /// `stdout` line-reader thread and waits up to `12` seconds for its post-`Add-Type` `"READY"`
+    /// handshake (killing and reaping the child automatically on timeout).
     ///
     /// # Arguments
     /// * None.
     ///
     /// # Returns
-    /// * `Some(WindowsIdleWorker)` when `powershell.exe` and its reader thread start cleanly, or `None`.
+    /// * `Some(WindowsIdleWorker)` once `"READY"` is received within `12s`, or `None` on failure.
     fn spawn() -> Option<Self> {
         use std::{
             io::{BufRead, BufReader, Read},
@@ -452,7 +468,7 @@ impl WindowsIdleWorker {
             let _ = child.wait();
             return None;
         };
-        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(2);
         let worker = Self {
             stdin: Some(stdin),
             rx,
@@ -478,11 +494,14 @@ impl WindowsIdleWorker {
         {
             return None;
         }
-        Some(worker)
+        match worker.rx.recv_timeout(Duration::from_secs(12)) {
+            Ok(line) if line.trim_ascii() == "READY" => Some(worker),
+            _ => None,
+        }
     }
 
     /// Sends a single `"P\n"` sample request to the persistent PowerShell worker and waits up to
-    /// `2` seconds for a `"<idle_ms> <0|1|-1>\n"` reply.
+    /// `1.5` seconds for a `"<idle_ms> <0|1|-1>\n"` reply.
     ///
     /// # Arguments
     /// * `&mut self` - Active [`WindowsIdleWorker`] instance.
@@ -495,7 +514,7 @@ impl WindowsIdleWorker {
         let stdin = self.stdin.as_mut()?;
         stdin.write_all(b"P\n").ok()?;
         stdin.flush().ok()?;
-        let line = self.rx.recv_timeout(Duration::from_secs(2)).ok()?;
+        let line = self.rx.recv_timeout(Duration::from_millis(1500)).ok()?;
         parse_windows_idle_worker_line(&line)
     }
 }
@@ -979,6 +998,24 @@ impl SystemIdleProvider for OsSystemIdleProvider {
             Ok(_) => ScreenLockState::Unlocked,
             Err(_) => ScreenLockState::Unknown,
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    /// Terminates and reaps the persistent windowless PowerShell idle worker immediately whenever
+    /// the vault locks so zero `powershell.exe` memory footprint remains while locked.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after dropping any active [`WindowsIdleWorker`] and clearing cached samples.
+    fn on_session_locked(&self) {
+        let mut guard = match self.windows_worker.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.worker = None;
+        guard.recent_sample = None;
     }
 
     #[cfg(target_os = "linux")]
@@ -3894,6 +3931,34 @@ impl Session {
         let result = operation(vault, index)?;
         self.touch(now);
         Ok(result)
+    }
+
+    /// Clones export-header [`coyote_vault_core::storage::ItemSummary`] entries directly from a
+    /// fresh unlocked [`crate::summary_index::VaultSummaryIndex`] when already hydrated in RAM so
+    /// `ExportVaultToPath` avoids a redundant `100,000`-row `vault_items` summary scan.
+    ///
+    /// # Arguments
+    /// * `include_trashed` - Whether trashed items should be included in the returned summaries.
+    ///
+    /// # Returns
+    /// * `Some(Vec<ItemSummary>)` when an up-to-date `VaultSummaryIndex` is live; `None` otherwise.
+    pub(crate) fn peek_fresh_export_summaries(
+        &self,
+        include_trashed: bool,
+    ) -> Option<Vec<coyote_vault_core::storage::ItemSummary>> {
+        let State::Unlocked {
+            vault,
+            summary_index: Some(index),
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        let dv = vault.current_sqlite_data_version().ok()?;
+        if !index.is_fresh(vault.items_mutation_epoch(), dv) {
+            return None;
+        }
+        Some(index.export_core_summaries(include_trashed))
     }
 
     /// Incrementally updates `item_ids` in the unlocked summary index in `O(|item_ids|)` after a

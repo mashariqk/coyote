@@ -11905,3 +11905,161 @@ fn breach_cache_retains_all_findings_at_10k_items_and_prioritizes_compromised_en
     );
     server.stop();
 }
+
+#[test]
+fn create_private_directory_hardens_every_newly_created_ancestor_component() {
+    use coyote_vault_daemon::{
+        ScreenLockState, SystemIdleProvider,
+        biometrics::{create_new_private_file_sync, create_private_directory},
+        protocol::{ExportFormat, ItemQueryParams, StepUpAuth},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = TempDir::new().unwrap();
+    let nested = temp.path().join("a").join("b").join("c");
+    create_private_directory(&nested).unwrap();
+
+    for ancestor in [
+        temp.path().join("a"),
+        temp.path().join("a").join("b"),
+        nested.clone(),
+    ] {
+        let meta = fs::symlink_metadata(&ancestor).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o700,
+                "newly created ancestor {ancestor:?} must be hardened to 0700"
+            );
+        }
+    }
+
+    let secret_file = nested.join("device.key");
+    create_new_private_file_sync(&secret_file, b"0123456789abcdef-private-key").unwrap();
+    let file_meta = fs::symlink_metadata(&secret_file).unwrap();
+    assert!(file_meta.is_file() && !file_meta.file_type().is_symlink());
+    assert_eq!(
+        fs::read(&secret_file).unwrap(),
+        b"0123456789abcdef-private-key"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+    }
+    // Second exclusive create_new write on an existing path must fail closed without clobbering.
+    assert!(create_new_private_file_sync(&secret_file, b"clobber").is_err());
+    assert_eq!(
+        fs::read(&secret_file).unwrap(),
+        b"0123456789abcdef-private-key"
+    );
+
+    // Verify `SystemIdleProvider::on_session_locked()` fires immediately on lock AND single-pass
+    // `ExportVaultToPath` succeeds cleanly using warm `VaultSummaryIndex` summaries.
+    struct LockHookIdleProvider {
+        locked_hooks: Arc<AtomicUsize>,
+    }
+
+    impl SystemIdleProvider for LockHookIdleProvider {
+        fn system_idle_duration(&self) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+
+        fn screen_lock_state(&self) -> ScreenLockState {
+            ScreenLockState::Unlocked
+        }
+
+        fn on_session_locked(&self) {
+            self.locked_hooks.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let daemon_dir = TempDir::new().unwrap();
+    let locked_hooks = Arc::new(AtomicUsize::new(0));
+    let mut cfg = config(daemon_dir.path());
+    cfg.idle_probe_interval = Duration::from_millis(50);
+    let mut server = DaemonServer::start_with_idle_provider(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedKeychainProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+        Arc::new(LockHookIdleProvider {
+            locked_hooks: Arc::clone(&locked_hooks),
+        }),
+    )
+    .unwrap();
+    let client = crate::client(daemon_dir.path());
+    let data_dir = daemon_dir.path().join("vault-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let key_path = daemon_dir.path().join("vault.key");
+    client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Ancestor & Single-Pass Export".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(key_path),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    client
+        .request(&DaemonRequest::AddItem {
+            title: "Warm Index Export Login".into(),
+            username: "exporter@example.com".into(),
+            password: SensitiveString::new("export-secret-password-99"),
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: Some("https://export.example.com".into()),
+            notes: Some("warm summary export".into()),
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: None,
+            tags: vec!["ops".into()],
+        })
+        .unwrap();
+
+    // Hydrate `Session`'s `VaultSummaryIndex` via `QueryItems`, then export to `.1pux` (reusing
+    // `peek_fresh_export_summaries` so `vault_items` is decrypted once instead of 3x).
+    let queried = client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(ItemQueryParams::default()),
+        })
+        .unwrap();
+    match queried {
+        DaemonResponse::QueriedItems { ref page } => assert_eq!(page.total_matched, 1),
+        _ => unreachable!(),
+    }
+    let export_dest = temp.path().join("exported.1pux");
+    let exported = client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: StepUpAuth::HumanCredentials {
+                credentials: credentials(daemon_dir.path()),
+            },
+            format: ExportFormat::OnePux,
+            out_path: export_dest.clone(),
+            kdbx_password: None,
+            include_trashed: false,
+        })
+        .unwrap();
+    match exported {
+        DaemonResponse::VaultExported { ref report } => {
+            assert_eq!(report.exported_items, 1);
+            assert!(export_dest.is_file());
+        }
+        _ => unreachable!(),
+    }
+
+    assert_eq!(locked_hooks.load(Ordering::SeqCst), 0);
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert!(
+        locked_hooks.load(Ordering::SeqCst) >= 1,
+        "locking session must invoke SystemIdleProvider::on_session_locked()"
+    );
+    server.stop();
+}

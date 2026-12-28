@@ -320,7 +320,11 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         assert!(MAX_CHECKPOINT_RECORDS >= 262_144);
         assert!(MAX_CACHED_BREACH_ENTRIES == MAX_CHECKPOINT_RECORDS);
         assert!(MAX_SYNC_BUNDLE_PLAINTEXT_BYTES == MAX_CHECKPOINT_BYTES);
-        assert!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES >= 48 * 1024 * 1024);
+        assert!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES == 16 * 1024 * 1024);
+        assert!(
+            coyote_vault_core::lookout::compact_breach_cache::MAX_PACKED_RAW_BYTES
+                == 8 * 1024 * 1024
+        );
     }
 
     let directory = TempDir::new().unwrap();
@@ -1360,6 +1364,44 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
     assert!(
         tauri_lib.contains("CHIME_PREVIEW_ACTIVE"),
         "src-tauri/src/lib.rs must coalesce overlapping preview_system_chime requests"
+    );
+
+    // Enforce ADR-028 string-interned CYBC1, grant_seq invite parity, pre-write Windows DACLs,
+    // READY-handshaked idle worker teardown, webcam track teardown, and single-pass 100k exports.
+    let core_lookout = fs::read_to_string(root.join("crates/vault-core/src/lookout.rs")).unwrap();
+    assert!(
+        core_lookout.contains("pub const MAX_UNIQUE_BREACH_TITLES: usize = 8_192;")
+            && core_lookout.contains("pub fn sanitize_and_fit_breach_cache_entries("),
+        "lookout.rs must intern unique breach titles in CYBC1 and fit entries under 8 MiB"
+    );
+    assert!(
+        core_storage.contains("grant.grant_seq <= existing_meta.grant_seq")
+            && core_storage.contains("fn verify_cached_block_pool_partition(")
+            && core_storage.contains("indexed_keys.sort_unstable_by(|left, right|"),
+        "storage.rs must enforce grant_seq in accept_folder_invite, verify cached block partitions in list_files, and sort batch primary keys"
+    );
+    let daemon_biometrics =
+        fs::read_to_string(root.join("crates/vault-daemon/src/biometrics.rs")).unwrap();
+    assert!(
+        daemon_biometrics.contains("fn normalize_windows_icacls_path_str(")
+            && daemon_biometrics.contains("pub fn create_new_private_file_sync("),
+        "biometrics.rs must normalize Windows icacls paths and harden 0-byte handles before writing bytes"
+    );
+    let daemon_session =
+        fs::read_to_string(root.join("crates/vault-daemon/src/session.rs")).unwrap();
+    assert!(
+        daemon_session.contains("fn on_session_locked(&self)")
+            && daemon_session.contains("[Console]::Out.WriteLine('READY')"),
+        "session.rs must handshake WindowsIdleWorker READY and tear down warm workers on session lock"
+    );
+    assert!(
+        export_vault.contains("pub fn export_vault_to_path_with_summaries("),
+        "export_vault.rs must reuse warm VaultSummaryIndex summaries for single-pass 100k exports"
+    );
+    assert!(
+        app_js.contains("document.addEventListener(\"visibilitychange\"")
+            && app_js.contains("window.addEventListener(\"pagehide\""),
+        "ui/app.js must stop getUserMedia camera tracks on visibilitychange and pagehide"
     );
 }
 

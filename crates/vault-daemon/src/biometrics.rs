@@ -962,21 +962,89 @@ fn random_uuid() -> Result<Uuid, VaultError> {
 /// `VaultError::Crypto` / `VaultError::Io` if `path` is a symlink, non-directory, or permission
 /// hardening fails.
 pub fn create_private_directory(path: &Path) -> Result<(), VaultError> {
-    if let Ok(metadata) = fs::symlink_metadata(path)
-        && (metadata.file_type().is_symlink() || !metadata.is_dir())
-    {
-        return Err(VaultError::Crypto("private path must be a real directory"));
+    if path.as_os_str().is_empty() {
+        return Err(VaultError::Crypto("private directory path cannot be empty"));
     }
-    fs::create_dir_all(path)?;
-    let metadata = fs::symlink_metadata(path)?;
+    let abs = std::path::absolute(path).map_err(VaultError::Io)?;
+    let mut missing = Vec::new();
+    let mut cursor = abs.as_path();
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cursor.to_path_buf());
+                cursor = cursor
+                    .parent()
+                    .ok_or(VaultError::Crypto("private directory has no valid root"))?;
+            }
+            Err(error) => return Err(VaultError::Io(error)),
+        }
+    }
+    if missing.is_empty() {
+        let metadata = fs::symlink_metadata(&abs)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(VaultError::Crypto("private path must be a real directory"));
+        }
+        harden_single_private_directory(&abs)?;
+        return Ok(());
+    }
+    let ancestor_meta = fs::metadata(cursor)?;
+    if !ancestor_meta.is_dir() {
+        return Err(VaultError::Crypto(
+            "private directory ancestor must be an existing directory",
+        ));
+    }
+    for dir in missing.iter().rev() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(VaultError::Io(error)),
+            }
+        }
+        #[cfg(windows)]
+        {
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(VaultError::Io(error)),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(VaultError::Io(error)),
+            }
+        }
+        harden_single_private_directory(dir)?;
+    }
+    Ok(())
+}
+
+/// Verifies that `dir` is a non-symlink directory and enforces `0700` permissions on Unix or
+/// restricted current-user NTFS DACLs on Windows.
+///
+/// # Arguments
+/// * `dir` - Newly created or existing directory path to verify and harden.
+///
+/// # Returns
+/// `Ok(())` when `dir` is a real directory with private permissions, or `Err(VaultError)` otherwise.
+fn harden_single_private_directory(dir: &Path) -> Result<(), VaultError> {
+    let metadata = fs::symlink_metadata(dir)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(VaultError::Crypto("private path must be a real directory"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        let verified = fs::symlink_metadata(path)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let verified = fs::symlink_metadata(dir)?;
         if verified.file_type().is_symlink()
             || !verified.is_dir()
             || verified.permissions().mode() & 0o777 != 0o700
@@ -986,7 +1054,7 @@ pub fn create_private_directory(path: &Path) -> Result<(), VaultError> {
     }
     #[cfg(windows)]
     {
-        restrict_windows_path_to_current_user(path, true)?;
+        restrict_windows_path_to_current_user(dir, true)?;
     }
     Ok(())
 }
@@ -1076,6 +1144,88 @@ fn current_windows_icacls_principal() -> Result<String, VaultError> {
     }
 }
 
+#[cfg(any(windows, test))]
+/// Normalizes an absolute Windows filesystem path string for safe positional passing to `icacls.exe`,
+/// stripping `\\?\` verbatim prefixes (`\\?\UNC\server\share` -> `\\server\share`) and rejecting
+/// device namespaces (`\\.\`), leading `/` switch prefixes, wildcards (`*`, `?`), BiDi overrides,
+/// and control characters.
+///
+/// # Arguments
+/// * `raw` - UTF-8 path string resolved from `std::path::absolute`.
+///
+/// # Returns
+/// `Ok(String)` sanitized non-verbatim absolute Windows path, or `Err(VaultError::Crypto)` if disallowed.
+pub(crate) fn normalize_windows_icacls_path_str(raw: &str) -> Result<String, VaultError> {
+    if raw.is_empty() || raw.starts_with('/') || raw.starts_with(r"\\.\") {
+        return Err(VaultError::Crypto(
+            "refusing disallowed or wildcard path for Windows NTFS DACL",
+        ));
+    }
+    let normalized = if let Some(unc_rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        if unc_rest.is_empty() || unc_rest.starts_with('\\') {
+            return Err(VaultError::Crypto("invalid empty UNC path for NTFS DACL"));
+        }
+        format!(r"\\{unc_rest}")
+    } else if let Some(disk_rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = disk_rest.as_bytes();
+        let has_drive_prefix = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && bytes.get(2) == Some(&b'\\');
+        if !has_drive_prefix {
+            return Err(VaultError::Crypto(
+                "invalid verbatim device path for Windows NTFS DACL",
+            ));
+        }
+        disk_rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.starts_with(r"\\.\")
+        || normalized.starts_with(r"\\?\")
+        || normalized.chars().any(|ch| {
+            ch == '*'
+                || ch == '?'
+                || ch.is_control()
+                || coyote_vault_core::envelope::is_bidi_control(ch)
+        })
+    {
+        return Err(VaultError::Crypto(
+            "refusing disallowed or wildcard path for Windows NTFS DACL",
+        ));
+    }
+    Ok(normalized)
+}
+
+#[cfg(windows)]
+/// Resolves `path` to an absolute non-verbatim Windows `PathBuf` validated against wildcards,
+/// control characters, and `icacls.exe` switch injection.
+///
+/// # Arguments
+/// * `path` - Target file or directory path on disk.
+///
+/// # Returns
+/// `Ok(PathBuf)` ready to pass to `icacls.exe`, or `Err(VaultError)` if resolution or validation fails.
+fn resolve_windows_icacls_target_path(path: &Path) -> Result<PathBuf, VaultError> {
+    let abs = if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        canon_parent.join(name)
+    } else {
+        std::path::absolute(path).map_err(VaultError::Io)?
+    };
+    let raw_str = abs.to_str().ok_or(VaultError::Crypto(
+        "Windows private path must be valid UTF-8 for NTFS DACL hardening",
+    ))?;
+    let clean = normalize_windows_icacls_path_str(raw_str)?;
+    Ok(PathBuf::from(clean))
+}
+
 #[cfg(windows)]
 /// Strips inherited NTFS ACL entries from `path` via `%SystemRoot%\System32\icacls.exe` and grants
 /// full control exclusively to `SYSTEM` (`*S-1-5-18`), `Administrators` (`*S-1-5-32-544`), and the
@@ -1087,7 +1237,7 @@ fn current_windows_icacls_principal() -> Result<String, VaultError> {
 ///
 /// # Returns
 /// `Ok(())` when `icacls.exe` succeeds within `NON_INTERACTIVE_TIMEOUT`, or `Err(VaultError)` if
-/// `path` is a symlink, `icacls.exe` is missing, or DACL application fails.
+/// `path` is a symlink, contains wildcards/disallowed characters, `icacls.exe` is missing, or DACL application fails.
 pub(crate) fn restrict_windows_path_to_current_user(
     path: &Path,
     is_dir: bool,
@@ -1096,6 +1246,11 @@ pub(crate) fn restrict_windows_path_to_current_user(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
+        return Err(VaultError::Crypto("refusing to modify symlink NTFS DACL"));
+    }
+    let resolved_path = resolve_windows_icacls_target_path(path)?;
+    let verified = fs::symlink_metadata(&resolved_path)?;
+    if verified.file_type().is_symlink() {
         return Err(VaultError::Crypto("refusing to modify symlink NTFS DACL"));
     }
     let system_root = std::env::var_os("SystemRoot")
@@ -1111,7 +1266,7 @@ pub(crate) fn restrict_windows_path_to_current_user(
     let perm = if is_dir { "(OI)(CI)F" } else { "F" };
     let mut cmd = std::process::Command::new(icacls);
     cmd.creation_flags(CREATE_NO_WINDOW)
-        .arg(path)
+        .arg(&resolved_path)
         .args(["/inheritance:r", "/grant:r"])
         .arg(format!("*S-1-5-18:{perm}"))
         .arg(format!("*S-1-5-32-544:{perm}"))
@@ -1152,16 +1307,19 @@ pub(crate) fn zero_wipe_and_remove_file(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// Exclusively creates a new private file (`create_new(true)` and `0600` mode on Unix), writes
-/// `bytes`, and flushes file data + metadata via `sync_all()`.
+/// Exclusively creates a new private file (`create_new(true)`, mode `0600` on Unix), restricts its
+/// Windows NTFS DACL to the current user while still `0` bytes **before** writing any payload,
+/// writes `bytes`, and flushes file data + metadata via `sync_all()` (zero-wiping and removing
+/// `path` if DACL application, writing, or `sync_all()` fails).
 ///
 /// # Arguments
 /// * `path` - Destination file path that must not already exist.
-/// * `bytes` - Raw secret or DPAPI byte slice to persist.
+/// * `bytes` - Raw secret, keyfile, QR, or configuration byte slice to persist.
 ///
 /// # Returns
-/// `Ok(())` once written and `fsync`ed, or `VaultError::Io` if `path` already exists or I/O fails.
-fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+/// `Ok(())` once durably written with restricted user-only permissions, or `Err(VaultError)` if
+/// `path` already exists, DACL hardening fails, or disk I/O fails.
+pub fn create_new_private_file_sync(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1170,9 +1328,36 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    #[cfg(windows)]
+    if let Err(error) = restrict_windows_path_to_current_user(path, false) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    let write_outcome = (|| -> Result<(), VaultError> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_outcome {
+        let _ = zero_wipe_and_remove_file(path);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     Ok(())
+}
+
+/// Internal wrapper around [`create_new_private_file_sync`] for biometric split-secret staging.
+///
+/// # Arguments
+/// * `path` - Destination file path that must not already exist.
+/// * `bytes` - Raw secret or DPAPI byte slice to persist.
+///
+/// # Returns
+/// `Ok(())` once written and `fsync`ed with restricted permissions, or `VaultError` on failure.
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    create_new_private_file_sync(path, bytes)
 }
 
 /// Verifies in constant time that a read-back `LockedKey` loaded from the OS biometric secret store
@@ -2398,5 +2583,37 @@ mod tests {
             super::parse_whoami_user_sid_csv("\"bad\",\"S-1-5-21-abc\""),
             None
         );
+    }
+
+    #[test]
+    fn normalizes_verbatim_windows_paths_and_rejects_icacls_injection_tokens() {
+        assert_eq!(
+            super::normalize_windows_icacls_path_str(r"\\?\C:\Users\alice\coyote.key").ok(),
+            Some(r"C:\Users\alice\coyote.key".to_owned())
+        );
+        assert_eq!(
+            super::normalize_windows_icacls_path_str(r"\\?\UNC\filesrv\share\coyote.key").ok(),
+            Some(r"\\filesrv\share\coyote.key".to_owned())
+        );
+        assert_eq!(
+            super::normalize_windows_icacls_path_str(r"C:\Users\alice\AppData\Local\Coyote").ok(),
+            Some(r"C:\Users\alice\AppData\Local\Coyote".to_owned())
+        );
+        for invalid in [
+            "",
+            "/grant",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+            r"C:\Users\alice\*.key",
+            r"C:\Users\alice\key?.bin",
+            "C:\\Users\\alice\\evil\n/grant",
+            "C:\\Users\\alice\\\u{202E}yek.exe",
+        ] {
+            assert_eq!(
+                super::normalize_windows_icacls_path_str(invalid).ok(),
+                None,
+                "must reject malformed icacls path: {invalid:?}"
+            );
+        }
     }
 }

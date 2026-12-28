@@ -40,7 +40,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -272,6 +272,8 @@ struct ServerInner {
     kdf_params: KdfParams,
     argon2_evaluations: AtomicUsize,
     idle_probe_exited: (Mutex<bool>, Condvar),
+    unlocked_idle_timeout_secs: AtomicU64,
+    last_sampled_idle_secs: AtomicU64,
     sync_blob_gc_grace: Duration,
     watcher_paused: AtomicBool,
     auto_compact_threshold: AtomicU32,
@@ -314,6 +316,18 @@ impl ServerInner {
         }
         self.activity_notifier.on_shutdown();
         self.breach_coordinator.request_cancel();
+        self.wake_accept_listener();
+    }
+
+    /// Performs a best-effort local connection to `listener_endpoint` to unblock a pending
+    /// blocking `Listener::accept()` call during daemon teardown.
+    ///
+    /// # Arguments
+    /// * `&self` - Shared daemon state holding the bound IPC endpoint string.
+    ///
+    /// # Returns
+    /// `()` after attempting the transient local wakeup connection.
+    fn wake_accept_listener(&self) {
         wake_blocking_listener(&self.listener_endpoint);
     }
 
@@ -505,6 +519,12 @@ impl DaemonServer {
             kdf_params: config.kdf_params,
             argon2_evaluations: AtomicUsize::new(0),
             idle_probe_exited: (Mutex::new(false), Condvar::new()),
+            unlocked_idle_timeout_secs: AtomicU64::new(if config.idle_timeout.is_zero() {
+                0
+            } else {
+                config.idle_timeout.as_secs().max(1)
+            }),
+            last_sampled_idle_secs: AtomicU64::new(0),
             sync_blob_gc_grace: config.sync_blob_gc_grace,
             watcher_paused: AtomicBool::new(false),
             auto_compact_threshold: AtomicU32::new(auto_compact_threshold),
@@ -525,9 +545,13 @@ impl DaemonServer {
             breach_coordinator: Arc::new(BreachAuditCoordinator::new()),
         });
         let cancel_breach = Arc::clone(&inner.breach_coordinator);
-        inner
-            .activity_notifier
-            .set_on_lock_hook(Arc::new(move || cancel_breach.request_cancel()));
+        let lock_idle_provider = Arc::clone(&idle_provider);
+        let lock_inner = Arc::clone(&inner);
+        inner.activity_notifier.set_on_lock_hook(Arc::new(move || {
+            cancel_breach.request_cancel();
+            lock_idle_provider.on_session_locked();
+            lock_inner.last_sampled_idle_secs.store(0, Ordering::SeqCst);
+        }));
         let probe_inner = Arc::clone(&inner);
         let probe_cache = Arc::clone(&idle_probe_cache);
         let probe_interval = if !config.idle_timeout.is_zero() {
@@ -539,8 +563,13 @@ impl DaemonServer {
         let idle_probe_thread = thread::Builder::new()
             .name("coyoted-idle-probe".into())
             .spawn(move || {
+                let mut unlocked_tick = 0u64;
                 while !probe_inner.shutdown.load(Ordering::SeqCst) {
                     if !probe_inner.activity_notifier.is_unlocked() {
+                        unlocked_tick = 0;
+                        probe_inner
+                            .last_sampled_idle_secs
+                            .store(0, Ordering::SeqCst);
                         if probe_inner
                             .activity_notifier
                             .wait_until_unlocked_or_shutdown(Duration::from_secs(3600))
@@ -549,8 +578,27 @@ impl DaemonServer {
                         }
                         continue;
                     }
-                    let idle = idle_provider.system_idle_duration();
+                    let timeout_secs = probe_inner
+                        .unlocked_idle_timeout_secs
+                        .load(Ordering::SeqCst);
+                    let prev_idle_secs = probe_inner.last_sampled_idle_secs.load(Ordering::SeqCst);
+                    let should_sample_idle = probe_interval < Duration::from_secs(1)
+                        || (timeout_secs > 0
+                            && (unlocked_tick.is_multiple_of(3)
+                                || timeout_secs.saturating_sub(prev_idle_secs) <= 15));
+                    let idle = if should_sample_idle {
+                        let sample = idle_provider.system_idle_duration();
+                        if let Some(dur) = sample {
+                            probe_inner
+                                .last_sampled_idle_secs
+                                .store(dur.as_secs(), Ordering::SeqCst);
+                        }
+                        sample
+                    } else {
+                        None
+                    };
                     let screen = idle_provider.screen_lock_state();
+                    unlocked_tick = unlocked_tick.wrapping_add(1);
                     if !probe_inner.shutdown.load(Ordering::SeqCst)
                         && probe_inner.activity_notifier.is_unlocked()
                     {
@@ -733,26 +781,35 @@ impl DaemonServer {
         }
         self.inner.breach_coordinator.stop_and_join();
         if let Some(thread) = self.accept_thread.take() {
-            let exited = self
-                .inner
-                .accept_exited
-                .0
-                .lock()
-                .ok()
-                .and_then(|guard| {
-                    if *guard {
-                        Some(true)
-                    } else {
-                        self.inner
-                            .accept_exited
-                            .1
-                            .wait_timeout(guard, Duration::from_millis(250))
-                            .ok()
-                            .map(|(after, _)| *after)
-                    }
-                })
-                .unwrap_or(false);
-            if exited {
+            for _ in 0..40 {
+                if thread.is_finished() {
+                    break;
+                }
+                self.inner.wake_accept_listener();
+                let exited = self
+                    .inner
+                    .accept_exited
+                    .0
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        if *guard {
+                            Some(true)
+                        } else {
+                            self.inner
+                                .accept_exited
+                                .1
+                                .wait_timeout(guard, Duration::from_millis(25))
+                                .ok()
+                                .map(|(after, _)| *after)
+                        }
+                    })
+                    .unwrap_or(false);
+                if exited || thread.is_finished() {
+                    break;
+                }
+            }
+            if thread.is_finished() {
                 let _ = thread.join();
             }
         }
@@ -995,6 +1052,8 @@ fn accept_loop(listener: Listener, inner: Arc<ServerInner>, ipc_key: Arc<LockedK
                 let reserved = inner.active_clients.fetch_add(1, Ordering::SeqCst);
                 if reserved >= MAX_CONCURRENT_IPC_CLIENTS {
                     inner.active_clients.fetch_sub(1, Ordering::SeqCst);
+                    drop(stream);
+                    thread::sleep(Duration::from_millis(5));
                     continue;
                 }
                 let connection_inner = Arc::clone(&inner);
@@ -2355,6 +2414,9 @@ fn process_request_inner(
                 Duration::from_secs(max_lifetime_secs),
                 now,
             );
+            inner
+                .unlocked_idle_timeout_secs
+                .store(idle_timeout_secs, Ordering::SeqCst);
             let pending = session.take_pending_forced_password_profiles();
             drop(session);
             if !pending.is_empty() {
@@ -3176,8 +3238,10 @@ fn process_request_inner(
             verify_step_up_auth(inner, auth, "export your Coyote vault", now)?;
             let now_unix = current_unix_seconds()?;
             let kdf_params = fresh_kdf_params(inner)?;
-            let report = lock_session(inner)?.with_vault_mut(now, |vault| {
-                crate::export_vault::export_vault_to_path(
+            let mut session = lock_session(inner)?;
+            let prehydrated = session.peek_fresh_export_summaries(include_trashed);
+            let report = session.with_vault_mut(now, |vault| {
+                crate::export_vault::export_vault_to_path_with_summaries(
                     vault,
                     crate::export_vault::ExportVaultOptions {
                         format,
@@ -3187,6 +3251,7 @@ fn process_request_inner(
                         include_trashed,
                         now_unix,
                     },
+                    prehydrated,
                 )
             })?;
             Ok(DaemonResponse::VaultExported { report })
@@ -9302,22 +9367,11 @@ fn write_json_new<T: Serialize>(path: &Path, value: &T) -> Result<(), VaultError
 /// # Returns
 /// `Ok(())` on durable creation, or `Err(VaultError::Io)` if `path` exists or disk writing fails.
 pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    crate::biometrics::create_new_private_file_sync(path, bytes)
 }
 
 /// Exclusively creates `path` (`0600` on Unix) and strips inherited Windows NTFS ACLs on
-/// standalone user-chosen destinations (such as exported `.key` Device Keys or saved vault files),
-/// zero-wiping and unlinking `path` if DACL hardening fails.
+/// standalone user-chosen destinations while still `0` bytes before writing `bytes`.
 ///
 /// # Arguments
 /// * `path` - Destination filesystem path that must not already exist.
@@ -9325,16 +9379,9 @@ pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), Va
 ///
 /// # Returns
 /// `Ok(())` once durably written with restricted user-only permissions, or `Err(VaultError)` if
-/// creation, disk writing, or Windows DACL restriction fails.
+/// creation, Windows pre-write DACL restriction, or disk writing fails.
 pub(crate) fn write_new_restricted_user_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-    write_new_private_file(path, bytes)?;
-    #[cfg(windows)]
-    if let Err(error) = crate::biometrics::restrict_windows_path_to_current_user(path, false) {
-        let _ = zero_wipe_and_remove_file(path);
-        let _ = fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(())
+    crate::biometrics::create_new_private_file_sync(path, bytes)
 }
 
 /// Generates a fresh version-4 random `Uuid` directly from the OS CSPRNG (`getrandom`).

@@ -12627,7 +12627,13 @@ byId("scan-connect-qr-camera").addEventListener("click", async () => {
     return;
   }
   try {
-    recoveryStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+    if (document.hidden || activeModal !== "connect-vault-modal") {
+      stream.getTracks().forEach((track) => track.stop());
+      stopRecoveryCamera();
+      return;
+    }
+    recoveryStream = stream;
     const video = byId("recovery-camera-preview");
     video.srcObject = recoveryStream;
     video.hidden = false;
@@ -13015,4 +13021,11 @@ byId("item-form").addEventListener("change", () => { itemFormDirty = true; });
 
 start();
 window.addEventListener("focus", syncForegroundState);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) syncForegroundState(); });
+window.addEventListener("pagehide", stopRecoveryCamera);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopRecoveryCamera();
+  } else {
+    syncForegroundState();
+  }
+});

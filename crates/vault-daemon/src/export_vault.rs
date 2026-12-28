@@ -205,6 +205,27 @@ pub fn export_vault_to_path(
     vault: &mut Vault,
     options: ExportVaultOptions<'_>,
 ) -> Result<ExportVaultReportView, VaultError> {
+    export_vault_to_path_with_summaries(vault, options, None)
+}
+
+/// Exports the unlocked `Vault` to `options.out_path`, optionally reusing a pre-hydrated
+/// `Vec<ItemSummary>` snapshot from `coyoted`'s `VaultSummaryIndex` so `vault_items` is decrypted
+/// only once via [`Vault::get_items_batch`].
+///
+/// # Arguments
+/// * `vault` - Mutable unlocked `Vault` from which items, folders, and files are streamed.
+/// * `options` - `ExportVaultOptions` specifying format, destination path, optional `.kdbx`
+///   passphrase, KDF parameters, trash inclusion, and Unix timestamp.
+/// * `prehydrated_summaries` - Optional fresh `Vec<ItemSummary>` extracted from `VaultSummaryIndex`.
+///
+/// # Returns
+/// `Ok(ExportVaultReportView)` summarizing exported counts, encryption posture, and CSV disclosures,
+/// or a `VaultError` if path/extension/password checks, record decryption, or atomic output fail.
+pub fn export_vault_to_path_with_summaries(
+    vault: &mut Vault,
+    options: ExportVaultOptions<'_>,
+    prehydrated_summaries: Option<Vec<ItemSummary>>,
+) -> Result<ExportVaultReportView, VaultError> {
     validate_export_extension(options.out_path, options.format)?;
     if options.out_path.symlink_metadata().is_ok() {
         return Err(VaultError::Crypto("refusing to overwrite an existing path"));
@@ -220,7 +241,12 @@ pub fn export_vault_to_path(
                     "1Password (.1pux) exports are unencrypted archives and do not accept a KDBX password",
                 ));
             }
-            build_one_pux_archive(vault, options.include_trashed, options.now_unix)?
+            build_one_pux_archive(
+                vault,
+                options.include_trashed,
+                options.now_unix,
+                prehydrated_summaries,
+            )?
         }
         ExportFormat::Kdbx => {
             let password = options.kdbx_password.ok_or(VaultError::Crypto(
@@ -233,6 +259,7 @@ pub fn export_vault_to_path(
                 options.kdf_params,
                 options.include_trashed,
                 options.now_unix,
+                prehydrated_summaries,
             )?
         }
         ExportFormat::Csv => {
@@ -244,7 +271,7 @@ pub fn export_vault_to_path(
                     "CSV (.csv) exports are unencrypted files and do not accept a KDBX password",
                 ));
             }
-            build_csv_export(vault, options.include_trashed)?
+            build_csv_export(vault, options.include_trashed, prehydrated_summaries)?
         }
     };
 
@@ -497,11 +524,12 @@ impl Drop for CollectedStructure {
 
 /// Collects and deterministically sorts personal folders, shared folders, item summaries, and
 /// attached/standalone file summaries from `vault`, filtering out trashed entries unless
-/// `include_trashed` is `true`.
+/// `include_trashed` is `true` and reusing `prehydrated_summaries` when supplied.
 ///
 /// # Arguments
 /// * `vault` - Unlocked `Vault` queried for folder, item, and file metadata summaries.
 /// * `include_trashed` - Whether soft-deleted items and files should be retained.
+/// * `prehydrated_summaries` - Optional fresh summary list from `VaultSummaryIndex`.
 ///
 /// # Returns
 /// `Ok(CollectedStructure)` ready for format-specific streaming export, or a `VaultError` if
@@ -509,6 +537,7 @@ impl Drop for CollectedStructure {
 fn collect_vault_structure(
     vault: &Vault,
     include_trashed: bool,
+    prehydrated_summaries: Option<Vec<ItemSummary>>,
 ) -> Result<CollectedStructure, VaultError> {
     let mut personal_folders = BTreeMap::new();
     for folder in vault.list_personal_folders()? {
@@ -518,8 +547,11 @@ fn collect_vault_structure(
     for folder in vault.list_shared_folders()? {
         shared_folders.insert(folder.folder_id, folder.name.clone());
     }
-    let mut summaries = vault
-        .list_summaries()?
+    let raw_summaries = match prehydrated_summaries {
+        Some(cached) => cached,
+        None => vault.list_summaries()?,
+    };
+    let mut summaries = raw_summaries
         .into_iter()
         .filter(|item| include_trashed || item.trashed_at_unix.is_none())
         .collect::<Vec<_>>();
@@ -742,6 +774,7 @@ enum OnePuxBucket {
 /// * `vault` - Unlocked `Vault` supplying decrypted records and attachment bytes.
 /// * `include_trashed` - Whether trashed items and files are included with `"state": "trashed"`.
 /// * `now_unix` - Unix timestamp in seconds written to `export.attributes`.
+/// * `prehydrated_summaries` - Optional fresh `Vec<ItemSummary>` from `VaultSummaryIndex`.
 ///
 /// # Returns
 /// `Ok(EncodedExport)` holding the zeroizing `.1pux` archive bytes and exported counts, or a
@@ -750,8 +783,9 @@ fn build_one_pux_archive(
     vault: &Vault,
     include_trashed: bool,
     now_unix: i64,
+    prehydrated_summaries: Option<Vec<ItemSummary>>,
 ) -> Result<EncodedExport, VaultError> {
-    let structure = collect_vault_structure(vault, include_trashed)?;
+    let structure = collect_vault_structure(vault, include_trashed, prehydrated_summaries)?;
     let mut zip = ZipFileBuilder::new();
 
     let attributes_json = ZeroizingJsonValue(json!({
@@ -1442,6 +1476,7 @@ fn kdbx4_timestamp_base64(unix_secs: i64) -> String {
 /// * `server_kdf_params` - Daemon KDF parameters (selects test memory cost only when `MIN_TEST_M_COST_KIB`).
 /// * `include_trashed` - Whether trashed items and files are exported into a `Recycle Bin` group.
 /// * `now_unix` - Current Unix timestamp in seconds encoded into database/group `<Times>`.
+/// * `prehydrated_summaries` - Optional fresh `Vec<ItemSummary>` from `VaultSummaryIndex`.
 ///
 /// # Returns
 /// `Ok(EncodedExport)` containing the zeroizing KDBX 4.0 ciphertext and counts, or a `VaultError`
@@ -1452,8 +1487,9 @@ fn build_kdbx4_archive(
     server_kdf_params: &KdfParams,
     include_trashed: bool,
     now_unix: i64,
+    prehydrated_summaries: Option<Vec<ItemSummary>>,
 ) -> Result<EncodedExport, VaultError> {
-    let structure = collect_vault_structure(vault, include_trashed)?;
+    let structure = collect_vault_structure(vault, include_trashed, prehydrated_summaries)?;
 
     let mut master_seed = Zeroizing::new([0u8; 32]);
     let mut encryption_iv = Zeroizing::new([0u8; 12]);
@@ -2192,12 +2228,17 @@ const CSV_HEADER: &str = "folder,favorite,trashed,type,title,username,password,u
 /// # Arguments
 /// * `vault` - Unlocked `Vault` supplying decrypted item records.
 /// * `include_trashed` - Whether soft-deleted items are included (`trashed = 1`).
+/// * `prehydrated_summaries` - Optional fresh `Vec<ItemSummary>` from `VaultSummaryIndex`.
 ///
 /// # Returns
 /// `Ok(EncodedExport)` holding the zeroizing UTF-8 CSV bytes and `CsvDisclosures`, or a
 /// `VaultError` if reading records or serializing typed details/custom fields fails.
-fn build_csv_export(vault: &Vault, include_trashed: bool) -> Result<EncodedExport, VaultError> {
-    let structure = collect_vault_structure(vault, include_trashed)?;
+fn build_csv_export(
+    vault: &Vault,
+    include_trashed: bool,
+    prehydrated_summaries: Option<Vec<ItemSummary>>,
+) -> Result<EncodedExport, VaultError> {
+    let structure = collect_vault_structure(vault, include_trashed, prehydrated_summaries)?;
     let mut csv = Zeroizing::new(String::with_capacity(8_192));
     csv.push_str(CSV_HEADER);
 

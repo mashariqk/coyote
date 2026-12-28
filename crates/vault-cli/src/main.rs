@@ -4991,19 +4991,8 @@ fn export_recovery_qr(
 /// generation fails, `path` already exists, or disk I/O fails.
 fn generate_keyfile(path: &Path) -> anyhow::Result<()> {
     let material = generate_keyfile_bytes()?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("failed to create keyfile {}", path.display()))?;
-    file.write_all(material.as_bytes())?;
-    file.sync_all()?;
-    Ok(())
+    coyote_vault_daemon::biometrics::create_new_private_file_sync(path, material.as_bytes())
+        .with_context(|| format!("failed to create keyfile {}", path.display()))
 }
 
 /// Returns the four filesystem paths belonging to a SQLite database family (`<path>`, `<path>-wal`,
@@ -5230,19 +5219,8 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
 /// missing, the file already exists, or disk I/O fails.
 fn write_bytes_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     validate_parent_dir(path)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("failed to create {}", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    coyote_vault_daemon::biometrics::create_new_private_file_sync(path, bytes)
+        .with_context(|| format!("failed to create {}", path.display()))
 }
 
 /// Returns the current wall-clock UTC time in seconds since `UNIX_EPOCH` as a signed 64-bit integer.
@@ -5309,20 +5287,11 @@ fn read_json_input(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
 /// # Returns
 /// `Ok(())` on durable creation, or an `anyhow::Error` if `path` already exists or writing fails.
 fn write_json_output(path: &Path, json: &str) -> anyhow::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("failed to create {}", path.display()))?;
-    file.write_all(json.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    Ok(())
+    let mut payload = Zeroizing::new(Vec::with_capacity(json.len().saturating_add(1)));
+    payload.extend_from_slice(json.as_bytes());
+    payload.push(b'\n');
+    coyote_vault_daemon::biometrics::create_new_private_file_sync(path, &payload)
+        .with_context(|| format!("failed to create {}", path.display()))
 }
 
 /// Confirms that any non-empty parent component of `path` exists on disk and is a directory.

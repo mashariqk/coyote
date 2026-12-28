@@ -2487,6 +2487,8 @@ impl Vault {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        type IndexedRawRow = (usize, Uuid, [u8; XCHACHA_NONCE_BYTES], Vec<u8>);
+
         let personal_folder_ids = self.runtime_index.borrow().personal_folder_ids.clone();
         let mut stmt = self
             .conn
@@ -2494,17 +2496,28 @@ impl Vault {
         let mut results = Vec::with_capacity(ids.len());
         let mut single_scratch = Zeroizing::new(Vec::with_capacity(2048));
         for chunk in ids.chunks(1024) {
-            let mut raw_batch: Vec<RawScanRow> = Vec::with_capacity(chunk.len());
-            for id in chunk {
-                let row_key = canonical_record_row_id(id);
+            let mut indexed_keys = Vec::with_capacity(chunk.len());
+            for (orig_idx, id) in chunk.iter().enumerate() {
+                indexed_keys.push((orig_idx, *id, canonical_record_row_id(id)));
+            }
+            // Sort primary keys ascending so SQLite walks `vault_items` B-tree leaf pages
+            // sequentially forward even when caller `ids` are ordered by title or timestamp.
+            indexed_keys.sort_unstable_by(|left, right| {
+                left.2
+                    .as_ref()
+                    .cmp(right.2.as_ref())
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            let mut raw_batch: Vec<IndexedRawRow> = Vec::with_capacity(chunk.len());
+            for (orig_idx, id, row_key) in indexed_keys {
                 let row = stmt
                     .query_row(params![row_key.as_ref()], |row| {
                         Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
                     })
                     .optional()?
-                    .ok_or(VaultError::ItemNotFound(*id))?;
+                    .ok_or(VaultError::ItemNotFound(id))?;
                 let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(&row.0)?;
-                raw_batch.push((*id, nonce, row.1));
+                raw_batch.push((orig_idx, id, nonce, row.1));
             }
             crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), raw_batch.len());
             let workers = if raw_batch.len() >= 32 {
@@ -2517,10 +2530,10 @@ impl Vault {
             };
             let record_key = &self.subkeys.record_key;
             let folder_set = &personal_folder_ids;
-            let decode_one = |row: &RawScanRow,
+            let decode_one = |row: &IndexedRawRow,
                               scratch: &mut Zeroizing<Vec<u8>>|
-             -> Result<(Uuid, VaultRecord), VaultError> {
-                let (id, nonce, ciphertext) = row;
+             -> Result<(usize, Uuid, VaultRecord), VaultError> {
+                let (orig_idx, id, nonce, ciphertext) = row;
                 let mut record =
                     decrypt_record_with_scratch(record_key, id, nonce, ciphertext, scratch)?;
                 if record.kind != RecordKind::Real {
@@ -2532,20 +2545,22 @@ impl Vault {
                 {
                     record.personal_folder_id = None;
                 }
-                Ok((*id, record))
+                Ok((*orig_idx, *id, record))
             };
-            if workers <= 1 {
+            let mut decoded = if workers <= 1 {
+                let mut out = Vec::with_capacity(raw_batch.len());
                 for row in &raw_batch {
-                    results.push(decode_one(row, &mut single_scratch)?);
+                    out.push(decode_one(row, &mut single_scratch)?);
                 }
+                out
             } else {
                 let slice_len = raw_batch.len().div_ceil(workers).max(1);
-                let decoded =
-                    std::thread::scope(|scope| -> Result<Vec<(Uuid, VaultRecord)>, VaultError> {
+                std::thread::scope(
+                    |scope| -> Result<Vec<(usize, Uuid, VaultRecord)>, VaultError> {
                         let mut handles = Vec::with_capacity(workers);
                         for slice in raw_batch.chunks(slice_len) {
                             handles.push(scope.spawn(
-                                move || -> Result<Vec<(Uuid, VaultRecord)>, VaultError> {
+                                move || -> Result<Vec<(usize, Uuid, VaultRecord)>, VaultError> {
                                     let mut scratch = Zeroizing::new(Vec::with_capacity(2048));
                                     let mut out = Vec::with_capacity(slice.len());
                                     for row in slice {
@@ -2563,8 +2578,12 @@ impl Vault {
                             combined.extend(part);
                         }
                         Ok(combined)
-                    })?;
-                results.extend(decoded);
+                    },
+                )?
+            };
+            decoded.sort_unstable_by_key(|(orig_idx, _, _)| *orig_idx);
+            for (_, id, record) in decoded {
+                results.push((id, record));
             }
         }
         Ok(results)
@@ -3665,10 +3684,7 @@ impl Vault {
         checked_at_unix: i64,
         mut entries: Vec<crate::lookout::PersistedBreachEntry>,
     ) -> Result<(), VaultError> {
-        entries.sort_by_key(|entry| !entry.has_positive_finding());
-        if entries.len() > crate::lookout::MAX_CACHED_BREACH_ENTRIES {
-            entries.truncate(crate::lookout::MAX_CACHED_BREACH_ENTRIES);
-        }
+        crate::lookout::sanitize_and_fit_breach_cache_entries(&mut entries);
         self.mutate_security_state(|state| {
             state.last_breach_audit_at_unix = Some(checked_at_unix);
             state.breach_cache = entries;
@@ -4166,6 +4182,11 @@ impl Vault {
         let committed_blocks = staged_blocks
             .map(|pool| pool.rebalance_and_seal(&transaction, keys))
             .transpose()?;
+        let purged_set: std::collections::BTreeSet<Uuid> = dirty_ids.iter().copied().collect();
+        manifest
+            .security_state
+            .breach_cache
+            .retain(|entry| !purged_set.contains(&entry.item_id));
         let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
@@ -4244,6 +4265,10 @@ impl Vault {
         insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
         write_record_row(&transaction, keys, id, &tombstone, true)?;
         next_index.apply_record_transition(*id, Some(&existing), Some(&tombstone))?;
+        manifest
+            .security_state
+            .breach_cache
+            .retain(|entry| entry.item_id != *id);
         let mut dirty_ids = Vec::with_capacity(1 + attachments.len());
         dirty_ids.push(*id);
         churn_existing_chaff(
@@ -4304,6 +4329,11 @@ impl Vault {
         let committed_blocks = staged_blocks
             .map(|pool| pool.rebalance_and_seal(&transaction, keys))
             .transpose()?;
+        let purged_set: std::collections::BTreeSet<Uuid> = dirty_ids.iter().copied().collect();
+        manifest
+            .security_state
+            .breach_cache
+            .retain(|entry| !purged_set.contains(&entry.item_id));
         let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
@@ -5440,6 +5470,7 @@ impl Vault {
         let mut incoming_ids = std::collections::BTreeSet::new();
         let mut incoming_filed_items = Vec::new();
         let mut potential_folder_tombstones = std::collections::BTreeMap::new();
+        let mut tombstoned_ids = std::collections::BTreeSet::new();
         for (id, remote) in &incoming.records {
             incoming_ids.insert(*id);
             let step = merge_record_row_indexed(
@@ -5452,6 +5483,9 @@ impl Vault {
                 staged_blocks.as_mut(),
             )?;
             blocks_mutated |= step.blocks_mutated;
+            if step.final_record.kind == RecordKind::Tombstone {
+                tombstoned_ids.insert(*id);
+            }
             if step.final_record.kind == RecordKind::Real
                 && let Some(pfid) = step.final_record.personal_folder_id
             {
@@ -5518,6 +5552,12 @@ impl Vault {
         } else {
             None
         };
+        if !tombstoned_ids.is_empty() {
+            manifest
+                .security_state
+                .breach_cache
+                .retain(|entry| !tombstoned_ids.contains(&entry.item_id));
+        }
         commit_transaction_manifest(
             &transaction,
             &self.dek,
@@ -5572,6 +5612,7 @@ impl Vault {
         )?;
         verify_scan_matches_index(&scanned, &next_index)?;
         let max_clamped_wall = now.saturating_add(crate::sync::MAX_HLC_DRIFT_MS);
+        let mut compacted_ids = std::collections::BTreeSet::new();
         for (id, updated_at_unix, record_hlc_wall_ms) in &scanned.tombstones {
             let updated_ms = if *updated_at_unix <= 0 {
                 0
@@ -5588,10 +5629,15 @@ impl Vault {
                 next_index.apply_record_transition(*id, Some(&existing), None)?;
                 manifest.sync_state.dirty_record_ids.remove(id);
                 manifest.sync_state.file_cas_blobs.remove(id);
+                compacted_ids.insert(*id);
                 compacted += 1;
             }
         }
         if compacted > 0 {
+            manifest
+                .security_state
+                .breach_cache
+                .retain(|entry| !compacted_ids.contains(&entry.item_id));
             insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, compacted)?;
             commit_transaction_manifest(
                 &transaction,
@@ -5756,11 +5802,29 @@ impl Vault {
         if file_ids.is_empty() {
             return Ok(Vec::new());
         }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT nonce, ciphertext FROM vault_items WHERE id = ?1")?;
+        let mut scratch = Zeroizing::new(Vec::with_capacity(2048));
         let mut live_file_blocks = std::collections::BTreeSet::new();
         let mut out = Vec::with_capacity(file_ids.len());
         for id in file_ids {
-            let record = read_record_optional(&self.conn, &self.subkeys.record_key, &id)?
+            let row_key = canonical_record_row_id(&id);
+            let (nonce_bytes, ciphertext) = stmt
+                .query_row(params![row_key.as_ref()], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .optional()?
                 .ok_or(VaultError::AuthenticationFailed)?;
+            let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(&nonce_bytes)?;
+            crate::failpoints::record_db_decrypt_evaluations(self.conn.path(), 1);
+            let record = decrypt_record_with_scratch(
+                &self.subkeys.record_key,
+                &id,
+                &nonce,
+                &ciphertext,
+                &mut scratch,
+            )?;
             if record.kind != RecordKind::File {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -5769,8 +5833,50 @@ impl Vault {
             let summary = file_summary(id, &record).ok_or(VaultError::AuthenticationFailed)?;
             out.push(summary);
         }
-        verify_block_pool_partition(&self.conn, &self.dek, &live_file_blocks)?;
+        self.verify_cached_block_pool_partition(&live_file_blocks)?;
         Ok(out)
+    }
+
+    /// Verifies that `live_file_blocks` and the manifest's `chaff_ids` form an exact disjoint
+    /// partition of `vault_blocks`, reusing `self.blocks_cache` whenever its `(data_version, salt, nonce)`
+    /// stamp matches `vault_header` so `list_files` performs `0` redundant `vault_blocks` scans.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `live_file_blocks` - Set of all `block_id` UUIDs referenced by live `RecordKind::File` rows.
+    ///
+    /// # Returns
+    /// `Ok(())` when the partition holds, or [`VaultError::AuthenticationFailed`] on any mismatch.
+    fn verify_cached_block_pool_partition(
+        &self,
+        live_file_blocks: &std::collections::BTreeSet<Uuid>,
+    ) -> Result<(), VaultError> {
+        let current = sqlite_data_version(&self.conn)?;
+        let header = read_header(&self.conn)?;
+        if let Some(cached) = self.blocks_cache.borrow().as_ref()
+            && cached.data_version == current
+            && cached.blocks_manifest_salt == header.blocks_manifest.salt
+            && cached.blocks_manifest_nonce == header.blocks_manifest.nonce
+        {
+            let total = cached.row_tags.len();
+            let unique_chaff: std::collections::BTreeSet<Uuid> =
+                cached.chaff_ids.iter().copied().collect();
+            if cached.chaff_ids.len() < MIN_BLOCK_CHAFF_RESERVE
+                || unique_chaff.len() != cached.chaff_ids.len()
+                || live_file_blocks.len().saturating_add(unique_chaff.len()) != total
+                || unique_chaff.iter().any(|id| live_file_blocks.contains(id))
+                || !unique_chaff
+                    .iter()
+                    .all(|id| cached.row_tags.contains_key(id))
+                || !live_file_blocks
+                    .iter()
+                    .all(|id| cached.row_tags.contains_key(id))
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            return Ok(());
+        }
+        verify_block_pool_partition(&self.conn, &self.dek, live_file_blocks)
     }
 
     /// Reads a single file's non-content [`FileSummary`] in `O(1)` without scanning `vault_items`
@@ -7100,7 +7206,9 @@ impl Vault {
                 .shared_folder
                 .as_ref()
                 .ok_or(VaultError::AuthenticationFailed)?;
-            if grant.key_epoch <= existing_meta.key_epoch
+            if (grant.key_epoch, grant.grant_seq)
+                <= (existing_meta.key_epoch, existing_meta.grant_seq)
+                || grant.grant_seq <= existing_meta.grant_seq
                 || grant.owner_fingerprint != existing_meta.owner_fingerprint
                 || !bool::from(
                     crate::pqc::advance_epoch_token(
@@ -7111,6 +7219,15 @@ impl Vault {
                 )
             {
                 return Err(VaultError::AuthenticationFailed);
+            }
+            if grant.key_epoch == existing_meta.key_epoch {
+                let grant_fek = crate::sharing::locked_fek_base64(&grant.fek_base64)?;
+                let existing_fek = crate::sharing::locked_fek(existing_meta)?;
+                if grant.object_bytes != existing_meta.epoch_anchor.object_bytes
+                    || !bool::from(grant_fek.expose().ct_eq(existing_fek.expose()))
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
             }
             existing
                 .revision
